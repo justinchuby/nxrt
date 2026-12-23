@@ -210,15 +210,21 @@ fn run_qmoe_snapshot(mapped: bool) {
         }
         bytes.extend((0..E * H).flat_map(|_| 1.0f32.to_le_bytes()));
     }
+    // The mapped and paged tests can start on the same clock tick. Never
+    // truncate a file while its sibling is mapping or reading the weights.
     let path = std::env::temp_dir().join(format!(
-        "nxrt-scoped-routed-{}-{}.bin",
+        "nxrt-scoped-routed-{mapped}-{}-{}.bin",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&path, &bytes).unwrap();
+    use std::io::Write;
+    std::fs::File::create_new(&path)
+        .unwrap()
+        .write_all(&bytes)
+        .unwrap();
     let mut offset = 0;
     let mut init = |name: &str, dtype: DataType, shape: Vec<usize>| {
         let id = graph.create_named_value(name, dtype, static_shape(shape.iter().copied()));

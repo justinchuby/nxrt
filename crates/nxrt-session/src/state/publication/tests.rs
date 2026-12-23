@@ -309,3 +309,71 @@ fn payloads_are_released_outside_the_publication_lock() {
     assert_eq!(aborted.publish(make()), Err(StateConflict::Cancelled));
     state.revoke();
 }
+
+#[test]
+fn batch_writers_distinguish_shared_versions_from_shared_heads_and_unwind_conflicts() {
+    let a = StateHandle::new(7);
+    let b = a.pin().unwrap().fork();
+    let alias = a.clone();
+    let av = a.version().unwrap();
+    let bv = b.version().unwrap();
+    assert!(matches!(
+        StateHandle::reserve_many(&[(&a, &av), (&b, &bv), (&alias, &av)]),
+        Err(StateConflict::DuplicateWriter {
+            first: 0,
+            second: 2
+        })
+    ));
+    for members in [[(&a, &av), (&b, &bv)], [(&b, &bv), (&a, &av)]] {
+        let blocker = members[1].0.reserve(members[1].1).unwrap();
+        assert!(matches!(
+            StateHandle::reserve_many(&members),
+            Err(StateConflict::Busy)
+        ));
+        drop(members[0].0.reserve(members[0].1).unwrap());
+        assert!(blocker.ensure_active().is_ok());
+        drop(blocker);
+        let tickets = StateHandle::reserve_many(&members).unwrap();
+        assert_eq!(tickets.len(), 2);
+        for (i, ticket) in tickets.iter().enumerate() {
+            assert_eq!(ticket.base().version(), members[i].1);
+        }
+    }
+    a.reserve(&av).unwrap().publish(9).unwrap();
+    assert!(matches!(
+        StateHandle::reserve_many(&[(&b, &bv), (&a, &av)]),
+        Err(StateConflict::Stale { .. })
+    ));
+    assert!(matches!(
+        StateHandle::reserve_many(&[(&b, &bv), (&a, &bv)]),
+        Err(StateConflict::Foreign)
+    ));
+    b.reserve(&bv).unwrap().publish(10).unwrap();
+    assert_eq!(*a.pin().unwrap().get(), 9);
+    assert_eq!(*b.pin().unwrap().get(), 10);
+}
+
+#[test]
+fn passive_receipt_crosses_threads_without_retaining_or_aborting_the_owner() {
+    let payload = std::rc::Rc::new(());
+    let head = StateHandle::new(payload.clone());
+    let base = head.version().unwrap();
+    let ticket = head.reserve(&base).unwrap();
+    let receipt = ticket.receipt();
+    let check = receipt.clone();
+    std::thread::spawn(move || assert_eq!(check.outcome(), None))
+        .join()
+        .unwrap();
+    let committed = ticket.publish(payload.clone()).unwrap();
+    let next = head.reserve(&committed).unwrap();
+    let lost = next.receipt();
+    drop(next);
+    let replacement = head.reserve(&committed).unwrap();
+    let revoked = replacement.receipt();
+    head.revoke();
+    drop((head, replacement));
+    assert_eq!(std::rc::Rc::strong_count(&payload), 1);
+    assert_eq!(receipt.outcome(), Some(&WriteOutcome::Published(committed)));
+    assert_eq!(lost.outcome(), Some(&WriteOutcome::Aborted));
+    assert_eq!(revoked.outcome(), Some(&WriteOutcome::Aborted));
+}

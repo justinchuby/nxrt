@@ -18,6 +18,11 @@ use nxrt_ir::{
 use nxrt_memory_api::{AllocationIdentity, MemoryRole, OwningAllocation, ProviderContextIdentity};
 use nxrt_memory_governor::ManagedAllocation;
 
+/// Immutable dense CPU initializers borrowed only for the current partition
+/// callback. Keys are source value IDs. The graph supplies shape and dtype.
+/// An absent entry gives no permission to freeze an input or default.
+pub type PartitionWeights<'a> = std::collections::HashMap<ValueId, &'a [u8]>;
+
 /// Index of an EP within an [`crate::registry::EpRegistry`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct EpId(pub u32);
@@ -1236,6 +1241,31 @@ impl Fence {
     }
 }
 
+/// Order a transfer between the last use of the endpoints on the compute queue
+/// and their next use there. Both waits enqueue dependencies. Neither proves
+/// that the host may release the backing allocations.
+///
+/// # Safety
+/// The caller must have matched the invocation to this EP's compute queue and
+/// excluded capture. Keep both allocations alive and free of conflicting access
+/// until the queues complete, including after a partially submitted failure.
+pub unsafe fn enqueue_fenced_copy(
+    ep: &dyn ExecutionProvider,
+    src: &DeviceBuffer,
+    dst: &mut DeviceBuffer,
+    size: usize,
+) -> Result<()> {
+    let prior = ep.record_compute_fence()?;
+    if !prior.is_signalled() {
+        ep.copy_wait_fence(&prior)?;
+    }
+    let copied = ep.copy_async(src, dst, size)?;
+    if !copied.is_signalled() {
+        ep.wait_fence(&copied)?;
+    }
+    Ok(())
+}
+
 /// Resolved-shape facts needed by an EP's structural capture-region policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureRegionShapeStatus {
@@ -1352,6 +1382,16 @@ pub trait HostRegionCompiler: Send + Sync {
     /// The allocator relationship must remain stable for the lifetime of the plan.
     fn shares_host_buffers_with(&self, _fallback: &Arc<dyn ExecutionProvider>) -> bool {
         false
+    }
+
+    /// Offer storage for private fixed-width boundaries with this exact peer.
+    /// Called only for plans admitting shared Host buffers. The session owns
+    /// admission and retains one Host capacity grant per live allocation.
+    fn shared_host_allocator(
+        &self,
+        _peer: &Arc<dyn ExecutionProvider>,
+    ) -> Result<Option<Arc<dyn SharedHostAllocator>>> {
+        Ok(None)
     }
 
     /// Apply the provider's configured selection preference after discovery.
@@ -1790,6 +1830,23 @@ pub unsafe trait ExternalDeviceAllocation {
     fn byte_len(&self) -> usize;
 }
 
+/// An optional source of dense shared backing for synchronous Host regions.
+///
+/// # Safety
+/// Every successful allocation must be independent and directly readable
+/// and writable by the CPU and both participating providers. Its address
+/// and extent must stay valid through drop. Release must be synchronous.
+/// The allocation must not issue a second charge against the Host domain.
+pub unsafe trait SharedHostAllocator: Send + Sync {
+    fn supports_dtype(&self, dtype: DataType) -> bool;
+
+    fn allocate(
+        &self,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> Result<Box<dyn ExternalDeviceAllocation + Send + Sync>>;
+}
+
 /// Immutable, provider-owned device allocation prepared from graph-constant
 /// bytes before a kernel's first launch.
 ///
@@ -1945,6 +2002,20 @@ pub trait ExecutionProvider: Send + Sync {
     fn kv_row_compiler(
         &self,
     ) -> Option<&dyn crate::state_region::StateCompiler<nxrt_ir::state::KvRowRegion>> {
+        None
+    }
+
+    /// One signal path with a caller-selected cut for every raw history.
+    fn conv_chain_compiler(
+        &self,
+    ) -> Option<&dyn crate::state_region::StateCompiler<nxrt_ir::state::ConvChainRegion>> {
+        None
+    }
+
+    /// Synchronous FP32 causal convolution over borrowed raw history.
+    fn conv_chunk_compiler(
+        &self,
+    ) -> Option<&dyn crate::state_region::StateCompiler<nxrt_ir::state::ConvRegion>> {
         None
     }
 
@@ -2244,6 +2315,14 @@ pub trait ExecutionProvider: Send + Sync {
         self.prefetch_lazy_weight(key, weight, source)
     }
 
+    /// Bare option names accepted by a fresh plugin instance. The outbound
+    /// adapter reads only these keys from the provider's ep.<name>. namespace
+    /// during CreateEp and passes their values to initialize. Shared device
+    /// contexts are configured at factory creation instead.
+    fn plugin_session_option_keys(&self) -> &'static [&'static str] {
+        &[]
+    }
+
     /// Initialize device resources / load libraries.
     fn initialize(&mut self, config: &EpConfig) -> Result<()>;
     /// Release device resources.
@@ -2380,6 +2459,13 @@ pub trait ExecutionProvider: Send + Sync {
 
     /// Allocate device memory.
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer>;
+
+    /// Allocation granule for prepared, managed Host inputs. Offer only on
+    /// contexts that can export complete granules through stable_input_backing.
+    /// The caller still needs the proof for the exact allocation.
+    fn host_input_granularity(&self) -> Option<usize> {
+        None
+    }
 
     /// Certify physical backing stability for a persistent input export.
     /// Providers opt in per actual allocation, never merely by device type.
@@ -2593,6 +2679,26 @@ pub trait ExecutionProvider: Send + Sync {
 
     /// Synchronous copy (host↔device or device↔device).
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()>;
+
+    /// Enqueue a Host upload or same-device copy ordered on the supplied native
+    /// compute stream. Return `Ok(false)` only before submitting any work, to
+    /// select the synchronous path. An error must never trigger a second copy.
+    /// An accepting EP must order both prior and future compute accesses and
+    /// drain all participating queues at [`Self::sync`].
+    ///
+    /// # Safety
+    /// The stream is live. The caller retains both allocations until completion,
+    /// even on errors, and orders conflicting accesses on that stream.
+    unsafe fn try_copy_on_stream(
+        &self,
+        _stream: std::num::NonZeroUsize,
+        _src: &DeviceBuffer,
+        _dst: &mut DeviceBuffer,
+        _size: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Asynchronous copy; returns a [`Fence`] to await.
     ///
     /// The copy is enqueued on a dedicated transfer stream (not the compute
@@ -3503,6 +3609,36 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
+    /// Create a region-compiling Host provider over this provider's existing
+    /// execution context using the supplied compiler. The fork must preserve
+    /// device identity, allocation ownership and resource authority. Return
+    /// `None` when this context cannot be used for compiled Host regions.
+    fn fork_with_host_region_compiler(
+        &self,
+        _compiler: Arc<dyn GraphKernelCompiler>,
+    ) -> Result<Option<Arc<dyn ExecutionProvider>>> {
+        Ok(None)
+    }
+
+    /// Attempt a complete Host root for this candidate alone, without fallback
+    /// or restored EP contexts. The caller may be probing an ordered list;
+    /// an accepted program must execute the whole graph on this provider's
+    /// context. Prepare a private candidate and retain the source graph's
+    /// ordered public ports. Return `Ok(None)` when there is no complete
+    /// offer; a failure compiling an
+    /// accepted offer is an error. Return only a program from the supplied
+    /// compiler using the original execution context; any other artifact is
+    /// rejected. A wrapper must not delegate in a way that bypasses its own
+    /// placement or admission policy. This hook is not used in mixed placement.
+    fn try_compile_host_root(
+        &self,
+        _graph: &Graph,
+        _compiler: &dyn GraphKernelCompiler,
+        _context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> HostRootBuildResult {
+        Ok(None)
+    }
+
     /// Compile a previously accepted graph-backed node under its executor's
     /// artifact namespace or an explicitly unscoped ORT callback. Providers
     /// requiring executor-owned artifacts must reject `GraphKernelScope::Unscoped`.
@@ -3524,10 +3660,16 @@ pub trait ExecutionProvider: Send + Sync {
         )))
     }
 
+    /// Opt in to borrowing immutable Host initializer payloads for a closed
+    /// graph. Leave disabled when declarations and bounded metadata suffice.
+    fn borrow_partition_initializers(&self, _graph: &Graph) -> bool {
+        false
+    }
+
     /// Admit a source graph directly through the partition compiler. This is
     /// independent of per-node kernel admission. Providers returning true own
     /// the complete graph and must implement `compile_claimed_partition`.
-    fn admits_whole_partition(&self, _graph: &Graph) -> bool {
+    fn admits_whole_partition(&self, _graph: &Graph, _weights: &PartitionWeights<'_>) -> bool {
         false
     }
 
@@ -3550,7 +3692,11 @@ pub trait ExecutionProvider: Send + Sync {
     /// exact input/output order. Dynamic outputs require metadata-only shape
     /// resolution. Returning `None`
     /// leaves ordinary node compilation in charge. An error aborts the claim.
-    fn compile_claimed_partition(&self, _graph: &Graph) -> Result<Option<Box<dyn Kernel>>> {
+    fn compile_claimed_partition(
+        &self,
+        _graph: &Graph,
+        _weights: &PartitionWeights<'_>,
+    ) -> Result<Option<Box<dyn Kernel>>> {
         Ok(None)
     }
 

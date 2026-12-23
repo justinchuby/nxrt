@@ -124,7 +124,10 @@ def workflow(directory, root, depth, *, policy="verify_policy"):
     seed = invoke(setup, "draft_append", "seed", taps | pos)
     history = {"past." + key: "draft." + key for key in seed}
     policy_inputs = {"codes": "music_codes", "draws": "draws", "index": "cursor"}
-    proposals = invoke(body, "draft_propose", "proposal", history | policy_inputs | {"anchor": "anchor"})
+    draft = history | {"anchor": "anchor"}
+    if "features" in ports("draft_propose")["inputs"]:
+        draft = invoke(body, "draft_features", "features", draft) | {"anchor": "anchor"}
+    proposals = invoke(body, "draft_propose", "proposal", draft | policy_inputs)
     commits = []
     logits, taps = target(body, "verify", proposals["input_ids"], commits)
     uniforms = {name: name for name in ("accept_draws", "redraws") if name in ports(policy)["inputs"]}

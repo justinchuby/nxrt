@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use nxrt_ep_api::{DeviceGraphSlot, DeviceType, ExecutionProvider};
+use nxrt_ep_api::{DeviceGraphSlot, DeviceType, EpId, ExecutionProvider};
 use nxrt_ir::Graph;
 #[cfg(test)]
 use nxrt_ir::{Node, NodeId};
@@ -20,6 +20,15 @@ use crate::{Result, SessionError};
 
 #[path = "mixed_build.rs"]
 mod mixed;
+pub(crate) use mixed::compiled_host_fallback;
+
+/// Ordered candidates may decline. An assigned slot must succeed or fail in place.
+#[derive(Clone, Copy)]
+enum Selection {
+    Automatic,
+    Ordered(EpId),
+    Assigned(EpId),
+}
 
 #[derive(Clone, Copy)]
 struct BuildPlacement {
@@ -27,7 +36,7 @@ struct BuildPlacement {
     require_cuda: bool,
     log_growing_symbols: bool,
     hetero_enabled: bool,
-    ordered_probe: bool,
+    selection: Selection,
     preserve_single_opset: bool,
 }
 
@@ -69,71 +78,55 @@ pub(crate) fn build_selected_host_cover(
     weights: &Arc<WeightStore>,
     providers: &[crate::hetero::ProviderPlacement],
     limits: &nxrt_loader::OnnxLoadLimits,
+    resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<SessionPlan> {
-    let cpu = new_cpu_provider()?;
-    mixed::build(
-        plan,
-        graph,
-        weights,
-        providers,
-        &cpu,
-        None,
-        false,
-        crate::PreparationOptions::DISABLED,
-        limits,
-        None,
-    )
+    let owner = if resources.is_some() {
+        let provider = providers.first().ok_or_else(|| {
+            SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "a scoped Host cover needs a selected allocation provider; select a nonempty cover or build the forwarding-only graph without execution resources".into(),
+            }
+        })?;
+        Arc::clone(&provider.provider)
+    } else {
+        new_cpu_provider()?
+    };
+    let allocator = resources
+        .as_ref()
+        .map(|_| crate::HostTensorAllocator::new(Arc::clone(&owner)))
+        .transpose()?;
+    let mut execution = crate::hetero::HeterogeneousExecutor::build(
+        plan, graph, weights, providers, resources, limits,
+    )?;
+    if let Some(allocator) = allocator {
+        execution.set_host_output_allocator(allocator);
+    }
+    SessionPlan::mixed(execution, &owner)
 }
 
-pub(crate) fn try_compile_cpu_program(
+pub(super) fn try_compile_host_root(
     graph: &Graph,
     weights: &Arc<WeightStore>,
-    providers: &crate::ExecutionProviderOrder,
+    provider: &dyn ExecutionProvider,
     preparation: crate::PreparationOptions,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
 ) -> Result<Option<Executor>> {
-    let Some(cpu) = providers
-        .primary
-        .as_any()
-        .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
-    else {
-        return Ok(None);
-    };
-    if !providers.additional.is_empty()
-        || graph.nodes().is_empty()
-        || graph.outputs().is_empty()
-        || nxrt_executor::contains_model_function_calls(graph)
+    let device = provider.device_id();
+    if !device.is_host_accessible()
+        || provider.requires_exclusive_graph_claim()
+        || (!provider.supports_overridable_initializer_inputs()
+            && graph.overridable_initializer_inputs().next().is_some())
         || nxrt_loader::ep_context_nodes(graph).next().is_some()
-        || graph
-            .inputs()
-            .iter()
-            .chain(graph.outputs())
-            .any(|&id| graph.value(id).tensor_shape().is_none())
     {
         return Ok(None);
-    }
-    let allow_strings = graph.subgraphs().is_empty();
-    let mut scopes = vec![graph];
-    while let Some(scope) = scopes.pop() {
-        if scope.nodes().values().any(|node| {
-            node.has_runtime_artifact()
-                || nxrt_ep_api::capability::is_container_op(&node.op_type, node.domain())
-        }) || scope.values().values().any(|value| {
-            value.tensor_dtype().is_none_or(|dtype| {
-                dtype.byte_size() == 0 && !(allow_strings && dtype == nxrt_ir::DataType::String)
-            })
-        }) {
-            return Ok(None);
-        }
-        scopes.extend(scope.subgraphs().values());
     }
     let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
     let mut context = preparation.pass_context(weights, false);
     if let Some(path) = model_path {
         context = context.with_model_path(path);
     }
-    cpu.compile_whole_host_program(graph, &compiler, &context)
+    let program = provider
+        .try_compile_host_root(graph, &compiler, &context)
         .map_err(
             |error| match error.downcast::<nxrt_executor::RuntimeError>() {
                 Ok(error) => SessionError::from(*error),
@@ -146,17 +139,26 @@ pub(crate) fn try_compile_cpu_program(
                     },
                     Err(source) => SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
-                            provider: cpu.name().into(),
+                            provider: provider.name().into(),
                             operation: "compiling the root Host program".into(),
                             source,
                         },
                     ),
                 },
             },
-        )?
-        .map(Executor::adopt_native_host_program)
-        .transpose()
-        .map_err(Into::into)
+        )?;
+    let Some(program) = program else {
+        return Ok(None);
+    };
+    let executor = Executor::adopt_native_host_program(program)?;
+    if executor.device_id() != device {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' on {device:?} returned a compiled Host root on {:?}; compile with the selected provider's execution context",
+            provider.name(),
+            executor.device_id(),
+        )));
+    }
+    Ok(Some(executor))
 }
 
 /// Shared standalone CPU execution context for callers that also need a
@@ -271,6 +273,7 @@ pub(crate) fn build_ordered(
     model_path: Option<std::path::PathBuf>,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
+    try_host_root: bool,
 ) -> Result<SessionPlan> {
     build_ordered_with_policy(
         graph,
@@ -286,6 +289,7 @@ pub(crate) fn build_ordered(
         model_path,
         shared_weights,
         explicit_plan,
+        try_host_root,
     )
 }
 
@@ -318,6 +322,7 @@ pub(crate) fn build_ordered_with_mode(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -339,9 +344,9 @@ fn build_ordered_with_policy(
     model_path: Option<std::path::PathBuf>,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
+    try_host_root: bool,
 ) -> Result<SessionPlan> {
     use crate::hetero::{PlacementDecision, ProviderPlacement};
-    use nxrt_ep_api::EpId;
 
     // Export constrains every extracted partition, including automatic
     // heterogeneous placement. Any explicit strict upgrade already ran.
@@ -360,6 +365,27 @@ fn build_ordered_with_policy(
         additional,
     } = providers;
 
+    let placement_mode = BuildPlacement {
+        preparation,
+        require_cuda,
+        log_growing_symbols,
+        hetero_enabled,
+        selection: Selection::Automatic,
+        preserve_single_opset,
+    };
+    let whole = |selection| BuildPlacement {
+        selection,
+        hetero_enabled: false,
+        ..placement_mode
+    };
+    let mut selected = BuildEnvironment {
+        load_limits: *limits,
+        fallback_ep,
+        node_state_scope: None,
+        execution_resources,
+        model_path,
+        shared_weights,
+    };
     // Honor an explicit PlacementPlanner assignment directly so hard
     // caller controls (require_exclusive, exclude_ep, pin_region, budget
     // spills) govern actual execution rather than being ignored.
@@ -387,28 +413,15 @@ fn build_ordered_with_policy(
                     ))
                 })?;
             let effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
-            return build_selected_for_session(
+            return mixed::build_with_placement(
                 effective_graph,
                 weights,
                 chosen,
-                BuildPlacement {
-                    preparation,
-                    require_cuda,
-                    log_growing_symbols,
-                    hetero_enabled: false,
-                    ordered_probe: false,
-                    preserve_single_opset,
+                SessionBuildEnvironment {
+                    placement_mode: whole(Selection::Assigned(target_ep)),
+                    selected,
                 },
-                BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep,
-                    node_state_scope: None,
-                    execution_resources,
-                    model_path,
-                    shared_weights,
-                },
-            )
-            .map(SessionPlan::Selected);
+            );
         }
         let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
         crate::hetero::validate_execution_subset(effective_graph)?;
@@ -417,7 +430,7 @@ fn build_ordered_with_policy(
             .find(|s| s.provider.device_type() == DeviceType::Cpu)
         {
             Some(slot) => Arc::clone(&slot.provider),
-            None => resolve_cpu_fallback(fallback_ep.as_ref())?,
+            None => resolve_cpu_fallback(selected.fallback_ep.as_ref())?,
         };
         return mixed::build(
             plan,
@@ -425,11 +438,11 @@ fn build_ordered_with_policy(
             &weights,
             &slots,
             &cpu,
-            execution_resources,
+            selected.execution_resources,
             log_growing_symbols,
             preparation,
             limits,
-            shared_weights,
+            selected.shared_weights,
         );
     }
     if !additional.is_empty() && require_cuda && primary.device_type() != DeviceType::Cuda {
@@ -445,28 +458,30 @@ fn build_ordered_with_policy(
             primary.name()
         )));
     }
+    let probe_host_root = |graph: &Graph, provider: &dyn ExecutionProvider| {
+        if !try_host_root || require_cuda || preserve_single_opset {
+            return Ok(None);
+        }
+        try_compile_host_root(
+            graph,
+            &weights,
+            provider,
+            preparation,
+            limits,
+            selected.model_path.as_deref(),
+        )
+    };
     if additional.is_empty() || require_cuda {
+        if let Some(exec) = probe_host_root(&graph, primary.as_ref())? {
+            return Ok(SessionPlan::Selected(exec));
+        }
         return mixed::build_with_placement(
             graph,
             weights,
             primary,
             SessionBuildEnvironment {
-                placement_mode: BuildPlacement {
-                    preparation,
-                    require_cuda,
-                    log_growing_symbols,
-                    hetero_enabled,
-                    ordered_probe: false,
-                    preserve_single_opset,
-                },
-                selected: BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep,
-                    node_state_scope: None,
-                    execution_resources,
-                    model_path,
-                    shared_weights,
-                },
+                placement_mode,
+                selected,
             },
         );
     }
@@ -478,53 +493,37 @@ fn build_ordered_with_policy(
             weights,
             primary,
             SessionBuildEnvironment {
-                placement_mode: BuildPlacement {
-                    preparation,
-                    require_cuda: false,
-                    log_growing_symbols,
-                    hetero_enabled: false,
-                    ordered_probe: false,
-                    preserve_single_opset,
-                },
-                selected: BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep,
-                    node_state_scope: None,
-                    execution_resources,
-                    model_path,
-                    shared_weights,
-                },
+                placement_mode: whole(Selection::Automatic),
+                selected,
             },
         );
     }
-    if let Some(fallback) = &fallback_ep {
+    if let Some(fallback) = &selected.fallback_ep {
         validate_cpu_fallback(fallback.as_ref())?;
     }
     prepare_execution(&mut graph)?;
     let mut primary_decline = None;
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
-        match build_selected_for_session(
+        if let Some(exec) = probe_host_root(&graph, ep.as_ref())? {
+            return Ok(SessionPlan::Selected(exec));
+        }
+        match mixed::build_whole_candidate(
             graph.clone(),
             Arc::clone(&weights),
             Arc::clone(ep),
-            BuildPlacement {
-                preparation,
-                require_cuda: false,
-                log_growing_symbols,
-                hetero_enabled: false,
-                ordered_probe: true,
-                preserve_single_opset,
-            },
-            BuildEnvironment {
-                load_limits: *limits,
-                fallback_ep: fallback_ep.clone(),
-                node_state_scope: None,
-                execution_resources: execution_resources.clone(),
-                model_path: model_path.clone(),
-                shared_weights: shared_weights.clone(),
+            SessionBuildEnvironment {
+                placement_mode: whole(Selection::Ordered(EpId(index as u32))),
+                selected: BuildEnvironment {
+                    load_limits: *limits,
+                    fallback_ep: selected.fallback_ep.clone(),
+                    node_state_scope: None,
+                    execution_resources: selected.execution_resources.clone(),
+                    model_path: selected.model_path.clone(),
+                    shared_weights: selected.shared_weights.clone(),
+                },
             },
         ) {
-            Ok(exec) => return Ok(SessionPlan::Selected(exec)),
+            Ok(exec) => return Ok(exec),
             Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
                 if index == 0 {
                     primary_decline = Some(error);
@@ -547,27 +546,13 @@ fn build_ordered_with_policy(
             weights,
             primary,
             SessionBuildEnvironment {
-                placement_mode: BuildPlacement {
-                    preparation,
-                    require_cuda: false,
-                    log_growing_symbols,
-                    hetero_enabled,
-                    ordered_probe: false,
-                    preserve_single_opset,
-                },
-                selected: BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep,
-                    node_state_scope: None,
-                    execution_resources,
-                    model_path,
-                    shared_weights,
-                },
+                placement_mode,
+                selected,
             },
         );
     }
     if split_eligible && hetero_enabled {
-        let cpu = resolve_cpu_fallback(fallback_ep.as_ref())?;
+        let cpu = resolve_cpu_fallback(selected.fallback_ep.as_ref())?;
         let slots = std::iter::once(Arc::clone(&primary))
             .chain(additional)
             .chain(std::iter::once(Arc::clone(&cpu)))
@@ -578,8 +563,7 @@ fn build_ordered_with_policy(
             })
             .collect::<Vec<_>>();
         if !preserve_single_opset
-            && execution_resources.is_none()
-            && shared_weights.is_none()
+            && selected.shared_weights.is_none()
             && let Some(exec) = mixed::try_build_ordered_host_split(
                 &graph,
                 &weights,
@@ -587,8 +571,7 @@ fn build_ordered_with_policy(
                 &cpu,
                 preparation,
                 log_growing_symbols,
-                model_path.as_deref(),
-                limits,
+                &selected,
             )?
         {
             return Ok(exec);
@@ -607,11 +590,11 @@ fn build_ordered_with_policy(
                     &weights,
                     &slots,
                     &cpu,
-                    execution_resources.clone(),
+                    selected.execution_resources.clone(),
                     log_growing_symbols,
                     preparation,
                     limits,
-                    shared_weights.clone(),
+                    selected.shared_weights.clone(),
                 )
                 .map(Some)
             }
@@ -633,46 +616,18 @@ fn build_ordered_with_policy(
             graph,
             weights,
             primary,
-            BuildPlacement {
-                preparation,
-                require_cuda: false,
-                log_growing_symbols,
-                hetero_enabled: false,
-                ordered_probe: false,
-                preserve_single_opset,
-            },
-            BuildEnvironment {
-                load_limits: *limits,
-                fallback_ep,
-                node_state_scope: None,
-                execution_resources,
-                model_path,
-                shared_weights,
-            },
+            whole(Selection::Automatic),
+            selected,
         )
         .map(SessionPlan::Selected)
-    } else if let Some(cpu) = fallback_ep {
+    } else if let Some(cpu) = selected.fallback_ep.take() {
         mixed::build_with_placement(
             graph,
             weights,
             cpu,
             SessionBuildEnvironment {
-                placement_mode: BuildPlacement {
-                    preparation,
-                    require_cuda: false,
-                    log_growing_symbols,
-                    hetero_enabled: false,
-                    ordered_probe: false,
-                    preserve_single_opset,
-                },
-                selected: BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep: None,
-                    node_state_scope: None,
-                    execution_resources,
-                    model_path,
-                    shared_weights,
-                },
+                placement_mode: whole(Selection::Automatic),
+                selected,
             },
         )
     } else {
@@ -749,49 +704,17 @@ pub(crate) fn build_with_policy_and_mode(
     execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<SessionPlan> {
-    build_with_policy_and_mode_and_shared_weights(
-        graph,
-        weights,
-        ep,
-        runtime_policy,
-        crate::PreparationOptions::DISABLED,
-        hetero_enabled,
-        fallback_ep,
-        execution_resources,
-        limits,
-        None,
-        None,
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Cold construction carries immutable load limits and optional shared-weight session guard independently of execution resources."
-)]
-pub(crate) fn build_with_policy_and_mode_and_shared_weights(
-    graph: Graph,
-    weights: Arc<WeightStore>,
-    ep: Arc<dyn ExecutionProvider>,
-    runtime_policy: crate::SessionRuntimePolicy,
-    preparation: crate::PreparationOptions,
-    hetero_enabled: bool,
-    fallback_ep: Option<Arc<dyn ExecutionProvider>>,
-    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    limits: &nxrt_loader::OnnxLoadLimits,
-    shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
-    model_path: Option<std::path::PathBuf>,
-) -> Result<SessionPlan> {
     mixed::build_with_placement(
         graph,
         weights,
         ep,
         SessionBuildEnvironment {
             placement_mode: BuildPlacement {
-                preparation,
+                preparation: crate::PreparationOptions::DISABLED,
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
-                ordered_probe: false,
+                selection: Selection::Automatic,
                 preserve_single_opset: false,
             },
             selected: BuildEnvironment {
@@ -799,8 +722,8 @@ pub(crate) fn build_with_policy_and_mode_and_shared_weights(
                 fallback_ep,
                 node_state_scope: None,
                 execution_resources,
-                model_path,
-                shared_weights,
+                model_path: None,
+                shared_weights: None,
             },
         },
     )
@@ -840,30 +763,73 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
-    let mut pass_context = placement
-        .preparation
-        .pass_context(&weights, placement.preserve_single_opset);
-    if let Some(path) = environment.model_path.as_deref() {
-        pass_context = pass_context.with_model_path(path);
-    }
+    let options = selected_options(placement, &weights, &environment, false);
     Ok(Executor::build_selected(
         graph,
         weights,
         ep,
         environment,
-        SelectedBuildOptions {
-            allow_weight_precomputation: placement.preparation.level
-                != crate::OptimizationLevel::None,
-            pass_context,
-            require_cuda: placement.require_cuda,
-            ordered_probe: placement.ordered_probe,
-            preserve_single_opset: placement.preserve_single_opset,
-            log_growing_symbols: placement.log_growing_symbols,
-            child_compiler: child_compiler(placement.runtime_policy()),
-            default_host_provider: Some(new_cpu_provider),
-        },
-        |request| mixed::authorize_cuda_fallback(request, placement).map_err(policy_error),
+        options,
+        Some(&|request| mixed::authorize_cuda_fallback(request, placement).map_err(policy_error)),
     )?)
+}
+
+/// A finalized placement owns its provider. Do not enter placement again or
+/// substitute another provider behind the parent plan's transfer bindings.
+pub(super) fn build_region(
+    mut graph: Graph,
+    weights: Arc<WeightStore>,
+    ep: Arc<dyn ExecutionProvider>,
+    preparation: crate::PreparationOptions,
+    log_growing_symbols: bool,
+    environment: BuildEnvironment,
+) -> Result<Executor> {
+    if let Some(fallback) = &environment.fallback_ep {
+        validate_cpu_fallback(fallback.as_ref())?;
+    }
+    prepare_execution(&mut graph)?;
+    let placement = BuildPlacement {
+        preparation,
+        require_cuda: ep.device_type() == nxrt_ir::DeviceType::Cuda,
+        log_growing_symbols,
+        hetero_enabled: false,
+        selection: Selection::Automatic,
+        preserve_single_opset: false,
+    };
+    let options = selected_options(placement, &weights, &environment, true);
+    Ok(Executor::build_selected(
+        graph,
+        weights,
+        ep,
+        environment,
+        options,
+        None,
+    )?)
+}
+
+fn selected_options(
+    placement: BuildPlacement,
+    weights: &Arc<WeightStore>,
+    environment: &BuildEnvironment,
+    preallocated_outputs: bool,
+) -> SelectedBuildOptions {
+    let mut pass_context = placement
+        .preparation
+        .pass_context(weights, placement.preserve_single_opset);
+    if let Some(path) = environment.model_path.as_deref() {
+        pass_context = pass_context.with_model_path(path);
+    }
+    SelectedBuildOptions {
+        preallocated_outputs,
+        allow_weight_precomputation: placement.preparation.level != crate::OptimizationLevel::None,
+        pass_context,
+        require_cuda: placement.require_cuda,
+        ordered_probe: matches!(placement.selection, Selection::Ordered(_)),
+        preserve_single_opset: placement.preserve_single_opset,
+        log_growing_symbols: placement.log_growing_symbols,
+        child_compiler: child_compiler(placement.runtime_policy()),
+        default_host_provider: Some(new_cpu_provider),
+    }
 }
 
 /// Build the decode-specialized *inlined-body* sibling of this executor
@@ -882,15 +848,15 @@ fn build_selected_for_session(
 /// The returned sibling runs **eager** (capture is out of scope for PR-2);
 /// letting the inlined body fold into the captured graph is PR-3.
 pub(crate) fn build_decode_inline_sibling(
-    plan: &SessionPlan,
+    selected: &Executor,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<Option<crate::sibling_storage::OwnedSibling>> {
-    let scans_before = default_domain_scan_count(plan.graph());
+    let scans_before = default_domain_scan_count(selected.graph());
     if scans_before == 0 {
         return Ok(None);
     }
-    let graph = nxrt_ir::inline_single_trip_scan_bodies(plan.graph());
+    let graph = nxrt_ir::inline_single_trip_scan_bodies(selected.graph());
     // The transform is a structural no-op unless it actually lowered an
     // eligible Scan; if nothing changed there is no decode-inline plan to
     // build (the model is not on the hybrid single-trip Scan path).
@@ -898,7 +864,7 @@ pub(crate) fn build_decode_inline_sibling(
         return Ok(None);
     }
 
-    build_funded_sibling(plan.core(), graph, runtime_policy, storage).map(Some)
+    build_funded_sibling(selected, graph, runtime_policy, storage).map(Some)
 }
 
 /// Build a verify-dedicated sibling executor for native MTP self-speculative
@@ -921,16 +887,17 @@ pub(crate) fn build_decode_inline_sibling(
 /// model with recurrent state (including artifacts whose recurrent `Scan` is
 /// not single-trip-inlineable).
 pub(crate) fn build_verify_sibling(
-    plan: &SessionPlan,
+    selected: &Executor,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<crate::sibling_storage::OwnedSibling> {
     let mut sibling =
-        build_funded_sibling(plan.core(), plan.graph().clone(), runtime_policy, storage)?;
-    sibling.core_mut().set_graph_slot(DeviceGraphSlot::Verify)?;
+        build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
+    let exec = sibling.require_persistent_mut("verify sibling")?;
+    exec.set_graph_slot(DeviceGraphSlot::Verify)?;
     // Verify replays keep using the StepScoped workspace address captured
     // at M=k+1, even while M=1 decode borrows the provider's shared arena.
-    sibling.core_mut().set_pin_workspace_lane(true);
+    exec.set_pin_workspace_lane(true);
     Ok(sibling)
 }
 

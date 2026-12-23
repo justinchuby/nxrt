@@ -111,6 +111,17 @@ impl KvPlan {
         Ok(plan)
     }
 
+    /// Imported histories use their physical extent as the number of live
+    /// rows. An unrelated feedback slot may use separate capacity and length.
+    pub fn imports_history(&self, input: &str) -> bool {
+        self.ops.iter().any(|op| match op {
+            KvOp::Import { pair, .. } => pair
+                .iter()
+                .any(|id| matches!(&self.ports[id].source, Source::Feed(name, _) if name == input)),
+            _ => false,
+        })
+    }
+
     /// Check a one-to-one input -> output mapping against source identities,
     /// before using graph results as feedback. A caller can choose any one
     /// exported descendant, but both halves must come from the same append.
@@ -227,9 +238,12 @@ impl KvPlan {
                 if dtype == DataType::Bool {
                     masks.insert(
                         id,
-                        feed.mask.ok_or_else(|| {
-                            error(format!("mask {name:?} needs readable Boolean data"))
-                        })?,
+                        (
+                            name,
+                            feed.mask.ok_or_else(|| {
+                                error(format!("mask {name:?} needs readable Boolean data"))
+                            })?,
+                        ),
                     );
                 }
             }
@@ -321,7 +335,7 @@ impl KvPlan {
                         let expected = [q[0], Some(1), q[2], k[2]];
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
                         if bound {
-                            let mask = masks[&id];
+                            let (name, mask) = masks[&id];
                             let Some(width) = k[2] else {
                                 return Err(error("unresolved mask extent"));
                             };
@@ -335,7 +349,8 @@ impl KvPlan {
                                     .any(|row| !row.contains(&1) || row.iter().any(|&x| x > 1))
                             {
                                 return Err(error(format!(
-                                    "KVAttention {id:?} requires Boolean [B,1,U,L] with at least one visible key per row"
+                                    "KVAttention mask {name:?} ({id:?}) requires Boolean [B,1,U,L] with L={width}, got {} bytes. Supply 0 or 1 with at least one visible key per row",
+                                    mask.len()
                                 )));
                             }
                         }

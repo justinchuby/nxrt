@@ -116,7 +116,7 @@ pub struct GgufImportPolicy {
     /// Explicit original JSON sources consumed by a paired source frontend.
     /// Keys name semantic source roles, never files discovered beside weights.
     pub auxiliary_configs: std::collections::BTreeMap<String, std::path::PathBuf>,
-    /// Request a fixed-capacity unpadded dense attention graph.
+    /// Request fixed-capacity, unpadded attention with full causal visibility.
     pub fixed_attention: bool,
     /// Shared default. Component overrides also select the physical page format.
     pub kv_storage: ImportedKvStorage,

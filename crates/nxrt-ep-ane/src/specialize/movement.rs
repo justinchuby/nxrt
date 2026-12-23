@@ -8,7 +8,41 @@ fn axis(n: &Node, rank: usize) -> Result<usize> {
         .ok_or_else(|| format!("invalid {} axis for rank {rank}", n.op_type).into())
 }
 
-pub(super) fn slice(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+pub(super) fn pad(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    if !(2..=3).contains(&n.inputs().len())
+        || x.shape().len() != 4
+        || x.shape() != dims(g, input(n, 0)?)?
+        || !n
+            .attributes
+            .iter()
+            .all(|(key, a)| key == "mode" && a.as_str() == Some("constant"))
+    {
+        return Err("Pad requires untiled NCHW input, spatial pads and constant mode".into());
+    }
+    let pads = ints(g, input(n, 1)?)?;
+    let [0, 0, top, left, 0, 0, bottom, right] = pads[..] else {
+        return Err("Pad supports spatial axes only".into());
+    };
+    let fill = if n.inputs().len() == 3 {
+        scalar_float(g, input(n, 2)?)?
+    } else {
+        0.
+    };
+    let padding = [top, bottom, left, right];
+    if !f16::from_f32(fill).is_finite()
+        || padding.iter().any(|&v| !(0..=i32::MAX as i64).contains(&v))
+    {
+        return Err("Pad requires nonnegative INT32 widths and finite FP16 fill".into());
+    }
+    Ok(b.pad(
+        x,
+        padding.map(|v| v as usize),
+        ane::PadFillMode::Constant,
+        fill,
+    )?)
+}
+
+pub(super) fn slice(g: &Source, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     if !(3..=5).contains(&n.inputs().len())
         || !n.attributes.is_empty()
         || x.shape() != dims(g, input(n, 0)?)?
@@ -82,24 +116,37 @@ pub(super) fn slice(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
 }
 
 impl Compiler<'_> {
-    pub(super) fn split(&mut self, n: &Node) -> Result<()> {
-        if n.inputs().len() != 2 || n.attributes.keys().any(|k| k != "axis") {
-            return Err("expected explicit Split sizes and optional axis".into());
-        }
+    pub(super) fn split(&mut self, n: &Node, packed: bool) -> Result<()> {
         let id = input(n, 0)?;
         let x = self.value(id)?;
-        let a = axis(n, x.shape().len())?;
-        let sizes = input(n, 1)?;
-        if x.shape() != dims(self.g, id)? || dims(self.g, sizes)? != [n.outputs().len()] {
-            return Err("expected one size per Split result and an untiled input".into());
+        let logical = dims(self.g, id)?;
+        if !packed && x.shape() != logical {
+            return Err("expected an untiled Split input".into());
         }
-        let sizes = ints(self.g, sizes)?
-            .into_iter()
-            .map(usize::try_from)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let spec = nxrt_ir::split::Split::parse(
+            n,
+            self.g.effective_opset(n).ok_or("missing Split opset")?,
+        )?;
+        let sizes = if let Some(Some(sizes)) = n.inputs().get(1) {
+            if dims(self.g, *sizes)? != [n.outputs().len()] {
+                return Err("expected one size per Split result".into());
+            }
+            Some(ints(self.g, *sizes)?)
+        } else {
+            None
+        };
+        let (a, sizes) = spec.plan(&logical, sizes.as_deref())?;
+        if packed && a >= 2 {
+            return Err("cannot split tiled time axis".into());
+        }
         let parts = self.b.split(&x, &sizes, a)?;
         for (&id, t) in n.outputs().iter().flatten().zip(parts) {
-            if dims(self.g, id)? != t.shape() {
+            let shape = dims(self.g, id)?;
+            if !(if packed {
+                tiled_time(&shape, t.shape())
+            } else {
+                shape == t.shape()
+            }) {
                 return Err(format!("Split shape mismatch at {id:?}").into());
             }
             self.values.insert(id, t);
@@ -110,7 +157,21 @@ impl Compiler<'_> {
 
 /// Fold an immutable bias table at compilation. MIL only accepts dynamic
 /// UInt16 gather indices, so embed the selected values in the program.
-pub(super) fn gather(g: &Graph, b: &Builder, n: &Node) -> Result<Tensor> {
+pub(super) fn reverse_axis(g: &Source, n: &Node) -> Result<Option<usize>> {
+    let indices = constant(g, input(n, 1)?, DataType::Int64)?;
+    let [len] = indices.dims[..] else {
+        return Ok(None);
+    };
+    let shape = dims(g, input(n, 0)?)?;
+    let axis = axis(n, shape.len())?;
+    let reversed = len == shape[axis]
+        && indices.data.chunks_exact(8).enumerate().all(|(i, bytes)| {
+            i64::from_le_bytes(bytes.try_into().unwrap()) == (len - 1 - i) as i64
+        });
+    Ok(reversed.then_some(axis))
+}
+
+pub(super) fn gather(g: &Source, b: &Builder, n: &Node) -> Result<Tensor> {
     let data = input(n, 0)?;
     let [rows, width] = dims(g, data)?[..] else {
         return Err("expected a matrix for static Gather".into());
@@ -119,8 +180,14 @@ pub(super) fn gather(g: &Graph, b: &Builder, n: &Node) -> Result<Tensor> {
     let [h, w] = dims(g, id)?[..] else {
         return Err("expected rank-two Gather indices".into());
     };
-    if axis(n, 2)? != 1 || dims(g, n.outputs()[0].unwrap())? != [rows, h, w] {
-        return Err("expected Gather on the last axis with matching output shape".into());
+    let axis = axis(n, 2)?;
+    let (bound, shape) = if axis == 0 {
+        (rows, [h, w, width])
+    } else {
+        (width, [rows, h, w])
+    };
+    if dims(g, n.outputs()[0].unwrap())? != shape {
+        return Err(format!("expected Gather axis {axis} output {shape:?}").into());
     }
     let values = floats(g, data)?;
     let table = constant(g, id, DataType::Int64)?;
@@ -129,12 +196,21 @@ pub(super) fn gather(g: &Graph, b: &Builder, n: &Node) -> Result<Tensor> {
         .chunks_exact(8)
         .map(|bytes| {
             let v = i64::from_le_bytes(bytes.try_into().unwrap());
-            nxrt_ir::try_resolve_axis(v, width).ok_or("Gather index outside source")
+            nxrt_ir::try_resolve_axis(v, bound).ok_or("Gather index outside source")
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
+    if axis == 0 {
+        return embed(
+            b,
+            &shape,
+            indices
+                .into_iter()
+                .flat_map(|i| values[i * width..(i + 1) * width].iter().copied()),
+        );
+    }
     embed(
         b,
-        &[rows, h, w],
+        &shape,
         values
             .chunks_exact(width)
             .flat_map(|row| indices.iter().map(move |&i| row[i])),

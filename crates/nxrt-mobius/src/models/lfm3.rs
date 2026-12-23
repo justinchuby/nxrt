@@ -282,6 +282,21 @@ impl Lfm3 {
         self.0.context
     }
 
+    /// Upper bound for the fixed KV profile, including the source context.
+    /// A pure convolution stack has no fixed attention state.
+    pub fn fixed_attention_capacity_limit(&self) -> usize {
+        if self
+            .0
+            .layers
+            .iter()
+            .any(|l| matches!(&l.mixer, Mixer::Attention(_)))
+        {
+            self.source_context().min(131_072)
+        } else {
+            0
+        }
+    }
+
     pub fn rotary_factors(&self) -> &TensorBinding {
         &self.0.rotary_factors
     }
@@ -329,16 +344,11 @@ impl Lfm3 {
         profile: CacheProfile,
     ) -> Result<(BuiltModel, Vec<nxrt_ir::ValueId>)> {
         let context = task.effective_context(self.0.context);
-        let fixed_kv = !matches!(profile, CacheProfile::Standard)
-            && (1..=131_072).contains(&context)
-            && self
-                .0
-                .layers
-                .iter()
-                .any(|l| matches!(&l.mixer, Mixer::Attention(_)));
+        let limit = self.fixed_attention_capacity_limit();
+        let fixed_kv = !matches!(profile, CacheProfile::Standard) && (1..=limit).contains(&context);
         if matches!(profile, CacheProfile::FixedWithResiduals) && !fixed_kv {
             return Err(crate::MobiusError::InvalidArgument(format!(
-                "fixed KV requires an attention layer and context in 1..=131072, got context {context}. Reduce the context or use the standard cache profile"
+                "fixed KV requires an attention layer and positive context at most {limit}, got context {context}. Reduce the context or use the standard cache profile"
             )));
         }
         let mut graph = GraphBuilder::new(limits);

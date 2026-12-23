@@ -9,7 +9,6 @@ use nxrt_memory_api::Tier;
 use nxrt_memory_governor::LeaseLedger;
 use nxrt_session::{
     ExecutionProviderOrder, InferenceSession, PluginExecutionProvider, SessionError, Tensor,
-    hetero::SelectedDeviceCover,
 };
 
 /// # Safety
@@ -91,7 +90,7 @@ pub unsafe fn check(
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
         assert!(
             unsafe {
-                SelectedDeviceCover::build_automatic(
+                InferenceSession::try_from_device_regions(
                     &symbolic,
                     &weights,
                     host.clone(),
@@ -113,12 +112,13 @@ pub unsafe fn check(
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
         assert!(matches!(
             unsafe {
-                SelectedDeviceCover::build(
+                InferenceSession::from_selected_device_regions(
                     &symbolic,
                     &weights,
                     host.clone(),
                     host_offers,
                     provider.clone(),
+                    None,
                     64 << 10,
                     &limits,
                 )
@@ -160,7 +160,7 @@ pub unsafe fn check(
         );
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
         unsafe {
-            SelectedDeviceCover::build_automatic(
+            InferenceSession::try_from_device_regions(
                 &source,
                 &weights,
                 host,
@@ -182,38 +182,40 @@ pub unsafe fn check(
         assert_eq!(host_offers[0].node_ids, [retained]);
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
         unsafe {
-            SelectedDeviceCover::build(
+            InferenceSession::from_selected_device_regions(
                 &source,
                 &weights,
                 host,
                 host_offers,
                 provider.clone(),
+                None,
                 64 << 10,
                 &limits,
             )
         }?
     };
-    assert_eq!(cover.plan().partitions.len(), 3);
-    assert_eq!(cover.plan().node_placement[&retained], nxrt_ep_api::EpId(0));
+    let plan = cover.heterogeneous_plan().expect("mixed Device placement");
+    assert_eq!(plan.partitions.len(), 3);
+    assert_eq!(plan.node_placement[&retained], nxrt_ep_api::EpId(0));
     assert!(
         first
             .into_iter()
             .chain(second)
-            .all(|id| cover.plan().node_placement[&id] == nxrt_ep_api::EpId(1))
+            .all(|id| plan.node_placement[&id] == nxrt_ep_api::EpId(1))
     );
-    assert_eq!(cover.plan().transfers.len(), 2);
+    assert_eq!(plan.transfers.len(), 2);
     assert!(
         ledger.used(Tier::Device) > 0,
         "the governor owns the compiled Device weights"
     );
-    assert!(cover.plan().transfers.iter().any(|edge| edge.value == a
+    assert!(plan.transfers.iter().any(|edge| edge.value == a
         && edge.from.device_type == device_type
         && edge.to.device_type == DeviceType::Cpu));
-    assert!(cover.plan().transfers.iter().any(|edge| edge.value == root
+    assert!(plan.transfers.iter().any(|edge| edge.value == root
         && edge.from.device_type == DeviceType::Cpu
         && edge.to.device_type == device_type));
     {
-        let mut lane = cover.execution_lane()?;
+        let mut lane = cover.execution_lane();
         let cases = if automatic {
             [
                 ([-1., 4.], [6., 16.], [-1., -4.]),
@@ -241,19 +243,18 @@ pub unsafe fn check(
     }
     drop(cover);
     if automatic {
-        let session = |provider: Arc<dyn nxrt_ep_api::ExecutionProvider>| {
+        let builder = |provider: Arc<dyn nxrt_ep_api::ExecutionProvider>| {
             InferenceSession::builder()
                 .model_graph(source.clone(), weights.clone())
                 .execution_providers(ExecutionProviderOrder::new(provider))
-                .build()
         };
         assert!(
-            session(provider.clone()).is_err(),
+            builder(provider.clone()).build().is_err(),
             "a strict registration alone must not permit Host fallback"
         );
         for preference in [Some(certified), None] {
             let ordinary = match preference {
-                Some(certified) => session(certified),
+                Some(certified) => builder(certified).build(),
                 None => InferenceSession::builder()
                     .model_graph(source.clone(), weights.clone())
                     .device(nxrt_session::DevicePreference::Explicit {
@@ -274,12 +275,31 @@ pub unsafe fn check(
             assert_eq!(mixed.graph().opset_import(""), Some(11));
             // Device streams are opened on the run thread, not stored in the session.
             std::thread::spawn(move || {
-                for (input, expected, root) in [
+                let x = Tensor::from_f32(&[2], &[-1., 4.]).unwrap();
+                let ordinary = mixed.run(&[("x", &x)]).unwrap();
+                assert_eq!(ordinary[0].to_vec_f32(), [6., 16.]);
+                drop(ordinary);
+                let mut lane = mixed.execution_lane();
+                assert!(lane.run(&[]).is_err());
+                assert!(
+                    lane.run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
+                        .is_err()
+                );
+                for (index, (input, expected, root)) in [
                     ([-1., 4.], [6., 16.], [-1., -4.]),
                     ([9., -1.], [54., 4.], [-9., -1.]),
-                ] {
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     let input = Tensor::from_f32(&[2], &input).unwrap();
-                    let outputs = mixed.run(&[("x", &input)]).unwrap();
+                    let outputs = if index == 0 {
+                        lane.run(&[("x", &input)]).unwrap()
+                    } else {
+                        lane.run_host_inputs(&[("x", input.borrow_host().unwrap())])
+                            .unwrap()
+                    };
+                    assert_eq!(lane.captured_device_sequence_count(), 0);
                     let [y, host, passthrough] = outputs.as_slice() else {
                         panic!("expected Device, Host, and passthrough outputs in source order");
                     };

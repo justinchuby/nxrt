@@ -5,18 +5,27 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata};
-use nxrt_mobius::models::dense::DenseDefinition;
+use nxrt_mobius::{
+    builder::Limits,
+    models::{
+        decoder::{BuiltModel, TaskOptions},
+        dense::DenseDefinition,
+    },
+};
 use serde::{Deserialize, de::IgnoredAny};
 
 use crate::{
     DecoderDefinition,
     config::Config,
+    family_registry::{self, CausalPrepare},
     registry::{built_in, causal_prepare, encoder, encoder_decoder, vision_prepare},
 };
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
 pub(crate) type PreparedDecoder =
     Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<DecoderDefinition>>;
+pub(crate) type PreparedComponentDecoder =
+    Box<dyn FnOnce(&AdmittedSafeTensors, TaskOptions, Limits) -> Result<BuiltModel>>;
 
 /// Read-only tensor directory. A resolver cannot replace the admitted owner or
 /// reinterpret its storage; it supplies topology and semantic role bindings.
@@ -54,10 +63,7 @@ impl ArchitectureResolvers {
     ) -> Result<()> {
         ensure!(
             built_in(model_type).is_none()
-                && causal_prepare(model_type).is_none()
-                && encoder(model_type).is_none()
-                && encoder_decoder(model_type).is_none()
-                && vision_prepare(model_type).is_none()
+                && !family_registry::registered(model_type)
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -91,6 +97,7 @@ pub(super) struct Selected<'a>(Choice<'a>);
 
 enum Choice<'a> {
     Prepared(PreparedDecoder),
+    Component(PreparedComponentDecoder),
     Registered {
         identity: Identity,
         resolve: &'a ResolveDense,
@@ -129,7 +136,10 @@ pub(super) fn select<'a>(
         }))));
     }
     if let Some(prepare) = causal_prepare(&identity.model_type) {
-        return prepare(bytes, context_limit).map(|prepared| Selected(Choice::Prepared(prepared)));
+        return Ok(Selected(match prepare {
+            CausalPrepare::Dense(prepare) => Choice::Prepared(prepare(bytes, context_limit)?),
+            CausalPrepare::Component(prepare) => Choice::Component(prepare(bytes, context_limit)?),
+        }));
     }
     ensure!(
         encoder(&identity.model_type).is_none(),
@@ -146,6 +156,12 @@ pub(super) fn select<'a>(
         "model_type {:?} is a vision model, not a causal decoder; use the supported image-classification or image-feature importer",
         identity.model_type
     );
+    if let Some(entry_point) = family_registry::explicit_component(&identity.model_type) {
+        anyhow::bail!(
+            "model_type {:?} requires a specialized component interface; use {entry_point} instead of the causal decoder importer",
+            identity.model_type
+        );
+    }
     let handlers = resolvers
         .and_then(|registry| registry.handlers.get(&identity.model_type))
         .with_context(|| format!(
@@ -169,42 +185,56 @@ pub(super) fn select<'a>(
 }
 
 impl Selected<'_> {
-    pub(super) fn definition(
+    pub(super) fn build(
         self,
         bytes: &[u8],
         source: &AdmittedSafeTensors,
-    ) -> Result<DecoderDefinition> {
-        let (identity, resolve) = match self.0 {
-            Choice::Prepared(prepared) => return prepared(source),
-            Choice::Registered { identity, resolve } => (identity, resolve),
+        task: TaskOptions,
+        limits: Limits,
+    ) -> Result<BuiltModel> {
+        let definition = match self.0 {
+            Choice::Prepared(prepared) => prepared(source)?,
+            Choice::Component(prepared) => return prepared(source, task, limits),
+            Choice::Registered { identity, resolve } => {
+                bind_registered(bytes, source, &identity, resolve)?
+            }
         };
-        let lookup = source.tensors().collect::<BTreeMap<_, _>>();
-        let tensors = CheckpointTensors(&lookup);
-        let definition = resolve(bytes, tensors).with_context(|| {
-            format!(
-                "resolve Transformers model_type {:?} config revision {:?}",
-                identity.model_type, identity.nxrt_config_revision
-            )
-        })?;
-        for (key, binding) in &definition.tensors {
-            let actual = lookup.get(key.as_str()).with_context(|| format!(
+        super::build_dense(definition, task, limits)
+    }
+}
+
+fn bind_registered(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    identity: &Identity,
+    resolve: &ResolveDense,
+) -> Result<DecoderDefinition> {
+    let lookup = source.tensors().collect::<BTreeMap<_, _>>();
+    let tensors = CheckpointTensors(&lookup);
+    let definition = resolve(bytes, tensors).with_context(|| {
+        format!(
+            "resolve Transformers model_type {:?} config revision {:?}",
+            identity.model_type, identity.nxrt_config_revision
+        )
+    })?;
+    for (key, binding) in &definition.tensors {
+        let actual = lookup.get(key.as_str()).with_context(|| format!(
                 "resolver bound absent SafeTensors key {key:?}; restore the checkpoint or correct its role binding"
             ))?;
-            ensure!(
-                binding.name == *key
-                    && actual.dtype == binding.storage_dtype
-                    && actual.shape == binding.storage_shape
-                    && actual.shape == binding.logical_shape
-                    && binding.packed_format.is_none(),
-                "resolver binding {key:?} disagrees with original SafeTensors {:?} {:?}; bind the exact key, dtype and shape without packed reinterpretation",
-                actual.dtype,
-                actual.shape
-            );
-        }
-        Ok(DecoderDefinition {
-            model: definition,
-            attention_extensions: BTreeMap::new(),
-            model_extensions: Default::default(),
-        })
+        ensure!(
+            binding.name == *key
+                && actual.dtype == binding.storage_dtype
+                && actual.shape == binding.storage_shape
+                && actual.shape == binding.logical_shape
+                && binding.packed_format.is_none(),
+            "resolver binding {key:?} disagrees with original SafeTensors {:?} {:?}; bind the exact key, dtype and shape without packed reinterpretation",
+            actual.dtype,
+            actual.shape
+        );
     }
+    Ok(DecoderDefinition {
+        model: definition,
+        attention_extensions: BTreeMap::new(),
+        model_extensions: Default::default(),
+    })
 }

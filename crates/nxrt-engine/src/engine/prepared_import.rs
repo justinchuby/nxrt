@@ -197,14 +197,13 @@ impl PreparedModel {
             .sources)
     }
 
-    /// Opt in to a standalone all-visible, fixed-capacity Host decoder with one
-    /// admitted growth transition. This owner is independent of every Engine
-    /// conversation. The default prepared graph is not changed. The larger
+    /// Opt in to a standalone all-visible, fixed-capacity Host decoder with
+    /// on-demand growth. This owner is independent of every Engine
+    /// conversation. The default prepared graph is not changed. Each
     /// capacity must fit within this model's prepared context ceiling.
     pub fn open_fixed_capacity_host_decoder(
         &self,
         initial: std::num::NonZeroUsize,
-        larger: std::num::NonZeroUsize,
     ) -> anyhow::Result<crate::native_decode::FixedCapacityHostDecoder> {
         self.checkpoint(ModelLoadPhase::BuildGraph)?;
         let imported = self.import().context(
@@ -221,8 +220,8 @@ impl PreparedModel {
             "fixed-capacity Host growth requires a Native CPU token-only GGUF without adapters, companion inputs, or custom model configuration; retain the ordinary decoder for this source"
         );
         ensure!(
-            larger.get() <= imported.effective_context,
-            "fixed-capacity Host growth {initial} -> {larger} exceeds the prepared context ceiling {}; prepare the model with a context limit of at least {larger}, or request a smaller destination within this ceiling",
+            initial.get() <= imported.effective_context,
+            "fixed-capacity Host initial capacity {initial} exceeds the prepared context ceiling {}; prepare the model with a context limit of at least {initial}, or request a smaller capacity within this ceiling",
             imported.effective_context,
         );
         let options = imported.build_options;
@@ -231,7 +230,7 @@ impl PreparedModel {
         let decoder = crate::native_decode::FixedCapacityHostDecoder::open(
             &imported.sources,
             options,
-            (initial.get(), larger.get(), {
+            (initial, imported.effective_context, {
                 imported
                     .kv_storage
                     .uniform_scalar("fixed-capacity Host growth")?;

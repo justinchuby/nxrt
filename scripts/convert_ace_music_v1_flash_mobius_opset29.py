@@ -50,7 +50,7 @@ if __package__:
     from . import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from .onnx_projections import (
         OPSET, keep_native_state_precision, remove_identity_casts, use_gated_activations,
-        use_linear_gemm, use_optional_state_inputs,
+        use_half_attention_cache, use_linear_gemm, use_optional_state_inputs,
     )
     from .onnx_affine import AffineMatrix, lower_affine_matrices
     from .onnx_verify import prefix_commit
@@ -59,7 +59,7 @@ else:
     import ace_music_dspark, ace_music_generation, export_precision, safetensor_export
     from onnx_projections import (
         OPSET, keep_native_state_precision, remove_identity_casts, use_gated_activations,
-        use_linear_gemm, use_optional_state_inputs,
+        use_half_attention_cache, use_linear_gemm, use_optional_state_inputs,
     )
     from onnx_affine import AffineMatrix, lower_affine_matrices
     from onnx_verify import prefix_commit
@@ -228,6 +228,7 @@ def _save_model_external(model: ir.Model, path: Path, *, check: bool = True, sta
     lower_affine_matrices(model.graph)
     if state_pairs:
         keep_native_state_precision(model.graph, state_pairs)
+        use_half_attention_cache(model.graph, state_pairs)
     if verify:
         by_name = {value.name: value for value in model.graph.outputs}
         commit = prefix_commit(model.graph, [(past, by_name[name]) for past, name in state_pairs])
@@ -1231,8 +1232,13 @@ def export_lm(
 
         ace_music_dspark.export_graphs(
             out_dir, config, taps, music_ids, max_pos, tensor,
-            draft_width=draft_width,
+            draft_width=draft_width, music_only_proposals=True,
+            sample_history=ace_music_generation.REPETITION_WINDOW,
+            stop_rows=stops,
             sample=ace_music_generation.proposal_sampler(music_ids.start, music_ids.stop - music_ids.start),
+            stop_sample=ace_music_generation.proposal_sampler(
+                music_ids.start, music_ids.stop - music_ids.start + len(stops), stops=stops,
+            ) if stops else None,
         )
         ace_music_generation.write_verify_policy(out_dir, music_ids.start, seed=seed, stops=stops)
 
@@ -1298,7 +1304,7 @@ pipeline:
         source: { kind: literal }
         required: false
       package.kv_empty_seed:
-        contract: { dtype: float32, shape: [batch, 2, 0, 256], batch_layout: { kind: request_aligned, axis: 0 } }
+        contract: { dtype: float16, shape: [batch, 2, 0, 256], batch_layout: { kind: request_aligned, axis: 0 } }
         role: { kind: opaque }
         source: { kind: literal }
         required: false
@@ -1370,8 +1376,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_prelude:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           prelude_ssm:
             kind: recurrent
             layout: bnhw
@@ -1395,8 +1401,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_recurrent_block:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           recur_pass0_ssm:
             kind: recurrent
             layout: bnhw
@@ -1420,8 +1426,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_recurrent_block:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           recur_pass1_ssm:
             kind: recurrent
             layout: bnhw
@@ -1445,8 +1451,8 @@ pipeline:
             aliasing: permitted
             port_templates:
               lm_coda:
-                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
-                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float32, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_key.{layer}", output: "present_key.{layer}", role: key, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
+                - { input: "past_value.{layer}", output: "present_value.{layer}", role: value, contract: { dtype: float16, shape: [batch, 2, kv_seq, 256], batch_layout: { kind: request_aligned, axis: 0 } }, initializer: package.kv_empty_seed, recurrence: { kind: bounded, axis: 2, max: package.sequence_capacity }, layers: { kind: explicit, indices: [3, 7] } }
           coda_ssm:
             kind: recurrent
             layout: bnhw
@@ -1606,6 +1612,8 @@ def main() -> None:
                         help="Codec hops per DiT pass after the first streaming window (default 1)")
     parser.add_argument("--stream-startup-hops", type=int, default=0,
                         help="Advance one codec hop per pass this many times before grouping hops")
+    parser.add_argument("--stream-reuse-first-window", action="store_true",
+                        help="Keep the first decoder and denoiser window sizes during startup hops")
     parser.add_argument("--stream-prevent-clipping", action="store_true",
                         help="Soft-limit streaming PCM16 peaks with one gain across channels per sample frame")
     parser.add_argument("--cache-encoders", action="store_true",
@@ -1628,6 +1636,7 @@ def main() -> None:
         "--stream-chunk-frames": args.stream_chunk_frames is not None,
         "--stream-denoise-hops": args.stream_denoise_hops != 1,
         "--stream-startup-hops": args.stream_startup_hops != 0,
+        "--stream-reuse-first-window": args.stream_reuse_first_window,
     }
     if any(schedule.values()):
         if args.only and "metadata" not in args.only:
@@ -1643,6 +1652,7 @@ def main() -> None:
                 args.stream_chunk_frames,
                 args.stream_denoise_hops,
                 args.stream_startup_hops,
+                args.stream_reuse_first_window,
             )
         except (OSError, ValueError) as exc:
             parser.error(f"Cannot plan audio windows from {config}: {exc}")
@@ -1687,6 +1697,7 @@ def main() -> None:
         stream_chunk_frames=args.stream_chunk_frames,
         stream_denoise_hops=args.stream_denoise_hops,
         stream_startup_hops=args.stream_startup_hops,
+        stream_reuse_first_window=args.stream_reuse_first_window,
         stream_prevent_clipping=args.stream_prevent_clipping,
         cache_encoders=args.cache_encoders,
         group_denoising=args.group_denoising,

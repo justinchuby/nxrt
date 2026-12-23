@@ -713,6 +713,7 @@ pub(super) fn read_paged_gqa(
     scratch: &mut [f32],
 ) -> Result<()> {
     let d = cfg.head_dim;
+    let mut scores = Vec::new();
     // Attend: each query row reads its KV window straight from the pages.
     let group = cfg.group();
     for qh in 0..cfg.num_heads {
@@ -736,8 +737,7 @@ pub(super) fn read_paged_gqa(
                 q_row,
                 |s, scratch| cache.read_head_row(seq, 0, KvKind::Key, kvh, absolute(s), scratch),
                 |s, scratch| cache.read_head_row(seq, 0, KvKind::Value, kvh, absolute(s), scratch),
-                0,
-                sinks + (hi - lo),
+                0..sinks + (hi - lo),
                 cfg.scale,
                 cfg.softcap,
                 SoftmaxExp::F64Intermediate,
@@ -749,6 +749,7 @@ pub(super) fn read_paged_gqa(
                 None,
                 out_row,
                 scratch,
+                &mut scores,
             )?;
         }
     }

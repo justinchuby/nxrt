@@ -4,6 +4,12 @@ use super::*;
 // A region replaces only the requested result. Shared intermediate values
 // stay live when another consumer (or a graph output) needs them.
 pub(super) enum Region {
+    OverlapAdd(ValueId),
+    WidthUpsample(ValueId),
+    TiledConvTranspose {
+        source: ValueId,
+        tile: usize,
+    },
     Framed {
         signal: ValueId,
         indices: ValueId,
@@ -61,7 +67,10 @@ impl Region {
             Self::QueryTiles { inputs, .. } => return inputs,
             Self::Stack(values) => return values,
             Self::Framed { signal, .. } | Self::Spectrum { signal, .. } => signal,
-            Self::SpatialMax { source, .. }
+            Self::OverlapAdd(source)
+            | Self::WidthUpsample(source)
+            | Self::TiledConvTranspose { source, .. }
+            | Self::SpatialMax { source, .. }
             | Self::TransposeChannels(source)
             | Self::GroupView { source, .. }
             | Self::ProjectionSlice { source, .. }
@@ -73,10 +82,34 @@ impl Region {
             | Self::MagnitudePower(source, _) => source,
         })
     }
-    pub(super) fn detect(g: &Graph, n: &Node) -> Result<Option<Self>> {
+    pub(super) fn detect(g: &Source, n: &Node) -> Result<Option<Self>> {
         let id = input(n, 0)?;
         let prev = |v, op| producer(g, v, op);
         match n.op_type.as_str() {
+            "Slice"
+                if let Ok(conv) = prev(id, "ConvTranspose")
+                    && lower::static_convolution(g, conv)
+                    && conv.inputs().len() == 2
+                    && dims(g, input(conv, 1)?)?.len() == 3
+                    && conv
+                        .attr("strides")
+                        .and_then(|a| a.as_ints())
+                        .is_some_and(|s| matches!(s,[k] if *k>2)) =>
+            {
+                Ok(Some(Self::OverlapAdd(input(conv, 0)?)))
+            }
+            "ConvTranspose"
+                if lower::static_convolution(g, n)
+                    && n.attr("strides")
+                        .and_then(|a| a.as_ints())
+                        .is_some_and(|s| matches!(s,[1,k] if *k>2))
+                    && dims(g, input(n, 1)?)?.len() == 4 =>
+            {
+                Ok(Some(Self::WidthUpsample(id)))
+            }
+            "ConvTranspose" if let Some(tile) = vision::transpose_tile(g, n)? => {
+                Ok(Some(Self::TiledConvTranspose { source: id, tile }))
+            }
             "MatMul"
                 if let Ok(sm) = prev(id, "Softmax")
                     && let scores = input(sm, 0)?
@@ -588,6 +621,13 @@ impl Compiler<'_> {
         let g = self.g;
         let shape = dims(g, out)?;
         match r {
+            Region::OverlapAdd(_) => vision::overlap_add(g, b, producer(g, out, "Slice")?, &x),
+            Region::WidthUpsample(_) => {
+                vision::width_upsample(g, b, producer(g, out, "ConvTranspose")?, &x)
+            }
+            Region::TiledConvTranspose { tile, .. } => {
+                vision::tiled_conv_transpose(g, b, producer(g, out, "ConvTranspose")?, &x, tile)
+            }
             Region::QueryTiles { tile, .. } => Ok(lower::tiled_attention(
                 b, &x, &others[0], &others[1], false, tile,
             )?),
@@ -778,7 +818,7 @@ impl Compiler<'_> {
                 let win = floats(g, window)?;
                 let raw = constant(g, indices, DataType::Int64)?;
                 let ids: &[i64] =
-                    bytemuck::try_cast_slice(&raw.data).map_err(|_| "unaligned frame offsets")?;
+                    bytemuck::try_cast_slice(raw.data).map_err(|_| "unaligned frame offsets")?;
                 if rows != count || rows < 2 || win.len() % groups != 0 {
                     return Err("invalid framing geometry".into());
                 }

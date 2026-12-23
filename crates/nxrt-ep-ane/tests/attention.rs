@@ -140,11 +140,12 @@ fn generated_attention_blocks() -> Result<(), Box<dyn std::error::Error>> {
             for dtype in [DataType::Float32, DataType::Float16] {
                 eprintln!("{act} {shapes:?} {dtype:?}");
                 let g = block(dtype, &shapes, packed.then_some((h, kh)), causal, act);
-                let ep = AneExecutionProvider;
+                let ep = AneExecutionProvider::default();
                 let kernel = if dtype == DataType::Float32 {
                     ep.compile_fp32_with_fp16_compute(&g)?
                 } else {
-                    ep.compile_claimed_partition(&g)?.unwrap()
+                    ep.compile_claimed_partition(&g, &Default::default())?
+                        .unwrap()
                 };
                 let narrow = values
                     .each_ref()

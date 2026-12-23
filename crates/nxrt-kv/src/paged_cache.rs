@@ -1,7 +1,7 @@
 //! Paged KV cache implementation.
 
 use crate::{
-    CacheCheckpoint, Device, EvictionPolicy, KvCacheOps, KvError, SequenceId,
+    CacheCheckpoint, Device, EvictionPolicy, KvCacheOps, KvError, KvKind, SequenceId,
     page_table::{
         KvQuantConfig, KvQuantPolicy, LayerTensorConfig, PageId, PageTable, PageTensorConfig,
     },
@@ -9,8 +9,7 @@ use crate::{
 
 /// Borrowed per-layer K/V tensors for one token.
 ///
-/// `key` and `value` must each contain `num_kv_heads * head_dim` f32 values,
-/// laid out as `[num_kv_heads, head_dim]`.
+/// Each buffer has shape `[num_kv_heads, component_width]`.
 pub struct LayerKv<'a> {
     pub key: &'a [f32],
     pub value: &'a [f32],
@@ -18,18 +17,12 @@ pub struct LayerKv<'a> {
 
 /// Materialized K/V tensors for one layer over a sequence.
 ///
-/// `key` and `value` are contiguous f32 buffers with shape
-/// `[num_kv_heads, sequence_len, head_dim]` using this layer's own geometry.
-/// Different layers may declare different `num_kv_heads`/`head_dim` (e.g.
-/// Gemma-4 E2B sliding vs full layers), so the geometry is carried per layer.
+/// Each contiguous buffer has shape `[num_kv_heads, sequence_len, component_width]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterializedLayerKv {
     pub key: Vec<f32>,
     pub value: Vec<f32>,
-    /// This layer's KV head count.
-    pub num_kv_heads: usize,
-    /// This layer's head dimension.
-    pub head_dim: usize,
+    pub geometry: LayerTensorConfig,
 }
 
 /// Materialized K/V tensors for all layers over a sequence.
@@ -46,9 +39,7 @@ pub struct MaterializedKv {
     /// Number of leading attention-sink tokens in the buffer (0 if contiguous).
     pub sink_len: usize,
     pub sequence_len: usize,
-    /// Per-layer materialized K/V. Each layer carries its own
-    /// `num_kv_heads`/`head_dim`, so heterogeneous geometry (e.g. Gemma-4 E2B
-    /// sliding vs full head_dim) round-trips without a uniform assumption.
+    /// Each layer retains its head count and both component widths.
     pub layers: Vec<MaterializedLayerKv>,
 }
 
@@ -57,6 +48,155 @@ pub struct MaterializedKv {
 pub struct PagedKvCache {
     pub page_table: PageTable,
     next_seq_id: SequenceId,
+}
+
+impl LayerKv<'_> {
+    fn check(&self, geom: LayerTensorConfig) -> Result<(), KvError> {
+        if self.key.len() != geom.f32_len_per_token(KvKind::Key)
+            || self.value.len() != geom.f32_len_per_token(KvKind::Value)
+        {
+            return Err(KvError::InvalidTensorShape(
+                "layer key/value length must be num_kv_heads times the corresponding component width",
+            ));
+        }
+        Ok(())
+    }
+
+    fn write(
+        &self,
+        page: &mut crate::Page,
+        size: usize,
+        offset: usize,
+        index: usize,
+        geom: LayerTensorConfig,
+    ) -> Result<(), KvError> {
+        for (component, data, width) in [
+            (index * 2, self.key, geom.key_width),
+            (index * 2 + 1, self.value, geom.value_width),
+        ] {
+            for (head, row) in data.chunks_exact(width).enumerate() {
+                page.write_head_token(size, component, head, offset, row)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Exclusive reservation of one physical slot. A later layer can depend on
+/// an earlier attention result. No sequence length changes until finish.
+#[must_use = "finish the whole token or drop to discard the reservation"]
+pub struct TokenAppend<'a> {
+    cache: &'a mut PagedKvCache,
+    seq: SequenceId,
+    position: usize,
+    index: usize,
+    offset: usize,
+    old: Option<PageId>,
+    page: PageId,
+    written: usize,
+    finished: bool,
+}
+
+impl TokenAppend<'_> {
+    pub fn position(&self) -> usize {
+        self.position
+    }
+
+    pub fn written(&self) -> usize {
+        self.written
+    }
+
+    pub fn next_geometry(&self) -> Option<LayerTensorConfig> {
+        self.cache
+            .page_table
+            .layer_configs
+            .get(self.written)
+            .copied()
+    }
+
+    pub fn append_layer(&mut self, data: LayerKv<'_>) -> Result<(), KvError> {
+        let geom = self.next_geometry().ok_or(KvError::InvalidTensorShape(
+            "all layers already written, finish this token before appending another",
+        ))?;
+        data.check(geom)?;
+        let table = &mut self.cache.page_table;
+        let page = table
+            .pages
+            .get_mut(&self.page)
+            .ok_or(KvError::PageNotFound(self.page))?;
+        data.write(page, table.page_size, self.offset, self.written, geom)?;
+        self.written += 1;
+        Ok(())
+    }
+
+    /// Borrow only the last completed layer, including its tentative new row.
+    pub fn head_token_row(
+        &self,
+        kind: KvKind,
+        head: usize,
+        position: usize,
+    ) -> Result<Option<&[f32]>, KvError> {
+        let layer = self
+            .written
+            .checked_sub(1)
+            .ok_or(KvError::InvalidTensorShape(
+                "append a layer before reading its KV rows",
+            ))?;
+        if position != self.position {
+            return self
+                .cache
+                .head_token_row(self.seq, layer, kind, head, position);
+        }
+        let table = &self.cache.page_table;
+        if head >= table.layer_configs[layer].num_kv_heads {
+            return Err(KvError::InvalidTensorShape(
+                "KV head outside the appended layer, check the head count",
+            ));
+        }
+        let component = layer * 2 + usize::from(kind == KvKind::Value);
+        let page = table
+            .pages
+            .get(&self.page)
+            .ok_or(KvError::PageNotFound(self.page))?;
+        Ok(page.head_token_f32(table.page_size, component, head, self.offset))
+    }
+
+    pub fn finish(mut self) -> Result<(), KvError> {
+        let table = &mut self.cache.page_table;
+        if self.written != table.layer_configs.len() {
+            return Err(KvError::InvalidTensorShape(
+                "incomplete token, append every declared KV layer before finishing",
+            ));
+        }
+        let page = table
+            .pages
+            .get_mut(&self.page)
+            .ok_or(KvError::PageNotFound(self.page))?;
+        page.filled = page.filled.max(self.offset + 1);
+        table.touch(self.page);
+        table.set_sequence_len(self.seq, self.position + 1);
+        self.finished = true;
+        Ok(())
+    }
+}
+
+impl Drop for TokenAppend<'_> {
+    fn drop(&mut self) {
+        if self.finished || self.old == Some(self.page) {
+            // Writes to an unshared tail were outside the committed length.
+            return;
+        }
+        let table = &mut self.cache.page_table;
+        if let Some(old) = self.old {
+            // COW requires another live owner, protected by the cache loan.
+            let retained = table.retain(old);
+            debug_assert!(retained);
+            table.replace_page(self.seq, self.index, old);
+        } else if let Some(pages) = table.sequences.get_mut(&self.seq) {
+            pages.pop();
+        }
+        table.free(self.page);
+    }
 }
 
 impl PagedKvCache {
@@ -97,9 +237,8 @@ impl PagedKvCache {
 
     /// Create a tensor cache with **heterogeneous** per-layer KV geometry.
     ///
-    /// Each entry in `layer_configs` declares that layer's `num_kv_heads`/
-    /// `head_dim`; layers may differ (e.g. Gemma-4 E2B sliding vs full
-    /// layers). `page_size` is tokens-per-page and `dtype` the KV precision.
+    /// Each layer declares its head count and K/V widths. All layers
+    /// share the token count per page and the storage precision.
     pub fn new_with_layer_tensor_configs(
         page_size: usize,
         dtype: crate::KvDType,
@@ -151,7 +290,6 @@ impl PagedKvCache {
     /// Heterogeneous per-layer geometry with an explicit KV precision policy.
     pub fn new_with_layer_quant_config(
         page_size: usize,
-        dtype: crate::KvDType,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: KvQuantConfig,
         num_gpu_pages: usize,
@@ -160,7 +298,6 @@ impl PagedKvCache {
             page_table: PageTable::new_with_layer_quant_config(
                 page_size,
                 num_gpu_pages,
-                dtype,
                 layer_configs,
                 quant_config,
             )?,
@@ -215,6 +352,42 @@ impl PagedKvCache {
         crate::PagedIndexPlan::build(&self.page_table, requests)
     }
 
+    /// Reserve once for a sequential stack of dependent layers. A dropped
+    /// reservation releases any new page and restores a shared tail.
+    pub fn begin_token(&mut self, seq: SequenceId) -> Result<TokenAppend<'_>, KvError> {
+        if self.page_table.layer_configs.is_empty() {
+            return Err(KvError::TensorStorageNotConfigured);
+        }
+        let position = self.len(seq)?;
+        if position == usize::MAX || self.page_table.page_size == 0 {
+            return Err(KvError::InvalidTensorShape(
+                "token append requires a positive page size and room for one more position",
+            ));
+        }
+        let retained = self.buffer_index(seq, position)?;
+        let index = retained / self.page_table.page_size;
+        let offset = retained % self.page_table.page_size;
+        let old = self
+            .page_table
+            .get_sequence(seq)
+            .and_then(|pages| pages.get(index))
+            .copied();
+        let page = self.ensure_page_for_write(seq, index)?;
+        let token = TokenAppend {
+            cache: self,
+            seq,
+            position,
+            index,
+            offset,
+            old,
+            page,
+            written: 0,
+            finished: false,
+        };
+        token.cache.page_table.promote_to_hot(page)?;
+        Ok(token)
+    }
+
     /// Append one token of per-layer K/V tensors at the sequence tail.
     pub fn append_token_kv(
         &mut self,
@@ -237,13 +410,11 @@ impl PagedKvCache {
         position: usize,
         layers: &[LayerKv<'_>],
     ) -> Result<(), KvError> {
-        if self.page_table.tensor_config.is_none() {
+        if self.page_table.layer_configs.is_empty() {
             return Err(KvError::TensorStorageNotConfigured);
         }
-        // Per-layer geometry: each layer may declare its own num_kv_heads/head_dim.
-        let layer_configs = self.page_table.layer_configs.clone();
         let page_size = self.page_table.page_size;
-        self.validate_layers(&layer_configs, layers)?;
+        self.validate_layers(layers)?;
 
         let len = self.len(seq)?;
         let start = self.retained_start(seq)?;
@@ -274,28 +445,13 @@ impl PagedKvCache {
                 .get_mut(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             for (layer_idx, layer) in layers.iter().enumerate() {
-                let geom = layer_configs[layer_idx];
-                for head in 0..geom.num_kv_heads {
-                    let src = head * geom.head_dim;
-                    let key = &layer.key[src..src + geom.head_dim];
-                    let value = &layer.value[src..src + geom.head_dim];
-                    page.write_head_token(
-                        page_size,
-                        geom.head_dim,
-                        layer_idx * 2,
-                        head,
-                        token_offset,
-                        key,
-                    )?;
-                    page.write_head_token(
-                        page_size,
-                        geom.head_dim,
-                        layer_idx * 2 + 1,
-                        head,
-                        token_offset,
-                        value,
-                    )?;
-                }
+                layer.write(
+                    page,
+                    page_size,
+                    token_offset,
+                    layer_idx,
+                    self.page_table.layer_configs[layer_idx],
+                )?;
             }
             page.filled = page.filled.max(token_offset + 1);
         }
@@ -332,7 +488,7 @@ impl PagedKvCache {
         seq: SequenceId,
         end: usize,
     ) -> Result<MaterializedKv, KvError> {
-        if self.page_table.tensor_config.is_none() {
+        if self.page_table.layer_configs.is_empty() {
             return Err(KvError::TensorStorageNotConfigured);
         }
         let layer_configs = &self.page_table.layer_configs;
@@ -373,14 +529,10 @@ impl PagedKvCache {
             .ok_or(KvError::SequenceNotFound(seq))?;
         let mut layers = layer_configs
             .iter()
-            .map(|geom| {
-                let per_layer_len = geom.num_kv_heads * len * geom.head_dim;
-                MaterializedLayerKv {
-                    key: vec![0.0; per_layer_len],
-                    value: vec![0.0; per_layer_len],
-                    num_kv_heads: geom.num_kv_heads,
-                    head_dim: geom.head_dim,
-                }
+            .map(|&geometry| MaterializedLayerKv {
+                key: vec![0.0; len * geometry.f32_len_per_token(KvKind::Key)],
+                value: vec![0.0; len * geometry.f32_len_per_token(KvKind::Value)],
+                geometry,
             })
             .collect::<Vec<_>>();
 
@@ -394,26 +546,17 @@ impl PagedKvCache {
                 .get(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             for (layer_idx, layer_out) in layers.iter_mut().enumerate() {
-                let head_dim = layer_out.head_dim;
-                for head in 0..layer_out.num_kv_heads {
-                    for dim in 0..head_dim {
-                        let dst = (head * len + token_pos) * head_dim + dim;
-                        layer_out.key[dst] = page.value_at_slot(
-                            page_size,
-                            head_dim,
-                            layer_idx * 2,
-                            head,
-                            token_offset,
-                            dim,
-                        )?;
-                        layer_out.value[dst] = page.value_at_slot(
-                            page_size,
-                            head_dim,
-                            layer_idx * 2 + 1,
-                            head,
-                            token_offset,
-                            dim,
-                        )?;
+                let geom = layer_out.geometry;
+                for (component, data, width) in [
+                    (layer_idx * 2, &mut layer_out.key, geom.key_width),
+                    (layer_idx * 2 + 1, &mut layer_out.value, geom.value_width),
+                ] {
+                    for head in 0..geom.num_kv_heads {
+                        let start = (head * len + token_pos) * width;
+                        for (dim, dst) in data[start..start + width].iter_mut().enumerate() {
+                            *dst =
+                                page.value_at_slot(page_size, component, head, token_offset, dim)?;
+                        }
                     }
                 }
             }
@@ -692,21 +835,14 @@ impl PagedKvCache {
     pub fn sequence_hot_pages(&self, seq: SequenceId) -> usize {
         self.page_table.sequence_hot_pages(seq)
     }
-    fn validate_layers(
-        &self,
-        layer_configs: &[LayerTensorConfig],
-        layers: &[LayerKv<'_>],
-    ) -> Result<(), KvError> {
+
+    fn validate_layers(&self, layers: &[LayerKv<'_>]) -> Result<(), KvError> {
+        let layer_configs = &self.page_table.layer_configs;
         if layers.len() != layer_configs.len() {
             return Err(KvError::InvalidTensorShape("wrong number of layers"));
         }
         for (layer, geom) in layers.iter().zip(layer_configs) {
-            let expected = geom.f32_len_per_token();
-            if layer.key.len() != expected || layer.value.len() != expected {
-                return Err(KvError::InvalidTensorShape(
-                    "layer key/value length must be num_kv_heads * head_dim",
-                ));
-            }
+            layer.check(*geom)?;
         }
         Ok(())
     }
@@ -719,8 +855,7 @@ impl PagedKvCache {
         let current_pages = self
             .page_table
             .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?
-            .to_vec();
+            .ok_or(KvError::SequenceNotFound(seq))?;
 
         if let Some(&page_id) = current_pages.get(page_index) {
             let is_shared = self
@@ -735,46 +870,7 @@ impl PagedKvCache {
                 return Ok(page_id);
             }
 
-            let mut checkpoint = self
-                .page_table
-                .allocation_checkpoint(page_id, Device::Gpu(0))?;
-            let new_page_id =
-                self.page_table
-                    .allocate(Device::Gpu(0))
-                    .ok_or_else(|| KvError::OutOfMemory {
-                        needed: 1,
-                        available: self.page_table.free_count(Device::Gpu(0)),
-                    })?;
-            let old_storage = {
-                let old = self
-                    .page_table
-                    .pages
-                    .get(&page_id)
-                    .ok_or(KvError::PageNotFound(page_id))?;
-                (old.clone_physical_store(), old.filled)
-            };
-            let copy_result = {
-                let new_page = self
-                    .page_table
-                    .pages
-                    .get_mut(&new_page_id)
-                    .ok_or(KvError::PageNotFound(new_page_id))?;
-                let result = new_page.copy_physical_store_from(old_storage.0.as_ref());
-                if result.is_ok() {
-                    new_page.filled = old_storage.1;
-                }
-                result
-            };
-            if let Err(copy_error) = copy_result {
-                self.page_table
-                    .rollback_allocation(&mut checkpoint, new_page_id)?;
-                return Err(copy_error);
-            }
-            if let Err(commit_error) = self.page_table.commit_allocation(&mut checkpoint) {
-                self.page_table
-                    .rollback_allocation(&mut checkpoint, new_page_id)?;
-                return Err(commit_error);
-            }
+            let new_page_id = self.page_table.copy_for_write(page_id, Device::Gpu(0))?;
             self.page_table.replace_page(seq, page_index, new_page_id);
             self.page_table.free(page_id);
             return Ok(new_page_id);
@@ -918,7 +1014,7 @@ impl PagedKvCache {
         position: usize,
         scratch: Option<&mut [f32]>,
     ) -> Result<Option<&[f32]>, KvError> {
-        if self.page_table.tensor_config.is_none() {
+        if self.page_table.layer_configs.is_empty() {
             return Err(KvError::TensorStorageNotConfigured);
         }
         let len = self.len(seq)?;
@@ -959,24 +1055,21 @@ impl PagedKvCache {
             .get(&page_id)
             .ok_or(KvError::PageNotFound(page_id))?;
         let component = layer_idx * 2 + if kind == crate::KvKind::Key { 0 } else { 1 };
-        if head >= geom.num_kv_heads || scratch.as_ref().is_some_and(|v| v.len() != geom.head_dim) {
+        if head >= geom.num_kv_heads
+            || scratch
+                .as_ref()
+                .is_some_and(|v| v.len() != geom.width(kind))
+        {
             return Err(KvError::InvalidTensorShape(
                 "KV head or scratch width mismatch",
             ));
         }
-        let row = page.head_token_f32(page_size, geom.head_dim, component, head, token_offset);
+        let row = page.head_token_f32(page_size, component, head, token_offset);
         if row.is_none()
             && let Some(dst) = scratch
         {
             for (dim, value) in dst.iter_mut().enumerate() {
-                *value = page.value_at_slot(
-                    page_size,
-                    geom.head_dim,
-                    component,
-                    head,
-                    token_offset,
-                    dim,
-                )?;
+                *value = page.value_at_slot(page_size, component, head, token_offset, dim)?;
             }
         }
         Ok(row)
@@ -984,6 +1077,14 @@ impl PagedKvCache {
 
     /// Validate that `seq` can rewind to `position` without mutating page state.
     pub fn validate_rewind_to(&self, seq: SequenceId, position: usize) -> Result<(), KvError> {
+        self.rewind_prefix(seq, position).map(|_| ())
+    }
+
+    fn rewind_prefix(
+        &self,
+        seq: SequenceId,
+        position: usize,
+    ) -> Result<(&[PageId], usize), KvError> {
         let retained_start = self.retained_start(seq)?;
         let sink = self.sink_len(seq)?;
         let length = self.len(seq)?;
@@ -996,15 +1097,43 @@ impl PagedKvCache {
         if position > length {
             return Err(KvError::InvalidPosition { position, length });
         }
-        self.page_table
+        self.prefix_pages(seq, position)
+    }
+
+    // The caller has already checked that the cut is outside any evicted gap.
+    fn prefix_pages(
+        &self,
+        seq: SequenceId,
+        position: usize,
+    ) -> Result<(&[PageId], usize), KvError> {
+        let page_size = self.page_table.page_size;
+        if page_size == 0 {
+            return Err(KvError::InvalidTensorShape("KV page size must be positive"));
+        }
+        let retained = self.buffer_index(seq, position)?;
+        let ids = self
+            .page_table
             .get_sequence(seq)
             .ok_or(KvError::SequenceNotFound(seq))?;
-        Ok(())
+        let prefix = ids
+            .get(..retained.div_ceil(page_size))
+            .ok_or(KvError::InvalidTensorShape(
+                "KV page list is too short for this cut, restore the complete prefix before retrying",
+            ))?;
+        Ok((prefix, retained))
     }
 
     /// Validate that a semantic fork can reference the exact retained prefix
     /// without creating a child sequence or changing page reference counts.
     pub fn validate_fork(&self, source: SequenceId, position: usize) -> Result<(), KvError> {
+        self.fork_prefix(source, position).map(|_| ())
+    }
+
+    fn fork_prefix(
+        &self,
+        source: SequenceId,
+        position: usize,
+    ) -> Result<(&[PageId], usize), KvError> {
         let retained_start = self.retained_start(source)?;
         let length = self.len(source)?;
         if position < retained_start {
@@ -1016,38 +1145,35 @@ impl PagedKvCache {
         if position > length {
             return Err(KvError::InvalidPosition { position, length });
         }
-        self.page_table
-            .get_sequence(source)
-            .ok_or(KvError::SequenceNotFound(source))?;
-        Ok(())
+        self.prefix_pages(source, position)
     }
 }
 
 impl KvCacheOps for PagedKvCache {
     fn rewind_to(&mut self, seq: SequenceId, position: usize) -> Result<(), KvError> {
-        self.validate_rewind_to(seq, position)?;
+        let (prefix, retained_position) = self.rewind_prefix(seq, position)?;
+        let pages_needed = prefix.len();
         let sink = self.sink_len(seq)?;
-
         let page_size = self.page_table.page_size;
-        let retained_position = self.buffer_index(seq, position)?;
-        let pages_needed = retained_position.div_ceil(page_size);
 
-        let current_pages = self
+        let pages = self
             .page_table
-            .get_sequence(seq)
-            .ok_or(KvError::SequenceNotFound(seq))?
-            .to_vec();
-        for &page_id in current_pages.iter().skip(pages_needed) {
+            .sequences
+            .get_mut(&seq)
+            .ok_or(KvError::SequenceNotFound(seq))?;
+        // Only copy the discarded IDs. A short rewind can retain thousands
+        // of shared pages and often stays within the current tail.
+        let removed = pages.split_off(pages_needed);
+        for page_id in removed {
             self.page_table.free(page_id);
-        }
-
-        if let Some(seq_pages) = self.page_table.sequences.get_mut(&seq) {
-            seq_pages.truncate(pages_needed);
         }
         if retained_position > 0 {
             let last_offset = (retained_position - 1) % page_size + 1;
             if let Some(&last_page_id) = self.page_table.sequences.get(&seq).and_then(|p| p.last())
                 && let Some(page) = self.page_table.pages.get_mut(&last_page_id)
+                // A shorter logical view cannot invalidate initialized rows
+                // that a sibling may still export to a device replica.
+                && page.ref_count == 1
             {
                 page.filled = last_offset;
             }
@@ -1066,28 +1192,24 @@ impl KvCacheOps for PagedKvCache {
     }
 
     fn fork(&mut self, source: SequenceId, position: usize) -> Result<SequenceId, KvError> {
-        self.validate_fork(source, position)?;
-
+        let (prefix, retained) = self.fork_prefix(source, position)?;
         let retained_start = self.retained_start(source)?;
         let page_size = self.page_table.page_size;
         let sink = self.sink_len(source)?;
-        let pages_needed = self.buffer_index(source, position)?.div_ceil(page_size);
-        let source_pages = self
-            .page_table
-            .get_sequence(source)
-            .ok_or(KvError::SequenceNotFound(source))?
-            .iter()
-            .copied()
-            .take(pages_needed)
-            .collect::<Vec<_>>();
+        // Move the ID vector into the child. Leave room for the next slot at
+        // a full page boundary so the first append need not copy it again.
+        let mut child_pages = Vec::with_capacity(
+            prefix.len() + usize::from(retained != 0 && retained.is_multiple_of(page_size)),
+        );
+        child_pages.extend_from_slice(prefix);
 
         let new_seq = self.create_sequence();
         self.page_table.set_sequence_start(new_seq, retained_start);
         self.page_table.set_sequence_sink_len(new_seq, sink);
-        for page_id in &source_pages {
+        for page_id in &child_pages {
             self.page_table.retain(*page_id);
-            self.page_table.push_page(new_seq, *page_id);
         }
+        self.page_table.sequences.insert(new_seq, child_pages);
         self.page_table.set_sequence_len(new_seq, position);
 
         Ok(new_seq)
@@ -1187,12 +1309,13 @@ mod tests {
 
     #[derive(Debug)]
     struct ToggleCopyFactory {
+        max_padding: u64,
         fail_copy: Arc<AtomicBool>,
     }
 
     impl KvPageStoreFactory for ToggleCopyFactory {
         fn allocation_bytes(&self, _residency: Device, layout: PageStoreLayout) -> u64 {
-            layout.host_allocated_bytes()
+            layout.host_allocated_bytes() + self.max_padding
         }
 
         fn create(
@@ -1201,6 +1324,7 @@ mod tests {
             layout: PageStoreLayout,
         ) -> Result<Box<dyn KvPageStore>, KvError> {
             Ok(Box::new(ToggleCopyStore {
+                padding: vec![0; if residency == Device::Cpu { 64 } else { 0 }],
                 residency,
                 data: vec![0.0; layout.f32_len],
                 quantized_data: vec![0; layout.int8_len],
@@ -1214,6 +1338,7 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct ToggleCopyStore {
+        padding: Vec<u8>,
         residency: Device,
         data: Vec<f32>,
         quantized_data: Vec<i8>,
@@ -1229,7 +1354,8 @@ mod tests {
         }
 
         fn allocated_bytes(&self) -> u64 {
-            (self.data.len() * std::mem::size_of::<f32>()
+            (self.padding.len()
+                + self.data.len() * std::mem::size_of::<f32>()
                 + self.quantized_data.len()
                 + self.f16_data.len() * std::mem::size_of::<half::f16>()
                 + self.fp8_data.len()
@@ -1276,7 +1402,7 @@ mod tests {
                 });
             }
             target.copy_from_host(self.host_view().unwrap())?;
-            Ok(self.allocated_bytes())
+            Ok(self.allocated_bytes() - self.padding.len() as u64)
         }
 
         fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
@@ -1403,13 +1529,14 @@ mod tests {
                 self.ledger.used(nxrt_memory_api::Tier::Host),
                 Ordering::Relaxed,
             );
+            // Simulate a backend that reports failure after writing the bytes.
+            target.copy_from_host(self.host_view().unwrap())?;
             if self.fail_copy.load(Ordering::Relaxed) {
                 return Err(KvError::PageStoreCopyUnsupported {
                     from: self.residency,
                     to: target.residency(),
                 });
             }
-            target.copy_from_host(self.host_view().unwrap())?;
             Ok(self.allocated_bytes())
         }
 
@@ -1521,11 +1648,13 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(layer, geom)| {
-                let per_layer = geom.f32_len_per_token();
+                let per_layer = geom.f32_len_per_token(KvKind::Key);
                 let key = (0..per_layer)
                     .map(|i| (token * 1000 + layer * 100 + i) as f32)
                     .collect::<Vec<f32>>();
-                let value = key.iter().map(|k| k + 500.0).collect();
+                let value = (0..geom.f32_len_per_token(KvKind::Value))
+                    .map(|i| (token * 1000 + layer * 100 + i) as f32 + 500.)
+                    .collect();
                 (key, value)
             })
             .collect()
@@ -1540,19 +1669,209 @@ mod tests {
         want_value: bool,
     ) -> Vec<f32> {
         let geom = configs[layer];
+        let width = geom.width(if want_value {
+            KvKind::Value
+        } else {
+            KvKind::Key
+        });
         let num_tokens = tokens.len();
-        let mut out = vec![0.0; geom.num_kv_heads * num_tokens * geom.head_dim];
+        let mut out = vec![0.0; geom.num_kv_heads * num_tokens * width];
         for (t, token) in tokens.iter().enumerate() {
             let (key, value) = &token[layer];
             let src = if want_value { value } else { key };
             for head in 0..geom.num_kv_heads {
-                for dim in 0..geom.head_dim {
-                    let dst = (head * num_tokens + t) * geom.head_dim + dim;
-                    out[dst] = src[head * geom.head_dim + dim];
+                for dim in 0..width {
+                    let dst = (head * num_tokens + t) * width + dim;
+                    out[dst] = src[head * width + dim];
                 }
             }
         }
         out
+    }
+
+    fn asymmetric_layers() -> Vec<LayerTensorConfig> {
+        vec![
+            LayerTensorConfig::with_widths(2, 3, 5),
+            LayerTensorConfig::with_widths(3, 4, 2),
+        ]
+    }
+
+    #[test]
+    fn dependent_layers_reserve_one_slot_and_abort_without_detaching_the_prefix() {
+        let configs = asymmetric_layers();
+        let mut cache =
+            PagedKvCache::new_with_layer_tensor_configs(2, KvDType::F32, configs.clone(), 3);
+        let parent = cache.create_sequence();
+        let first = hetero_token(&configs, 0);
+        let next = hetero_token(&configs, 1);
+        let last = hetero_token(&configs, 2);
+        cache
+            .append_token_kv(parent, &borrowed_layers(&first))
+            .unwrap();
+        let child = cache.fork(parent, 1).unwrap();
+        let original = cache.materialize_sequence(parent).unwrap();
+        let pages = cache.page_table.get_sequence(parent).unwrap().to_vec();
+        let mut token = cache.begin_token(child).unwrap();
+        assert_eq!(token.position(), 1);
+        assert!(token.head_token_row(KvKind::Key, 0, 0).is_err());
+        token
+            .append_layer(borrowed_layers(&next).remove(0))
+            .unwrap();
+        assert_eq!(
+            token.head_token_row(KvKind::Value, 1, 1).unwrap().unwrap(),
+            &next[0].1[5..]
+        );
+        assert!(token.head_token_row(KvKind::Key, 2, 1).is_err());
+        assert!(token.head_token_row(KvKind::Key, 0, 2).is_err());
+        assert!(
+            token
+                .append_layer(borrowed_layers(&next).remove(0))
+                .is_err()
+        );
+        assert!(token.finish().is_err());
+        assert_eq!(cache.page_table.get_sequence(child).unwrap(), pages);
+        assert_eq!(cache.page_table.live_page_counts(), (1, 1));
+        assert_eq!(cache.materialize_sequence(child).unwrap(), original);
+
+        let mut token = cache.begin_token(child).unwrap();
+        for (index, data) in borrowed_layers(&last).into_iter().enumerate() {
+            assert_eq!(token.next_geometry(), Some(configs[index]));
+            token.append_layer(data).unwrap();
+            let width = configs[index].key_width;
+            assert_eq!(
+                token.head_token_row(KvKind::Key, 0, 0).unwrap().unwrap(),
+                &first[index].0[..width]
+            );
+            assert_eq!(
+                token.head_token_row(KvKind::Key, 0, 1).unwrap().unwrap(),
+                &last[index].0[..width]
+            );
+        }
+        assert_eq!(token.next_geometry(), None);
+        token.finish().unwrap();
+        assert_eq!(cache.len(child).unwrap(), 2);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+        assert_eq!(cache.materialize_sequence(parent).unwrap(), original);
+        let expected = cache.materialize_sequence(child).unwrap();
+        let mut token = cache.begin_token(child).unwrap();
+        token
+            .append_layer(borrowed_layers(&next).remove(0))
+            .unwrap();
+        drop(token);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+        assert_eq!(cache.materialize_sequence(child).unwrap(), expected);
+        cache
+            .append_token_kv(parent, &borrowed_layers(&last))
+            .unwrap();
+        assert_eq!(cache.materialize_sequence(parent).unwrap(), expected);
+    }
+
+    #[test]
+    fn asymmetric_pages_isolate_tail_append_overwrite_and_rewind() {
+        let configs = asymmetric_layers();
+        let mut cache =
+            PagedKvCache::new_with_layer_tensor_configs(2, KvDType::F32, configs.clone(), 6);
+        assert_eq!(
+            cache.page_table.pool_bytes(),
+            2 * 6 * 4 * (2 * (3 + 5) + 3 * (4 + 2))
+        );
+        let seq = cache.create_sequence();
+        let tokens = (0..5)
+            .map(|t| hetero_token(&configs, t))
+            .collect::<Vec<_>>();
+        for token in &tokens[..3] {
+            cache.append_token_kv(seq, &borrowed_layers(token)).unwrap();
+        }
+        let child = cache.fork(seq, 3).unwrap();
+        let live = cache.page_table.live_page_counts();
+        let mut swapped = borrowed_layers(&tokens[3]);
+        swapped[1] = LayerKv {
+            key: &tokens[3][1].1,
+            value: &tokens[3][1].0,
+        };
+        assert!(matches!(
+            cache.write_token_kv(child, 0, &swapped),
+            Err(KvError::InvalidTensorShape(_))
+        ));
+        assert_eq!(cache.page_table.live_page_counts(), live);
+        cache
+            .append_token_kv(child, &borrowed_layers(&tokens[3]))
+            .unwrap();
+        cache
+            .write_token_kv(child, 0, &borrowed_layers(&tokens[3]))
+            .unwrap();
+        cache.rewind_to(child, 3).unwrap();
+        cache
+            .append_token_kv(child, &borrowed_layers(&tokens[4]))
+            .unwrap();
+        for (id, indices) in [(seq, vec![0, 1, 2]), (child, vec![3, 1, 2, 4])] {
+            let expected = indices
+                .into_iter()
+                .map(|i: usize| tokens[i].clone())
+                .collect::<Vec<_>>();
+            let dense = cache.materialize_sequence(id).unwrap();
+            for (i, geom) in configs.iter().enumerate() {
+                assert_eq!(&dense.layers[i].geometry, geom);
+                assert_eq!(
+                    dense.layers[i].key,
+                    expected_head_major(&configs, &expected, i, false)
+                );
+                assert_eq!(
+                    dense.layers[i].value,
+                    expected_head_major(&configs, &expected, i, true)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn asymmetric_mixed_precision_rows_use_their_own_strides_and_scales() {
+        let configs = asymmetric_layers();
+        let quant = crate::KvQuantConfig::paired(KvDType::F16, KvDType::Int8, configs.len());
+        // Each head has FP16 keys, int8 values and one FP32 value scale per token.
+        let bytes = 2 * 4 * (2 * (3 * 2 + 5 + 4) + 3 * (4 * 2 + 2 + 4));
+        assert_eq!(
+            crate::PageTable::planned_pool_bytes(2, 4, &configs, Some(&quant)),
+            bytes
+        );
+        let mut cache =
+            PagedKvCache::new_with_layer_quant_config(2, configs.clone(), quant, 4).unwrap();
+        assert_eq!(cache.page_table.pool_bytes(), bytes);
+        let seq = cache.create_sequence();
+        for t in [0, 1, 0] {
+            cache
+                .append_token_kv(seq, &borrowed_layers(&hetero_token(&configs, t)))
+                .unwrap();
+        }
+        assert!(matches!(
+            cache.read_head_row(seq, 0, KvKind::Value, 0, 0, &mut [0.; 3]),
+            Err(KvError::InvalidTensorShape(_))
+        ));
+        let dense = cache.materialize_sequence(seq).unwrap();
+        for (pos, t) in [0, 1, 0].into_iter().enumerate() {
+            let token = hetero_token(&configs, t);
+            for (i, geom) in configs.iter().enumerate() {
+                let layer = &dense.layers[i];
+                for (kind, input, output, tolerance) in [
+                    (KvKind::Key, &token[i].0, &layer.key, 0.),
+                    (KvKind::Value, &token[i].1, &layer.value, 7.),
+                ] {
+                    let width = geom.width(kind);
+                    let mut row = vec![0.; width];
+                    for (head, expected) in input.chunks_exact(width).enumerate() {
+                        assert!(
+                            cache
+                                .read_head_row(seq, i, kind, head, pos, &mut row)
+                                .unwrap()
+                                .is_none()
+                        );
+                        assert_close(&row, expected, tolerance);
+                        let offset = (head * 3 + pos) * width;
+                        assert_eq!(row, output[offset..offset + width]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1571,10 +1890,14 @@ mod tests {
         assert_eq!(materialized.layers.len(), 2);
 
         // Per-layer geometry is carried on each layer, not uniformly.
-        assert_eq!(materialized.layers[0].num_kv_heads, 2);
-        assert_eq!(materialized.layers[0].head_dim, 8);
-        assert_eq!(materialized.layers[1].num_kv_heads, 3);
-        assert_eq!(materialized.layers[1].head_dim, 16);
+        assert_eq!(
+            materialized.layers[0].geometry,
+            LayerTensorConfig::new(2, 8)
+        );
+        assert_eq!(
+            materialized.layers[1].geometry,
+            LayerTensorConfig::new(3, 16)
+        );
 
         // Per-layer byte correctness: buffer lengths follow each layer's own
         // geometry (num_kv_heads * seq_len * head_dim), not a uniform value.
@@ -1605,11 +1928,10 @@ mod tests {
         assert_eq!(materialized.sequence_len, 3);
         for layer in 0..configs.len() {
             let geom = configs[layer];
-            assert_eq!(materialized.layers[layer].num_kv_heads, geom.num_kv_heads);
-            assert_eq!(materialized.layers[layer].head_dim, geom.head_dim);
+            assert_eq!(materialized.layers[layer].geometry, geom);
             assert_eq!(
                 materialized.layers[layer].key.len(),
-                geom.num_kv_heads * 3 * geom.head_dim
+                geom.num_kv_heads * 3 * geom.key_width
             );
             assert_eq!(
                 materialized.layers[layer].key,
@@ -1627,7 +1949,6 @@ mod tests {
         let configs = heterogeneous_layer_configs();
         let mut cache = PagedKvCache::new_with_layer_quant_config(
             2,
-            KvDType::Fp8E4M3Fn,
             configs.clone(),
             crate::KvQuantConfig::homogeneous(KvDType::Fp8E4M3Fn, configs.len()),
             8,
@@ -2019,6 +2340,67 @@ mod tests {
     }
 
     #[test]
+    fn rewind_preserves_initialized_rows_until_the_tail_is_exclusive() {
+        let mut cache = PagedKvCache::new(4, 2);
+        let owner = cache.create_sequence();
+        cache.append(owner, 7).unwrap();
+        let tail = cache.page_table.get_sequence(owner).unwrap()[1];
+        let child = cache.fork(owner, 7).unwrap();
+        cache.rewind_to(child, 6).unwrap();
+        assert_eq!(cache.len(child).unwrap(), 6);
+        assert_eq!(cache.len(owner).unwrap(), 7);
+        assert_eq!(cache.page_table.pages[&tail].filled, 3);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 2));
+
+        cache.remove(owner).unwrap();
+        cache.rewind_to(child, 5).unwrap();
+        assert_eq!(cache.page_table.pages[&tail].filled, 1);
+        cache.append(child, 1).unwrap();
+        assert_eq!(cache.page_table.pages[&tail].filled, 2);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+    }
+
+    #[test]
+    fn zero_page_size_rejects_even_an_empty_cut_without_dividing_by_zero() {
+        let mut cache = PagedKvCache::new(0, 0);
+        let seq = cache.create_sequence();
+        assert!(
+            cache
+                .fork(seq, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("page size must be positive")
+        );
+        assert!(cache.rewind_to(seq, 0).is_err());
+    }
+
+    #[test]
+    fn incomplete_prefix_is_rejected_before_a_fork_or_rewind() {
+        let mut cache = PagedKvCache::new(4, 2);
+        let seq = cache.create_sequence();
+        cache.append(seq, 6).unwrap();
+        let tail = cache
+            .page_table
+            .sequences
+            .get_mut(&seq)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let next = cache.next_seq_id;
+        let error = cache.validate_fork(seq, 5).unwrap_err();
+        assert!(error.to_string().contains("restore the complete prefix"));
+        assert!(cache.fork(seq, 5).is_err());
+        assert!(cache.validate_rewind_to(seq, 5).is_err());
+        assert!(cache.rewind_to(seq, 5).is_err());
+        assert_eq!(cache.next_seq_id, next);
+        assert_eq!(cache.page_table.live_page_counts(), (2, 0));
+        assert_eq!(cache.len(seq).unwrap(), 6);
+        cache.page_table.push_page(seq, tail);
+        cache.validate_fork(seq, 5).unwrap();
+        cache.validate_rewind_to(seq, 5).unwrap();
+    }
+
+    #[test]
     fn append_after_fork_copies_shared_partial_page() {
         let mut cache = PagedKvCache::new(4, 4);
         let seq = cache.create_sequence();
@@ -2036,15 +2418,115 @@ mod tests {
         assert_eq!(cache.len(forked).unwrap(), 3);
     }
 
+    fn padded_cache(
+        pages: usize,
+        budget: u64,
+    ) -> (PagedKvCache, Arc<nxrt_memory_governor::LeaseLedger>) {
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+
+        let ledger = LeaseLedger::new(0, budget, 0);
+        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let cache = PagedKvCache::new_leased(
+            2,
+            KvDType::F32,
+            vec![LayerTensorConfig::new(1, 4)],
+            pages,
+            &governor,
+            Tier::Host,
+            HolderId::new(110),
+        )
+        .unwrap();
+        (cache, ledger)
+    }
+
+    #[test]
+    fn padded_batch_one_byte_short_releases_staging_and_keeps_both_sources() {
+        use nxrt_memory_api::Tier;
+        let (mut cache, ledger) = padded_cache(2, 128 + 2 * 128 - 1);
+        let source = cache.create_sequence();
+        for _ in 0..4 {
+            cache
+                .append_token_kv(source, &borrowed_layers(&small_layers([1., 2., 3., 4.])))
+                .unwrap();
+        }
+        let table = &mut cache.page_table;
+        let meter = Arc::new(crate::KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        table.set_migration_factory(Arc::new(ToggleCopyFactory {
+            max_padding: 64,
+            fail_copy: Arc::new(AtomicBool::new(false)),
+        }));
+        assert!(matches!(
+            table.evict_sequence_to_cold(source),
+            Err(KvError::MigrationPressure(_))
+        ));
+        assert_eq!(table.sequence_hot_pages(source), 2);
+        assert_eq!(meter.page_traffic().migration_pages, 1);
+        assert_eq!(meter.page_traffic().peak_store_bytes, 256);
+        assert_eq!(meter.page_traffic().store_bytes, 128);
+        assert_eq!(table.leased_bytes(), Some(128));
+        assert_eq!(ledger.used(Tier::Host), 128);
+        table.set_migration_factory(Arc::new(crate::HostPageStoreFactory));
+        assert_eq!(table.evict_sequence_to_cold(source).unwrap(), 2);
+        assert_eq!(ledger.used(Tier::Host), 128);
+    }
+
+    #[test]
+    fn padded_migrations_keep_exact_grants_for_the_installed_backing() {
+        use nxrt_memory_api::Tier;
+        // Two 64-byte hot stores. CPU adds 64 bytes of padding per store.
+        let (mut cache, ledger) = padded_cache(2, 512);
+        let source = cache.create_sequence();
+        for _ in 0..4 {
+            cache
+                .append_token_kv(source, &borrowed_layers(&small_layers([1., 2., 3., 4.])))
+                .unwrap();
+        }
+        let table = &mut cache.page_table;
+        let id = table.get_sequence(source).unwrap()[0];
+        let meter = Arc::new(crate::KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let factory = |max_padding| {
+            Arc::new(ToggleCopyFactory {
+                max_padding,
+                fail_copy: Arc::new(AtomicBool::new(false)),
+            })
+        };
+        // A conservative estimate must release the unused allowance.
+        table.set_migration_factory(factory(80));
+        assert_eq!(
+            table.migrate_page(id, Device::Cpu).unwrap().bytes_copied,
+            64
+        );
+        assert_eq!(table.pool_bytes(), 192);
+        assert_eq!(table.leased_bytes(), Some(192));
+        assert_eq!(ledger.used(Tier::Host), 192);
+        table.migrate_page(id, Device::Gpu(0)).unwrap();
+        assert_eq!(ledger.used(Tier::Host), 128);
+        for _ in 0..3 {
+            assert_eq!(table.evict_sequence_to_cold(source).unwrap(), 2);
+            assert_eq!(ledger.used(Tier::Host), 256);
+            assert_eq!(table.leased_bytes(), Some(table.pool_bytes()));
+            assert_eq!(table.restore_sequence_to_hot(source).unwrap(), 2);
+            assert_eq!(table.leased_bytes(), Some(128));
+            assert_eq!(ledger.used(Tier::Host), 128);
+        }
+        table.set_migration_factory(factory(63));
+        let before = meter.page_traffic();
+        let err = table.migrate_page(id, Device::Cpu).unwrap_err();
+        assert!(err.to_string().contains("allocation_bytes"), "{err}");
+        assert_eq!(meter.page_traffic().migration_pages, before.migration_pages);
+        assert_eq!(table.sequence_hot_pages(source), 2);
+        assert_eq!(ledger.used(Tier::Host), 128);
+        drop(cache);
+        assert_eq!(ledger.used(Tier::Host), 0);
+    }
+
     #[test]
     fn failed_cow_copy_rolls_back_allocation_without_capacity_loss() {
-        let mut cache = PagedKvCache::new_with_tensor_config(
-            PageTensorConfig {
-                page_size: 2,
-                ..small_config(KvDType::F32)
-            },
-            3,
-        );
+        use nxrt_memory_api::Tier;
+        let (mut cache, ledger) = padded_cache(3, 512);
         let source = cache.create_sequence();
         cache
             .append_token_kv(
@@ -2058,6 +2540,7 @@ mod tests {
         cache
             .page_table
             .set_migration_factory(Arc::new(ToggleCopyFactory {
+                max_padding: 64,
                 fail_copy: Arc::clone(&fail_copy),
             }));
         cache
@@ -2085,7 +2568,10 @@ mod tests {
             .iter()
             .map(|(page_id, page)| (*page_id, page.residency()))
             .collect::<std::collections::HashMap<_, _>>();
-        for _ in 0..4 {
+        let meter = Arc::new(crate::KvTelemetry::default());
+        cache.page_table.attach_telemetry(meter.clone());
+        let bytes = cache.page_table.pool_bytes() / 3;
+        for attempt in 1..=4 {
             assert!(
                 cache
                     .append_token_kv(
@@ -2109,6 +2595,17 @@ mod tests {
                 residency_before
             );
             assert_eq!(cache.len(forked).unwrap(), 1);
+            // Restoring metadata cannot undo an already copied eviction.
+            let traffic = meter.page_traffic();
+            assert_eq!(traffic.cow_pages, 0);
+            assert_eq!(traffic.cow_bytes, 0);
+            assert_eq!(traffic.migration_pages, attempt);
+            assert_eq!(traffic.migration_bytes, attempt * bytes);
+            assert_eq!(traffic.snapshot_pages, attempt);
+            assert_eq!(traffic.snapshot_bytes, attempt * bytes);
+            assert_eq!(traffic.store_bytes, cache.page_table.pool_bytes());
+            assert_eq!(traffic.peak_store_bytes, 5 * bytes + 64);
+            assert_eq!(ledger.used(Tier::Host), 3 * bytes);
         }
 
         fail_copy.store(false, Ordering::Relaxed);
@@ -2118,6 +2615,10 @@ mod tests {
                 &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
             )
             .unwrap();
+        assert_eq!(meter.page_traffic().cow_bytes, bytes);
+        assert_eq!(meter.page_traffic().store_bytes, 4 * bytes + 64);
+        assert_eq!(meter.page_traffic().peak_store_bytes, 5 * bytes + 64);
+        assert_eq!(ledger.used(Tier::Host), 4 * bytes + 64);
         assert_eq!(cache.len(forked).unwrap(), 2);
         assert_eq!(cache.page_table.pages[&shared_page].ref_count, 1);
     }
@@ -2175,7 +2676,7 @@ mod tests {
     }
 
     #[test]
-    fn full_budget_with_free_page_refuses_cow_before_snapshot_clone() {
+    fn full_budget_with_free_host_page_splits_without_rollback_storage() {
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 
@@ -2210,20 +2711,37 @@ mod tests {
         let free_before = cache.page_table.free_count(Device::Gpu(0));
         let stats_before = cache.page_table.stats();
         let resident_before = cache.resident_bytes();
-
-        assert!(matches!(
-            cache.append_token_kv(
+        let meter = Arc::new(crate::KvTelemetry::default());
+        cache.page_table.attach_telemetry(meter.clone());
+        cache
+            .append_token_kv(
                 forked,
                 &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
-            ),
-            Err(KvError::MigrationPressure(_))
-        ));
+            )
+            .unwrap();
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.cow_pages, 1);
+        assert_eq!(traffic.cow_bytes, pool_bytes / 2);
+        assert_eq!(traffic.snapshot_pages, 0);
+        assert_eq!(traffic.peak_store_bytes, pool_bytes);
         assert_eq!(ledger.used(Tier::Host), pool_bytes);
-        assert_eq!(cache.page_table.free_count(Device::Gpu(0)), free_before);
-        assert_eq!(cache.page_table.stats(), stats_before);
-        assert_eq!(cache.resident_bytes(), resident_before);
-        assert_eq!(cache.page_table.pages[&shared].ref_count, 2);
-        assert_eq!(cache.len(forked).unwrap(), 1);
+        assert_eq!(cache.page_table.free_count(Device::Gpu(0)), free_before - 1);
+        assert_eq!(
+            cache.page_table.stats().allocations,
+            stats_before.allocations + 1
+        );
+        assert_eq!(cache.resident_bytes(), resident_before + pool_bytes / 2);
+        assert_eq!(cache.page_table.pages[&shared].ref_count, 1);
+        assert_eq!(
+            cache.materialize_sequence(source).unwrap().layers[0].key,
+            [1., 2., 3., 4.]
+        );
+        assert_eq!(
+            cache.materialize_sequence(forked).unwrap().layers[0].value,
+            [11., 12., 13., 14., 15., 16., 17., 18.]
+        );
+        drop(cache);
+        assert_eq!(ledger.used(Tier::Host), 0);
     }
 
     fn governed_tracked_cow(
@@ -2247,7 +2765,8 @@ mod tests {
         let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
         let pool_bytes = PageTable::planned_pool_bytes(2, 2, &layer_configs, Some(&quant));
         let page_bytes = pool_bytes / 2;
-        let ledger = LeaseLedger::new(0, pool_bytes + page_bytes * 2, 0);
+        // Permit only the reusable destination's rollback snapshot.
+        let ledger = LeaseLedger::new(0, pool_bytes + page_bytes, 0);
         let governor = LedgerGovernor::new(Arc::clone(&ledger));
         let mut cache = PagedKvCache::new_leased(
             2,
@@ -2297,7 +2816,7 @@ mod tests {
     }
 
     #[test]
-    fn cow_lease_covers_both_snapshots_and_outlives_them_on_success() {
+    fn cow_borrows_the_source_with_only_one_rollback_page_of_headroom() {
         use nxrt_memory_api::Tier;
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
@@ -2308,28 +2827,83 @@ mod tests {
                 &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
             )
             .unwrap();
-        assert_eq!(observed_copy.load(Ordering::Relaxed), baseline * 2);
-        assert_eq!(observed_drop.load(Ordering::Relaxed), baseline * 2);
+        assert_eq!(
+            observed_copy.load(Ordering::Relaxed),
+            baseline + baseline / 2
+        );
+        assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
         assert_eq!(cache.pool_lease_bytes(), Some(baseline));
         assert_eq!(ledger.used(Tier::Host), baseline);
     }
 
     #[test]
-    fn cow_failure_keeps_lease_until_snapshots_drop_then_returns_to_baseline() {
+    fn cow_holds_credit_until_the_displaced_free_page_snapshot_drops() {
+        use nxrt_memory_api::Tier;
+        let (mut cache, forked, ledger, baseline, _, observed_drop) = governed_tracked_cow(false);
+        // Route the free destination through the tracking factory as well.
+        let target = cache.page_table.allocate(Device::Gpu(0)).unwrap();
+        cache
+            .page_table
+            .migrate_page(target, Device::Gpu(1))
+            .unwrap();
+        cache
+            .page_table
+            .migrate_page(target, Device::Gpu(0))
+            .unwrap();
+        cache.page_table.free(target);
+        assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
+        cache
+            .append_token_kv(forked, &borrowed_layers(&small_layers([5., 6., 7., 8.])))
+            .unwrap();
+        assert_eq!(cache.page_table.get_sequence(forked).unwrap(), &[target]);
+        assert_eq!(
+            observed_drop.load(Ordering::Relaxed),
+            baseline + baseline / 2
+        );
+        assert_eq!(ledger.used(Tier::Host), baseline);
+        let full = cache.materialize_sequence(forked).unwrap();
+        assert_eq!(full.layers[0].key, [1., 2., 3., 4., 5., 6., 7., 8.]);
+        assert_eq!(
+            full.layers[0].value,
+            [11., 12., 13., 14., 15., 16., 17., 18.]
+        );
+    }
+
+    #[test]
+    fn failed_cow_keeps_the_borrowed_source_and_releases_rollback_credit() {
         use nxrt_memory_api::Tier;
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
             governed_tracked_cow(true);
-        assert!(
-            cache
-                .append_token_kv(
-                    forked,
-                    &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
-                )
-                .is_err()
+        let shared = cache.page_table.get_sequence(forked).unwrap()[0];
+        let free = *cache
+            .page_table
+            .pages
+            .keys()
+            .find(|&&p| p != shared)
+            .unwrap();
+        let generation = cache.page_table.pages[&free].allocation_generation();
+        assert!(matches!(
+            cache.append_token_kv(
+                forked,
+                &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
+            ),
+            Err(KvError::PageStoreCopyUnsupported { .. })
+        ));
+        let restored = &cache.page_table.pages[&free];
+        assert_eq!(restored.allocation_generation(), generation);
+        assert_eq!(restored.ref_count, 0);
+        assert!(restored.host_view().unwrap().data.iter().all(|&x| x == 0.));
+        assert_eq!(cache.page_table.pages[&shared].ref_count, 2);
+        assert_eq!(
+            cache.materialize_sequence(forked).unwrap().layers[0].key,
+            [1., 2., 3., 4.]
         );
-        assert_eq!(observed_copy.load(Ordering::Relaxed), baseline * 2);
-        assert_eq!(observed_drop.load(Ordering::Relaxed), baseline * 2);
+        assert_eq!(
+            observed_copy.load(Ordering::Relaxed),
+            baseline + baseline / 2
+        );
+        assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
         assert_eq!(ledger.used(Tier::Host), baseline);
         assert_eq!(cache.len(forked).unwrap(), 1);
     }
@@ -2340,7 +2914,7 @@ mod tests {
 
         let (mut cache, forked, ledger, baseline, observed_copy, observed_drop) =
             governed_tracked_cow(false);
-        ledger.set_limit(Tier::Host, baseline);
+        ledger.set_limit(Tier::Host, baseline + baseline / 2 - 1);
 
         assert!(matches!(
             cache.append_token_kv(
@@ -2353,6 +2927,69 @@ mod tests {
         assert_eq!(observed_drop.load(Ordering::Relaxed), 0);
         assert_eq!(ledger.used(Tier::Host), baseline);
         assert_eq!(cache.len(forked).unwrap(), 1);
+    }
+
+    #[test]
+    fn boundary_appends_charge_each_new_page_until_pool_drop() {
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+
+        // One hot slot. Each new backing needs a lasting grant, plus
+        // temporary space for the previous page's migration.
+        let bytes = 2 * 4 * size_of::<f32>() as u64;
+        let ledger = LeaseLedger::new(0, bytes * 4, 0);
+        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let mut cache = PagedKvCache::new_leased(
+            1,
+            KvDType::F32,
+            vec![LayerTensorConfig::new(1, 4)],
+            1,
+            &governor,
+            Tier::Host,
+            HolderId::new(104),
+        )
+        .unwrap();
+        let seq = cache.create_sequence();
+        let data = small_layers([1., 2., 3., 4.]);
+        let rows = borrowed_layers(&data);
+        for count in 1..=3 {
+            cache.append_token_kv(seq, &rows).unwrap();
+            assert_eq!(cache.page_table.pool_bytes(), bytes * count);
+            assert_eq!(cache.pool_lease_bytes(), Some(bytes * count));
+            assert_eq!(ledger.used(Tier::Host), bytes * count);
+        }
+        let stats = cache.page_table.stats();
+        assert!(matches!(
+            cache.append_token_kv(seq, &rows),
+            Err(KvError::OutOfMemory { .. })
+        ));
+        assert_eq!(cache.len(seq).unwrap(), 3);
+        assert_eq!(cache.page_table.stats().hot_evictions, stats.hot_evictions);
+        assert_eq!(
+            cache.page_table.stats().allocation_failures,
+            stats.allocation_failures + 1
+        );
+        assert_eq!(cache.page_table.pool_bytes(), bytes * 3);
+        assert_eq!(ledger.used(Tier::Host), bytes * 3);
+
+        // Moving the victim separately releases its temporary credit.
+        // The last page can now be admitted without a concurrent migration.
+        cache.page_table.evict_lru_hot(None).unwrap();
+        cache.append_token_kv(seq, &rows).unwrap();
+        assert_eq!(cache.pool_lease_bytes(), Some(bytes * 4));
+        assert_eq!(ledger.used(Tier::Host), bytes * 4);
+        assert!(cache.append_token_kv(seq, &rows).is_err());
+        assert_eq!(cache.len(seq).unwrap(), 4);
+        assert_eq!(cache.page_table.pool_bytes(), bytes * 4);
+
+        // Even at the hard limit an existing free slot needs no new grant.
+        cache.remove(seq).unwrap();
+        let other = cache.create_sequence();
+        cache.append_token_kv(other, &rows).unwrap();
+        assert_eq!(cache.page_table.total_pages(), 4);
+        assert_eq!(ledger.used(Tier::Host), bytes * 4);
+        drop(cache);
+        assert_eq!(ledger.used(Tier::Host), 0);
     }
 
     #[test]
@@ -3221,16 +3858,17 @@ mod tests {
         assert_eq!(materialized.layers.len(), 2);
         for (layer_idx, geom) in materialized.layers.iter().enumerate() {
             for (kind, dense) in [(KvKind::Key, &geom.key), (KvKind::Value, &geom.value)] {
-                for head in 0..geom.num_kv_heads {
+                let width = geom.geometry.width(kind);
+                for head in 0..geom.geometry.num_kv_heads {
                     for position in 0..5 {
                         let row = cache
                             .head_token_row(seq, layer_idx, kind, head, position)
                             .unwrap()
                             .expect("f32 cache yields a contiguous row");
-                        let base = (head * 5 + position) * geom.head_dim;
+                        let base = (head * 5 + position) * width;
                         assert_eq!(
                             row,
-                            &dense[base..base + geom.head_dim],
+                            &dense[base..base + width],
                             "layer {layer_idx} {kind:?} head {head} pos {position}"
                         );
                     }
@@ -3255,11 +3893,7 @@ mod tests {
         // A quantized (fp8) component has no contiguous f32 row to borrow.
         let mut quant = PagedKvCache::new_with_layer_quant_config(
             2,
-            KvDType::F32,
-            vec![LayerTensorConfig {
-                num_kv_heads: 1,
-                head_dim: 4,
-            }],
+            vec![LayerTensorConfig::new(1, 4)],
             crate::page_table::KvQuantConfig::homogeneous(KvDType::Fp8E4M3Fn, 1),
             8,
         )
@@ -3291,10 +3925,7 @@ mod accounting_contract_tests {
 
     fn configs(layers: usize) -> Vec<crate::LayerTensorConfig> {
         (0..layers)
-            .map(|_| crate::LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 32,
-            })
+            .map(|_| crate::LayerTensorConfig::new(2, 32))
             .collect()
     }
 
@@ -3395,10 +4026,7 @@ mod materialize_to_tests {
     use crate::KvCacheOps;
 
     fn configs() -> Vec<crate::LayerTensorConfig> {
-        vec![crate::LayerTensorConfig {
-            num_kv_heads: 2,
-            head_dim: 4,
-        }]
+        vec![crate::LayerTensorConfig::new(2, 4)]
     }
 
     fn filled_cache(tokens: usize) -> (PagedKvCache, SequenceId) {

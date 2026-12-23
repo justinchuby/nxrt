@@ -391,9 +391,18 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     for model in (graph, checked):
                         ports = {v.name: v.type.tensor_type.elem_type for v in [*model.input, *model.output]}
                         self.assertEqual(ports["conv_in.0"], traces["trace.conv_out.0"])
-                        self.assertEqual(ports["conv_out.0"], ports["conv_in.0"])
+                        if model is graph:
+                            self.assertEqual(ports["conv_out.0"], ports["conv_in.0"])
+                            self.assertEqual(ports["ssm_out.0"], ports["ssm_in.0"])
+                        else:
+                            self.assertNotIn("conv_out.0", ports)
+                            self.assertNotIn("ssm_out.0", ports)
                         self.assertEqual(ports["ssm_in.0"], onnx.TensorProto.FLOAT)
                     commit = onnx.load(base / f"commit_{stage}.onnx").graph
+                    for model in (graph, checked, commit):
+                        cache_ports = [v for v in [*model.input, *model.output] if v.name.startswith(("past_", "present_"))]
+                        self.assertEqual(len(cache_ports), 4)
+                        self.assertTrue(all(v.type.tensor_type.elem_type == onnx.TensorProto.FLOAT16 for v in cache_ports))
                     self.assertFalse(any(node.op_type == "Cast" for node in commit.node))
                     self.assertTrue(all(not t.external_data and t.data_type == onnx.TensorProto.INT64
                                         for t in commit.initializer))

@@ -5,6 +5,11 @@
 //! All weight keys and geometry are semantic inputs; no container names, file I/O,
 //! or decoder ABI live here. Quantized (`pkg.gguf`) and floating weights both lower
 //! cleanly through `nn::Linear`.
+pub mod contrastive;
+pub mod packed_patches;
+pub mod pooled;
+pub mod probe;
+
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -2731,6 +2736,25 @@ pub struct VisionFeatures {
     pub encoder_features: Value,
     pub patch_features: Value,
     pub image_features: Value,
+}
+
+pub(crate) fn resolve_complete_patches(
+    mut definition: ClipDefinition,
+    max_layers: usize,
+    max_tensors: usize,
+) -> Result<ClipModel> {
+    let extent = definition.image_size;
+    let patch = definition.patch_size;
+    if patch == 0 || extent < patch || i64::try_from(extent).is_err() {
+        return Err(bad(
+            "fixed patch grid",
+            &format!(
+                "requires an Int64 pixel extent with at least one complete patch; got extent {extent}, patch {patch}"
+            ),
+        ));
+    }
+    definition.image_size = extent - extent % patch;
+    ClipModel::new(resolve(definition, max_layers, max_tensors)?)
 }
 
 impl ClipModel {

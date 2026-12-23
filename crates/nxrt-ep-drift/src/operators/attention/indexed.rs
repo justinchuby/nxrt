@@ -1,0 +1,577 @@
+//! Read logical K/V through a common Gather table. Only the private
+//! Gather -> Reshape -> optional Transpose edges disappear. The table stays live on every call.
+use super::*;
+use nxrt_ir::{
+    Graph, NodeId, ValueId, WeightRef, as_static_shape,
+    graph_rewrite::{self, OptimizationPass, PassContext},
+};
+
+pub(crate) struct Fuse;
+const OP: &str = "IndexedAttention";
+
+pub(crate) struct Plan {
+    inputs: Vec<Vec<usize>>,
+    output: Vec<usize>,
+    geometry: [i32; 16],
+    mask: Option<[i32; 4]>,
+    pages: Pages,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Pages {
+    pub count: i32,
+    pub size: i32,
+    pub columns: i32,
+    pub boolean_mask: bool,
+}
+
+impl Plan {
+    pub(crate) fn resolve<'a>(g: &Graph, n: &'a Node) -> Option<&'a Self> {
+        if n.domain() != crate::drift::DRIFT_DOMAIN
+            || n.op_type != OP
+            || !g.owns_required_runtime_artifact(n)
+        {
+            return None;
+        }
+        n.runtime_artifact()
+    }
+
+    pub(crate) fn prepare(&self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
+        let handle = lowering::compile_with_pages(
+            &backend.builder_api,
+            self.geometry,
+            self.mask,
+            Some(self.pages),
+        )?;
+        Ok(Box::new(AttentionKernel {
+            graph: DeviceGraph { handle, backend },
+            inputs: self.inputs.clone(),
+            outputs: vec![self.output.clone()],
+            mask: self.mask.is_some(),
+            has_past: false,
+            past: 0,
+            external_cache: false,
+            cache_length: self.geometry[4],
+            pages: Some(self.pages),
+        }))
+    }
+}
+
+fn shape(g: &Graph, id: ValueId, dtype: DataType) -> Option<Vec<usize>> {
+    let v = g.value(id);
+    if v.dtype() != dtype {
+        return None;
+    }
+    let dims = as_static_shape(v.shape())?;
+    checked_dims(&dims)?;
+    Some(dims)
+}
+
+struct Read {
+    nodes: Vec<NodeId>,
+    pool: ValueId,
+    table: ValueId,
+    physical: Vec<usize>,
+    logical: Vec<usize>,
+}
+
+fn read(g: &Graph, output: ValueId) -> Option<Read> {
+    let private = |id| {
+        let n = g.node(g.value(id).producer()?);
+        (n.is_default_domain()
+            && n.overload.is_empty()
+            && !n.has_runtime_artifact()
+            && n.outputs() == [Some(id)]
+            && g.uses(id).len() == 1
+            && !g.outputs().contains(&id))
+        .then_some(n)
+    };
+    // Token-major pages become [batch, time, head, width] after
+    // flattening blocks and rows. Even when time == heads the axis
+    // permutation is part of the proof, not inferable from extents.
+    let last = private(output)?;
+    let (reshape, transpose) = if last.op_type == "Transpose" {
+        let &[Some(x)] = last.inputs() else {
+            return None;
+        };
+        if g.effective_opset(last)? == 0
+            || last.attributes.len() != 1
+            || last.attr("perm")?.as_ints()? != [0, 2, 1, 3]
+        {
+            return None;
+        }
+        (private(x)?, Some(last.id()))
+    } else {
+        (last, None)
+    };
+    let &[Some(rows), Some(dims)] = reshape.inputs() else {
+        return None;
+    };
+    if reshape.op_type != "Reshape"
+        || g.effective_opset(reshape)? < 5
+        || !reshape.attributes.is_empty()
+        || !g.is_constant_initializer(dims)
+    {
+        return None;
+    }
+    let gather = private(rows)?;
+    if crate::gather::GatherShape::axis(gather, g.effective_opset(gather)?, 4)? != 0 {
+        return None;
+    }
+    let &[Some(pool), Some(table)] = gather.inputs() else {
+        return None;
+    };
+    let physical = shape(g, pool, DataType::Float32)?;
+    let &[_, size, heads, width] = physical.as_slice() else {
+        return None;
+    };
+    let &[batch, columns] = shape(g, table, DataType::Int32)?.as_slice() else {
+        return None;
+    };
+    let logical = shape(g, output, DataType::Float32)?;
+    let WeightRef::Inline(tensor) = g.initializers().get(&dims)? else {
+        return None;
+    };
+    let time = columns.checked_mul(size)?;
+    let reshaped = if transpose.is_some() {
+        [batch, time, heads, width]
+    } else if heads == 1 || time == 1 {
+        // A singleton axis can change position without moving any elements.
+        [batch, heads, time, width]
+    } else {
+        return None;
+    };
+    if logical != [batch, heads, time, width]
+        || shape(g, reshape.outputs()[0]?, DataType::Float32)? != reshaped
+        || shape(g, rows, DataType::Float32)? != [batch, columns, size, heads, width]
+        || shape(g, dims, DataType::Int64)? != [4]
+        || tensor.dtype != DataType::Int64
+        || tensor.dims != [4]
+        || !nxrt_ir::read_vec_le::<i64>(&tensor.data)
+            .ok()?
+            .into_iter()
+            .eq(reshaped.map(|x| x as i64))
+    {
+        return None;
+    }
+    let mut nodes = vec![gather.id(), reshape.id()];
+    nodes.extend(transpose);
+    Some(Read {
+        nodes,
+        pool,
+        table,
+        physical,
+        logical,
+    })
+}
+
+fn group(g: &Graph, n: &Node) -> Option<(Vec<NodeId>, Node)> {
+    if n.op_type != "Attention" || !n.overload.is_empty() || n.has_runtime_artifact() {
+        return None;
+    }
+    let spec = AttentionSpec::parse(n, g.effective_opset(n)?)?;
+    let &[Some(q), Some(k), Some(v), ..] = n.inputs() else {
+        return None;
+    };
+    if spec.present || spec.has_past || spec.external_cache || spec.data_rank()? != 4 {
+        return None;
+    }
+    let k = read(g, k)?;
+    let v = read(g, v)?;
+    if k.table != v.table || k.physical[..3] != v.physical[..3] {
+        return None;
+    }
+    let mut ports = vec![q, k.pool, v.pool];
+    // Keep multi-token queries eligible for tiled attention. This path
+    // materializes scores and should only need one row per query head.
+    let query = shape(g, q, DataType::Float32)?;
+    if !matches!(query.as_slice(), [_, _, 1, _]) {
+        return None;
+    }
+    let mut inputs = vec![query, k.logical, v.logical];
+    let mut boolean_mask = false;
+    if let Some(&Some(mask)) = n.inputs().get(3) {
+        let dtype = g.value(mask).dtype();
+        if !matches!(dtype, DataType::Float32 | DataType::Bool) {
+            return None;
+        }
+        boolean_mask = dtype == DataType::Bool;
+        inputs.push(shape(g, mask, dtype)?);
+        ports.push(mask);
+    }
+    let attention = spec.geometry(&inputs)?;
+    let output = n.outputs()[0]?;
+    let result = shape(g, output, DataType::Float32)?;
+    if attention.outputs[0] != result {
+        return None;
+    }
+    let (geometry, mask) = (attention.geometry, attention.mask);
+    let table = shape(g, k.table, DataType::Int32)?;
+    let pages = Pages {
+        count: k.physical[0] as i32,
+        size: k.physical[1] as i32,
+        columns: table[1] as i32,
+        boolean_mask,
+    };
+    inputs[1] = k.physical;
+    inputs[2] = v.physical;
+    inputs.push(table);
+    ports.push(k.table);
+    let mut fused = Node::new(
+        n.id(),
+        OP,
+        ports.into_iter().map(Some).collect(),
+        vec![output],
+    );
+    fused.set_domain(crate::drift::DRIFT_DOMAIN);
+    fused.version = Some(1);
+    fused.set_required_runtime_artifact(Arc::new(Plan {
+        inputs,
+        output: result,
+        geometry,
+        mask,
+        pages,
+    }));
+    let mut nodes = k.nodes;
+    nodes.extend(v.nodes);
+    nodes.push(n.id());
+    Some((nodes, fused))
+}
+
+impl OptimizationPass for Fuse {
+    fn name(&self) -> &str {
+        "DriftIndexedAttention"
+    }
+
+    fn run(&self, g: &mut Graph, _: &PassContext) -> graph_rewrite::Result<()> {
+        if !g.subgraphs().is_empty() {
+            return Ok(());
+        }
+        let groups = g
+            .nodes()
+            .values()
+            .filter_map(|n| group(g, n))
+            .collect::<Vec<_>>();
+        if !groups.is_empty() {
+            g.ensure_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+        }
+        Ok(())
+    }
+}
+
+impl Pages {
+    // Borrow the usual nonnegative INT32 table, including shared Metal
+    // allocations. Only ONNX negative indices need a translated buffer.
+    pub(super) fn indices<'a>(
+        &self,
+        view: &'a TensorView<'_>,
+    ) -> Result<std::borrow::Cow<'a, [i32]>> {
+        use std::borrow::Cow;
+        let count = view.validate()?;
+        let data = view.data_ptr::<i32>();
+        if view.dtype != DataType::Int32
+            || !view.device.is_host_accessible()
+            || !view.is_contiguous()
+            || !data.is_aligned()
+            || data.is_null()
+        {
+            return Err(EpError::KernelFailed(
+                "ML Drift indexed Attention requires a contiguous Host INT32 block table".into(),
+            ));
+        }
+        // SAFETY: the dense, aligned table stays borrowed until synchronous completion.
+        let rows = unsafe { std::slice::from_raw_parts(data, count) };
+        if rows.iter().all(|&row| (0..self.count).contains(&row)) {
+            Ok(Cow::Borrowed(rows))
+        } else {
+            crate::gather::normalize_indices(view, self.count).map(Cow::Owned)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::{DeviceId, TensorData, static_shape};
+
+    fn dimensions(d: [i64; 4]) -> WeightRef {
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![4],
+            d.into_iter().flat_map(i64::to_le_bytes).collect(),
+        )))
+    }
+
+    // Two query heads, unequal K/V widths and an index crossing an int4 boundary.
+    fn graph() -> Graph {
+        with_heads(1, 2)
+    }
+
+    fn with_heads(heads: usize, queries: usize) -> Graph {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let q = g.create_value(DataType::Float32, static_shape([2, queries, 1, 4]));
+        let table = g.create_value(DataType::Int32, static_shape([2, 3]));
+        g.add_input(q);
+        g.add_input(table);
+        let [k, v] = [4, 3].map(|width| {
+            let pool = g.create_value(DataType::Float32, static_shape([3, 2, heads, width]));
+            g.add_input(pool);
+            let x = g.create_value(DataType::Float32, static_shape([2, 3, 2, heads, width]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Gather",
+                vec![Some(pool), Some(table)],
+                vec![x],
+            ));
+            let dims = g.create_value(DataType::Int64, static_shape([4]));
+            let shape = if heads == 1 {
+                [2, 1, 6, width]
+            } else {
+                [2, 6, heads, width]
+            };
+            g.set_initializer(dims, dimensions(shape.map(|n| n as i64)));
+            let y = g.create_value(DataType::Float32, static_shape(shape));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Reshape",
+                vec![Some(x), Some(dims)],
+                vec![y],
+            ));
+            if heads == 1 {
+                return y;
+            }
+            let z = g.create_value(DataType::Float32, static_shape([2, heads, 6, width]));
+            let mut t = Node::new(NodeId(0), "Transpose", vec![Some(y)], vec![z]);
+            t.attributes
+                .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 2, 1, 3]));
+            g.insert_node(t);
+            z
+        });
+        let out = g.create_value(DataType::Float32, static_shape([2, queries, 1, 3]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![out],
+        ));
+        g.add_output(out);
+        g
+    }
+
+    fn rewrite(g: &mut Graph) {
+        Fuse.run(g, &PassContext::new()).unwrap();
+        g.validate().unwrap();
+    }
+
+    #[test]
+    fn private_reads_keep_the_dynamic_table_and_require_local_proof() {
+        let mut g = graph();
+        let [q, t, k, v] = *g.inputs() else { panic!() };
+        rewrite(&mut g);
+        assert_eq!(g.num_nodes(), 1);
+        let n = g.nodes().values().next().unwrap();
+        assert_eq!(n.inputs(), [Some(q), Some(k), Some(v), Some(t)]);
+        let plan = Plan::resolve(&g, n).unwrap();
+        assert_eq!(plan.output, [2, 2, 1, 3]);
+        let mut untrusted = Node::new(n.id(), OP, n.inputs().to_vec(), g.outputs().to_vec());
+        untrusted.set_domain(crate::drift::DRIFT_DOMAIN);
+        assert!(Plan::resolve(&g, &untrusted).is_none());
+    }
+
+    #[test]
+    fn grouped_and_independent_heads_require_a_proven_axis_order() {
+        for (heads, queries) in [(2, 4), (3, 3), (6, 12)] {
+            let mut g = with_heads(heads, queries);
+            rewrite(&mut g);
+            assert_eq!(g.num_nodes(), 1);
+            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            assert_eq!(plan.geometry[..3], [2, queries as i32, heads as i32]);
+            assert_eq!(plan.inputs[2], [3, 2, heads, 3]);
+        }
+        // Six heads and six rows. All three mutations preserve shape.
+        for case in 0..3 {
+            let mut g = with_heads(6, 12);
+            let attention = g.value(g.outputs()[0]).producer().unwrap();
+            let y = g.node(attention).inputs()[1].unwrap();
+            let transpose = g.value(y).producer().unwrap();
+            let x = g.node(transpose).inputs()[0].unwrap();
+            match case {
+                0 => {
+                    g.node_mut(transpose)
+                        .attributes_mut()
+                        .insert("perm".into(), nxrt_ir::Attribute::Ints(vec![0, 1, 2, 3]));
+                }
+                1 => {
+                    g.replace_input(attention, 1, Some(x));
+                    g.remove_node(transpose);
+                }
+                _ => g.add_output(x),
+            }
+            let before = g.num_nodes();
+            rewrite(&mut g);
+            assert_eq!(g.num_nodes(), before);
+        }
+    }
+
+    #[test]
+    fn indexed_masks_distinguish_visibility_from_bias() {
+        for dtype in [DataType::Bool, DataType::Float32, DataType::Int32] {
+            let mut g = with_heads(2, 4);
+            let mask = g.create_value(dtype, static_shape([2, 1, 1, 6]));
+            g.add_input(mask);
+            let id = g.value(g.outputs()[0]).producer().unwrap();
+            let mut inputs = g.node(id).inputs().to_vec();
+            inputs.push(Some(mask));
+            g.set_node_inputs(id, inputs);
+            rewrite(&mut g);
+            if dtype == DataType::Int32 {
+                assert_eq!(g.node(id).op_type, "Attention");
+            } else {
+                assert_eq!(g.num_nodes(), 1);
+                let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+                assert_eq!(plan.pages.boolean_mask, dtype == DataType::Bool);
+            }
+        }
+    }
+
+    #[test]
+    fn preserve_observable_or_unproven_reads() {
+        for case in 0..7 {
+            let mut g = graph();
+            let id = |op: &str| g.nodes().values().find(|n| n.op_type == op).unwrap().id();
+            let (gather, reshape) = (id("Gather"), id("Reshape"));
+            let dims = g.node(reshape).inputs()[1].unwrap();
+            let rows = g.node(gather).outputs()[0].unwrap();
+            match case {
+                0 => g.add_output(rows),
+                1 => g.add_input(dims),
+                2 => g.set_initializer(dims, dimensions([2, 6, 1, 4])),
+                3 => {
+                    let other = g.create_value(DataType::Int32, static_shape([2, 3]));
+                    g.add_input(other);
+                    g.replace_input(gather, 1, Some(other));
+                }
+                4 => g.node_mut(gather).set_overload("other"),
+                5 => {
+                    let (q, y) = (g.inputs()[0], g.outputs()[0]);
+                    g.value_mut(q).set_shape(static_shape([2, 2, 4, 4]));
+                    g.value_mut(y).set_shape(static_shape([2, 2, 4, 3]));
+                }
+                _ => {
+                    let out = g.create_value(DataType::Float32, g.value(rows).shape().to_vec());
+                    g.insert_node(Node::new(
+                        NodeId(0),
+                        "Identity",
+                        vec![Some(rows)],
+                        vec![out],
+                    ));
+                    g.add_output(out);
+                }
+            };
+            let before = g.num_nodes();
+            rewrite(&mut g);
+            assert_eq!(g.num_nodes(), before, "case {case}");
+        }
+    }
+
+    fn table(data: &[i32; 6]) -> TensorView<'_> {
+        TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Int32,
+            &[2, 3],
+            &[3, 1],
+            DeviceId::cpu(),
+        )
+    }
+
+    #[test]
+    fn validate_each_binding_and_only_copy_negative_indices() {
+        let pages = Pages {
+            count: 3,
+            size: 2,
+            columns: 3,
+            boolean_mask: false,
+        };
+        let indices = [0, 1, 2, 0, 0, 1];
+        assert_eq!(
+            pages.indices(&table(&indices)).unwrap().as_ptr(),
+            indices.as_ptr()
+        );
+        assert_eq!(
+            &*pages.indices(&table(&[-3, -2, -1, 0, 0, 1])).unwrap(),
+            &indices
+        );
+        for bad in [-4, 3] {
+            let err = pages.indices(&table(&[0, 1, 2, 0, 0, bad])).unwrap_err();
+            assert!(err.to_string().contains("outside"));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a built Drift Metal backend and a Metal device"]
+    fn metal_rebinds_across_invalid_and_negative_tables() -> Result<()> {
+        let path = std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).unwrap());
+        let backend = Arc::new(Backend::load(&path)?);
+        let mut g = graph();
+        rewrite(&mut g);
+        let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+        let kernel = plan.prepare(backend)?;
+        let q = [1_f32; 16];
+        let k = [1_f32; 24];
+        let v: Vec<_> = (0..6).flat_map(|x| [x as f32, 1., -1.]).collect();
+        let host = DeviceId::cpu();
+        let run = |blocks: &[i32; 6]| -> Result<[f32; 12]> {
+            let mut out = [f32::NAN; 12];
+            kernel.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(q.as_ptr().cast()),
+                        DataType::Float32,
+                        &[2, 2, 1, 4],
+                        &[8, 4, 4, 1],
+                        host,
+                    ),
+                    TensorView::new(
+                        DevicePtr(k.as_ptr().cast()),
+                        DataType::Float32,
+                        &[3, 2, 1, 4],
+                        &[8, 4, 4, 1],
+                        host,
+                    ),
+                    TensorView::new(
+                        DevicePtr(v.as_ptr().cast()),
+                        DataType::Float32,
+                        &[3, 2, 1, 3],
+                        &[6, 3, 3, 1],
+                        host,
+                    ),
+                    table(blocks),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[2, 2, 1, 3],
+                    &[6, 3, 3, 1],
+                    host,
+                )],
+            )?;
+            Ok(out)
+        };
+        assert!(run(&[0, 0, 0, 1, 2, 3]).is_err());
+        for (blocks, means) in [
+            ([-3, 0, 0, -1, 2, -1], [0.5, 4.5]),
+            ([2, 0, 1, 1, 1, 1], [2.5, 2.5]),
+        ] {
+            let out = run(&blocks)?;
+            for (i, chunk) in out.chunks_exact(3).enumerate() {
+                for (&x, y) in chunk.iter().zip([means[i / 2], 1., -1.]) {
+                    assert!((x - y).abs() < 1e-5, "{out:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+}

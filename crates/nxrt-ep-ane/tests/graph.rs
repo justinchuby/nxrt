@@ -92,7 +92,7 @@ fn prepared_graph(
 fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::var("NXRT_ANE_MODEL")?;
     let g = prepared_graph(&path, std::env::var("NXRT_ANE_INPUT_SHAPE").ok().as_deref())?;
-    let ep = AneExecutionProvider;
+    let ep = AneExecutionProvider::default();
     let start = Instant::now();
     if g.inputs().is_empty() {
         return Err("expected graph inputs".into());
@@ -103,12 +103,12 @@ fn strict_graph() -> Result<(), Box<dyn std::error::Error>> {
     let kernel = if dtype == Float32 {
         ep.compile_fp32_with_fp16_compute(&g)?
     } else {
-        ep.compile_claimed_partition(&g)?
+        ep.compile_claimed_partition(&g, &Default::default())?
             .ok_or("ANE declined whole graph")?
     };
     println!("{} nodes, compile {:?}", g.num_nodes(), start.elapsed());
     if dtype != Float32 {
-        assert!(ep.admits_whole_partition(&g));
+        assert!(ep.admits_whole_partition(&g, &Default::default()));
     }
     let layout = |&v| {
         let dims = g
@@ -283,7 +283,7 @@ fn guided_diffusion_image() -> Result<(), Box<dyn std::error::Error>> {
         *v /= 0.18215;
     }
     let decoder = prepared_graph(&std::env::var("NXRT_ANE_DECODER")?, Some("1,4,64,64"))?;
-    let kernel = AneExecutionProvider.compile_fp32_with_fp16_compute(&decoder)?;
+    let kernel = AneExecutionProvider::default().compile_fp32_with_fp16_compute(&decoder)?;
     let mut image = vec![f32::NAN; IMAGE];
     let dst = TensorMut::new(
         DevicePtrMut(image.as_mut_ptr().cast()),

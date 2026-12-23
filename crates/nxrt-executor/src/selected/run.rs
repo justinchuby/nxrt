@@ -1,6 +1,61 @@
 use super::*;
 use smallvec::SmallVec;
 
+/// Index the finalized graph once. Every occurrence of one source value
+/// refers to its first result, including when that slot belongs to the caller.
+pub struct OutputPositions {
+    first: FastMap<ValueId, usize>,
+    has_repeats: bool,
+    first_container: Option<ValueId>,
+}
+
+impl OutputPositions {
+    pub fn new(graph: &Graph, is_container: impl Fn(ValueId) -> bool) -> Self {
+        let mut first =
+            FastMap::with_capacity_and_hasher(graph.outputs().len(), Default::default());
+        let mut first_container = None;
+        for (position, &value) in graph.outputs().iter().enumerate() {
+            first.entry(value).or_insert(position);
+            if first_container.is_none() && is_container(value) {
+                first_container = Some(value);
+            }
+        }
+        Self {
+            first_container,
+            has_repeats: first.len() != graph.outputs().len(),
+            first,
+        }
+    }
+
+    pub(super) fn contains(&self, value: &ValueId) -> bool {
+        self.first.contains_key(value)
+    }
+
+    /// Return the original position for a repeat. Unique-output graphs
+    /// need no index lookups during publication.
+    pub fn repeated_from(&self, position: usize, value: ValueId) -> Option<usize> {
+        if !self.has_repeats {
+            return None;
+        }
+        self.first
+            .get(&value)
+            .copied()
+            .filter(|&first| first < position)
+    }
+}
+
+/// A control-flow body shares its parent's submission. An independent
+/// region owns completion even if invoked from another executor's kernel.
+pub(super) enum RunBoundary {
+    ControlFlow,
+    Eager(Option<DeviceValidationSubmission>),
+    Capture,
+    Replay(
+        DeviceValidationSubmission,
+        CapturedProviderArtifactRequirement,
+    ),
+}
+
 struct Stage2RunState {
     plan: Option<DecodeViewPlan>,
     candidate: Option<DecodeViewPlan>,
@@ -79,6 +134,29 @@ impl Executor {
         Ok(submission)
     }
 
+    /// Complete one eager region before publishing outputs. Keep lexical
+    /// child execution on the parent workspace and validation boundary.
+    pub(super) fn execute_eager_region<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        external: &ExternalBindings<'_>,
+        submission: Option<DeviceValidationSubmission>,
+        outputs: RegionOutputs<'_>,
+    ) -> Result<()> {
+        let result = self.run_scoped_mode(
+            inputs,
+            &HashMap::new(),
+            external,
+            RunBoundary::Eager(submission),
+            outputs,
+        );
+        self.release_workspaces()?;
+        let ScopedRunResult::Executed = result? else {
+            unreachable!("eager runs always execute")
+        };
+        Ok(())
+    }
+
     /// Execute the graph with `inputs` bound by name, plus an `outer_scope` of
     /// enclosing named values a nested control-flow subgraph body may capture.
     /// The top-level session `run` passes an empty scope; a control-flow body's
@@ -89,11 +167,21 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
-    ) -> Result<ScopedOutputs> {
-        match self.run_scoped_mode(inputs, outer_scope, external, RunMode::Eager, None, None)? {
-            ScopedRunResult::Executed(outputs) => Ok(outputs),
-            ScopedRunResult::NotCapturable(_) => unreachable!("eager runs are always executed"),
-        }
+    ) -> Result<Vec<Tensor>> {
+        RegionOutputs::tensors(
+            self.graph.outputs().len(),
+            "control-flow subgraph",
+            |outputs| match self.run_scoped_mode(
+                inputs,
+                outer_scope,
+                external,
+                RunBoundary::ControlFlow,
+                outputs,
+            )? {
+                ScopedRunResult::Executed => Ok(()),
+                ScopedRunResult::NotCapturable(_) => unreachable!("eager runs are always executed"),
+            },
+        )
     }
 
     pub(super) fn run_scoped_mode<I: RunInput>(
@@ -101,23 +189,18 @@ impl Executor {
         inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
-        mode: RunMode,
-        validation_submission: Option<DeviceValidationSubmission>,
-        artifact_requirement: Option<CapturedProviderArtifactRequirement>,
+        boundary: RunBoundary,
+        outputs: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
         let mut scope = RunInputScope {
             executor: self,
             returned: false,
             lifetime: external.lifetime,
         };
-        let result = scope.executor.run_scoped_mode_inner(
-            inputs,
-            outer_scope,
-            external,
-            mode,
-            validation_submission,
-            artifact_requirement,
-        );
+        let result =
+            scope
+                .executor
+                .run_scoped_mode_inner(inputs, outer_scope, external, boundary, outputs);
         scope.returned = true;
         result
     }
@@ -127,11 +210,45 @@ impl Executor {
         inputs: &[(&str, I)],
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
-        mode: RunMode,
-        validation_submission: Option<DeviceValidationSubmission>,
-        artifact_requirement: Option<CapturedProviderArtifactRequirement>,
+        boundary: RunBoundary,
+        outputs: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
         self.ensure_arena_execution_access()?;
+        let mode = match boundary {
+            RunBoundary::ControlFlow | RunBoundary::Eager(_) => RunMode::Eager,
+            RunBoundary::Capture => RunMode::Capture,
+            RunBoundary::Replay(..) => RunMode::Replay,
+        };
+        // Reject an incompatible result type before executing stateful kernels
+        // or installing a capture. Port classification belongs to the plan.
+        if let Some(id) = self.output_positions.first_container
+            && let Some(operation) = outputs.tensor_operation()
+        {
+            let name = self.graph.value(id).name.as_deref().unwrap_or("<unnamed>");
+            let graph = if self.graph.name.is_empty() {
+                "<unnamed>"
+            } else {
+                &self.graph.name
+            };
+            let operation = if mode == RunMode::Capture {
+                "device graph capture"
+            } else {
+                operation
+            };
+            let reason = format!(
+                "{operation} requires tensors but graph '{graph}' output '{name}' (value#{}) is a Sequence or Map. Use run_outputs with owned Tensor inputs for container results or return a tensor from the subgraph",
+                id.0
+            );
+            if mode == RunMode::Capture {
+                return Ok(ScopedRunResult::NotCapturable(CaptureDeclineReport::one(
+                    CaptureDecline::graph(reason),
+                )));
+            }
+            return Err(RuntimeError::SequenceOp {
+                op: "<graph output>".into(),
+                reason,
+            });
+        }
         if external.lifetime == RunBindingLifetime::Scoped {
             if mode != RunMode::Eager
                 || self.pin_workspace_lane
@@ -180,12 +297,12 @@ impl Executor {
         // Reject missing/invalid inputs before issuing a default validation
         // receipt: no kernel work exists to validate on this early failure.
         // Binding callers retain their already-issued submission unchanged.
-        let mut validation_submission = if nested {
-            None
-        } else {
-            match validation_submission {
-                Some(submission) => Some(submission),
-                None => Some(self.begin_device_validation_submission()?),
+        let (mut validation_submission, artifact_requirement) = match boundary {
+            RunBoundary::ControlFlow if nested => (None, None),
+            RunBoundary::Replay(submission, requirement) => (Some(submission), Some(requirement)),
+            RunBoundary::Eager(Some(submission)) => (Some(submission), None),
+            RunBoundary::ControlFlow | RunBoundary::Eager(None) | RunBoundary::Capture => {
+                (Some(self.begin_device_validation_submission()?), None)
             }
         };
         // Resolve shapes, restore the memoized view plan, then size and populate
@@ -308,14 +425,18 @@ impl Executor {
             decode_memo_eligible,
             stage2,
             measure_activation_plan,
+            outputs,
         );
         let capture_unsettled =
             matches!(&outcome, Err(RuntimeError::DeviceGraphCleanupFailed { .. }));
-        let validation = if nested || capture_unsettled {
+        let validation = if validation_submission.is_none() || capture_unsettled {
             drop(artifact_use);
             Ok(())
         } else {
-            let defer_until_binding_read = !self.graph.outputs().is_empty()
+            // A scoped output may go straight to the next region. Its
+            // temporary binding can disappear without any caller read.
+            let defer_until_binding_read = external.lifetime == RunBindingLifetime::Persistent
+                && !self.graph.outputs().is_empty()
                 && mode != RunMode::Capture
                 && outcome.is_ok()
                 && self
@@ -471,6 +592,7 @@ impl Executor {
         decode_memo_eligible: bool,
         stage2: Stage2RunState,
         measure_activation_plan: bool,
+        outputs: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
         // A consumer can read a bound output through its external address.
         // Seed immutable scoped Host results before dispatch, not at collection.
@@ -495,7 +617,7 @@ impl Executor {
         }
 
         self.finish_activation_memory_plan_measurement(measure_activation_plan, resolved);
-        self.collect_run_outputs(external, resolved, nested, decode_memo_eligible)
+        self.collect_run_outputs(external, resolved, nested, decode_memo_eligible, outputs)
     }
 
     pub fn activation_memory_plan_stats(&self) -> Option<ActivationMemoryPlanStats> {
@@ -800,7 +922,7 @@ impl Executor {
         for &vid in &self.buffer_candidate_ids {
             if external.inputs.contains_key(&vid)
                 || external.outputs.contains_key(&vid)
-                || self.graph_output_set.contains(&vid)
+                || self.output_positions.contains(&vid)
             {
                 continue;
             }
@@ -849,7 +971,7 @@ impl Executor {
                 if buf.is_borrowed()
                     || external.inputs.contains_key(&vid)
                     || external.outputs.contains_key(&vid)
-                    || self.graph_output_set.contains(&vid)
+                    || self.output_positions.contains(&vid)
                     || self.shared_buffers.contains_key(&vid)
                     || self.seq_elem_values.contains_key(&vid)
                 {
@@ -1016,7 +1138,7 @@ impl Executor {
                 // A graph output's buffer can be *moved* out to the caller
                 // (`try_move_host_output`), which would hand back — and later
                 // free — memory this executor does not own.
-                && !self.graph_output_set.contains(&vid)
+                && !self.output_positions.contains(&vid)
                 // Activation-memory planning can alias another value's storage
                 // onto this one, and that other value is written.
                 && !self.shared_buffers.contains_key(&vid)
@@ -1457,6 +1579,7 @@ impl Executor {
         resolved: &mut FastMap<ValueId, Vec<usize>>,
         nested: bool,
         decode_memo_eligible: bool,
+        mut results: RegionOutputs<'_>,
     ) -> Result<ScopedRunResult> {
         // --- Collect graph outputs into owned tensors -----------------------
         // A view output (a layout op whose result aliases an input buffer) is
@@ -1467,10 +1590,21 @@ impl Executor {
         } else {
             "run_scoped.collect_outputs.top"
         });
-        let mut results = ScopedOutputs::new();
         let mut host_output_bytes = 0usize;
         for output_index in 0..self.graph.outputs().len() {
             let vid = self.graph.outputs()[output_index];
+            if let Some(first) = self.output_positions.repeated_from(output_index, vid) {
+                // The original slot may already own the producer's allocation
+                // or a completed readback. Never consume the producer twice.
+                results.repeat_with(first, |tensor| {
+                    let copy = tensor.try_clone()?;
+                    if copy.dtype != DataType::String {
+                        host_output_bytes += copy.as_bytes().len();
+                    }
+                    Ok(self.mark_private_tensor(copy))
+                })?;
+                continue;
+            }
             if self.value_dtypes.get(&vid) == Some(&DataType::String) {
                 let tensor = self.string_values.remove(&vid).map(Ok).unwrap_or_else(|| {
                     self.string_initializers
@@ -1479,9 +1613,7 @@ impl Executor {
                         .try_clone()
                         .map_err(RuntimeError::from)
                 })?;
-                results.push(Some(SessionOutput::Tensor(
-                    self.mark_private_tensor(tensor),
-                )));
+                results.push_tensor(self.mark_private_tensor(tensor))?;
                 continue;
             }
             if let Some(ext) = external.outputs.get(&vid) {
@@ -1493,7 +1625,7 @@ impl Executor {
                 {
                     self.seed_producerless_output(vid, ext, external, resolved)?;
                 }
-                results.push(None);
+                results.push_bound()?;
                 continue;
             }
             if self.map_values.contains(&vid) {
@@ -1503,12 +1635,12 @@ impl Executor {
                         vid.0
                     ))
                 })?;
-                results.push(Some(SessionOutput::Map(map)));
+                results.push_value(SessionOutput::Map(map))?;
                 continue;
             }
             if self.sequence_values.contains(&vid) {
                 if let Some(maps) = self.map_sequences.remove(&vid) {
-                    results.push(Some(SessionOutput::MapSequence(maps)));
+                    results.push_value(SessionOutput::MapSequence(maps))?;
                     continue;
                 }
                 let sequence = self.sequences.get(&vid).cloned().ok_or_else(|| {
@@ -1517,7 +1649,7 @@ impl Executor {
                         vid.0
                     ))
                 })?;
-                results.push(Some(SessionOutput::Sequence(sequence)));
+                results.push_value(SessionOutput::Sequence(sequence))?;
                 continue;
             }
 
@@ -1528,9 +1660,7 @@ impl Executor {
             // otherwise pays every step). Child (subgraph) outputs are copied
             // back into the parent scope, so keep them on the copy path.
             if !nested && let Some(tensor) = self.try_move_host_output(vid, &shape, dtype)? {
-                results.push(Some(SessionOutput::Tensor(
-                    self.mark_private_tensor(tensor),
-                )));
+                results.push_tensor(self.mark_private_tensor(tensor))?;
                 continue;
             }
             let root = self.root_of(vid);
@@ -1543,9 +1673,7 @@ impl Executor {
                     self.contiguous_output_tensor(vid, &shape, dtype)?
                 };
             host_output_bytes += bytes;
-            results.push(Some(SessionOutput::Tensor(
-                self.mark_private_tensor(tensor),
-            )));
+            results.push_tensor(self.mark_private_tensor(tensor))?;
         }
         // Attribution aid: at the top level, the number of graph-output bytes
         // materialized to host each run is the per-step cost of *not* keeping
@@ -1564,6 +1692,6 @@ impl Executor {
         if decode_memo_eligible {
             self.decode_memo_resolved = std::mem::take(resolved);
         }
-        Ok(ScopedRunResult::Executed(results))
+        Ok(ScopedRunResult::Executed)
     }
 }

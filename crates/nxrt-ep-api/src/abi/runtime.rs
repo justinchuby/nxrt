@@ -182,7 +182,12 @@ impl PluginRuntime {
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
                 &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
             ))?;
-            runtime.device = Some(super::device::DeviceBoundary::new(info));
+            // Stream support is a factory capability. Resolve it once while
+            // registration owns the factory, before publishing the runtime.
+            // SAFETY: the factory and its callback are pinned by this runtime.
+            let stream_aware = unsafe { (*runtime.factory).IsStreamAware }
+                .is_some_and(|query| unsafe { query(runtime.factory) });
+            runtime.device = Some(super::device::DeviceBoundary::new(info, stream_aware));
         } else {
             runtime.require_host_memory_boundary()?;
         }
@@ -490,6 +495,9 @@ pub(super) struct PluginKernelShared {
     pub(super) dynamic_output_dtypes: Option<Vec<nxrt_ir::DataType>>,
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
+    // Bound once for a selected region. Ordinary per-call Host kernels
+    // continue to use the envelope from their caller.
+    pub(super) bound_resources: Option<Arc<crate::resources::ExecutionResources>>,
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: super::host::CompiledInputBindings,
     pub(super) context_scratch: Mutex<Vec<super::host::HostContextScratch>>,
@@ -500,6 +508,28 @@ unsafe impl Send for PluginKernelShared {}
 unsafe impl Sync for PluginKernelShared {}
 
 impl PluginKernelShared {
+    pub(super) fn bind_resources(
+        &mut self,
+        resources: Arc<crate::resources::ExecutionResources>,
+    ) -> Result<()> {
+        if self.bound_resources.is_some() {
+            return Err(super::device::kernel_error(
+                "this plugin kernel already has a resource envelope. Compile a fresh program to change scopes",
+            ));
+        }
+        if !self
+            .resource_domain
+            .as_ref()
+            .is_some_and(|domain| resources.uses_domain(domain))
+        {
+            return Err(super::device::kernel_error(
+                "Plugin execution resources require the compiled program's governed model domain. Prepare scopes with the original Host provider",
+            ));
+        }
+        self.bound_resources = Some(resources);
+        Ok(())
+    }
+
     pub(super) fn call_create_state(&self, state: &mut *mut c_void) -> ort::OrtStatusPtr {
         // The ABI gives CreateState a mutable handle, but the host context
         // only exposes the immutable fused name during this call.
@@ -546,10 +576,109 @@ pub struct PreparedDeviceInvocation {
     host_slots: Box<[usize]>,
 }
 
+/// One checked input/output geometry borrowed from a prepared resident call.
+/// All uploads and dispatches through this handle use the same symbol binding.
+pub struct ResolvedDeviceInvocation<'a> {
+    shared: &'a Arc<PluginKernelShared>,
+    partition: std::borrow::Cow<'a, super::device::Partition>,
+}
+
+impl ResolvedDeviceInvocation<'_> {
+    /// Exact output loan sizes in compiled port order.
+    pub fn output_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.partition.output_bytes()
+    }
+
+    /// Seed an input, reusing a supplied exact backing or allocating on a miss.
+    /// The exact runtime's stream owns one reusable synchronous Host upload
+    /// workspace. Empty symbolic seeds reserve a token without copying bytes.
+    pub fn upload_input(
+        &self,
+        stream: &super::PluginDeviceStream,
+        slot: usize,
+        bytes: &[u8],
+        loan: &mut Option<super::PluginDeviceAllocation>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let storage = if loan.is_some() {
+            super::device::ResidentUploadStorage::Caller(loan)
+        } else {
+            super::device::ResidentUploadStorage::Allocate
+        };
+        super::device::upload_resident_input(
+            self.shared,
+            &self.partition,
+            slot,
+            bytes,
+            storage,
+            Some(stream),
+        )
+    }
+
+    /// Prepare one fenced invocation with dynamic scratch outside capture.
+    /// Supply exclusive loans from an earlier completed run, or an empty Vec.
+    /// Every request is rechecked against the current byte limit. Only the
+    /// matching prefix is reused. A changed suffix is allocated on demand.
+    /// Preparation takes the output and scratch loans only after admission.
+    pub fn prepare_budgeted_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+    ) -> Result<super::PreparedBudgetedDispatch> {
+        self.prepare(
+            stream,
+            inputs
+                .iter()
+                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+            outputs,
+            super::device::DispatchWorkspace::Budgeted {
+                loans: scratch,
+                byte_limit: scratch_byte_limit,
+            },
+        )
+        .map(super::PreparedBudgetedDispatch::new)
+    }
+
+    fn prepare<'a>(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: impl ExactSizeIterator<Item = super::DeviceDispatchInput<'a>>,
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        workspace: super::device::DispatchWorkspace<'_>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        super::device::prepare_dispatch(
+            self.shared,
+            &self.partition,
+            stream,
+            inputs,
+            outputs,
+            workspace,
+        )
+    }
+}
+
 impl PreparedDeviceInvocation {
+    /// Borrow the exact compiled region for independent bindings or a new
+    /// output policy without reselecting the provider or recompiling.
+    pub fn kernel(&self) -> &PluginCompiledKernel {
+        &self.kernel
+    }
+
     /// Open an explicit submission stream for this exact strict Device runtime.
     pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
-        super::device::PluginDeviceStream::new(&self.kernel.shared)
+        self.try_open_device_stream()?.ok_or_else(|| {
+            super::device::kernel_error(
+                "prebound dispatch requires a stream-aware Device plugin with Flush",
+            )
+        })
+    }
+
+    /// A synchronous factory can execute one Host-to-Host call without a
+    /// stream. Failure to create an advertised stream always returns an error.
+    pub fn try_open_device_stream(&self) -> Result<Option<super::PluginDeviceStream>> {
+        super::device::PluginDeviceStream::try_open(&self.kernel.shared)
     }
 
     /// Whether this exact compiled invocation certifies prebound dispatch on
@@ -601,30 +730,27 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Prepare a cold trial on the exact caller stream. Its explicit `run` may
-    /// allocate Device scratch up to `scratch_byte_limit` in requested bytes,
-    /// subject to the allocator's physical budget. It returns real outputs
-    /// and the scratch loans observed for this invocation after fencing.
-    pub fn prepare_bound_warmup(
+    /// Prepare one fenced invocation with dynamic scratch outside capture.
+    /// Supply exclusive loans from an earlier completed run, or an empty Vec.
+    /// Every request is rechecked against the current byte limit. Only the
+    /// matching prefix is reused. A changed suffix is allocated on demand.
+    /// Preparation takes the output and scratch loans only after admission.
+    pub fn prepare_budgeted_dispatch(
         &self,
         stream: &super::PluginDeviceStream,
         inputs: &[&super::PluginDeviceTensor],
         outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
         scratch_byte_limit: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-    ) -> Result<super::PreparedDeviceWarmup> {
-        self.prepare_dispatch_with_workspace(
+    ) -> Result<super::PreparedBudgetedDispatch> {
+        self.resolve_resident(extents)?.prepare_budgeted_dispatch(
             stream,
-            inputs
-                .iter()
-                .map(|&input| super::DeviceDispatchInput::Resident(input)),
+            inputs,
             outputs,
-            super::device::DispatchWorkspace::Warmup {
-                byte_limit: scratch_byte_limit,
-            },
-            extents,
+            scratch,
+            scratch_byte_limit,
         )
-        .map(super::PreparedDeviceWarmup::new)
     }
 
     fn prepare_dispatch_with_workspace<'a>(
@@ -635,18 +761,36 @@ impl PreparedDeviceInvocation {
         workspace: super::device::DispatchWorkspace<'_>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PreparedDeviceDispatch> {
+        self.resolve_resident(extents)?
+            .prepare(stream, inputs, outputs, workspace)
+    }
+
+    /// Whether each invocation requires a complete explicit boundary binding.
+    pub fn requires_extents(&self) -> bool {
+        matches!(
+            self.kernel.shared.device_contract,
+            Some(super::device::DeviceContract::Explicit(_))
+        )
+    }
+
+    /// Resolve every port before allocating or uploading any input. A static
+    /// invocation borrows the compiled geometry without copying its shapes.
+    pub fn resolve_resident(
+        &self,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<ResolvedDeviceInvocation<'_>> {
         if !self.host_slots.is_empty() {
             return Err(super::device::kernel_error(
                 "bound dispatch requires resident output dispositions; request explicit readback after finishing the dispatch",
             ));
         }
         let shared = &self.kernel.shared;
-        let contract = shared
+        let partition = shared
             .device_contract
             .as_ref()
-            .expect("prepared Device invocation");
-        let partition = contract.invocation_partition(extents)?;
-        super::device::prepare_dispatch(shared, &partition, stream, inputs, outputs, workspace)
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        Ok(ResolvedDeviceInvocation { shared, partition })
     }
 
     /// Prepare an explicitly certified one-entry paired recurrent recorder.
@@ -722,24 +866,23 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Prepare a private two-bank plan for the exact compiled fixed-capacity
-    /// pair and its prefix-bounded reader. The plugin must authorize this
-    /// route explicitly; it never falls back to compact replay. The first
-    /// logical prefix is empty even though both physical K/V banks are full
-    /// capacity. Device bytes beyond the checked prefix are unspecified. Only
-    /// the certified attention result may have Host disposition.
+    /// Prepare a private fixed-capacity pair with a prefix-bounded reader.
+    /// Append requires an additional write-range declaration. Neither mode
+    /// falls back to compact replay. Only the certified attention result may
+    /// leave the plan. The prefix begins empty and the inactive tail is opaque.
     #[doc(hidden)]
     pub fn prepare_fixed_pair_replay(
         &self,
         maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
         state_pairs: &[(usize, usize); 2],
+        storage: crate::device_recording::FixedReplayStorage,
     ) -> Result<super::PreparedDeviceReplay> {
         super::device::prepare_replay(
             &self.kernel.shared,
             &self.host_slots,
             maximum_extents,
             state_pairs,
-            super::device::ReplayMode::FixedStep,
+            super::device::ReplayMode::FixedStep(storage),
         )
     }
 
@@ -783,7 +926,7 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Upload one nonempty input once and retain it on this invocation's
+    /// Upload one input once and retain it on this invocation's
     /// Device allocator. Rebind the returned tensor with
     /// [`super::PluginDeviceInput::Resident`] to avoid uploading it on each run.
     pub fn upload_input(
@@ -800,7 +943,26 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Synchronously upload a nonempty input into exact caller-owned Device
+    /// Fill one exact, zero-initialized Host staging range and upload it
+    /// synchronously. The callback runs before taking the Device transaction
+    /// lock. A callback error submits nothing. An ambiguous transfer retains
+    /// both endpoints under the same quarantine as [Self::upload_input].
+    pub fn upload_input_with(
+        &self,
+        slot: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<super::PluginDeviceTensor> {
+        let shared = &self.kernel.shared;
+        let contract = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation")
+            .invocation_partition(extents)?;
+        super::device::upload_filled_input(shared, &contract, slot, fill)
+    }
+
+    /// Synchronously upload an input into exact caller-owned Device
     /// backing without allocating a new Device buffer. Validation or busy
     /// rejection keeps the loan. Once a transfer starts, a failed completion
     /// quarantines the backing instead of making it writable again.
@@ -832,7 +994,7 @@ impl PreparedDeviceInvocation {
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::upload_resident_input(shared, &contract, slot, bytes, storage)
+        super::device::upload_resident_input(shared, &contract, slot, bytes, storage, None)
     }
 
     /// Run with Host seeds or read-only residents in compiled input order.
@@ -847,13 +1009,47 @@ impl PreparedDeviceInvocation {
         inputs: Vec<super::PluginDeviceInput<'_>>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<Vec<super::PluginDeviceOutput>> {
+        self.run_to(
+            inputs,
+            extents,
+            super::device::StagedReadback,
+            &mut super::PluginDevicePorts::default(),
+        )
+    }
+
+    /// Read Host results directly into the supplying provider's owned buffers.
+    /// Every requested readback must succeed before any output can escape.
+    pub fn run_in(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+        ports: &mut super::PluginDevicePorts,
+    ) -> Result<Vec<super::PluginDeviceOutput<crate::HostOutputBytes>>> {
+        self.run_to(inputs, extents, owner, ports)
+    }
+
+    fn run_to<T: super::device::ReadbackTarget>(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        target: T,
+        ports: &mut super::PluginDevicePorts,
+    ) -> Result<Vec<super::PluginDeviceOutput<T::Output>>> {
         let shared = &self.kernel.shared;
         let partition = shared
             .device_contract
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::execute_prepared_device(shared, &partition, inputs, &self.host_slots)
+        super::device::execute_prepared_device(
+            shared,
+            &partition,
+            inputs,
+            &self.host_slots,
+            target,
+            ports,
+        )
     }
 }
 
@@ -895,6 +1091,20 @@ impl PluginCompiledKernel {
                 "external producer requires exactly one compiled input and output",
             ));
         }
+        // Reject before a producer can enqueue work on a stream that
+        // cannot validate its range. The actual pointer is checked at use.
+        if self
+            .shared
+            .runtime
+            .lib
+            .extensions()
+            .validate_external_device_range
+            .is_none()
+        {
+            return Err(super::device::kernel_error(
+                "plugin lacks external device range validation v1; use plugin-owned storage",
+            ));
+        }
         Ok(())
     }
 
@@ -917,6 +1127,46 @@ impl PluginCompiledKernel {
             .expect("checked Device plan")
             .static_partition()?;
         super::device::execute_external_to_device(&self.shared, contract, producer)
+    }
+
+    /// Attach the session's prepared scopes before publishing this strict
+    /// Device kernel. A cloned kernel, prepared call or replay cannot be rebound.
+    pub fn bind_device_resources(
+        &mut self,
+        resources: Arc<crate::resources::ExecutionResources>,
+    ) -> Result<()> {
+        let shared = Arc::get_mut(&mut self.shared).ok_or_else(|| super::device::kernel_error(
+            "cannot attach resources to a shared Device kernel. Bind the original compiled kernel before preparing calls or cloning it",
+        ))?;
+        shared.device_contract.as_ref().ok_or_else(|| super::device::kernel_error(
+            "binding Device resources requires a strict Device kernel. Pass Host resources through the invocation context",
+        ))?.resident_output_count()?;
+        shared.bind_resources(resources)
+    }
+
+    /// Check a retained region before adopting its graph in another executor.
+    pub fn check_bound_resources(
+        &self,
+        actual: Option<&crate::resources::ExecutionResources>,
+    ) -> Result<()> {
+        if let Some(expected) = self.shared.bound_resources.as_deref()
+            && !actual.is_some_and(|actual| std::ptr::eq(expected, actual))
+        {
+            return Err(EpError::KernelFailed(
+                "compiled plugin region requires its original prepared resource envelope. Recompile the source graph with the current scopes".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the factory advertises explicit streams for Device submissions.
+    /// Opening a stream can still fail and must never silently change the plan.
+    pub fn supports_device_stream(&self) -> bool {
+        self.shared
+            .runtime
+            .device
+            .as_ref()
+            .is_some_and(|boundary| boundary.stream_aware)
     }
 
     /// Fix the output disposition of a reusable, stateless Device invocation.
@@ -1111,21 +1361,22 @@ impl PluginCompiledKernel {
         mut context: HostKernelContext<'a>,
         execution: crate::resources::KernelExecutionContext<'a>,
     ) -> Result<HostKernelContext<'a>> {
-        if let Some(resources) = execution.resources() {
+        if self.shared.bound_resources.is_some() {
+            self.check_bound_resources(execution.resources())?;
+        } else if let Some(resources) = execution.resources() {
             let domain = self.shared.resource_domain.as_ref().ok_or_else(|| EpError::KernelFailed(
                 "plugin received native resources but compilation had no governed model domain; compile with the configured governed Host provider".into()))?;
             if !resources.uses_domain(domain) {
                 return Err(EpError::KernelFailed("plugin execution resources belong to another model domain; prepare scopes from this compiled graph's domain".into()));
             }
         }
-        context.resources = execution.resources();
+        context.bind_host_caller(&self.shared.runtime.lib, execution.resources());
         context.output_provider = execution.output_provider;
-        context.native_code = Some(&self.shared.runtime.lib);
         context.prepare_scratch(
             self.shared.host_provider.as_ref(),
             self.shared.scratch_peak.as_ref(),
             execution.workspace(),
-        );
+        )?;
         let mut states = self.shared.states.lock().map_err(|_| {
             EpError::KernelFailed(
                 "plugin fused-subgraph state mutex was poisoned; recreate the session".into(),

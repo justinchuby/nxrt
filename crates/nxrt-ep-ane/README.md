@@ -60,9 +60,11 @@ variable pointing to trusted native code.
   single-output LayerNormalization (opset 17+, last axis, vector scale and
   optional vector bias). The compiler makes the final hardware feasibility
   check. Compilation errors propagate to the caller.
-- `ai.onnx.ml::TreeEnsemble-5` lowers one FP16 tree with one target and `SUM`
-  into static feature slices, comparisons, and selections. Larger forests
-  and other aggregate functions need a traversal-based EP.
+- `ai.onnx.ml::TreeEnsemble-5` lowers bounded FP16 forests into feature
+  slices, comparisons and selections. SUM folds constant roots in order
+  when at most one tree varies. Other sums use device arithmetic and may
+  differ at FP16 rounding ties. SOFTMAX_ZERO requires a terminal result
+  because the surface reader restores undefined probabilities to NaN.
 - Host tensors cross the plugin boundary. The kernel stages inputs and outputs
   through reusable IOSurfaces and waits for completion on every call. Inline
   immutable weights become constants. Session-certified immutable boundary
@@ -71,7 +73,19 @@ variable pointing to trusted native code.
   has no packed quantization, dynamic KV cache, token generation loop or
   per-engine scheduling. The session test builds IR directly.
 
-## In-process FP32 graphs with FP16 compute
+## FP32 graphs with FP16 compute
+
+Set `ep.ane.allow_fp16_compute=1` in `PluginSessionOptions` to allow FP16
+computation on supported static graphs with FP32 ports. Omitting the option
+or setting it to `0` keeps the default FP16-only plugin contract. Each new
+session reads its own value. Bind fixed input dimensions on the session. The
+plugin folds shape expressions on its private graph and reports inferred
+output dimensions before allocation. Unresolved or conflicting dimensions
+decline the claim. The source graph retains its symbolic declarations.
+For large filters and projections the plugin borrows host-certified immutable
+bytes during discovery and compilation. It keeps no host pointer after either
+callback. The ANE program still owns its packed constants. Overridable inputs
+are never borrowed as weights.
 
 Call `AneExecutionProvider::compile_fp32_with_fp16_compute` explicitly on a
 loaded graph with inline weights. This opt-in path compiles one ANE
@@ -89,8 +103,30 @@ axis input at opset 20 and later. The convolutional subset also
 accepts selected opset 7–17 signatures. It supports spatial inference
 BatchNormalization with four immutable channel vectors, padded MaxPool,
 GlobalAveragePool, static Flatten and unit-coefficient Gemm with
-transposed immutable weights and optional channel bias. Single-output
-inference Dropout supports the legacy ratio attribute at opsets 7–11
+transposed immutable weights and optional channel bias. At opset 29 Gemm
+also accepts higher-rank activations and either matrix orientation.
+The explicit FP16 compute path can pack immutable FP16 or BF16 projection
+parameters directly from their original bytes. Internal BF16 projections
+use FP16 arithmetic and range, so their rounding can differ from BF16.
+It supports last-axis RMSNormalization and depthwise CausalConvWithState
+with optional bias, history, SiLU and a raw input history output.
+
+RotaryEmbedding supports packed and head-major inputs with per-token
+sine and cosine tables, including partial and interleaved rotation. Static
+rank-two Gather indices select rows or columns from immutable matrices at
+compile time. Grouped Attention accepts explicit zero softcap and internal
+FP16 or BF16 projections with matching operand types. Positive softcap and
+runtime position IDs remain unsupported.
+
+LinearAttention (opset 27+) accepts packed FP32 inputs with equal head
+counts, optional incoming state and up to 4096 tokens. All four update
+rules use FP16 compute in blocks of up to 32 tokens. Only the current
+state crosses a block boundary. Delta updates use a triangular solve
+that avoids large intermediate powers for correlated keys. Per-token
+state trajectories are unsupported. A full reverse Gather with constant
+INT64 indices lowers to a device reverse.
+
+Single-output inference Dropout supports the legacy ratio attribute at opsets 7–11
 and an optional immutable scalar ratio input at opset 12 and later.
 Training and non-spatial normalization are excluded.
 
@@ -171,7 +207,9 @@ asynchronous requests and waits for every accepted request before returning.
 For classifier-free guidance, pass two ordered `Invocation` values to
 `AneReplicas::execute`. Borrow the same dense latent and timestep views
 and supply separate context and output views. Matching inputs reuse the
-first lane's IOSurface within the wave. The host combines both predictions.
+first lane's IOSurface within the wave. A secondary lane allocates a private
+input surface only on its first nonshared use of that input and retains it
+for later waves. The host combines both predictions.
 One available engine runs them in order. macOS controls physical placement.
 For long graphs, measure `execute_staggered(&mut jobs, interval)` against
 simultaneous submission. A 250 µs interval improved overlap on the M5 Ultra

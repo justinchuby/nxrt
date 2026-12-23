@@ -106,6 +106,24 @@ class ExitCodeTests(unittest.TestCase):
 
 
 class RunCaseTests(unittest.TestCase):
+    def test_tensor_roundtrip_preserves_scalars_and_scan_rows(self) -> None:
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as work_dir:
+            path = Path(work_dir) / "tensor.nxrt"
+            for value in (
+                np.array(True),
+                np.array(7, dtype=np.int64),
+                np.array([7], dtype=np.int64),
+                np.empty((0, 4), dtype=np.uint32),
+                np.arange(8, dtype=np.uint32).reshape(2, 4)[:, ::-1],
+            ):
+                with self.subTest(shape=value.shape, dtype=value.dtype):
+                    run_onnx_tests.write_tensor(path, value)
+                    np.testing.assert_array_equal(
+                        run_onnx_tests.read_tensor(path), value, strict=True
+                    )
+
     def test_current_reference_evaluator_reaches_output_comparison(self) -> None:
         import numpy as np
 

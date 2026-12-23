@@ -477,3 +477,84 @@ fn compare<const M: usize, const D: usize>() -> Result<(), Box<dyn std::error::E
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Apple Silicon, IOSurface access and NXRT_ANE_PLUGIN"]
+fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::PluginSessionOptions;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 16, 1, 1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 16, 1, 1]));
+    // The provider must infer this output from the fixed input without
+    // changing the public graph's symbolic declaration.
+    let batch = nxrt_ir::Dim::Symbolic(graph.intern_symbol("result_batch"));
+    graph.value_mut(y).set_dim(0, batch);
+    graph.add_input(x);
+    graph.add_output(y);
+    let w = graph.create_named_value("filter", DataType::Float32, static_shape([16, 16, 1, 1]));
+    // A 1 KiB filter exceeds the adapter's small literal metadata budget.
+    let mut filter = vec![0f32; 16 * 16];
+    for i in 0..16 {
+        filter[17 * i] = -1.;
+    }
+    graph.set_initializer(
+        w,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![16, 16, 1, 1],
+            bytemuck::cast_slice(&filter).to_vec(),
+        ))),
+    );
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1, 16, 1, 1]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w)],
+        vec![z],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(z)], vec![y]));
+    let build = |setting: Option<&str>| -> Result<InferenceSession, Box<dyn std::error::Error>> {
+        let options = PluginSessionOptions::new(
+            setting.map(|v| ("ep.ane.allow_fp16_compute".into(), v.to_owned())),
+        )?;
+        let provider = PluginExecutionProvider::new(
+            NativePluginSpec::host(
+                std::env::var("NXRT_ANE_PLUGIN")?.into(),
+                Some("ane".into()),
+                "ane",
+                "ane",
+                options,
+                PluginPlacement::Exclusive,
+            )?,
+            Arc::new(CpuExecutionProvider::new()?),
+        )?;
+        Ok(InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(Default::default()))
+            .execution_provider(Arc::new(provider))
+            .build()?)
+    };
+    let mut session = build(Some("1"))?;
+    let mut hidden_states = 0;
+    session.visit_initial_node_execution_states(|_, _| {
+        hidden_states += 1;
+        Ok(())
+    })?;
+    assert_eq!(hidden_states, 0);
+    assert!(build(None).is_err());
+    assert!(build(Some("0")).is_err());
+    assert!(build(Some("true")).is_err());
+    assert_eq!(session.graph().num_nodes(), 1);
+    assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+    let data = std::array::from_fn::<_, 16, _>(|i| i as f32 / 2. - 4.);
+    let input = Tensor::from_f32(&[1, 16, 1, 1], &data)?;
+    let wrong = Tensor::from_f32(&[2, 16, 1, 1], &[0.; 32])?;
+    assert!(session.run(&[("x", &wrong)]).is_err());
+    let result = session.run(&[("x", &input)])?;
+    assert_eq!(result[0].shape, [1, 16, 1, 1]);
+    assert_eq!(result[0].dtype, DataType::Float32);
+    for (actual, x) in result[0].to_vec_f32().into_iter().zip(data) {
+        assert!((actual - 1. / (1. + x.exp())).abs() < 0.002);
+    }
+    Ok(())
+}

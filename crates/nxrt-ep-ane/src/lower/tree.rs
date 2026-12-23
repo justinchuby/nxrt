@@ -9,6 +9,12 @@ use std::collections::HashMap;
 
 use crate::{Result, error};
 
+pub(crate) fn needs_nan_restore(node: &Node) -> bool {
+    node.domain() == "ai.onnx.ml"
+        && node.op_type == "TreeEnsemble"
+        && node.attr("post_transform").and_then(|a| a.as_int()) == Some(3)
+}
+
 pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> Result<Tensor> {
     let [x] = args else {
         return Err(error("TreeEnsemble needs one feature tensor"));
@@ -64,6 +70,21 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
             "TreeEnsemble batch, targets and selections exceed the {MAX_SCORE_CELLS}-cell MIL budget; use a smaller batch or a traversal-based EP"
         )));
     }
+    // A constant ensemble offset can be folded into each possible leaf
+    // when at most one tree varies. Fold in root order with IEEE rounding:
+    // ANE addition can round halfway FP16 sums away from zero.
+    let constants: HashMap<_, _> = forest
+        .postorder()
+        .filter_map(|(id, s)| match (s.yes, s.no) {
+            (Branch::Leaf(a), Branch::Leaf(b)) if a == b => Some((id, a)),
+            _ => None,
+        })
+        .collect();
+    let mut varying = forest.roots().iter().filter(|r| !constants.contains_key(r));
+    let selected = varying.next().copied();
+    let fold = forest.aggregation() == Aggregation::Sum
+        && forest.roots().len() > 1
+        && varying.next().is_none();
     let mut columns = HashMap::new();
     let mut leaves = HashMap::new();
     let mut results = HashMap::new();
@@ -80,7 +101,15 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
                 std::collections::hash_map::Entry::Vacant(slot) => {
                     let (target, weight) = forest.leaves()[index];
                     let mut row = vec![initial; targets];
-                    row[target] = weight as f32;
+                    if fold {
+                        for root in forest.roots() {
+                            let leaf = constants.get(root).copied().unwrap_or(index);
+                            let (slot, w) = forest.leaves()[leaf];
+                            row[slot] = half::f16::from_f32(row[slot] + w as f32).to_f32();
+                        }
+                    } else {
+                        row[target] = weight as f32;
+                    }
                     Ok(*slot.insert(b.constant(&row, [1, targets]).map_err(error)?))
                 }
             },
@@ -131,16 +160,23 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
                 selected
             }
         };
-        let is_nan = b.not_equal(&column, &column).map_err(error)?;
+        let ordered = b
+            .less_than_or_equal_to(&column, &scalar(f64::INFINITY)?)
+            .map_err(error)?;
         let missing = if split.missing { yes } else { no };
-        results.insert(id, b.select(&is_nan, &missing, &value).map_err(error)?);
+        results.insert(id, b.select(&ordered, &value, &missing).map_err(error)?);
     }
     let mut score = b
         .constant(&vec![initial; targets], [1, targets])
         .map_err(error)?;
     // Root order is observable for FP16 SUM. Ordered comparisons preserve
     // the previous score on ties and ignore NaN weights for MIN/MAX.
-    for root in forest.roots() {
+    let roots = if fold {
+        std::slice::from_ref(selected.as_ref().unwrap_or(&forest.roots()[0]))
+    } else {
+        forest.roots()
+    };
+    for root in roots {
         let value = results
             .get(root)
             .ok_or_else(|| error("TreeEnsemble root was not lowered"))?;
@@ -175,16 +211,16 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
             let positive = b.logical_and(&positive, &below_inf).map_err(error)?;
             let negative = b.logical_and(&negative, &above_neg_inf).map_err(error)?;
             let one = scalar(1.0)?;
-            // ANE admits one target: its unmasked finite score normalizes to one.
-            let otherwise = b
-                .select(&negative, &one, &scalar(f64::NAN)?)
-                .map_err(error)?;
+            // Encode undefined probabilities as -1 until surface readback.
+            let otherwise = b.select(&negative, &one, &scalar(-1.)?).map_err(error)?;
             b.select(&positive, &one, &otherwise).map_err(error)
         }
         PostTransform::SoftmaxZero => {
             let cutoff = nxrt_ep_ops::score_transform::softmax_zero_f16_cutoff().to_f64();
             let cutoff = scalar(cutoff)?;
             let negative_infinity = scalar(f64::NEG_INFINITY)?;
+            let undefined = scalar(-1.)?;
+
             let zero = scalar(0.0)?;
             (|| {
                 let masked = b.less_than_or_equal_to(&b.absolute(&score)?, &cutoff)?;
@@ -193,7 +229,9 @@ pub(super) fn lower(b: &Builder, node: &Node, version: u64, args: &[Tensor]) -> 
                 let terms = b.exponent(&b.subtraction(&logits, &maximum)?)?;
                 let terms = b.select(&masked, &zero, &terms)?;
                 let total = b.reduction_sum(&terms, &[-1])?;
-                b.division(&terms, &total)
+                // ANE can saturate NaNs. Probabilities never equal -1.
+                let normalized = b.division(&terms, &total)?;
+                b.select(&b.equal(&total, &zero)?, &undefined, &normalized)
             })()
             .map_err(error)
         }

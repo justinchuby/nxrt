@@ -202,6 +202,106 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
 }
 
 #[test]
+fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let context = nxrt_ir::graph_rewrite::PassContext::new();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, hidden, y] = ["x", "hidden", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![hidden]));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(hidden)], vec![y]));
+
+    let mut unknown_rank = graph.clone();
+    unknown_rank.value_mut(x).clear_shape();
+    let mut unknown_private_dtype = graph.clone();
+    unknown_private_dtype.value_mut(hidden).clear_dtype();
+    let mut unbound_output = graph.clone();
+    let unbound =
+        unbound_output.create_named_value("unbound", DataType::Float32, static_shape([2]));
+    unbound_output.add_output(unbound);
+    let mut only_forwarded = graph.clone();
+    only_forwarded.set_outputs(vec![x]);
+    let (nested, _) = if_graph();
+    let mut unknown_nested_rank = nested.clone();
+    let port = unknown_nested_rank.outputs()[0];
+    unknown_nested_rank.value_mut(port).clear_shape();
+    let leaf = cpu.fork_for_native_execution().unwrap();
+
+    let mut forwarding = graph.clone();
+    forwarding.set_outputs(vec![x, y]);
+    let offers = compiler
+        .claim_host_regions(
+            &forwarding,
+            leaf.as_ref(),
+            &[],
+            TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
+            HostRegionSearch::CompleteGraph,
+        )
+        .unwrap();
+    assert_eq!(offers.len(), 1);
+    assert_eq!(offers[0].output_values, [y]);
+    let wrong_signature = TensorBodyRequest {
+        initializer_resolver: None,
+        execution_resources: None,
+        output_storage: TensorBodyOutputStorage::KernelOwned,
+        scope: GraphKernelScope::Unscoped,
+        graph: &forwarding,
+        nodes: &offers[0].node_ids,
+        inputs: forwarding.inputs(),
+        outputs: &offers[0].output_values,
+    };
+    let Err(error) = compiler.compile_root_host_program(wrong_signature, leaf.clone(), &context)
+    else {
+        panic!("root compilation requires the original outputs, not the offer's computed ports");
+    };
+    assert!(
+        error.to_string().contains("original ordered ports"),
+        "{error}"
+    );
+
+    for (source, accepted) in [
+        (unknown_rank, true),
+        (unknown_private_dtype, false),
+        (unbound_output, false),
+        (only_forwarded, false),
+        (forwarding, true),
+        (unknown_nested_rank, false),
+        (nested, true),
+        (graph, true),
+    ] {
+        let compiled = cpu
+            .compile_whole_host_program(&source, &compiler, &context)
+            .unwrap();
+        assert_eq!(compiled.is_some(), accepted);
+        let direct = compiler
+            .compile_root_host_program(
+                TensorBodyRequest {
+                    initializer_resolver: None,
+                    execution_resources: None,
+                    output_storage: TensorBodyOutputStorage::KernelOwned,
+                    scope: GraphKernelScope::Unscoped,
+                    graph: &source,
+                    nodes: &source.topological_order().unwrap(),
+                    inputs: source.inputs(),
+                    outputs: source.outputs(),
+                },
+                leaf.clone(),
+                &context,
+            )
+            .unwrap();
+        assert_eq!(direct.is_some(), accepted);
+    }
+}
+
+#[test]
 fn native_compiler_executes_arbitrary_if_bodies_and_rebinds_dynamic_inputs() {
     let weights = Arc::new(WeightStore::new());
     let ep = provider(weights.clone());
@@ -485,6 +585,37 @@ fn selected_host_loop_checks_actual_scan_extent_before_publication() {
             assert!(error.contains("output slot 1 shape [1, 2]"), "{error}");
         }
     }
+}
+
+#[test]
+fn whole_host_discovery_declines_when_a_required_rewrite_cannot_run() {
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let (mut graph, node) = if_graph();
+    let claim = |graph: &Graph| {
+        compiler.claim_host_regions(
+            graph,
+            leaf.as_ref(),
+            &[],
+            TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
+            HostRegionSearch::CompleteGraph,
+        )
+    };
+    assert_eq!(claim(&graph).unwrap().len(), 1);
+    graph
+        .subgraph_mut(node, &"then_branch".into())
+        .unwrap()
+        .set_opset_import("", u64::MAX);
+    assert!(matches!(
+        leaf.lower_closed_region(&graph),
+        Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. })
+    ));
+    assert!(claim(&graph).unwrap().is_empty());
 }
 
 #[test]

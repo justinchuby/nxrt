@@ -56,7 +56,9 @@ pub use paged_index::{
     token_major_element_offset,
 };
 pub use prefix_cache::PrefixCache;
-pub use telemetry::{Applicability, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot};
+pub use telemetry::{
+    Applicability, KvNotApplicable, KvPageTraffic, KvTelemetry, KvTelemetrySnapshot,
+};
 pub use tiered::{RuntimeTieringPolicy, StateStorageDisposition};
 pub use tiered_prefix_store::{
     DEFAULT_PREFIX_BLOCK_TOKENS, PrefixBlockHash, TieredPrefixBlock, TieredPrefixConfig,
@@ -87,7 +89,33 @@ pub fn kv_capacity_bucket(len: usize, hard_max: usize) -> usize {
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(MIN_BUCKET_DEFAULT);
-    len.next_power_of_two().max(min_bucket).min(hard_max)
+    len.checked_next_power_of_two()
+        .unwrap_or(hard_max)
+        .max(min_bucket)
+        .min(hard_max)
+}
+
+/// Decide how much committed KV storage is needed before choosing how to
+/// provide it. The caller supplies the tightest model and deployment limit.
+/// A bucket is a proposal. The backend still has to admit its resources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvCapacityPlan {
+    Unchanged,
+    GrowTo(std::num::NonZeroUsize),
+    Exceeded,
+}
+
+/// Check the unrounded request before clamping a bucket. An existing physical
+/// allocation cannot authorize a request beyond the semantic limit.
+pub fn plan_kv_capacity(current: usize, required: usize, limit: usize) -> KvCapacityPlan {
+    if required > limit {
+        KvCapacityPlan::Exceeded
+    } else if required <= current {
+        KvCapacityPlan::Unchanged
+    } else {
+        let target = kv_capacity_bucket(required, limit);
+        KvCapacityPlan::GrowTo(std::num::NonZeroUsize::new(target).expect("positive KV request"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,18 +166,12 @@ pub fn ensure_kv_capacity<B>(backend: &mut B, required: usize) -> Result<KvCapac
 where
     B: KvCapacityGrowthBackend,
 {
-    let hard_max = backend.hard_max_capacity();
-    if required > hard_max {
-        return Err(backend.capacity_exceeded(required));
-    }
     let old_capacity = backend.current_capacity();
-    if required <= old_capacity {
-        return Ok(KvCapacityGrowth::Unchanged);
-    }
-    let new_capacity = kv_capacity_bucket(required, hard_max);
-    if new_capacity <= old_capacity {
-        return Ok(KvCapacityGrowth::Unchanged);
-    }
+    let new_capacity = match plan_kv_capacity(old_capacity, required, backend.hard_max_capacity()) {
+        KvCapacityPlan::Exceeded => return Err(backend.capacity_exceeded(required)),
+        KvCapacityPlan::Unchanged => return Ok(KvCapacityGrowth::Unchanged),
+        KvCapacityPlan::GrowTo(target) => target.get(),
+    };
     let valid_len = backend.valid_len();
     let grown_buffers = backend.build_grown_buffers(new_capacity, valid_len)?;
     let grown_mask = backend.build_grown_mask(new_capacity, valid_len)?;
@@ -421,6 +443,7 @@ pub enum KvError {
 mod tests {
     use super::{
         KvCapacityGrowth, KvCapacityGrowthBackend, ensure_kv_capacity, kv_capacity_bucket,
+        plan_kv_capacity,
     };
 
     #[test]
@@ -432,6 +455,21 @@ mod tests {
         assert_eq!(kv_capacity_bucket(256, hard), 256);
         assert_eq!(kv_capacity_bucket(257, hard), 512);
         assert_eq!(kv_capacity_bucket(5000, hard), 8192);
+    }
+
+    #[test]
+    fn capacity_plan_checks_semantic_limits_before_rounding() {
+        use super::KvCapacityPlan::{Exceeded, GrowTo, Unchanged};
+        assert_eq!(plan_kv_capacity(0, 0, 0), Unchanged);
+        assert_eq!(plan_kv_capacity(8, 8, 16), Unchanged);
+        assert_eq!(plan_kv_capacity(4096, 2052, 2051), Exceeded);
+        assert_eq!(plan_kv_capacity(0, 1, 0), Exceeded);
+        for limit in [2051, usize::MAX] {
+            assert_eq!(
+                plan_kv_capacity(0, limit, limit),
+                GrowTo(limit.try_into().unwrap())
+            );
+        }
     }
 
     #[test]

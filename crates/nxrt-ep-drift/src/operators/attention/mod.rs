@@ -9,6 +9,7 @@ use nxrt_ir::{DataType, Node, Shape};
 use super::{Backend, DeviceGraph, bhwc, checked_dims, diagnostic};
 
 mod append;
+pub(crate) mod indexed;
 pub(super) mod lowering;
 
 pub(super) struct Attention<'a> {
@@ -425,8 +426,16 @@ impl AttentionSpec {
                 key_prefix.unwrap_or_else(|| key_layout.into()),
                 mask_limit.clone(),
             )?;
-            let probability =
-                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
+            let probability = if metal_subgroup
+                && queries > 1
+                && past > 0
+                && total_keys >= 256
+                && builder.supports_x_workgroup(32)?
+            {
+                lowering::simd_row_softmax(builder, logits)?
+            } else {
+                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?
+            };
             lowering::values_with_bound(
                 builder,
                 probability,
@@ -612,8 +621,8 @@ impl AttentionSpec {
     }
 
     pub(crate) fn packed_geometry(&self, shapes: &[Vec<usize>]) -> Option<([i32; 16], Vec<usize>)> {
-        let mut resolved = self.geometry_with_options(shapes, false)?;
-        Some((resolved.geometry, resolved.outputs.pop()?))
+        let resolved = self.geometry_with_options(shapes, false)?;
+        Some((resolved.geometry, resolved.outputs.into_iter().next()?))
     }
 
     fn geometry_with_options<'a>(
@@ -793,6 +802,7 @@ impl Attention<'_> {
             past: self.geometry[5] as usize,
             external_cache: self.external_cache,
             cache_length: self.geometry[4],
+            pages: None,
         })
     }
 }
@@ -862,6 +872,7 @@ struct AttentionKernel {
     past: usize,
     external_cache: bool,
     cache_length: i32,
+    pages: Option<indexed::Pages>,
 }
 
 impl Kernel for AttentionKernel {
@@ -894,8 +905,15 @@ impl Kernel for AttentionKernel {
             sources.push(bind_float(index)?);
         }
         let mask_bias;
+        let visibility;
         if self.mask {
             let mask = input(3).ok_or_else(invalid)?;
+            if self
+                .pages
+                .is_some_and(|p| p.boolean_mask != (mask.dtype == DataType::Bool))
+            {
+                return Err(invalid());
+            }
             match mask.dtype {
                 DataType::Float32 => sources.push(bind_float(3)?),
                 DataType::Bool => {
@@ -906,11 +924,18 @@ impl Kernel for AttentionKernel {
                     // SAFETY: each element of the validated dense boolean view is one byte.
                     let values =
                         unsafe { std::slice::from_raw_parts(pointer, mask.shape.iter().product()) };
-                    mask_bias = values
-                        .iter()
-                        .map(|&value| if value == 0 { f32::NEG_INFINITY } else { 0.0 })
-                        .collect::<Vec<_>>();
-                    sources.push(mask_bias.as_ptr().cast());
+                    if self.pages.is_some() {
+                        // Skip masked keys before the dot product, even when
+                        // invisible rows contain non-finite data.
+                        visibility = values.iter().copied().map(i32::from).collect::<Vec<_>>();
+                        sources.push(visibility.as_ptr().cast());
+                    } else {
+                        mask_bias = values
+                            .iter()
+                            .map(|&value| if value == 0 { f32::NEG_INFINITY } else { 0.0 })
+                            .collect::<Vec<_>>();
+                        sources.push(mask_bias.as_ptr().cast());
+                    }
                 }
                 _ => return Err(invalid()),
             }
@@ -925,6 +950,15 @@ impl Kernel for AttentionKernel {
                         .ok_or_else(invalid)?;
                 }
             }
+        }
+        let normalized;
+        if let Some(pages) = self.pages {
+            let table = input(3 + usize::from(self.mask))
+                .filter(|view| view.dtype == DataType::Int32)
+                .ok_or_else(invalid)?;
+            // Gather must reject invalid indices even for fully masked blocks.
+            normalized = pages.indices(table)?;
+            sources.push(normalized.as_ptr().cast());
         }
         let lengths;
         if self.external_cache {

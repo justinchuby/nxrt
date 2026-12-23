@@ -2602,8 +2602,10 @@ impl NativeDecodeSession {
             .collect();
         // SAFETY: the caller guarantees affinity and synchronous completion.
         let (tensors, stats) = unsafe {
-            self.session
-                .run_with_external_tensor_bindings(&step_inputs, kv)
+            self.session.run_with_external_tensor_bindings(
+                nxrt_session::RegionInputs::Tensors(&step_inputs),
+                kv,
+            )
         }
         .context("run native decoder with external KV bindings")?;
         let logit_index = self
@@ -2790,8 +2792,12 @@ impl NativeDecodeSession {
             // SAFETY: the allocator supplies Host-accessible memory to synchronous
             // CPU kernels or the owning plugin. Scratch is exclusively writable
             // until the session returns and the allocator retains the plugin.
-            let (outputs, _) =
-                unsafe { session.run_with_external_tensor_bindings(bindings, &mut external) }?;
+            let (outputs, _) = unsafe {
+                session.run_with_external_tensor_bindings(
+                    nxrt_session::RegionInputs::Tensors(bindings),
+                    &mut external,
+                )
+            }?;
             drop(external);
             outputs
         };
@@ -3005,7 +3011,7 @@ impl NativeDecodeSession {
         let supplied_touches_state = supplied_inputs
             .iter()
             .any(|(name, _)| self.state_bindings.get(name).is_some());
-        let append = (self.has_plugin_fused
+        let append = (self.state_bindings.has_host_append
             && !self.has_request_static_inputs()
             && !supplied_touches_state
             && past_len == self.current_len
@@ -3026,7 +3032,6 @@ impl NativeDecodeSession {
             let entries = previous
                 .exclusive_entries()
                 .expect("exclusivity was checked");
-            let session_graph = self.session.graph();
             undo.reserve(entries.len());
             bound.reserve(entries.len());
             for (name, owner) in entries {
@@ -3035,20 +3040,13 @@ impl NativeDecodeSession {
                         return state.single_slot_alias;
                     }
                     let (Some(producer), Some(positions), Ok(rows)) = (
-                        state.multi_slot_alias_producer,
+                        state.multi_slot_alias,
                         position_port_name,
                         u32::try_from(append.row_count),
                     ) else {
                         return false;
                     };
-                    nxrt_session::plugin_interop::plugin_supports_host_alias(
-                        session_graph.node(producer),
-                        name,
-                        &state.output,
-                        positions,
-                        2,
-                        rows,
-                    )
+                    producer.permits(&self.session, name, &state.output, positions, rows)
                 });
                 if let Some(state) = state
                     && let Some(tensor) =
@@ -3222,8 +3220,10 @@ impl NativeDecodeSession {
                             // SAFETY: all aliased state loans are exclusive and the
                             // plugin executes synchronously on these Host allocations.
                             let (outputs, _) = unsafe {
-                                self.session
-                                    .run_with_external_tensor_bindings(&bindings, &mut external)
+                                self.session.run_with_external_tensor_bindings(
+                                    nxrt_session::RegionInputs::Tensors(&bindings),
+                                    &mut external,
+                                )
                             }?;
                             return Ok(outputs);
                         }

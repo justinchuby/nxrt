@@ -6,9 +6,10 @@ use nxrt_mobius::{
     component::LinearWeights,
     models::dense::{
         AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy, DenseDefinition,
-        DenseLayerDefinition, DenseWeights, FeedForwardWeights, FinishDefinition,
-        LayerAttentionExtensions, NormalizationKind, NormalizationWeights, PositionEncoding,
-        QkvWeights, QueryKeyNorm, ResidualKind, RotaryFactors, RotaryLayout,
+        DenseLayerDefinition, DenseModelExtensions, DenseWeights, EmbeddingNormalization,
+        FeedForwardWeights, FinishDefinition, LayerAttentionExtensions, NormalizationKind,
+        NormalizationWeights, PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind,
+        RotaryFactors, RotaryLayout,
     },
     nn::Activation,
 };
@@ -30,7 +31,66 @@ pub(super) enum NormPlacement {
     PostResidual,
 }
 
-pub(super) struct GptDecoder {
+pub(super) struct DecoderRoleLayout {
+    pub namespace: &'static str,
+    pub layer_root: &'static str,
+    pub attention_norm: &'static str,
+    pub ffn_norm: &'static str,
+    pub position_ids: Option<&'static str>,
+    pub embedding_norm_after_position: Option<&'static str>,
+    pub head_weight: &'static str,
+}
+
+pub(super) const GPT_ROLES: DecoderRoleLayout = DecoderRoleLayout {
+    namespace: "transformer",
+    layer_root: "h",
+    attention_norm: "ln_1",
+    ffn_norm: "ln_2",
+    position_ids: None,
+    embedding_norm_after_position: None,
+    head_weight: HEAD,
+};
+
+pub(super) enum HeadBias {
+    Required(&'static str),
+    TieWithEmbedding {
+        parameter: &'static str,
+        alias: &'static str,
+    },
+}
+
+impl HeadBias {
+    fn bind(
+        &self,
+        roles: &mut Roles<'_>,
+        source: &AdmittedSafeTensors,
+        tied: bool,
+        vocab: usize,
+    ) -> Result<String> {
+        match *self {
+            Self::Required(name) => roles.take(name, &[vocab]),
+            Self::TieWithEmbedding { parameter, alias } => {
+                if !tied {
+                    roles.omit(alias, &[vocab])?;
+                    return roles.take(parameter, &[vocab]);
+                }
+                if !roles.source.contains_key(alias) {
+                    return roles.take(parameter, &[vocab]);
+                }
+                if roles.source.contains_key(parameter) {
+                    roles.omit(parameter, &[vocab])?;
+                    ensure!(
+                        source.tensor_bytes(parameter) == source.tensor_bytes(alias),
+                        "tied decoder bias keys {parameter:?} and {alias:?} differ; restore their original identical tensor bytes"
+                    );
+                }
+                roles.take(alias, &[vocab])
+            }
+        }
+    }
+}
+
+pub(super) struct AffineDecoder {
     pub family: &'static str,
     pub hidden: usize,
     pub heads: usize,
@@ -42,7 +102,8 @@ pub(super) struct GptDecoder {
     pub epsilon: f32,
     pub activation: Activation,
     pub tied: bool,
-    pub head_bias: bool,
+    pub head_bias: Option<HeadBias>,
+    pub roles: DecoderRoleLayout,
     pub token_embedding: &'static str,
     pub position: Position,
     pub norm_placement: NormPlacement,
@@ -58,7 +119,7 @@ pub(super) struct Projections {
     pub window: Option<usize>,
 }
 
-impl GptDecoder {
+impl AffineDecoder {
     pub(super) fn prepare_conv1d(self, dtype: Option<DataType>) -> Result<PreparedDecoder> {
         let hidden = self.hidden;
         let qkv = hidden
@@ -113,27 +174,41 @@ impl GptDecoder {
             "{family} checkpoint exceeds the 16384-tensor limit; select a supported model"
         );
         let bare = self.token_embedding;
-        let prefixed = format!("transformer.{bare}");
+        let prefixed = format!("{}.{bare}", self.roles.namespace);
         let prefix = match (
             source.tensor_bytes(&prefixed).is_some(),
             source.tensor_bytes(bare).is_some(),
         ) {
-            (true, false) => "transformer.",
-            (false, true) => "",
+            (true, false) => Some(self.roles.namespace),
+            (false, true) => None,
             _ => anyhow::bail!(
                 "{family} must contain exactly one of {prefixed:?} or {bare:?}; restore the original checkpoint namespace"
             ),
         };
         let hidden = self.hidden;
         let vocab = self.vocab;
-        let embedding_key = format!("{prefix}{bare}");
+        let qualify = |name: &str| {
+            prefix.map_or_else(|| name.to_owned(), |prefix| format!("{prefix}.{name}"))
+        };
+        let embedding_key = qualify(bare);
         let mut roles = Roles::new(source, &embedding_key, dtype)?;
         let embedding = roles.take(&embedding_key, &[vocab, hidden])?;
+        if let Some(position_ids) = self.roles.position_ids {
+            roles.omit_position_ids(source, &qualify(position_ids), self.positions)?;
+        }
+        let embedding_norm = self
+            .roles
+            .embedding_norm_after_position
+            .map(|stem| {
+                roles
+                    .affine_layer_norm(&qualify(stem), hidden)
+                    .map(EmbeddingNormalization::WeightsAfterPosition)
+            })
+            .transpose()?;
         let (position, rotary_width) = match self.position {
             Position::Learned { weight } => (
                 PositionEncoding::LearnedAbsolute {
-                    embedding: roles
-                        .take(&format!("{prefix}{weight}"), &[self.positions, hidden])?,
+                    embedding: roles.take(&qualify(weight), &[self.positions, hidden])?,
                     index_offset: 0,
                 },
                 None,
@@ -149,22 +224,23 @@ impl GptDecoder {
                 Some(width),
             ),
         };
+        let head_key = self.roles.head_weight;
         let head = if self.tied {
-            if roles.source.contains_key(HEAD) {
-                roles.take(HEAD, &[vocab, hidden])?;
+            if roles.source.contains_key(head_key) {
+                roles.omit(head_key, &[vocab, hidden])?;
                 ensure!(
-                    source.tensor_bytes(HEAD) == source.tensor_bytes(&embedding_key),
-                    "{family} tied {HEAD} differs from {embedding_key}; restore the original tied checkpoint"
+                    source.tensor_bytes(head_key) == source.tensor_bytes(&embedding_key),
+                    "{family} tied {head_key} differs from {embedding_key}; restore the original tied checkpoint"
                 );
-                roles.bindings.remove(HEAD);
             }
             embedding.clone()
         } else {
-            roles.take(HEAD, &[vocab, hidden])?
+            roles.take(head_key, &[vocab, hidden])?
         };
         let head_bias = self
             .head_bias
-            .then(|| roles.take("lm_head.bias", &[vocab]))
+            .as_ref()
+            .map(|bias| bias.bind(&mut roles, source, self.tied, vocab))
             .transpose()?;
         let head_width = hidden / self.heads;
         let pre_norm = matches!(self.norm_placement, NormPlacement::PreResidual);
@@ -175,7 +251,7 @@ impl GptDecoder {
         let mut attention_extensions = BTreeMap::new();
         let mut layers = Vec::with_capacity(self.layers);
         for i in 0..self.layers {
-            let stem = format!("{prefix}h.{i}");
+            let stem = qualify(&format!("{}.{i}", self.roles.layer_root));
             let Projections {
                 qkv,
                 output,
@@ -183,9 +259,12 @@ impl GptDecoder {
                 down,
                 window,
             } = projections(&mut roles, &stem, i)?;
-            let ln_1 = roles.affine_layer_norm(&format!("{stem}.ln_1"), hidden)?;
+            let ln_1 = roles
+                .affine_layer_norm(&format!("{stem}.{}", self.roles.attention_norm), hidden)?;
             let ln_2 = (self.residual != ResidualKind::ParallelSharedNorm)
-                .then(|| roles.affine_layer_norm(&format!("{stem}.ln_2"), hidden))
+                .then(|| {
+                    roles.affine_layer_norm(&format!("{stem}.{}", self.roles.ffn_norm), hidden)
+                })
                 .transpose()?;
             let (attention_norm, ffn_norm) = if pre_norm {
                 (Some(ln_1), ln_2)
@@ -225,7 +304,7 @@ impl GptDecoder {
             });
         }
         let output_norm = if pre_norm {
-            roles.affine_layer_norm(&format!("{prefix}ln_f"), hidden)?
+            roles.affine_layer_norm(&qualify("ln_f"), hidden)?
         } else {
             NormalizationWeights::Identity
         };
@@ -262,7 +341,10 @@ impl GptDecoder {
                 tensors: roles.bindings,
             },
             attention_extensions,
-            model_extensions: Default::default(),
+            model_extensions: DenseModelExtensions {
+                embedding_norm,
+                ..Default::default()
+            },
         })
     }
 }

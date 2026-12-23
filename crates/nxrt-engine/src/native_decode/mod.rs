@@ -23,9 +23,17 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 
+mod workflow_plugins;
+pub use workflow_plugins::{WorkflowPlugin, WorkflowPlugins};
+
 /// Build a per-owner provider around the decoder's funded host executor.
 /// The placement may share immutable programs, never mutable decoder state.
 pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
+    /// Check the loaded component names before creating any owners.
+    fn validate_components(&self, _names: &[&str]) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Prepare an independent graph owner. Static kernels can bind during
     /// session construction, before the optimized graph reaches commit.
     /// Return None to keep the requested component on the supplied CPU owner.
@@ -38,6 +46,13 @@ pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
             "this Host placement only supports a decoder. Select a policy with independent component funding or omit Host placement"
         )
     }
+    /// Bind named input or output axes on this component's private session.
+    /// Returned by the owner from `for_component` or its worker policy.
+    /// Other components may use the same port names with different extents.
+    fn component_dimensions(&self) -> &[(String, usize, usize)] {
+        &[]
+    }
+
     fn attach(
         &self,
         cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
@@ -70,6 +85,11 @@ pub(crate) fn attach_host_placement(
 
 /// A placement whose lifetime includes every execution using its reservations.
 pub trait HostPlacementRun: Send + Sync {
+    /// Name of an attached component provider for placement diagnostics.
+    fn component_provider_name(&self) -> Option<&str> {
+        None
+    }
+
     /// Optional shared occupancy for placements combining concurrent rows.
     fn active_decoders(&self) -> Option<&std::sync::atomic::AtomicUsize> {
         None
@@ -118,7 +138,8 @@ mod slot_batch;
 mod state_binding_tests;
 mod state_bindings;
 pub(crate) use state_bindings::{
-    FixedKvAccess, FixedStageSeed, fixed_kv_access, fixed_multi_slot_partition, fixed_stage_seeds,
+    FixedKvAccess, FixedStageSeed, MultiSlotAlias, fixed_kv_access, fixed_multi_slot_partition,
+    fixed_stage_seeds,
 };
 mod connector;
 mod tiered_prefix;
@@ -131,11 +152,16 @@ mod load;
 mod paged_gqa;
 mod paged_state;
 pub use paged_state::{
-    PagedHistory, PagedKvSession, PagedKvStep, PagedKvStore, PagedStepResult, PagedStoreBusy,
-    PendingPagedStep, StagedKvStep,
+    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
+    PagedKvSession, PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica,
+    PagedStepResult, PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep,
+    RecoveredPrefix, ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites,
+    SparsePagedLayers, StagedKvStep,
 };
 mod parameter_bindings;
 mod prefix_window;
+mod recovery;
+pub use recovery::{RecoveryCuts, RecoveryPlan};
 mod request_bindings;
 pub(crate) mod resident;
 pub(crate) mod sequence_state;
@@ -1327,7 +1353,7 @@ impl NativeDecodeSession {
             || self.state_bindings.replacements().any(|name| {
                 !self.state_bindings.get(name).is_some_and(|binding| {
                     binding.single_slot_alias
-                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.multi_slot_alias.is_some()
                         && binding.is_zero_seed()
                 })
             })
@@ -1461,6 +1487,8 @@ impl NativeDecodeSession {
     /// Transfer a committed, unpadded fixed-attention prefix into a reset
     /// decoder of the same imported program. Both sessions retain their own
     /// executors. Tensor buffers and allocation credits travel together.
+    /// Use one Host funding domain or explicitly arrange destination-owned
+    /// outputs with [Self::share_fixed_prefix_outputs_with] before prefill.
     pub fn transfer_fixed_prefix_to(&mut self, next: &mut Self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.fixed_prefix_identity.is_some()
@@ -1482,6 +1510,23 @@ impl NativeDecodeSession {
                     .zip(next.shared_state_allocator.as_ref())
                     .is_some_and(|(source, destination)| Arc::ptr_eq(source, destination)),
                 "transfer the prefix to the decoder that supplied its shared allocator"
+            );
+        } else {
+            anyhow::ensure!(
+                self.semantic_payload_scope
+                    .as_ref()
+                    .zip(next.semantic_payload_scope.as_ref())
+                    .is_some_and(|(a, b)| a.shares_host_funding(b)),
+                "prefix handoff requires the same Host memory authority and process manager. Open both decoders from one prepared model or explicitly bind the destination's shared allocator before prefill"
+            );
+        }
+        for name in self.state_bindings.replacements() {
+            anyhow::ensure!(
+                self.state_bindings
+                    .get(name)
+                    .zip(next.state_bindings.get(name))
+                    .is_some_and(|(a, b)| a.same_reset_image(b)),
+                "fixed state '{name}' has incompatible initializer, dtype or shape. Use the same replacement contract for both decoders"
             );
         }
         for session in [&mut *self, &mut *next] {
@@ -1527,13 +1572,12 @@ impl NativeDecodeSession {
                     .get(name)
                     .context("missing fixed state payload")?;
                 anyhow::ensure!(
-                    binding.is_zero_seed()
-                        && tensor.dtype == binding.dtype()
+                    tensor.dtype == binding.dtype()
                         && tensor.shape == binding.seed_shape()
                         && tensor.layout.is_contiguous(&tensor.shape)
                         && Arc::strong_count(tensor) == 1
                         && Arc::weak_count(tensor) == 0,
-                    "prefix handoff requires an exclusive contiguous fixed KV tensor for {name}"
+                    "prefix handoff requires an exclusive contiguous fixed tensor for {name}. Release snapshots and bind the original replacement shape"
                 );
             }
         }
@@ -1845,7 +1889,7 @@ impl NativeDecodeSession {
             let is_fixed_zero_kv = can_in_place_kv
                 && self.state_bindings.get(name).is_some_and(|binding| {
                     binding.single_slot_alias
-                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.multi_slot_alias.is_some()
                         && binding.is_zero_seed()
                         && tensor.dtype == binding.dtype()
                         && tensor.shape == binding.seed_shape()
@@ -2448,7 +2492,7 @@ impl NativeDecodeSession {
                 .filter_map(|(name, owner)| {
                     let is_fixed_zero = self.state_bindings.get(name).is_some_and(|binding| {
                         binding.single_slot_alias
-                            && binding.multi_slot_alias_producer.is_some()
+                            && binding.multi_slot_alias.is_some()
                             && binding.is_zero_seed()
                             && owner.dtype == binding.dtype()
                             && owner.shape == binding.seed_shape()
@@ -2727,7 +2771,7 @@ impl NativeDecodeSession {
             .map(|tensor| (tensor.to_vec_f32(), tensor.shape.clone()))
     }
 
-    #[cfg(all(test, target_os = "macos", feature = "staged-kv-tail-test-probe"))]
+    #[cfg(test)]
     pub(crate) fn host_state_bytes_for_test(&self, name: &str) -> anyhow::Result<&[u8]> {
         Ok(self
             .past
@@ -4809,7 +4853,7 @@ impl NativeDecodeSession {
             for (name, owner) in &self.past {
                 let is_fixed_zero_kv = self.state_bindings.get(name).is_some_and(|binding| {
                     binding.single_slot_alias
-                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.multi_slot_alias.is_some()
                         && binding.is_zero_seed()
                         && owner.dtype == binding.dtype()
                         && owner.shape == binding.seed_shape()

@@ -609,6 +609,23 @@ impl ResolvedDecoder {
         }
     }
 
+    /// Source-level upper bound for a fixed attention graph,
+    /// independent of the current bucket. Zero rules out this profile.
+    /// A positive bound still requires topology and build limit checks.
+    pub fn fixed_attention_capacity_limit(&self) -> usize {
+        if self.decision_config().is_some() {
+            return 0;
+        }
+        match &self.model {
+            ResolvedKind::Hybrid { module, .. } => self
+                .source_context()
+                .min(module.fixed_qsa_limit().unwrap_or(0)),
+            ResolvedKind::Lfm3(module) => module.fixed_attention_capacity_limit(),
+            ResolvedKind::Dense(module) => module.source_context(),
+            _ => 0,
+        }
+    }
+
     /// Ordered source blocks whose input/residual taps can be exported.
     pub fn speculative_trunk_layers(&self, hybrid_verify: bool) -> Option<usize> {
         match &self.model {
@@ -901,7 +918,8 @@ impl ResolvedDecoder {
             .map(|(model, _)| model)
     }
 
-    /// Return the post-block residual edges in source order, scoped to the returned graph.
+    /// Return the available post-block residual edges in source order, scoped to the returned graph.
+    /// An empty list means that this producer offers no layer cuts.
     /// Consumers must select boundaries before optimizing or rewriting the graph.
     pub fn build_fixed_attention_with_residuals(
         &self,
@@ -912,6 +930,32 @@ impl ResolvedDecoder {
             return Err(MobiusError::InvalidArgument(
                 "fixed attention does not support decision decoders. Use the standard cache profile".into(),
             ));
+        }
+        // The fixed profile must preserve the whole causal prefix. Never
+        // silently switch to a sparse index or an append-only graph.
+        if matches!(&self.model, ResolvedKind::Hybrid { .. }) {
+            let context = self.context_limit.map_or(self.source_context(), |limit| {
+                self.source_context().min(limit.get())
+            });
+            let limit = self.fixed_attention_capacity_limit();
+            if !(1..=limit).contains(&context) {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "fixed full attention at capacity {context} cannot supply the sparse indexer's pooled history or raw tail. Choose a capacity at most {limit} or use the standard decoder"
+                )));
+            }
+            if context > limits.max_inline_bytes / std::mem::size_of::<i64>() {
+                return Err(MobiusError::InvalidArgument(format!(
+                    "fixed attention at capacity {context} exceeds the inline byte limit {} for position slots. Raise the limit or choose a smaller capacity",
+                    limits.max_inline_bytes
+                )));
+            }
+            let built = self.build_with_cache_profile(
+                nxrt_metadata::SequenceInputKind::TokenIds,
+                limits,
+                indices,
+                true,
+            )?;
+            return Ok((built, Vec::new()));
         }
         let task = model::CausalLMTask {
             options: crate::models::decoder::TaskOptions {

@@ -19,6 +19,10 @@ pub enum StateConflict {
     Stale { expected: u64, actual: u64 },
     #[error("another writer reserved this state, wait for its outcome before retrying")]
     Busy,
+    #[error(
+        "batch members {first} and {second} target the same state, combine their writes or fork an independent lineage"
+    )]
+    DuplicateWriter { first: usize, second: usize },
     #[error("the write was cancelled, discard the candidate and acquire a fresh ticket")]
     Cancelled,
     #[error("the lineage was revoked, bind a new handle")]
@@ -90,6 +94,16 @@ impl<T> VersionPin<T> {
         &self.value
     }
 
+    /// Reclaim a retired bundle only after every other owner (including
+    /// committed heads, forks and in-flight tickets) has released it.
+    /// Storage-specific read leases may still prevent allocation reuse.
+    pub fn try_into_value(self) -> Result<T, Self> {
+        Arc::try_unwrap(self.value).map_err(|value| Self {
+            version: self.version,
+            value,
+        })
+    }
+
     /// Start an independent lineage at epoch zero without copying the payload.
     pub fn fork(&self) -> StateHandle<T> {
         StateHandle::from_shared(self.value.clone())
@@ -105,6 +119,20 @@ pub enum WriteOutcome {
 // Each reservation gets a distinct identity. Cancellation observers retain
 // only the resolution and a weak reference to the coordinator.
 type Attempt = Arc<OnceLock<WriteOutcome>>;
+
+/// Read-only completion of exactly one reservation. Holds no head, payload,
+/// device fence or cancellation authority. Safe to pass off the owner thread
+/// even when the state itself is thread-affine.
+#[derive(Clone, Debug)]
+pub struct WriteReceipt(Attempt);
+
+impl WriteReceipt {
+    /// None while unresolved. A successful outcome identifies the original
+    /// commit even if another writer has already replaced the current head.
+    pub fn outcome(&self) -> Option<&WriteOutcome> {
+        self.0.get()
+    }
+}
 
 struct Head<T> {
     current: Option<VersionPin<T>>,
@@ -191,6 +219,38 @@ impl<T> StateHandle<T> {
         })
     }
 
+    /// Reserve distinct independent writers in a consistent order and return
+    /// them in the caller's order. On error every partial reservation is
+    /// released. Publication is still per ticket. Coupled updates belong
+    /// under one handle containing the entire bundle.
+    pub fn reserve_many(
+        members: &[(&Self, &StateVersion)],
+    ) -> Result<Vec<WriteTicket<T>>, StateConflict> {
+        // Only compare addresses of live, strongly held heads. A fork can
+        // share the same payload while owning a completely different head.
+        let identity = |index: usize| {
+            let (handle, _) = members[index];
+            Arc::as_ptr(&handle.0)
+        };
+        let mut order: Vec<_> = (0..members.len()).collect();
+        order.sort_by_key(|&index| identity(index));
+        for pair in order.windows(2) {
+            if identity(pair[0]) == identity(pair[1]) {
+                return Err(StateConflict::DuplicateWriter {
+                    first: pair[0],
+                    second: pair[1],
+                });
+            }
+        }
+        let mut tickets = Vec::with_capacity(order.len());
+        for index in order {
+            let (handle, expected) = members[index];
+            tickets.push((index, handle.reserve(expected)?));
+        }
+        tickets.sort_unstable_by_key(|&(index, _)| index);
+        Ok(tickets.into_iter().map(|(_, ticket)| ticket).collect())
+    }
+
     /// End admission for all clones. Existing immutable pins remain valid.
     pub fn revoke(&self) {
         let retired = {
@@ -211,6 +271,16 @@ impl<T> StateHandle<T> {
         if source.get() != &replica {
             return Err(StateConflict::Inexact);
         }
+        self.install_verified_replica(source, replica)
+    }
+
+    /// Only for state adapters which have completed a lossless transfer of
+    /// this exact pin. Never expose unchecked installation to callers.
+    pub(super) fn install_verified_replica(
+        &self,
+        source: &VersionPin<T>,
+        replica: T,
+    ) -> Result<(), StateConflict> {
         let replica = Arc::new(replica);
         let retired = {
             let mut head = lock(&self.0);
@@ -258,6 +328,11 @@ pub struct WriteTicket<T> {
 impl<T> WriteTicket<T> {
     pub fn base(&self) -> &VersionPin<T> {
         &self.base
+    }
+
+    /// Record this before dispatch when observers need to resolve a lost reply.
+    pub fn receipt(&self) -> WriteReceipt {
+        WriteReceipt(self.attempt.clone())
     }
 
     pub fn cancellation(&self) -> WriteCancellation<T> {

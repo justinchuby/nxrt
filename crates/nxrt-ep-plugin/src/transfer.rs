@@ -36,11 +36,11 @@
 //!
 //! # Stream-ordering guarantee
 //!
-//! When `streams[i]` is non-null, the copy for tensor `i` is ordered on that
-//! stream. A consumer reading `dst_tensors[i]` after the stream flushes observes
-//! the copied data. The EP's `copy_async` + `Fence` mechanism is wired to the
-//! stream flush. For synchronous EPs, `Fence::signalled()` means immediate
-//! visibility.
+//! A provider may accept a native compute stream for uploads and same-device
+//! copies. The transfer queue must wait for earlier compute before touching
+//! either endpoint and order later compute after the copy. The caller keeps
+//! both allocations alive through stream completion. Unsupported streams, null
+//! streams and Host readback use synchronous copies.
 //!
 //! # Ownership
 //!
@@ -55,7 +55,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
 use nxrt_api as ort;
-use nxrt_ep_api::provider::ExecutionProvider;
+use nxrt_ep_api::provider::{DeviceBuffer, ExecutionProvider};
 
 use crate::device::{DeviceSupport, EpRef};
 use crate::status::fail_status;
@@ -710,16 +710,27 @@ unsafe extern "C" fn transfer_full_copy_tensors(
                 return fail_status(&format!("CopyTensors: null dst data pointer at index {i}"));
             }
 
+            // The wrapper address need not equal the native queue handle.
+            // Resolve it through ORT before taking the shared provider lock.
+            let stream = if streams.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { *streams.add(i) }
+            };
+            let handle = if stream.is_null() || dst_is_cpu {
+                None
+            } else {
+                api.SyncStream_GetHandle
+                    .and_then(|get| std::num::NonZeroUsize::new(unsafe { get(stream) } as usize))
+            };
+
             // #982 diagnostic: emit the exact shape of every boundary copy
             // *before* it is issued, so the last line printed before a hang names
             // the call that hung. Gated on NXRT_PLUGIN_TRANSFER_TRACE=1 and
             // off by default. stderr is unbuffered in Rust, so the pre-copy line
             // survives even when the driver copy never returns.
             if transfer_trace_enabled() {
-                let has_stream = !streams.is_null() && {
-                    let s = unsafe { *streams.add(i) };
-                    !s.is_null()
-                };
+                let has_stream = !stream.is_null();
                 let src_dev_id = memory_device_id(ep_api, src_mem_device);
                 let dst_dev_id = memory_device_id(ep_api, dst_mem_device);
                 transfer_log(&format!(
@@ -733,25 +744,54 @@ unsafe extern "C" fn transfer_full_copy_tensors(
             // B3 fix: dispatch by classified direction.
             let copy_result = transfer.ep_ref.with_ep(|ep| {
                 match direction {
-                    CopyDirection::HostToDevice => {
-                        // src is host memory — safe to read as a byte slice.
-                        let src_slice =
-                            unsafe { std::slice::from_raw_parts(src_data as *const u8, byte_len) };
-                        let mut dst_buf = match unsafe {
-                            nxrt_ep_api::provider::DeviceBuffer::from_borrowed_mut_parts(
+                    CopyDirection::HostToDevice | CopyDirection::DeviceToSameDevice => {
+                        // SAFETY: the byte extents and pointers were checked above.
+                        // The source is read-only, the destination exclusively writable.
+                        let src_buf = unsafe {
+                            DeviceBuffer::from_borrowed_parts(
+                                src_data.cast_mut(),
+                                if src_is_cpu {
+                                    nxrt_ep_api::DeviceId::cpu()
+                                } else {
+                                    ep.device_id()
+                                },
+                                byte_len,
+                                1,
+                            )
+                        };
+                        let mut dst_buf = unsafe {
+                            DeviceBuffer::from_borrowed_mut_parts(
                                 dst_data,
                                 ep.device_id(),
                                 byte_len,
                                 1,
                             )
-                        } {
-                            Some(buf) => buf,
-                            None => {
-                                return Err(format!("CopyTensors: null dst buffer at index {i}"));
+                        }
+                        .ok_or_else(|| format!("CopyTensors: null dst buffer at index {i}"))?;
+                        if let Some(handle) = handle {
+                            // SAFETY: with a stream the caller owns the endpoints
+                            // until completion. Native quarantines them on an
+                            // unresolved submission, including partial failure.
+                            if unsafe {
+                                ep.try_copy_on_stream(handle, &src_buf, &mut dst_buf, byte_len)
                             }
-                        };
-                        ep.copy_from_host(src_slice, &mut dst_buf)
-                            .map_err(|e| format!("copy_from_host failed at index {i}: {e}"))
+                            .map_err(|e| {
+                                format!("ordered {direction:?} copy failed at index {i}: {e}")
+                            })? {
+                                return Ok(());
+                            }
+                        }
+                        if src_is_cpu {
+                            // SAFETY: only the Host source is CPU-readable.
+                            let src_slice = unsafe {
+                                std::slice::from_raw_parts(src_data.cast::<u8>(), byte_len)
+                            };
+                            ep.copy_from_host(src_slice, &mut dst_buf)
+                                .map_err(|e| format!("copy_from_host failed at index {i}: {e}"))
+                        } else {
+                            ep.copy(&src_buf, &mut dst_buf, byte_len)
+                                .map_err(|e| format!("copy failed at index {i}: {e}"))
+                        }
                     }
                     CopyDirection::DeviceToHost => {
                         // dst is host memory — pass `&mut [MaybeUninit<u8>]` so
@@ -775,52 +815,6 @@ unsafe extern "C" fn transfer_full_copy_tensors(
                         ep.copy_to_host_uninit(&src_buf, dst_slice)
                             .map_err(|e| format!("copy_to_host failed at index {i}: {e}"))
                     }
-                    CopyDirection::DeviceToSameDevice => {
-                        // Both are device memory.
-                        let src_buf = unsafe {
-                            nxrt_ep_api::provider::DeviceBuffer::from_borrowed_parts(
-                                src_data as *mut c_void,
-                                ep.device_id(),
-                                byte_len,
-                                1,
-                            )
-                        };
-                        let mut dst_buf = match unsafe {
-                            nxrt_ep_api::provider::DeviceBuffer::from_borrowed_mut_parts(
-                                dst_data,
-                                ep.device_id(),
-                                byte_len,
-                                1,
-                            )
-                        } {
-                            Some(buf) => buf,
-                            None => {
-                                return Err(format!("CopyTensors: null dst buffer at index {i}"));
-                            }
-                        };
-
-                        let has_stream = !streams.is_null() && {
-                            let s = unsafe { *streams.add(i) };
-                            !s.is_null()
-                        };
-
-                        if has_stream {
-                            match ep.copy_async(&src_buf, &mut dst_buf, byte_len) {
-                                Ok(fence) => {
-                                    if !fence.is_signalled() {
-                                        ep.wait_fence(&fence).map_err(|e| {
-                                            format!("wait_fence failed at index {i}: {e}")
-                                        })?;
-                                    }
-                                    Ok(())
-                                }
-                                Err(e) => Err(format!("copy_async failed at index {i}: {e}")),
-                            }
-                        } else {
-                            ep.copy(&src_buf, &mut dst_buf, byte_len)
-                                .map_err(|e| format!("copy failed at index {i}: {e}"))
-                        }
-                    }
                     _ => Err(format!(
                         "CopyTensors: unsupported direction {direction:?} at index {i}"
                     )),
@@ -831,12 +825,18 @@ unsafe extern "C" fn transfer_full_copy_tensors(
                 Ok(Ok(())) => {
                     if transfer_trace_enabled() {
                         transfer_log(&format!(
-                            "[plugin/transfer #982] i={i} dir={direction:?} copy COMPLETE"
+                            "[plugin/transfer #982] i={i} dir={direction:?} copy accepted"
                         ));
                     }
                 }
-                Ok(Err(e)) => return fail_status(&format!("CopyTensors: {e}")),
                 Err(msg) => return fail_status(&format!("CopyTensors: {msg}")),
+                Ok(Err(msg)) => {
+                    return crate::status::status_with_api(
+                        api,
+                        ort::ORT_FAIL,
+                        &format!("CopyTensors: {msg}"),
+                    );
+                }
             }
         }
 
@@ -850,7 +850,7 @@ unsafe extern "C" fn transfer_full_copy_tensors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nxrt_ep_api::provider::{DeviceBuffer, EpConfig, Fence};
+    use nxrt_ep_api::provider::{EpConfig, Fence};
     use nxrt_ep_api::{EpError, Kernel, KernelMatch, Result as EpResult};
     use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout};
     use std::sync::Arc;
@@ -884,15 +884,29 @@ mod tests {
     struct MockDeviceEp {
         copy_count: Arc<AtomicU64>,
         async_copy_count: Arc<AtomicU64>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+        fail_at: Option<&'static str>,
+        immediate: bool,
         sync_count: Arc<AtomicU64>,
         drop_counter: DropCounter,
     }
 
     impl MockDeviceEp {
+        fn step(&self, step: &'static str) -> EpResult<()> {
+            self.events.lock().unwrap().push(step);
+            if self.fail_at == Some(step) {
+                return Err(EpError::KernelFailed(format!("injected {step} failure")));
+            }
+            Ok(())
+        }
+
         fn new(drop_counter: DropCounter) -> Self {
             Self {
                 copy_count: Arc::new(AtomicU64::new(0)),
                 async_copy_count: Arc::new(AtomicU64::new(0)),
+                events: Arc::default(),
+                fail_at: None,
+                immediate: false,
                 sync_count: Arc::new(AtomicU64::new(0)),
                 drop_counter,
             }
@@ -993,16 +1007,51 @@ mod tests {
             dst: &mut DeviceBuffer,
             size: usize,
         ) -> EpResult<Fence> {
+            self.step(if src.device() == DeviceId::cpu() {
+                "upload"
+            } else {
+                "device"
+            })?;
             self.async_copy_count.fetch_add(1, Ordering::SeqCst);
             // Mock: perform synchronously, return a non-signalled fence to test
             // the fence-ordering path.
             self.copy(src, dst, size)?;
-            Ok(Fence::new(42)) // Non-signalled fence
+            Ok(if self.immediate {
+                Fence::signalled()
+            } else {
+                Fence::new(42)
+            })
         }
 
-        fn wait_fence(&self, _fence: &Fence) -> EpResult<()> {
-            // Mock: no-op (copy already completed synchronously).
-            Ok(())
+        unsafe fn try_copy_on_stream(
+            &self,
+            stream: std::num::NonZeroUsize,
+            src: &DeviceBuffer,
+            dst: &mut DeviceBuffer,
+            size: usize,
+        ) -> EpResult<bool> {
+            if stream.get() != 17 {
+                return Ok(false);
+            }
+            // SAFETY: the fixture keeps both values live and copies inline.
+            unsafe { nxrt_ep_api::provider::enqueue_fenced_copy(self, src, dst, size) }?;
+            Ok(true)
+        }
+        fn record_compute_fence(&self) -> EpResult<Fence> {
+            self.step("record")?;
+            Ok(if self.immediate {
+                Fence::signalled()
+            } else {
+                Fence::new(41)
+            })
+        }
+        fn copy_wait_fence(&self, fence: &Fence) -> EpResult<()> {
+            assert_eq!(fence.id, 41);
+            self.step("copy wait")
+        }
+        fn wait_fence(&self, fence: &Fence) -> EpResult<()> {
+            assert_eq!(fence.id, 42);
+            self.step("compute wait")
         }
 
         fn sync(&self) -> EpResult<()> {
@@ -1011,6 +1060,7 @@ mod tests {
         }
 
         fn copy_from_host(&self, src: &[u8], dst: &mut DeviceBuffer) -> EpResult<()> {
+            self.step("sync upload")?;
             // Mock: copy host bytes into the "device" buffer (which is actually
             // host memory in the test double).
             if src.len() > dst.len() {
@@ -1443,13 +1493,101 @@ mod tests {
         assert_eq!(dc.count(), 3);
     }
 
+    struct TestValue {
+        bytes: Vec<u8>,
+        device_type: ort::OrtMemoryInfoDeviceType,
+    }
+
     #[test]
-    fn full_transfer_uses_ort_byte_sizes_and_checks_destination() {
-        struct TestValue {
-            bytes: Vec<u8>,
-            device_type: ort::OrtMemoryInfoDeviceType,
+    fn ordered_boundary_copy_checks_the_native_handle_and_stops_on_partial_failure() {
+        unsafe extern "C" fn handle(stream: *mut ort::OrtSyncStream) -> *mut c_void {
+            unsafe { *stream.cast::<usize>() as *mut c_void }
+        }
+        unsafe extern "C" fn same(
+            _: *const ort::OrtMemoryDevice,
+            _: *const ort::OrtMemoryDevice,
+        ) -> bool {
+            true
         }
 
+        let run =
+            |queue: Option<usize>, device: bool, immediate: bool, fail_at: Option<&'static str>| {
+                let (mut api, mut ep_api) = transfer_test_api();
+                api.SyncStream_GetHandle = Some(handle);
+                ep_api.MemoryDevice_AreEqual = Some(same);
+                let mut ep = MockDeviceEp::new(DropCounter::new());
+                ep.fail_at = fail_at;
+                ep.immediate = immediate;
+                let events = ep.events.clone();
+                let syncs = ep.sync_count.clone();
+                let provider =
+                    Arc::new(Mutex::new(Box::new(ep) as Box<dyn ExecutionProvider + Send>));
+                let mut transfer = unsafe {
+                    DeviceDataTransferFull::new_shared(
+                        provider,
+                        DeviceSupport::gpu("MockGpu", 0),
+                        &api,
+                        &ep_api,
+                    )
+                };
+                let src = TestValue {
+                    bytes: vec![7; 4],
+                    device_type: if device {
+                        ort::OrtMemoryInfoDeviceType_GPU
+                    } else {
+                        ort::OrtMemoryInfoDeviceType_CPU
+                    },
+                };
+                let mut dst = TestValue {
+                    bytes: vec![0; 4],
+                    device_type: ort::OrtMemoryInfoDeviceType_GPU,
+                };
+                let mut queue = queue;
+                let mut stream = queue
+                    .as_mut()
+                    .map_or(std::ptr::null_mut(), |q| std::ptr::from_mut(q).cast());
+                let status = unsafe {
+                    transfer_full_copy_tensors(
+                        &mut transfer.vtable,
+                        &mut std::ptr::from_ref(&src).cast(),
+                        &mut std::ptr::from_mut(&mut dst).cast(),
+                        &mut stream,
+                        1,
+                    )
+                };
+                if fail_at.is_some() {
+                    assert!(!status.is_null());
+                    assert_eq!(
+                        *unsafe { Box::from_raw(status.cast::<ort::OrtErrorCode>()) },
+                        ort::ORT_FAIL
+                    );
+                    if fail_at != Some("compute wait") {
+                        assert_eq!(dst.bytes, [0; 4]);
+                    }
+                } else {
+                    assert!(status.is_null());
+                    assert_eq!(src.bytes, dst.bytes);
+                }
+                assert_eq!(syncs.load(Ordering::SeqCst), 0);
+                events.lock().unwrap().clone()
+            };
+        for queue in [None, Some(0), Some(18)] {
+            assert_eq!(run(queue, false, false, None), ["sync upload"]);
+            assert!(run(queue, true, false, None).is_empty());
+        }
+        let steps = ["record", "copy wait", "upload", "compute wait"];
+        assert_eq!(run(Some(17), false, false, None), steps);
+        assert_eq!(
+            run(Some(17), true, false, None),
+            ["record", "copy wait", "device", "compute wait"]
+        );
+        assert_eq!(run(Some(17), false, true, None), ["record", "upload"]);
+        for (i, step) in steps.iter().enumerate() {
+            assert_eq!(run(Some(17), false, false, Some(step)), steps[..=i]);
+        }
+    }
+
+    fn transfer_test_api() -> (ort::OrtApi, ort::OrtEpApi) {
         unsafe extern "C" fn memory_device(
             value: *const ort::OrtValue,
         ) -> *const ort::OrtMemoryDevice {
@@ -1501,6 +1639,12 @@ mod tests {
             MemoryDevice_GetDeviceType: Some(device_type),
             ..Default::default()
         };
+        (api, ep_api)
+    }
+
+    #[test]
+    fn full_transfer_uses_ort_byte_sizes_and_checks_destination() {
+        let (api, ep_api) = transfer_test_api();
         let provider =
             Arc::new(Mutex::new(Box::new(MockDeviceEp::new(DropCounter::new()))
                 as Box<dyn ExecutionProvider + Send>));

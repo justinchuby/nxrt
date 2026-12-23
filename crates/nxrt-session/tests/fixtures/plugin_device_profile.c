@@ -6,35 +6,100 @@
 static const OrtApi *api;
 static OrtHardwareDevice *advertised;
 static int mode;
+static bool dynamic_scratch;
+static bool packed_projection;
+static int8_t packed_codes[32];
 static float compiled_weight;
 static size_t copies;
+static size_t growth_bytes;
+static size_t growth_fail_fence_at;
+size_t fixture_growth_bytes(void) { return growth_bytes; }
 static size_t staged_compute_calls;
+static size_t deferred_compiles;
+static bool synchronous_deferred;
+static size_t factory_calls, capability_calls, compile_calls;
+void fixture_build_stats(size_t *counts) {
+    counts[0] = factory_calls;
+    counts[1] = capability_calls;
+    counts[2] = compile_calls;
+}
+static bool fail_deferred_compile;
+static bool require_scope;
+static uint64_t seen_scope;
+uint64_t fixture_scope_identity(void) { return seen_scope; }
 
 size_t fixture_staged_compute_calls(void) { return staged_compute_calls; }
 static size_t resident_calls;
 static size_t resident_uploads, resident_readbacks;
 static size_t stream_creations;
 static size_t retained_allocations;
+static size_t append_allocations, append_upload_bytes, append_download_bytes;
+// Addresses only. The fixture never dereferences a destination after CopyTensors.
+static uintptr_t last_downloads[2];
+uintptr_t fixture_readback_address(size_t age) {
+    return age < 2 ? last_downloads[age] : 0;
+}
+void fixture_append_stats(size_t *counts) {
+    counts[0] = append_allocations;
+    counts[1] = append_upload_bytes;
+    counts[2] = append_download_bytes;
+    counts[3] = mode == 20 ? deferred_compiles : staged_compute_calls;
+}
 
 size_t fixture_device_stream_creations(void) { return stream_creations; }
 
 #define CHECK(call) do { OrtStatus *s = (call); if (s) return s; } while (0)
 
+struct PairCall {
+    const float *x, *v;
+    float *first, *second;
+    struct ResidentStream *stream;
+};
+
+struct DeferredCall {
+    const float *x;
+    float *y;
+    struct ResidentStream *stream;
+};
+
+static bool pair_decline, pair_feed;
+static size_t fail_copy_at;
 struct ResidentStream {
     OrtSyncStreamImpl api;
     float *pending;
+    float *scratch;
+    float increment;
+    struct PairCall *recording;
+    struct DeferredCall *deferred;
+    bool recorded, fail_flush;
 };
 
 static void *stream_handle(OrtSyncStreamImpl *stream) { return stream; }
 static void stream_release(OrtSyncStreamImpl *stream) { free(stream); }
 static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
-    float *pending = ((struct ResidentStream *)stream)->pending;
+    struct ResidentStream *current = (struct ResidentStream *)stream;
+    if (current->recorded) {
+        current->recorded = false;
+        return NULL;
+    }
+    if (current->fail_flush)
+        return api->CreateStatus(ORT_FAIL, "fixture replay fence failed");
+    float *pending = current->pending;
     if (!pending)
         return api->CreateStatus(ORT_FAIL, "fixture did not submit resident output");
-    *pending += 1;
+    if (current->scratch) {
+        *pending = *current->scratch;
+        current->scratch = NULL;
+    }
+    if (mode == 20 && packed_projection) {
+        current->pending = NULL;
+        return NULL;
+    }
+    *pending += (mode == 18 || mode == 21) ? current->increment : 1;
+    if (mode == 18 || mode == 21) current->pending = NULL;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19 || mode == 20 || mode == 21; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     if (mode == 11 && retained_allocations)
@@ -69,6 +134,7 @@ static OrtStatus *check_model_path(const OrtGraph *graph, int allow_first_claim)
 }
 
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
+    ++capability_calls;
     if (mode == 16)
         return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach GetCapability");
     const OrtNode *nodes[4];
@@ -76,18 +142,23 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
     if (status)
         return status;
-    if (mode == 17 ? count > 4 : count != (mode == 10 ? 4 : 2))
+    if ((mode == 17 || mode == 19 || mode == 20) ? count > 4 : count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
     if (mode == 13)
         CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
-    if (mode == 17) {
+    if (mode == 17 || mode == 19 || mode == 20) {
         for (size_t i = 0; i < count; ++i) {
             const char *op = NULL;
             CHECK(api->Node_GetOperatorType(nodes[i], &op));
-            if (!strcmp(op, "Add"))
+            if (mode == 20 && !strcmp(op, "MulMat")) {
+                OrtNodeFusionOptions owns_weights = {ORT_API_VERSION, true};
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(
+                    support, &nodes[i], 1, &owns_weights);
+            }
+            if (!strcmp(op, mode == 19 ? "TestAppend" : mode == 20 ? "Deferred" : "Add"))
                 return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
         }
         return NULL;
@@ -109,7 +180,211 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
     return NULL;
 }
 
+// The recorded program retains exact input/output addresses. Only replay
+// submits a recorded pair. The second result is completed by Flush.
+static void submit_pair(const struct PairCall *call) {
+    // Preserve stream ordering for forwarded reads in an ordered submission.
+    if (call->stream->pending)
+        *call->stream->pending += call->stream->increment;
+    *call->first = *call->v + *call->x;
+    *call->second = *call->first;
+    call->stream->pending = call->second;
+    call->stream->increment = *call->x;
+}
+
+static OrtStatus *check_prepared_scope(OrtKernelContext *context) {
+    const void *capability;
+    CHECK(api->GetExecutionProviderApi("nxrt", NXRT_RESOURCE_API_VERSION, &capability));
+    const NxrtResourceApi *resources = capability;
+    if (!resources || resources->version != NXRT_RESOURCE_API_VERSION ||
+        resources->struct_size < sizeof(*resources))
+        return api->CreateStatus(ORT_FAIL, "scoped fixture needs the complete resource API v1");
+    uint32_t present = 0;
+    CHECK(resources->context_has_resources(context, &present));
+    if (!present) return api->CreateStatus(ORT_FAIL, "missing prepared execution resources");
+    NxrtResourceSlot slot = { .struct_size = sizeof(slot), .device_kind = NXRT_DEVICE_CPU,
+                              .resource_class = NXRT_RESOURCE_SESSION_WORKSPACE };
+    memset(slot.binding, 23, sizeof(slot.binding));
+    const NxrtScope *scope;
+    CHECK(resources->context_scope(context, &slot, &scope));
+    NxrtScopeInfo details = { .struct_size = sizeof(details) };
+    CHECK(resources->scope_info(scope, &details));
+    if (details.funded_bytes != 64 || !details.native_handle ||
+        *(const uint8_t *)details.native_handle != 7)
+        return api->CreateStatus(ORT_FAIL, "expected the original 64-byte fixture arena");
+    NxrtOwnedScope *retained;
+    CHECK(resources->retain_scope(context, scope, &retained));
+    CHECK(resources->release_scope(retained));
+    seen_scope = details.identity;
+    return NULL;
+}
+
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 21) {
+        // Two Add nodes. The larger profile reverses the output ports.
+        // Keep the scalar unfinished until Flush, just as for the pair fixture.
+        const OrtValue *input;
+        const void *x, *v;
+        void *stream, *next_x, *next_v;
+        OrtValue *output;
+        size_t bytes, scalar;
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        CHECK(api->GetTensorData(input, &x));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorSizeInBytes(input, &scalar));
+        CHECK(api->GetTensorData(input, &v));
+        if (!stream || (bytes != 16 && bytes != 32) || scalar != sizeof(float))
+            return api->CreateStatus(ORT_FAIL, "expected [2,capacity] and scalar growth inputs");
+        size_t index = bytes == 32;
+        const int64_t shape[] = {2, (int64_t)(bytes / (2 * sizeof(float)))};
+        const int64_t one[] = {1};
+        CHECK(api->KernelContext_GetOutput(context, index, shape, 2, &output));
+        CHECK(api->GetTensorMutableData(output, &next_x));
+        CHECK(api->KernelContext_GetOutput(context, 1 - index, one, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &next_v));
+        for (size_t i = 0; i < bytes / sizeof(float); ++i)
+            ((float *)next_x)[i] = ((const float *)x)[i] + *(const float *)v;
+        *(float *)next_v = *(const float *)v;
+        struct ResidentStream *queue = stream;
+        queue->pending = next_v;
+        queue->increment = *(const float *)v;
+        queue->fail_flush = ++staged_compute_calls == growth_fail_fence_at;
+        return NULL;
+    }
+    if (require_scope) CHECK(check_prepared_scope(context));
+    if (mode == 20) {
+        const OrtValue *input;
+        const void *x;
+        void *stream, *y;
+        OrtValue *output;
+        size_t bytes;
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        CHECK(api->GetTensorData(input, &x));
+        if (packed_projection) {
+            const int64_t output_shape[] = {1, 1};
+            if (bytes != 32 * sizeof(float) || !stream)
+                return api->CreateStatus(ORT_FAIL, "expected one Q8_0 activation row and a stream");
+            CHECK(api->KernelContext_GetOutput(context, 0, output_shape, 2, &output));
+            CHECK(api->GetTensorMutableData(output, &y));
+            float sum = 0;
+            for (size_t i = 0; i < 32; ++i)
+                sum += ((const float *)x)[i] * packed_codes[i];
+            *(float *)y = sum;
+            ((struct ResidentStream *)stream)->pending = y;
+            return NULL;
+        }
+        if (!bytes || bytes % sizeof(float))
+            return api->CreateStatus(ORT_FAIL, "expected a nonempty float vector");
+        const int64_t shape[] = {(int64_t)(bytes / sizeof(float))};
+        if (synchronous_deferred) {
+            if (stream) return api->CreateStatus(ORT_FAIL, "unexpected stream for synchronous Compute");
+            size_t count;
+            CHECK(api->KernelContext_GetOutputCount(context, &count));
+            for (size_t port = 0; port < count; ++port) {
+                CHECK(api->KernelContext_GetOutput(context, port, shape, 1, &output));
+                CHECK(api->GetTensorMutableData(output, &y));
+                for (size_t i = 0; i < bytes / sizeof(float); ++i)
+                    ((float *)y)[i] = ((const float *)x)[i] + (float)(port + 1);
+            }
+            return NULL;
+        }
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &y));
+        if (!stream) return api->CreateStatus(ORT_FAIL, "missing ordered stream");
+        struct ResidentStream *queue = stream;
+        if (queue->deferred) {
+            *queue->deferred = (struct DeferredCall){x, y, queue};
+            return NULL;
+        }
+        memcpy(y, x, bytes);
+        queue->pending = y; // The increment only happens during Flush.
+        if (dynamic_scratch && *(const float *)x != 0) {
+            const OrtMemoryInfo *memory;
+            void *scratch = NULL;
+            size_t bytes = *(const float *)x > 8 ? 16 : 8;
+            CHECK(api->GetTensorMemoryInfo(output, &memory));
+            CHECK(api->KernelContext_GetScratchBuffer(context, memory, bytes, &scratch));
+            queue->scratch = scratch;
+            *queue->scratch = *(const float *)x;
+            *(float *)y = -99; // Flush must read the live scratch first.
+        }
+        queue->fail_flush = *(const float *)x == -2;
+        if (*(const float *)x == -1)
+            return api->CreateStatus(ORT_FAIL, "ordered fixture failed after enqueue");
+        return NULL;
+    }
+    if (mode == 19) {
+        const void *src[6];
+        void *dst[3];
+        void *stream;
+        const int64_t cache[] = {1, 1, 4, 1};
+        size_t bytes[6];
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        for (size_t i = 0; i < 6; i++) {
+            const OrtValue *input;
+            CHECK(api->KernelContext_GetInput(context, i, &input));
+            CHECK(api->GetTensorData(input, &src[i]));
+            CHECK(api->GetTensorSizeInBytes(input, &bytes[i]));
+        }
+        size_t rows = bytes[5] / sizeof(int64_t);
+        if (!rows || rows > 2 || bytes[0] != 8 || bytes[1] != 8 ||
+            bytes[2] != rows * 2 || bytes[3] != rows * 2 || bytes[4] != rows * 4)
+            return api->CreateStatus(ORT_FAIL, "unexpected append geometry");
+        const int64_t row[] = {1, 1, (int64_t)rows, 1};
+        for (size_t i = 0; i < 3; i++) {
+            OrtValue *output;
+            CHECK(api->KernelContext_GetOutput(context, i, i == 2 ? row : cache, 4, &output));
+            CHECK(api->GetTensorMutableData(output, &dst[i]));
+        }
+        const int64_t *positions = src[5];
+        if (!stream || src[0] != dst[0] || src[1] != dst[1])
+            return api->CreateStatus(ORT_FAIL, "fixture expected private in-place append");
+        // Treat fp16 payloads as tags to detect stale rows.
+        for (size_t r = 0; r < rows; r++) {
+            int64_t pos = positions[r];
+            if (pos < 0 || pos >= 4) return api->CreateStatus(ORT_FAIL, "invalid position");
+            float sum = ((const float *)src[4])[r];
+            for (size_t i = 0; i < 2; i++) {
+                uint16_t *bank = dst[i];
+                bank[pos] = ((const uint16_t *)src[i + 2])[r];
+                for (int64_t j = 0; j <= pos; j++) sum += bank[j];
+            }
+            ((float *)dst[2])[r] = sum;
+        }
+        ((struct ResidentStream *)stream)->pending = dst[2];
+        ++staged_compute_calls;
+        return NULL;
+    }
+    if (mode == 18) {
+        // Two Add nodes. Finish the second output only at the stream fence.
+        if (!pair_feed && copies != 2)
+            return api->CreateStatus(ORT_FAIL, "expected only the two initial uploads");
+        const OrtValue *input;
+        const void *x, *v;
+        void *stream, *first, *second;
+        OrtValue *output;
+        const int64_t shape[] = {1};
+        CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+        if (!stream) return api->CreateStatus(ORT_FAIL, "expected a feedback stream");
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &x));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorData(input, &v));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &first));
+        CHECK(api->KernelContext_GetOutput(context, 1, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &second));
+        struct PairCall call = {x, v, first, second, stream};
+        if (call.stream->recording)
+            *call.stream->recording = call;
+        else
+            submit_pair(&call);
+        return NULL;
+    }
     if (mode == 17) {
         const OrtValue *input;
         const void *a, *b;
@@ -400,6 +675,12 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
 
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    ++compile_calls;
+    if (mode == 20) {
+        ++deferred_compiles;
+        if (fail_deferred_compile)
+            return api->CreateStatus(ORT_FAIL, "injected Deferred Compile failure");
+    }
     if (mode == 12)
         return api->CreateStatus(ORT_FAIL, "claim-only fixture must not run Compile during discovery");
     if (mode == 16)
@@ -410,7 +691,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17) ? 1 : 2))
+    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19 || mode == 20) ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 13)
         CHECK(check_model_path(graphs[0], 0));
@@ -455,7 +736,14 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         if (mode == 3 && strcmp(first, "out"))
             return api->CreateStatus(ORT_FAIL, "explicit output changed");
     }
-    if (mode == 3 || mode == 6 || mode == 7) {
+    if (mode == 20) {
+        const OrtNode *node;
+        const char *op;
+        CHECK(api->Graph_GetNodes(graphs[0], &node, 1));
+        CHECK(api->Node_GetOperatorType(node, &op));
+        packed_projection = !strcmp(op, "MulMat");
+    }
+    if (mode == 3 || mode == 6 || mode == 7 || packed_projection) {
         size_t n;
         const OrtValueInfo *initializer;
         const OrtValue *value;
@@ -466,7 +754,15 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         CHECK(api->Graph_GetInitializers(graphs[0], &initializer, 1));
         CHECK(api->ValueInfo_GetInitializerValue(initializer, &value));
         CHECK(api->GetTensorData(value, &data));
-        memcpy(&compiled_weight, data, sizeof(compiled_weight));
+        if (packed_projection) {
+            size_t bytes;
+            CHECK(api->GetTensorSizeInBytes(value, &bytes));
+            if (bytes != 34 || memcmp(data, "\x00\x3c", 2))
+                return api->CreateStatus(ORT_FAIL, "expected one unit-scale Q8_0 block");
+            memcpy(packed_codes, (const uint8_t *)data + 2, sizeof(packed_codes));
+        } else {
+            memcpy(&compiled_weight, data, sizeof(compiled_weight));
+        }
     }
     if (mode == 3 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 10) {
         copies = 0;
@@ -489,6 +785,22 @@ static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {
             ++batch_releases;
         }
     }
+}
+
+struct FixedPorts { size_t key_update, value_update, query, positions, output; };
+uint8_t nxrt_query_retained_fixed_pair_device_v1(const OrtNodeComputeInfo *actual,
+    const NxrtDeviceReplayStatePair *pairs, size_t count, struct FixedPorts *ports) {
+    if (mode != 19 || actual != &info || count != 2 ||
+        pairs[0].past != 0 || pairs[0].present != 0 ||
+        pairs[1].past != 1 || pairs[1].present != 1) return 0;
+    *ports = (struct FixedPorts){2, 3, 4, 5, 2};
+    return 1;
+}
+uint8_t nxrt_query_device_append_v1(const OrtNodeComputeInfo *actual,
+    const NxrtDeviceReplayStatePair *pairs, size_t count, size_t positions, uint32_t axis) {
+    struct FixedPorts ports;
+    return positions == 5 && axis == 2 &&
+        nxrt_query_retained_fixed_pair_device_v1(actual, pairs, count, &ports);
 }
 
 static int32_t semantic(const OrtNodeComputeInfo *actual, uint32_t *kind, char *error, size_t len) {
@@ -571,16 +883,48 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
 
 static void release_ep(OrtEpFactory *factory, OrtEp *ep) {}
 
+// Test-only mirror of the Native governed callback table.
+struct Governance {
+    uint32_t ordinal;
+    const void *context;
+    void (*retain)(const void *);
+    void (*release)(const void *);
+    uint32_t (*reserve)(const void *, uint64_t, uint32_t, uint8_t, void **);
+    uint32_t (*resize)(void *, uint64_t, uint8_t);
+    void (*drop_lease)(void *);
+    uint64_t (*stat)(const void *, uint8_t);
+};
+static const OrtEpFactory *standard_factory;
+struct GovernedFactory { OrtEpFactory api; struct Governance governor; };
 struct Allocator {
     OrtAllocator api;
     const OrtMemoryInfo *memory;
+    const struct Governance *governor;
 };
 static void *alloc(OrtAllocator *allocator, size_t size) {
+    const struct Governance *g = ((struct Allocator *)allocator)->governor;
+    if (g) {
+        if (size > SIZE_MAX - sizeof(void *)) return NULL;
+        void **block = malloc(size + sizeof(void *));
+        if (!block || g->reserve(g->context, size, 3, 0, block)) {
+            free(block);
+            return NULL;
+        }
+        ++append_allocations;
+        return block + 1;
+    }
     void *data = malloc(size);
     if (data && mode == 11) ++retained_allocations;
     return data;
 }
 static void dealloc(OrtAllocator *allocator, void *data) {
+    const struct Governance *g = ((struct Allocator *)allocator)->governor;
+    if (data && g) {
+        void **block = (void **)data - 1;
+        g->drop_lease(*block);
+        free(block);
+        return;
+    }
     if (data && mode == 11) --retained_allocations;
     free(data);
 }
@@ -594,6 +938,7 @@ static OrtStatus *create_allocator(OrtEpFactory *factory, const OrtMemoryInfo *i
         return api->CreateStatus(ORT_FAIL, "fixture allocator allocation failed");
     *allocator = (struct Allocator){{.version = ORT_API_VERSION, .Alloc = alloc,
                                      .Free = dealloc, .Info = memory}, info};
+    if (factory != standard_factory && (mode == 19 || mode == 20)) allocator->governor = &((struct GovernedFactory *)factory)->governor;
     *out = &allocator->api;
     return NULL;
 }
@@ -603,7 +948,7 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && mode != 20 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10) {
         if (streams && *streams)
@@ -616,10 +961,26 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19 || mode == 20 || mode == 21)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
+    if (mode == 19 || mode == 20) {
+        // Synchronous uploads and downloads can both omit the stream.
+        const OrtMemoryInfo *memory;
+        OrtMemoryInfoDeviceType source;
+        CHECK(api->GetTensorMemoryInfo(src[0], &memory));
+        api->MemoryInfoGetDeviceType(memory, &source);
+        if (source == OrtMemoryInfoDeviceType_CPU) append_upload_bytes += bytes;
+        else {
+            append_download_bytes += bytes;
+            last_downloads[1] = last_downloads[0];
+            last_downloads[0] = (uintptr_t)to;
+        }
+    }
+    if (mode == 21) growth_bytes += bytes;
     memcpy(to, from, bytes);
     ++copies;
+    if (copies == fail_copy_at)
+        return api->CreateStatus(ORT_FAIL, "fixture lost completion on the second slot");
     return NULL;
 }
 static void release_transfer(OrtDataTransferImpl *transfer) {}
@@ -634,7 +995,8 @@ static OrtStatus *create_transfer(OrtEpFactory *factory, OrtDataTransferImpl **o
 
 OrtStatus *nxrt_ep_validate_external_device_range_v1(
     OrtSyncStreamImpl *stream, uintptr_t address, size_t bytes) {
-    if (!stream || stream->GetHandle != stream_handle || !address || bytes != 2 * sizeof(float))
+    const size_t elements = mode == 20 ? 1 : 2;
+    if (!stream || stream->GetHandle != stream_handle || !address || bytes != elements * sizeof(float))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong stream or external range");
     return NULL;
 }
@@ -645,6 +1007,7 @@ static const OrtCustomOp custom_op = {.version = ORT_API_VERSION};
 OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
                              const OrtLogger *logger, OrtEpFactory **out,
                              size_t capacity, size_t *count) {
+    ++factory_calls;
     static OrtEpFactory factory = {
         .ort_version_supported = ORT_API_VERSION,
         .GetSupportedDevices = discover,
@@ -676,6 +1039,16 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
     if (name && !strcmp(name, "batch-check") &&
         (batch_compiles != 2 || batch_releases != 2 || live_batch_infos || invalid_batch_release))
         return api->CreateStatus(ORT_FAIL, "each staged Compile batch must be released separately after failure");
+    // The source first uploads two seeds. The target starts with no copies.
+    fail_copy_at = name && !strcmp(name, "feedback-copy-failure") ? 2 :
+                   name && !strcmp(name, "feedback-read-failure") ? 4 : 0;
+    growth_fail_fence_at = name && !strcmp(name, "growth-fence-failure") ? 1 :
+                           name && !strcmp(name, "growth-late-failure") ? 2 : 0;
+    if (name && !strcmp(name, "growth-upload-failure")) fail_copy_at = 2;
+    if (name && !strcmp(name, "growth-read-failure")) fail_copy_at = 4;
+    growth_bytes = 0;
+    pair_feed = fail_copy_at || (name && !strcmp(name, "feedback-feed"));
+    pair_decline = name && !strcmp(name, "feedback-decline");
     mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
            name && !strcmp(name, "partial") ? 2 :
            name && !strcmp(name, "initializer") ? 3 :
@@ -692,19 +1065,44 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "batch-failure") ? 14 :
            name && !strcmp(name, "batch-success") ? 15 :
            name && !strcmp(name, "missing-release") ? 16 :
-           name && !strcmp(name, "host-add") ? 17 : 0;
+           name && (!strcmp(name, "host-add") || !strcmp(name, "host-scoped-add")) ? 17 :
+           name && !strncmp(name, "growth-", 7) ? 21 :
+           (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
+    if (mode == 17) require_scope = !strcmp(name, "host-scoped-add");
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
         staged_infos[0] = staged_infos[1] = NULL;
     }
     copies = 0;
+    standard_factory = &factory;
     *count = capacity ? 1 : 0;
     if (capacity)
         *out = &factory;
     return NULL;
 }
 
+OrtStatus *nxrt_ep_create_governed_factory_v1(const struct Governance *g, const char *name,
+                                            const OrtApiBase *base, OrtEpFactory **out) {
+    OrtEpFactory *standard = NULL;
+    size_t count = 0;
+    CHECK(CreateEpFactories(name, base, NULL, &standard, 1, &count));
+    if (!g || g->ordinal != 7 || !name || (strcmp(name, "fixed-append") && strcmp(name, "ordered")) || count != 1)
+        return api->CreateStatus(ORT_FAIL, "expected governed append or ordered fixture");
+    struct GovernedFactory *factory = malloc(sizeof(*factory));
+    if (!factory) return api->CreateStatus(ORT_FAIL, "fixture factory allocation failed");
+    mode = !strcmp(name, "ordered") ? 20 : 19;
+    g->retain(g->context);
+    *factory = (struct GovernedFactory){*standard, *g};
+    *out = &factory->api;
+    return NULL;
+}
+
 OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) {
+    if (factory != standard_factory && (mode == 19 || mode == 20)) {
+        struct GovernedFactory *owned = (struct GovernedFactory *)factory;
+        owned->governor.release(owned->governor.context);
+        free(owned);
+    }
     if (custom_domain) {
         api->ReleaseCustomOpDomain(custom_domain);
         custom_domain = NULL;

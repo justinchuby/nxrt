@@ -2598,7 +2598,7 @@ impl WorkflowRuntime {
         // device the components actually run on instead of an empty/"native"
         // placeholder derived from an absent ORT session set.
         if let Some(native) = self.backend.native_components.as_ref() {
-            return native.borrow().device_label().to_string();
+            return native.borrow().device_label();
         }
         #[cfg(test)]
         {

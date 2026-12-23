@@ -1,9 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use nxrt_ep_api::abi::{
-    PLUGIN_FUSED_OP, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
-    PluginPartitionArtifact,
-};
+use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
 use nxrt_ir::{Attribute, DataType, DeviceType, Graph, Node, NodeId, static_shape};
 use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
 use prost::Message;
@@ -16,6 +13,17 @@ mod legacy_ml_classifier;
 mod mixed_device_cover;
 #[path = "support/trusted_amdgpu_rotary.rs"]
 mod rotary;
+
+fn assert_whole_rocm(session: &InferenceSession) {
+    let plan = session
+        .heterogeneous_plan()
+        .expect("complete ROCm placement");
+    assert_eq!(plan.partitions.len(), 1);
+    let region = &plan.partitions[0];
+    assert_eq!(region.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
+    assert_eq!(region.nodes.len(), session.graph().num_nodes());
+    assert!(plan.transfers.is_empty());
+}
 
 fn matmul_graph(dtype: DataType, opset: u64) -> Graph {
     let mut graph = Graph::new();
@@ -63,15 +71,9 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
     let host = session.run(&[("a", &a), ("b", &b)])?;
     assert_eq!(host[0].to_vec_f32(), [19., 22., 43., 50.]);
 
-    let nodes = session.graph().nodes();
-    assert_eq!(nodes.len(), 1);
-    let node = nodes.values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    let kernel = artifact.kernel();
-    assert_eq!(kernel.registered_device_ordinal(), Some(0));
-    let resident = kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
-    let readback = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    assert_whole_rocm(&session);
+    let resident = session.prepare_resident_invocation(&[PluginOutputDisposition::Resident])?;
+    let readback = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     let product = resident.run(
         vec![
             PluginDeviceInput::Host(a.as_bytes()),
@@ -302,18 +304,8 @@ fn check_governed_rocm_pointwise(
     assert_eq!(session.graph().inputs(), [x]);
     assert_eq!(session.graph().opset_import(""), Some(opset));
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("HIP must own this claim");
-    let invocation = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    assert_whole_rocm(&session);
+    let invocation = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     let bytes = [-3_f32, 2., -1., 5.]
         .map(f32::to_ne_bytes)
         .concat()
@@ -381,13 +373,8 @@ fn rocm_plugin_rejects_bad_ordinal_and_unclaimed_matmul() {
 fn built_in_rocm_keeps_legacy_matmul_on_the_whole_provider()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut session = build(0, DataType::Float32, 28)?;
-    assert!(session.heterogeneous_placement_report().is_none());
+    assert_whole_rocm(&session);
     assert_eq!(session.graph().opset_import(""), Some(28));
-    let node = session.graph().nodes().values().next().unwrap();
-    assert!(
-        node.runtime_artifact::<PluginPartitionArtifact>().is_some(),
-        "ROCm must privately prepare the older source instead of using Host fallback"
-    );
     let a = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
     let b = Tensor::from_f32(&[2, 2], &[5., 6., 7., 8.])?;
     assert_eq!(
@@ -406,10 +393,7 @@ fn standard_opset_conversion_routes_legacy_matmul_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import(""), Some(29));
     assert!(session.execution_provider_fallback_report().is_none());
-    let node = session.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let a = Tensor::from_f32(&[2, 2], &[1., 2., 3., 4.])?;
     let b = Tensor::from_f32(&[2, 2], &[5., 6., 7., 8.])?;
     assert_eq!(
@@ -472,15 +456,7 @@ fn ml_opset_conversion_routes_calibrated_svm_classification_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let bytes = [1i32, -1].map(i32::to_le_bytes).concat();
     let x = Tensor::from_raw(DataType::Int32, vec![2, 1], &bytes)?;
     let output = session.run(&[("x", &x)])?;
@@ -529,15 +505,7 @@ fn ml_opset_conversion_routes_svm_regression_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let features = [-1.0f32, 0.0, 2.0];
     let x = Tensor::from_f32(&[3, 1], &features)?;
     let scores = session.run(&[("x", &x)])?[0].to_vec_f32();
@@ -587,15 +555,7 @@ fn ml_opset_conversion_routes_linear_classification_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let x = Tensor::from_f32(&[2, 1], &[1.0, -1.0])?;
     let outputs = session.run(&[("x", &x)])?;
     assert_eq!(outputs[0].to_vec_i64(), [(1 << 53) + 1, i64::MAX]);
@@ -644,15 +604,7 @@ fn ml_opset_conversion_routes_linear_regression_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let bytes = [16_777_217.0f64, 16_777_216.0]
         .map(f64::to_le_bytes)
         .concat();
@@ -697,15 +649,7 @@ fn ml_opset_conversion_routes_feature_vectorizer_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let a = Tensor::from_i64(&[2, 3], &[16_777_217, -2, 999, 4, 5, 998])?;
     let b = Tensor::from_i64(&[2, 1], &[7, 8])?;
     let outputs = session.run(&[("a", &a), ("b", &b)])?;
@@ -747,15 +691,7 @@ fn ml_opset_conversion_routes_feature_extraction_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let bits = [
         0x8000_0000_0000_0000u64,
         0x7ff8_0000_0000_0042,
@@ -813,15 +749,7 @@ fn ml_opset_conversion_routes_one_hot_to_the_rocm_plugin() -> Result<(), Box<dyn
     let mut session = build(graph.clone())?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let edge = 9_223_372_036_854_775_808.0f64;
     let bytes = [-2.9, -edge, edge, -0.5, f64::NAN, f64::NEG_INFINITY]
         .map(f64::to_le_bytes)
@@ -892,11 +820,7 @@ fn ml_opset_conversion_routes_label_lookup_to_the_rocm_plugin()
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    let node = session.graph().nodes().values().next().unwrap();
-    let artifact = node
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let x = Tensor::from_i64(&[4], &[i64::MIN, 7, 0, i64::MAX])?;
     let result = session.run(&[("x", &x)])?;
     assert_eq!(
@@ -970,11 +894,7 @@ fn ml_opset_conversion_routes_tree_regression_to_the_rocm_plugin()
             .build()?;
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
         assert!(session.execution_provider_fallback_report().is_none());
-        let node = session.graph().nodes().values().next().unwrap();
-        let artifact = node
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("compiled ROCm tree partition");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+        assert_whole_rocm(&session);
         let scores = session.run(&[("x", &input)])?[0].to_vec_f32();
         if transform == "NONE" {
             assert_eq!(scores, [-2.0, 0.0, 0.0, 4.0, -2.0, 0.0]);
@@ -1053,11 +973,7 @@ fn ml_fp64_tree_ensemble_keeps_double_scores_on_rocm() -> Result<(), Box<dyn std
         })
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    let partition = session.graph().nodes().values().next().unwrap();
-    let artifact = partition
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("compiled ROCm tree partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_rocm(&session);
     let input = Tensor::from_raw(
         DataType::Float64,
         vec![3, 1],
@@ -1147,12 +1063,7 @@ fn ml_fp64_legacy_average_converts_and_runs_on_rocm() -> Result<(), Box<dyn std:
     assert_eq!(session.graph().opset_import(""), Some(29));
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    for partition in session.graph().nodes().values() {
-        let artifact = partition
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("compiled ROCm partition");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    }
+    assert_whole_rocm(&session);
     let input = Tensor::from_raw(
         DataType::Float64,
         vec![3, 1],
@@ -1270,14 +1181,7 @@ fn ml_fp64_legacy_score_transforms_convert_and_run_without_host_fallback_on_rocm
         assert_eq!(session.graph().opset_import(""), Some(29));
         assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
         assert!(session.execution_provider_fallback_report().is_none());
-        let partitions = session.graph().nodes();
-        assert!(!partitions.is_empty());
-        for partition in partitions.values() {
-            let artifact = partition
-                .runtime_artifact::<PluginPartitionArtifact>()
-                .expect("all converted operators must run on ROCm");
-            assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-        }
+        assert_whole_rocm(&session);
         let x = Tensor::from_raw(
             DataType::Float64,
             vec![2, 1],
@@ -1322,12 +1226,7 @@ fn strict_rocm_ml_session(graph: Graph) -> Result<InferenceSession, Box<dyn std:
         })
         .option("opset_conversion", "strict")
         .build()?;
-    for partition in session.graph().nodes().values() {
-        let artifact = partition
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("all converted operators must run on ROCm");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    }
+    assert_whole_rocm(&session);
     Ok(session)
 }
 
@@ -1507,12 +1406,7 @@ fn ml_opset_upgrade_executes_preprocessing_chain_on_rocm() -> Result<(), Box<dyn
         .build()?;
     assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(5));
     assert!(session.execution_provider_fallback_report().is_none());
-    for partition in session.graph().nodes().values() {
-        let artifact = partition
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("compiled ROCm partition");
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    }
+    assert_whole_rocm(&session);
     let x = Tensor::from_f32(&[2, 2], &[f32::NAN, 1.0, 1.0, f32::NAN])?;
     assert_eq!(
         session.run(&[("x", &x)])?[0].to_vec_f32(),
@@ -1658,16 +1552,12 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
     };
     let session = build(false, packed_bytes, None)?;
     assert!(session.execution_provider_fallback_report().is_none());
-    let node = session.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    assert_eq!(artifact.shape_graph().opset_import(""), Some(29));
-    let source = artifact.shape_graph().nodes().values().next().unwrap();
+    assert_whole_rocm(&session);
+    assert_eq!(session.graph().opset_import(""), Some(29));
+    let source = session.graph().nodes().values().next().unwrap();
     assert_eq!(source.domain(), nxrt_ir::gguf_functions::DOMAIN);
     assert_eq!(source.op_type, nxrt_ir::gguf_functions::PACKED_MUL_MAT);
-    let kernel = artifact.kernel();
-    assert_eq!(kernel.registered_device_ordinal(), Some(0));
-    let invoke = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let invoke = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
 
     let qcode = |col, block, lane| ((col + 3 * block + lane) % 17) as i8 - 8;
     let mut packed = Vec::with_capacity(packed_bytes);
@@ -1687,16 +1577,8 @@ fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn s
     let constant = build(false, packed_bytes, Some(&packed))?;
     assert!(constant.execution_provider_fallback_report().is_none());
     assert_eq!(constant.inputs().len(), 1);
-    let node = constant.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    assert_eq!(node.inputs().len(), 1);
-    let constant_kernel = node
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .unwrap()
-        .kernel();
-    assert_eq!(constant_kernel.registered_device_ordinal(), Some(0));
-    let constant_invoke =
-        constant_kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    assert_whole_rocm(&constant);
+    let constant_invoke = constant.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     assert!(constant_invoke.upload_input(1, &packed, None).is_err());
 
     for shift in [0, 2] {
@@ -2025,18 +1907,14 @@ fn verified_k_quant_projection_matches_decoded_f64_reference()
                 .option("opset_conversion", "none")
                 .build()?;
             assert!(session.execution_provider_fallback_report().is_none());
-            assert_eq!(session.graph().nodes().len(), 1);
-            let node = session.graph().nodes().values().next().unwrap();
-            assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+            assert_whole_rocm(&session);
             assert_eq!(
-                node.inputs().len(),
+                session.inputs().len(),
                 1,
-                "packed weights must remain initializer-owned"
+                "packed weights must be owned after Compile"
             );
-            let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-            let kernel = artifact.kernel();
-            assert_eq!(kernel.registered_device_ordinal(), Some(0));
-            let invoke = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+            assert_eq!(session.graph().opset_import(""), Some(29));
+            let invoke = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
             for shift in [0, 7] {
                 let values: Vec<_> = (0..rows * depth)
                     .map(|i| (((i * 13 + i / 32 * 3 + shift) % 97) as f32 - 48.) / 113.)
@@ -2128,19 +2006,14 @@ fn verified_q5_projection_matches_cpu_on_resident_packed_weights()
             })
             .build()?;
         assert!(rocm.execution_provider_fallback_report().is_none());
-        assert_eq!(rocm.graph().nodes().len(), 1);
-        let node = rocm.graph().nodes().values().next().unwrap();
-        assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+        assert_whole_rocm(&rocm);
         assert_eq!(
-            node.inputs().len(),
+            rocm.inputs().len(),
             1,
             "packed weights must be owned after Compile"
         );
-        let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-        assert_eq!(artifact.shape_graph().opset_import(""), Some(29));
-        let kernel = artifact.kernel();
-        assert_eq!(kernel.registered_device_ordinal(), Some(0));
-        let invoke = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+        assert_eq!(rocm.graph().opset_import(""), Some(29));
+        let invoke = rocm.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
         for shift in [0, 3] {
             let activation: Vec<f32> = (0..rows * DEPTH)
                 .map(|i| ((i * 3 + shift) % 13) as f32 - 6.)
@@ -2201,16 +2074,8 @@ fn strict_rocm_binds_dense_constant_rhs_once() -> Result<(), Box<dyn std::error:
         .option("optimization", "none")
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    let node = session.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    assert_eq!(node.inputs().len(), 1);
-    assert_eq!(
-        node.runtime_artifact::<PluginPartitionArtifact>()
-            .unwrap()
-            .kernel()
-            .registered_device_ordinal(),
-        Some(0)
-    );
+    assert_whole_rocm(&session);
+    assert_eq!(session.inputs().len(), 1);
     for (a, expected) in [
         ([1., 2., 3., 4., 1., 0.], [19., 22., 43., 50., 5., 6.]),
         ([0., 1., 1., 0., 1., 1.], [7., 8., 5., 6., 12., 14.]),
@@ -2304,19 +2169,15 @@ fn strict_symbolic_rocm_routes_rms_norm_with_resident_initializers()
     )?);
     let session = builder().execution_provider(provider.clone()).build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().nodes().len(), 1);
-    let node = session.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
+    let source = provider.resident_program_source(&session)?;
     assert_eq!(
-        node.inputs().len(),
+        source.inputs().len(),
         1,
         "both scales must be initializer-owned"
     );
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    assert_eq!(artifact.shape_graph().nodes().len(), 2);
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let invoke =
-        provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    assert_eq!(source.nodes().len(), 2);
+    let invoke = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
+    assert_eq!(invoke.kernel().registered_device_ordinal(), Some(0));
     for (b, s) in [(2, 3), (2, 1), (1, 7)] {
         let values = (0..b * s * width)
             .map(|i| {
@@ -2404,12 +2265,7 @@ fn strict_rocm_group_norm_uses_declared_stash_before_float64_affine()
             .build()?;
         assert_eq!(rocm.graph().opset_import(""), Some(29));
         assert!(rocm.execution_provider_fallback_report().is_none());
-        assert!(
-            rocm.graph()
-                .nodes()
-                .values()
-                .all(|node| node.op_type == PLUGIN_FUSED_OP)
-        );
+        assert_whole_rocm(&rocm);
         let scale = make_double(vec![scale.len()], scale)?;
         let bias = make_double(vec![bias.len()], bias)?;
         let output = rocm.run(&[("x", &x), ("scale", &scale), ("bias", &bias)])?;
@@ -2465,10 +2321,7 @@ fn strict_rocm_gather_preserves_bits_and_rejects_bad_indices()
             .option("opset_conversion", "strict")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
-        assert_eq!(
-            session.graph().nodes().values().next().unwrap().op_type,
-            PLUGIN_FUSED_OP
-        );
+        assert_whole_rocm(&session);
         let indices = make_indices([-1, 0, 0, 1])?;
         let output = session.run(&[("x", &data), ("indices", &indices)])?;
         assert_eq!(output[0].shape, [2, 2, 2, 2]);
@@ -2577,10 +2430,7 @@ fn strict_rocm_group_norm_preserves_float16_and_bfloat16_stashes()
         assert_eq!(rocm.graph().opset_import(""), Some(29));
         assert!(rocm.execution_provider_fallback_report().is_none());
         assert_eq!(rocm.graph().nodes().len(), 1);
-        assert_eq!(
-            rocm.graph().nodes().values().next().unwrap().op_type,
-            PLUGIN_FUSED_OP
-        );
+        assert_whole_rocm(&rocm);
         let tensor = |shape, values: &[f64]| {
             let bytes: Vec<_> = match dtype {
                 DataType::Float16 => values
@@ -2658,10 +2508,7 @@ fn strict_rocm_rms_norm_rounds_float_squares_before_reduction()
         })
         .build()?;
     assert!(rocm.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        rocm.graph().nodes().values().next().unwrap().op_type,
-        PLUGIN_FUSED_OP
-    );
+    assert_whole_rocm(&rocm);
 
     let small = 3. * 2.0_f32.powi(-76); // Square rounds to one subnormal unit.
     let large = 2.0_f32.powi(-75); // Square is a halfway tie that rounds to zero.
@@ -2859,18 +2706,15 @@ fn verified_packed_get_rows(
             .option("opset_conversion", "none")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
-        let node = session.graph().nodes().values().next().unwrap();
-        assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-        assert_eq!(node.inputs().len(), 1);
-        let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
+        assert_whole_rocm(&session);
+        assert_eq!(session.inputs().len(), 1);
         assert!(
-            artifact
-                .shape_graph()
+            session
+                .graph()
                 .nodes()
                 .values()
                 .any(|n| n.op_type == gguf_functions::PACKED_GET_ROWS)
         );
-        assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
         let tensor = |ids: [i64; 3]| {
             let bytes = if dtype == DataType::Int32 {
                 ids.map(|id| (id as i32).to_ne_bytes()).concat()

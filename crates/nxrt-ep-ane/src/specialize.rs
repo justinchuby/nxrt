@@ -1,14 +1,17 @@
 //! In-process specialization for batch-one FP32 graphs with explicit FP16 compute.
-//! Logical shapes stay in IR. Long vectors are tiled only at the IOSurface boundary.
+//! Logical shapes stay in IR. Long signals can retain dense frame tiles through layout-preserving operations.
 use super::{error, lower};
 use ane::{DataType::Float32, Graph as Builder, Tensor};
 use half::f16;
-use nxrt_ir::{DataType, Graph, Node, TensorData, ValueId, WeightRef};
+use nxrt_ep_api::provider::PartitionWeights;
+use nxrt_ir::{DataType, Graph, Node, ValueId, WeightRef};
 use std::collections::{HashMap, HashSet};
 
 mod fourier;
 pub(super) use fourier::Fourier;
+mod linear_attention;
 mod movement;
+mod projection;
 mod regions;
 mod vision;
 use regions::Region;
@@ -53,21 +56,55 @@ fn producer<'a>(g: &'a Graph, id: ValueId, op: &str) -> Result<&'a Node> {
         .ok_or_else(|| format!("expected standard {op} producing {id:?}"))?;
     Ok(n)
 }
-fn constant(g: &Graph, id: ValueId, dtype: DataType) -> Result<&TensorData> {
-    if g.is_constant_initializer(id)
-        && let Some(WeightRef::Inline(w)) = g.initializer(id)
-        && w.dtype == dtype
-        && w.dims == dims(g, id)?
-        && w.checked_expected_bytes() == Some(w.data.len())
-    {
-        return Ok(w);
-    }
-    Err(format!(
-        "resolve {id:?} to an immutable inline {dtype:?} initializer with matching dimensions"
-    )
-    .into())
+// Callback payloads are separate from owned IR. No borrowed address can
+// enter an initializer, a retained graph or a compiled kernel.
+struct Source<'a> {
+    graph: &'a Graph,
+    weights: Option<&'a PartitionWeights<'a>>,
 }
-fn ints(g: &Graph, id: ValueId) -> Result<Vec<i64>> {
+impl std::ops::Deref for Source<'_> {
+    type Target = Graph;
+    fn deref(&self) -> &Graph {
+        self.graph
+    }
+}
+impl<'a> From<&'a Graph> for Source<'a> {
+    fn from(graph: &'a Graph) -> Self {
+        Self {
+            graph,
+            weights: None,
+        }
+    }
+}
+struct Constant<'a> {
+    dims: Vec<usize>,
+    data: &'a [u8],
+}
+fn constant<'a>(g: &'a Source<'_>, id: ValueId, dtype: DataType) -> Result<Constant<'a>> {
+    let shape = dims(g, id)?;
+    if g.is_constant_initializer(id) && g.value(id).dtype() == dtype {
+        let bytes = match g.initializer(id) {
+            Some(WeightRef::Inline(w)) if w.dtype == dtype && w.dims == shape => Some(&w.data[..]),
+            Some(
+                WeightRef::External {
+                    dtype: dt, dims, ..
+                }
+                | WeightRef::Unresolved { dtype: dt, dims },
+            ) if *dt == dtype && *dims == shape => g.weights.and_then(|ws| ws.get(&id).copied()),
+            _ => None,
+        };
+        if let Some(data) = bytes
+            && nxrt_ir::checked_expected_bytes(dtype, &shape) == Some(data.len())
+        {
+            return Ok(Constant { dims: shape, data });
+        }
+    }
+    Err(
+        format!("resolve {id:?} to an immutable {dtype:?} initializer with matching dimensions")
+            .into(),
+    )
+}
+fn ints(g: &Source, id: ValueId) -> Result<Vec<i64>> {
     let w = constant(g, id, DataType::Int64)?;
     if w.dims.len() > 1 || w.data.len() > 8 * 8 {
         return Err("expected scalar or short INT64 metadata for rank <=4".into());
@@ -77,11 +114,11 @@ fn ints(g: &Graph, id: ValueId) -> Result<Vec<i64>> {
         .map(|x| i64::from_le_bytes(x.try_into().unwrap()))
         .collect())
 }
-fn floats(g: &Graph, id: ValueId) -> Result<&[f32]> {
+fn floats<'a>(g: &'a Source<'_>, id: ValueId) -> Result<&'a [f32]> {
     let w = constant(g, id, DataType::Float32)?;
-    bytemuck::try_cast_slice(&w.data).map_err(|_| "expected aligned inline FP32 data".into())
+    bytemuck::try_cast_slice(w.data).map_err(|_| "expected aligned FP32 data".into())
 }
-fn scalar_float(g: &Graph, id: ValueId) -> Result<f32> {
+fn scalar_float(g: &Source, id: ValueId) -> Result<f32> {
     if !dims(g, id)?.is_empty() {
         return Err(format!("expected an immutable FP32 scalar at {id:?}").into());
     }
@@ -146,8 +183,47 @@ fn logistic(b: &Builder, x: &Tensor) -> Result<Tensor> {
     // Use sigmoid(x) = 0.5 + 0.5*tanh(0.5*x) in reduced precision.
     Ok(b.addition(&b.scaled_tanh(x, 0.5, 0.5)?, &scalar(b, 0.5)?)?)
 }
+// Keep the flattened time dimension internal. Arbitrary operators must not
+// observe a different rank, reduction axis, or broadcasting convention.
+fn time_layout(
+    g: &Source,
+    n: &Node,
+    region: Option<&Region>,
+    tiled: &HashMap<ValueId, [usize; 2]>,
+) -> Result<bool> {
+    if let Some(r) = region {
+        if r.sources().iter().any(|v| tiled.contains_key(v)) {
+            return Err("region cannot consume a tiled time axis".into());
+        }
+        return Ok(matches!(r, Region::OverlapAdd(_)));
+    }
+    let Some(tile) = n.input_values().find_map(|v| tiled.get(&v)) else {
+        return Ok(false);
+    };
+    let pointwise = matches!(
+        n.op_type.as_str(),
+        "Add" | "Sub" | "Div" | "Mul" | "Identity"
+    );
+    let concat =
+        n.op_type == "Concat" && matches!(n.attr("axis").and_then(|a| a.as_int()), Some(0 | 1));
+    if !concat && !pointwise {
+        return Err("expected pointwise arithmetic or batch/channel concatenation".into());
+    }
+    for v in n.input_values() {
+        match tiled.get(&v) {
+            Some(t) if t == tile => {}
+            None if pointwise && dims(g, v)?.is_empty() => {}
+            _ => return Err("expected matching time tiles or scalar arithmetic operands".into()),
+        }
+    }
+    Ok(true)
+}
+
+fn tiled_time(logical: &[usize], physical: &[usize]) -> bool {
+    matches!((logical,physical),([b,c,n],[a,d,h,w]) if b==a && c==d && h.checked_mul(*w)==Some(*n))
+}
 struct Compiler<'a> {
-    g: &'a Graph,
+    g: &'a Source<'a>,
     b: Builder,
     values: HashMap<ValueId, Tensor>,
 }
@@ -158,7 +234,7 @@ impl Compiler<'_> {
         }
         let v = embed(
             &self.b,
-            &dims(self.g, id)?,
+            &lower::constant_shape(self.g, id, dims(self.g, id)?),
             floats(self.g, id)?.iter().copied(),
         )?;
         self.values.insert(id, v);
@@ -167,15 +243,65 @@ impl Compiler<'_> {
     fn node(&mut self, n: &Node, out: ValueId) -> Result<Tensor> {
         let g = self.g;
         let id = input(n, 0)?;
+        if n.op_type == "CastLike"
+            && n.inputs().len() == 2
+            && n.attributes.is_empty()
+            && g.value(input(n, 1)?).dtype() == DataType::Float32
+            && g.value(out).dtype() == DataType::Float32
+        {
+            if g.value(id).dtype() == DataType::Float32 {
+                return self.value(id);
+            }
+            if matches!(g.value(id).dtype(), DataType::BFloat16 | DataType::Float16) {
+                return projection::projection_constant(g, &self.b, id, &dims(g, id)?, false);
+            }
+        }
+        if n.op_type == "Cast"
+            && casts_to_fp32(n)
+            && g.is_constant_initializer(id)
+            && matches!(g.value(id).dtype(), DataType::Float16 | DataType::BFloat16)
+        {
+            let shape = dims(g, id)?;
+            return projection::projection_constant(g, &self.b, id, &shape, false);
+        }
+        if (n.op_type == "Attention" && n.inputs().len() == 3)
+            || (n.op_type == "Add"
+                && matches!(g.value(out).dtype(), DataType::Float16 | DataType::BFloat16))
+        {
+            let dtype = g.value(out).dtype();
+
+            for v in n.input_values() {
+                if g.value(v).dtype() != dtype {
+                    return Err(format!(
+                        "{} requires matching operand and output types",
+                        n.op_type
+                    )
+                    .into());
+                }
+                if matches!(dtype, DataType::Float16 | DataType::BFloat16)
+                    && !self.values.contains_key(&v)
+                {
+                    let t = projection::projection_constant(g, &self.b, v, &dims(g, v)?, false)?;
+                    self.values.insert(v, t);
+                }
+            }
+        }
         if n.op_type == "Gather"
             && n.inputs().len() == 2
             && n.attributes.keys().all(|k| k == "axis")
             && !dims(g, input(n, 1)?)?.is_empty()
         {
+            if let Some(axis) = movement::reverse_axis(g, n)? {
+                let x = self.value(id)?;
+                if x.shape() != dims(g, id)? {
+                    return Err("reverse Gather requires untiled input".into());
+                }
+                return Ok(self.b.reverse(&x, &[axis as i64])?);
+            }
             return movement::gather(g, &self.b, n);
         }
         if n.op_type == "Transpose"
-            && let Some(raw) = lower::filter_source(g, out)
+            && let Some((raw, transposed)) = lower::filter_source(g, out)
         {
             let shape: [usize; 4] = dims(g, out)?
                 .try_into()
@@ -184,7 +310,7 @@ impl Compiler<'_> {
             return embed(
                 &self.b,
                 &shape,
-                lower::filter_indices(shape).map(|i| data[i]),
+                lower::filter_indices(shape, transposed).map(|i| data[i]),
             );
         }
         let x = self.value(id)?;
@@ -194,7 +320,7 @@ impl Compiler<'_> {
         let op = n.op_type.as_str();
         match op {
             "Resize" => vision::resize(g, b, n, &x, &target),
-            "Cast" if casts_to_fp32(n) => Ok(x),
+            "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
             "InstanceNormalization" if x.shape() == dims(g, id)? => {
                 vision::instance_norm(g, b, n, &x)
@@ -266,14 +392,32 @@ impl Compiler<'_> {
                 let (prefix, suffix) = x.shape().split_at(axis);
                 reshape(b, &x, &[prefix.iter().product(), suffix.iter().product()])
             }
-            "Gemm" => vision::gemm(g, b, n, &x),
-            "Conv"
-                if n.input_values().skip(1).any(|v| {
-                    !g.is_constant_initializer(v) && lower::filter_source(g, v).is_none()
-                }) =>
+            "Gemm" => projection::gemm(g, b, n, &x),
+            "RMSNormalization"
+                if n.inputs().len() == 2 && g.effective_opset(n).is_some_and(|v| v >= 23) =>
             {
-                Err("Conv requires immutable weights and bias".into())
+                let scale = input(n, 1)?;
+                if g.value(id).dtype() != DataType::Float32
+                    || g.value(scale).dtype() != DataType::Float32
+                    || x.shape() != dims(g, id)?
+                    || dims(g, scale)?
+                        != [*x
+                            .shape()
+                            .last()
+                            .ok_or("RMSNormalization needs a feature axis")?]
+                {
+                    return Err(
+                        "RMSNormalization requires FP32 activations and a last-axis scale vector"
+                            .into(),
+                    );
+                }
+                let scale = self.value(scale)?;
+                projection::rms_norm(&self.b, n, &x, &scale)
             }
+            "Conv" | "ConvTranspose" if !lower::static_convolution(g, n) => Err(format!(
+                "{op} requires immutable filters matching input rank and optional constant bias"
+            )
+            .into()),
             "MatMul"
                 if n.inputs().len() == 2
                     && n.attributes.is_empty()
@@ -285,9 +429,8 @@ impl Compiler<'_> {
                 };
                 project(b, &x, floats(g, w)?, width, 0, width)
             }
-            "Pad" | "ReduceL2" => {
-                Err(format!("unsupported {op} outside a framed transform").into())
-            }
+            "Pad" => movement::pad(g, b, n, &x),
+            "ReduceL2" => Err(format!("unsupported {op} outside a framed transform").into()),
             "Expand" | "Tile" if n.attributes.is_empty() && n.inputs().len() == 2 => {
                 let requested = param(1)?
                     .into_iter()
@@ -296,7 +439,8 @@ impl Compiler<'_> {
                 let source = dims(g, id)?;
                 if requested.contains(&0)
                     || dims(g, input(n, 1)?)? != [requested.len()]
-                    || source != x.shape()
+                    || (source != x.shape()
+                        && !(op == "Expand" && source.is_empty() && x.shape() == [1]))
                 {
                     return Err(format!(
                         "{op} requires positive static vector metadata and an untiled input"
@@ -383,6 +527,24 @@ impl Compiler<'_> {
             "Sigmoid" if n.attributes.is_empty() && n.inputs().len() == 1 => logistic(b, &x),
             "Neg" => Ok(b.multiplication(&x, &scalar(b, -1.)?)?),
             "Exp" => Ok(b.exponent(&x)?),
+            "ReduceSumSquare"
+                if n.inputs().len() == 2
+                    && g.effective_opset(n).is_some_and(|v| v >= 18)
+                    && n.attributes
+                        .iter()
+                        .all(|(k, v)| k == "keepdims" && v.as_int() == Some(1))
+                    && x.shape() == dims(g, id)? =>
+            {
+                let axes = param(1)?;
+                if x.shape().is_empty()
+                    || dims(g, input(n, 1)?)? != [1]
+                    || nxrt_ir::try_resolve_axis(axes[0], x.shape().len())
+                        != Some(x.shape().len() - 1)
+                {
+                    return Err("expected last-axis ReduceSumSquare".into());
+                }
+                Ok(b.reduction_sum_square(&x, &[-1])?)
+            }
             "ReduceMin" | "ReduceMax" | "ReduceMean" | "ReduceSum" => {
                 let mut axes = param(1)?;
                 if x.shape() != dims(g, id)?
@@ -423,10 +585,47 @@ impl Compiler<'_> {
 pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
     build(g).map_err(error)
 }
+// Only explicit low-precision projection chains may use FP16 compute.
+// A graph boundary or any other consumer must retain its declared type.
+fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
+    let dtype = g.value(v).dtype();
+    matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        && !g.value(v).is_graph_output()
+        && (n.op_type == "Gemm"
+            || matches!(
+                n.op_type.as_str(),
+                "CausalConvWithState" | "Attention" | "Add"
+            )
+            || (n.op_type == "Transpose"
+                && n.input_values()
+                    .next()
+                    .is_some_and(|id| g.value(id).dtype() == dtype))
+            || (n.op_type == "Cast"
+                && casts_to(n, dtype)
+                && n.input_values()
+                    .next()
+                    .is_some_and(|x| g.value(x).dtype() == DataType::Float32)))
+        && g.uses(v).iter().all(|&(id, slot)| {
+            let next = g.node(id);
+            (next.op_type == "Attention" && slot < 3)
+                || (next.op_type == "Add"
+                    && slot < 2
+                    && next.input_values().all(|v| g.value(v).dtype() == dtype))
+                || slot == 0
+                    && (matches!(
+                        next.op_type.as_str(),
+                        "Gemm" | "CausalConvWithState" | "Transpose"
+                    ) || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
+        })
+}
+
 fn casts_to_fp32(n: &Node) -> bool {
+    casts_to(n, DataType::Float32)
+}
+fn casts_to(n: &Node, dtype: DataType) -> bool {
     n.inputs().len() == 1
         && n.attributes.len() == 1
-        && n.attr("to").and_then(|a| a.as_int()) == Some(DataType::Float32.to_onnx().into())
+        && n.attr("to").and_then(|a| a.as_int()) == Some(dtype.to_onnx().into())
 }
 fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<ValueId>> {
     // A singleton INT64 can be cast once while writing the input surface
@@ -474,6 +673,45 @@ fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<Value
 }
 
 fn build(g: &Graph) -> Result<lower::Plan> {
+    build_source(&Source::from(g))
+}
+pub(super) fn borrowed_plan(
+    g: &Graph,
+    weights: &PartitionWeights<'_>,
+) -> nxrt_ep_api::Result<lower::Plan> {
+    let shape_program = g
+        .outputs()
+        .iter()
+        .any(|&v| !nxrt_ir::is_fully_static(g.value(v).shape()))
+        || g.nodes()
+            .values()
+            .any(|n| n.domain().is_empty() && matches!(n.op_type.as_str(), "Shape" | "Size"));
+    if weights.is_empty() && !shape_program {
+        return plan(g);
+    }
+    let mut private = g.clone();
+    let mut slots = Vec::new();
+    for (slot, &id) in g.inputs().iter().enumerate() {
+        if !weights.contains_key(&id) {
+            slots.push(slot);
+        }
+    }
+    private.set_inputs(slots.iter().map(|&i| g.inputs()[i]).collect());
+    if shape_program {
+        nxrt_ep_ops::optimize::fold_static_partition(&mut private, "ane").map_err(error)?;
+    }
+    let mut plan = build_source(&Source {
+        graph: &private,
+        weights: Some(weights),
+    })
+    .map_err(error)?;
+    // The ABI still supplies every original boundary slot.
+    for (slot, _) in plan.inputs.values_mut() {
+        *slot = slots[*slot];
+    }
+    Ok(plan)
+}
+fn build_source(g: &Source) -> Result<lower::Plan> {
     if g.inputs().is_empty() || g.outputs().is_empty() {
         return Err("provide a graph with runtime inputs and computed outputs".into());
     }
@@ -490,17 +728,26 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             || !vision::supported_opset(g, n)
             || n.outputs().is_empty()
             || n.outputs().iter().any(|o| {
-                o.is_none_or(|v| g.value(v).dtype() != DataType::Float32 && !promoted.contains(&v))
+                o.is_none_or(|v| {
+                    g.value(v).dtype() != DataType::Float32
+                        && !promoted.contains(&v)
+                        && !projection_result(g, n, v)
+                })
             })
-            || (!matches!(n.op_type.as_str(), "Resize" | "Slice" | "Clip")
-                && n.inputs().iter().any(Option::is_none))
+            || (!matches!(
+                n.op_type.as_str(),
+                "Resize" | "Slice" | "Clip" | "CausalConvWithState" | "LinearAttention"
+            ) && n.inputs().iter().any(Option::is_none))
         {
             return Err(format!(
-                "{id:?} {} requires a supported standard FP32 signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)
+                "{id:?} {} requires a supported FP32 or internal FP16/BF16 projection signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)
             )
             .into());
         }
-        if n.op_type == "Split" {
+        if matches!(
+            n.op_type.as_str(),
+            "Split" | "CausalConvWithState" | "LinearAttention"
+        ) {
             // Packed head fusion may have bypassed every output.
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
                 live.extend(n.input_values());
@@ -508,7 +755,12 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             continue;
         }
         let &[Some(out)] = n.outputs() else {
-            return Err(format!("expected one result at {id:?}").into());
+            return Err(format!(
+                "{} at {id:?} has {} outputs, expected one result for ANE lowering",
+                n.op_type,
+                n.outputs().len()
+            )
+            .into());
         };
         // Validate even reshapes bypassed by a fusion. A runtime shape
         // override must not be silently replaced by the inferred dimensions.
@@ -541,6 +793,11 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     };
     let mut inputs = HashMap::new();
     for (slot, &id) in g.inputs().iter().enumerate() {
+        // A plugin may preserve original boundary slots after replacing every
+        // use of a proven constant with its private initializer.
+        if g.is_initializer(id) && g.uses(id).is_empty() && !g.value(id).is_graph_output() {
+            continue;
+        }
         if g.value(id).dtype() != DataType::Float32 && !promoted.contains(&id) {
             return Err(
                 "expected FP32 runtime inputs or singleton INT64 inputs cast to FP32".into(),
@@ -559,12 +816,33 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         inputs.insert(t, (slot, None));
         c.values.insert(id, t);
     }
+    // Only an overlap-add result can introduce an NCW time tile. Never
+    // infer this layout from a rank mismatch in an unrelated graph.
+    let mut tiled = HashMap::new();
     for id in order {
         let n = g.node(id);
+        if n.op_type == "LinearAttention" {
+            if n.outputs().iter().flatten().any(|v| live.contains(v)) {
+                c.linear_attention(n, &live)
+                    .map_err(|e| format!("lowering LinearAttention {id:?}: {e}"))?;
+            }
+            continue;
+        }
+        if n.op_type == "CausalConvWithState" {
+            if n.outputs().iter().flatten().any(|v| live.contains(v)) {
+                c.causal_conv(n, &live)
+                    .map_err(|e| format!("lowering CausalConvWithState {id:?}: {e}"))?;
+            }
+            continue;
+        }
         if n.op_type == "Split" {
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
-                c.split(n)
+                let tile = tiled.get(&input(n, 0)?).copied();
+                c.split(n, tile.is_some())
                     .map_err(|e| format!("lowering Split {id:?}: {e}"))?;
+                if let Some(tile) = tile {
+                    tiled.extend(n.outputs().iter().flatten().map(|&v| (v, tile)));
+                }
             }
             continue;
         }
@@ -572,6 +850,8 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         if !live.contains(&out) {
             continue;
         }
+        let packed = time_layout(g, n, regions.get(&out), &tiled)
+            .map_err(|e| format!("checking {id:?} {} time layout: {e}", n.op_type))?;
         let t = if let Some(r) = regions.remove(&out) {
             c.region(r, out)
         } else {
@@ -579,7 +859,20 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         }
         .map_err(|e| format!("lowering {id:?} {}: {e}", n.op_type))?;
         let shape = dims(g, out)?;
-        if t.shape() != shape
+        if packed {
+            if !tiled_time(&shape, t.shape()) {
+                return Err(format!(
+                    "{id:?} {} invalid time tiles {:?} for {shape:?}",
+                    n.op_type,
+                    t.shape()
+                )
+                .into());
+            }
+            tiled.insert(out, [t.shape()[2], t.shape()[3]]);
+        } else if t.shape() != shape
+            && !(shape.is_empty()
+                && t.shape() == [1]
+                && matches!(n.op_type.as_str(), "Cast" | "CastLike"))
             && !(matches!(shape.as_slice(),[1,n] if *n>16384)
                 && t.shape() == [1, 1, shape[1] / 128, 128])
         {
@@ -606,7 +899,9 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         .iter()
         .map(|&id| {
             let &t = c.values.get(&id).ok_or("expected computed output")?;
-            if g.value(id).producer().is_none() || t.shape() != dims(g, id)? {
+            if g.value(id).producer().is_none()
+                || (t.shape() != dims(g, id)? && !tiled.contains_key(&id))
+            {
                 return Err("cannot expose a tiled output".into());
             }
             Ok(t)
@@ -614,6 +909,11 @@ fn build(g: &Graph) -> Result<lower::Plan> {
         .collect::<Result<Vec<_>>>()?;
     Ok(lower::Plan {
         graph: c.b,
+        output_shapes: g
+            .outputs()
+            .iter()
+            .map(|&id| dims(g, id))
+            .collect::<nxrt_ep_api::Result<_>>()?,
         inputs,
         outputs,
     })

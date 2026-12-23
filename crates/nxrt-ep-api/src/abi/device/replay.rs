@@ -1,10 +1,11 @@
 use super::{super::device_submission::ActiveIndexSeal, *};
 use crate::device_recording::{
-    PairedRecurrentRouteV1, REPLAY_INDEX_LIMIT, RecurrentFfnRouteV1, RecurrentReplaceRouteV1,
-    ReplayIndexSeal, ReplayIndexSpec, ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
+    FixedReplayStorage, PairedRecurrentRouteV1, QueryDeviceAppendV1, REPLAY_INDEX_LIMIT,
+    RecurrentFfnRouteV1, RecurrentReplaceRouteV1, ReplayIndexSeal, ReplayIndexSpec,
+    ReplayScratchSpec, ReplayStatePair, ReplaySubmission,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -188,7 +189,7 @@ impl ScratchLoans {
         Ok(storage.token)
     }
 
-    fn require_complete(&self) -> Result<()> {
+    pub(super) fn require_complete(&self) -> Result<()> {
         if self.rejected || self.next != self.slots.len() {
             return Err(kernel_error(format!(
                 "retained recording acquired only {} of {} compiled scratch slots; withhold the successor and recompile the exact Device route",
@@ -260,7 +261,7 @@ impl AppendSpan {
         }
         let start = i64::try_from(self.start).map_err(|_| geometry_error())?;
         let end = i64::try_from(self.end).map_err(|_| geometry_error())?;
-        // SAFETY: stage_input filled this owned Host allocation. This is the
+        // SAFETY: staging owns the initialized logical prefix. This is the
         // same allocation the invocation uploads, not the caller's slice.
         let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
         for (row, (raw, expected)) in bytes.chunks_exact(8).zip(start..end).enumerate() {
@@ -527,8 +528,11 @@ struct ReplayBank {
 struct ReplayOwner {
     banks: Vec<ReplayBank>,
     inputs: Vec<Option<Rc<DeviceBuffer>>>,
+    // Stream uploads may overlap until the fence. Each compiled port owns
+    // its own staging, including the exact bytes checked by the index seals.
+    uploads: Box<[Option<HostOrtValue>]>,
     transfer: Transfer,
-    stream: Option<InvocationStream>,
+    stream: Rc<InvocationStream>,
     generation: u64,
     last: Option<ReplayPosition>,
 }
@@ -551,14 +555,15 @@ enum ReplayCursor<'a> {
 #[derive(Clone, Copy)]
 pub(in crate::abi) enum ReplayMode {
     Step,
-    FixedStep,
+    FixedStep(FixedReplayStorage),
     Turn { backing_limit: usize },
 }
 
 impl ReplayMode {
     fn banks(self) -> usize {
         match self {
-            Self::Step | Self::FixedStep => 2,
+            Self::FixedStep(FixedReplayStorage::Append) => 1,
+            Self::Step | Self::FixedStep(FixedReplayStorage::Separate) => 2,
             Self::Turn { .. } => 3,
         }
     }
@@ -735,18 +740,6 @@ pub struct PreparedDeviceReplay {
     index_plans: [Option<IndexPlan>; REPLAY_INDEX_LIMIT],
     host_slots: Box<[usize]>,
     mode: ReplayMode,
-}
-
-fn available(boundary: &DeviceBoundary) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
-    let guard = boundary.transaction.lock().map_err(|_| {
-        kernel_error("retained Device transaction lock is poisoned; restart before replay")
-    })?;
-    if *guard != DeviceTransaction::Idle {
-        return Err(kernel_error(
-            "retained Device replay cannot enter a reserved or quarantined runtime; wait for acquisition or restart after unproven completion",
-        ));
-    }
-    Ok(guard)
 }
 
 fn require_replay_partition(shared: &PluginKernelShared) -> Result<()> {
@@ -1183,8 +1176,8 @@ pub(crate) fn prepare_replay(
     pairs: &[(usize, usize)],
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
-    require_replay_partition(shared)?;
-    if !matches!(mode, ReplayMode::FixedStep) {
+    let ReplayMode::FixedStep(storage) = mode else {
+        require_replay_partition(shared)?;
         let route = authorize_compact_route(shared, pairs)?;
         return prepare_authorized(
             shared,
@@ -1195,7 +1188,7 @@ pub(crate) fn prepare_replay(
             &route.indices,
             mode,
         );
-    }
+    };
 
     let unsupported = || {
         kernel_error(
@@ -1224,7 +1217,38 @@ pub(crate) fn prepare_replay(
     if unsafe { query(shared.info, requested.as_ptr(), requested.len(), &mut input) } != 1 {
         return Err(unsupported());
     }
-    prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input)
+    if storage == FixedReplayStorage::Append {
+        // A fixed geometry and a prefix-bounded reader alone give no write
+        // authority. Require a second declaration for all carries together.
+        let denied = || {
+            kernel_error(
+                "compiled Device writer did not certify the requested axis-2 append for every carry. Use separate replay storage or a plugin with nxrt_query_device_append_v1",
+            )
+        };
+        // SAFETY: the same pinned provider owns this live compiled plan.
+        let append = unsafe {
+            shared
+                .runtime
+                .lib
+                .library()
+                .get::<QueryDeviceAppendV1>(b"nxrt_query_device_append_v1\0")
+        }
+        .map_err(|_| denied())?;
+        // SAFETY: the exact initialized pair array lives through the query.
+        if unsafe {
+            append(
+                shared.info,
+                requested.as_ptr(),
+                requested.len(),
+                input.positions,
+                2,
+            )
+        } != 1
+        {
+            return Err(denied());
+        }
+    }
+    prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input, storage)
 }
 
 struct CompactReplayRoute {
@@ -1322,7 +1346,7 @@ pub(super) fn prepare_authorized(
         specs,
         indices,
     )?;
-    if matches!(mode, ReplayMode::FixedStep) {
+    if matches!(mode, ReplayMode::FixedStep(_)) {
         return Err(kernel_error(
             "fixed-pair replay requires its own authorized layout; use the matching compiled plugin",
         ));
@@ -1391,20 +1415,23 @@ pub(super) fn prepare_fixed_authorized(
     maximum_extents: &HashMap<SymbolId, usize>,
     pairs: &[(usize, usize)],
     inputs: FixedPairRoute,
+    storage: FixedReplayStorage,
 ) -> Result<PreparedDeviceReplay> {
-    let layout = ReplayLayout::new_fixed(
-        replay_capacity(shared, maximum_extents)?,
-        pairs,
-        host_slots,
-        inputs,
-    )?;
+    let capacity = match (&shared.device_contract, &shared.runtime.device) {
+        (Some(DeviceContract::Static(partition)), Some(_)) if maximum_extents.is_empty() => {
+            partition.require_resident()?;
+            partition.clone()
+        }
+        _ => replay_capacity(shared, maximum_extents)?,
+    };
+    let layout = ReplayLayout::new_fixed(capacity, pairs, host_slots, inputs)?;
     prepare_layout(
         shared,
         host_slots,
         layout,
         Vec::new(),
         [None; REPLAY_INDEX_LIMIT],
-        ReplayMode::FixedStep,
+        ReplayMode::FixedStep(storage),
     )
 }
 
@@ -1541,7 +1568,8 @@ fn prepare_layout(
         scratch: capacity,
         ..
     } = backing;
-    let _transaction = available(boundary)?;
+    let _reservation =
+        bound::DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
     let stream = InvocationStream::create(runtime, boundary)?.ok_or_else(|| {
         kernel_error(
             "retained replay requires the exact Device stream and Flush; use a compatible plugin",
@@ -1642,9 +1670,10 @@ fn prepare_layout(
         shared: shared.clone(),
         owner: Some(ReplayOwner {
             banks,
+            uploads: std::iter::repeat_with(|| None).take(inputs.len()).collect(),
             inputs,
             transfer,
-            stream: Some(stream),
+            stream,
             generation: 0,
             last: None,
         }),
@@ -1676,6 +1705,28 @@ fn bind(
 }
 
 impl PreparedDeviceReplay {
+    /// Discard a suffix after a completed fixed replay. Zero resets the
+    /// logical state while retaining all allocations and recorded graphs.
+    /// Stale rows cannot become visible again without a successful overwrite.
+    pub fn truncate_fixed_prefix(&mut self, rows: usize) -> Result<()> {
+        if self.layout.fixed.is_none() {
+            return Err(kernel_error(
+                "only fixed prefix-bounded replay can discard rows. Use the original turn rollback for other state",
+            ));
+        }
+        let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
+        let live = owner.last.as_ref().map_or(0, |p| p.live_prefix);
+        if rows > live {
+            return Err(kernel_error(format!(
+                "cannot grow the committed Device prefix from {live} to {rows} by truncation. Append the missing rows first"
+            )));
+        }
+        if let Some(last) = owner.last.as_mut() {
+            last.live_prefix = rows;
+        }
+        Ok(())
+    }
+
     /// Run with concrete logical extents, supplying payloads for non-state
     /// inputs only. Outputs are Host bytes in compiled order; `None` marks
     /// private carried outputs. Prior state survives input rejection.
@@ -1689,12 +1740,15 @@ impl PreparedDeviceReplay {
                 "this retained Device plan requires an explicit turn; begin a turn before running or committing state",
             ));
         }
-        let (outputs, successor) = self.run_forward(inputs, extents, ReplayCursor::Committed)?;
+        let (outputs, successor) =
+            self.run_forward(inputs, extents, ReplayCursor::Committed, StagedReadback)?;
         self.owner.as_mut().expect("fenced replay owner").last = Some(successor);
         Ok(outputs)
     }
 
-    /// Begin a provisional multi-forward turn on a three-bank replay plan.
+    /// Begin a provisional turn on a three-bank or private append plan.
+    /// A private append can only write beyond the committed prefix. Dropping
+    /// the turn leaves the old cursor in force, even after several forwards.
     /// The guard borrows the plan exclusively; a second turn cannot begin
     /// until this turn commits, rolls back, or is dropped.
     ///
@@ -1716,7 +1770,9 @@ impl PreparedDeviceReplay {
     }
 
     fn start_turn(&self) -> Result<TurnProgress> {
-        if !self.mode.is_turn() {
+        if !self.mode.is_turn()
+            && !matches!(self.mode, ReplayMode::FixedStep(FixedReplayStorage::Append))
+        {
             return Err(kernel_error(
                 "two-bank Device replay cannot preserve a turn baseline; prepare the opt-in three-bank turn plan",
             ));
@@ -1735,12 +1791,13 @@ impl PreparedDeviceReplay {
         })
     }
 
-    fn run_forward(
+    fn run_forward<T: ReadbackTarget>(
         &mut self,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
         cursor: ReplayCursor<'_>,
-    ) -> Result<(Vec<Option<Vec<u8>>>, ReplayPosition)> {
+        target: T,
+    ) -> Result<(Vec<Option<T::Output>>, ReplayPosition)> {
         let shared = &self.shared;
         let runtime = &shared.runtime;
         let contract = shared
@@ -1753,7 +1810,11 @@ impl PreparedDeviceReplay {
             };
             template.resolve_boundary(extents, true, replace.empty_output)?
         } else {
-            contract.invocation_partition(Some(extents))?.into_owned()
+            let static_binding =
+                matches!(contract, DeviceContract::Static(_)) && extents.is_empty();
+            contract
+                .invocation_partition((!static_binding).then_some(extents))?
+                .into_owned()
         };
         let owner = self.owner.as_mut().ok_or_else(quarantined_replay)?;
         let (last, pinned) = match cursor {
@@ -1771,42 +1832,52 @@ impl PreparedDeviceReplay {
             *out = plan.map(|plan| plan.resolve(&partition)).transpose()?;
         }
         let boundary = runtime.device.as_ref().expect("replay Device boundary");
-        let mut transaction = available(boundary)?;
         let predecessor = last.map(|last| last.bank);
-        let slot = (0..owner.banks.len())
-            .find(|&slot| Some(slot) != predecessor && Some(slot) != pinned)
-            .ok_or_else(|| kernel_error("retained Device replay has no bank disjoint from its predecessor and committed turn; recreate the plan"))?;
-        // Even empty past inputs need a valid, disjoint Device token.
-        let source = predecessor.unwrap_or_else(|| (slot + 1) % owner.banks.len());
+        let in_place = matches!(self.mode, ReplayMode::FixedStep(FixedReplayStorage::Append));
+        let (slot, source) = if in_place {
+            // The single private bank has no outstanding readers. The
+            // authority above covers only the span verified by seal below.
+            (0, 0)
+        } else {
+            let slot = (0..owner.banks.len())
+                .find(|&slot| Some(slot) != predecessor && Some(slot) != pinned)
+                .ok_or_else(|| kernel_error("retained Device replay has no bank disjoint from its predecessor and committed turn; recreate the plan"))?;
+            // Even empty past inputs need a valid, disjoint Device token.
+            (
+                slot,
+                predecessor.unwrap_or_else(|| (slot + 1) % owner.banks.len()),
+            )
+        };
         let mut live = HashSet::new();
-        let mut uploads = Vec::new();
         let mut bound = Vec::with_capacity(partition.inputs.len());
+        // Large zero seeds are one-shot. Keep them local so even rejection
+        // before submission retires them without growing the warm workspace.
+        let mut seeds = Vec::new();
         for (index, spec) in partition.inputs.iter().enumerate() {
             let (buffer, writable) = if let Some(output) = self.layout.carry[index] {
                 let seed = self.layout.replace.is_some() && predecessor.is_none() && spec.len != 0;
                 if seed {
-                    uploads.push((
+                    seeds.push((
                         index,
                         spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
                     ));
                 }
                 (&owner.banks[source].outputs[output], seed)
             } else {
+                let upload = &mut owner.uploads[index];
                 if let Some(bytes) = inputs[index].filter(|bytes| !bytes.is_empty()) {
-                    let SubmissionInput::Staged(Some(staged)) = stage_input(spec, bytes)? else {
-                        unreachable!("staging always returns owned bytes")
-                    };
+                    let idle = upload.take().map(HostStaging::reclaim);
+                    let staged = upload.insert(staged_value(spec, bytes, idle)?);
                     if let Some(seal) = index_seals
                         .iter()
                         .flatten()
                         .find(|seal| seal.spec.input == index)
                     {
-                        seal_host_indices(&staged, spec, seal.resolved.rows)?;
+                        seal_host_indices(staged, spec, seal.resolved.rows)?;
                     }
                     if let Some(span) = append.filter(|_| positions == Some(index)) {
-                        span.seal(&staged)?;
+                        span.seal(staged)?;
                     }
-                    uploads.push((index, staged));
                 } else if index_seals
                     .iter()
                     .flatten()
@@ -1815,13 +1886,27 @@ impl PreparedDeviceReplay {
                     return Err(kernel_error(format!(
                         "retained index input {index} requires a nonempty signed Host payload on each submission"
                     )));
+                } else {
+                    // Empty logical inputs cannot inherit a prior upload.
+                    *upload = None;
                 }
                 (
                     owner.inputs[index].as_ref().expect("uncarried allocation"),
                     true,
                 )
             };
-            bound.push(Some(bind(buffer, spec, writable, &mut live)?));
+            // The paired output below owns the only storage loan. The
+            // input descriptor exposes identity, never a second write loan.
+            let value = if in_place && self.layout.carry[index].is_some() {
+                spec.value(HostOrtValueStorage::Replay {
+                    buffer: buffer.clone(),
+                    len: spec.len,
+                    writable: false,
+                })?
+            } else {
+                bind(buffer, spec, writable, &mut live)?
+            };
+            bound.push(Some(value));
         }
         let outputs = owner.banks[slot]
             .outputs
@@ -1838,17 +1923,15 @@ impl PreparedDeviceReplay {
                     .map(|logical| (buffer.clone(), logical))
             })
             .collect::<Result<_>>()?;
+        // Host funding may invoke external code. Reserve all destinations
+        // before acquiring the submission right or changing the replay bank.
         let mut readbacks = self
             .host_slots
             .iter()
-            .map(|&index| {
-                let spec = &partition.outputs[index];
-                Ok((
-                    index,
-                    spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
-                ))
-            })
+            .map(|&index| Ok((index, target.prepare_readback(&partition.outputs[index])?)))
             .collect::<Result<Vec<_>>>()?;
+        let reservation =
+            bound::DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
         let generation = owner.generation.checked_add(1).ok_or_else(|| {
             kernel_error("retained Device generation is exhausted; recreate the plan")
         })?;
@@ -1863,8 +1946,7 @@ impl PreparedDeviceReplay {
             bank.recorded_source = Some(source);
         }
         let state = bank.state.as_ref().expect("retained state");
-        let mut context = HostKernelContext::device(bound, outputs);
-        context.device_scratch = Some(RefCell::new(DeviceScratch {
+        let scratch = DeviceScratch {
             info: boundary.info,
             live,
             backing: ScratchBacking::Replay(ScratchLoans {
@@ -1872,31 +1954,41 @@ impl PreparedDeviceReplay {
                 next: 0,
                 rejected: false,
             }),
-        }));
+        };
+        let mut context = state.context(bound, outputs, Some(scratch));
         context.device_replay = Some(ReplaySubmission {
             stream: 0,
             plan: shared.info.addr(),
             slot: bank.slot,
             generation,
         });
-        let stream = owner.stream.take().expect("retained stream");
+        context.stream = Some(owner.stream.clone());
         owner.generation = generation;
         let upload = (|| -> Result<()> {
-            for (index, source) in &uploads {
+            // Merge transient and reusable sources in compiled input order.
+            let mut seeds = seeds.iter().peekable();
+            for (index, source) in owner.uploads.iter().enumerate() {
+                let source = match source {
+                    Some(view) => view,
+                    None => match seeds.next_if(|(slot, _)| *slot == index) {
+                        Some((_, seed)) => seed,
+                        None => continue,
+                    },
+                };
                 owner.transfer.copy_with_stream(
                     shared.index,
                     "retained Host upload",
                     source,
-                    context.device_inputs_mut()[*index]
+                    context.device_inputs_mut()[index]
                         .as_mut()
                         .expect("bound input"),
-                    Some(&stream),
+                    Some(&owner.stream),
                 )?;
-                if self.layout.replace.is_some() && self.layout.carry[*index].is_some() {
+                if self.layout.replace.is_some() && self.layout.carry[index].is_some() {
                     let Some(HostOrtValue {
                         storage: HostOrtValueStorage::Replay { writable, .. },
                         ..
-                    }) = &mut context.device_inputs_mut()[*index]
+                    }) = &mut context.device_inputs_mut()[index]
                     else {
                         return Err(kernel_error(
                             "recurrent seed lost its exact owned input; recreate the plan",
@@ -1925,32 +2017,18 @@ impl PreparedDeviceReplay {
             context.device_index_seals = index_seals;
             Ok(())
         })();
-        context.stream = Some(ComputeStream::Owned(stream));
-        let outcome = (|| -> std::result::Result<(), ComputeFailure> {
+        let outcome = (|| -> std::result::Result<(), SubmissionFailure> {
             upload?;
-            compute_and_flush(&mut context, runtime, shared.index, |context| unsafe {
-                (shared.compute)(shared.info, state.raw, context)
+            state.compute_and_flush(&mut context)?;
+            let written = context.acquired_device_outputs().map_err(|error| {
+                // Only these layouts can discard the successor or overwrite
+                // provisional rows after a fenced descriptor rejection.
+                if self.mode.is_turn() || append.is_some() {
+                    SubmissionFailure::Retire(error)
+                } else {
+                    SubmissionFailure::Quarantine(error)
+                }
             })?;
-            let scratch = context
-                .device_scratch
-                .as_ref()
-                .expect("replay scratch")
-                .borrow();
-            let ScratchBacking::Replay(replay) = &scratch.backing else {
-                unreachable!("retained scratch");
-            };
-            replay.require_complete().map_err(|error| ComputeFailure {
-                error,
-                completed: true,
-            })?;
-            let written = context
-                .acquired_device_outputs()
-                .map_err(|error| ComputeFailure {
-                    error,
-                    // This is descriptor validation after a proven fence, not a
-                    // transfer failure. Preserve the existing compact Step policy.
-                    completed: self.mode.is_turn() || append.is_some(),
-                })?;
             for (index, host) in &mut readbacks {
                 owner.transfer.copy(
                     shared.index,
@@ -1961,30 +2039,24 @@ impl PreparedDeviceReplay {
             }
             Ok(())
         })();
-        if let Err(failure) = outcome {
-            if failure.completed {
-                // Both the predecessor and the pinned turn baseline were
-                // read-only. Retiring this slot cannot change either.
+        match outcome {
+            Ok(()) => {}
+            Err(SubmissionFailure::Retire(error)) => {
                 bank.state = None;
-                owner.stream = context.stream.take().map(ComputeStream::into_owned);
-                return Err(failure.error);
+                return Err(error);
             }
-            return Err(quarantine_submission(
-                &mut transaction,
-                (self.owner.take(), context, uploads, readbacks),
-                failure.error,
-            ));
+            Err(SubmissionFailure::Quarantine(error)) => {
+                return Err(
+                    reservation.quarantine((self.owner.take(), context, seeds, readbacks), error)
+                );
+            }
         }
-        let mut result = vec![None; partition.outputs.len()];
+        let mut result: Vec<_> = std::iter::repeat_with(|| None)
+            .take(partition.outputs.len())
+            .collect();
         for (index, host) in readbacks {
-            let HostOrtValueStorage::Staging(bytes) = host.storage else {
-                unreachable!("Host staging")
-            };
-            // SAFETY: All requested readbacks completed into these owned buffers.
-            result[index] =
-                Some(unsafe { std::slice::from_raw_parts(bytes.ptr(), bytes.len()) }.to_vec());
+            result[index] = Some(target.finish(host));
         }
-        owner.stream = context.stream.take().map(ComputeStream::into_owned);
         shared.calls.fetch_add(1, Ordering::Relaxed);
         Ok((
             result,
@@ -2020,12 +2092,13 @@ struct TurnProgress {
 }
 
 impl TurnProgress {
-    fn run(
+    fn run<T: ReadbackTarget>(
         &mut self,
         plan: &mut PreparedDeviceReplay,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
-    ) -> Result<Vec<Option<Vec<u8>>>> {
+        target: T,
+    ) -> Result<Vec<Option<T::Output>>> {
         if self.failed {
             return Err(if plan.owner.is_none() {
                 quarantined_replay()
@@ -2039,7 +2112,7 @@ impl TurnProgress {
             current: self.current.as_ref(),
             pinned: self.pinned,
         };
-        match plan.run_forward(inputs, extents, cursor) {
+        match plan.run_forward(inputs, extents, cursor, target) {
             Ok((outputs, successor)) => {
                 self.current = Some(successor);
                 self.progressed = true;
@@ -2072,7 +2145,19 @@ impl PreparedDeviceReplayTurn<'_> {
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
-        self.progress.run(self.plan, inputs, extents)
+        self.progress
+            .run(self.plan, inputs, extents, StagedReadback)
+    }
+
+    /// Use the caller's Host allocation domain for provisional outputs.
+    /// The enclosing turn still controls publication of the successor.
+    pub fn run_in(
+        &mut self,
+        inputs: &[Option<&[u8]>],
+        extents: &HashMap<SymbolId, usize>,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+    ) -> Result<Vec<Option<crate::HostOutputBytes>>> {
+        self.progress.run(self.plan, inputs, extents, owner)
     }
 
     /// Publish the final already-fenced successor logically, without a Device copy.
@@ -2150,6 +2235,7 @@ impl OwnedPreparedDeviceReplayTurn {
             self.plan.as_deref_mut().expect("checked-out plan"),
             inputs,
             extents,
+            StagedReadback,
         )
     }
 

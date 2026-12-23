@@ -149,6 +149,46 @@ def _drop_unused(graph, value):
         _drop_unused(graph, operand)
 
 
+def use_half_attention_cache(graph: ir.Graph, state_pairs) -> None:
+    """Select FP16 for declared FP32 self-attention state before binding ports.
+
+    ONNX ties Q, K and Y to the key cache and V to the value cache. Convert
+    only this invocation's rows. Never cast an entire history or a weight.
+    """
+    pairs = dict(state_pairs)
+    for node in list(graph):
+        if node.domain or node.overload or node.op_type != "Attention" or len(node.inputs) < 6:
+            continue
+        past = node.inputs[4:6]
+        if not any(value in pairs for value in past):
+            continue
+        if (len(node.inputs) != 6 or len(node.outputs) != 3 or node.inputs[3] is not None
+                or any(v is None or v.is_initializer() or v.dtype not in (None, ir.DataType.FLOAT)
+                       for v in node.inputs[:3])
+                or any(value not in graph.inputs or value.is_initializer() or value.is_graph_output()
+                       or value.dtype != ir.DataType.FLOAT
+                       or pairs.get(value) != present.name or present not in graph.outputs
+                       or present.dtype != ir.DataType.FLOAT or present.uses()
+                       or any((user is node and slot < 4)
+                              or (user is not node and (user.domain or user.op_type != "Shape"))
+                              for user, slot in value.uses())
+                       for value, present in zip(past, node.outputs[1:]))):
+            raise ValueError(f"{node.name} requires paired private FP32 Attention caches before FP16 export")
+        for value in (*past, *node.outputs[1:]):
+            value.dtype = ir.DataType.FLOAT16
+        for index, value in enumerate(node.inputs[:3]):
+            cast = ir.node("Cast", [value], {"to": int(ir.DataType.FLOAT16)})
+            cast.outputs[0].dtype = ir.DataType.FLOAT16
+            graph.insert_before(node, cast)
+            node.replace_input_with(index, cast.outputs[0])
+        result = node.outputs[0]
+        restored = ir.val(result.name, dtype=ir.DataType.FLOAT, shape=result.shape)
+        result.name = f"{result.name}_fp16"
+        result.dtype = ir.DataType.FLOAT16
+        result.replace_all_uses_with(restored, replace_graph_outputs=True)
+        graph.insert_after(node, ir.node("Cast", [result], {"to": int(ir.DataType.FLOAT)}, outputs=[restored]))
+
+
 def keep_native_state_precision(graph: ir.Graph, state_pairs) -> None:
     """Drop a lossless widening round trip across declared private feedback edges.
 

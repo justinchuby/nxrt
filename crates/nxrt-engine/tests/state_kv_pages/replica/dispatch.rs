@@ -1,0 +1,495 @@
+#[path = "dispatch/chunks.rs"]
+mod chunks;
+use super::*;
+use nxrt_session::state::WriteTicket;
+
+fn reserve(head: &StateHandle<PagedHistory>) -> WriteTicket<PagedHistory> {
+    head.reserve(&head.version().unwrap()).unwrap()
+}
+
+fn region(encoding: StateEncoding) -> anyhow::Result<KvRowRegion> {
+    let g = fixture_with_heads(encoding, 64, 3, [Some("visible"), None], 2, 4)?;
+    let feedback =
+        g.opset_import(nxrt_ir::state::DOMAIN)
+            .is_none()
+            .then(|| nxrt_ir::state::KvFeedback {
+                past: g.inputs()[..2].try_into().unwrap(),
+                present: g.outputs()[2..].try_into().unwrap(),
+                capacity: 64.try_into().unwrap(),
+            });
+    Ok(KvRowRegion::probe(&g, feedback)
+        .map_err(anyhow::Error::msg)?
+        .unwrap())
+}
+
+fn setup_reader(
+    encoding: StateEncoding,
+    plugin: Option<Arc<PluginExecutionProvider>>,
+    bound: bool,
+    queries: usize,
+) -> anyhow::Result<(
+    PagedKvStore,
+    PagedKvSession,
+    nxrt_engine::native_decode::ReplicaRowSession,
+)> {
+    let layout = ReplicaLayout {
+        queries,
+        batch: queries,
+        ..LAYOUT
+    };
+    let limit = 1920 + 120 * queries;
+    let cache = PagedKvCache::new_with_layer_tensor_configs(
+        16,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3)],
+        16,
+    );
+    let store = PagedKvStore::new(cache)?;
+    let reference = store.bind(
+        StateProgram::select(
+            region(StateEncoding::ExperimentalV1)?,
+            &[&CpuExecutionProvider::new()?],
+        )?
+        .program
+        .unwrap(),
+    );
+    let host = HostTensorAllocator::standalone();
+    let builder = InferenceSession::builder();
+    let reader = if bound {
+        let placement = || match &plugin {
+            Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+            None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        };
+        let err = store
+            .compile_bound_rows(layout, region(encoding)?, placement(), limit - 1, true)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{err:#}").contains(&format!("{limit} binding bytes")),
+            "{err:#}"
+        );
+        store.compile_bound_rows(layout, region(encoding)?, placement(), limit, true)?
+    } else {
+        let (replica, builder) = match &plugin {
+            Some(ep) => {
+                let shared = ep.shared_tensor_allocator()?.unwrap();
+                (
+                    store.shared_replica(
+                        layout,
+                        &host,
+                        &shared,
+                        &nxrt_engine::ProcessorAllocationScope::standalone(
+                            (1924 + 20 * queries) as u64,
+                        ),
+                    )?,
+                    builder.execution_provider(ep.clone()),
+                )
+            }
+            None => (
+                store.host_replica(layout, &host)?,
+                builder.device(nxrt_session::DevicePreference::Cpu),
+            ),
+        };
+        replica.compile_rows(region(encoding)?, builder)?
+    };
+    if plugin.is_some() {
+        assert!(
+            reader.graph().num_nodes() > 0
+                && reader.graph().nodes().values().all(is_plugin_fused_node)
+        );
+    }
+    Ok((store, reference, reader))
+}
+
+fn exercise_dispatch(
+    encoding: StateEncoding,
+    plugin: Option<Arc<PluginExecutionProvider>>,
+    bound: bool,
+) -> anyhow::Result<()> {
+    let (store, reference, mut reader) = setup_reader(encoding, plugin, bound, 2)?;
+    let q = [1., 0., 0., 1., -1., 1., 0.5, -0.5];
+    let q2 = [-1., 0., 1., 1., 0.5, 0., 0., -1.];
+    let a = store.start()?;
+    for i in 0..16 {
+        let x = i as f32 / 8.;
+        let rows = [
+            ("q", &q[..]),
+            ("q2", &q2),
+            ("k", &[x, 1., 0., -x]),
+            ("v", &[x, 0., -x, 1., 2., x]),
+        ];
+        reference
+            .stage(
+                reserve(&a),
+                KvRowInputs {
+                    rows: &rows,
+                    masks: &[("visible", &[1; 16][..i + 1])],
+                },
+            )?
+            .publish()?;
+    }
+    let b = a.pin()?.fork();
+    let a_rows = [
+        ("q", &q[..]),
+        ("q2", &q2),
+        ("k", &[2., 0., 0., 1.]),
+        ("v", &[5., 6., 7., -1., -2., -3.]),
+    ];
+    let b_rows = [
+        ("q", &q2[..]),
+        ("q2", &q),
+        ("k", &[-1., 0., 2., 1.]),
+        ("v", &[-3., -4., -5., 8., 9., 10.]),
+    ];
+    let mut last = [0; 17];
+    last[16] = 1;
+    let mut old = [1; 18];
+    old[16..].fill(0);
+    let a_feed = KvRowInputs {
+        rows: &a_rows,
+        masks: &[("visible", &last)],
+    };
+    let b_feed = KvRowInputs {
+        rows: &b_rows,
+        masks: &[("visible", &old[..17])],
+    };
+    let check = |head: &StateHandle<PagedHistory>, feed| -> anyhow::Result<_> {
+        Ok(reference.stage(reserve(head), feed)?.contexts().to_vec())
+    };
+    let expected = [check(&a, a_feed)?, check(&b, b_feed)?];
+    let before = [a.version()?, b.version()?];
+    let held = a.pin()?;
+    let cancel = reserve(&b);
+    let cancellation = cancel.cancellation();
+    let (mut steps, writes) = reader.stage(vec![(reserve(&a), a_feed), (cancel, b_feed)])?;
+    assert_eq!(writes.pages, 3);
+    assert_eq!(writes.kv_bytes, 18 * 40);
+    assert_eq!(writes.cleared_bytes, if bound { 1200 } else { 0 });
+    if bound {
+        assert_eq!(writes.index_bytes, 16);
+    }
+    assert_eq!([a.version()?, b.version()?], before);
+    for (step, expected) in steps.iter().zip(expected) {
+        assert_eq!(step.contexts().len(), 2);
+        for (actual, expected) in step
+            .contexts()
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+        {
+            assert!((actual - expected).abs() < 3e-5, "{actual} vs {expected}");
+        }
+    }
+    cancellation.cancel();
+    assert!(matches!(
+        steps.pop().unwrap().publish(),
+        Err(StateConflict::Cancelled)
+    ));
+    let committed = steps.pop().unwrap().publish()?;
+    assert_eq!(committed.state.get().rows(), 17);
+    assert_eq!(b.version()?, before[1]);
+    assert_eq!(held.get().rows(), 16);
+    let next = KvRowInputs {
+        rows: &a_rows,
+        masks: &[("visible", &old)],
+    };
+    let want = [check(&b, b_feed)?, check(&a, next)?];
+    let (staged, changes) = reader.stage(vec![(reserve(&b), b_feed), (reserve(&a), next)])?;
+    assert_eq!(changes.kv_bytes, 3 * 40);
+    assert_eq!(changes.cleared_bytes, 0);
+    if bound {
+        let stats = reader
+            .binding_transfers()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(stats["keys"].host_upload_bytes, 768 + 48);
+        assert_eq!(stats["values"].host_upload_bytes, 1152 + 72);
+        assert_eq!(
+            stats["blocks"].host_upload_bytes,
+            16 + changes.index_bytes as u64
+        );
+        assert_eq!(stats["q"].host_upload_bytes, 4 * 64);
+        assert_eq!(stats["mask"].host_upload_bytes, 4 * 64);
+        assert_eq!(stats["context"].host_download_bytes, 4 * 96);
+        assert!(reader.capture_decline().is_some() || reader.captured_segments() > 0);
+    } else {
+        assert_eq!(reader.binding_transfers().count(), 0);
+    }
+    for (candidate, expected) in staged.iter().zip(want) {
+        for (x, y) in candidate
+            .contexts()
+            .iter()
+            .flatten()
+            .zip(expected.iter().flatten())
+        {
+            assert!((x - y).abs() < 3e-5, "reordered {x} vs {y}");
+        }
+    }
+    drop(staged);
+    assert_eq!(store.live_page_counts()?, (2, 1));
+    let pin = committed.state;
+    drop((a, b, held, reader, reference, store));
+    let export = pin.get().export()?;
+    assert_eq!(export.sequence_len, 17);
+    let layer = &export.layers[0];
+    for (component, step, width) in [(&layer.key, a_rows[2].1, 2), (&layer.value, a_rows[3].1, 3)] {
+        // Explicit export is head-major. The reader input was token-major.
+        for (head, row) in component
+            .chunks_exact(17 * width)
+            .zip(step.chunks_exact(width))
+        {
+            assert_eq!(&head[16 * width..], row);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recognized_and_explicit_rows_can_commit_after_tensor_dispatch() -> anyhow::Result<()> {
+    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
+        exercise_dispatch(encoding, None, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn bound_dispatch_uploads_only_changed_pages_across_readers() -> anyhow::Result<()> {
+    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
+        exercise_dispatch(encoding, None, true)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin and shared FP32 and INT32 storage"]
+fn metal_runs_all_readers_before_publication() -> anyhow::Result<()> {
+    let ep = metal()?;
+    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
+        exercise_dispatch(encoding, Some(ep.clone()), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
+fn metal_reads_changed_pages_through_persistent_host_bindings() -> anyhow::Result<()> {
+    let ep = metal()?;
+    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
+        exercise_dispatch(encoding, Some(ep.clone()), true)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn second_reader_failure_retires_both_private_forks_and_allows_retry() -> anyhow::Result<()> {
+    exercise_failure(false)?;
+    exercise_failure(true)
+}
+
+fn exercise_failure(bound: bool) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let a = store.start()?;
+    append(&cpu, &a, 1.)?;
+    let b = a.pin()?.fork();
+    let versions = [a.version()?, b.version()?];
+    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?;
+    let proof = KvRowRegion::probe(&graph, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let builder = InferenceSession::builder()
+        .execution_provider(super::super::negotiation::fail_second_tensor_read()?);
+    let mut session = if bound {
+        store.compile_bound_rows(LAYOUT, proof, builder, 1024, false)?
+    } else {
+        store
+            .host_replica(LAYOUT, &HostTensorAllocator::standalone())?
+            .compile_rows(proof, builder)?
+    };
+    let rows = [
+        ("q", &[0.; 4][..]),
+        ("q2", &[0.; 4]),
+        ("k", &[2., 1.]),
+        ("v", &[3., -3.]),
+    ];
+    let feed = KvRowInputs::unmasked(&rows);
+    let batch = || vec![(reserve(&a), feed), (reserve(&b), feed)];
+    let err = session
+        .stage(batch())
+        .err()
+        .expect("injected failure did not reach the reader");
+    assert!(
+        format!("{err:#}").contains("injected second reader failure"),
+        "{err:#}"
+    );
+    assert_eq!([a.version()?, b.version()?], versions);
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    if bound {
+        let error = session.stage(batch()).err().unwrap();
+        assert!(
+            format!("{error:#}").contains("rebuild the bound reader"),
+            "{error:#}"
+        );
+        assert_eq!([a.version()?, b.version()?], versions);
+        drop(session);
+        let proof = KvRowRegion::probe(&graph, None)
+            .map_err(anyhow::Error::msg)?
+            .unwrap();
+        session = store.compile_bound_rows(
+            LAYOUT,
+            proof,
+            InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+            1024,
+            false,
+        )?;
+    }
+    // Recycled page IDs must never read the failed attempt's values.
+    let mut retry_rows = rows;
+    retry_rows[3].1 = &[9., -9.];
+    let retry = KvRowInputs::unmasked(&retry_rows);
+    let (retried, writes) = session.stage(vec![(reserve(&a), retry), (reserve(&b), retry)])?;
+    assert_eq!(writes.pages, 2);
+    for step in retried {
+        assert_eq!(
+            step.contexts(),
+            [vec![5., -5., 5., -5.], vec![5., -5., 5., -5.]]
+        );
+        step.publish()?;
+    }
+    assert_eq!(store.live_page_counts()?, (2, 0));
+    Ok(())
+}
+
+#[test]
+fn reject_foreign_or_invalid_rows_and_rollback_replica_pressure() -> anyhow::Result<()> {
+    let (store, _) = setup()?;
+    let (other, _) = setup()?;
+    let a = store.start()?;
+    let b = store.start()?;
+    let foreign = other.start()?;
+    let layout = ReplicaLayout {
+        blocks: 1,
+        blocks_per_sequence: 1,
+        ..LAYOUT
+    };
+    let proof = || {
+        KvRowRegion::probe(&fixture(StateEncoding::ExperimentalV1).unwrap(), None)
+            .unwrap()
+            .unwrap()
+    };
+    let host = HostTensorAllocator::standalone();
+    let builder = || InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu);
+    let bad = store.host_replica(
+        ReplicaLayout {
+            queries: 3,
+            ..layout
+        },
+        &host,
+    )?;
+    assert!(bad.compile_rows(proof(), builder()).is_err());
+    let mut reader = store
+        .host_replica(layout, &host)?
+        .compile_rows(proof(), builder())?;
+    let rows = [
+        ("q", &[0.; 4][..]),
+        ("q2", &[0.; 4]),
+        ("k", &[1., 1.]),
+        ("v", &[1., 1.]),
+    ];
+    let feed = KvRowInputs::unmasked(&rows);
+    let before = [a.version()?, b.version()?];
+    let err = reader
+        .stage(vec![(reserve(&a), feed), (reserve(&foreign), feed)])
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.downcast_ref::<StateConflict>(),
+        Some(&StateConflict::Foreign)
+    );
+    let err = reader
+        .stage(vec![
+            (reserve(&a), feed),
+            (reserve(&b), KvRowInputs::unmasked(&[])),
+        ])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("bind paged chunk 1 token 0"));
+    let cancelled = reserve(&b);
+    cancelled.cancellation().cancel();
+    let err = reader
+        .stage(vec![(reserve(&a), feed), (cancelled, feed)])
+        .err()
+        .unwrap();
+    assert_eq!(
+        err.downcast_ref::<StateConflict>(),
+        Some(&StateConflict::Cancelled)
+    );
+    let err = reader
+        .stage(vec![(reserve(&a), feed), (reserve(&b), feed)])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("distinct pages"), "{err:#}");
+    assert_eq!([a.version()?, b.version()?], before);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    assert_eq!(other.live_page_counts()?, (0, 0));
+    drop(StateHandle::reserve_many(&[
+        (&a, &before[0]),
+        (&b, &before[1]),
+    ])?);
+    Ok(())
+}
+
+#[test]
+fn partial_upload_discards_candidates_and_forces_a_full_refresh() -> anyhow::Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (store, cpu) = setup()?;
+    let a = store.start()?;
+    append(&cpu, &a, 1.)?;
+    let b = a.pin()?.fork();
+    let versions = [a.version()?, b.version()?];
+    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?;
+    let proof = KvRowRegion::probe(&graph, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let armed = Arc::new(AtomicBool::new(false));
+    let builder = InferenceSession::builder().execution_provider(
+        super::super::negotiation::fail_upload_after_copy(armed.clone())?,
+    );
+    let mut session = store.compile_bound_rows(LAYOUT, proof, builder, 1024, false)?;
+    let rows = [
+        ("q", &[0.; 4][..]),
+        ("q2", &[0.; 4]),
+        ("k", &[2., 1.]),
+        ("v", &[3., -3.]),
+    ];
+    let batch = |feed| vec![(reserve(&a), feed), (reserve(&b), feed)];
+    drop(session.stage(batch(KvRowInputs::unmasked(&rows)))?);
+    armed.store(true, Ordering::Relaxed);
+    let mut dirty = rows;
+    dirty[2].1 = &[-2., -1.];
+    let error = session
+        .stage(batch(KvRowInputs::unmasked(&dirty)))
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("injected failure after ranged upload"),
+        "{error:#}"
+    );
+    assert_eq!([a.version()?, b.version()?], versions);
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    let mut retry = dirty;
+    retry[3].1 = &[9., -9.];
+    let (steps, writes) = session.stage(batch(KvRowInputs::unmasked(&retry)))?;
+    assert_eq!(writes.kv_bytes, 4 * 16);
+    assert_eq!(writes.cleared_bytes, (48 - 4) * 16);
+    assert_eq!(writes.index_bytes, 16);
+    for step in steps {
+        assert_eq!(
+            step.contexts(),
+            [vec![5., -5., 5., -5.], vec![5., -5., 5., -5.]]
+        );
+        step.publish()?;
+    }
+    Ok(())
+}
+
+#[path = "dispatch/probe.rs"]
+mod probe;

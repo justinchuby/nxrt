@@ -1,9 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use nxrt_ep_api::abi::{
-    PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-    PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition, PluginPartitionArtifact,
-    StrictDevicePluginSpec,
+    PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput,
+    PluginDeviceOutput, PluginOutputDisposition, StrictDevicePluginSpec,
 };
 use nxrt_ir::{Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId};
 use nxrt_session::plugin_interop::amdgpu::{AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library};
@@ -50,11 +49,7 @@ fn strict_rocm_cast_binary16_preserves_rounding_and_values()
             .option("opset_conversion", "none")
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
-        assert_eq!(session.graph().num_nodes(), 1);
-        assert_eq!(
-            session.graph().nodes().values().next().unwrap().op_type,
-            PLUGIN_FUSED_OP
-        );
+        assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
         let read =
             provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
         let extents = HashMap::from([(count, len)]);
@@ -200,11 +195,7 @@ fn strict_rocm_pointwise_device_math_preserves_domains() -> Result<(), Box<dyn s
                 .option("opset_conversion", "none")
                 .build()?;
             assert!(session.execution_provider_fallback_report().is_none());
-            assert_eq!(session.graph().num_nodes(), 1);
-            assert_eq!(
-                session.graph().nodes().values().next().unwrap().op_type,
-                PLUGIN_FUSED_OP
-            );
+            assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
             let read =
                 provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
             let (bytes, expected, epsilon, least_nonzero) = if dtype == DataType::Float32 {
@@ -317,14 +308,11 @@ fn check_resident_add(vector_on_left: Option<bool>) -> Result<(), Box<dyn std::e
         .option("opset_conversion", "none")
         .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().nodes().len(), 1);
-    let node = session.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
     let resident =
         provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident])?;
     let read = provider.prepare_resident_invocation(&session, &[PluginOutputDisposition::Host])?;
+    assert_eq!(read.kernel().registered_device_ordinal(), Some(0));
     for (b, s) in [(1, 1), (2, 5)] {
         let shape = [b, s, WIDTH];
         let other_shape = if vector_on_left.is_some() {

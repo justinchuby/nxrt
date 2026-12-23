@@ -142,10 +142,7 @@ fn rewinding_one_sequence_does_not_disturb_a_fork_sharing_its_last_page() {
     let mut cache = PagedKvCache::new_with_layer_tensor_configs(
         8,
         KvDType::F32,
-        vec![LayerTensorConfig {
-            num_kv_heads: 2,
-            head_dim,
-        }],
+        vec![LayerTensorConfig::new(2, head_dim)],
         16,
     );
 

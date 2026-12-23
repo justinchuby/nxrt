@@ -90,7 +90,39 @@ impl<'a> ExternalTensorBinding<'a> {
         matches!(self.access, Access::Write(_) | Access::Host(None, _))
     }
 
-    fn memory_spec(&mut self, session: &InferenceSession) -> Result<ExternalMemorySpec> {
+    pub(crate) fn host_ports(&self) -> Option<(Option<&str>, &str)> {
+        match self.access {
+            Access::Host(Some(output), _) => Some((Some(self.name), output)),
+            Access::Host(None, _) => Some((None, self.name)),
+            _ => None,
+        }
+    }
+
+    /// # Safety
+    /// The descriptor must stay within this synchronous exclusive loan.
+    /// Regional names must identify these same ports on the target executor.
+    pub(crate) unsafe fn loan(
+        &mut self,
+        exec: &crate::executor::Executor,
+        regional: Option<(Option<String>, String)>,
+    ) -> Result<crate::DeviceIoBinding> {
+        let mut spec = self.memory_spec(exec.device_id())?;
+        if let Some((input, output)) = regional {
+            spec.input_name = input.unwrap_or_default();
+            spec.output_name = Some(output);
+        }
+        // SAFETY: the caller holds the exclusive allocation until completion.
+        let mut loan = unsafe { exec.device_binding_from_external_memory(spec) }?;
+        if let Access::Host(Some(_), state) = &self.access
+            && let Some(owner) = state.retained_host_owner()
+        {
+            // SAFETY: the descriptor above points into this exact allocation.
+            unsafe { loan.retain_scoped_input_owner(owner) };
+        }
+        Ok(loan)
+    }
+
+    fn memory_spec(&mut self, device: nxrt_ir::DeviceId) -> Result<ExternalMemorySpec> {
         Ok(match &mut self.access {
             Access::Read(owner) => {
                 ExternalMemorySpec::dense_input(self.name, self.dtype, self.shape, *owner)
@@ -99,9 +131,7 @@ impl<'a> ExternalTensorBinding<'a> {
                 ExternalMemorySpec::dense_output(self.name, self.dtype, self.shape, *owner)
             }
             Access::Host(present, state) => {
-                if state.device() != session.device_id()
-                    || !state.layout.is_contiguous(&state.shape)
-                {
+                if state.device() != device || !state.layout.is_contiguous(&state.shape) {
                     return Err(crate::SessionError::Internal(format!(
                         "state '{}' must be contiguous and allocated on the session device",
                         self.name
@@ -136,43 +166,114 @@ impl<'a> ExternalTensorBinding<'a> {
     }
 }
 
+/// Resolve a direct, exclusive state edge on the executable graph. The
+/// position port can have other readers but must reach the writer directly.
+pub(crate) fn host_writer<'a>(
+    graph: &'a nxrt_ir::Graph,
+    input: &str,
+    output: &str,
+    slot: &str,
+) -> Option<&'a nxrt_ir::Node> {
+    let external =
+        |name: &str| {
+            graph.inputs().iter().copied().find(|&id| {
+                graph.value(id).name.as_deref() == Some(name) && !graph.is_initializer(id)
+            })
+        };
+    let past = external(input)?;
+    let index = external(slot)?;
+    let out = graph
+        .outputs()
+        .iter()
+        .copied()
+        .find(|&id| graph.value(id).name.as_deref() == Some(output))?;
+    let node = graph.node(graph.value(out).producer()?);
+    (matches!(graph.uses(past).as_slice(), [(id, _)] if *id == node.id())
+        && node.inputs().contains(&Some(index))
+        && !graph.outputs().contains(&past)
+        && !graph
+            .captured_inputs_by_node()
+            .values()
+            .any(|ids| ids.contains(&past))
+        && crate::plugin_interop::is_plugin_fused_node(node))
+    .then_some(node)
+}
+
 impl InferenceSession {
+    /// Find the compiled Host writer for a cold range query. Pass the original
+    /// session names to the plugin. Routing alone does not authorize mutation.
+    pub fn host_alias_writer(
+        &self,
+        input: &str,
+        output: &str,
+        slot: &str,
+    ) -> Option<&nxrt_ir::Node> {
+        match &self.exec {
+            crate::session_plan::SessionPlan::Selected(exec)
+                if exec.device_id().is_host_accessible() =>
+            {
+                host_writer(exec.graph(), input, output, slot)
+            }
+            crate::session_plan::SessionPlan::Selected(_) => None,
+            crate::session_plan::SessionPlan::Mixed { execution, .. } => {
+                execution.host_alias_writer(input, output, slot)
+            }
+        }
+    }
+
     /// Execute one eager forward and return transfer statistics in binding order.
+    /// Use [`crate::RegionInputs::ScopedHost`] to borrow eligible read-only
+    /// inputs alongside writable state on a synchronous Host plan.
     /// The temporary bindings cannot be extracted or retained by the caller.
+    /// Mixed plans accept exclusive Host outputs and aliases confined to one
+    /// synchronous region. Every bound output must be terminal across regions.
+    /// With Device submissions use ordinary tensor or Host feeds. Host
+    /// bindings never enter a Device submission. A later failure can leave
+    /// earlier writes visible, so publish separate next-state buffers only
+    /// after the whole run succeeds.
     ///
     /// # Safety
     /// Each allocation must belong to this Session's selected device and context,
     /// meet its alignment requirements, and have the requested read/write access.
+    /// Aliasing must be valid for every path of the actual compiled writer.
+    /// A caller relying on bounded writes must verify that exact declaration.
     /// The provider must complete all accesses through these bindings before
     /// returning, including on error or unwind. A registered Host alias may
     /// retain outstanding read-only work if the provider quarantines the
     /// original owner before returning. No write may remain outstanding.
     pub unsafe fn run_with_external_tensor_bindings(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: crate::RegionInputs<'_>,
         external: &mut [ExternalTensorBinding<'_>],
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        // SAFETY: the caller keeps the owners borrowed through completion.
+        unsafe { self.exec.run_external(inputs, external, None) }
+    }
+}
+
+impl crate::session_plan::SessionPlan {
+    /// # Safety
+    /// The caller must meet the lifetime and alias contract of
+    /// InferenceSession::run_with_external_tensor_bindings.
+    pub(crate) unsafe fn run_external(
+        &mut self,
+        inputs: crate::RegionInputs<'_>,
+        external: &mut [ExternalTensorBinding<'_>],
+        lane: Option<&mut crate::hetero::DeviceLane>,
+    ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
+        let exec = match self {
+            Self::Selected(exec) => exec,
+            Self::Mixed { execution, .. } => {
+                // SAFETY: same synchronous lifetime and caller alias contract.
+                return unsafe { execution.run_external_host(inputs, external, lane) };
+            }
+        };
         let mut bindings = Vec::with_capacity(external.len());
         for binding in external {
-            // SAFETY: the owners remain borrowed and the caller guarantees device,
-            // alignment and synchronous completion for all of these allocations.
-            let mut loan =
-                unsafe { self.device_binding_from_external_memory(binding.memory_spec(self)?) }?;
-            if let Access::Host(Some(_), state) = &binding.access
-                && let Some(owner) = state.retained_host_owner()
-            {
-                // SAFETY: this loan was created above from this exact state's
-                // external Host memory specification.
-                unsafe { loan.retain_scoped_input_owner(owner) };
-            }
-            bindings.push(loan);
+            // SAFETY: external owners stay borrowed for the whole call.
+            bindings.push(unsafe { binding.loan(exec, None) }?);
         }
-        self.exec
-            .require_persistent("execution with persistent device bindings/state")?;
-        let outputs = self
-            .exec
-            .core_mut()
-            .run_with_scoped_device_bindings(inputs, &mut bindings)?;
+        let outputs = exec.run_with_scoped_device_bindings(inputs, &mut bindings)?;
         let stats = bindings
             .iter()
             .map(|binding| binding.transfer_stats())
@@ -219,7 +320,10 @@ mod tests {
         let alias = ExternalTensorBinding::alias_host("past", "present", &mut state);
         // SAFETY: this exclusive Host tensor stays live through the synchronous
         // CPU call, which reads past before updating the aliased present port.
-        let (outputs, _) = unsafe { session.run_with_external_tensor_bindings(&[], &mut [alias]) }?;
+        let (outputs, _) = unsafe {
+            session
+                .run_with_external_tensor_bindings(crate::RegionInputs::Tensors(&[]), &mut [alias])
+        }?;
         assert!(outputs[0].is_none());
         assert_eq!(outputs[1].as_ref().unwrap().to_vec_i64(), [-47, 9]);
         assert_eq!(state.to_vec_i64(), [3, 8]);
@@ -245,7 +349,12 @@ mod tests {
             let binding = ExternalTensorBinding::output_host("y", output);
             assert!(binding.is_output());
             // SAFETY: exclusive Host output of a synchronous CPU graph.
-            unsafe { session.run_with_external_tensor_bindings(&[("x", input)], &mut [binding]) }
+            unsafe {
+                session.run_with_external_tensor_bindings(
+                    crate::RegionInputs::Tensors(&[("x", input)]),
+                    &mut [binding],
+                )
+            }
         };
         let mut past = Tensor::from_f32(&[2], &[1., -2.])?;
         let mut next = Tensor::from_f32(&[2], &[99., 99.])?;

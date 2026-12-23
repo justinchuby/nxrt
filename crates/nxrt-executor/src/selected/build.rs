@@ -4,7 +4,7 @@ use crate::PendingInitializerBuffers;
 
 #[path = "provider_graph.rs"]
 mod provider_graph;
-pub use provider_graph::FallbackRequest;
+pub use provider_graph::{FallbackAuthorizer, FallbackRequest, bind_execution_resources};
 
 struct NameIndexes {
     input_index: HashMap<String, ValueId>,
@@ -933,6 +933,9 @@ fn fixed_host_child_compiler(tensor_only_children: bool) -> ChildCompiler {
 pub type DefaultHostProvider = fn() -> Result<Arc<dyn ExecutionProvider>>;
 
 pub struct SelectedBuildOptions {
+    /// The parent supplies independent, contiguous numeric output buffers for
+    /// this region. Check the compiled kernels before committing their generation.
+    pub preallocated_outputs: bool,
     /// Cold initializer access and caller constraints for the selected EP.
     /// The EP's `optimize_graph` always runs with it.
     pub pass_context: nxrt_ir::graph_rewrite::PassContext,
@@ -1070,6 +1073,7 @@ impl Executor {
                 shared_weights: None,
             },
             SelectedBuildOptions {
+                preallocated_outputs: false,
                 allow_weight_precomputation: pass_context
                     .is_none_or(|context| !context.required_only()),
                 pass_context: pass_context.cloned().unwrap_or_else(|| {
@@ -1082,12 +1086,7 @@ impl Executor {
                 child_compiler: fixed_host_child_compiler(policy.tensor_only_children),
                 default_host_provider: None,
             },
-            |request| {
-                Err(RuntimeError::Internal(format!(
-                    "fixed Host graph provider '{}' requested CUDA fallback; supply a Host provider for the graph body",
-                    request.requested.name()
-                )))
-            },
+            None,
         )
     }
 
@@ -1097,11 +1096,12 @@ impl Executor {
         ep: Arc<dyn ExecutionProvider>,
         environment: BuildEnvironment,
         options: SelectedBuildOptions,
-        authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
+        authorize_fallback: Option<FallbackAuthorizer<'_>>,
     ) -> Result<Self> {
         ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
         let mut artifact_transaction = ArtifactBuildTransaction::begin(Arc::clone(&ep))?;
         let instance_id = artifact_transaction.scope().executor();
+        let preallocated_outputs = options.preallocated_outputs;
         let build = provider_graph::prepare(
             graph,
             weights,
@@ -1112,7 +1112,12 @@ impl Executor {
             authorize_fallback,
         )
         .and_then(|prepared| {
-            Self::build_prepared_graph(prepared, instance_id, &mut artifact_transaction)
+            Self::build_prepared_graph(
+                prepared,
+                instance_id,
+                &mut artifact_transaction,
+                preallocated_outputs,
+            )
         });
         match artifact_transaction.finish(
             build,
@@ -1137,6 +1142,7 @@ impl Executor {
         prepared: PreparedProviderGraph,
         instance_id: ExecutorInstanceId,
         artifact_transaction: &mut ArtifactBuildTransaction,
+        preallocated_outputs: bool,
     ) -> Result<Self> {
         let PreparedProviderGraph {
             graph,
@@ -1262,7 +1268,9 @@ impl Executor {
                     && !optional_values.contains_key(vid)
             })
             .collect();
-        let graph_output_set: FastSet<ValueId> = graph.outputs().iter().copied().collect();
+        let output_positions = OutputPositions::new(&graph, |id| {
+            sequence_values.contains(&id) || map_values.contains(&id)
+        });
         let input_binding_shape_policies =
             Self::build_input_binding_shape_policies(&graph, &plan, &input_index);
         let mut immutable_mmap_provenance = FastMap::default();
@@ -1393,7 +1401,7 @@ impl Executor {
             scratch_external_bindings: ExternalBindings::default(),
             scratch_resolved_shapes: FastMap::default(),
             buffer_candidate_ids,
-            graph_output_set,
+            output_positions,
             immutable_mmap_provenance,
             input_binding_shape_policies,
             decode_memo_enabled: true,
@@ -1538,6 +1546,14 @@ impl Executor {
             //    "compiled plan" of kernels), so the first `run` sees only cache
             //    hits. Symbolic graphs cannot be sized until a `run` fixes their
             //    shapes, so their buffers/kernels are created on first use.
+            if preallocated_outputs && exec.has_symbols {
+                return Err(RuntimeError::UnsupportedRegionBoundary {
+                    reason: format!(
+                        "provider '{}' left unresolved shapes in a preallocated region; select a whole graph or a region with concrete ports",
+                        exec.ep.name()
+                    ),
+                });
+            }
             if !exec.has_symbols {
                 let mut span = trace_span("session.static_materialize", "session");
                 let empty = HashMap::new();
@@ -1546,8 +1562,14 @@ impl Executor {
                 // Input ownership is resolved at run time: an external binding may
                 // lend this value. Eagerly reserving its owned staging here would
                 // duplicate large foreign banks even on their first scoped call.
-                let excluded_inputs = exec.graph.inputs().to_vec();
-                exec.size_buffers_excluding_slice(&resolved, &excluded_inputs)?;
+                let mut external = exec.graph.inputs().to_vec();
+                if preallocated_outputs {
+                    exec.validate_preallocated_outputs()?;
+                    // The parent allocates these at dispatch. Reserving private
+                    // copies here would retain a second set for the region's life.
+                    external.extend_from_slice(exec.graph.outputs());
+                }
+                exec.size_buffers_excluding_slice(&resolved, &external)?;
                 if let Some(span) = span.as_mut() {
                     span.set_args(
                         Args::new()
@@ -1564,6 +1586,45 @@ impl Executor {
         pending_executor.commit();
         drop(pending_executor);
         Ok(exec)
+    }
+
+    /// Inspect the actual kernels, including EP-private rewrites and constant
+    /// specialization. Never compile a second unscoped kernel to infer layout.
+    fn validate_preallocated_outputs(&self) -> Result<()> {
+        for (step, binding) in self.plan.iter().zip(&self.kernel_bindings) {
+            let node = self.graph.node(step.node_id);
+            let unsupported = |detail: String| RuntimeError::UnsupportedRegionBoundary {
+                reason: format!(
+                    "node {} ({}::{}@{}) assigned to provider '{}' {detail}; preallocated region outputs require independent contiguous buffers with fixed shapes",
+                    step.node_id.0,
+                    canonical_domain(node),
+                    node.op_type,
+                    effective_opset(&self.graph, node),
+                    self.ep.name(),
+                ),
+            };
+            let Some(entry) = binding.as_ref().and_then(|key| self.cache.entries.get(key)) else {
+                return Err(unsupported("has no compiled static kernel".into()));
+            };
+            let kernel = entry.kernel();
+            if kernel.has_kernel_sized_outputs() {
+                return Err(unsupported(format!(
+                    "has kernel-sized outputs ({:?}) whose runtime cardinality may differ",
+                    kernel.kernel_sized_output_policy()
+                )));
+            }
+            // A private view stays within this executor's alias and lifetime
+            // tracking. Only a graph output has an independent parent binding.
+            if step
+                .outputs
+                .iter()
+                .any(|id| self.output_positions.contains(id))
+                && kernel.may_produce_views(&step.input_dtypes)
+            {
+                return Err(unsupported("may produce an aliased/view output".into()));
+            }
+        }
+        Ok(())
     }
 
     /// Record initializer metadata and back resident consumers with a device
@@ -2592,7 +2653,7 @@ impl Executor {
             if external.inputs.contains_key(&vid) || external.outputs.contains_key(&vid) {
                 continue;
             }
-            if !self.graph_output_set.contains(&vid)
+            if !self.output_positions.contains(&vid)
                 && self
                     .graph
                     .try_value(vid)

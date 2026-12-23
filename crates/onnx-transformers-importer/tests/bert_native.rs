@@ -5,24 +5,58 @@ use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encode
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
+#[path = "support/absolute_seq2seq_native.rs"]
+mod absolute_seq2seq;
 #[path = "support/albert_native.rs"]
 mod albert;
+#[path = "support/audio_reference.rs"]
+mod audio_reference;
+#[path = "support/beit_native.rs"]
+mod beit;
 #[path = "support/bert_generation_native.rs"]
 mod bert_generation;
+#[path = "support/clip_classifier_native.rs"]
+mod clip_classifier;
+#[path = "support/clip_joint_native.rs"]
+mod clip_joint;
+#[path = "support/clip_text_native.rs"]
+mod clip_text;
+#[path = "support/convbert_native.rs"]
+mod convbert;
 #[path = "support/convnext_native.rs"]
 mod convnext;
+#[path = "support/dac_native.rs"]
+mod dac;
 #[path = "support/deberta_v2_native.rs"]
 mod deberta_v2;
 #[path = "support/dinov2_native.rs"]
 mod dinov2;
+#[path = "support/dinov3_vit_native.rs"]
+mod dinov3_vit;
+#[path = "support/efficientnet_native.rs"]
+mod efficientnet;
 #[path = "support/electra_native.rs"]
 mod electra;
+#[path = "support/encodec_native.rs"]
+mod encodec;
 #[path = "support/fnet_native.rs"]
 mod fnet;
+#[path = "support/hifi_gan_native.rs"]
+mod hifi_gan;
+#[path = "support/idefics3_connector_native.rs"]
+mod idefics3_connector_native;
+#[path = "support/layoutlm_native.rs"]
+mod layoutlm;
+#[path = "support/levit_native.rs"]
+mod levit;
+#[path = "support/longformer_native.rs"]
+mod longformer;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
 #[path = "support/mobilenet_native.rs"]
 mod mobilenet;
+#[path = "support/mobilevit_native.rs"]
+mod mobilevit;
 #[path = "support/modernbert_native.rs"]
 mod modernbert;
 #[path = "support/mpnet_native.rs"]
@@ -33,18 +67,44 @@ mod poolformer;
 mod pretraining;
 #[path = "support/qa_native.rs"]
 mod qa;
+#[path = "support/qwen2_vl_tower_native.rs"]
+mod qwen2_vl_tower;
+#[path = "support/regnet_native.rs"]
+mod regnet;
 #[path = "support/rembert_native.rs"]
 mod rembert;
 #[path = "support/resnet_native.rs"]
 mod resnet;
 #[path = "support/roformer_native.rs"]
 mod roformer;
+#[path = "support/segformer_native.rs"]
+mod segformer;
+#[path = "support/segformer_segmentation.rs"]
+mod segformer_segmentation;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
+#[path = "support/siglip2_vision_native.rs"]
+mod siglip2_vision;
+#[path = "support/siglip_classifier_native.rs"]
+mod siglip_classifier;
+#[path = "support/siglip_joint_native.rs"]
+mod siglip_joint;
+#[path = "support/siglip_text_native.rs"]
+mod siglip_text;
+#[path = "support/squeezebert_native.rs"]
+mod squeezebert;
+#[path = "support/swin_native.rs"]
+mod swin;
 #[path = "support/t5_native.rs"]
 mod t5;
 #[path = "support/vit_native.rs"]
 mod vit;
+#[path = "support/waveform_native.rs"]
+mod waveform;
+#[path = "support/whisper_native.rs"]
+mod whisper;
+#[path = "support/xlm_native.rs"]
+mod xlm;
 
 const HIDDEN: usize = 4;
 const INTERMEDIATE: usize = 6;

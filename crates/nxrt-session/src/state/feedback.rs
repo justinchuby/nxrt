@@ -1,5 +1,8 @@
-//! Explicit, synchronous Host feedback for ordinary and guarded tensor graphs.
+//! Explicit feedback for ordinary and guarded tensor graphs.
 //! The spec is an in-process capability. Port names are local to a program.
+pub(super) mod growth;
+pub(super) mod resident;
+
 use super::{
     InferenceSession, Result, StateHandle, StateSession, Tensor, VersionPin, WriteTicket, rejected,
 };
@@ -152,6 +155,11 @@ impl TensorStateSpec {
 
     /// Move owned initial tensors into a new independent lineage.
     pub fn start(&self, initial: Vec<(&str, Tensor)>) -> Result<StateHandle<TensorState>> {
+        Ok(StateHandle::new(self.initial(initial)?))
+    }
+
+    /// Construct a complete initial value for a larger transaction domain.
+    pub fn initial(&self, initial: Vec<(&str, Tensor)>) -> Result<TensorState> {
         let mut values: Vec<_> = self.0.slots.iter().map(|_| None).collect();
         for (name, tensor) in initial {
             let i = self.index(name)?;
@@ -165,7 +173,7 @@ impl TensorStateSpec {
                 )));
             }
         }
-        Ok(StateHandle::new(self.assemble(values)?))
+        self.assemble(values)
     }
 
     fn index(&self, name: &str) -> Result<usize> {
@@ -207,6 +215,84 @@ pub struct GraphStateBinding<'a> {
     pub slot: &'a str,
     pub input: &'a str,
     pub output: &'a str,
+}
+
+struct PortPair {
+    input: usize,
+    output: usize,
+}
+
+struct PortMap {
+    // One pair per slot in schema order, independent of caller port order.
+    pairs: Vec<PortPair>,
+    outputs: Vec<Option<usize>>,
+}
+
+impl TensorStateSpec {
+    fn map(&self, session: &InferenceSession, ports: &[GraphStateBinding<'_>]) -> Result<PortMap> {
+        if !session
+            .weight_sharing_group()
+            .is_some_and(|g| g.ptr_eq(&self.0.weights))
+        {
+            return Err(rejected(
+                "foreign or absent weight group, build siblings with the spec's weight_sharing_group"
+                    .into(),
+            ));
+        }
+        // A hidden advancing generator would escape cancellation. Require
+        // complete node-state inventory and explicit tensor feedback.
+        session.visit_initial_node_execution_states(|path, codec| {
+            Err(format!(
+                "implicit node state at {path} ({}) cannot be rolled back by tensor feedback. Supply explicit state ports through every enclosing subgraph or use ordinary execution without transactional replay",
+                codec.portable_schema()
+            )
+            .into())
+        })?;
+        let mut pairs: Vec<_> = self.0.slots.iter().map(|_| None).collect();
+        let mut sources = HashSet::new();
+        let mut outputs = vec![None; session.outputs().len()];
+        for port in ports {
+            let i = self.index(port.slot)?;
+            let slot = &self.0.slots[i];
+            let input = slot.port(port.input, session.inputs(), "input")?;
+            let output = slot.port(port.output, session.outputs(), "output")?;
+            if pairs[i].is_some() || !sources.insert(input) || outputs[output].replace(i).is_some()
+            {
+                return Err(rejected(format!(
+                    "overlapping feedback for {:?} through {:?} and {:?}, bind each port once",
+                    port.slot, port.input, port.output
+                )));
+            }
+            let graph = session.graph();
+            for (ids, index, name) in [
+                (graph.inputs(), input, port.input),
+                (graph.outputs(), output, port.output),
+            ] {
+                if !ids.get(index).is_some_and(|&id| {
+                    let value = graph.value(id);
+                    value.name.as_deref() == Some(name) && value.tensor_shape().is_some()
+                }) {
+                    return Err(rejected(format!(
+                        "state slot {:?} requires a matching prepared tensor port with known rank",
+                        slot.name
+                    )));
+                }
+            }
+            pairs[i] = Some(PortPair { input, output });
+        }
+        if ports.len() != self.0.slots.len() {
+            return Err(rejected(format!(
+                "incomplete feedback, expected {} slots, got {}",
+                self.0.slots.len(),
+                ports.len()
+            )));
+        }
+        let pairs = pairs
+            .into_iter()
+            .map(|pair| pair.expect("one pair per slot"))
+            .collect();
+        Ok(PortMap { pairs, outputs })
+    }
 }
 
 enum Program {
@@ -252,6 +338,14 @@ pub struct FeedbackSession {
     outputs: Vec<Option<usize>>,
 }
 
+/// Private output of a synchronous transition. The enclosing writer owns
+/// the publication decision, including all other resources in its bundle.
+#[must_use]
+pub struct StagedFeedback {
+    pub outputs: Vec<Tensor>,
+    pub state: TensorState,
+}
+
 pub struct PublishedStep {
     /// Non-feedback outputs in graph order.
     pub outputs: Vec<Tensor>,
@@ -271,62 +365,12 @@ impl FeedbackSession {
         ports: &[GraphStateBinding<'_>],
     ) -> Result<Self> {
         let session = program.session();
-        if !session
-            .weight_sharing_group()
-            .is_some_and(|g| g.ptr_eq(&spec.0.weights))
-        {
-            return Err(rejected(
-                "foreign or absent weight group, build siblings with the spec's weight_sharing_group"
-                    .into(),
-            ));
-        }
-        // A hidden advancing generator would escape cancellation. Require
-        // complete node-state inventory and explicit tensor feedback.
-        session.visit_initial_node_execution_states(|path, _| {
-            Err(format!(
-                "implicit node state at {path:?} cannot be rolled back, supply explicit state ports"
-            )
-            .into())
-        })?;
-        let mut slots = HashSet::new();
-        let mut sources = HashSet::new();
-        let mut inputs = Vec::new();
-        let mut outputs = vec![None; session.outputs().len()];
-        for port in ports {
-            let i = spec.index(port.slot)?;
-            let slot = &spec.0.slots[i];
-            let input = slot.port(port.input, session.inputs(), "input")?;
-            let output = slot.port(port.output, session.outputs(), "output")?;
-            if !slots.insert(i) || !sources.insert(input) || outputs[output].replace(i).is_some() {
-                return Err(rejected(format!(
-                    "overlapping feedback for {:?} through {:?} and {:?}, bind each port once",
-                    port.slot, port.input, port.output
-                )));
-            }
-            let graph = session.graph();
-            for (ids, index, name) in [
-                (graph.inputs(), input, port.input),
-                (graph.outputs(), output, port.output),
-            ] {
-                if !ids.get(index).is_some_and(|&id| {
-                    let value = graph.value(id);
-                    value.name.as_deref() == Some(name) && value.tensor_shape().is_some()
-                }) {
-                    return Err(rejected(format!(
-                        "state slot {:?} requires a matching prepared tensor port with known rank",
-                        slot.name
-                    )));
-                }
-            }
-            inputs.push((session.inputs()[input].clone(), i));
-        }
-        if inputs.len() != spec.0.slots.len() {
-            return Err(rejected(format!(
-                "incomplete feedback, expected {} slots, got {}",
-                spec.0.slots.len(),
-                inputs.len()
-            )));
-        }
+        let PortMap { pairs, outputs } = spec.map(session, ports)?;
+        let inputs = pairs
+            .into_iter()
+            .enumerate()
+            .map(|(slot, pair)| (session.inputs()[pair.input].clone(), slot))
+            .collect();
         if let Program::Guarded(s) = &program {
             let links = ports
                 .iter()
@@ -361,12 +405,44 @@ impl FeedbackSession {
         decide: impl FnOnce(&[Tensor]) -> Result<StateDecision>,
     ) -> Result<Option<PublishedStep>> {
         ticket.ensure_active()?;
-        let base = ticket.base().get();
+        let result = self.evaluate(ticket.base().get(), inputs)?;
+        ticket.ensure_active()?;
+        if matches!(decide(&result)?, StateDecision::Abort) {
+            return Ok(None);
+        }
+        let staged = self.collect_feedback(result)?;
+        let state = ticket.publish_pinned(staged.state)?;
+        Ok(Some(PublishedStep {
+            outputs: staged.outputs,
+            state,
+        }))
+    }
+
+    /// Compose feedback with other work under one outer write ticket. This
+    /// computes an owned successor without publishing any intermediate head.
+    pub fn stage(
+        &mut self,
+        base: &TensorState,
+        inputs: &[(&str, &Tensor)],
+    ) -> Result<StagedFeedback> {
+        let result = self.evaluate(base, inputs)?;
+        self.collect_feedback(result)
+    }
+
+    fn evaluate(&mut self, base: &TensorState, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
         if !Arc::ptr_eq(&self.spec.0, &base.spec.0) {
             return Err(rejected(
                 "foreign state spec, use the same authorized spec across sibling sessions".into(),
             ));
         }
+        self.evaluate_slots(inputs, |i| &base.values[i])
+    }
+
+    fn evaluate_slots<'a>(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        value_at: impl Fn(usize) -> &'a Tensor,
+    ) -> Result<Vec<Tensor>> {
         let mut feeds = Vec::with_capacity(self.inputs.len() + inputs.len());
         for &(name, value) in inputs {
             if self.inputs.iter().any(|(p, _)| p.name == name) {
@@ -377,7 +453,7 @@ impl FeedbackSession {
             feeds.push((name, value));
         }
         for (port, slot) in &self.inputs {
-            let value = &base.values[*slot];
+            let value = value_at(*slot);
             self.spec.0.slots[*slot].check_profile(port, value)?;
             feeds.push((port.name.as_str(), value));
         }
@@ -402,10 +478,10 @@ impl FeedbackSession {
                 self.spec.0.slots[i].check_profile(port, value)?;
             }
         }
-        ticket.ensure_active()?;
-        if matches!(decide(&result)?, StateDecision::Abort) {
-            return Ok(None);
-        }
+        Ok(result)
+    }
+
+    fn collect_feedback(&self, result: Vec<Tensor>) -> Result<StagedFeedback> {
         let mut outputs = Vec::with_capacity(result.len() - self.inputs.len());
         let mut next: Vec<_> = self.inputs.iter().map(|_| None).collect();
         for (value, slot) in result.into_iter().zip(&self.outputs) {
@@ -415,8 +491,10 @@ impl FeedbackSession {
                 outputs.push(value);
             }
         }
-        let state = ticket.publish_pinned(self.spec.assemble(next)?)?;
-        Ok(Some(PublishedStep { outputs, state }))
+        Ok(StagedFeedback {
+            outputs,
+            state: self.spec.assemble(next)?,
+        })
     }
 }
 

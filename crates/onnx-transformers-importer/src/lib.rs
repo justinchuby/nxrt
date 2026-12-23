@@ -1,20 +1,31 @@
-//! A local, data-only Transformers frontend for supported causal decoders.
+//! A local, data-only frontend for supported Transformers checkpoints.
+mod absolute_seq2seq;
+mod affine_decoder;
 mod alibi;
 mod bloom;
+mod clip;
 mod config;
+mod dac;
+mod encodec;
 mod encoder;
 mod falcon;
+mod family_registry;
 mod gpt;
-mod gpt_decoder;
 mod gpt_neo;
 mod gpt_neox;
+mod hifi_gan;
+mod idefics3;
 mod mpt;
 mod openai_gpt;
 mod opt;
+mod qwen3_5;
 mod registry;
 mod resolver;
+mod siglip;
 mod t5;
 mod vision;
+mod waveform;
+mod whisper;
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -24,7 +35,7 @@ use nxrt_loader::{
 };
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    builder::Limits,
+    builder::{Limits, Parameter},
     component::{ComponentArtifact, LinearWeights, TensorBinding},
     models::{
         decoder::{BuiltModel, TaskOptions},
@@ -48,6 +59,20 @@ use serde::{
 };
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
+pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
+pub use clip::{ImportedClip, import_clip_checkpoint};
+pub use dac::{
+    DacDecoderInput, ImportedDacDecoder, ImportedDacEncoder, import_dac_decoder_checkpoint,
+    import_dac_encoder_checkpoint,
+};
+pub use encodec::{
+    EncodecChunking, ImportedEncodecDecoder, ImportedEncodecEncoder,
+    import_encodec_decoder_checkpoint, import_encodec_encoder_checkpoint,
+};
+pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
+pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
+pub use encoder::siglip_text::{ImportedSiglipText, import_siglip_text_checkpoint};
+pub use encoder::xlm::{XlmFeaturePorts, import_xlm_feature_checkpoint};
 pub use encoder::{
     ImportedEncoderCheckpoint, import_albert_pretraining_checkpoint,
     import_bert_pretraining_checkpoint, import_encoder_checkpoint, import_masked_lm_checkpoint,
@@ -55,11 +80,35 @@ pub use encoder::{
     import_replaced_token_detection_checkpoint, import_sequence_classification_checkpoint,
     import_token_classification_checkpoint,
 };
+pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
+pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
+pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
+pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
+pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
+pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
+pub use vision::siglip2_vision::{
+    ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
+    import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
+};
 pub use vision::{
-    ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
+    ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
+    ImportedSegformerSegmentation, import_beit_masked_image_checkpoint,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
+    import_segformer_segmentation_checkpoint,
+};
+pub use waveform::{
+    ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures,
+    ImportedWaveformXVector, WaveformGeometry, WaveformMask, XVectorSampleRequirements,
+    import_data2vec_audio_checkpoint, import_hubert_checkpoint, import_sew_checkpoint,
+    import_sew_d_checkpoint, import_unispeech_checkpoint, import_unispeech_sat_checkpoint,
+    import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
+    import_waveform_ctc_checkpoint, import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
+};
+pub use whisper::{
+    ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,
+    import_whisper_encoder_checkpoint,
 };
 
 const CONFIG: &str = "config.json";
@@ -137,7 +186,28 @@ fn import_checkpoint_impl(
             )
         })?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let definition = resolve.definition(&bytes, &source)?;
+    let task = TaskOptions {
+        context_limit: options.context_limit,
+        ..TaskOptions::default()
+    };
+    let mut model = resolve
+        .build(&bytes, &source, task, options.graph_limits)
+        .context("build the portable decoder graph; check geometry and graph limits")?;
+    let (component, weights) = bind_component(
+        "decoder",
+        ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),
+        &source,
+        admission,
+    )?;
+    (model.graph, model.decoder.state_groups) = component.into_parts();
+    Ok(ImportedCheckpoint { model, weights })
+}
+
+fn build_dense(
+    definition: DecoderDefinition,
+    task: TaskOptions,
+    limits: Limits,
+) -> Result<BuiltModel> {
     let resolved = dense::resolve_with_model_extensions(
         definition.model,
         512,
@@ -147,24 +217,40 @@ fn import_checkpoint_impl(
         definition.model_extensions,
     )
     .context("resolve Mobius decoder roles; check the original config and parameter geometry")?;
-    let module = dense::DenseDecoder::new(resolved, options.graph_limits.max_inline_bytes)
+    let module = dense::DenseDecoder::new(resolved, limits.max_inline_bytes)
         .context("construct Mobius dense decoder within the graph limits")?;
-    let mut model = dense::CausalLMTask {
-        options: TaskOptions {
-            context_limit: options.context_limit,
-            ..TaskOptions::default()
-        },
-    }
-    .build(&module, options.graph_limits)
-    .context("build the portable decoder graph; check geometry and graph limits")?;
-    let (component, weights) = bind_component(
-        "decoder",
-        ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),
-        &source,
-        admission,
-    )?;
-    (model.graph, model.decoder.state_groups) = component.into_parts();
-    Ok(ImportedCheckpoint { model, weights })
+    dense::CausalLMTask { options: task }
+        .build(&module, limits)
+        .map_err(Into::into)
+}
+
+fn score_parameter(
+    source: &AdmittedSafeTensors,
+    model: &str,
+    name: &str,
+    shape: &[usize],
+) -> Result<Parameter> {
+    let (_, tensor) = source.tensors().find(|(key, _)| *key == name).with_context(|| {
+        format!("{model} checkpoint is missing {name}; restore the original learned scoring parameter")
+    })?;
+    let layout = if shape.is_empty() {
+        "scalar".to_owned()
+    } else {
+        format!("tensor with shape {shape:?}")
+    };
+    ensure!(
+        tensor.shape == shape && tensor.dtype == DataType::Float32,
+        "{model} {name} must be an original Float32 {layout}, got {:?} {:?}; restore the original paired checkpoint",
+        tensor.dtype,
+        tensor.shape,
+    );
+    Ok(Parameter::new(TensorBinding {
+        name: name.into(),
+        storage_dtype: tensor.dtype,
+        storage_shape: tensor.shape.clone(),
+        logical_shape: tensor.shape.clone(),
+        packed_format: None,
+    }))
 }
 
 /// Use the same owner and final graph checks for every task. Source-specific
@@ -318,6 +404,39 @@ impl<'a> Roles<'a> {
 }
 
 impl Roles<'_> {
+    fn take_parameter(&mut self, key: &str, shape: &[usize]) -> Result<Parameter> {
+        let name = self.take(key, shape)?;
+        let binding = self.bindings.remove(&name).with_context(|| {
+            format!("parameter {name:?} lost its source binding; check the original role layout")
+        })?;
+        Ok(Parameter::new(binding))
+    }
+
+    fn omit_position_ids(
+        &mut self,
+        source: &AdmittedSafeTensors,
+        name: &str,
+        positions: usize,
+    ) -> Result<()> {
+        if let Some(tensor) = self.source.remove(name) {
+            ensure!(
+                tensor.dtype == DataType::Int64 && tensor.shape == [1, positions],
+                "legacy position buffer {name:?} must have original Int64 shape [1, {positions}]; restore the checkpoint's canonical buffer"
+            );
+            let bytes = source.tensor_bytes(name).with_context(|| {
+                format!("missing mapped bytes for {name:?}; restore the checkpoint's original position buffer")
+            })?;
+            ensure!(
+                bytes
+                    .chunks_exact(8)
+                    .enumerate()
+                    .all(|(i, value)| value == (i as i64).to_le_bytes()),
+                "legacy position buffer {name:?} is not the canonical sequence; restore the original positions"
+            );
+        }
+        Ok(())
+    }
+
     fn omit(&mut self, key: &str, shape: &[usize]) -> Result<()> {
         if self.source.contains_key(key) {
             let name = self.take(key, shape)?;

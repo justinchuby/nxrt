@@ -66,6 +66,7 @@ pub struct PluginSharedTensorAllocator {
     allocate: Allocate,
     release_tensor: Release,
     release_allocator: Release,
+    supports_int32: bool,
     supports_float16: bool,
     supports_float8_e4m3fn: bool,
     host_accessible: bool,
@@ -141,14 +142,15 @@ impl PluginSharedTensorAllocator {
         };
         // SAFETY: optional callbacks take the live, discovered allocator
         // context. No allocations can race with capability discovery.
-        let (supports_float16, supports_float8_e4m3fn) = match api.supports_dtype {
+        let (supports_int32, supports_float16, supports_float8_e4m3fn) = match api.supports_dtype {
             Some(supports) => unsafe {
                 (
+                    supports(context.as_ptr(), DataType::Int32.to_onnx()) == 1,
                     supports(context.as_ptr(), DataType::Float16.to_onnx()) == 1,
                     supports(context.as_ptr(), DataType::Float8E4M3FN.to_onnx()) == 1,
                 )
             },
-            None => (false, false),
+            None => (false, false, false),
         };
         // SAFETY: same live allocator context; absence defaults conservatively to device-only.
         let host_accessible = match api.is_host_accessible {
@@ -160,6 +162,7 @@ impl PluginSharedTensorAllocator {
             allocate,
             release_tensor,
             release_allocator,
+            supports_int32,
             supports_float16,
             supports_float8_e4m3fn,
             host_accessible,
@@ -175,6 +178,7 @@ impl PluginSharedTensorAllocator {
 
     pub fn supports_dtype(&self, dtype: DataType) -> bool {
         dtype == DataType::Float32
+            || (dtype == DataType::Int32 && self.supports_int32)
             || (dtype == DataType::Float16 && self.supports_float16)
             || (dtype == DataType::Float8E4M3FN && self.supports_float8_e4m3fn)
     }

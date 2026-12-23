@@ -8,7 +8,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, Graph, ValueId};
 use nxrt_session::ExternalTensorBinding;
-use nxrt_session::{InferenceSession, Tensor};
+use nxrt_session::{HostTensorRef, InferenceSession, RegionInputs, Tensor};
 use std::{collections::HashSet, sync::Arc};
 
 mod online;
@@ -130,7 +130,7 @@ pub struct FixedPipelineStage {
     // These state pairs borrow the old tensor and publish a distinct output.
     replacements: Vec<(String, String)>,
     shared: Option<Arc<PluginSharedTensorAllocator>>,
-    alias_producers: Vec<nxrt_ir::NodeId>,
+    alias_producers: Vec<crate::native_decode::MultiSlotAlias>,
     cut: usize,
     tail: bool,
     uses_positions: bool,
@@ -352,7 +352,7 @@ impl PreparedModel {
         };
         let replacements = state.split_off(aliases);
         let alias_producers = if tail {
-            state.iter().map(|(past,present)|crate::native_decode::fixed_multi_slot_partition(session.graph(),past,present,"position_ids")
+            state.iter().map(|(past,present)|crate::native_decode::fixed_multi_slot_partition(&session,past,present,"position_ids")
                 .with_context(||format!("suffix cannot prove contiguous writes to {past}. Use whole-graph execution"))).collect::<Result<Vec<_>>>()?
         } else {
             vec![]
@@ -407,16 +407,9 @@ impl FixedPipelineStage {
             "expected batch-one Float32 residuals within capacity"
         );
         let count = u32::try_from(rows)?;
-        for ((past, present), id) in self.names.iter().zip(&self.alias_producers) {
+        for ((past, present), writer) in self.names.iter().zip(&self.alias_producers) {
             ensure!(
-                nxrt_session::plugin_interop::plugin_supports_host_alias(
-                    self.session.graph().node(*id),
-                    past,
-                    present,
-                    "position_ids",
-                    2,
-                    count
-                ),
+                writer.permits(&self.session, past, present, "position_ids", count),
                 "suffix cannot bind {past} in place for {rows} rows. Use whole-graph execution"
             );
         }
@@ -568,23 +561,25 @@ impl FixedPipelineStage {
         let positions =
             alloc.from_i64(&[1, rows], &(past as i64..end as i64).collect::<Vec<_>>())?;
         let last = alloc.from_i64(&[1], &[rows as i64 - 1])?;
-        let mut feeds = Vec::new();
+        let (cache, history) = state.split_at_mut(self.names.len());
+        let mut feeds = Vec::with_capacity(3 + history.len());
         if self.uses_positions {
-            feeds.push(("position_ids", &positions));
+            feeds.push(("position_ids", positions.borrow_host()?));
         }
         if let Some(input) = input {
-            feeds.push(("input_ids", input));
+            feeds.push(("input_ids", input.borrow_host()?));
         }
         if let Some(name) = &self.indices {
-            feeds.push((name, &last));
+            feeds.push((name.as_str(), last.borrow_host()?));
         }
-        let (cache, history) = state.split_at_mut(self.names.len());
-        feeds.extend(
-            self.replacements
-                .iter()
-                .zip(history.iter())
-                .map(|((name, _), tensor)| (name.as_str(), tensor)),
-        );
+        for ((name, _), tensor) in self.replacements.iter().zip(history.iter()) {
+            feeds.push((
+                name.as_str(),
+                tensor
+                    .borrow_host()
+                    .with_context(|| format!("borrow fixed stage history '{name}'"))?,
+            ));
+        }
         let mut aliases: Vec<_> = self
             .names
             .iter()
@@ -613,7 +608,7 @@ impl FixedPipelineStage {
     fn run_bound<'a>(
         session: &mut InferenceSession,
         tail: bool,
-        feeds: &[(&str, &Tensor)],
+        feeds: &[(&str, HostTensorRef<'_>)],
         aliases: &mut Vec<ExternalTensorBinding<'a>>,
         residual: &'a mut FixedResidual,
     ) -> Result<nxrt_session::DeviceBindingOutputs> {
@@ -637,8 +632,9 @@ impl FixedPipelineStage {
         // SAFETY: the fixed ABI permits aliasing. Each loan is exclusive, allocated
         // by this synchronous Host session or its own shared plugin allocator.
         // On any failure discard the entire stream to avoid reusing partial writes.
-        let (outputs, stats) =
-            unsafe { session.run_with_external_tensor_bindings(feeds, aliases) }?;
+        let (outputs, stats) = unsafe {
+            session.run_with_external_tensor_bindings(RegionInputs::ScopedHost(feeds), aliases)
+        }?;
         ensure!(
             stats
                 .iter()

@@ -15,14 +15,17 @@ enum Fault {
     Compile,
     AfterAppend,
     MissingReader,
+    QueryWidth,
     MissingAppend,
     Duplicate,
+    SecondTensorRead,
 }
 
 struct Mock {
     inner: CpuExecutionProvider,
     fault: Fault,
     pause: Option<Pause>,
+    fail_upload: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ExecutionProvider for Mock {
@@ -64,7 +67,11 @@ impl ExecutionProvider for Mock {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> EpResult<Box<dyn Kernel>> {
-        self.inner.get_kernel(op, shapes, opset)
+        let kernel = self.inner.get_kernel(op, shapes, opset)?;
+        if op.op_type == "Attention" && matches!(self.fault, Fault::SecondTensorRead) {
+            return Ok(Box::new(FailSecondRead(kernel, Default::default())));
+        }
+        Ok(kernel)
     }
     fn allocate(&self, size: usize, alignment: usize) -> EpResult<DeviceBuffer> {
         self.inner.allocate(size, alignment)
@@ -83,14 +90,29 @@ impl ExecutionProvider for Mock {
     ) -> EpResult<Fence> {
         self.inner.copy_async(src, dst, size)
     }
+    fn copy_from_host_at(&self, src: &[u8], dst: &mut DeviceBuffer, offset: usize) -> EpResult<()> {
+        self.inner.copy_from_host_at(src, dst, offset)?;
+        if self
+            .fail_upload
+            .as_ref()
+            .is_some_and(|armed| armed.swap(false, std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(EpError::KernelFailed(
+                "injected failure after ranged upload".into(),
+            ));
+        }
+        Ok(())
+    }
     fn sync(&self) -> EpResult<()> {
         self.inner.sync()
     }
 }
 
 impl StateCompiler<KvRowRegion> for Mock {
-    fn probe(&self, _: &KvRowRegion) -> StateSupport {
-        if matches!(self.fault, Fault::Decline) {
+    fn probe(&self, region: &KvRowRegion) -> StateSupport {
+        if region.mask_inputs() != 0 {
+            StateSupport::Decline("only unrestricted reads supported")
+        } else if matches!(self.fault, Fault::Decline) {
             StateSupport::Decline("unavailable row profile")
         } else {
             StateSupport::Whole
@@ -115,6 +137,9 @@ impl StateKernel<KvRowRegion> for Fault {
             return Ok(outputs);
         }
         let reader = call.append()?;
+        if matches!(self, Self::QueryWidth) {
+            return Ok(outputs);
+        }
         assert_eq!(reader.key(0, 1)?, [1., 2.]);
         match self {
             Self::AfterAppend => Err(EpError::KernelFailed("injected dispatch failure".into())),
@@ -130,6 +155,33 @@ impl StateKernel<KvRowRegion> for Fault {
 }
 
 #[test]
+fn one_masked_reader_requires_whole_region_support() -> anyhow::Result<()> {
+    let graph = fixture_with_masks(
+        StateEncoding::ExperimentalV1,
+        16,
+        2,
+        [Some("visible"), None],
+    )?;
+    let proof = || KvRowRegion::probe(&graph, None).unwrap().unwrap();
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Compile,
+        fail_upload: None,
+        pause: None,
+    };
+    let cpu = CpuExecutionProvider::new()?;
+    let fallback = StateProgram::select(proof(), &[&ep])?;
+    assert!(fallback.program.is_none());
+    assert_eq!(
+        fallback.declines[0].reason,
+        "only unrestricted reads supported"
+    );
+    let selected = StateProgram::select(proof(), &[&ep, &cpu])?;
+    assert_eq!(selected.program.unwrap().provider(), cpu.name());
+    Ok(())
+}
+
+#[test]
 fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() -> anyhow::Result<()>
 {
     let g = fixture(StateEncoding::ExperimentalV1)?;
@@ -138,6 +190,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
     let mut ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
+        fail_upload: None,
         pause: None,
     };
     let declined = StateProgram::select(proof(), &[&ep])?;
@@ -185,7 +238,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
                 .unwrap(),
         );
         let error = plan
-            .stage(&mut cache, root, &feeds)
+            .stage(&mut cache, root, KvRowInputs::unmasked(&feeds))
             .err()
             .expect("faulty candidate published");
         let reason = if matches!(fault, Fault::AfterAppend) {
@@ -201,11 +254,50 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
         assert_eq!(cache.materialize_sequence(root)?.layers[0].value, [6., 7.]);
     }
     let retry = PagedKvStep::new(selected.program.unwrap());
-    let child = retry.stage(&mut cache, root, &feeds)?.commit();
+    let child = retry
+        .stage(&mut cache, root, KvRowInputs::unmasked(&feeds))?
+        .commit();
     assert_eq!(
         cache.materialize_sequence(child)?.layers[0].value,
         [6., 7., 3., 4.]
     );
+    Ok(())
+}
+
+#[test]
+fn query_sized_context_is_rejected_after_private_append() -> anyhow::Result<()> {
+    let g = fixture_with_geometry(StateEncoding::ExperimentalV1, 16, 3)?;
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::QueryWidth,
+        fail_upload: None,
+        pause: None,
+    };
+    let proof = KvRowRegion::probe(&g, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let step = PagedKvStep::new(StateProgram::select(proof, &[&ep])?.program.unwrap());
+    let mut cache = PagedKvCache::new_with_layer_tensor_configs(
+        4,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(1, 2, 3)],
+        3,
+    );
+    let root = cache.create_sequence();
+    let live = cache.page_table.live_page_counts();
+    let q = &[1., 0., 0., 1.][..];
+    let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4., 5.])];
+    let error = step
+        .stage(&mut cache, root, KvRowInputs::unmasked(&feeds))
+        .err()
+        .expect("published a truncated context");
+    assert!(
+        error.to_string().contains("complete context rows of 6"),
+        "{error}"
+    );
+    assert_eq!(cache.page_table.live_page_counts(), live);
+    assert_eq!(cache.page_table.sequences.len(), 1);
+    assert_eq!(cache.materialize_sequence(root)?.sequence_len, 0);
     Ok(())
 }
 
@@ -258,6 +350,7 @@ fn opaque_program_rejects_equal_foreign_ids_and_never_publishes_itself() -> anyh
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
+        fail_upload: None,
         pause: None,
     };
     let select = || {
@@ -319,7 +412,7 @@ impl StateKernel<KvRowRegion> for Pause {
 
 #[test]
 fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> anyhow::Result<()> {
-    use nxrt_engine::native_decode::{PagedKvStore, PagedStoreBusy};
+    use nxrt_engine::native_decode::{PagedChunk, PagedKvStore, PagedStoreBusy};
     use nxrt_session::state::{StateConflict, WriteOutcome};
     let g = fixture(StateEncoding::ExperimentalV1)?;
     let proof = || KvRowRegion::probe(&g, None).unwrap().unwrap();
@@ -329,6 +422,7 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::AfterAppend,
+        fail_upload: None,
         pause: Some(Pause {
             started,
             released: Arc::new(std::sync::Mutex::new(released)),
@@ -349,21 +443,27 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     let q = &[0.; 4][..];
     let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4.])];
     let other = store.start()?;
-    fast.stage(other.reserve(&other.version()?)?, &feeds)?
-        .publish()?;
+    fast.stage(
+        other.reserve(&other.version()?)?,
+        KvRowInputs::unmasked(&feeds),
+    )?
+    .publish()?;
     let head = store.start()?;
     let before = head.pin()?;
     let ticket = head.reserve(before.version())?;
     let cancel = ticket.cancellation();
     std::thread::scope(|scope| -> anyhow::Result<()> {
-        let active = scope.spawn(move || slow.stage(ticket, &feeds));
+        let active = scope.spawn(|| slow.stage(ticket, KvRowInputs::unmasked(&feeds)));
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
         assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
         // Drop an unrelated live sequence while provider code owns the cache.
         drop(other);
         assert!(before.get().export().unwrap_err().is::<PagedStoreBusy>());
         let overlapping = fast
-            .stage(head.reserve(before.version())?, &feeds)
+            .stage(
+                head.reserve(before.version())?,
+                KvRowInputs::unmasked(&feeds),
+            )
             .err()
             .unwrap();
         assert!(overlapping.is::<PagedStoreBusy>());
@@ -377,8 +477,110 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     })?;
     assert_eq!(store.live_page_counts()?, (0, 0));
     assert_eq!(before.version(), &head.version()?);
-    fast.stage(head.reserve(before.version())?, &feeds)?
-        .publish()?;
+    fast.stage(
+        head.reserve(before.version())?,
+        KvRowInputs::unmasked(&feeds),
+    )?
+    .publish()?;
     assert_eq!(head.pin()?.get().rows(), 1);
+
+    // Cancel in the first member's first dispatch. Its second token must
+    // never run, and the sibling must still be able to commit independently.
+    let branch = head.pin()?.fork();
+    let base = head.version()?;
+    let fork = branch.version()?;
+    let steps = [KvRowInputs::unmasked(&feeds); 2];
+    let batch = slow.bind_batch(&[
+        PagedChunk {
+            handle: &head,
+            expected: &base,
+            steps: &steps,
+        },
+        PagedChunk {
+            handle: &branch,
+            expected: &fork,
+            steps: &steps[..1],
+        },
+    ])?;
+    let cancel = batch.cancellations().find(|(v, _)| *v == &base).unwrap().1;
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let active = scope.spawn(move || batch.stage());
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+        let retry = head.reserve(&base)?;
+        tx.send(())?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        tx.send(())?;
+        let mut outcomes = active.join().unwrap()?.into_iter();
+        let cancelled = outcomes.next().unwrap();
+        assert_eq!(cancelled.base, base);
+        assert_eq!(
+            cancelled.staged.err().unwrap().downcast_ref(),
+            Some(&StateConflict::Cancelled)
+        );
+        let sibling = outcomes.next().unwrap();
+        assert_eq!(sibling.base, fork);
+        let published = sibling.staged?.publish_prefix(NonZeroUsize::MIN)?;
+        assert_eq!(published.get().rows(), 2);
+        assert_eq!(head.version()?, base);
+        assert_eq!(branch.version()?, *published.version());
+        retry.ensure_active()?;
+        Ok(())
+    })?;
+    assert_eq!(store.live_page_counts()?, (2, 0));
+    drop((head, branch));
+    assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
+}
+
+pub(super) fn fail_after_append(
+    graph: &nxrt_ir::Graph,
+) -> anyhow::Result<StateProgram<KvRowRegion>> {
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::AfterAppend,
+        fail_upload: None,
+        pause: None,
+    };
+    let proof = KvRowRegion::probe(graph, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    Ok(StateProgram::select(proof, &[&ep])?.program.unwrap())
+}
+
+struct FailSecondRead(Box<dyn Kernel>, std::sync::atomic::AtomicUsize);
+
+impl Kernel for FailSecondRead {
+    fn execute(
+        &self,
+        inputs: &[nxrt_ep_api::TensorView<'_>],
+        outputs: &mut [nxrt_ep_api::TensorMut<'_>],
+    ) -> EpResult<()> {
+        if self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            return Err(EpError::KernelFailed(
+                "injected second reader failure".into(),
+            ));
+        }
+        self.0.execute(inputs, outputs)
+    }
+}
+
+pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvider>> {
+    Ok(Arc::new(Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::SecondTensorRead,
+        fail_upload: None,
+        pause: None,
+    }))
+}
+
+pub(super) fn fail_upload_after_copy(
+    armed: Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Arc<dyn ExecutionProvider>> {
+    Ok(Arc::new(Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Decline,
+        fail_upload: Some(armed),
+        pause: None,
+    }))
 }

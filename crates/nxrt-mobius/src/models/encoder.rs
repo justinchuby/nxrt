@@ -3,9 +3,18 @@
 //! typed definitions; container frontends supply already interpreted roles.
 mod convolution;
 mod disentangled;
+#[path = "dynamic_conv_encoder.rs"]
+mod dynamic_conv_encoder;
+#[path = "grouped_conv_encoder.rs"]
+pub mod grouped_conv_encoder;
+#[path = "local_window_encoder.rs"]
+mod local_window_encoder;
 
 pub use convolution::FirstLayerConvolution;
+pub(crate) use convolution::{FirstLayerConvParameters, apply_first_layer_convolution};
 pub use disentangled::{DisentangledPosition, DisentangledScale, RelativeProjection};
+pub(crate) use disentangled::{position_heads, select_position_scores};
+pub use dynamic_conv_encoder::DynamicConvEncoderLayer;
 
 use crate::{
     MobiusError, Result,
@@ -169,6 +178,12 @@ pub struct EncoderLayerDefinition {
 pub enum EncoderLayer {
     Attention(Box<EncoderLayerDefinition>),
     Fourier(Box<FourierEncoderLayer>),
+    GroupedConv(Box<grouped_conv_encoder::GroupedConvEncoderLayer>),
+    DynamicConv(Box<DynamicConvEncoderLayer>),
+    Windowed {
+        layer: Box<EncoderLayerDefinition>,
+        radius: usize,
+    },
 }
 
 impl From<EncoderLayerDefinition> for EncoderLayer {
@@ -350,6 +365,13 @@ pub enum EmbeddingProjectionOrder {
     ProjectThenNormalize,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub enum EmbeddingSumOrder {
+    #[default]
+    SegmentsThenPositions,
+    PositionsThenSegments,
+}
+
 #[derive(Clone, Debug)]
 pub struct EncoderDefinition {
     pub arch: String,
@@ -439,6 +461,7 @@ pub struct T5DecoderOptions {
 pub struct NonCausalEncoder {
     def: EncoderDefinition,
     max_inline_bytes: usize,
+    embedding_sum_order: EmbeddingSumOrder,
 }
 
 impl NonCausalEncoder {
@@ -458,10 +481,28 @@ impl NonCausalEncoder {
                 def.embedding
             )));
         }
+        if def.layers.iter().any(|layer| {
+            matches!(
+                layer,
+                EncoderLayer::GroupedConv(_) | EncoderLayer::DynamicConv(_)
+            )
+        }) && (!matches!(def.norm_placement, EncoderNormPlacement::PostNorm)
+            || def.per_layer_input.is_some())
+        {
+            return Err(bad(
+                "convolutional encoder blocks require post-residual normalization without per-layer token embeddings",
+            ));
+        }
         Ok(Self {
             def,
             max_inline_bytes,
+            embedding_sum_order: EmbeddingSumOrder::default(),
         })
+    }
+
+    pub fn with_embedding_sum_order(mut self, order: EmbeddingSumOrder) -> Self {
+        self.embedding_sum_order = order;
+        self
     }
 
     pub fn source_context(&self) -> usize {
@@ -875,7 +916,7 @@ impl NonCausalEncoder {
                         &[],
                     )?;
                 }
-                if let Some(tt_key) = &self.def.token_types {
+                let segments = if let Some(tt_key) = &self.def.token_types {
                     let tt_param = self.param(tt_key)?;
                     let type_emb = if let Some(ids) = &token_type_ids {
                         read_parameter_rows(scope, &tt_param, ids, DataType::Float32)?
@@ -895,9 +936,11 @@ impl NonCausalEncoder {
                         let row0 = read_parameter_rows(scope, &tt_param, &zero, DataType::Float32)?;
                         scope.onnx("Unsqueeze", &[(&row0).into(), Input::Ints(&[0])], &[])?
                     };
-                    emb = scope.add(&emb, &type_emb)?;
-                }
-                if let Some(pos_key) = &self.def.position_embedding {
+                    Some(type_emb)
+                } else {
+                    None
+                };
+                let positions = if let Some(pos_key) = &self.def.position_embedding {
                     let pos_param = self.param(pos_key)?;
                     let indices = match ports.positions {
                         EncoderPositions::SequenceOrder => positions_2d.clone(),
@@ -915,9 +958,21 @@ impl NonCausalEncoder {
                             scope.onnx("Add", &[(&indices).into(), Input::I64(pad_id)], &[])?
                         }
                     };
-                    let pos_emb =
-                        read_parameter_rows(scope, &pos_param, &indices, DataType::Float32)?;
-                    emb = scope.add(&emb, &pos_emb)?;
+                    Some(read_parameter_rows(
+                        scope,
+                        &pos_param,
+                        &indices,
+                        DataType::Float32,
+                    )?)
+                } else {
+                    None
+                };
+                let additions = match self.embedding_sum_order {
+                    EmbeddingSumOrder::SegmentsThenPositions => [segments, positions],
+                    EmbeddingSumOrder::PositionsThenSegments => [positions, segments],
+                };
+                for addition in additions.iter().flatten() {
+                    emb = scope.add(&emb, addition)?;
                 }
                 if let Some(projection) = &self.def.token_embd_proj
                     && projection.order == EmbeddingProjectionOrder::ProjectThenNormalize
@@ -981,9 +1036,18 @@ impl NonCausalEncoder {
 
         for (i, layer) in self.def.layers.iter().enumerate() {
             x = graph.ops().with_scope(format!("encoder/layers/{i}"), |lscope| {
-                let layer = match layer {
-                    EncoderLayer::Attention(layer) => layer,
+                let (layer, window_radius) = match layer {
+                    EncoderLayer::Attention(layer) => (layer, None),
                     EncoderLayer::Fourier(layer) => return self.fourier_layer(lscope, layer, &x),
+                    EncoderLayer::GroupedConv(layer) => {
+                        return layer.forward(self, lscope, &x, padding_mask.as_ref());
+                    }
+                    EncoderLayer::DynamicConv(layer) => {
+                        return self.dynamic_conv_layer(
+                            lscope, layer, &x, &positions_1d, padding_mask.as_ref(),
+                        );
+                    }
+                    EncoderLayer::Windowed { layer, radius } => (layer, Some(*radius)),
                 };
                 // 1. Attention sublayer
                 let residual_attn = x.clone();
@@ -1097,6 +1161,31 @@ impl NonCausalEncoder {
                         }
                     }
 
+                    if let Some(radius) = window_radius {
+                        if layer.heads != layer.kv_heads
+                            || !matches!(layer.positional, EncoderPosEncoding::None)
+                        {
+                            return Err(bad(
+                                "block-local attention requires equal Q/KV head counts and no additional positional attention transform",
+                            ));
+                        }
+                        let mask = attention_mask.as_ref().ok_or_else(|| {
+                            bad("block-local attention requires the original binary attention_mask input")
+                        })?;
+                        let ctx = local_window_encoder::context(
+                            ascope,
+                            [&q, &k, &v],
+                            mask,
+                            local_window_encoder::WindowGeometry {
+                                radius,
+                                heads: layer.heads,
+                                head_width: layer.head_width,
+                                max_sequence_length: max_seq,
+                                query_scale: layer.attention_scale,
+                            },
+                        )?;
+                        return self.encoder_attention_output(ascope, layer, ctx);
+                    }
                     let mut attn_bias: Option<Value> = None;
                     match &layer.positional {
                         EncoderPosEncoding::None => {}
@@ -1920,7 +2009,11 @@ fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
 }
 
-fn mean_pool(op: &mut OpBuilder<'_>, rows: Value, mask: Option<&Value>) -> Result<Value> {
+pub(crate) fn mean_pool(
+    op: &mut OpBuilder<'_>,
+    rows: Value,
+    mask: Option<&Value>,
+) -> Result<Value> {
     let Some(mask) = mask else {
         return op.onnx(
             "ReduceMean",

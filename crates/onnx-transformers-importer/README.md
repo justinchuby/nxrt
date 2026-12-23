@@ -34,6 +34,18 @@ without a final LayerNorm. Both the original bare namespace and
 uses tanh-approximated GELU. This profile exposes token IDs and positions,
 not optional token-type embeddings.
 
+Standalone `BertGenerationDecoder` supports cached causal generation with the
+original embedding normalization after adding learned position embeddings.
+Tied and untied vocabulary heads keep their original tensors. Checkpoints
+requiring cross-attention or a paired encoder are not supported.
+
+Flat `Qwen3_5ForCausalLM` text checkpoints with `model_type: "qwen3_5"` or
+`"qwen3_5_text"` support unpadded batch-one causal generation with explicitly
+declared Float32 weights. Attention K/V, convolution history, and the gated
+delta matrix are explicit feedback through Mobius state operations. The
+original log-decay weights are interpreted in the graph. Multimodal, MTP,
+and non-default rotary variants are not supported.
+
 GPT-2 uses learned absolute positions, fused Q/K/V, affine LayerNorm, and
 the original biased Conv1D projections. Its native `[input, output]` weights
 remain mapped in their original order and use `Gemm` without transposing the
@@ -211,18 +223,133 @@ from the Hub, run custom model code, load tokenizers, or support other RoPE
 scaling profiles, quantization, adapters, multimodal variants, or unlisted
 architectures.
 
-## Adding a decoder profile
+## Adding a model family
 
-Declare the built-in key and its source policies in `src/registry.rs`. Keep
+For a decoder that fits the existing dense policies, declare the built-in key
+and its source policies in `src/registry.rs`. Keep
 shared shape and dtype admission in `src/config.rs`; attention windows,
 normalization and gains, rotary parameters, and expert routing each have a
 separate module under `src/config/`. Reuse the existing policies where the
-checkpoint semantics match. When a family has a materially different source
-schema, register its preparation function in `CAUSAL_PREPARERS` instead.
-Keep tensor roles in the importer and graph lowering in Mobius. The same
-registry reserves all built-in keys from custom registration.
+checkpoint semantics match.
+
+Otherwise, put the preparation functions and one `FamilyRegistration` in the
+family's own module. Add that descriptor to `src/family_registry.rs`; a family
+with multiple tasks still has one key. This keeps independent implementations
+out of the shared registry. Both registry paths reserve their keys from custom
+registration. Keep tensor roles in the importer and graph lowering in Mobius.
+For stateful graphs, use Mobius's typed state operations and declare explicit
+input/output feedback. Keep the default export portable opset 29; experimental
+state encoding is opt-in and must be proved for the specific transition.
 
 ## Image classification and features
+
+`CLIPForImageClassification` supports fixed square RGB inputs with explicitly
+declared Float32 weights. Its classifier averages final patch tokens, excluding
+the class token.
+
+`import_clip_vision_checkpoint` accepts original Float32 `CLIPVisionModel`,
+`CLIPVisionModelWithProjection`, or the vision tower of a paired `CLIPModel`.
+Supply normalized square RGB pixels at the original size. The graph returns
+all final token rows without post-normalization, and either a normalized CLS
+pooler row or its raw `image_embeds` projection. These are not L2-normalized
+retrieval embeddings.
+
+`import_clip_checkpoint` imports paired Float32 `CLIPModel` checkpoints for
+image-text retrieval. Supply normalized Float32 `pixel_values` with shape
+`[images, 3, size, size]` and Int64 `input_ids` and binary `attention_mask`
+with shape `[batch, sequence]`. The text and image counts are independent.
+The graph returns `logits_per_image` (`[images, batch]`), `logits_per_text`
+(`[batch, images]`), `text_embeds`, and `image_embeds`. It L2-normalizes the
+projected rows and scales their dot products with the exponential of the
+original learned `logit_scale` scalar. It does not compute training loss.
+
+`import_siglip_vision_checkpoint` extracts the vision tower from an original
+Float32 `SiglipVisionModel` or paired `SiglipModel`. Supply normalized Float32
+`pixel_values` with shape `[images, 3, size, size]` at the checkpoint size.
+The graph returns post-normalization patch rows as `last_hidden_state` and,
+when `vision_use_head` is enabled, `pooler_output` from learned probe
+attention and its residual MLP. It does not normalize the pooled embedding
+for retrieval or compute image-text scores.
+
+`import_siglip_checkpoint` imports paired Float32 `SiglipModel` and
+`Siglip2Model` checkpoints for retrieval. Supply the same text and image
+inputs as the individual towers, with independent batch sizes.
+`vision_input` distinguishes fixed-grid pixels (`SiglipVisionInput::FixedGrid`)
+from NaFlex packed patches with a mask and grids (`SiglipVisionInput::PackedPatches`).
+The graph returns
+`logits_per_image`, `logits_per_text`, `text_embeds`, and `image_embeds` in that
+order. It L2-normalizes the tower outputs and applies the original learned
+`exp(logit_scale)` and `logit_bias` to cosine scores. It requires the vision
+probe head and returns logits, not sigmoid probabilities or training loss.
+
+`import_siglip2_vision_checkpoint` extracts the Float32 NaFlex tower from
+`Siglip2VisionModel` and paired `Siglip2Model`. Supply the processor's
+flattened normalized RGB `pixel_values` (`[images, patches, 3 * patch_size²]`),
+Int64 `pixel_attention_mask` (`[images, patches]`), and Int64 `spatial_shapes`
+(`[images, 2]`, height then width). Grid dimensions must be positive, fit
+the padded sequence, and have at least one visible key per image. Different
+images may use different grids in one batch. The graph resamples the original
+position table with antialiasing and returns post-LayerNorm patch features
+and optionally the masked probe pooler output. Use `import_siglip_checkpoint`
+for joint scoring rather than raw tower features.
+
+`import_siglip2_image_classification_checkpoint` uses the same packed inputs
+for `Siglip2ForImageClassification`. It averages only visible final patch
+rows and returns raw `logits` from the original affine head. With zero labels,
+the original identity head returns the pooled features as `logits`. The learned
+probe is not part of this graph.
+
+Image classification also supports the documented Float32 profiles for BEiT,
+Data2Vec Vision, EfficientNet, MobileViT, PVT v2, RegNet, SegFormer, SigLIP, and Swin. These retain each
+model's original attention, convolution, and pooling behavior. Supply the
+checkpoint's expected RGB geometry: profiles that need a fixed grid reject
+unsupported resolutions rather than resizing or changing attention.
+
+`PvtV2ForImageClassification` supports original Float32 checkpoints with
+an affine classification head, optional QKV bias, and the configured LayerNorm
+epsilon. `linear_attention=true` uses the source's 7x7 adaptive averaging
+windows, pointwise reduction, and additional GELU and ReLU activations.
+Use Float32 `[1, channels, height, width]` `pixel_values`; each stage's patch
+grid must fit its spatial-reduction kernel when using strided reduction.
+
+`import_image_feature_checkpoint` accepts `PvtV2Model`, `SegformerModel`,
+and their classifier checkpoints and returns unpooled final `hidden_states`.
+PVT v2 and the default SegFormer profile return `[1, channels, height, width]`.
+SegFormer with `reshape_last_stage=false` returns `[1, patches, hidden]`
+with a symbolic patch count. This route does not bind the classifier or
+return intermediate backbone stages.
+
+`import_segformer_segmentation_checkpoint` imports Float32
+`SegformerForSemanticSegmentation` checkpoints with spatial encoder outputs
+(`reshape_last_stage=true`, the default). The original decode head projects
+each stage, resizes to the first stage's grid with half-pixel bilinear
+coordinates, and fuses the maps in reverse stage order. It returns unresized
+`logits` `[1, labels, first_stage_height, first_stage_width]`; final resizing
+and class selection belong to the caller.
+
+`Data2VecVisionForImageClassification` uses its original `data2vec_vision`
+SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves
+per-layer and shared relative position bias, layer scales, and class-token
+or patch-mean pooling.
+
+`import_image_feature_checkpoint` accepts `BeitModel`, `Data2VecVisionModel`,
+and their classifier backbones at the same fixed grid. It returns unmasked
+`hidden_states` `[1, 1 + patches, hidden]`, including the CLS row. For
+mean-pooling checkpoints, these are the raw final block rows; otherwise
+the graph applies the source's final LayerNorm to each token. Unused pooler,
+classifier, and mask parameters are not retained, and segmentation is not
+part of this route.
+
+`import_beit_masked_image_checkpoint` imports `BeitForMaskedImageModeling`
+with its learned mask token and original visual vocabulary head. Pass
+Float32 `[1, 3, size, size]` `pixel_values` and Bool `[1, patches]`
+`bool_masked_pos` in raster order (all false leaves patch embeddings
+unchanged). The graph returns Float32 `logits` `[1, patches, vocabulary_size]`
+for all patches, excluding CLS. It does not compute training loss or run
+an image tokenizer.
+
+The LeViT and DINOv3 ViT feature profiles return final token rows. DINOv3
+preserves register tokens and applies rotary positions to patch tokens only.
 
 `import_image_classification_checkpoint` imports `ViTForImageClassification`
 and `ViTMSNForImageClassification`.
@@ -333,7 +460,11 @@ Talking-head projections are not supported.
 
 `BertGenerationEncoder` SafeTensors are supported for bidirectional features.
 The encoder uses sequence-order learned positions and has no token-type input.
-`BertGenerationDecoder` and paired encoder-decoder checkpoints are not supported.
+
+SqueezeBERT and ConvBERT support Float32 feature extraction with their
+original grouped and content-dependent projections, respectively. The
+Float32 Longformer feature profile uses the original local attention windows
+and a binary mask; it does not select global-attention tokens.
 
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
@@ -426,7 +557,186 @@ profiles. It returns separate Float32 `[1, sequence]` `start_logits` and
 `end_logits` in that order. The original two-row prediction matrix remains
 intact. Tokenization and selecting spans from the logits are caller-owned.
 
+## Specialized feature components
+
+These entry points keep each model's original input contract instead of
+substituting a text or image-classifier graph:
+
+| Component | Entry point | Inputs |
+|---|---|---|
+| XLM | `import_xlm_feature_checkpoint` | Unpadded or masked text IDs for the monolingual bidirectional profile |
+| LayoutLM v1 | `import_layoutlm_checkpoint` | Text IDs, bounding boxes, mask, token types, and positions |
+| Whisper encoder | `import_whisper_encoder_checkpoint` | Checkpoint-sized log-mel features |
+| Wav2Vec2 | `import_wav2vec2_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| HuBERT | `import_hubert_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| CLIP text | `import_clip_text_checkpoint` | Text IDs and causal key visibility mask |
+| SigLIP and SigLIP2 text | `import_siglip_text_checkpoint` | Text IDs and bidirectional key visibility mask |
+| Data2Vec Audio | `import_data2vec_audio_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| WavLM | `import_wavlm_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| UniSpeech | `import_unispeech_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| UniSpeech-SAT | `import_unispeech_sat_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| SEW | `import_sew_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| SEW-D | `import_sew_d_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
+
+These entry points expose features, not audio transcription or multimodal
+generation interfaces. Use the component's documented geometry and input
+validation before dispatch.
+
+CLIP text supports explicitly declared Float32 standalone text checkpoints or
+the text tower from a paired `CLIPModel`. Supply a binary mask (ones when
+unpadded). Pooling selects the highest token ID for legacy `eos_token_id=2`
+and the first EOS otherwise. Projected checkpoints return raw `text_embeds`,
+not normalized retrieval embeddings or joint image-text scores.
+
+SigLIP text supports explicitly declared Float32 `SiglipTextModel`,
+`Siglip2TextModel`, and extraction from paired `SiglipModel` and
+`Siglip2Model` checkpoints. This does not import SigLIP2 NaFlex vision or
+joint scoring through the text route. Supply Int64 `input_ids`
+and binary `attention_mask` (`[batch, sequence]`, ones when unpadded).
+The graph returns `last_hidden_state` after final LayerNorm and
+`pooler_output` after the learned biased projection. Pooling reads the final
+physical position, even when it is padding; it does not search for EOS or
+L2-normalize the embedding.
+
+`import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2, HuBERT,
+Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, SEW and SEW-D CTC checkpoints. It returns raw
+frame logits, the original blank token ID, and the convolution geometry.
+Use the valid waveform length to determine the output frame count before
+CTC collapse or beam search. HuBERT's positional BatchNorm variant is not
+supported. Wav2Vec2, HuBERT, UniSpeech, and UniSpeech-SAT use weight-normalized
+positional convolution and support stable pre-norm. Data2Vec Audio uses its original
+grouped positional convolution stack with non-affine LayerNorm.
+WavLM keeps its shared signed relative-bias table and distinct query-dependent
+gates for each layer. Its graph caps quadratic score tensors at 64 Mi elements
+per batch; shorten the waveform or reduce the batch if a request exceeds it.
+SEW runs attention at its configured squeezed frame rate and restores the
+stem frame count with learned upsampling and a zero tail. Supply at least
+`geometry.minimum_samples(batch)` samples to fit a complete squeeze window.
+SEW-D uses the same stem-rate restoration with shared or separately stored
+disentangled relative projections, key-only visibility and independent feature
+and Transformer normalization epsilons. It supports the optional grouped
+odd-kernel first-layer convolution without moving the raw weighted tap, and
+requires relative attention without absolute input bias. Like WavLM, SEW-D caps each
+quadratic relative score tensor at 64 Mi elements per batch.
+
+`import_waveform_classification_checkpoint` returns sequence logits for
+Wav2Vec2, HuBERT, Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, SEW and SEW-D, or frame
+logits for Wav2Vec2, Data2Vec Audio, WavLM, and UniSpeech-SAT frame classification.
+It preserves the original softmax-weighted block inputs and outputs when
+`use_weighted_layer_sum` is enabled. Sequence pooling averages projected
+frames and excludes right padding when a waveform attention mask is supplied.
+Weighted SEW and SEW-D classification uses the squeezed encoder taps before
+upsampling. Frame logits retain the full frame width, including padded queries. These
+routes do not import UniSpeech pretraining heads.
+
+`import_waveform_xvector_checkpoint` supports adapter-free Float32 Wav2Vec2,
+Data2Vec Audio, WavLM and UniSpeech-SAT XVector checkpoints. It returns raw
+`logits` and `embeddings`, both with the checkpoint's `xvector_output_dim`.
+TDNN uses the original dilated kernels; masked statistics use the source's
+kernel-count prefix and sample standard deviation. Supply at least
+`samples.total_samples` padded samples, and at least `samples.valid_samples`
+visible samples per row when using right padding. The training objective is
+not part of the graph.
+
+## Multimodal connectors
+
+`import_idefics3_connector_checkpoint` imports Idefics3's original
+bias-free post-vision-tower projection. Pass `vision_features` as
+`[images, side, side, vision_hidden_size]` with a positive side divisible
+by the configured `scale_factor`. It packs each patch group in row,
+column, channel order and returns `projected_features` as
+`[images, (side / scale_factor)^2, text_hidden_size]` in the checkpoint
+dtype. The vision tower, image-token splicing, and text decoder are not
+part of this component.
+
+## Audio codecs
+
+`import_dac_decoder_checkpoint` imports the DAC waveform decoder from dense
+Float32 SafeTensors. `DacDecoderInput::Codes` selects a nonempty prefix of
+codebooks and accepts Int64 `audio_codes` `[batch, codebooks, frames]`.
+`DacDecoderInput::QuantizedRepresentation` instead takes Float32
+`quantized_representation` `[batch, hidden_size, frames]`. Both return
+Float32 `audio_values` `[batch, samples]`. Each transpose convolution
+preserves the source's odd-stride geometry: a stage with stride `s`
+produces `input_frames * s - (s % 2)` samples. The caller handles final waveform
+trimming.
+
+`import_dac_encoder_checkpoint` accepts mono Float32 `input_values`
+`[batch, 1, samples]`, at least the reported `minimum_samples`. Select a codebook
+prefix or leave it unspecified to use every codebook. It returns Int64
+`audio_codes` `[batch, codebooks, frames]`, Float32 `quantized_representation`
+`[batch, hidden_size, frames]`, and Float32 `projected_latents`
+`[batch, codebooks * codebook_dim, frames]`. A stage of stride `s` produces
+`floor((input_samples + (s % 2)) / s)` frames. The graph preserves the
+source's L2-normalized residual code search, but does not compute training loss.
+
+`import_encodec_encoder_checkpoint` exports one chunk of EnCodec encoding.
+Supply Float32 `input_values` as `[batch, channels, samples]`, with caller
+padding already zeroed. Select a supported bandwidth in kb/s or omit it
+for the checkpoint's default. The graph returns Int64 `audio_codes` as
+`[batch, codebooks, ceil(samples / hop_length)]` and the matching
+`audio_scale` for a normalized checkpoint. The importer reports the model's
+chunk length and stride when configured; it does not schedule chunks.
+
+`import_encodec_decoder_checkpoint` imports the EnCodec decoder from Float32
+SafeTensors, including causal weight-normalized and centered
+time-group-normalized checkpoints. Select a nonzero prefix of the
+checkpoint's codebooks and pass `audio_codes` as Int64 `[batch, codebooks,
+frames]`. The graph returns per-chunk Float32 `audio_values` with shape
+`[batch, channels, frames * hop_length]`, starting each invocation with
+fresh recurrent state. The caller handles chunk overlap-add and
+final trimming. For `normalize=true`, supply the encoder's corresponding
+Float32 `audio_scale` as `[batch, 1]`. Time-group normalization includes the
+uncropped transpose-convolution samples, matching the source stereo profile.
+
+## Vocoding
+
+`import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer
+HiFi-GAN generator weights from dense SafeTensors. It accepts current and
+original `hifigan` configs and can extract the vocoder from a paired
+`FastSpeech2ConformerWithHifiGan` checkpoint. Pass Float32
+`spectrogram` as `[batch, frames, mel_bins]` in the checkpoint's log-mel
+format. It returns `waveform` as `[batch, samples]`, with exact sample-count
+geometry and the sample rate when specified by the checkpoint or its family
+default. The text-to-mel model and PyTorch
+`.bin` loading are outside this route.
+
 ## Encoder-decoder generation
+
+`import_whisper_checkpoint` imports a Float32 `WhisperForConditionalGeneration`
+checkpoint as a log-mel encoder and a cached text decoder. Pass
+`last_hidden_state` from the encoder to `encoder_hidden_states`; the decoder
+reads all encoded audio rows and returns logits for the new target tokens.
+Supply a decoder mask for the full cached prefix and new tokens, and feed
+back the declared self-attention K/V tensors. The caller handles audio
+preprocessing, language/task prompts, timestamp policy, and token selection.
+Explicit position overrides for long-form decoding are not supported.
+
+`import_absolute_seq2seq_checkpoint` imports tied Float32 conditional-generation
+checkpoints for BART, mBART, BlenderBot, BlenderBot Small, and Pegasus as an
+encoder and cached decoder. It retains each family's embedding normalization
+order and original position tables, including the frozen sinusoidal tables
+in Pegasus. The same API accepts tied Float32 `M2M100ForConditionalGeneration`
+checkpoints, including dense NLLB with `model_type: "m2m_100"`. M2M100 has
+no stored position table: the graph generates sinusoidal positions from
+non-padding token IDs in each chunk and the physical length of the cached
+prefix, independently of the attention mask. The caller supplies language
+control tokens; NLLB-MoE is not supported by this profile.
+
+`MarianMTModel` supports shared tied vocabularies and separate source/target
+vocabularies with a tied or independent output head. Use `vocab_size` for
+encoder inputs and `decoder_vocab_size` for decoder inputs and logits.
+The importer retains any saved sinusoidal position table and generates it
+with standard ONNX only when the checkpoint omits it.
+
+If a config does not specify a decoder start token and the
+architecture has no default, the caller supplies the start sequence.
+Pass the original encoder
+attention mask alongside its hidden states. The target mask spans the cached
+prefix and new tokens; the decoder exposes typed self-attention K/V feedback
+and emits logits only for the new tokens. Cross-attention reads the encoder
+outputs without retaining a separate cross-attention cache.
 
 `import_encoder_decoder_checkpoint` exports two opset-29 graphs for
 `T5ForConditionalGeneration` and `MT5ForConditionalGeneration` SafeTensors

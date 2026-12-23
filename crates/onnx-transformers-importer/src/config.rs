@@ -10,7 +10,77 @@ use nxrt_ir::DataType;
 use nxrt_mobius::models::dense::{RotaryFactors, RotaryLayout};
 use rotary::{RopeConfig, RopeParameters};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
-use std::num::NonZeroUsize;
+use std::{collections::BTreeMap, num::NonZeroUsize};
+
+pub(crate) fn checkpoint_metadata_field(name: &str) -> bool {
+    matches!(
+        name,
+        "_name_or_path"
+            | "initializer_range"
+            | "initializer_factor"
+            | "transformers_version"
+            | "attention_dropout"
+            | "dropout"
+            | "bos_token_id"
+            | "pad_token_id"
+            | "sep_token_id"
+            | "return_dict"
+            | "decoder_start_token_id"
+            | "cross_attention_hidden_size"
+            | "id2label"
+            | "label2id"
+            | "problem_type"
+            | "finetuning_task"
+            | "tokenizer_class"
+            | "prefix"
+            | "tie_encoder_decoder"
+            | "tie_word_embeddings"
+            | "torchscript"
+            | "task_specific_params"
+            | "max_length"
+            | "min_length"
+            | "bad_words_ids"
+            | "diversity_penalty"
+            | "do_sample"
+            | "early_stopping"
+            | "length_penalty"
+            | "encoder_no_repeat_ngram_size"
+            | "no_repeat_ngram_size"
+            | "num_beam_groups"
+            | "num_beams"
+            | "num_return_sequences"
+            | "output_scores"
+            | "remove_invalid_values"
+            | "forced_bos_token_id"
+            | "forced_eos_token_id"
+            | "repetition_penalty"
+            | "return_dict_in_generate"
+            | "temperature"
+            | "top_k"
+            | "top_p"
+    )
+}
+
+pub(super) fn label_rows(
+    model: &str,
+    declared: Option<usize>,
+    id2label: Option<&BTreeMap<usize, String>>,
+    label2id: Option<&BTreeMap<String, usize>>,
+) -> Result<usize> {
+    let labels = declared
+        .or_else(|| id2label.map(BTreeMap::len))
+        .unwrap_or(2);
+    ensure!(
+        labels > 0
+            && i64::try_from(labels).is_ok()
+            && id2label.is_none_or(|map| map.keys().copied().eq(0..labels))
+            && label2id.is_none_or(|map| map.iter().all(|(name, &id)| {
+                id < labels && id2label.is_none_or(|reverse| reverse.get(&id) == Some(name))
+            })),
+        "{model} label metadata must describe {labels} positive contiguous classifier rows; restore the original label indices"
+    );
+    Ok(labels)
+}
 
 pub(crate) use attention::{
     AttentionBias, ClipQkv, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy,

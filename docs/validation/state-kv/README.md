@@ -200,7 +200,12 @@ done
 
 ## What an ONNX consumer can reuse
 
-Run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
+The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
+counterexample, an opset-29 recovery graph and a reproducible comparison
+of nine models and 85 Native CPU datasets. The draft identifies the two
+empty scans that the ONNX reference evaluator could not execute.
+
+For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
 Each directory contains a model and five datasets ordered by graph input
 and output. Use the same inputs for each model. Expected outputs come from
 a separate FP64 softmax reference rounded to FP32. The explicit model
@@ -213,7 +218,7 @@ on standard models cannot enforce a caller's maximum history length.
 |Which tensor comes back on the next call?|[State bindings proposal](https://github.com/onnx/onnx/issues/8973)|The caller supplies the pair and a bound. A declaration alone cannot authorize mutation of an old version.|
 |How do I overwrite a fixed bank?|[ONNX KV guidance](https://onnx.ai/onnx/technical/kv_cache.html)|Keep indexed replacement and unwritten slots intact. The append recognizer declines this case.|
 |How do two readers use one new history?|Standard Concat and Attention with shared SSA inputs|A typed version makes the shared transition explicit. A page implementation can keep the successor resident. Standard tensors still describe all observable results.|
-|How do I recover a prefix of a recurrence?|[Recurrent trajectory request](https://github.com/onnx/onnx/issues/8757)|The hybrid fixture replays from a checkpoint. A trajectory could save replay work. A feedback declaration provides no intermediate state.|
+|How do I recover a prefix of a recurrence?|[Recurrent trajectory request](https://github.com/onnx/onnx/issues/8757)|The hybrid fixture replays from a checkpoint. The [trajectory example](onnx-feedback.md) uses LinearAttention-29 states and raw convolution inputs to recover each row directly.|
 
 Under the [ONNX operator criteria](https://onnx.ai/onnx/repo-docs/AddNewOp.html),
 this evidence supports interoperable feedback and further testing of recovery
@@ -283,3 +288,554 @@ This evidence is limited to the tested profiles. GPU-native paged execution,
 GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
 assembly and decoder fixtures are deliberately small.
+
+## Paged replica on Metal
+
+The [replica test](../../../crates/nxrt-engine/tests/state_kv_pages/replica.rs)
+executes an ordinary ONNX 29 graph. Gather reads K and V by block table
+and Q by the last committed slot. Reshape supplies the attention geometry.
+A mask excludes padding. Each context is checked against an independent
+FP64 calculation with absolute tolerance 0.00003. The CPU stages the KV
+rows. The hardware test requires every prepared graph node to be claimed
+by the plugin.
+
+Two histories have 16 common rows and distinct tails, one KV head of
+width two, FP32 K and V, three physical slots of 16 rows each. The four
+INT32 index tensors occupy 44 bytes. The shared payload is 812 bytes
+including 768 bytes of KV. The allocation test refuses a budget of 811
+bytes, admits a smaller configuration immediately afterwards, and
+checks that dropping the full replica returns its credits.
+
+|Bind operation|Live KV bytes written|Other writes checked|
+|---|---:|---|
+|First pair|288|480 bytes of padding already zero from allocation, no additional clearing|
+|Same pair|0|0|
+|Reverse pair|0|16 index bytes|
+|Advance one branch|32|No additional clearing|
+|Restore old pair|16|Clear the 16 bytes of the retired row|
+
+The baseline at `9473d90fc` used Apple M5 Ultra, macOS 27.2.1, debug build with
+ORT unavailable and the Darwin host lock. It ran the same five calls
+first with ordinary Host storage and then with shared plugin storage in
+one session. The numbers below are the Metal backend's `repacked_bytes`
+on each call, summed over the four executions shown. They exclude replica
+construction, other CPU work and GPU memory reads.
+
+|Backing|Two block gathers|Query gather|Attention|Total bytes per call|
+|---|---:|---:|---:|---:|
+|Host|400 + 400|392|1,296|2,488|
+|Plugin shared|16 + 16|392|1,296|1,720|
+
+The difference equals the two KV slabs. The block indices still incurred
+packing, as did the query gather and attention inputs. This graph materializes
+the gathered inputs internally. It demonstrates a synchronous device reader
+of a versioned replica. It establishes neither zero-copy execution nor a
+latency improvement, fused paged attention, capture or asynchronous retirement.
+
+### Reading pages inside Attention
+
+Drift can lower both private Gather → Reshape chains into the score and
+value shaders. The exported graph stays unchanged. For a single KV head
+each query head maps to a batch row. The entry at
+`blocks[batch, token / page_size]` selects the physical page and
+`token % page_size` selects the row. The logical length still comes from
+the number of columns and the page size. The mask hides unused rows.
+
+The pass requires whole partition compilation enabled, a static single
+query per head, FP32 pools, one shared INT32 table, immutable exact shapes
+and an optional FP32 bias or Boolean visibility mask. Any visible intermediate or unproven shape
+preserves the source operators. Each call checks every index before
+dispatch. Negative indices use the ordinary Gather normalization rule.
+
+|Backing|Query gather|Indexed attention|Total repacked bytes per call|
+|---|---:|---:|---:|
+|Host|392|1,040|1,432|
+|Plugin shared|392|272|664|
+
+All five calls per backing now use two Metal graph executions. The second
+has five inputs and three graph nodes for scores, softmax and reduction.
+The shared case still packs the separate query gather and 272 bytes of
+query and mask. This measures input packing on a tiny synchronous fixture.
+It gives no estimate of model throughput or GPU bandwidth. A separate
+Metal test exercises two query heads, different K and V widths, repeated
+pages, invalid indices and recovery with a negative index.
+
+Reproduce both revisions with the trusted ML Drift v5 Metal backend. The measured backend
+SHA-256 was `a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`
+and the baseline debug plugin was
+`ed47360ac3e78dbe80f5850414c8103b127e0ec680eccffb91f00532c192b623`.
+The indexed build on `ed3710086` used debug plugin
+`8445001ff70291e30478292cadb736ad1ee24bcea0e0aa48dca284f230593704`.
+Serialize GPU comparisons with the Darwin lock. Omit both timing variables
+for correctness-only runs.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+cargo build --locked -p nxrt-ep-drift --no-default-features
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/debug/libnxrt_ep_drift.dylib"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT/libnxrt_drift_metal.dylib"
+export NXRT_DRIFT_COMPILE_PARTITION=1
+NXRT_DRIFT_METAL_TIMING=1 NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+    --ignored --exact replica::shared_page_gather --nocapture
+
+# Indexed build only
+cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
+    --ignored --exact attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
+```
+
+### Multiple KV heads on Metal
+
+The same reader can consume token-major multi-head pools. Gather gives
+`[batch, columns, rows, kv_heads, width]`. Reshape flattens columns and
+rows, then Transpose with `perm=[0,2,1,3]` moves heads before time. This
+permutation matters even when both dimensions have equal length. Only a
+singleton head or time dimension can skip the transpose. Drift proves
+these private edges separately for K and V, then computes the page and
+row in both attention shaders. Each query head uses its group's KV head.
+
+The test forks at 16 rows, binds branches of length 17 and 19, reverses
+their order, extends the shorter branch and restores it. The four binds
+write 800, 0, 80 and 40 live KV bytes respectively. The 1,964-byte replica
+holds three physical pages with two KV heads, key width two and value
+width three, plus indices. The reference is a CPU state program built
+from Mobius experimental v1. Both Native CPU and exclusive Drift Metal
+read the same logical histories through standard ONNX 29 and check every
+context component within 0.00003 of that reference.
+
+The following counts are per read on the M5 Ultra setup above. Each row
+covers four calls with independent queries supplied as inputs. The
+control disables partition compilation. Both the default and strict
+settings gave the indexed counts with the same graph and plugin.
+
+|Query heads|Control graph executions|Indexed graph executions|Control repacked bytes|Indexed repacked bytes|
+|---|---:|---:|---:|---:|
+|2 (MHA)|3|1|16 + 16 + 2,848|288|
+|4 (GQA)|3|1|16 + 16 + 2,880|320|
+
+The indexed graph has five inputs and three shader nodes. Remaining
+packing equals query plus mask bytes. These counters exclude replica
+writes and GPU memory traffic. Graph executions count calls into the
+backend, which can submit multiple command buffers per call. This small
+diagnostic does not establish model latency or throughput.
+
+Use the same locked debug build and backend setup above. The measured
+plugin SHA-256 was
+`cde38db308e8b344e9a94a75778e85d0cc96c8fc43610def71fcbcc090a96480`.
+Run each setting in a separate process under the Darwin host lock.
+
+```sh
+for mode in 0 default 1; do
+    if [ "$mode" = default ]; then
+        unset NXRT_DRIFT_COMPILE_PARTITION
+    else
+        export NXRT_DRIFT_COMPILE_PARTITION="$mode"
+    fi
+    NXRT_DRIFT_METAL_TIMING=1 NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+    cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+        --ignored --exact replica::shared_grouped_page_reads --nocapture || break
+done
+```
+
+
+### Tentative row dispatch
+
+[The integration test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch.rs)
+starts two histories from a shared 16-row CPU prefix. A new session
+appends to each private fork and executes two readers on the same
+tentative replica. One reader has a different visibility mask for each
+lineage. The other reads every live row. The caller cancels one ticket,
+publishes the other, then reverses the order for the next step. Compare
+all contexts with direct CPU row dispatch to absolute tolerance 0.00003
+for both standard ONNX with feedback and explicit v1. Check exported tail
+rows per head after all sessions and handles have gone away.
+
+On the M5 Ultra setup above there were eight reads per setting across
+both source encodings. Each default or strict Metal read ran one
+five-input graph with three shader nodes and 320 repacked bytes. The
+disabled-partition control ran three graphs with 2,912 repacked bytes
+per read. The two batch binds per encoding copied 720 and 120 live KV
+bytes respectively, independent of reader count. The boolean visibility
+port is widened to INT32 for the indexed shaders. This fixture uses
+synchronous Host staging and reports neither cold-start latency nor
+device memory bandwidth.
+
+The CPU failure test injects a kernel error on the second read. Both
+reserved versions and the live page count must match the pre-call state.
+Retry uses different values to catch stale replica slots. Other tests
+reject a foreign writer, missing feeds, pre-cancellation and insufficient
+replica capacity. The injected backend failure is a CPU mock.
+
+Use the same Metal setup and three partition settings as above, with
+`replica::dispatch::metal_runs_all_readers_before_publication` as the
+exact test name. The local debug plugin for this run was
+`9a48c5983b067874e2d78c6c937d1fd8c76d88ffbac8124f830a4bc3dbc86197`.
+
+### Ragged prefix decisions
+
+The [chunk fixture](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/chunks.rs)
+compares a single four-query execution per reader with serial CPU appends.
+It checks every FP32 context within 0.00003 and the final exported K and V
+exactly. Both source encodings use four query heads, two KV heads, widths
+2 and 3 and two readers. One sees just the current position. The other
+sees every causal position. The first batch verifies three tokens on A
+and one on B, accepts two on A and cancels B. The second batch replaces
+the rejected suffix and verifies two tokens per branch in reverse order.
+
+|Batch|Physical pages refreshed|Live K/V bytes written into the replica|
+|---|---:|---:|
+|A × 3, B × 1|3|800|
+|B × 2, A × 2|2|240|
+
+The assertions cover both Host tensors and persistent bindings on Native
+CPU. Counts describe one projection shared by both readers. They exclude
+padding clears, copies within a provider and the source store's private
+page forks. A separate 19-query graph starts empty, accepts 0, 15, 16,
+17 or 19 rows on 16-row pages, then resumes on CPU with a new value.
+The failure fixture checks invalid later inputs and an injected second
+reader error before verifying a successful retry.
+
+Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch::chunks`
+with ORT unavailable. For Metal, use the plugin setup above and run under
+the shared host lock.
+
+```sh
+for mode in 1 0; do
+    NXRT_DRIFT_COMPILE_PARTITION="$mode" NXRT_DRIFT_METAL_TIMING=1 \
+    NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+    cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+        --ignored replica::dispatch::chunks::metal_ --test-threads=1 --nocapture || break
+done
+```
+
+Both chunk tests passed with exclusive Drift Metal placement in both
+modes on the M5 Ultra above. These totals sum every `drift-metal inputs=`
+record in each test. The ragged test combines shared tensors and persistent
+Host bindings across both encodings. The 19-row test uses shared tensors
+with the portable encoding. Each cut runs both readers before acceptance.
+
+|Case|Partition compilation|Reader calls|Graphs|Submissions|Host input bytes|Repacked bytes|
+|---|---|---:|---:|---:|---:|---:|
+|Ragged|Enabled|16|16|48|25,856|25,600|
+|Ragged|Disabled|16|48|144|108,544|108,544|
+|19 rows|Enabled|10|10|30|30,400|30,400|
+|19 rows|Disabled|10|30|90|276,640|276,640|
+
+In the split path the counts include intermediate graph inputs. They are
+not a measure of physical memory traffic. This debug run checks parity
+and packing only. Build with `--features workflow-test-support` at
+`1ef5af228`, ORT unavailable, and use the backend in the first table.
+The test executable and debug plugin had SHA-256 digests
+`3e93bf059a3a2878d21e0fdcfb21ae4fd4dceb466986e26ddede40ea02ba48b8`
+and `0e9afa0c89c5585eee4744c0f0ef4de38d5ae861d803e7a377b5ad1b710eab76`.
+
+### Forking at a page boundary
+
+The [matched fork comparison](fork.md) checks both attention readers and
+the complete published state against an independent oracle. It separates
+page copies, rollback storage and Metal repacking from end-to-end latency
+at 16 and 19 committed rows.
+
+### Persistent reader bindings
+
+Run `cargo test --locked -p nxrt-engine --test state_kv_pages replica::dispatch`.
+The same two-reader fixture above exercises Native CPU persistent I/O with
+each source encoding. The six ports require 2,160 bytes. A 2,159-byte
+limit fails before binding allocation. Counts below are bytes per batch
+observed through the binding API, excluding executor workspace and private
+copies.
+
+|Batch|Live K/V|Zero fill|Query and mask uploads|Context downloads|
+|---|---:|---:|---:|---:|
+|First|720|1,200|256|192|
+|Reversed, after one branch commits|120|0|256|192|
+
+The initial INT32 block table costs 16 more bytes. Subsequent writes cover
+changed words. The second batch keeps the common 16 rows in place. It
+rewrites one row for the cancelled branch and two for the extended branch.
+Both readers share each update.
+
+The mock provider fails after a ranged write has modified its destination.
+The retry must initialize the entire pool and table. A second test fails
+inside reader two, checks both heads and page counts, and retries with
+new values on a fresh bound session. The ordinary tensor session also
+supports retry on its original executor. These tests cover synchronous
+CPU transfers.
+
+#### Persistent Host bindings versus shared tensors on Metal
+
+On the same M5 Ultra, both readers ran exclusively on Drift Metal.
+The persistent executor binds **Host** buffers. Its second batch uploaded
+120 live KV bytes to those buffers. Metal still repacked all 1,920 KV
+bytes on each indexed read. Shared tensors avoided that extra packing.
+Both paths matched the CPU reference for both encodings, including
+cancellation and reversed batch order.
+
+|Reader storage|Partition compilation|Graphs per read|Host input bytes per read|Repacked bytes per read|
+|---|---|---:|---:|---:|
+|Shared tensors|Enabled|1|320|320|
+|Persistent Host bindings|Enabled|1|2,256|2,240|
+|Shared tensors|Disabled|3|2,912|2,912|
+|Persistent Host bindings|Disabled|3|4,832|4,832|
+
+Each row covers eight reads. Sum `drift-metal` counters across graphs
+within one read. The remaining 320 indexed bytes cover Q and the widened
+mask. These counters exclude CPU replica writes and do not measure DRAM
+traffic, hardware capture or elapsed time. Prefer the shared path for
+this workload when minimizing packing.
+
+Use the Metal environment above with debug plugin SHA-256
+`b0fc1d543a895cb4cdbcab2e43c6f2427aee7be36fb709e81ad90734c2405557`
+and the backend in the first table. Run under the shared Darwin lock.
+
+```sh
+for mode in 1 0; do
+    NXRT_DRIFT_COMPILE_PARTITION="$mode" NXRT_DRIFT_METAL_TIMING=1 \
+    NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+    cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+        --ignored replica::dispatch::metal_ --test-threads=1 --nocapture || break
+done
+```
+
+## Streaming convolution across sessions
+
+[The fixture](../../../crates/nxrt-mobius/src/state/tests/conformance/stream.rs)
+uses two standard opset 29 `CausalConvWithState` nodes. The first consumes
+raw audio, the second consumes the first filter's output. Each of 32 channels
+uses taps [¼, −½, 1] with dilation 1 then 2. The two histories have different
+lengths (2 and 4), so a partial commit would mix two points in time. The
+reference advances a scalar sample at a time. Small integer inputs and binary
+fractions allow exact FP32 comparisons of every sample and both histories.
+
+```text
+CPU, width 1  →  drop source session  →  pin prefix and fork
+                       ├─ cancel after Metal results, retry with different input
+                       └─ run rejected input on sibling
+                  same Metal session, width 128
+                                ↓
+                  alternate branches on Metal, width 1
+                  restore empty state on one branch, run again
+                                ↓
+                  drop both Metal sessions, resume both on CPU
+                  verify pinned prefix and pre-reset snapshots
+```
+
+The device test requires exclusive plugin placement and inspects the prepared
+nodes. The CPU version runs by default. State crosses sessions through explicit
+Host tensors. Device completion precedes the publication decision. Cancellation
+here exercises a late veto, with no attempt to interrupt a GPU submission.
+Replaying `metal_stream_handoff` with `NXRT_DRIFT_COMPILE_PARTITION=0`
+and `=1` gave the same samples and histories. The trace counted 32 and
+16 Metal graph executions respectively for the same 16 device calls.
+
+### Measurement
+
+[Raw rows](stream.csv) on Apple M5 Ultra, macOS 27.2.1, release build on
+`278ba40a7` with this fixture, ORT unavailable. Each cell is the median of
+six fresh processes. Within each round, alternate tensors first and feedback
+first. Setup includes graph construction and placement. First call includes
+any lazy compilation. System and shader caches may already be warm. Peak RSS
+is the process high-water mark from macOS `/usr/bin/time -l`, including
+validation, plugin loading and setup. Device allocation peaks remain unmeasured.
+
+|Width 128|Setup ms|First µs|Warm p50 µs|Warm p95 µs|Peak RSS MiB|
+|---|---:|---:|---:|---:|---:|
+|Native CPU tensors|4.79|64.3|5.15|5.31|18.26|
+|Native CPU feedback|4.80|64.7|5.33|5.56|18.52|
+|Drift Metal tensors|57.46|8615|274.58|347.58|148.79|
+|Drift Metal feedback|56.59|8861|270.10|353.00|148.88|
+
+After the first call, skip eight calls and time 64, including replacement
+of both histories or reservation through publication. Generate inputs and
+check outputs outside each timer. The last untimed call compares the history
+addresses before and after publication. Both addresses stayed unchanged in
+all feedback processes. The tensor control moves the outputs directly.
+Metal p50 ranges overlap (254–284 and 263–291 µs), with one tensor p95 of
+1,042 µs. These observations describe this small graph only.
+
+Separate traced processes ran the same 74 calls per Metal arm. Both arms
+reused 768 convolution bytes on all 73 subsequent calls and reported zero
+new graph staging allocations from call three. Every call still repacked
+16,384 input bytes and copied 17,152 output bytes from Drift staging to Host
+(16,384 signal plus 768 histories). Publishing those outputs preserved their
+addresses, so optimizing the publication step alone would leave the staging
+copies. Alternating branches in the separate handoff test reduced reuse to
+at most 256 bytes per one-sample call. An executor-local cache must always
+validate the supplied history.
+
+### Reproduce on macOS
+
+Use a trusted Metal backend. The release plugin SHA-256 was
+`5b0fe27d1c391ebf9ef1cfe2b5aad6b4e6c176d68713a9619fc36a036d7ab66e`
+and the backend was `a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`.
+The [driver](stream_probe.py) holds the Darwin lock described above across
+the sweep, disables timing logs during measurement and prints separate
+transfer summaries on stderr. The one-minute load average was 3.36 before
+and after this run. Other background work is possible.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+cargo build --release --locked -p nxrt-ep-drift --no-default-features
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_drift.dylib"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY=/path/to/libnxrt_drift_metal.dylib
+cargo test --release --locked -p nxrt-mobius --lib host_stream_handoff
+# Pass the executable printed on the Running unittests line above.
+python3 docs/validation/state-kv/stream_probe.py /path/to/nxrt_mobius-test > stream.csv
+```
+
+## Typed streams and ordinary tensor execution
+
+Does the synchronous [state program](../../architecture/STATE_OPERATORS.md#selecting-a-gpu-filter)
+avoid a transfer when one filter consumes another's output? The
+[fixture](../../../crates/nxrt-ep-drift/src/operators/causal_conv/state/tests/probe.rs)
+builds the same ONNX 29 graph for every arm. A single FP32 initializer
+holds three taps [¼, −½, 1] per channel. Dilation 1 then 2 gives separate
+raw and filtered histories of 256 and 512 bytes. Each call accepts all
+128 samples on each of 32 channels. A scalar reference checks all 4,096
+output values and 192 history values exactly on each of 74 calls.
+
+```text
+ordinary    signal + two histories → InferenceSession → signal + two histories
+typed split ticket → filter 1 → Host signal → filter 2 → publish both histories
+typed fused ticket → [filter 1 → filter 2] at one cut → publish both histories
+```
+
+The ordinary controls move the two output tensors into the next call.
+Metal requires exclusive plugin placement. We run the normal graph as one
+partition and also disable partition compilation to separate the cost of
+two executions. The typed arms select both filters on one explicit Rust
+provider. Each measured step includes reservation, staging and publication.
+Inputs already have their native representation at the start of each timer.
+Input generation and all correctness checks run outside the timed step.
+
+### Before whole-chain placement on Apple M5 Ultra
+
+On macOS 27.2.1, the typed CPU path had lower warm p50 in all six pairs.
+On Metal, the whole tensor graph won all six pairs. Keep whole-graph
+execution available when placing a typed region. These results motivated
+the [whole-chain comparison](#whole-chain-comparison) below.
+
+[All 30 process measurements](typed_stream.csv) used production sources at
+`86d5011c8` with this test fixture, release mode, and ORT unavailable.
+Cells are medians of six process values, with the p50 range in parentheses.
+Cold total is the median of paired setup plus first-call times. Peak RSS
+comes from macOS `/usr/bin/time -l` and includes process startup, libraries
+and validation. GPU allocation peaks were not measured.
+
+|Path|Setup ms|First µs|Cold total ms|Warm p50 µs (range)|Warm p95 µs|Peak RSS MiB|
+|---|---:|---:|---:|---:|---:|---:|
+|CPU tensors|5.81|71.52|5.88|6.06 (5.42–6.71)|6.98|18.04|
+|CPU typed|0.26|16.73|0.28|4.58 (4.25–4.71)|4.71|10.73|
+|Metal tensors, whole|96.58|9,747|106.28|283 (252–330)|1,065|269.09|
+|Metal tensors, split|39.24|63,227|103.10|457 (448–480)|1,760|260.39|
+|Metal typed|92.76|5,895|98.70|450 (445–503)|1,654|250.48|
+
+The split and typed Metal p50 ranges overlap. The split path defers
+compilation to the first call. Both tensor arms include the session and
+dynamic plugin layers. The typed path uses an in-process Rust compiler.
+These comparisons describe complete paths for this small graph. They
+cannot isolate the overhead of a write ticket, or predict another model.
+
+#### What crossed the boundary before fusion
+
+Separate traces recorded 74 calls in each arm. Each row below describes
+one chunk. `host_input_bytes` counts copies into the backend and
+`repacked_bytes` describes a subset of those bytes. The two counters
+overlap. Runs are native executable calls, independent of command buffer
+splits introduced by tracing.
+
+|Metal path|Calls|Runs per chunk|Host input bytes|Repacked bytes|GPU copy dispatches in / out|
+|---|---:|---:|---:|---:|---:|
+|Whole, first|1|1|17,152|16,384|0 / 1|
+|Whole, remaining|73|1|16,384|16,384|0 / 1|
+|Split tensors|74|2|34,304|0|0 / 0|
+|Typed|74|2|34,304|0|0 / 0|
+
+The whole graph reused 768 history bytes after the first call and reported
+17,152 Host download bytes every time. Each two-run path reported 17,024
+then 17,280 Host input bytes every call. That is two signals of 16,384
+bytes each, two uses of the 384-byte taps and both histories. Their zero
+GPU copy-dispatch counts still allow Host copies. These standalone kernels
+have no graph download counter. A full intermediate signal crosses the
+Host boundary, accounting for 16,384 of the 17,920 extra input bytes
+relative to the warm whole graph.
+
+Every address check observed zero bytes relocated. The typed adapter
+still [builds new histories](../../../crates/nxrt-session/src/state/conv_chain.rs)
+from the raw samples before publication. Replacing publication alone
+cannot remove the intermediate transfer. No zero-copy claim follows.
+
+|Release artifact|SHA-256|
+|---|---|
+|Unit test executable|`d30770574333cecc09e8c987d48be1e449d3b5b6760e6f0dcc4d83d8d7b8d4f0`|
+|Drift plugin|`6950598a46e993a3441db062756abe491925680393b8913c6bf6fd2519bdc645`|
+|Metal backend|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
+
+### Whole-chain comparison
+
+The [36 process measurements](fused_stream.csv) use `15e517a76` plus the
+whole-chain change on the same M5 Ultra and OS. Use the controls from this
+run for comparisons. The two typed Metal cases run the same test with
+`NXRT_DRIFT_COMPILE_PARTITION` off and on. The test verifies the selection.
+Both accept all samples. The columns use the definitions above.
+
+|Path|Setup ms|First µs|Cold total ms|Warm p50 µs (range)|Warm p95 µs|Peak RSS MiB|
+|---|---:|---:|---:|---:|---:|---:|
+|CPU tensors|5.94|71.90|6.01|6.48 (5.04–6.67)|6.83|18.14|
+|CPU typed|0.27|16.46|0.28|4.50 (4.38–4.83)|4.67|10.71|
+|Metal tensors, whole|73.29|9,672|82.71|283 (262–294)|1,010|158.16|
+|Metal tensors, split|38.82|39,168|77.94|452 (431–463)|1,777|150.29|
+|Metal typed, split|68.11|5,912|74.02|441 (401–477)|1,531|140.09|
+|Metal typed, fused|67.88|5,153|73.02|250 (232–268)|944|140.38|
+
+Fusion reduced the median warm p50 by 43% relative to split typed execution.
+It beat both that control and whole tensor execution in all six p50 pairs.
+CPU was still faster for this small chunk. The experiment measures complete
+paths and cannot attribute the difference solely to bytes copied. It gives
+no placement threshold for larger chunks or other devices.
+
+Separate traces reproduced the tensor and split counts above. Every fused
+call ran one two-node executable. It copied 17,924 input bytes into the
+backend, including 4 repacked bytes for the shared cut. Removing the
+16,384-byte intermediate signal and adding that cut saved 16,380 bytes per
+chunk. The remaining inputs include the initial signal, 768 bytes of taps
+and 768 bytes of history. The typed graph still returns the final signal
+and both histories through Host pointers. It reports no graph download
+counter. Publication relocated zero bytes in all 36 address checks.
+
+|Release artifact|SHA-256|
+|---|---|
+|Unit test executable|`d8a99ce73f30e12fd07764a7caa3e5151635812d7f52b4974ee43be0ea1ffeec`|
+|Drift plugin|`765059b441d35f04aa19130474bb1339d8109ff5614d52b7ae575b1abe21e13f`|
+|Metal backend|`a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`|
+
+### Reproduce the comparison
+
+Use Apple Silicon with a trusted ML Drift v5 Metal backend. All arms use
+one release test executable. Build the tensor plugin from the same tree.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+export NXRT_ML_DRIFT_BACKEND_LIBRARY=/path/to/libnxrt_drift_metal.dylib
+cargo build --release --locked -p nxrt-ep-drift --no-default-features
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_drift.dylib"
+cargo test --release --locked -p nxrt-ep-drift --no-default-features --lib --no-run
+# Use the printed unit test executable and a new directory.
+python3 docs/validation/state-kv/typed_stream.py /path/to/drift-test /tmp/stream-results
+```
+
+The [driver](typed_stream.py) holds the shared Darwin host lock, checks
+artifact hashes before each launch, requires GPU utilization at most 10%
+and waits for local Rust and Clang compilation to finish. The idle check
+is a sample. Other desktop activity may still occur during a call.
+The driver collects transfer traces separately, then runs six rounds
+without tracing, reversing CPU order and using each permutation of the
+two Metal tensor paths and the typed pair once. The typed paths stay
+adjacent and alternate which runs first. Use the driver and fixture at
+`15e517a76` for the earlier three Metal cases. Every case gets a fresh
+process. System and shader
+caches may already be warm. Setup covers graph and provider construction,
+placement and any eager compilation. First call includes lazy compilation.
+Skip eight more calls and take nearest-rank p50 and p95 over 64 calls.
+Call 74 checks history addresses before and after publication or tensor
+replacement. This measures relocation at that boundary only.

@@ -41,15 +41,20 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let spec = NativePluginSpec::host(
-        path.clone(),
-        Some("nxrt_mock_compile_only".into()),
-        "nxrt_shared_mock_ep",
-        "cpu",
-        Default::default(),
-        PluginPlacement::Exclusive,
-    )?;
-    let plugin = Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?);
+    let make_plugin =
+        |placement| -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
+            let spec = NativePluginSpec::host(
+                path.clone(),
+                Some("nxrt_mock_compile_only".into()),
+                "nxrt_shared_mock_ep",
+                "cpu",
+                Default::default(),
+                placement,
+            )?;
+            Ok(Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?))
+        };
+    let plugin = make_plugin(PluginPlacement::AllowCpuFallback)?;
+    let exclusive = make_plugin(PluginPlacement::Exclusive)?;
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let mut value = |name| graph.create_named_value(name, DataType::Float32, static_shape([2]));
@@ -107,8 +112,15 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         },
         ProviderPlacement {
             ep: EpId(1),
-            provider: cpu,
+            provider: cpu.clone(),
         },
+    ];
+    let exclusive_providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: exclusive.clone(),
+        },
+        providers[1].clone(),
     ];
     let limits = OnnxLoadLimits::default();
     let weights = Arc::new(Default::default());
@@ -116,6 +128,28 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     let a = Tensor::from_f32(&[2], &[1., 2.])?;
     let b = Tensor::from_f32(&[2], &[2., 3.])?;
     let inputs = [("a", &a), ("b", &b)];
+
+    let claim = SourceRegionClaim::query(exclusive.as_ref(), &graph, &InlineInitializers, None)?
+        .into_iter()
+        .find(|offer| offer.node_ids == [first, second])
+        .expect("exclusive plugin must still offer the two-node region during discovery");
+    let Err(error) = plan_with_selected_host_regions(
+        &graph,
+        &exclusive_providers,
+        vec![(EpId(0), claim)],
+        &weights,
+        None,
+        &limits,
+    ) else {
+        panic!("exclusive Host offers cannot share a cover");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("requires exclusive graph ownership"),
+        "{error}"
+    );
+    assert_eq!(unsafe { compiled() }, before);
 
     let mut missing_output = offer.clone();
     missing_output.output_values.clear();
@@ -198,7 +232,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
             graph,
             weights.clone(),
             std::path::Path::new("."),
-            providers[0].provider.clone(),
+            exclusive.clone(),
             None,
         )
     };
@@ -227,7 +261,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         },
     )?;
     let order = ExecutionProviderOrder::new(Arc::new(legacy))
-        .then(providers[0].provider.clone())
+        .then(exclusive.clone())
         .then(providers[1].provider.clone());
     let mut fallback = InferenceSession::from_graph_with_providers(
         graph.clone(),
@@ -249,6 +283,38 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     )?;
     complete.set_inputs(runtime_inputs.to_vec());
     let comparison_graph = complete.clone();
+    let mut invalid =
+        plan_with_host_region_discovery(&complete, &exclusive_providers, &weights, &limits)?;
+    let branch = complete.isolate_region(&[unselected], &runtime_inputs, &[extra])?;
+    let extracted = nxrt_session::hetero::plan(&branch, &exclusive_providers[1..], &limits)?;
+    *invalid
+        .partitions
+        .iter_mut()
+        .find(|region| region.nodes == [unselected])
+        .expect("independent plugin branch") = extracted
+        .partitions
+        .into_iter()
+        .next()
+        .expect("one extracted CPU branch");
+    invalid.node_placement.insert(unselected, EpId(1));
+    let Err(error) = execute(
+        &invalid,
+        &complete,
+        &weights,
+        &exclusive_providers,
+        &inputs,
+        &limits,
+    ) else {
+        panic!("mutating a Host plan must not bypass provider exclusivity");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("requires exclusive graph ownership"),
+        "{error}"
+    );
+    assert_eq!(unsafe { compiled() } - before, 5);
+
     let outputs = build_exclusive(complete.clone())?.run(&inputs)?;
     assert_eq!(unsafe { compiled() } - before, 8);
     assert_eq!(outputs[0].to_vec_f32(), [10., 21.]);
@@ -294,7 +360,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     complete.insert_node(call);
     complete.model_functions.insert(function.key(), function);
     // Keep the call for the plugin to decline; normal ingress would inline it first.
-    for pass in providers[0].provider.custom_passes() {
+    for pass in exclusive_providers[0].provider.custom_passes() {
         pass.run(&mut complete, &PassContext::new())?;
     }
     assert!(complete.nodes().values().all(is_plugin_fused_node));
@@ -391,7 +457,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     fixture.remove()?;
 
     let weights = Arc::new(Default::default());
-    let plugin = &providers[0];
+    let plugin = &exclusive_providers[0];
     let selected_ep = EpId(17);
     let offers = HostRegionOffers::query(
         &comparison_graph,

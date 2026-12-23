@@ -9,12 +9,31 @@ else:
     from onnx_projections import OPSET
 
 
+def proposal_window(op, tokens, index, draws, *, history, width):
+    """Rebase a finite-history sampler onto a fixed-size speculative workspace.
+
+    Both vectors have the same nonzero capacity. The sampler reads only the
+    preceding history and the current draw, then writes the proposed token.
+    Callers discard proposals beyond the remaining generation budget.
+    """
+    if type(history) is not int or history < 0 or type(width) is not int or width < 1:
+        raise ValueError(f"Expected nonnegative proposal history and positive width, got {history}, {width}")
+    cursor = op.Min(index, [history])
+    start = op.Sub(index, cursor)
+    # An unrolled draft can run past the final draw. Clamp only discarded
+    # slots, preserving every live token and its absolute-position uniform.
+    positions = op.Min(op.Add(start, list(range(history + width))), op.Sub(op.Shape(tokens), [1]))
+    return op.Gather(tokens, positions), cursor, op.Gather(draws, positions)
+
+
 def prefix_commit(graph, states):
     """Expose traces on a short verification graph and build a weight-free selector.
 
     states contains pairs of the actual input and output values for each cache.
     Call after activation casts so history includes exactly the values consumed
-    by the convolution. The caller supplies 0 <= rejected < verified token count.
+    by the convolution. For fixed-size state, publish the trace in place of
+    the final state. Attention still publishes its growing cache directly.
+    The caller supplies 0 <= rejected < verified token count.
     """
     commit = ir.Graph([], [], nodes=[], opset_imports={"": OPSET}, name="prefix_commit")
     gb = GraphBuilder(commit)
@@ -22,11 +41,17 @@ def prefix_commit(graph, states):
     rejected = gb.input("rejected", dtype=ir.DataType.INT64, shape=[1])
     step = None
 
-    def expose(value, port, dtype, shape):
+    def expose(value, present, dtype, shape):
+        port = "trace." + present.name
         value.name = port
         value.type = ir.TensorType(dtype)
         value.shape = ir.Shape(shape)
-        graph.outputs.append(value)
+        # The trace contains every legal boundary, including full acceptance.
+        # Leave required operator outputs and any internal users intact.
+        if present in graph.outputs:
+            graph.outputs[graph.outputs.index(present)] = value
+        else:
+            graph.outputs.append(value)
         return gb.input(port, dtype=dtype, shape=shape)
 
     for past, present in states:
@@ -45,7 +70,7 @@ def prefix_commit(graph, states):
             if len(shape) != 4 or len(node.outputs) != 2 or len(node.inputs) < 4 or node.inputs[3] is not past:
                 raise ValueError(f"Expected a single recurrent state pair for {present.name}")
             node.resize_outputs(3)
-            trace = expose(node.outputs[2], "trace." + present.name, raw.dtype,
+            trace = expose(node.outputs[2], present, raw.dtype,
                            [shape[0], "sequence", *shape[1:]])
             if step is None:
                 step = op.Squeeze(op.Sub([-1], rejected), [0])
@@ -63,7 +88,7 @@ def prefix_commit(graph, states):
                 raise ValueError(f"Expected {past.name} as convolution history for {present.name}")
             joined = ir.node("Concat", [history, node.inputs[0]], {"axis": 2})
             graph.append(joined)
-            trace = expose(joined.outputs[0], "trace." + present.name, raw.dtype,
+            trace = expose(joined.outputs[0], present, raw.dtype,
                            [*shape[:2], "history_and_sequence"])
             end = op.Sub(op.Shape(trace, start=2, end=3), rejected)
             selected = op.Slice(trace, op.Sub(end, [shape[2]]), end, [2])
@@ -83,6 +108,13 @@ def prefix_commit(graph, states):
         selected.shape = ir.Shape(shape)
         gb.add_output(selected, past.name)
     return ir.Model(commit, ir_version=14)
+
+
+def through_first(op, values, terminal):
+    """Keep a 1-D prefix including its first terminal, or all values if absent."""
+    flags = op.Concat(op.Cast(terminal, to=ir.DataType.INT64), [1], axis=0)
+    first = op.ArgMax(flags, axis=0, keepdims=1)
+    return op.Slice(values, [0], op.Add(first, [1]), [0])
 
 
 def sampled_prefix(op, draft, proposal_ids, proposal_probs, target_ids, target_probs, accept, redraw):

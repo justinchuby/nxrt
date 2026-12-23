@@ -1,4 +1,4 @@
-//! One synchronous, closed FP32 row transition. All attention readers see
+//! Synchronous, closed FP32 transitions. All attention readers see
 //! the same staged successor. The store retains page and publication policy.
 use crate::{
     CpuExecutionProvider,
@@ -6,14 +6,34 @@ use crate::{
 };
 use nxrt_ep_api::{
     EpError, Result,
-    state_region::{KvRowDispatch, StateCompiler, StateKernel, StateSupport},
+    state_region::{
+        ConvDispatch, KvRowDispatch, KvRowReader, StateCompiler, StateKernel, StateSupport,
+    },
 };
-use nxrt_ir::state::KvRowRegion;
+use nxrt_ir::state::{ConvRegion, KvRowRegion};
+
+impl StateCompiler<ConvRegion> for CpuExecutionProvider {
+    fn probe(&self, _: &ConvRegion) -> StateSupport {
+        StateSupport::Whole
+    }
+
+    fn compile(&self, _: &ConvRegion) -> Result<Box<dyn StateKernel<ConvRegion>>> {
+        Ok(Box::new(ChunkConvolution))
+    }
+}
+
+struct ChunkConvolution;
+
+impl StateKernel<ConvRegion> for ChunkConvolution {
+    fn run(&self, call: &mut ConvDispatch<'_>) -> Result<Vec<f32>> {
+        crate::kernels::causal_conv::run_chunk(call)
+    }
+}
 
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {
-        // The profile itself proves full reads, unit step, batch one,
-        // equal widths, graph coverage and the exact tensor export order.
+        // The profile itself proves Boolean visibility, unit step, batch one,
+        // compatible Q/K dimensions, graph coverage and the exact tensor export order.
         StateSupport::Whole
     }
 
@@ -38,56 +58,85 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 "KV query profile changed, recompile the complete row region".into(),
             ));
         }
-        let width = rows.width();
+        let key_width = rows.key_width();
+        let value_width = rows.value_width();
         let group = self.heads / rows.kv_heads();
-        let scale = 1.0 / (width as f32).sqrt();
+        let scale = 1.0 / (key_width as f32).sqrt();
         let end = rows.prefix() + 1; // checked by KvPlan::bind
         let history = call.append()?;
-        let checked = |row: &[f32]| {
-            if row.len() != width {
-                Err(EpError::InvalidTensorView {
-                    reason: format!(
-                        "KV row width {} differs from bound {width}, discard the candidate and check store geometry",
-                        row.len()
-                    ),
-                })
-            } else {
-                Ok(())
-            }
-        };
+        // Reuse score storage across heads and readers. Sparse masks only
+        // populate visible entries, and no per-head index list is needed.
+        let mut scores = Vec::new();
         let mut outputs = Vec::with_capacity(self.readers);
-        for &query in rows.queries() {
-            let mut output = vec![0.; query.len()];
-            for (head, (q, out)) in query
-                .chunks_exact(width)
-                .zip(output.chunks_exact_mut(width))
+        for reader in rows.queries() {
+            let mut output = vec![0.; rows.context_len()];
+            for (head, (q, out)) in reader
+                .values
+                .chunks_exact(key_width)
+                .zip(output.chunks_exact_mut(value_width))
                 .enumerate()
             {
                 let kv_head = head / group;
-                try_sdpa_decode_row_accessor(
-                    q,
-                    |position, _| {
-                        let row = history.key(kv_head, position)?;
-                        checked(row)?;
-                        Ok::<_, EpError>(Some(row))
-                    },
-                    |position, _| {
-                        let row = history.value(kv_head, position)?;
-                        checked(row)?;
-                        Ok::<_, EpError>(Some(row))
-                    },
-                    0,
-                    end,
-                    scale,
-                    None,
-                    SoftmaxExp::F64Intermediate,
-                    None,
-                    out,
-                    &mut [],
-                )?;
+                match reader.visibility {
+                    Some(mask) => attend(
+                        history,
+                        kv_head,
+                        q,
+                        out,
+                        scale,
+                        (0..end).filter(|&i| mask[i] == 1),
+                        &mut scores,
+                    )?,
+                    None => attend(history, kv_head, q, out, scale, 0..end, &mut scores)?,
+                }
             }
             outputs.push(output);
         }
         Ok(outputs)
     }
+}
+
+fn attend(
+    history: &dyn KvRowReader,
+    kv_head: usize,
+    q: &[f32],
+    out: &mut [f32],
+    scale: f32,
+    positions: impl Iterator<Item = usize> + Clone,
+    scores: &mut Vec<f32>,
+) -> Result<()> {
+    let checked = |row: &[f32], width: usize| {
+        if row.len() != width {
+            Err(EpError::InvalidTensorView {
+                reason: format!(
+                    "KV row width {} differs from bound {width}, discard the candidate and check store geometry",
+                    row.len()
+                ),
+            })
+        } else {
+            Ok(())
+        }
+    };
+    let value_width = out.len();
+    try_sdpa_decode_row_accessor(
+        q,
+        |position, _| {
+            let row = history.key(kv_head, position)?;
+            checked(row, q.len())?;
+            Ok(Some(row))
+        },
+        |position, _| {
+            let row = history.value(kv_head, position)?;
+            checked(row, value_width)?;
+            Ok(Some(row))
+        },
+        positions,
+        scale,
+        None,
+        SoftmaxExp::F64Intermediate,
+        None,
+        out,
+        &mut [],
+        scores,
+    )
 }

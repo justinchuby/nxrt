@@ -103,8 +103,8 @@ mod tool_catalog;
 pub mod transcription;
 
 pub use engine::{
-    NativeSessionCheckpoint, NativeSessionSnapshot, NativeSlotState, NativeStateFileReadError,
-    NativeStateFileSummary,
+    NativeDeltaConflict, NativeSessionCheckpoint, NativeSessionSnapshot, NativeSessionVersion,
+    NativeSlotState, NativeStateFileReadError, NativeStateFileSummary,
 };
 pub use native_decode::NativeStateFileLimits;
 
@@ -172,8 +172,8 @@ pub use native_decode_device::{
     StrictDevicePluginSpec,
 };
 pub use nxrt_kv::{
-    Applicability, CachePriority, KvDType, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot,
-    LocalTieredConfig,
+    Applicability, CachePriority, KvCapacityGrowth, KvDType, KvNotApplicable, KvTelemetry,
+    KvTelemetrySnapshot, LocalTieredConfig,
 };
 pub use nxrt_metadata::GenerationDefaults;
 /// Re-exported so every caller reads one classification. This is layer 1 —
@@ -300,6 +300,7 @@ pub use constraint_workspace::PreparedConstraint;
 /// Execution-side metrics, independent of HTTP response publication.
 pub mod execution_metrics;
 mod serving;
+pub use serving::operation;
 pub use serving::{BatchReceiver, GenerationMedia, ServingCallbacks, ServingRequest};
 mod token_batch;
 pub use token_batch::{

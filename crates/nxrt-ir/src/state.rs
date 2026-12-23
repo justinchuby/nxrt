@@ -3,14 +3,18 @@
 //! This module owns the schema and exact tensor decomposition, never storage.
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
+mod conv;
+mod fixed_prefix;
 mod plan;
 mod projection;
 mod recognize;
 mod rows;
+pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
+pub use fixed_prefix::lower_fixed_attention_prefix;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};
 use recognize::{concat, full_attention};
-pub use rows::{BoundKvRows, KvRowRegion};
+pub use rows::{BoundKvRows, KvQueryRow, KvRowInputs, KvRowRegion};
 
 pub const DOMAIN: &str = "pkg.nxrt.state";
 pub const VERSION: u64 = 1;

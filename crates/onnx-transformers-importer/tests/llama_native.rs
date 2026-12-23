@@ -26,6 +26,8 @@ use std::{
 
 #[path = "support/learned_decoder_native.rs"]
 mod learned_decoder;
+#[path = "support/qwen3_5_native.rs"]
+mod qwen3_5;
 
 #[path = "support/gptj_native.rs"]
 mod gptj;

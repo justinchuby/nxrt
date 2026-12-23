@@ -2,19 +2,8 @@ use crate::config::{
     AffineEpsilon, AttentionBias, ClipQkv, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization,
     QkNorm, ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
-use crate::encoder::{
-    EncoderTask, PreparedEncoder, albert, bert, bert_generation, deberta, distilbert, electra,
-    fnet, modernbert, mpnet, roberta, roformer,
-};
-use crate::{
-    bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt,
-    resolver::PreparedDecoder,
-    t5::{self, PreparedEncoderDecoder},
-    vision::{PreparedVision, VisionKind, convnext, dinov2, mobilenet, poolformer, resnet, vit},
-};
-use anyhow::Result;
+pub(crate) use crate::family_registry::{causal_prepare, encoder, encoder_decoder, vision_prepare};
 use nxrt_mobius::models::dense::RotaryLayout;
-use std::num::NonZeroUsize;
 
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
 pub(crate) struct ModelProfile {
@@ -433,177 +422,10 @@ pub(crate) fn built_in(model_type: &str) -> Option<&'static ModelProfile> {
         .find(|profile| profile.model_type == model_type)
 }
 
-type CausalPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedDecoder>;
-
-const CAUSAL_PREPARERS: &[(&str, CausalPrepare)] = &[
-    ("bloom", bloom::prepare),
-    ("openai-gpt", |bytes, _| openai_gpt::prepare(bytes)),
-    ("gpt2", |bytes, _| gpt::prepare_gpt2(bytes)),
-    ("gpt_neo", |bytes, _| gpt_neo::prepare(bytes)),
-    ("gptj", |bytes, _| gpt::prepare_gptj(bytes)),
-    ("gpt_bigcode", |bytes, _| gpt::prepare_bigcode(bytes)),
-    ("gpt_neox", |bytes, _| gpt_neox::prepare(bytes)),
-    ("falcon", |bytes, _| falcon::prepare(bytes)),
-    ("mpt", |bytes, _| mpt::prepare(bytes)),
-    ("opt", |bytes, _| opt::prepare(bytes)),
-];
-
-pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {
-    CAUSAL_PREPARERS
-        .iter()
-        .find(|(key, _)| *key == model_type)
-        .map(|(_, prepare)| *prepare)
-}
-
-type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
-const VISION_PREPARERS: &[(&str, VisionPrepare)] = &[
-    ("convnext", convnext::prepare),
-    ("convnextv2", convnext::prepare_v2),
-    ("vit", vit::prepare),
-    ("vit_msn", vit::prepare_msn),
-    ("deit", vit::prepare_deit),
-    ("ijepa", vit::prepare_ijepa),
-    ("resnet", resnet::prepare),
-    ("mobilenet_v2", mobilenet::prepare),
-    ("poolformer", poolformer::prepare),
-    ("dinov2", dinov2::prepare),
-    ("dinov2_with_registers", dinov2::prepare_with_registers),
-];
-
-pub(crate) fn vision_prepare(model_type: &str) -> Option<VisionPrepare> {
-    VISION_PREPARERS
-        .iter()
-        .find(|(key, _)| *key == model_type)
-        .map(|(_, prepare)| *prepare)
-}
-
-type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
-
-pub(crate) struct EncoderProfile {
-    model_type: &'static str,
-    pub prepare: EncoderPrepare,
-    pub attention_mask: bool,
-}
-
-static ENCODERS: &[EncoderProfile] = &[
-    EncoderProfile {
-        model_type: "albert",
-        prepare: albert::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "modernbert",
-        prepare: modernbert::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "mpnet",
-        prepare: mpnet::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "bert",
-        prepare: bert::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "bert-generation",
-        prepare: bert_generation::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "rembert",
-        prepare: bert::prepare_rembert,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "megatron-bert",
-        prepare: bert::prepare_megatron,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "distilbert",
-        prepare: distilbert::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "electra",
-        prepare: electra::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "deberta",
-        prepare: deberta::prepare_original,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "deberta-v2",
-        prepare: deberta::prepare_v2,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "fnet",
-        prepare: fnet::prepare,
-        attention_mask: false,
-    },
-    EncoderProfile {
-        model_type: "roformer",
-        prepare: roformer::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "roberta",
-        prepare: roberta::prepare,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "data2vec-text",
-        prepare: roberta::prepare_data2vec_text,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "roberta-prelayernorm",
-        prepare: roberta::prepare_prelayernorm,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "camembert",
-        prepare: roberta::prepare_camembert,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "xlm-roberta",
-        prepare: roberta::prepare_xlm,
-        attention_mask: true,
-    },
-    EncoderProfile {
-        model_type: "xlm-roberta-xl",
-        prepare: roberta::prepare_xlm_xl,
-        attention_mask: true,
-    },
-];
-
-pub(crate) fn encoder(model_type: &str) -> Option<&'static EncoderProfile> {
-    ENCODERS
-        .iter()
-        .find(|profile| profile.model_type == model_type)
-}
-
-type EncoderDecoderPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedEncoderDecoder>;
-
-const ENCODER_DECODERS: &[(&str, EncoderDecoderPrepare)] =
-    &[("t5", t5::prepare), ("mt5", t5::prepare_mt5)];
-
-pub(crate) fn encoder_decoder(model_type: &str) -> Option<EncoderDecoderPrepare> {
-    ENCODER_DECODERS
-        .iter()
-        .find(|(key, _)| *key == model_type)
-        .map(|(_, prepare)| *prepare)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::family_registry::{REGISTRATIONS, explicit_component};
     use std::{collections::BTreeSet, num::NonZeroU32};
 
     #[test]
@@ -622,22 +444,34 @@ mod tests {
                 .unwrap_err();
             assert!(error.to_string().contains("non-built-in"));
         }
-        for profile in ENCODERS {
-            let key = profile.model_type;
+        for family in REGISTRATIONS {
+            let key = family.model_type;
             assert!(keys.insert(key), "duplicate {key}");
-            assert!(encoder(key).is_some());
             assert!(
-                resolvers
-                    .register(key, NonZeroU32::MIN, |_, _| unreachable!())
-                    .is_err()
+                family.encoder.is_some()
+                    || family.causal.is_some()
+                    || family.encoder_decoder.is_some()
+                    || family.vision.is_some()
+                    || family.explicit_component.is_some(),
+                "model family {key} has no task"
             );
-        }
-        for key in ENCODER_DECODERS
-            .iter()
-            .map(|(key, _)| *key)
-            .chain(CAUSAL_PREPARERS.iter().map(|(key, _)| *key))
-        {
-            assert!(keys.insert(key), "duplicate {key}");
+            assert_eq!(encoder(key).is_some(), family.encoder.is_some(), "{key}");
+            assert_eq!(
+                causal_prepare(key).is_some(),
+                family.causal.is_some(),
+                "{key}"
+            );
+            assert_eq!(
+                encoder_decoder(key).is_some(),
+                family.encoder_decoder.is_some(),
+                "{key}"
+            );
+            assert_eq!(
+                vision_prepare(key).is_some(),
+                family.vision.is_some(),
+                "{key}"
+            );
+            assert_eq!(explicit_component(key), family.explicit_component, "{key}");
             assert!(
                 resolvers
                     .register(key, NonZeroU32::MIN, |_, _| unreachable!())

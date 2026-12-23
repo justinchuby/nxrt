@@ -34,6 +34,25 @@ unit suite and actual Native sessions, printing the trace directory. It checks
 changing shapes and weights, compiled cache hits, dynamic image output and
 malformed input, control flow, semantic state and registered input mutation.
 Use `ONNXRUNTIME_EP_MLX_TRACE` with a fresh JSON path to inspect a separate run.
+For managed Host wraps, `managed_borrowed_bytes` and `managed_copied_bytes` in
+`mlx.session_summary` compare the requested pointer with MLX's actual data
+address. Unavailable addresses count toward neither. `managed_wrap_aligned`
+only counts aligned sources. These counters cover managed wraps. They exclude
+subsequent GPU transfers and registered imports. For the latter, inspect
+`ep.input_wrap` events. Both compiled and eager execution try to import an
+explicitly registered backing on first use, and recheck the owner on reuse.
+For example, the mixed CPU Cast → MLX Mul and Neg test uses a page-sized
+CPU output. With explicit arenas the first invocation has no registered
+owner for that output. The scoped allocator copies the temporary input.
+After warmup, the next two calls create and reuse a registered import.
+A shared Host boundary or a compiled cache hit alone cannot establish
+that MLX borrowed the original storage.
+
+`mlx.compute[eager]` describes the outer partition. Check `mlx.region[general]`
+and its `cache` field for compiled regions inside it. The Metal check exercises
+a packed MoE region with changing weights and TopK routes across two row counts.
+Both shapes must replay after their first trace.
+
 An `mlx.eval` span measures host wall time including GPU completion.
 
 ## Implementation
@@ -67,8 +86,18 @@ An `mlx.eval` span measures host wall time including GPU completion.
   node in a plugin partition still uses host image decoding.
 * Both providers use the same semantic-state ABI and reject queries they cannot
   validate. NXRT's arena and original-input backing protocols govern MLX storage.
-  This import does not advertise the optional `nxrt_query_host_alias_v1` sparse
-  Host KV update contract. Device KV aliasing inside MLX is a separate mechanism.
+* The optional [Host alias query](../nxrt-ep-api/include/nxrt_host_alias.h)
+  checks the compiled ports and exact row count. A terminal replacement scatter
+  can publish dense axis-2 updates directly into the exclusive Host destination.
+  The input and output must share an address. No GPU work reads the old cache
+  on this path. A distinct output still evaluates the full MLX graph.
+* Certified plans have static rank-four FP32, FP16 or BF16 data and one output.
+  They support single-batch linear TensorScatter starting at an INT64 index
+  or the first column of positions, and ScatterElements with immutable axes
+  and expansion from a scalar or contiguous positions. Invalid slots and gaps
+  fail before any write. The trace records `mlx.write_only_scatter` bytes.
+  Other plans may reduce copy-out without granting this contract. The caller
+  remains responsible for rollback if a later region fails.
 * The tests cover provider behavior on Apple Silicon. They do not establish
   full-model coverage or throughput.
 

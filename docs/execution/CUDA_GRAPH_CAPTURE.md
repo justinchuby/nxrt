@@ -79,6 +79,43 @@ with a width ceiling of 2. The V1 role query does not certify that caller
 ceiling; even an over-reserved caller is refused at Q>2 before GPU graph work
 or publication. This does not enable a production prefill-to-decode route.
 
+### Fixed replay storage
+
+`prepare_fixed_pair_replay` takes a `FixedReplayStorage` choice. The profiles
+above use `Separate` for the two-bank control. With `Append`, Native also
+requires `nxrt_query_device_append_v1` for the exact ordered pairs, position
+input and axis 2. Missing approval fails preparation before allocating buffers.
+The provider accepts only complete pair identity or disjoint physical ranges.
+It checks every position before writing either cache.
+
+One private bank holds K, V and Y across widths. Each step writes only the new
+rows of K and V. The prefix becomes visible after successful completion and Y
+readback. A fenced failure leaves the prefix unchanged. Retrying may use a
+shorter width because no reader observes the inactive suffix. Ambiguous
+completion quarantines the bank. `truncate_fixed_prefix` can discard a
+suffix or reset to zero without moving buffers. It cannot restore discarded
+rows or recover a quarantined stream.
+
+For an admitted session call
+`session.execution_lane().bind_fixed_append([("pk", "nk"), ("pv", "nv")], 2)`
+with the actual state port names and maximum query width. Supply only ordinary
+inputs to `lane.run(RegionInputs::Tensors(...))`. The two private graph outputs
+are `None` in their original positions. A single compiled region can bind a
+symbolic query width. A mixed cover currently requires one static Device
+writer with external inputs, exclusive state ports and terminal state outputs.
+Its fenced Y readback can feed Host regions and graph outputs together.
+The session commits the new prefix only after every downstream region and
+output conversion succeeds. An ordinary downstream error leaves the old
+prefix valid for retry. Use `lane.truncate(rows)` for partial acceptance or
+`lane.truncate(0)` to reset.
+
+Use `configured_cuda_fixed_pair_appends_across_widths` in the command below
+to compare against `configured_cuda_fixed_pair_replays_flash_width_transition`.
+The append fixture first tests partial acceptance and reset, then runs the
+same width sequence. Check stable K/V addresses and one graph per width.
+This choice is limited to the explicit retained route. It does not enable
+decoder-wide in-place updates.
+
 To reproduce on Linux with CUDA 13 and an idle NVIDIA GPU, build the trusted
 cdylib and the fixture separately. The `gpu-tests` feature enables the fixture's
 physical K/V and live-length audit. Select the idle device before running, put
@@ -168,6 +205,22 @@ The consumer release-publishes the full flags into every exact recipient slot;
 competing consume or Drop paths acquire that sticky result and then retire their
 own slots. The isolated test reset also requires `Idle → Resetting`, so it either
 linearizes before a begin or fails closed without clearing active work.
+
+## Stream-ordered boundary transfers
+
+Native passes a live invocation stream to `CopyTensors` for staged Device inputs.
+CUDA checks the native handle against the selected compute queue. Outside capture,
+a compute event orders the transfer queue after the previous use of the buffer.
+The transfer completion event orders the next kernel or replay on compute.
+Both waits are queue dependencies. Neither releases the input staging allocation.
+Native retains it through the invocation fence and quarantines unresolved work.
+A partial submission error cannot fall back to a second copy.
+
+Readback, streamless transfers and unrecognized handles keep synchronous copy
+semantics. Pageable Host staging can still block inside the driver. This path
+uses two events per copy and makes no guarantee of device overlap. Run
+`copy_async_fence_orders_h2d_prefetch_through_ep_api` with CUDA hardware to
+check both directions by delaying each queue separately.
 
 ## Multi-component / routed decoders (step-inputs capture, default-on)
 

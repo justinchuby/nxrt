@@ -45,6 +45,7 @@ impl AneProgramCache {
                     &plan,
                     DataType::Float32,
                     lanes[0].program.clone(),
+                    InputStorage::ShareWithinWave,
                 )?);
             }
             self.entry = Some((graph.clone(), requested, AneReplicas { lanes }));
@@ -53,6 +54,15 @@ impl AneProgramCache {
     }
 }
 impl AneReplicas {
+    #[cfg(test)]
+    pub(crate) fn input_surface_count(&self) -> usize {
+        self.lanes
+            .iter()
+            .flat_map(|lane| &lane.feeds)
+            .filter(|feed| feed.buffer.get().is_some())
+            .count()
+    }
+
     /// Loaded concurrent execution slots. macOS selects physical engines.
     pub fn concurrency(&self) -> usize {
         self.lanes.len()

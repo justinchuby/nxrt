@@ -38,17 +38,29 @@ class Read final : public mx::Primitive {
   }
   void eval_gpu(const std::vector<mx::array>& inputs, std::vector<mx::array>& outputs) override {
     auto& output = outputs.at(0);
-    output.set_data(mx::allocator::malloc(output.nbytes()));
     auto& encoder = mx::metal::get_command_encoder(stream());
     encoder.end_encoding();
     auto command = (__bridge id<MTLCommandBuffer>)(void*)encoder.get_command_buffer();
-    auto input = (__bridge id<MTLBuffer>)inputs.at(0).buffer().ptr();
-    auto destination = (__bridge id<MTLBuffer>)output.buffer().ptr();
     [command encodeWaitForEvent:control_->gate value:1];
-    auto blit = [command blitCommandEncoder];
-    [blit copyFromBuffer:input sourceOffset:inputs.at(0).offset()
-               toBuffer:destination destinationOffset:0 size:output.nbytes()];
-    [blit endEncoding];
+    if (control_->mode == 5) {
+      // A raw blit bypasses the MLX fences required by untracked heap buffers.
+      // Encode an identity through MLX so both sides of the donation are
+      // ordered. Duplicate input descriptors prevent the copy itself donating.
+      const auto& source = inputs.at(0);
+      auto identity = mx::maximum(source, source, stream());
+      identity.primitive().eval_gpu(identity.inputs(), outputs);
+      if (output.buffer().ptr() == source.buffer().ptr())
+        throw std::runtime_error("completion observation needs independent storage");
+    } else {
+      output.set_data(mx::allocator::malloc(output.nbytes()));
+      auto input = (__bridge id<MTLBuffer>)inputs.at(0).buffer().ptr();
+      auto dst = (__bridge id<MTLBuffer>)output.buffer().ptr();
+      auto blit = [command blitCommandEncoder];
+      [blit copyFromBuffer:input sourceOffset:inputs.at(0).offset()
+                 toBuffer:dst destinationOffset:0 size:output.nbytes()];
+      [blit endEncoding];
+    }
+    auto destination = (__bridge id<MTLBuffer>)output.buffer().ptr();
     // Every submitted command buffer pins its own Control/shared event,
     // including first Read if a later submission fails before final Read.
     auto control = control_;
@@ -100,7 +112,18 @@ extern "C" int nxrt_mlx_probe_submit(void* raw, mlx_array input, mlx_stream stre
       throw std::runtime_error("completion probe requires a nonempty float32 input");
     auto control = *static_cast<ProbeControlRef*>(raw);
     auto execution_stream = *static_cast<mx::Stream*>(stream.ctx);
-    if (control->mode == 5) {
+    if (control->mode == 6) {
+      // Submit outside eval so this probe, rather than the MLX evaluator,
+      // owns the command and must hold both allocations until completion.
+      auto& encoder = mx::metal::get_command_encoder(execution_stream);
+      auto read = std::make_shared<Read>(execution_stream, control);
+      mx::array result(array.shape(), array.dtype(), read, {array});
+      std::vector<mx::array> outputs{result};
+      read->eval_gpu(result.inputs(), outputs);
+      auto source = array.data_shared_ptr()->retain_storage();
+      auto destination = outputs[0].data_shared_ptr()->retain_storage();
+      encoder.commit([source, destination] {});
+    } else if (control->mode == 5) {
       std::optional<mx::array> output;
       output.emplace(array.shape(), array.dtype(),
           std::make_shared<Read>(execution_stream, control, false), std::vector<mx::array>{array});

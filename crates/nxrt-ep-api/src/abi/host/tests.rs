@@ -962,6 +962,7 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
                     dynamic_output_dtypes: None,
                     host_provider: provider.clone(),
                     resource_domain: None,
+                    bound_resources: None,
                     scratch_peak: Arc::new(AtomicUsize::new(0)),
                     input_bindings: CompiledInputBindings::default(),
                     context_scratch: Mutex::new(Vec::new()),
@@ -2672,8 +2673,12 @@ fn poisoned_host_scratch_retires_its_loans_without_publishing_a_hint() {
     let (provider, books) = scratch_provider(256);
     let peak = AtomicUsize::new(0);
     let mut context = HostKernelContext::new(&[], &mut []).unwrap();
-    context.prepare_scratch(provider.as_ref(), &peak, None);
-    let scratch = context.scratch.as_ref().unwrap();
+    context
+        .prepare_scratch(provider.as_ref(), &peak, None)
+        .unwrap();
+    let InvocationWorkspace::Host(scratch) = &context.workspace else {
+        panic!("missing Host scratch")
+    };
     let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let mut scratch = scratch.lock().unwrap();
         scratch.allocate(8).unwrap();
@@ -2720,7 +2725,15 @@ fn host_scratch_callbacks_validate_memory_info_and_keep_zero_requests_free() {
     let (provider, _) = scratch_provider(256);
     let peak = Arc::new(AtomicUsize::new(0));
     let mut context = HostKernelContext::new(&[], &mut []).unwrap();
-    context.prepare_scratch(provider.as_ref(), peak.as_ref(), None);
+    context
+        .prepare_scratch(provider.as_ref(), peak.as_ref(), None)
+        .unwrap();
+    assert!(context.device_scratch().is_none());
+    assert!(
+        context
+            .prepare_scratch(provider.as_ref(), peak.as_ref(), None)
+            .is_err()
+    );
     let cpu = host_cpu_memory_info();
     let foreign = (&9u8 as *const u8).cast();
     let api = unsafe { &*ort_api() };

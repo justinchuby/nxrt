@@ -5,40 +5,52 @@ use nxrt_ep_api::{
     EpError,
     state_region::{KvRowDispatch, KvRowReader, KvRowWriter},
 };
-use nxrt_ir::state::KvRowRegion;
+use nxrt_ir::state::{BoundKvRows, KvRowInputs, KvRowRegion};
+use nxrt_kv::paged_cache::TokenAppend;
 use nxrt_kv::{
-    KvCacheOps, KvDType, KvError, KvKind, LayerKv, LayerKvDType, PagedKvCache, SequenceId,
+    KvCacheOps, KvDType, KvError, KvKind, LayerKv, LayerKvDType, LayerTensorConfig, PagedKvCache,
+    SequenceId,
 };
 use nxrt_session::{SessionError, state::StateProgram};
 use std::cell::Cell;
 
 mod versions;
 pub use versions::{
-    PagedHistory, PagedKvSession, PagedKvStore, PagedStepResult, PagedStoreBusy, PendingPagedStep,
+    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedForkCost, PagedHistory,
+    PagedKvSession, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult,
+    PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix,
+    ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites, SparsePagedLayers,
 };
 
 pub struct PagedKvStep {
     program: StateProgram<KvRowRegion>,
 }
 
-fn geometry(cache: &PagedKvCache) -> Result<(usize, usize)> {
+fn geometries(cache: &PagedKvCache) -> Result<&[LayerTensorConfig]> {
     let table = &cache.page_table;
-    let [layer] = table.layer_configs.as_slice() else {
-        anyhow::bail!("paged KV step requires exactly one layer")
-    };
-    let (h, d) = (layer.num_kv_heads, layer.head_dim);
     ensure!(
-        h > 0
-            && d > 0
-            && table.page_size > 0
-            && table.quant_config.as_ref().and_then(|q| q.layer(0))
-                == Some(LayerKvDType {
-                    key: KvDType::F32,
-                    value: KvDType::F32
-                }),
-        "paged KV step requires positive dimensions and FP32 key and value storage"
+        !table.layer_configs.is_empty() && table.page_size > 0,
+        "paged KV needs storage, configure at least one layer and a positive page size"
     );
-    Ok((h, d))
+    for (i, layer) in table.layer_configs.iter().enumerate() {
+        ensure!(
+            layer.validate()
+                && table.quant_config.as_ref().and_then(|q| q.layer(i))
+                    == Some(LayerKvDType {
+                        key: KvDType::F32,
+                        value: KvDType::F32
+                    }),
+            "paged KV layer {i} requires positive dimensions and FP32 key and value storage"
+        );
+    }
+    Ok(&table.layer_configs)
+}
+
+fn geometry(cache: &PagedKvCache) -> Result<LayerTensorConfig> {
+    let [layer] = geometries(cache)? else {
+        anyhow::bail!("paged KV step requires exactly one layer, use bind_layers for a stack")
+    };
+    Ok(*layer)
 }
 
 impl PagedKvStep {
@@ -53,25 +65,51 @@ impl PagedKvStep {
         &self,
         cache: &'a mut PagedKvCache,
         parent: SequenceId,
-        inputs: &[(&str, &[f32])],
+        inputs: KvRowInputs<'_>,
     ) -> Result<StagedKvStep<'a>> {
-        let (h, d) = geometry(cache)?;
+        let layer = geometry(cache)?;
         let p = cache.len(parent)?;
         let rows = self
             .program
             .region()
-            .bind(p, h, d, inputs)
+            .bind(
+                p,
+                layer.num_kv_heads,
+                layer.key_width,
+                layer.value_width,
+                inputs,
+            )
             .map_err(anyhow::Error::msg)?;
         cache.validate_attention_cut(parent, p, 0, 0)?;
-        let child = cache.fork(parent, p)?;
-        let mut candidate = Candidate {
-            cache,
-            child: Some(child),
-            bytes_read: Cell::new(0),
-        };
-        let contexts = self
-            .program
-            .dispatch(KvRowDispatch::new(&rows, &mut candidate))
+        let mut candidate = Candidate::fork(cache, parent, p)?;
+        let contexts = self.dispatch(&rows, &mut candidate)?;
+        Ok(StagedKvStep {
+            candidate,
+            contexts,
+        })
+    }
+
+    fn dispatch(
+        &self,
+        rows: &BoundKvRows<'_>,
+        candidate: &mut Candidate<'_>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let seq = candidate.sequence();
+        let mut token = candidate.cache.begin_token(seq)?;
+        let contexts = self.dispatch_layer(rows, &mut token, &candidate.bytes_read)?;
+        token.finish()?;
+        Ok(contexts)
+    }
+
+    fn dispatch_layer(
+        &self,
+        rows: &BoundKvRows<'_>,
+        token: &mut TokenAppend<'_>,
+        bytes_read: &Cell<usize>,
+    ) -> Result<Vec<Vec<f32>>> {
+        let mut writer = LayerWriter { token, bytes_read };
+        self.program
+            .dispatch(KvRowDispatch::new(rows, &mut writer))
             .map_err(|e| match e {
                 // Keep the typed cache error available to pressure/retry policy.
                 SessionError::StateProvider {
@@ -83,11 +121,7 @@ impl PagedKvStep {
                         .context(format!("{operation} on {provider}"))
                 }
                 other => anyhow::Error::new(other),
-            })?;
-        Ok(StagedKvStep {
-            candidate,
-            contexts,
-        })
+            })
     }
 }
 
@@ -99,15 +133,35 @@ struct Candidate<'a> {
     bytes_read: Cell<usize>,
 }
 
-impl Candidate<'_> {
+impl<'a> Candidate<'a> {
+    fn fork(cache: &'a mut PagedKvCache, parent: SequenceId, prefix: usize) -> Result<Self> {
+        let child = cache.fork(parent, prefix)?;
+        Ok(Self {
+            cache,
+            child: Some(child),
+            bytes_read: Cell::new(0),
+        })
+    }
+
+    fn commit(mut self) -> SequenceId {
+        self.child.take().expect("private live candidate")
+    }
+
     fn sequence(&self) -> SequenceId {
         self.child.expect("private live candidate")
     }
+}
 
+struct LayerWriter<'a, 'cache> {
+    token: &'a mut TokenAppend<'cache>,
+    bytes_read: &'a Cell<usize>,
+}
+
+impl LayerWriter<'_, '_> {
     fn read(&self, kind: KvKind, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         let row = self
-            .cache
-            .head_token_row(self.sequence(), 0, kind, head, position)
+            .token
+            .head_token_row(kind, head, position)
             .map_err(|e| EpError::Backend {
                 operation: "reading the staged KV row",
                 source: Box::new(e),
@@ -126,7 +180,7 @@ impl Candidate<'_> {
     }
 }
 
-impl KvRowReader for Candidate<'_> {
+impl KvRowReader for LayerWriter<'_, '_> {
     fn key(&self, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
         self.read(KvKind::Key, head, position)
     }
@@ -135,10 +189,10 @@ impl KvRowReader for Candidate<'_> {
     }
 }
 
-impl KvRowWriter for Candidate<'_> {
+impl KvRowWriter for LayerWriter<'_, '_> {
     fn append(&mut self, [key, value]: [&[f32]; 2]) -> nxrt_ep_api::Result<&dyn KvRowReader> {
-        self.cache
-            .append_token_kv(self.sequence(), &[LayerKv { key, value }])
+        self.token
+            .append_layer(LayerKv { key, value })
             .map_err(|e| EpError::Backend {
                 operation: "appending a private KV row",
                 source: Box::new(e),
@@ -172,7 +226,7 @@ impl StagedKvStep<'_> {
     }
     /// Transfer ownership of the successor to the caller. The caller
     /// explicitly retires the parent when all consumers have finished.
-    pub fn commit(mut self) -> SequenceId {
-        self.candidate.child.take().expect("private live candidate")
+    pub fn commit(self) -> SequenceId {
+        self.candidate.commit()
     }
 }

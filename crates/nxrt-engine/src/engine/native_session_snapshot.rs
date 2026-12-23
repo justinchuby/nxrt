@@ -9,10 +9,7 @@ use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
 /// The immutable boundary is tied to its original physical decoder.
 #[derive(Clone)]
 pub struct NativeSessionCheckpoint {
-    pub(super) origin: SessionForkOrigin,
-    pub(super) source: SessionId,
-    pub(super) epoch: u64,
-    pub(super) revision: super::model::NativeSessionCommitVersion,
+    pub(super) version: NativeSessionVersion,
     pub(super) tokens: TokenIds,
     pub(super) boundary: NativeCheckpointBoundary,
     pub(super) ngram: Option<crate::speculative::ngram_checkpoint::CommittedNgramCheckpoint>,
@@ -27,9 +24,7 @@ pub(super) enum NativeCheckpointBoundary {
 impl std::fmt::Debug for NativeSessionCheckpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NativeSessionCheckpoint")
-            .field("source", &self.source)
-            .field("epoch", &self.epoch)
-            .field("revision", &self.revision)
+            .field("version", &self.version)
             .field("position", &self.position())
             .field("materialized_tokens", &self.materialized_token_count())
             .finish_non_exhaustive()
@@ -39,7 +34,13 @@ impl std::fmt::Debug for NativeSessionCheckpoint {
 impl NativeSessionCheckpoint {
     /// Named session that owns this checkpoint.
     pub fn session_id(&self) -> SessionId {
-        self.source
+        self.version.session_id()
+    }
+
+    /// Version at capture. Restoring even this exact checkpoint advances
+    /// the current version, so obtain a fresh stamp after a restore.
+    pub fn version(&self) -> NativeSessionVersion {
+        self.version
     }
 
     /// Committed logical position, including a pending sampled token if present.
@@ -207,10 +208,7 @@ impl Engine {
             );
             let boundary = native.capture_cuda_session_boundary(identity)?;
             return Ok(NativeSessionCheckpoint {
-                origin: self.session_fork_origin,
-                source: session,
-                epoch: logical.generation,
-                revision: logical.commit_version,
+                version: NativeSessionVersion::capture(self.session_fork_origin, session, logical),
                 tokens: logical.tokens.clone(),
                 boundary: NativeCheckpointBoundary::Cuda(std::rc::Rc::new(boundary)),
                 ngram: logical.ngram_checkpoint.clone(),
@@ -229,9 +227,9 @@ impl Engine {
         checkpoint: &NativeSessionCheckpoint,
     ) -> anyhow::Result<()> {
         self.require_native_snapshot_backend()?;
-        let target = checkpoint.source;
+        let target = checkpoint.session_id();
         anyhow::ensure!(
-            checkpoint.origin == self.session_fork_origin,
+            checkpoint.version.origin == self.session_fork_origin,
             "cannot restore Native checkpoint for session {target}: it belongs to a different engine; restore on the original engine"
         );
         let logical = self.native_sessions.get(&target).with_context(|| {
@@ -239,9 +237,9 @@ impl Engine {
         })?;
         require_healthy(target, logical)?;
         anyhow::ensure!(
-            logical.generation == checkpoint.epoch,
+            logical.generation == checkpoint.version.epoch,
             "cannot restore Native checkpoint for session {target}: reset epoch {} no longer matches {}; capture a new checkpoint after reset",
-            checkpoint.epoch,
+            checkpoint.version.epoch,
             logical.generation
         );
         let next_revision = self.next_native_commit_version(target)?;
@@ -267,7 +265,7 @@ impl Engine {
                 .expect("validated parked owner");
             let identity = crate::native_decode::NativeLogicalStateIdentity {
                 session_id: target,
-                generation: checkpoint.epoch,
+                generation: checkpoint.version.epoch,
             };
             if let Err(error) = parked.restore_cuda_session_boundary(identity, boundary) {
                 if parked.cuda_state_restore_poisoned() {
@@ -319,7 +317,7 @@ impl Engine {
             NativeCheckpointBoundary::Cuda(boundary) => {
                 let identity = crate::native_decode::NativeLogicalStateIdentity {
                     session_id: target,
-                    generation: checkpoint.epoch,
+                    generation: checkpoint.version.epoch,
                 };
                 if let Err(error) = native.restore_cuda_session_boundary(identity, boundary) {
                     if native.cuda_state_restore_poisoned() {
@@ -944,7 +942,10 @@ mod tests {
                     Err(crate::SessionForkError::StalePlan { .. })
                 ));
             }
-            assert_eq!(engine.native_sessions[&source].generation, active.epoch);
+            assert_eq!(
+                engine.native_sessions[&source].generation,
+                active.version().epoch
+            );
             assert_same_physical(&mut engine, active_boundary.snapshot())?;
             let actual = engine.native_session.as_mut().unwrap().snapshot_past()?;
             assert_eq!(

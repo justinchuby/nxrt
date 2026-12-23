@@ -4516,10 +4516,7 @@ fn gguf_companion_config_binds_raw_identity_cold_selection_original_context_and_
         raw.as_slice()
     );
     let error = original
-        .open_fixed_capacity_host_decoder(
-            std::num::NonZeroUsize::new(1).unwrap(),
-            std::num::NonZeroUsize::new(2).unwrap(),
-        )
+        .open_fixed_capacity_host_decoder(std::num::NonZeroUsize::new(1).unwrap())
         .err()
         .expect("fixed-capacity Host growth must reject admitted custom configuration");
     assert!(error.to_string().contains("custom model configuration"));
@@ -5244,4 +5241,193 @@ fn bare_gguf_mixed_kv_replays_native_and_connector_snapshots() {
         assert_eq!(session.connector_chunk(&model, 0, 2).unwrap(), payload);
         assert_eq!(next(session), expected);
     }
+}
+
+#[test]
+fn fixed_prefix_handoff_keeps_admitted_weights_and_continues_after_source_drop()
+-> anyhow::Result<()> {
+    use crate::native_decode::NativeDecodeSession;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixed.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let mut policy = config();
+    policy.gguf_import.fixed_attention = true;
+    policy.context_limit = std::num::NonZeroUsize::new(16);
+    let prepared =
+        Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+    let names = prepared
+        .inference_metadata()
+        .unwrap()
+        .decoder_io()
+        .unwrap()
+        .state_groups
+        .iter()
+        .flat_map(|group| &group.ports)
+        .map(|p| p.input.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 6);
+    let open = || prepared.open_host_staged_decoder(&[], Ok);
+    let mut source = open()?;
+    let mut target = open()?;
+    let mut oracle = open()?;
+    drop(prepared);
+    let weights = |d: &NativeDecodeSession| {
+        let session = d.inference_session();
+        session
+            .graph()
+            .initializers()
+            .iter()
+            .filter_map(|(&id, w)| {
+                let key = session.initializer_store().external_mapping_key(w)?;
+                Some((session.graph().value(id).name.clone().unwrap(), key))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let shared = weights(&source);
+    assert!(!shared.is_empty());
+    assert_eq!(shared, weights(&target));
+    let slots = |d: &NativeDecodeSession| {
+        names
+            .iter()
+            .map(|name| {
+                let bytes = d.host_state_bytes_for_test(name).unwrap();
+                assert!(!bytes.is_empty());
+                (bytes.as_ptr(), bytes.len())
+            })
+            .collect::<Vec<_>>()
+    };
+    let check_history =
+        |d: &NativeDecodeSession, reference: &NativeDecodeSession| -> anyhow::Result<()> {
+            for name in &names {
+                assert_eq!(
+                    d.host_state_bytes_for_test(name)?,
+                    reference.host_state_bytes_for_test(name)?,
+                    "{name}"
+                );
+            }
+            Ok(())
+        };
+
+    // The source must remain usable after a refused move.
+    let prompt = [0, 1, 3];
+    assert_eq!(source.decode(&prompt, 0)?, oracle.decode(&prompt, 0)?);
+    // Identical bytes and geometry do not grant access to another
+    // preparation's Host budget, even if both callers own their sessions.
+    {
+        let independent =
+            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+        let mut foreign = independent.open_host_staged_decoder(&[], Ok)?;
+        let live = slots(&source);
+        let seed = slots(&foreign);
+        let error = source.transfer_fixed_prefix_to(&mut foreign).unwrap_err();
+        assert!(
+            error.to_string().contains("Host memory authority"),
+            "{error:#}"
+        );
+        assert_eq!((source.current_len(), foreign.current_len()), (3, 0));
+        assert_eq!(slots(&source), live);
+        assert_eq!(slots(&foreign), seed);
+        check_history(&source, &oracle)?;
+    }
+    target.decode(&[5], 0)?;
+    let live = slots(&source);
+    let occupied = slots(&target);
+    assert!(
+        source
+            .transfer_fixed_prefix_to(&mut target)
+            .unwrap_err()
+            .to_string()
+            .contains("reset destination")
+    );
+    check_history(&source, &oracle)?;
+    assert_eq!(live, slots(&source));
+    assert_eq!(occupied, slots(&target));
+    assert_eq!(source.decode(&[2], 3)?, oracle.decode(&[2], 3)?);
+    target.reset()?;
+    let live = slots(&source);
+    let seed = slots(&target);
+    assert!(live.iter().zip(&seed).all(|(a, b)| a.0 != b.0));
+    source.transfer_fixed_prefix_to(&mut target)?;
+    assert_eq!(slots(&target), live);
+    assert_eq!(slots(&source), seed);
+    assert_eq!((source.current_len(), target.current_len()), (0, 4));
+    for refused in [source.decode(&[4], 4), target.decode(&[4], 0)] {
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("past length mismatch")
+        );
+    }
+    source.reset()?;
+    source.decode(&[6], 0)?;
+    drop(source);
+    check_history(&target, &oracle)?;
+    assert_eq!(weights(&target), shared);
+    for (i, token) in [4, 5, 6, 1].into_iter().enumerate() {
+        assert_eq!(
+            target.decode(&[token], 4 + i)?,
+            oracle.decode(&[token], 4 + i)?
+        );
+        check_history(&target, &oracle)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn fixed_capacity_dense_grows_without_replay() -> anyhow::Result<()> {
+    use std::num::NonZeroUsize;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("fixed.gguf");
+    std::fs::write(
+        &path,
+        oracle::Fixture::new(12, vec![2, 4, 6]).bare_container(),
+    )?;
+    let nz = |x| NonZeroUsize::new(x).unwrap();
+    for storage in [ImportedKvStorage::Float32, ImportedKvStorage::Float16] {
+        let mut policy = config();
+        policy.context_limit = Some(nz(16));
+        policy.gguf_import.kv_storage = storage;
+        let prepared =
+            Engine::prepare_model_source(&path, &policy, None, ModelLoadControl::uncancelled())?;
+        let mut grow = prepared.open_fixed_capacity_host_decoder(nz(4))?;
+        let mut full = prepared.open_fixed_capacity_host_decoder(nz(16))?;
+        let mut automatic = prepared.open_fixed_capacity_host_decoder(nz(4))?;
+        assert_eq!(grow.capacity_limit(), 16);
+        assert_eq!(full.capacity_limit(), 16);
+        drop(prepared);
+        assert_eq!(grow.pending_capacity(), None);
+        grow.prepare_growth(nz(8))?;
+        for tokens in [&[0, 1, 3][..], &[2]] {
+            let expected = full.decode(tokens)?;
+            assert_eq!(grow.decode(tokens)?, expected);
+            assert_eq!(automatic.decode(tokens)?, expected);
+        }
+        grow.grow()?;
+        assert_eq!((grow.capacity(), grow.current_len()), (8, 4));
+        grow.prepare_growth(nz(16))?;
+        let expected = full.decode(&[4, 5])?;
+        assert_eq!(grow.decode(&[4, 5])?, expected);
+        assert_eq!(
+            automatic.ensure_capacity(6)?,
+            crate::KvCapacityGrowth::Grew {
+                old_capacity: 4,
+                new_capacity: nxrt_kv::kv_capacity_bucket(6, 16),
+                valid_len: 4,
+            }
+        );
+        assert_eq!(automatic.decode(&[4, 5])?, expected);
+        grow.grow()?;
+        assert_eq!((grow.capacity(), grow.current_len()), (16, 6));
+        for tokens in [&[6][..], &[1], &[2, 3], &[5]] {
+            let expected = full.decode(tokens)?;
+            assert_eq!(grow.decode(tokens)?, expected);
+            automatic.ensure_capacity(automatic.current_len() + tokens.len())?;
+            assert_eq!(automatic.decode(tokens)?, expected);
+        }
+    }
+    Ok(())
 }

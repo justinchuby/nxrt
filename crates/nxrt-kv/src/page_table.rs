@@ -3,8 +3,9 @@
 use crate::{
     Device, KvError, SequenceId,
     fp8::{Fp8Format, decode_f32 as decode_fp8, encode_f32 as encode_fp8},
-    telemetry::KvTelemetry,
+    telemetry::{KvTelemetry, TemporaryStore},
 };
+use nxrt_memory_governor::MemoryLease;
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -53,6 +54,8 @@ pub trait KvPageStore: fmt::Debug + Send + Sync {
     /// is a GPU emulation location; callers must use `host_view` to determine
     /// addressability rather than inferring it from this value.
     fn residency(&self) -> Device;
+    /// Physical bytes held throughout the store's lifetime. Clones must
+    /// preserve this size so rollback storage can be reserved up front.
     fn allocated_bytes(&self) -> u64;
     fn reset_storage(&mut self);
     fn host_view(&self) -> Option<HostPageStoreView<'_>>;
@@ -60,6 +63,13 @@ pub trait KvPageStore: fmt::Debug + Send + Sync {
     fn device_span(&self) -> Option<DevicePageSpan>;
     /// Copy this store's complete payload into an already allocated target.
     fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError>;
+    /// Opt in only if a synchronous `copy_to` between two opted-in stores
+    /// completely overwrites an idle target without a prior reset, and any
+    /// error leaves both stores unchanged. Neither store may change size.
+    /// Host addressability alone does not guarantee this behavior.
+    fn supports_atomic_copy(&self) -> bool {
+        false
+    }
     /// Accept a complete payload from host-addressable storage.
     ///
     /// A future device store can implement this with an explicit host-to-device
@@ -125,8 +135,8 @@ pub trait KvPageStoreFactory: fmt::Debug + Send + Sync {
 
 /// Completed migration details for telemetry and future transfer accounting.
 ///
-/// Replacement allocation is already covered by a transient sibling lease
-/// before this result can be returned.
+/// A governed pool owns the installed backing's grant on return. The
+/// transferred payload may be smaller than the padded allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageMigration {
     pub from: Device,
@@ -237,6 +247,11 @@ impl KvPageStore for HostPageStore {
     fn copy_to(&self, target: &mut dyn KvPageStore) -> Result<u64, KvError> {
         target.copy_from_host(self.host_view().expect("host store"))?;
         Ok(self.allocated_bytes())
+    }
+
+    fn supports_atomic_copy(&self) -> bool {
+        // copy_from_host checks every slice length before the first write.
+        true
     }
 
     fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
@@ -535,46 +550,48 @@ fn resolve_layer_index(layer: i32, num_layers: usize) -> Result<usize, KvError> 
     Ok(resolved as usize)
 }
 
-/// KV tensor geometry (`num_kv_heads` × `head_dim`) for a single layer.
-///
-/// Different transformer layers may declare different geometry (e.g. Gemma-4
-/// E2B uses `head_dim` 256 for sliding/local layers and 512 for full/global
-/// layers). The page table stores one of these per layer so that page sizing,
-/// writes, and materialization all use the correct per-layer byte stride.
+/// One layer shares a head count and positions across K and V. Their
+/// physical row strides are independent, even within the same page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerTensorConfig {
     pub num_kv_heads: usize,
-    pub head_dim: usize,
+    pub key_width: usize,
+    pub value_width: usize,
 }
 
 impl LayerTensorConfig {
+    /// Equal-width keys and values.
     pub const fn new(num_kv_heads: usize, head_dim: usize) -> Self {
+        Self::with_widths(num_kv_heads, head_dim, head_dim)
+    }
+
+    pub const fn with_widths(num_kv_heads: usize, key_width: usize, value_width: usize) -> Self {
         Self {
             num_kv_heads,
-            head_dim,
+            key_width,
+            value_width,
         }
     }
 
-    /// Number of f32 scalars for one token of this layer's key (or value).
-    pub const fn f32_len_per_token(self) -> usize {
-        self.num_kv_heads * self.head_dim
+    pub const fn width(self, kind: KvKind) -> usize {
+        match kind {
+            KvKind::Key => self.key_width,
+            KvKind::Value => self.value_width,
+        }
+    }
+
+    pub const fn f32_len_per_token(self, kind: KvKind) -> usize {
+        self.num_kv_heads * self.width(kind)
     }
 
     pub const fn validate(self) -> bool {
-        self.num_kv_heads > 0 && self.head_dim > 0
+        self.num_kv_heads > 0 && self.key_width > 0 && self.value_width > 0
     }
 }
 
-/// Tensor geometry and scalar type for one physical page.
-///
-/// This is the *uniform* descriptor: it assumes every layer shares
-/// `num_kv_heads`/`head_dim`. Heterogeneous models are configured through
-/// [`PagedKvCache::new_with_layer_tensor_configs`](crate::PagedKvCache) /
-/// [`PageTable::new_with_layer_configs`], which carry a per-layer
-/// [`LayerTensorConfig`]. When a heterogeneous cache is built, its retained
-/// `PageTensorConfig` reports layer 0's geometry so uniform callers keep
-/// compiling; the authoritative per-layer geometry lives in
-/// [`PageTable::layer_configs`].
+/// Uniform construction shorthand. Use [`LayerTensorConfig`] for heterogeneous
+/// layers or asymmetric keys and values. The page table retains the expanded
+/// per-layer geometry for both construction paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageTensorConfig {
     pub num_layers: usize,
@@ -623,10 +640,12 @@ pub struct Page {
     pub id: PageId,
     /// Number of active references (for CoW).
     pub ref_count: u32,
-    /// How many token slots in this page are filled (0..=page_size).
+    /// Initialized physical span (0..=page_size). A sequence may see fewer
+    /// rows after a fork or rewind. Bound its reads by its own logical length.
     pub filled: usize,
     /// Last access timestamp (for LRU eviction).
     pub last_access: u64,
+    allocation_generation: u64,
     /// Physical page storage.
     store: Box<dyn KvPageStore>,
     store_layout: PageStoreLayout,
@@ -635,6 +654,7 @@ pub struct Page {
 
 #[derive(Debug, Clone, Copy)]
 struct ComponentStorage {
+    width: usize,
     dtype: KvDType,
     data_offset: usize,
     quantized_offset: usize,
@@ -663,11 +683,13 @@ impl Page {
             for (layer, geom) in layer_configs.iter().enumerate() {
                 // Per-layer geometry: heterogeneous head_dim / num_kv_heads mean
                 // each component (layer, key|value) can have a different length.
-                let component_len = geom.num_kv_heads * page_size * geom.head_dim;
                 let scale_slots = geom.num_kv_heads * page_size;
                 for kind in [KvKind::Key, KvKind::Value] {
+                    let width = geom.width(kind);
+                    let component_len = scale_slots * width;
                     let dtype = quant_config.dtype(layer, kind);
                     storage_layout.push(ComponentStorage {
+                        width,
                         dtype,
                         data_offset: data_len,
                         quantized_offset: quantized_len,
@@ -703,12 +725,20 @@ impl Page {
             ref_count: 0,
             filled: 0,
             last_access: 0,
+            allocation_generation: 0,
             store: HostPageStoreFactory
                 .create(device, store_layout)
                 .expect("host store allocation is infallible"),
             store_layout,
             storage_layout,
         }
+    }
+
+    /// Distinguish successive uses of one page id inside this page table.
+    /// This is an allocation identity, not a write counter. Reuse requires
+    /// a separate guarantee of immutable contents. On exhaustion never reuse.
+    pub fn allocation_generation(&self) -> Option<u64> {
+        (self.allocation_generation != u64::MAX).then_some(self.allocation_generation)
     }
 
     /// Declared residency of the store that owns this page's bytes.
@@ -725,23 +755,14 @@ impl Page {
         self.store.device_span()
     }
 
-    pub(crate) fn clone_physical_store(&self) -> Box<dyn KvPageStore> {
-        self.store.clone()
-    }
-
-    pub(crate) fn copy_physical_store_from(
-        &mut self,
-        source: &dyn KvPageStore,
-    ) -> Result<u64, KvError> {
-        source.copy_to(self.store.as_mut())
-    }
-
     /// Copy the complete physical payload to a candidate destination store.
     fn prepare_migration(
         &self,
         target: Device,
         factory: &dyn KvPageStoreFactory,
-    ) -> Result<(Box<dyn KvPageStore>, PageMigration), KvError> {
+        telemetry: &TelemetryHandle,
+        maximum: u64,
+    ) -> Result<PreparedMigration, KvError> {
         let from = self.residency();
         let storage_types = self.storage_type_summary();
         let migration_error = |error: KvError| KvError::StateMigrationFailed {
@@ -758,6 +779,13 @@ impl Page {
         let mut replacement = factory
             .create(target, self.store_layout)
             .map_err(migration_error)?;
+        let allocated = replacement.allocated_bytes();
+        let observed = telemetry.0.as_ref().map(|t| t.temporary_store(allocated));
+        if allocated > maximum {
+            return Err(migration_error(KvError::MigrationLeaseInvariant(
+                "target exceeds allocation_bytes, include all store padding in the factory bound",
+            )));
+        }
         if replacement.residency() != target {
             return Err(migration_error(KvError::PageStoreWrongResidency {
                 requested: target,
@@ -768,14 +796,24 @@ impl Page {
             .store
             .copy_to(replacement.as_mut())
             .map_err(migration_error)?;
-        Ok((
+        if let Some(t) = &telemetry.0 {
+            t.note_migration(bytes_copied);
+        }
+        if replacement.allocated_bytes() != allocated {
+            return Err(migration_error(KvError::MigrationLeaseInvariant(
+                "target changed size during copy, allocate the complete store in create",
+            )));
+        }
+        Ok(PreparedMigration {
             replacement,
-            PageMigration {
+            allocated,
+            observed,
+            migration: PageMigration {
                 from,
                 to: target,
                 bytes_copied,
             },
-        ))
+        })
     }
 
     fn storage_type_summary(&self) -> String {
@@ -811,7 +849,7 @@ impl Page {
         self.store.allocated_bytes()
     }
 
-    pub fn reset_storage(&mut self, _config: Option<PageTensorConfig>) {
+    pub fn reset_storage(&mut self) {
         self.filled = 0;
         self.store.reset_storage();
     }
@@ -819,12 +857,10 @@ impl Page {
     /// Read one scalar for `(component, head, token_offset, dim)`.
     ///
     /// `component` is the flat K/V component index `layer * 2 + kv`
-    /// (`0 = key`, `1 = value`). `head_dim` is this layer's head dimension, so
-    /// heterogeneous-geometry layers each address their own component slab.
+    /// (`0 = key`, `1 = value`). The component owns its row stride.
     pub fn value_at_slot(
         &self,
         page_size: usize,
-        head_dim: usize,
         component: usize,
         head: usize,
         token_offset: usize,
@@ -835,6 +871,7 @@ impl Page {
             .host_view()
             .ok_or(KvError::PageNotHostAddressable(self.id))?;
         let storage = self.storage_layout[component];
+        let head_dim = storage.width;
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim + dim;
         Ok(match storage.dtype {
@@ -866,8 +903,7 @@ impl Page {
     /// Store one token's `head_dim` values for a single `(component, head)` slot.
     ///
     /// `component` is the flat K/V component index `layer * 2 + kv` (`0 = key`,
-    /// `1 = value`). `head_dim`/`page_size` are this layer's geometry, so
-    /// heterogeneous-geometry layers write into their own component slab. For
+    /// `1 = value`). Each component owns its row stride. For
     /// quantized components this computes a per-`(head, token)` scale from
     /// *only* this token's values and writes only this token's bytes, so
     /// previously-stored tokens in the page are never dequantized or
@@ -876,18 +912,22 @@ impl Page {
     pub fn write_head_token(
         &mut self,
         page_size: usize,
-        head_dim: usize,
         component: usize,
         head: usize,
         token_offset: usize,
         values: &[f32],
     ) -> Result<(), KvError> {
-        debug_assert_eq!(values.len(), head_dim);
+        if values.len() != self.storage_layout[component].width {
+            return Err(KvError::InvalidTensorShape(
+                "supply one head row matching this KV component width",
+            ));
+        }
         let view = self
             .store
             .host_view_mut()
             .ok_or(KvError::PageNotHostAddressable(self.id))?;
         let storage = self.storage_layout[component];
+        let head_dim = storage.width;
         let head_len = page_size * head_dim;
         let within = head * head_len + token_offset * head_dim;
         match storage.dtype {
@@ -957,12 +997,12 @@ impl Page {
     pub fn head_token_f32(
         &self,
         page_size: usize,
-        head_dim: usize,
         component: usize,
         head: usize,
         token_offset: usize,
     ) -> Option<&[f32]> {
         let storage = self.storage_layout[component];
+        let head_dim = storage.width;
         if storage.dtype != KvDType::F32 {
             return None;
         }
@@ -1085,16 +1125,8 @@ pub struct PageTable {
     free_pages: HashMap<Device, Vec<PageId>>,
     /// Tokens per page.
     pub page_size: usize,
-    /// Optional tensor storage layout.
-    ///
-    /// For heterogeneous-geometry caches this reports layer 0's geometry (so
-    /// uniform callers keep working); the authoritative per-layer geometry is
-    /// [`PageTable::layer_configs`].
-    pub tensor_config: Option<PageTensorConfig>,
-    /// Authoritative per-layer KV geometry (`num_kv_heads`/`head_dim`).
-    ///
-    /// Empty when no tensor storage is configured. Length equals the layer
-    /// count and every layer may declare a different `head_dim`/`num_kv_heads`.
+    /// Per-layer head count and component widths. Empty for a page table
+    /// without tensor storage.
     pub layer_configs: Vec<LayerTensorConfig>,
     /// Per-layer key/value precision policy.
     pub quant_config: Option<KvQuantConfig>,
@@ -1106,11 +1138,10 @@ pub struct PageTable {
     next_page_id: PageId,
     /// The governor's grant covering this pool's page storage.
     ///
-    /// `None` for a bookkeeping-only table, which occupies nothing and so has
-    /// nothing to lease. Dropping the table drops the lease, which is the only
-    /// way the bytes are returned — there is deliberately no release call to
-    /// forget.
-    pool_lease: Option<nxrt_memory_governor::MemoryLease>,
+    /// Includes free slots. Migrations transfer replacement grants into the
+    /// pool and release the displaced stores. Dropping the pool returns the
+    /// remaining bytes. Ungoverned tables carry no grant.
+    pool_lease: Option<MemoryLease>,
     /// Cumulative page activity, for reporting.
     stats: PageStats,
     /// Optional lock-free mirror of this pool's aggregate state.
@@ -1132,6 +1163,42 @@ pub struct PageTable {
 #[derive(Debug, Default)]
 struct TelemetryHandle(Option<Arc<KvTelemetry>>);
 
+impl Drop for TelemetryHandle {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.end_traffic();
+        }
+    }
+}
+
+struct PreparedMigration {
+    allocated: u64,
+    replacement: Box<dyn KvPageStore>,
+    observed: Option<TemporaryStore>,
+    migration: PageMigration,
+}
+
+impl Page {
+    // Adopt the incoming grant before this infallible swap. Release the
+    // displaced grant only after dropping the old store, including on undo.
+    fn install_store(
+        &mut self,
+        store: Box<dyn KvPageStore>,
+        observed: &mut Option<TemporaryStore>,
+        pool: &mut Option<MemoryLease>,
+    ) {
+        let displaced = self.allocated_bytes();
+        if let Some(t) = observed {
+            t.replaces(displaced);
+        }
+        self.store = store;
+        if let Some(lease) = pool {
+            let returned = lease.shrink(displaced);
+            debug_assert_eq!(returned, displaced);
+        }
+    }
+}
+
 impl Clone for TelemetryHandle {
     fn clone(&self) -> Self {
         Self(None)
@@ -1148,7 +1215,6 @@ impl Clone for PageTable {
             pages: self.pages.clone(),
             free_pages: self.free_pages.clone(),
             page_size: self.page_size,
-            tensor_config: self.tensor_config,
             layer_configs: self.layer_configs.clone(),
             quant_config: self.quant_config.clone(),
             stats: self.stats,
@@ -1165,16 +1231,16 @@ impl Clone for PageTable {
     }
 }
 
-pub(crate) struct PageAllocationCheckpoint {
+struct PageAllocationCheckpoint {
     device: Device,
     reused_page: Option<Page>,
     evicted_hot: Option<(PageId, Box<dyn KvPageStore>)>,
-    free_pages: HashMap<Device, Vec<PageId>>,
+    observed_snapshot: Option<TemporaryStore>,
     stats: PageStats,
     clock: u64,
     next_page_id: PageId,
-    persistent_growth: Option<nxrt_memory_governor::MemoryLease>,
-    _transient_lease: Option<nxrt_memory_governor::MemoryLease>,
+    persistent_growth: Option<MemoryLease>,
+    snapshot_grant: Option<MemoryLease>,
 }
 
 impl PageTable {
@@ -1191,7 +1257,6 @@ impl PageTable {
         page_id: PageId,
         target: Device,
     ) -> Result<PageMigration, KvError> {
-        let factory = Arc::clone(&self.migration_factory);
         let page = self
             .pages
             .get(&page_id)
@@ -1203,39 +1268,65 @@ impl PageTable {
                 bytes_copied: 0,
             });
         }
-        let transient_bytes = factory.allocation_bytes(target, page.store_layout);
-        let _transient_lease = self.reserve_transient(transient_bytes)?;
-        let (replacement, migration) = page.prepare_migration(target, factory.as_ref())?;
-        self.pages
-            .get_mut(&page_id)
-            .expect("prepared page exists")
-            .store = replacement;
-        Ok(migration)
+        let mut grant = None;
+        let prepared = self.prepare_move(page, target, &mut grant)?;
+        self.absorb_grant(grant)?;
+        Ok(self.install_move(page_id, prepared))
     }
 
     fn migrate_residency_set(
         &mut self,
         moves: impl IntoIterator<Item = (PageId, Device)>,
     ) -> Result<(), KvError> {
+        // One grant for the complete write set. On failure candidates drop
+        // before the grant. No page changes until the whole set is funded.
+        let mut grant = None;
         let mut candidates = Vec::new();
         for (id, target) in moves {
             let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
-            let factory = self.migration_factory.as_ref();
-            let lease =
-                self.reserve_transient(factory.allocation_bytes(target, page.store_layout))?;
-            let (store, _) = page.prepare_migration(target, factory)?;
-            candidates.push((id, store, lease));
+            let prepared = self.prepare_move(page, target, &mut grant)?;
+            candidates.push((id, prepared));
         }
-        for (id, store, _lease) in candidates {
-            self.pages.get_mut(&id).expect("prepared page exists").store = store;
+        self.absorb_grant(grant)?;
+        for (id, prepared) in candidates {
+            self.install_move(id, prepared);
         }
         Ok(())
     }
 
-    fn reserve_transient(
+    fn prepare_move(
         &self,
-        bytes: u64,
-    ) -> Result<Option<nxrt_memory_governor::MemoryLease>, KvError> {
+        page: &Page,
+        target: Device,
+        grant: &mut Option<MemoryLease>,
+    ) -> Result<PreparedMigration, KvError> {
+        let factory = self.migration_factory.as_ref();
+        let maximum = factory.allocation_bytes(target, page.store_layout);
+        if let Some(lease) = grant {
+            lease.grow(maximum).map_err(KvError::MigrationPressure)?;
+        } else {
+            *grant = self.reserve_transient(maximum)?;
+        }
+        let prepared = page.prepare_migration(target, factory, &self.telemetry, maximum)?;
+        if let Some(lease) = grant {
+            lease.shrink(maximum - prepared.allocated);
+        }
+        Ok(prepared)
+    }
+
+    fn install_move(&mut self, id: PageId, mut prepared: PreparedMigration) -> PageMigration {
+        self.pages
+            .get_mut(&id)
+            .expect("prepared page exists")
+            .install_store(
+                prepared.replacement,
+                &mut prepared.observed,
+                &mut self.pool_lease,
+            );
+        prepared.migration
+    }
+
+    fn reserve_transient(&self, bytes: u64) -> Result<Option<MemoryLease>, KvError> {
         self.pool_lease
             .as_ref()
             .map(|lease| {
@@ -1246,11 +1337,90 @@ impl PageTable {
             .transpose()
     }
 
-    pub(crate) fn allocation_checkpoint(
+    /// Split a shared page. With a compatible free slot, complete the only
+    /// fallible step before taking the slot or changing its generation.
+    pub(crate) fn copy_for_write(
         &mut self,
-        source_page: PageId,
+        source: PageId,
         device: Device,
-    ) -> Result<PageAllocationCheckpoint, KvError> {
+    ) -> Result<PageId, KvError> {
+        if let Some(&target) = self.free_pages.get(&device).and_then(|ids| ids.last()) {
+            let from = self
+                .pages
+                .get(&source)
+                .ok_or(KvError::PageNotFound(source))?;
+            let to = self
+                .pages
+                .get(&target)
+                .ok_or(KvError::PageNotFound(target))?;
+            if to.ref_count != 0 || to.residency() != device {
+                return Err(KvError::MigrationLeaseInvariant(
+                    "copy-on-write destination is not idle on the requested tier, rebuild the page pool",
+                ));
+            }
+            if from.store.supports_atomic_copy() && to.store.supports_atomic_copy() {
+                self.copy_page_for_write(source, target)?;
+                let claimed = self
+                    .claim_free_page(device, |_| {})
+                    .expect("exclusive free list");
+                debug_assert_eq!(claimed, target);
+                self.record_allocation(Some(claimed));
+                return Ok(claimed);
+            }
+        }
+        // A potentially partial copy or a displaced eviction victim needs
+        // rollback storage. Growth can also evict the source, so resolve it
+        // again after allocation.
+        let (target, mut checkpoint) = self.allocate_for_copy(device)?;
+        if let Err(error) = self
+            .copy_page_for_write(source, target)
+            .and_then(|()| self.absorb_grant(checkpoint.persistent_growth.take()))
+        {
+            self.rollback_allocation(&mut checkpoint, target)?;
+            return Err(error);
+        }
+        Ok(target)
+    }
+
+    fn copy_page_for_write(&mut self, source: PageId, target: PageId) -> Result<(), KvError> {
+        if source == target {
+            return Err(KvError::MigrationLeaseInvariant(
+                "copy-on-write target aliases its source, rebuild the page pool",
+            ));
+        }
+        let [from, to] = self.pages.get_disjoint_mut([&source, &target]);
+        let from = from.ok_or(KvError::PageNotFound(source))?;
+        let to = to.ok_or(KvError::PageNotFound(target))?;
+        let copied = from.store.copy_to(to.store.as_mut())?;
+        if let Some(t) = &self.telemetry.0 {
+            t.note_cow(copied);
+        }
+        to.filled = from.filled;
+        Ok(())
+    }
+
+    // Growth always constructs a Host store in the pool layout. A migrated
+    // page may have a different physical size. Reserve before evicting.
+    fn reserve_growth(&self) -> Result<Option<MemoryLease>, KvError> {
+        let Some(lease) = &self.pool_lease else {
+            return Ok(None);
+        };
+        let bytes = Self::planned_pool_bytes(
+            self.page_size,
+            1,
+            &self.layer_configs,
+            self.quant_config.as_ref(),
+        );
+        lease
+            .reserve_sibling(bytes)
+            .map(Some)
+            .map_err(KvError::MigrationPressure)
+    }
+
+    fn allocate_for_copy(
+        &mut self,
+        device: Device,
+    ) -> Result<(PageId, PageAllocationCheckpoint), KvError> {
         let reused_page_ref = self
             .free_pages
             .get(&device)
@@ -1270,76 +1440,103 @@ impl PageTable {
         } else {
             None
         };
-        let source_snapshot_bytes = self
-            .pages
-            .get(&source_page)
-            .ok_or(KvError::PageNotFound(source_page))?
-            .allocated_bytes();
         let reused_snapshot_bytes = reused_page_ref.map_or(0, Page::allocated_bytes);
         let victim_snapshot_bytes = evicted_page.map_or(0, |(_, page)| page.allocated_bytes());
-        let replacement_bytes = if reused_page_ref.is_none() {
-            source_snapshot_bytes
+        let persistent_growth = if reused_page_ref.is_none() {
+            self.reserve_growth()?
         } else {
-            0
+            None
         };
-        let persistent_growth = self.reserve_transient(replacement_bytes)?;
-        let transient_bytes = source_snapshot_bytes
-            .saturating_add(reused_snapshot_bytes)
-            .saturating_add(victim_snapshot_bytes);
+        // Only state displaced by allocation needs rollback storage.
+        let transient_bytes = reused_snapshot_bytes.saturating_add(victim_snapshot_bytes);
         let transient_lease = self.reserve_transient(transient_bytes)?;
         let reused_page = reused_page_ref.cloned();
-        let evicted_hot =
-            evicted_page.map(|(page_id, page)| (page_id, page.clone_physical_store()));
-        Ok(PageAllocationCheckpoint {
+        let evicted_hot = evicted_page.map(|(page_id, page)| (page_id, page.store.clone()));
+        // A free destination and an eviction victim are mutually exclusive.
+        let snapshot_bytes = reused_page.as_ref().map(Page::allocated_bytes).or_else(|| {
+            evicted_hot
+                .as_ref()
+                .map(|(_, store)| store.allocated_bytes())
+        });
+        let observed_snapshot = self
+            .telemetry
+            .0
+            .as_ref()
+            .and_then(|t| snapshot_bytes.map(|bytes| t.snapshot_store(bytes)));
+        if snapshot_bytes.unwrap_or_default() != transient_bytes {
+            return Err(KvError::MigrationLeaseInvariant(
+                "rollback clone changed size, preserve allocated_bytes in clone_store",
+            ));
+        }
+        let checkpoint = PageAllocationCheckpoint {
             device,
+            observed_snapshot,
             reused_page,
             evicted_hot,
-            free_pages: self.free_pages.clone(),
             stats: self.stats,
             clock: self.clock,
             next_page_id: self.next_page_id,
             persistent_growth,
-            _transient_lease: transient_lease,
-        })
+            snapshot_grant: transient_lease,
+        };
+        let page = self
+            .allocate_counted(device, Some(&checkpoint))
+            .ok_or_else(|| KvError::OutOfMemory {
+                needed: 1,
+                available: self.free_count(device),
+            })?;
+        Ok((page, checkpoint))
     }
 
-    pub(crate) fn commit_allocation(
-        &mut self,
-        checkpoint: &mut PageAllocationCheckpoint,
-    ) -> Result<(), KvError> {
-        let Some(growth) = checkpoint.persistent_growth.take() else {
+    fn absorb_grant(&mut self, grant: Option<MemoryLease>) -> Result<(), KvError> {
+        let Some(growth) = grant else {
             return Ok(());
         };
         self.pool_lease
             .as_mut()
             .ok_or(KvError::MigrationLeaseInvariant(
-                "governed growth lost its owning pool lease",
+                "governed storage lost its owning pool lease",
             ))?
             .absorb_sibling(growth)
             .map_err(KvError::MigrationPressure)
     }
 
-    pub(crate) fn rollback_allocation(
+    fn rollback_allocation(
         &mut self,
         checkpoint: &mut PageAllocationCheckpoint,
         allocated_page: PageId,
     ) -> Result<(), KvError> {
         if let Some(page) = checkpoint.reused_page.take() {
+            if let Some(t) = &mut checkpoint.observed_snapshot {
+                t.replaces(self.pages[&allocated_page].allocated_bytes());
+            }
             self.pages.insert(allocated_page, page);
-        } else {
-            self.pages.remove(&allocated_page);
+            // Reuse popped exactly the last slot. Growth and eviction do
+            // not mutate any free list.
+            self.free_pages
+                .entry(checkpoint.device)
+                .or_default()
+                .push(allocated_page);
+        } else if let Some(page) = self.pages.remove(&allocated_page)
+            && let Some(t) = &self.telemetry.0
+        {
+            t.remove_store(page.allocated_bytes());
         }
-        self.free_pages = std::mem::take(&mut checkpoint.free_pages);
         self.stats = checkpoint.stats;
         self.clock = checkpoint.clock;
         self.next_page_id = checkpoint.next_page_id;
         if let Some((page_id, store)) = checkpoint.evicted_hot.take() {
+            self.absorb_grant(checkpoint.snapshot_grant.take())?;
             let page = self
                 .pages
                 .get_mut(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             debug_assert_eq!(store.residency(), checkpoint.device);
-            page.store = store;
+            page.install_store(
+                store,
+                &mut checkpoint.observed_snapshot,
+                &mut self.pool_lease,
+            );
         }
         self.note_ref_count_change(1, 0);
         self.publish_counters();
@@ -1381,9 +1578,8 @@ impl PageTable {
 
     /// Build a page table with **heterogeneous** per-layer KV geometry.
     ///
-    /// Each entry in `layer_configs` declares that layer's `num_kv_heads`/
-    /// `head_dim`; layers may differ (e.g. sliding layers use a smaller
-    /// `head_dim` than full/global layers). Every layer uses `dtype`.
+    /// Each layer declares a head count and two component widths.
+    /// Every component uses `dtype`.
     pub fn new_with_layer_configs(
         page_size: usize,
         num_gpu_pages: usize,
@@ -1391,14 +1587,13 @@ impl PageTable {
         layer_configs: Vec<LayerTensorConfig>,
     ) -> Self {
         let quant_config = KvQuantConfig::homogeneous(dtype, layer_configs.len());
-        Self::new_with_layer_storage(page_size, num_gpu_pages, dtype, layer_configs, quant_config)
+        Self::new_with_layer_storage(page_size, num_gpu_pages, layer_configs, quant_config)
     }
 
     /// Heterogeneous per-layer geometry with an explicit KV precision policy.
     pub fn new_with_layer_quant_config(
         page_size: usize,
         num_gpu_pages: usize,
-        dtype: KvDType,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: KvQuantConfig,
     ) -> Result<Self, KvError> {
@@ -1410,7 +1605,6 @@ impl PageTable {
         Ok(Self::new_with_layer_storage(
             page_size,
             num_gpu_pages,
-            dtype,
             layer_configs,
             quant_config,
         ))
@@ -1419,7 +1613,6 @@ impl PageTable {
     fn new_with_layer_storage(
         page_size: usize,
         num_gpu_pages: usize,
-        dtype: KvDType,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: KvQuantConfig,
     ) -> Self {
@@ -1428,24 +1621,7 @@ impl PageTable {
             layer_configs.iter().all(|geom| geom.validate()),
             "invalid per-layer tensor config"
         );
-        // Retain a representative uniform descriptor (layer 0 geometry) so
-        // uniform callers that read `tensor_config` keep working.
-        // TODO(W3): remove uniform `tensor_config` accessor after engine
-        // migrates to per-layer geometry.
-        let representative = PageTensorConfig {
-            num_layers: layer_configs.len(),
-            num_kv_heads: layer_configs[0].num_kv_heads,
-            head_dim: layer_configs[0].head_dim,
-            page_size,
-            dtype,
-        };
-        Self::build(
-            page_size,
-            num_gpu_pages,
-            Some(representative),
-            layer_configs,
-            Some(quant_config),
-        )
+        Self::build(page_size, num_gpu_pages, layer_configs, Some(quant_config))
     }
 
     fn new_with_storage(
@@ -1464,19 +1640,12 @@ impl PageTable {
         let layer_configs = tensor_config
             .map(PageTensorConfig::to_layer_configs)
             .unwrap_or_default();
-        Self::build(
-            page_size,
-            num_gpu_pages,
-            tensor_config,
-            layer_configs,
-            quant_config,
-        )
+        Self::build(page_size, num_gpu_pages, layer_configs, quant_config)
     }
 
     fn build(
         page_size: usize,
         num_gpu_pages: usize,
-        tensor_config: Option<PageTensorConfig>,
         layer_configs: Vec<LayerTensorConfig>,
         quant_config: Option<KvQuantConfig>,
     ) -> Self {
@@ -1508,7 +1677,6 @@ impl PageTable {
             pages,
             free_pages: free_map,
             page_size,
-            tensor_config,
             layer_configs,
             quant_config,
             stats: PageStats::default(),
@@ -1545,15 +1713,15 @@ impl PageTable {
             &layer_configs,
             Some(&quant_config),
         );
+        if planned > isize::MAX as u64 {
+            return Err(KvError::InvalidTensorShape(
+                "paged KV pool exceeds addressable storage, reduce its dimensions or page count",
+            ));
+        }
         let lease =
             governor.reserve(tier, planned, nxrt_memory_api::MemoryRole::KvCache, holder)?;
-        let mut table = Self::new_with_layer_storage(
-            page_size,
-            num_gpu_pages,
-            dtype,
-            layer_configs,
-            quant_config,
-        );
+        let mut table =
+            Self::new_with_layer_storage(page_size, num_gpu_pages, layer_configs, quant_config);
         // Checked in release too, not just debug. An under-plan means the pool
         // occupies more than it leased while the ledger reports success, which
         // is the one failure this contract exists to prevent -- so it must not
@@ -1624,18 +1792,17 @@ impl PageTable {
         let f32_bytes = size_of::<f32>() as u64;
         let mut per_page = 0u64;
         for (layer, geom) in layer_configs.iter().enumerate() {
-            let component_len = (geom.num_kv_heads * page_size * geom.head_dim) as u64;
-            let scale_slots = (geom.num_kv_heads * page_size) as u64;
+            let scale_slots = (geom.num_kv_heads as u64).saturating_mul(page_size as u64);
             for kind in [KvKind::Key, KvKind::Value] {
+                let component_len = scale_slots.saturating_mul(geom.width(kind) as u64);
                 per_page = per_page.saturating_add(match quant_config.dtype(layer, kind) {
                     KvDType::Fp8E4M3FnUnit => component_len,
                     KvDType::BF16 | KvDType::F16 => {
                         component_len.saturating_mul(size_of::<half::f16>() as u64)
                     }
                     KvDType::F32 => component_len.saturating_mul(f32_bytes),
-                    KvDType::Int8 => component_len.saturating_add(scale_slots * f32_bytes),
-                    KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
-                        component_len.saturating_add(scale_slots * f32_bytes)
+                    KvDType::Int8 | KvDType::Fp8E4M3Fn | KvDType::Fp8E5M2 => {
+                        component_len.saturating_add(scale_slots.saturating_mul(f32_bytes))
                     }
                 });
             }
@@ -1645,17 +1812,29 @@ impl PageTable {
 
     /// Allocate a new page on the specified device.
     pub fn allocate(&mut self, device: Device) -> Option<PageId> {
-        let allocated = self.allocate_page(device);
+        self.allocate_counted(device, None)
+    }
+
+    fn allocate_counted(
+        &mut self,
+        device: Device,
+        checkpoint: Option<&PageAllocationCheckpoint>,
+    ) -> Option<PageId> {
+        let allocated = self.allocate_page(device, checkpoint);
+        self.record_allocation(allocated);
+        allocated
+    }
+
+    fn record_allocation(&mut self, allocated: Option<PageId>) {
         match allocated {
             Some(_) => self.stats.allocations += 1,
             None => self.stats.allocation_failures += 1,
         }
         self.publish_counters();
-        allocated
     }
 
-    /// Cumulative page activity since this table was created.
-    /// Attach a lock-free telemetry mirror to this pool.
+    /// Attach a dedicated lock-free telemetry mirror to this pool. Traffic
+    /// starts at attachment. Existing allocation statistics retain their history.
     ///
     /// Seeds the mirror from the pool's current state rather than leaving it at
     /// zero, because attaching to an already-warm pool would otherwise publish
@@ -1665,7 +1844,8 @@ impl PageTable {
         telemetry.publish_counters(&self.stats);
         let (in_use, shared) = self.live_page_counts();
         telemetry.set_live_gauges(in_use, shared);
-        self.telemetry = TelemetryHandle(Some(telemetry));
+        self.telemetry = TelemetryHandle(Some(Arc::clone(&telemetry)));
+        telemetry.start_traffic(self.pool_bytes());
     }
 
     /// Count live and shared pages by walking the pool.
@@ -1769,28 +1949,48 @@ impl PageTable {
         self.publish_counters();
     }
 
-    fn allocate_page(&mut self, device: Device) -> Option<PageId> {
-        if matches!(device, Device::Gpu(_))
-            && self.free_count(device) == 0
-            && self.hot_used_count() >= self.hot_capacity
-        {
-            self.evict_lru_hot(None).ok()?;
-        }
+    fn claim_free_page(
+        &mut self,
+        device: Device,
+        initialize: impl FnOnce(&mut Page),
+    ) -> Option<PageId> {
+        let slots = self.free_pages.get_mut(&device)?;
+        let &id = slots.last()?;
+        let page = self.pages.get_mut(&id)?;
+        slots.pop();
+        page.ref_count = 1;
+        page.allocation_generation = page.allocation_generation.saturating_add(1);
+        initialize(page);
+        self.clock += 1;
+        page.last_access = self.clock;
+        self.note_ref_count_change(0, 1);
+        Some(id)
+    }
 
-        if let Some(free_list) = self.free_pages.get_mut(&device)
-            && let Some(page_id) = free_list.pop()
-        {
-            if let Some(page) = self.pages.get_mut(&page_id) {
-                page.ref_count = 1;
-                page.reset_storage(self.tensor_config);
-                self.clock += 1;
-                page.last_access = self.clock;
-            }
-            // A page off the free list had a zero count by construction.
-            self.note_ref_count_change(0, 1);
+    fn allocate_page(
+        &mut self,
+        device: Device,
+        checkpoint: Option<&PageAllocationCheckpoint>,
+    ) -> Option<PageId> {
+        if let Some(page_id) = self.claim_free_page(device, Page::reset_storage) {
             return Some(page_id);
         }
-        if matches!(device, Device::Gpu(_)) && self.hot_used_count() < self.hot_capacity {
+        if matches!(device, Device::Gpu(_)) {
+            // COW holds its grant until the copy commits. Ordinary growth
+            // can absorb immediately once migration succeeds.
+            let growth = if checkpoint.is_none() {
+                self.reserve_growth().ok()?
+            } else {
+                None
+            };
+            let hot = self.hot_used_count();
+            if hot > self.hot_capacity {
+                return None;
+            }
+            if hot == self.hot_capacity {
+                self.evict_lru_hot(None).ok()?;
+            }
+            self.absorb_grant(growth).ok()?;
             let page_id = self.next_page_id;
             self.next_page_id = self.next_page_id.saturating_add(1);
             let mut page = Page::new(
@@ -1803,6 +2003,9 @@ impl PageTable {
             page.ref_count = 1;
             self.clock += 1;
             page.last_access = self.clock;
+            if let Some(t) = &self.telemetry.0 {
+                t.add_store(page.allocated_bytes());
+            }
             self.pages.insert(page_id, page);
             self.note_ref_count_change(0, 1);
             return Some(page_id);
@@ -1818,7 +2021,7 @@ impl PageTable {
             page.ref_count = page.ref_count.saturating_sub(1);
             transition = Some((previous, page.ref_count));
             if page.ref_count == 0 {
-                page.reset_storage(self.tensor_config);
+                page.reset_storage();
                 let device = page.residency();
                 self.free_pages.entry(device).or_default().push(page_id);
                 self.stats.frees += 1;
@@ -2136,6 +2339,33 @@ mod migration_tests {
     }
 
     #[test]
+    fn observing_a_warm_pool_scopes_traffic_to_one_attachment() {
+        let (mut table, page) = mixed_table();
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes();
+        table.migrate_page(page, Device::Cpu).unwrap();
+        let observed = meter.page_traffic();
+        assert_eq!(observed.migration_pages, 1);
+        assert_eq!(observed.peak_store_bytes, bytes * 2);
+        table.clone().migrate_page(page, Device::Gpu(0)).unwrap();
+        assert_eq!(meter.page_traffic(), observed);
+        table.attach_telemetry(meter.clone());
+        table.migrate_page(page, Device::Cpu).unwrap();
+        assert_eq!(
+            meter.page_traffic(),
+            crate::KvPageTraffic {
+                store_bytes: bytes,
+                peak_store_bytes: bytes,
+                ..Default::default()
+            }
+        );
+        drop(table);
+        assert_eq!(meter.page_traffic().store_bytes, 0);
+        assert_eq!(meter.page_traffic().peak_store_bytes, bytes);
+    }
+
+    #[test]
     fn later_page_refusal_keeps_the_sequence_in_its_source_tier() {
         let (mut table, first) = mixed_table();
         table.hot_capacity = 2;
@@ -2145,6 +2375,9 @@ mod migration_tests {
             table.pages.get_mut(&id).unwrap().ref_count = 1;
             table.push_page(1, id);
         }
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes() / 2;
         let before = [first, second].map(|id| snapshot(&table.pages[&id]));
 
         table.set_migration_factory(Arc::new(FailSecondMigration::default()));
@@ -2152,6 +2385,11 @@ mod migration_tests {
         assert!(error.to_string().contains("second page refused"));
         assert_eq!(table.sequence_hot_pages(1), 2);
         assert_eq!(table.stats.hot_evictions, 0);
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.migration_pages, 1);
+        assert_eq!(traffic.migration_bytes, bytes);
+        assert_eq!(traffic.store_bytes, 2 * bytes);
+        assert_eq!(traffic.peak_store_bytes, 3 * bytes);
 
         table.set_migration_factory(Arc::new(HostPageStoreFactory));
         assert_eq!(table.evict_sequence_to_cold(1).unwrap(), 2);
@@ -2168,6 +2406,11 @@ mod migration_tests {
         table.set_migration_factory(Arc::new(HostPageStoreFactory));
         assert_eq!(table.restore_sequence_to_hot(1).unwrap(), 2);
         assert_eq!(table.get_sequence(1).unwrap(), [first, second]);
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.migration_pages, 6);
+        assert_eq!(traffic.migration_bytes, 6 * bytes);
+        assert_eq!(traffic.store_bytes, 2 * bytes);
+        assert_eq!(traffic.peak_store_bytes, 4 * bytes);
         assert_eq!(
             [first, second].map(|id| snapshot(&table.pages[&id])),
             before
@@ -2244,7 +2487,8 @@ mod migration_tests {
             self.inner.copy_to(target)
         }
 
-        fn copy_from_host(&mut self, _source: HostPageStoreView<'_>) -> Result<(), KvError> {
+        fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
+            self.inner.copy_from_host(source)?;
             Err(KvError::PageStoreCopyUnsupported {
                 from: Device::Cpu,
                 to: self.residency(),
@@ -2261,7 +2505,8 @@ mod migration_tests {
 
     impl KvPageStoreFactory for DeviceOnlyFactory {
         fn allocation_bytes(&self, _residency: Device, layout: PageStoreLayout) -> u64 {
-            layout.host_allocated_bytes()
+            // Deliberate padding distinguishes store size from payload copied.
+            layout.host_allocated_bytes() + 64
         }
 
         fn create(
@@ -2271,14 +2516,7 @@ mod migration_tests {
         ) -> Result<Box<dyn KvPageStore>, KvError> {
             Ok(Box::new(DeviceOnlyStore {
                 residency,
-                bytes: vec![
-                    0;
-                    layout.f32_len * size_of::<f32>()
-                        + layout.f16_len * size_of::<half::f16>()
-                        + layout.int8_len
-                        + layout.fp8_len
-                        + layout.scale_len * size_of::<f32>()
-                ],
+                bytes: vec![0; self.allocation_bytes(residency, layout) as usize],
             }))
         }
     }
@@ -2350,6 +2588,10 @@ mod migration_tests {
     }
 
     fn mixed_table() -> (PageTable, PageId) {
+        mixed_pool(1)
+    }
+
+    fn mixed_pool(pages: usize) -> (PageTable, PageId) {
         let quant = KvQuantConfig {
             layers: vec![
                 LayerKvDType {
@@ -2364,27 +2606,17 @@ mod migration_tests {
         };
         let mut table = PageTable::new_with_layer_quant_config(
             2,
-            1,
-            KvDType::F32,
-            vec![
-                LayerTensorConfig {
-                    num_kv_heads: 1,
-                    head_dim: 2,
-                },
-                LayerTensorConfig {
-                    num_kv_heads: 1,
-                    head_dim: 2,
-                },
-            ],
+            pages,
+            vec![LayerTensorConfig::new(1, 2), LayerTensorConfig::new(1, 2)],
             quant,
         )
         .unwrap();
         let page_id = table.allocate(Device::Gpu(0)).unwrap();
         let page = table.pages.get_mut(&page_id).unwrap();
-        page.write_head_token(2, 2, 0, 0, 0, &[1.25, -2.5]).unwrap();
-        page.write_head_token(2, 2, 1, 0, 0, &[3.0, -6.0]).unwrap();
-        page.write_head_token(2, 2, 2, 0, 0, &[0.75, -1.5]).unwrap();
-        page.write_head_token(2, 2, 3, 0, 0, &[9.5, -4.25]).unwrap();
+        page.write_head_token(2, 0, 0, 0, &[1.25, -2.5]).unwrap();
+        page.write_head_token(2, 1, 0, 0, &[3.0, -6.0]).unwrap();
+        page.write_head_token(2, 2, 0, 0, &[0.75, -1.5]).unwrap();
+        page.write_head_token(2, 3, 0, 0, &[9.5, -4.25]).unwrap();
         page.filled = 1;
         page.ref_count = 3;
         page.last_access = 77;
@@ -2402,22 +2634,95 @@ mod migration_tests {
     }
 
     #[test]
+    fn partial_target_failure_restores_the_same_free_slot_and_order() {
+        let (mut table, source) = mixed_pool(4);
+        let device = Device::Gpu(0);
+        let slots = table.free_pages[&device].clone();
+        let target = *slots.last().unwrap();
+        let page = table.pages.get_mut(&target).unwrap();
+        let generation = page.allocation_generation();
+        page.store = CopyFailureFactory
+            .create(device, page.store_layout)
+            .unwrap();
+        let clean = snapshot(page);
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        for attempt in 1..=2 {
+            assert!(matches!(
+                table.copy_for_write(source, device),
+                Err(KvError::PageStoreCopyUnsupported { .. })
+            ));
+            assert_eq!(table.free_pages[&device], slots);
+            assert_eq!(table.pages[&target].allocation_generation(), generation);
+            assert_eq!(snapshot(&table.pages[&target]), clean);
+            assert_eq!(meter.page_traffic().snapshot_pages, attempt);
+            assert_eq!(meter.page_traffic().cow_pages, 0);
+        }
+        assert_eq!(table.allocate(device), Some(target));
+    }
+
+    #[test]
+    fn atomic_split_rejects_the_last_component_before_writing_and_retries() {
+        let (mut table, source) = mixed_pool(4);
+        let device = Device::Gpu(0);
+        let slots = table.free_pages[&device].clone();
+        let target = *slots.last().unwrap();
+        let old_generation = table.pages[&target].allocation_generation();
+        let old_clock = table.clock;
+        let old_stats = table.stats();
+        let original = snapshot(&table.pages[&source]);
+        // The final scale array disagrees, while all earlier slice lengths
+        // match. A streaming validate-and-copy would already dirty the slot.
+        let layout = table.pages[&target].store_layout;
+        let mut short = layout;
+        short.scale_len -= 1;
+        table.pages.get_mut(&target).unwrap().store =
+            HostPageStoreFactory.create(device, short).unwrap();
+        let clean = snapshot(&table.pages[&target]);
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let before = meter.page_traffic();
+        assert!(matches!(
+            table.copy_for_write(source, device),
+            Err(KvError::PageStoreLayoutMismatch)
+        ));
+        assert_eq!(meter.page_traffic(), before);
+        assert_eq!(snapshot(&table.pages[&target]), clean);
+        assert_eq!(snapshot(&table.pages[&source]), original);
+        assert_eq!(table.free_pages[&device], slots);
+        assert_eq!(table.pages[&target].allocation_generation(), old_generation);
+        assert_eq!(table.clock, old_clock);
+        assert_eq!(table.stats(), old_stats);
+
+        table.pages.get_mut(&target).unwrap().store =
+            HostPageStoreFactory.create(device, layout).unwrap();
+        table.attach_telemetry(meter.clone());
+        assert_eq!(table.copy_for_write(source, device).unwrap(), target);
+        assert_eq!(snapshot(&table.pages[&target]), original);
+        assert_ne!(table.pages[&target].allocation_generation(), old_generation);
+        assert_eq!(table.pages[&target].filled, 1);
+        assert_eq!(table.free_pages[&device], slots[..slots.len() - 1]);
+        assert_eq!(meter.page_traffic().snapshot_pages, 0);
+        assert_eq!(
+            meter.page_traffic().cow_bytes,
+            layout.host_allocated_bytes()
+        );
+    }
+
+    #[test]
     fn half_page_migration_keeps_bits_and_resets_the_entire_payload() {
         let mut table = PageTable::new_with_layer_configs(
             2,
             1,
             KvDType::F16,
-            vec![LayerTensorConfig {
-                num_kv_heads: 1,
-                head_dim: 2,
-            }],
+            vec![LayerTensorConfig::new(1, 2)],
         );
         let id = table.allocate(Device::Gpu(0)).unwrap();
         table
             .pages
             .get_mut(&id)
             .unwrap()
-            .write_head_token(2, 2, 1, 0, 1, &[0.125, -2.5])
+            .write_head_token(2, 1, 0, 1, &[0.125, -2.5])
             .unwrap();
         let before = table.pages[&id].host_view().unwrap().f16_data.to_vec();
         assert_eq!(before[7].to_f32(), -2.5);
@@ -2425,7 +2730,7 @@ mod migration_tests {
         assert_eq!(moved.bytes_copied, 16);
         let page = table.pages.get_mut(&id).unwrap();
         assert_eq!(page.host_view().unwrap().f16_data, before);
-        page.reset_storage(None);
+        page.reset_storage();
         assert!(
             page.host_view()
                 .unwrap()
@@ -2499,16 +2804,28 @@ mod migration_tests {
     #[test]
     fn device_only_store_has_no_implicit_host_view_or_materialization() {
         let (mut table, page_id) = mixed_table();
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes();
         table.set_migration_factory(Arc::new(DeviceOnlyFactory));
         table.migrate_page(page_id, Device::Gpu(1)).unwrap();
+        let moved = meter.page_traffic();
+        assert_eq!(moved.migration_bytes, bytes);
+        assert_eq!(moved.store_bytes, bytes + 64);
+        assert_eq!(moved.peak_store_bytes, 2 * bytes + 64);
         let page = &table.pages[&page_id];
         assert_eq!(page.residency(), Device::Gpu(1));
         assert!(page.host_view().is_none());
         assert!(matches!(
-            page.value_at_slot(2, 2, 0, 0, 0, 0),
+            page.value_at_slot(2, 0, 0, 0, 0),
             Err(KvError::PageNotHostAddressable(id)) if id == page_id
         ));
         assert!(table.migrate_page(page_id, Device::Cpu).is_err());
+        let failed = meter.page_traffic();
+        assert_eq!(failed.peak_store_bytes, 2 * (bytes + 64));
+        assert_eq!(failed.store_bytes, table.pool_bytes());
+        assert_eq!(failed.migration_bytes, bytes);
+        assert_eq!(failed.migration_pages, 1);
     }
 }
 
@@ -2587,10 +2904,7 @@ mod pool_accounting_tests {
 
     fn geometry(num_layers: usize, kv_heads: usize, head_dim: usize) -> Vec<LayerTensorConfig> {
         (0..num_layers)
-            .map(|_| LayerTensorConfig {
-                num_kv_heads: kv_heads,
-                head_dim,
-            })
+            .map(|_| LayerTensorConfig::new(kv_heads, head_dim))
             .collect()
     }
 
@@ -2630,14 +2944,8 @@ mod pool_accounting_tests {
     #[test]
     fn planning_handles_layers_with_different_geometry() {
         let configs = vec![
-            LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 64,
-            },
-            LayerTensorConfig {
-                num_kv_heads: 8,
-                head_dim: 128,
-            },
+            LayerTensorConfig::new(2, 64),
+            LayerTensorConfig::new(8, 128),
         ];
         let quant = KvQuantConfig::homogeneous(KvDType::F32, configs.len());
         let planned = PageTable::planned_pool_bytes(16, 4, &configs, Some(&quant));
@@ -2683,12 +2991,7 @@ mod pool_lease_tests {
     const HOLDER: HolderId = HolderId::new(7);
 
     fn configs(layers: usize) -> Vec<LayerTensorConfig> {
-        (0..layers)
-            .map(|_| LayerTensorConfig {
-                num_kv_heads: 2,
-                head_dim: 32,
-            })
-            .collect()
+        (0..layers).map(|_| LayerTensorConfig::new(2, 32)).collect()
     }
 
     fn planned(pages: usize, layers: usize) -> u64 {

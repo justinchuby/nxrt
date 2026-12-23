@@ -3,6 +3,9 @@
 //! Decoder attention, short-convolution and gated-delta feedback bind the
 //! successors of graph-local state. Prefill-only decision graphs do not export
 //! that state.
+#[path = "text_hybrid_delta_decoder.rs"]
+pub mod text_hybrid_delta_decoder;
+
 use super::{
     decoder::{BuiltModel, TaskOptions},
     dense::{

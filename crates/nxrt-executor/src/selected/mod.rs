@@ -69,7 +69,6 @@ use nxrt_ep_api::{
 use smallvec::SmallVec;
 
 type OptionalTensorSpecs = Vec<Option<(DataType, Vec<usize>)>>;
-type ScopedOutputs = SmallVec<[Option<SessionOutput>; 16]>;
 
 use crate::{FastMap, FastSet, FxBuildHasher};
 #[cfg(test)]
@@ -970,8 +969,8 @@ pub use state::{ChildBuildRequest, ChildCompiler, Executor};
 mod kernel_cache;
 use build::*;
 pub use build::{
-    BuildEnvironment, DefaultHostProvider, FallbackRequest, SelectedBuildOptions,
-    ensure_execution_supported, prepare_execution,
+    BuildEnvironment, DefaultHostProvider, FallbackAuthorizer, FallbackRequest,
+    SelectedBuildOptions, bind_execution_resources, ensure_execution_supported, prepare_execution,
 };
 use capture::*;
 pub use capture::{
@@ -1005,12 +1004,15 @@ mod dispatch;
 pub mod host_strings;
 mod initializer_defaults;
 mod input_presence;
-pub use input_presence::TensorInputPlan;
+pub use input_presence::{RegionFeed, RegionInputs, TensorInputPlan};
 mod ml_maps;
 mod optional_ops;
 mod platform;
 mod prefetch;
+mod publication;
+pub use publication::RegionOutputs;
 mod run;
+pub use run::OutputPositions;
 mod sequence_ops;
 #[cfg(test)]
 use platform::auto_detect_cpu_ep;

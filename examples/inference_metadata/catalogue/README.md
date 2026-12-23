@@ -97,7 +97,10 @@ the graphs when moving the package. All variants share them.
 To generate the plan and ABC score from the model, add `--planning`
 and `--lm-positions 24576` at export. The `plan` and `abc` variants
 share a text projection that reads the rows before the music codebook
-in the original embedding. The `planned` variant takes the completed
+in the original embedding. The ABC sampler excludes IDs starting at
+`<|endoftext|>` before applying penalties and top-k. Planning retains
+control tokens so it can emit `</think>`. Re-export planning metadata
+to regenerate the policy graphs. The `planned` variant takes the completed
 chat as prompt tokens plus two int64 application tensors `prompt_ids`
 and `lyric_ids` of shape `[1, length]` for the DiT. Its output budget
 counts music frames. All three variants use `lm_tokenizer.json` for
@@ -135,18 +138,31 @@ verifies draft blocks and commits the accepted prefix of each state.
 The workflow emits `verification_counts`, two int64 values for the number
 of rounds and the total proposals including discarded suffixes.
 The runner reports `music_verification` in `timing.json` and in each
-benchmark sample. Its `acceptance` is the fraction of proposals committed.
+benchmark sample. Its `acceptance` counts committed music proposals divided
+by all proposals, excluding a terminal token from the numerator.
 Its `codes_per_round` includes the correction or bonus code and excludes
 the first code sampled during prefill. Undefined ratios are JSON null.
 
-For the ten-song reference workload, export with `--planning --steps 15
---lm-positions 24576`. Use the published `suite-v2.json` and `examples.json`
-from ACE-Music-V1-Flash. The runner checks the original digest before loading
-the model and writes a partial `results.json` after each song.
+For the ACE-Music reference workload, export with `--planning --steps 15
+--lm-positions 24576`. Use the published ten-song `suite-v2.json` or the
+[four-song suite-v3.json](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/acemusic/profile/suite-v3.json)
+with matching `examples.json`. The runner checks the prompts, seeds and order
+against the selected suite digest before loading the model. It records the
+version and digest in `results.json` and updates the file after each song.
+Reusing scores requires the same suite.
 
 ```shell
 python scripts/benchmark_ace_music.py "$MODEL" "$SUITE" "$EXAMPLES" out/ten --mapped-plugin ml_drift:metal "$DRIFT_PLUGIN"
 ```
+
+Both the benchmark and single-song runner accept `--component-plugins routes.json`
+as an alternative to `--mapped-plugin`. Use a trusted deployment file in the
+[workflow runner format](../../../crates/nxrt-engine/examples/run_workflow_package.rs).
+The benchmark records its absolute path and SHA-256 in the report. Keep it
+unchanged throughout the run. A fixed decoder profile must match every call,
+including short songs. For example, a 64-frame profile works with
+`--buffered-chunk-frames 64` when each song contains at least 64 codes.
+For unrestricted lengths use a decoder that accepts dynamic shapes.
 
 The benchmark runs sequential whole songs in one process and uses the
 reference model-selected duration by default. Use `--fixed-duration` to
@@ -156,7 +172,12 @@ complete PCM file. Per-song `wall_seconds` includes WAV writing. The overall
 wall timer also includes the spectrum checks.
 
 The summary divides total audio seconds by total generation seconds for
-`realtime` and reports the inverse as `rtf`. Stage rates use the worker's
+`realtime` and reports the inverse as `rtf`. For the
+[ACE profile](https://github.com/ACE-Music/ACE-Music-V1-Flash/blob/main/docs/PROFILE.md)
+single-request metric, `mean_rtf` gives each song equal weight and
+`single_request_realtime` is its reciprocal. Sample standard deviations for
+duration, completion time and RTF are null until two songs finish.
+Stage rates use the worker's
 active run time. The music rate is available when sampling and rendering
 are separate. Buffered results do not measure streaming first-audio latency.
 The report records external weight types, stage times, raw PCM peak and RMS,
@@ -165,13 +186,34 @@ These diagnostics cannot establish perceptual quality. The runner uses the
 package sampling algorithms and random streams, so equal seeds across
 backends need not produce identical scores or durations.
 
+For a controlled comparison, add `--scores-from out/ten` and choose a new
+output directory. The benchmark checks the completed suite, seeds, song
+order and retokenized music prompts. It reuses only the plan and ABC text.
+Each request generates fresh codes and audio. Compare runs with the same
+`timing_scope` and duration policy. Replay reports `score_to_pcm` and skips
+planning and ABC generation. A complete run reports `caption_to_pcm`.
+The DSpark summary divides accepted proposals by all proposals and generated
+music codes after prefill by all verification rounds. Stop tokens contribute
+to the round count and produce no audio.
+
+The target LM uses FP16 attention and KV state for prefill, decode and
+verification. Only the current Q/K/V rows and the attention result cross
+the precision boundary. Re-export the LM and metadata together so the
+empty seed matches the cache. The recurrent accumulator stays FP32.
+The lower precision can change a seeded song.
+
 To let the LM end a song, export with `--planning --only lm metadata`
 in an existing audio package. Pass `--until-stop --seed 42` to
 `run_ace_music_planned.py`. For DSpark,
 include `--drafter PATH` when exporting the LM and metadata, then combine
-`--dspark` and `--until-stop`. Fixed and variable lengths share the target
-graphs. Only the target can end the song, during prefill, correction or
-bonus sampling. Verification throughput excludes the terminal token.
+`--dspark` and `--until-stop`. Fixed and variable lengths share target
+graphs and a single `draft_features` transformer. Fixed-length proposals
+score only music rows. The `stop_draft_propose` head also scores terminal
+rows from the same safetensors file. With model-selected duration the
+target can end the song during prefill,
+correction or bonus sampling, or by accepting a proposed terminal.
+The verifier discards everything after the first accepted terminal.
+Verification throughput excludes the terminal token.
 The plan duration conditions the song. The `sample_until_stop` program
 scores both terminal rows alongside the music codebook and stops at the
 first end token, 600 seconds, or the remaining context limit. Only local

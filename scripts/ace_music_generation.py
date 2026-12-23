@@ -247,6 +247,10 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, s
         row = op.Range(0, op.Squeeze(rows, [0]), 1)
         positions = op.Add(index, row)
         draft = op.Sub(proposals, [first_music])
+        if until_stop:
+            # Use the same compact negative IDs as the target and draft supports.
+            for i, token in enumerate(stops):
+                draft = op.Where(op.Equal(proposals, [token]), [i - len(stops)], draft)
         # Row r reads [r, r + window) from the padded prefix plus draft.
         # This drops r old codes and includes exactly the first r proposals.
         prefix, offsets = _history(op, codes, index, REPETITION_WINDOW)
@@ -259,8 +263,6 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, s
         factors = _repetition_factors(op, recent, op.Shape(scores), offsets=offsets)
         ids, probs, _, cutoff, limit = _nucleus(op, scores, factors, block=True)
         if until_stop:
-            # Draft support is music-only. Negative target IDs carry zero
-            # proposal mass, so only a correction or bonus can terminate.
             ids = op.Sub(ids, [len(stops)])
         sources = (accept_draws, redraws) if request_draws else tuple(
             op.Constant(value=ir.tensor(stream)) for stream in streams
@@ -269,6 +271,10 @@ def write_verify_policy(out_dir, first_music, *, seed=42, request_draws=False, s
         selected = onnx_verify.sampled_prefix(
             op, draft, proposal_ids, proposal_probs, ids, _normalized(op, probs, cutoff, limit), accept, redraw
         )
+        if until_stop:
+            # An accepted terminal supersedes the remaining proposals and
+            # the bonus. Commit only the anchor and earlier music tokens.
+            selected = onnx_verify.through_first(op, selected, op.Less(selected, [0]))
         keep = op.Shape(selected)
         updated = op.ScatterElements(codes, op.Slice(positions, [0], keep, [0]), selected)
         last = op.Gather(selected, [-1])
@@ -314,20 +320,26 @@ def _draw_token(op, ids, cumulative, limit, draws, index):
     return op.Gather(ids, rank)
 
 
-def proposal_sampler(first_music, width, *, distribution=True):
+def proposal_sampler(first_music, width, *, distribution=True, stops=()):
+    if stops and width != CODE_COUNT + len(stops):
+        raise ValueError(f"Expected {len(stops)} terminal rows followed by {CODE_COUNT} music rows, got {width}")
+
     def build(op, logits, codes, index, draws):
         scores = op.Reshape(logits, [-1])
-        if width != CODE_COUNT:
+        if width != CODE_COUNT and not stops:
             scores = op.Slice(scores, [first_music], [first_music + CODE_COUNT], [0])
-        factors = _history_factors(op, codes, index, CODE_COUNT)
+        factors = _history_factors(op, codes, index, CODE_COUNT + len(stops), shift=len(stops))
         ids, probs, cumulative, cutoff, limit = _nucleus(op, scores, factors)
         selected = _draw_token(op, ids, cumulative, limit, draws, index)
-        result = (
-            op.Unsqueeze(op.Add(selected, [first_music]), [0]),
-            op.ScatterElements(codes, index, selected),
-        )
+        code = op.Sub(selected, [len(stops)]) if stops else selected
+        token = op.Add(code, [first_music])
+        if stops:
+            token = op.Where(op.Less(code, [0]), op.Gather(list(stops), op.Min(code, [-1])), token)
+        result = (op.Unsqueeze(token, [0]), op.ScatterElements(codes, index, code))
         if not distribution:
             return result
+        if stops:
+            ids = op.Sub(ids, [len(stops)])
         return (*result, ids, _normalized(op, probs, cutoff, limit))
 
     return build
@@ -367,17 +379,13 @@ def music_stops(tokenizer, first):
 
 def _until_stop(first, stops):
     """Score terminal rows too, recording a sentinel outside the local codebook."""
+    draw = proposal_sampler(first, CODE_COUNT + len(stops), distribution=False, stops=stops)
+
     def sample(op, logits, codes, index, draws):
-        width = CODE_COUNT + len(stops)
-        factors = _history_factors(op, codes, index, width, shift=len(stops))
-        ids, _, cumulative, _, limit = _nucleus(op, op.Reshape(logits, [-1]), factors)
-        selected = _draw_token(op, ids, cumulative, limit, draws, index)
-        code = op.Sub(selected, [len(stops)])
-        terminal = op.Less(code, [0])
-        token = op.Where(terminal, op.Gather(list(stops), op.Min(selected, [len(stops) - 1])), op.Add(code, [first]))
-        updated = op.ScatterElements(codes, index, code)
+        token, updated = draw(op, logits, codes, index, draws)
+        terminal = op.Less(op.Squeeze(token, [0]), [first])
         done = op.Or(terminal, op.Equal(op.Add(index, [1]), op.Shape(codes)))
-        return op.Unsqueeze(token, [0]), updated, op.Not(done), done, op.Identity([1])
+        return token, updated, op.Not(done), done, op.Identity([1])
 
     return sample
 
@@ -413,17 +421,28 @@ def _policy_graph(out_dir, name, width, build):
     return audio._component(name, policy_inputs, policy_outputs)
 
 
-def _text_sampler(width, stop, eos, *, score):
+def _text_sampler(width, stop, *, im_end, end_of_text, score):
     """Sample text rows and include the closing delimiter in emitted IDs."""
-    if width < 30 or not stop or any(i is None or not 0 <= i < width for i in [*stop, *eos]):
+    if any(i is None or not 0 <= i < width for i in (im_end, end_of_text)):
         raise ValueError("Use the LM tokenizer with valid plan, ABC and end tokens before the music rows")
+    # The score is plain text. Planning must still be able to emit </think>
+    # in the control range. Both stages share the same projection weights.
+    limit_id = end_of_text if score else width
+    if limit_id < 30 or not stop or any(i is None or not 0 <= i < limit_id for i in stop):
+        raise ValueError(
+            f"Check the LM tokenizer. The closing marker {stop} must be inside the eligible "
+            f"vocabulary [0, {limit_id}) with at least 30 rows"
+        )
+    eos = [i for i in (im_end, end_of_text) if i < limit_id]
 
     def build(op, logits, codes, index, draws):
         factors = None
+        scores = op.Reshape(logits, [-1])
         if score:
-            factors = _history_factors(op, codes, index, width, penalty=ABC_PENALTY, window=ABC_WINDOW)
+            scores = op.Slice(scores, [0], [limit_id], [0])
+            factors = _history_factors(op, codes, index, limit_id, penalty=ABC_PENALTY, window=ABC_WINDOW)
         ids, _, cumulative, _, limit = _nucleus(
-            op, op.Reshape(logits, [-1]), factors, k=30, p=0.9,
+            op, scores, factors, k=30, p=0.9,
             temperature=0.7 if score else 1.0,
         )
         selected = _draw_token(op, ids, cumulative, limit, draws, index)
@@ -468,7 +487,8 @@ def _text_workflows(out_dir, codes, tokenizer, seed):
     if not any(v.name == "logits" and v.type.tensor_type.shape.dim[-1].dim_value == width
                for v in graph.output):
         raise ValueError(f"{path} must project the first {width} tokenizer rows. Re-export --planning --only lm metadata.")
-    eos = [tokenizer.token_to_id(t) for t in ("<|im_end|>", "<|endoftext|>")]
+    im_end = tokenizer.token_to_id("<|im_end|>")
+    end_of_text = tokenizer.token_to_id("<|endoftext|>")
     for name, marker, budget in (("plan", "</think>", 1024), ("abc", "</abc>", 8192)):
         workflow = copy.deepcopy(codes)
         components = workflow["components"]
@@ -483,7 +503,7 @@ def _text_workflows(out_dir, codes, tokenizer, seed):
         policy["implementation"]["artifact"] = f"{name}_policy.onnx"
         stop = tokenizer.encode(marker, add_special_tokens=False).ids
         _policy_graph(out_dir, f"{name}_policy", width,
-                      _text_sampler(width, stop, eos, score=name == "abc"))
+                      _text_sampler(width, stop, im_end=im_end, end_of_text=end_of_text, score=name == "abc"))
 
         def prepare(op, frames):
             draws = draws_for(seed, budget)
@@ -581,6 +601,10 @@ def _until_stop_program(out_dir, workflow, codes, tokenizer):
     program = copy.deepcopy(codes)
     components = program["components"] = copy.deepcopy(workflow["components"])
     if "sample_verify_policy" in components:
+        proposal = "stop_draft_propose.onnx"
+        if not (out_dir / proposal).is_file():
+            raise ValueError(f"Missing {proposal}. Re-export --planning --drafter with --only lm metadata")
+        components["draft_propose"]["implementation"]["artifact"] = proposal
         write_verify_policy(out_dir, first, stops=stops, request_draws=True, until_stop=True)
         components["sample_verify_policy"]["implementation"]["artifact"] = "stop_verify_policy.onnx"
     else:
@@ -623,7 +647,7 @@ def _bind_state_precision(groups, stage, graph):
              onnx.TensorProto.BFLOAT16: "bfloat16"}
     for group in groups.values():
         templates = group.get("port_templates", {})
-        if group["kind"] != "recurrent" or stage not in templates:
+        if group["kind"] not in ("recurrent", "full_attention") or stage not in templates:
             continue
         bound = []
         for port in templates[stage]:
@@ -636,6 +660,11 @@ def _bind_state_precision(groups, stage, graph):
                     raise ValueError(
                         f"{stage} requires matching floating state ports {source} and {target}. "
                         "Re-export LM graphs and metadata together."
+                    )
+                if group["kind"] == "full_attention" and names[dtype] != port["contract"]["dtype"]:
+                    raise ValueError(
+                        f"{stage} cache {source} has {names[dtype]}, expected {port['contract']['dtype']} "
+                        "to match the empty seed. Re-export LM graphs and metadata together."
                     )
                 by_type.setdefault(names[dtype], []).append(layer)
             for dtype, indices in by_type.items():
@@ -691,6 +720,7 @@ def write_package(
     stream_chunk_frames=None,
     stream_denoise_hops=1,
     stream_startup_hops=0,
+    stream_reuse_first_window=False,
     stream_prevent_clipping=False,
     cache_encoders=False,
     group_denoising=False,
@@ -820,6 +850,7 @@ def write_package(
         stream_chunk_frames=stream_chunk_frames,
         stream_denoise_hops=stream_denoise_hops,
         stream_startup_hops=stream_startup_hops,
+        stream_reuse_first_window=stream_reuse_first_window,
         stream_prevent_clipping=stream_prevent_clipping,
         cache_encoders=cache_encoders,
         draft_depth=draft_depth,
@@ -977,6 +1008,7 @@ def _publish_variants(
     stream_chunk_frames=None,
     stream_denoise_hops=1,
     stream_startup_hops=0,
+    stream_reuse_first_window=False,
     stream_prevent_clipping=False,
     cache_encoders=False,
     draft_depth=None,
@@ -1082,6 +1114,7 @@ def _publish_variants(
         stream, out_dir, decoder, stream_first_frames,
         stream_chunk=stream_chunk_frames, denoise_hops=stream_denoise_hops,
         startup=stream_startup_hops, buffered_chunk=buffered_chunk_frames,
+        reuse_first=stream_reuse_first_window,
     )
     learned = set(audio.audio_models()) | {
         "lm_prelude",
@@ -1134,7 +1167,7 @@ def _publish_variants(
                 programs["sample_until_stop"] = _until_stop_program(
                     out_dir, workflow, programs["sample_codes"], text_variants[0]
                 )
-                learned.add("stop_coda")
+                learned.update(("stop_coda", "stop_draft_propose"))
             workflow.setdefault("manifest", {})["resident_programs"] = list(programs)
             planning_programs[name] = programs
             entries.append((name, workflow, entry))

@@ -291,23 +291,6 @@ impl CpuExecutionProvider {
         self
     }
 
-    /// Create a compile-only Host facade over this initialized CPU context.
-    /// Its region compiler borrows the same allocator, registry and workspace
-    /// authorities; it does not initialize an independent CPU fallback.
-    /// Explicit routed-expert policies require the native executor and decline
-    /// this facade.
-    pub fn fork_with_host_region_compiler(
-        &self,
-        compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
-    ) -> Result<Option<std::sync::Arc<Self>>> {
-        if self.expert_target.is_some() {
-            return Ok(None);
-        }
-        Ok(Some(std::sync::Arc::new(
-            self.compiler_context()?.with_host_region_compiler(compiler),
-        )))
-    }
-
     /// Prove that two initialized CPU facades allocate through the exact
     /// same context. A matching CPU device ID alone is not sufficient.
     pub fn shares_host_allocation_context(&self, other: &Self) -> bool {
@@ -756,12 +739,43 @@ impl ExecutionProvider for CpuExecutionProvider {
         self.standalone.then_some(self)
     }
 
+    /// Synchronous FP32 causal convolution over borrowed raw history.
+    fn conv_chunk_compiler(
+        &self,
+    ) -> Option<&dyn nxrt_ep_api::state_region::StateCompiler<nxrt_ir::state::ConvRegion>> {
+        self.standalone.then_some(self)
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
 
     fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
         self.compile_host_regions.then_some(self)
+    }
+
+    fn fork_with_host_region_compiler(
+        &self,
+        compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
+    ) -> Result<Option<std::sync::Arc<dyn ExecutionProvider>>> {
+        if !self.initialized || self.expert_target.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(std::sync::Arc::new(
+            self.compiler_context()?.with_host_region_compiler(compiler),
+        )))
+    }
+
+    fn try_compile_host_root(
+        &self,
+        graph: &nxrt_ir::Graph,
+        compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ep_api::HostRootBuildResult {
+        if !self.initialized || self.graph_compiler.is_some() || self.expert_target.is_some() {
+            return Ok(None);
+        }
+        self.compile_whole_host_program(graph, compiler, context)
     }
 
     fn claim_source_regions(
@@ -1524,6 +1538,15 @@ impl ExecutionProvider for CpuExecutionProvider {
                 alignment,
             )
         }
+    }
+
+    #[cfg(unix)]
+    fn host_input_granularity(&self) -> Option<usize> {
+        self.context.resources.buffer_memory()?;
+        // SAFETY: sysconf reads the Host mapping granularity without any pointers.
+        usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+            .ok()
+            .filter(|page| page.is_power_of_two())
     }
 
     fn stable_input_backing<'a>(

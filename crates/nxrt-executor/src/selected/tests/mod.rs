@@ -108,6 +108,7 @@ enum TestWorkspaceDemand {
     Runtime,
 }
 struct DeferredValidationKernel {
+    independent_region: Option<fn()>,
     workspace_demand: TestWorkspaceDemand,
     workspace_lifetime: WorkspaceLifetime,
     workspace_scale: usize,
@@ -217,6 +218,9 @@ impl Kernel for DeferredValidationKernel {
             );
         }
         self.executions.fetch_add(1, Ordering::Relaxed);
+        if let Some(run) = self.independent_region {
+            run();
+        }
         if self.host_failure_next.swap(false, Ordering::Relaxed) {
             return Err(EpError::KernelFailed(
                 "forced host kernel failure without device flags".into(),
@@ -235,6 +239,7 @@ impl Kernel for DeferredValidationKernel {
 type WorkspaceReleaseHook = Arc<dyn Fn(usize) + Send + Sync>;
 
 struct DeferredValidationEp {
+    independent_region: Option<fn()>,
     runtime_workspace_demand: bool,
     workspace_bytes: Arc<AtomicUsize>,
     workspace_registry: Option<nxrt_memory_governor::PressureRegistry>,
@@ -314,6 +319,7 @@ impl DeferredValidationEp {
             workspace_registry_calls: AtomicUsize::new(0),
             fail_workspace_registry: AtomicBool::new(false),
             workspace_release_hook: std::sync::Mutex::new(None),
+            independent_region: None,
             completion_observation_enabled: AtomicBool::new(false),
             completion_observations: AtomicUsize::new(0),
             fail_workspace_release: AtomicBool::new(false),
@@ -447,6 +453,7 @@ impl ExecutionProvider for DeferredValidationEp {
         _opset: u64,
     ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
         Ok(Box::new(DeferredValidationKernel {
+            independent_region: self.independent_region,
             workspace_demand: if self.runtime_workspace_demand {
                 TestWorkspaceDemand::Runtime
             } else {
@@ -1157,6 +1164,66 @@ fn deferred_validation_bound_fixture() -> (Executor, Arc<DeferredValidationEp>, 
     let ep = Arc::new(DeferredValidationEp::new());
     let (executor, bindings) = deferred_validation_bound_fixture_for_provider(Arc::clone(&ep));
     (executor, ep, bindings)
+}
+
+#[test]
+fn independent_region_inside_kernel_owns_validation() {
+    let mut provider = DeferredValidationEp::new();
+    provider.fail_next.store(false, Ordering::Relaxed);
+    provider.independent_region = Some(|| {
+        let (mut inner, ep, mut bindings) = deferred_validation_bound_fixture();
+        let error = inner
+            .run_region(&[], &[], &mut bindings)
+            .expect_err("an independent executor must consume its own device error");
+        assert!(
+            error
+                .to_string()
+                .contains("device validation failed (flags=0x40)"),
+            "{error}"
+        );
+        assert_eq!(ep.validation_consume_attempts.load(Ordering::Relaxed), 1);
+        assert!(ep.validation_state.lock().unwrap().active.is_none());
+    });
+    let ep = Arc::new(provider);
+    let (mut outer, _) = deferred_validation_bound_fixture_for_provider(ep.clone());
+    let input = Tensor::from_f32(&[2], &[3., 7.]).unwrap();
+    let outputs = outer
+        .run_host_inputs(&[("input", input.borrow_host().unwrap())])
+        .unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [3., 7.]);
+    assert_eq!(ep.validation_consume_attempts.load(Ordering::Relaxed), 1);
+    assert!(ep.validation_state.lock().unwrap().active.is_none());
+}
+
+#[test]
+fn scoped_region_validates_before_temporary_bindings_disappear() {
+    for host_loan in [false, true] {
+        let (mut executor, ep, mut bindings) = deferred_validation_bound_fixture();
+        let input = Tensor::from_f32(&[2], &[3., 7.]).unwrap();
+        let loans = [("input", input.borrow_host().unwrap())];
+        let mut run = || {
+            if host_loan {
+                executor.run_region(&[], &loans, &mut bindings[1..])
+            } else {
+                executor.run_region(&[], &[], &mut bindings)
+            }
+        };
+        // No later binding read exists to discover the injected failure.
+        let error = run().expect_err("the region must report its own validation failure");
+        assert!(
+            error
+                .to_string()
+                .contains("device validation failed (flags=0x40)"),
+            "{error}"
+        );
+        assert!(ep.validation_state.lock().unwrap().active.is_none());
+        assert_eq!(ep.synchronized_executions.load(Ordering::Relaxed), 1);
+        let outputs = run().expect("a new region can retry after validation retires");
+        assert!(matches!(outputs.as_slice(), [None]));
+        assert!(ep.validation_state.lock().unwrap().active.is_none());
+        assert_eq!(ep.synchronized_executions.load(Ordering::Relaxed), 2);
+        assert_eq!(ep.validation_consume_attempts.load(Ordering::Relaxed), 2);
+    }
 }
 
 #[test]

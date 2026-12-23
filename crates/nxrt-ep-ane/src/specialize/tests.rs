@@ -1,4 +1,5 @@
 use super::*;
+use nxrt_ir::TensorData;
 use nxrt_ir::{Attribute, NodeId, static_shape};
 
 fn weight<T: bytemuck::Pod>(
@@ -376,7 +377,7 @@ fn upgraded_spectrum_reads_the_converted_axis_instead_of_guessing() {
     let (id, dft) = g.nodes().iter().find(|(_, n)| n.op_type == "DFT").unwrap();
     assert!(dft.attr("axis").is_none());
     let axis = input(dft, 2).unwrap();
-    assert_eq!(ints(&g, axis).unwrap(), [-2]);
+    assert_eq!(ints(&Source::from(&g), axis).unwrap(), [-2]);
     assert_eq!(build(&g).unwrap().outputs[0].shape(), [1, 4, 3]);
     g.node_mut(id)
         .attributes_mut()
@@ -449,7 +450,7 @@ fn packed_head_slices_preserve_order_and_reject_escaping_rank_five_outputs() {
             g.add_output(y);
             let n = producer(&g, y, "Squeeze").unwrap();
             assert!(
-                matches!(Region::detect(&g,n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
+                matches!(Region::detect(&Source::from(&g),n).unwrap(),Some(Region::ProjectionSlice{index:i,..}) if i==index)
             );
         }
         let p = build(&g).unwrap();
@@ -715,7 +716,7 @@ fn unit_vector_fusion_requires_same_source_and_exact_l2_geometry() {
         g.add_output(y);
         assert_eq!(
             matches!(
-                Region::detect(&g, producer(&g, y, "Div").unwrap()).unwrap(),
+                Region::detect(&Source::from(&g), producer(&g, y, "Div").unwrap()).unwrap(),
                 Some(Region::UnitVector(_))
             ),
             valid
@@ -841,7 +842,7 @@ fn grouped_view_preserves_spatial_dimension_and_checks_affine() {
     let y = op(&mut g, "Reshape", &[norm, restore], &[1, 8, 128, 128], &[]);
     g.add_output(y);
     assert!(matches!(
-        Region::detect(&g, producer(&g, y, "Reshape").unwrap()).unwrap(),
+        Region::detect(&Source::from(&g), producer(&g, y, "Reshape").unwrap()).unwrap(),
         Some(Region::GroupView { groups: 4, .. })
     ));
     build(&g).unwrap();
@@ -918,7 +919,7 @@ fn transpose_channels_keeps_shared_views_and_checks_permutation() {
     let tr = producer(&g, t, "Transpose").unwrap();
     let view = input(tr, 0).unwrap();
     assert!(matches!(
-        Region::detect(&g, tr).unwrap(),
+        Region::detect(&Source::from(&g), tr).unwrap(),
         Some(Region::TransposeChannels(_))
     ));
     g.add_output(view);
@@ -937,7 +938,7 @@ fn projected_key_layout_matches_scalar_oracle_without_exposing_intermediates() {
     for (rows, heads, width) in [(128, 4, 16), (4096, 8, 40)] {
         let c = heads * width;
         let g = projected_keys(rows, heads, width);
-        let kernel = crate::AneExecutionProvider
+        let kernel = crate::AneExecutionProvider::default()
             .compile_fp32_with_fp16_compute(&g)
             .unwrap();
         let data = (0..rows * c)
@@ -1003,7 +1004,7 @@ fn tile_only_private_last_axis_attention() {
         if expose {
             g.add_output(p);
         }
-        let r = Region::detect(&g, producer(&g, y, "MatMul").unwrap()).unwrap();
+        let r = Region::detect(&Source::from(&g), producer(&g, y, "MatMul").unwrap()).unwrap();
         assert_eq!(
             matches!(r,Some(Region::QueryTiles{inputs,tile}) if inputs==[q,k,v] && tile<rows && rows.div_ceil(tile)<=64),
             tiled
@@ -1055,7 +1056,13 @@ fn cached_replicas_preserve_order_across_waves() {
             .map(|(inputs, outputs)| Invocation { inputs, outputs })
             .collect::<Vec<_>>();
         if spacing == 0 {
-            program.execute(&mut jobs).unwrap();
+            // The first pair shares one view. The second pair needs private
+            // surfaces and the final singleton must still use lane zero.
+            assert_eq!(program.input_surface_count(), 1);
+            program.execute(&mut jobs[..2]).unwrap();
+            assert_eq!(program.input_surface_count(), 1);
+            program.execute(&mut jobs[2..]).unwrap();
+            assert_eq!(program.input_surface_count(), slots);
         } else {
             program
                 .execute_staggered(&mut jobs, std::time::Duration::from_micros(spacing))
@@ -1100,7 +1107,7 @@ fn check_attention_tiles(heads: usize, rows: usize) {
     let p = op(&mut g, "Softmax", &[scores], &[1, heads, rows, 4096], &[]);
     let y = op(&mut g, "MatMul", &[p, v], &shapes[0], &[]);
     g.add_output(y);
-    let kernel = crate::AneExecutionProvider
+    let kernel = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
     // Two equal groups have scores x and -x. Concentrate each group's
@@ -1242,7 +1249,7 @@ fn fourier_features_preserve_phase_and_distinct_bindings() {
 
 #[test]
 fn channels_last_filter_packs_once_without_mil_transpose() {
-    let order: Vec<_> = lower::filter_indices([2, 2, 1, 3]).collect();
+    let order: Vec<_> = lower::filter_indices([2, 2, 1, 3], false).collect();
     assert_eq!(order, [0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11]);
     for dtype in [DataType::Float16, DataType::Float32] {
         let mut g = Graph::new();
@@ -1317,7 +1324,7 @@ fn channels_last_filter_matches_ane_output() {
     let y = op(&mut g, "Conv", &[x, w], &dst, &[]);
     g.set_inputs(vec![x]);
     g.set_outputs(vec![y]);
-    let kernel = crate::AneExecutionProvider
+    let kernel = crate::AneExecutionProvider::default()
         .compile_fp32_with_fp16_compute(&g)
         .unwrap();
     let mut out = vec![0f32; 448];
@@ -1380,4 +1387,1026 @@ fn unbatched_spatial_shuffle_checks_the_removed_axis() {
         g.add_output(y);
         assert_eq!(build(&g).is_ok(), axis != 1, "axis {axis}");
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Upsample {
+    Temporal,
+    Spatial,
+    Width,
+}
+use Upsample::{Spatial, Temporal, Width};
+
+fn upsample_graph(case: Upsample) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 4, 16]));
+    g.add_input(x);
+    let identity: Vec<_> = (0..16)
+        .map(|i| if i % 5 == 0 { 1f32 } else { 0. })
+        .collect();
+    let projection = weight(&mut g, f, &[4, 4, 1], &identity);
+    let h = op(
+        &mut g,
+        "Conv",
+        &[x, projection],
+        &[1, 4, 16],
+        &[("kernel_shape", Attribute::Ints(vec![1]))],
+    );
+    let taps = if case == Width { 24 } else { 4 };
+    let values: Vec<_> = (0..32 * taps)
+        .map(|i| ((i % 13) as f32 - 6.) / 8.)
+        .collect();
+    let bias = weight(&mut g, f, &[8], &[0.125f32; 8]);
+    let y = if case == Temporal {
+        let w = weight(&mut g, f, &[4, 8, 4], &values);
+        op(
+            &mut g,
+            "ConvTranspose",
+            &[h, w, bias],
+            &[1, 8, 32],
+            &[
+                ("pads", Attribute::Ints(vec![1, 1])),
+                ("strides", Attribute::Ints(vec![2])),
+                ("kernel_shape", Attribute::Ints(vec![4])),
+            ],
+        )
+    } else {
+        let shape = weight(&mut g, DataType::Int64, &[4], &[1i64, 4, 4, 4]);
+        let spatial = op(&mut g, "Reshape", &[h, shape], &[1, 4, 4, 4], &[]);
+        let (h, w, strides, pads, out) = if case == Width {
+            (3, 8, vec![1, 4], vec![1, 2, 1, 2], [1, 8, 4, 16])
+        } else {
+            (2, 2, vec![2, 2], vec![0; 4], [1, 8, 8, 8])
+        };
+        let raw = weight(&mut g, f, &[8, h, w, 4], &values);
+        let w = op(
+            &mut g,
+            "Transpose",
+            &[raw],
+            &[4, 8, h, w],
+            &[("perm", Attribute::Ints(vec![3, 0, 1, 2]))],
+        );
+        op(
+            &mut g,
+            "ConvTranspose",
+            &[spatial, w, bias],
+            &out,
+            &[
+                ("strides", Attribute::Ints(strides)),
+                ("pads", Attribute::Ints(pads)),
+            ],
+        )
+    };
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn constant_upsampling_weights_stay_in_mil() {
+    let order: Vec<_> = lower::filter_indices([2, 3, 1, 2], true).collect();
+    assert_eq!(order, [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]);
+    for case in [Temporal, Spatial, Width] {
+        let mut g = upsample_graph(case);
+        let p = plan(&g).unwrap();
+        let program = p
+            .graph
+            .program(&p.outputs, &[ane::DataType::Float16])
+            .unwrap();
+        let mil = program.mil().unwrap();
+        assert_eq!(program.feed_tensors().len(), 1);
+        if case == Width {
+            assert!(!mil.text.contains("conv_transpose("));
+            assert!(mil.text.contains("conv("));
+        } else {
+            assert!(mil.text.contains("conv_transpose("));
+            assert!(
+                !mil.text
+                    .replace("conv_transpose(", "")
+                    .contains("transpose(")
+            );
+        }
+        let weight = g.node(NodeId(0)).inputs()[1].unwrap();
+        g.add_input(weight);
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_constant_upsampling_matches_scatter() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    for case in [Temporal, Spatial, Width] {
+        let g = upsample_graph(case);
+        let kernel = crate::AneExecutionProvider::default()
+            .compile_fp32_with_fp16_compute(&g)
+            .unwrap();
+        let data: Vec<_> = (0..64).map(|i| ((i % 11) as f32 - 5.) / 8.).collect();
+        let shape = dims(&g, g.outputs()[0]).unwrap();
+        let mut out = vec![0f32; shape.iter().product()];
+        let strides = compute_contiguous_strides(&shape).unwrap();
+        let input = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[1, 4, 16],
+            &[64, 16, 1],
+            DeviceId::cpu(),
+        );
+        let output = TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[input], &mut [output]).unwrap();
+        let mut expected = vec![0.125f32; out.len()];
+        for c in 0..4 {
+            for i in 0..16 {
+                for o in 0..8 {
+                    for k in 0..if case == Width { 24 } else { 4 } {
+                        let (dst, w) = if case == Temporal {
+                            let j = i * 2 + k;
+                            if !(1..=32).contains(&j) {
+                                continue;
+                            }
+                            (o * 32 + j - 1, (c * 8 + o) * 4 + k)
+                        } else if case == Width {
+                            let y = i / 4 + k / 8;
+                            let x = i % 4 * 4 + k % 8;
+                            if !(1..=4).contains(&y) || !(2..18).contains(&x) {
+                                continue;
+                            }
+                            (o * 64 + (y - 1) * 16 + x - 2, (o * 24 + k) * 4 + c)
+                        } else {
+                            (
+                                o * 64 + ((i / 4) * 2 + k / 2) * 8 + (i % 4) * 2 + k % 2,
+                                (o * 4 + k) * 4 + c,
+                            )
+                        };
+                        expected[dst] += data[c * 16 + i] * ((w % 13) as f32 - 6.) / 8.;
+                    }
+                }
+            }
+        }
+        for (i, (x, y)) in out.iter().zip(expected).enumerate() {
+            assert_eq!(*x, y, "{case:?} at {i}");
+        }
+    }
+}
+
+#[test]
+fn wide_transpose_accumulates_ragged_channel_tiles() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 1025, 2, 2]));
+    g.add_input(x);
+    let w = weight(&mut g, f, &[1025, 2, 4, 4], &vec![0.125f32; 1025 * 32]);
+    let bias = weight(&mut g, f, &[2], &[1f32, 2.]);
+    let y = op(
+        &mut g,
+        "ConvTranspose",
+        &[x, w, bias],
+        &[1, 2, 6, 6],
+        &[("strides", Attribute::Ints(vec![2, 2]))],
+    );
+    g.add_output(y);
+    let p = plan(&g).unwrap();
+    let program = p
+        .graph
+        .program(&p.outputs, &[ane::DataType::Float16])
+        .unwrap();
+    let mil = program.mil().unwrap();
+    assert_eq!(mil.text.matches("conv_transpose(").count(), 3);
+    assert_eq!(mil.text.matches("bias =").count(), 1);
+    g.add_input(bias);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+fn spatial_pad_and_static_split_validate_attributes() {
+    for (top, count, valid) in [(1, 2, true), (-1, 2, false), (1, 3, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let f = DataType::Float32;
+        let x = g.create_value(f, static_shape([1, 4, 8, 8]));
+        g.add_input(x);
+        let pads = weight(
+            &mut g,
+            DataType::Int64,
+            &[8],
+            &[0i64, 0, top, 2, 0, 0, 3, 4],
+        );
+        let value = weight(&mut g, f, &[], &[0.25f32]);
+        let shape = [1, 4, (11 + top) as usize, 14];
+        let y = op(&mut g, "Pad", &[x, pads, value], &shape, &[]);
+        let outputs = [0, 1].map(|_| g.create_value(f, static_shape([1, 2, shape[2], 14])));
+        let mut split = Node::new(NodeId(0), "Split", vec![Some(y)], outputs.to_vec());
+        split.attributes.insert("axis".into(), Attribute::Int(1));
+        split
+            .attributes
+            .insert("num_outputs".into(), Attribute::Int(count));
+        g.insert_node(split);
+        for v in outputs {
+            g.add_output(v);
+        }
+        assert_eq!(plan(&g).is_ok(), valid);
+    }
+}
+
+#[test]
+fn half_temporal_filters_stay_constant_and_reject_unsafe_strides() {
+    for stride in [2, 4] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let f = DataType::Float16;
+        let x = g.create_value(f, static_shape([1, 2, 4]));
+        g.add_input(x);
+        let w = weight(&mut g, f, &[2, 4, 4], &[f16::ONE.to_bits(); 32]);
+        let y = g.create_value(f, static_shape([1, 4, 3 * stride + 4]));
+        let mut n = Node::new(NodeId(0), "ConvTranspose", vec![Some(x), Some(w)], vec![y]);
+        n.attributes
+            .insert("strides".into(), Attribute::Ints(vec![stride as i64]));
+        g.insert_node(n);
+        g.add_output(y);
+        for materialize in [false, true] {
+            assert_eq!(lower::plan(&g, materialize).is_ok(), stride == 2);
+        }
+    }
+}
+
+#[test]
+fn cropped_bands_match_direct_frame_scatter() {
+    for (frames, kernel, hop) in [
+        (1, 11, 4),
+        (7, 13, 5),
+        (5, 3, 6),
+        (11, 32, 8),
+        (12, 4096, 480),
+    ] {
+        let mut full = vec![0; (frames - 1) * hop + kernel];
+        for i in 0..frames {
+            for j in 0..kernel {
+                full[i * hop + j] += 1 + i * kernel + j;
+            }
+        }
+        for start in [0, 1, hop - 1, hop, kernel / 2] {
+            let rows = (full.len() - start) / hop;
+            if rows == 0 {
+                continue;
+            }
+            let mut actual = vec![0; rows * hop];
+            for band in vision::bands(frames, kernel, hop, start, rows).unwrap() {
+                let [src, col] = band.origin;
+                let [count, width] = band.size;
+                let [top, bottom, left, right] = band.padding;
+                assert_eq!((top + bottom + count, left + right + width), (rows, hop));
+                for i in 0..count {
+                    for j in 0..width {
+                        actual[(i + top) * hop + j + left] += 1 + (src + i) * kernel + col + j;
+                    }
+                }
+            }
+            assert_eq!(actual, full[start..start + rows * hop]);
+        }
+    }
+}
+
+fn cropped_wave() -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 2, 16]));
+    g.add_input(x);
+    let coeff: Vec<_> = (0..26).map(|i| ((i % 7) as f32 - 3.) / 8.).collect();
+    let w = weight(&mut g, f, &[2, 1, 13], &coeff);
+    let y = op(
+        &mut g,
+        "ConvTranspose",
+        &[x, w],
+        &[1, 1, 73],
+        &[("strides", Attribute::Ints(vec![4]))],
+    );
+    let [start, end, axis] = [6i64, 70, 2].map(|v| weight(&mut g, DataType::Int64, &[1], &[v]));
+    let crop = op(&mut g, "Slice", &[y, start, end, axis], &[1, 1, 64], &[]);
+    let bias = weight(&mut g, f, &[], &[0.125f32]);
+    let out = op(&mut g, "Add", &[crop, bias], &[1, 1, 64], &[]);
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn time_tiles_require_a_safe_consumer_and_static_crop() {
+    let mut g = cropped_wave();
+    let p = plan(&g).unwrap();
+    assert_eq!(p.outputs[0].shape(), [1, 1, 16, 4]);
+    let crop = g.node(NodeId(2)).inputs()[0].unwrap();
+    let axis = weight(&mut g, DataType::Int64, &[1], &[2i64]);
+    let invalid = op(&mut g, "ReduceSum", &[crop, axis], &[1, 1, 1], &[]);
+    g.set_outputs(vec![invalid]);
+    assert!(plan(&g).is_err());
+    let mut g = cropped_wave();
+    let start = g.node(NodeId(1)).inputs()[1].unwrap();
+    g.add_input(start);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_overlap_add_preserves_logical_output() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::DeviceId;
+    let g = cropped_wave();
+    let k = crate::AneExecutionProvider::default()
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    let data: Vec<_> = (0..32).map(|i| ((i % 9) as f32 - 4.) / 8.).collect();
+    let mut actual = [0f32; 64];
+    let input = TensorView::new(
+        DevicePtr(data.as_ptr().cast()),
+        DataType::Float32,
+        &[1, 2, 16],
+        &[32, 16, 1],
+        DeviceId::cpu(),
+    );
+    let output = TensorMut::new(
+        DevicePtrMut(actual.as_mut_ptr().cast()),
+        DataType::Float32,
+        &[1, 1, 64],
+        &[64, 64, 1],
+        DeviceId::cpu(),
+    );
+    k.execute(&[input], &mut [output]).unwrap();
+    let mut expected = [0.125f32; 73];
+    for c in 0..2 {
+        for i in 0..16 {
+            for j in 0..13 {
+                expected[i * 4 + j] += data[c * 16 + i] * (((c * 13 + j) % 7) as f32 - 3.) / 8.;
+            }
+        }
+    }
+    assert_eq!(actual, expected[6..70]);
+}
+
+fn mixed_projection(dtype: DataType, coefficient: f32) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 4, 8]));
+    g.add_input(x);
+    let scale = weight(&mut g, f, &[8], &[1f32; 8]);
+    let x = op(
+        &mut g,
+        "RMSNormalization",
+        &[x, scale],
+        &[1, 4, 8],
+        &[("epsilon", Attribute::Float(1e-6))],
+    );
+    let mut h = g.create_value(dtype, static_shape([1, 4, 8]));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![h]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(dtype.to_onnx().into()));
+    g.insert_node(cast);
+    let encode = |v| {
+        if dtype == DataType::Float16 {
+            f16::from_f32(v).to_bits()
+        } else {
+            half::bf16::from_f32(v).to_bits()
+        }
+    };
+    for (k, out, trans) in [(8, 16, false), (16, 8, true)] {
+        let mut data = vec![0u16; out * k];
+        for j in 0..out {
+            let i = (j + 1) % k;
+            data[if trans { j * k + i } else { i * out + j }] = encode(coefficient);
+        }
+        let w = weight(
+            &mut g,
+            dtype,
+            &if trans { [out, k] } else { [k, out] },
+            &data,
+        );
+        let bias = weight(&mut g, dtype, &[out], &vec![encode(0.125); out]);
+        let y = g.create_value(dtype, static_shape([1, 4, out]));
+        let mut gemm = Node::new(
+            NodeId(0),
+            "Gemm",
+            vec![Some(h), Some(w), Some(bias)],
+            vec![y],
+        );
+        gemm.attributes
+            .insert("transB".into(), Attribute::Int(trans.into()));
+        g.insert_node(gemm);
+        h = y;
+    }
+    let y = op(
+        &mut g,
+        "Cast",
+        &[h],
+        &[1, 4, 8],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(y);
+    g
+}
+
+fn causal_history(past: bool) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 8, 2]));
+    g.add_input(x);
+    let w = weight(&mut g, f, &[8, 1, 3], &[1f32, 0.5, 0.25].repeat(8));
+    let mut inputs = vec![Some(x), Some(w)];
+    if past {
+        let prev = g.create_value(f, static_shape([1, 8, 4]));
+        g.add_input(prev);
+        inputs.extend([None, Some(prev)]);
+    }
+    let y = g.create_value(f, static_shape([1, 8, 2]));
+    let state = g.create_value(f, static_shape([1, 8, 4]));
+    let mut n = Node::new(NodeId(0), "CausalConvWithState", inputs, vec![y, state]);
+    n.attributes.insert("dilation".into(), Attribute::Int(2));
+    n.attributes
+        .insert("activation".into(), Attribute::String(b"silu".to_vec()));
+    g.insert_node(n);
+    g.set_outputs(vec![y, state]);
+    g
+}
+
+#[test]
+fn mixed_projection_requires_private_finite_parameters() {
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        let mut g = mixed_projection(dtype, 1.);
+        let p = plan(&g).unwrap();
+        let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+        assert_eq!(program.feed_tensors().len(), 1);
+        let mil = program.mil().unwrap();
+        assert_eq!(mil.text.matches("linear(").count(), 2);
+        assert!(!mil.text.contains("transpose("));
+        assert!(mil.text.contains("rsqrt("));
+        let w = g.node(NodeId(2)).inputs()[1].unwrap();
+        g.add_input(w);
+        assert!(plan(&g).is_err());
+        let mut g = mixed_projection(dtype, 1.);
+        g.add_output(g.node(NodeId(3)).outputs()[0].unwrap());
+        assert!(plan(&g).is_err());
+        let error = plan(&mixed_projection(dtype, 1e10))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("finite FP16"), "{error}");
+        let mut g = mixed_projection(dtype, 1.);
+        g.node_mut(NodeId(2))
+            .attributes_mut()
+            .insert("alpha".into(), Attribute::Float(0.5));
+        assert!(plan(&g).is_err());
+    }
+    let mut g = mixed_projection(DataType::BFloat16, 1.);
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("axis".into(), Attribute::Int(1));
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+fn causal_state_checks_dilation_and_live_history() {
+    for past in [true, false] {
+        let mut g = causal_history(past);
+        let p = plan(&g).unwrap();
+        assert_eq!(p.outputs[1].shape(), [1, 8, 4]);
+        g.node_mut(NodeId(0))
+            .attributes_mut()
+            .insert("dilation".into(), Attribute::Int(1));
+        assert!(plan(&g).is_err());
+    }
+}
+
+fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    assert_eq!(data.len(), g.inputs().len());
+    let k = crate::AneExecutionProvider::default()
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    let layout = |&id| {
+        let d = dims(&g, id).unwrap();
+        let s = compute_contiguous_strides(&d).unwrap();
+        (d, s)
+    };
+    let feeds = g.inputs().iter().map(layout).collect::<Vec<_>>();
+    let dst = g.outputs().iter().map(layout).collect::<Vec<_>>();
+    let inputs = feeds
+        .iter()
+        .zip(data)
+        .map(|((d, s), x)| {
+            assert_eq!(d.iter().product::<usize>(), x.len());
+            TensorView::new(
+                DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                d,
+                s,
+                DeviceId::cpu(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut out = dst
+        .iter()
+        .map(|(d, _)| vec![0f32; d.iter().product()])
+        .collect::<Vec<_>>();
+    let mut outputs = dst
+        .iter()
+        .zip(&mut out)
+        .map(|((d, s), x)| {
+            TensorMut::new(
+                DevicePtrMut(x.as_mut_ptr().cast()),
+                DataType::Float32,
+                d,
+                s,
+                DeviceId::cpu(),
+            )
+        })
+        .collect::<Vec<_>>();
+    k.execute(&inputs, &mut outputs).unwrap();
+    out
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_projection_and_history_match_reference() {
+    let x = (0..32)
+        .map(|i| if i < 8 { 0. } else { (i as f32 - 16.) / 16. })
+        .collect::<Vec<_>>();
+    for dtype in [DataType::BFloat16, DataType::Float16] {
+        let out = run_native(mixed_projection(dtype, 1.), &[&x]);
+        for (row, actual) in x.chunks(8).zip(out[0].chunks(8)) {
+            let rms = (row.iter().map(|v| v * v).sum::<f32>() / 8. + 1e-6).sqrt();
+            for (i, &v) in actual.iter().enumerate() {
+                let expected = row[(i + 2) % 8] / rms + 0.25;
+                assert!((v - expected).abs() < 0.005, "{v} vs {expected}");
+            }
+        }
+    }
+    for past in [false, true] {
+        let previous = [0.25f32, -0.25, 0.5, -0.5].repeat(8);
+        let mut args = vec![&x[..16]];
+        if past {
+            args.push(&previous);
+        }
+        let out = run_native(causal_history(past), &args);
+        for (i, &v) in out[0].iter().enumerate() {
+            let j = i / 2 * 4 + i % 2;
+            let z = x[i] * 0.25
+                + if past {
+                    previous[j] + previous[j + 2] * 0.5
+                } else {
+                    0.
+                };
+            assert!(
+                (v - z / (1. + (-z).exp())).abs() < 0.003,
+                "{v} vs input {z}"
+            );
+            assert_eq!(out[1][j], if past { previous[j + 2] } else { 0. });
+            assert_eq!(out[1][j + 2], x[i]);
+        }
+    }
+}
+
+fn rotary_graph(adjacent: bool, packed: bool, first: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = if packed {
+        vec![1, 4, 32]
+    } else {
+        vec![1, 2, 4, 16]
+    };
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape(shape.iter().copied()));
+    g.add_input(x);
+    let positions = weight(&mut g, DataType::Int64, &[1, 4], &[first, 0, 1, -1]);
+    let [cos, sin] = [[1., 0., -1.], [0., 1., 0.]].map(|rows: [f32; 3]| {
+        let data = rows.into_iter().flat_map(|v| [v; 4]).collect::<Vec<_>>();
+        let table = weight(&mut g, f, &[3, 4], &data);
+        op(&mut g, "Gather", &[table, positions], &[1, 4, 4], &[])
+    });
+    let out = op(
+        &mut g,
+        "RotaryEmbedding",
+        &[x, cos, sin],
+        &shape,
+        &[
+            ("num_heads", Attribute::Int(if packed { 2 } else { 0 })),
+            ("rotary_embedding_dim", Attribute::Int(8)),
+            ("interleaved", Attribute::Int(adjacent.into())),
+        ],
+    );
+    g.add_output(out);
+    g
+}
+
+fn cross_attention(dtype: DataType) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 4, 64]));
+    g.add_input(x);
+    let q = g.create_value(dtype, static_shape([1, 4, 64]));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![q]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(dtype.to_onnx().into()));
+    g.insert_node(cast);
+    let encode = |v| {
+        if dtype == DataType::Float16 {
+            f16::from_f32(v).to_bits()
+        } else {
+            half::bf16::from_f32(v).to_bits()
+        }
+    };
+    let k = weight(&mut g, dtype, &[1, 8, 32], &[0u16; 256]);
+    let values = (0..256)
+        .map(|j| encode((j % 32) as f32 / 32. + (j / 32) as f32 / 8.))
+        .collect::<Vec<_>>();
+    let v = weight(&mut g, dtype, &[1, 8, 32], &values);
+    let y = g.create_value(dtype, static_shape([1, 4, 64]));
+    let mut n = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v)],
+        vec![y],
+    );
+    n.attributes.insert("q_num_heads".into(), Attribute::Int(4));
+    n.attributes
+        .insert("kv_num_heads".into(), Attribute::Int(2));
+    n.attributes.insert("softcap".into(), Attribute::Float(0.));
+    g.insert_node(n);
+    let out = op(
+        &mut g,
+        "Cast",
+        &[y],
+        &[1, 4, 64],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn static_rotary_and_grouped_attention_check_contracts() {
+    for packed in [true, false] {
+        for adjacent in [true, false] {
+            let mut g = rotary_graph(adjacent, packed, 1);
+            let p = plan(&g).unwrap();
+            let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+            assert_eq!(program.feed_tensors().len(), 1);
+            assert!(!program.mil().unwrap().text.contains("gather("));
+            g.node_mut(NodeId(2))
+                .attributes_mut()
+                .insert("rotary_embedding_dim".into(), Attribute::Int(9));
+            assert!(plan(&g).is_err());
+            assert!(plan(&rotary_graph(adjacent, packed, 3)).is_err());
+        }
+    }
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = cross_attention(dtype);
+        let p = plan(&g).unwrap();
+        assert_eq!(
+            p.graph
+                .program(&p.outputs, &[Float32])
+                .unwrap()
+                .feed_tensors()
+                .len(),
+            1
+        );
+        g.node_mut(NodeId(1))
+            .attributes_mut()
+            .insert("softcap".into(), Attribute::Float(1.));
+        assert!(plan(&g).is_err());
+        let mut g = cross_attention(dtype);
+        g.add_input(g.node(NodeId(1)).inputs()[1].unwrap());
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_rotary_and_grouped_attention_match_reference() {
+    let data = (0..128).map(|i| i as f32 / 128.).collect::<Vec<_>>();
+    for packed in [true, false] {
+        for adjacent in [true, false] {
+            let out = run_native(rotary_graph(adjacent, packed, 1), &[&data]);
+            for (i, &v) in out[0].iter().enumerate() {
+                let pos = if packed { i / 32 } else { i / 16 % 4 };
+                let lane = i % 16;
+                let expected = if lane >= 8 || pos == 1 {
+                    data[i]
+                } else if pos == 3 {
+                    -data[i]
+                } else {
+                    let step = if adjacent { 1 } else { 4 };
+                    if lane & step == 0 {
+                        -data[i + step]
+                    } else {
+                        data[i - step]
+                    }
+                };
+                assert_eq!(v, expected, "packed={packed} adjacent={adjacent} index={i}");
+            }
+        }
+    }
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let out = run_native(cross_attention(dtype), &[&[0.5; 256]]);
+        for (i, &v) in out[0].iter().enumerate() {
+            let j = (i % 64) / 32 * 16 + i % 16;
+            assert!(
+                (v - (j as f32 / 32. + 3.5 / 8.)).abs() < 0.002,
+                "index={i} got {v}"
+            );
+        }
+    }
+}
+
+fn recurrence(seq: usize, mode: &str) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let mut inputs = Vec::new();
+    for (i, shape) in [
+        vec![1, seq, 32],
+        vec![1, seq, 32],
+        vec![1, seq, 16],
+        vec![1, 2, 16, 8],
+        vec![1, seq, 2],
+        vec![1, seq, 2],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if (i == 4 && !mode.contains("gated")) || (i == 5 && !mode.contains("delta")) {
+            inputs.push(None);
+            continue;
+        }
+        let v = g.create_value(f, static_shape(shape));
+        g.add_input(v);
+        inputs.push(Some(v));
+    }
+    let y = g.create_value(f, static_shape([1, seq, 16]));
+    let state = g.create_value(f, static_shape([1, 2, 16, 8]));
+    let mut n = Node::new(NodeId(0), "LinearAttention", inputs, vec![y, state]);
+    for key in ["q_num_heads", "kv_num_heads"] {
+        n.attributes.insert(key.into(), Attribute::Int(2));
+    }
+    n.attributes.insert(
+        "update_rule".into(),
+        Attribute::String(mode.as_bytes().to_vec()),
+    );
+    g.insert_node(n);
+    g.set_outputs(vec![y, state]);
+    g
+}
+
+#[test]
+fn recurrence_checks_shapes_and_gates() {
+    for mode in ["linear", "gated", "delta", "gated_delta"] {
+        for seq in [1, 32, 65] {
+            let mut g = recurrence(seq, mode);
+            let p = plan(&g).unwrap();
+            assert_eq!(p.outputs[0].shape(), [1, seq, 16]);
+            assert_eq!(p.outputs[1].shape(), [1, 2, 16, 8]);
+            g.node_mut(NodeId(0)).attributes_mut().insert(
+                "update_rule".into(),
+                Attribute::String(if mode == "linear" {
+                    b"delta".to_vec()
+                } else {
+                    b"linear".to_vec()
+                }),
+            );
+            assert!(plan(&g).is_err());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_recurrence_matches_token_updates() {
+    for (mode, seq) in [
+        ("gated_delta", 69),
+        ("linear", 32),
+        ("gated", 33),
+        ("delta", 17),
+        ("delta", 64),
+        ("gated_delta", 1),
+    ] {
+        let g = recurrence(seq, mode);
+        let sample = |n: usize, salt: usize| {
+            (0..n)
+                .map(|i| (((i * 17 + salt * 3 + i / 7) % 37) as f32 - 18.) / 64.)
+                .collect::<Vec<_>>()
+        };
+        let q = sample(seq * 32, 1);
+        // Repeated unit keys make a power-series triangular solve overflow in FP16.
+        let k = if seq == 64 {
+            vec![0.25; seq * 32]
+        } else {
+            sample(seq * 32, 2)
+        };
+        let v = sample(seq * 16, 3);
+        let past = sample(256, 4);
+        let mut inputs = vec![&q[..], &k[..], &v[..], &past[..]];
+        let decay: Vec<_> = (0..seq * 2).map(|i| -((i % 5) as f32) / 32.).collect();
+        let beta: Vec<_> = (0..seq * 2)
+            .map(|i| {
+                if seq == 64 {
+                    1.
+                } else {
+                    (i % 7 + 1) as f32 / 8.
+                }
+            })
+            .collect();
+        if mode.contains("gated") {
+            inputs.push(&decay);
+        }
+        if mode.contains("delta") {
+            inputs.push(&beta);
+        }
+        let actual = run_native(g, &inputs);
+        let mut state = past;
+        let mut y = vec![0f32; seq * 16];
+        for t in 0..seq * 2 {
+            let s = &mut state[(t % 2) * 128..][..128];
+            if mode.contains("gated") {
+                for z in s.iter_mut() {
+                    *z *= decay[t].exp();
+                }
+            }
+            for j in 0..8 {
+                let mut u = v[t * 8 + j];
+                if mode.contains("delta") {
+                    for i in 0..16 {
+                        u -= s[i * 8 + j] * k[t * 16 + i];
+                    }
+                    u *= beta[t];
+                }
+                for i in 0..16 {
+                    s[i * 8 + j] += k[t * 16 + i] * u;
+                    y[t * 8 + j] += q[t * 16 + i] * s[i * 8 + j] * 0.25;
+                }
+            }
+        }
+        for (idx, expected) in [y, state].iter().enumerate() {
+            let max = expected
+                .iter()
+                .zip(&actual[idx])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            assert!(
+                actual[idx].iter().all(|x| x.is_finite()) && max < 0.001,
+                "{mode} {seq} output {idx} max {max}"
+            );
+        }
+    }
+}
+
+#[test]
+fn recurrence_optional_state_and_invalid_heads() {
+    let mut g = recurrence(17, "gated_delta");
+    g.replace_input(NodeId(0), 3, None);
+    g.remove_input(3);
+    g.set_outputs(vec![g.outputs()[0]]);
+    assert!(plan(&g).is_ok());
+    g.node_mut(NodeId(0))
+        .attributes_mut()
+        .insert("q_num_heads".into(), Attribute::Int(4));
+    assert!(plan(&g).is_err());
+}
+
+fn reverse_softplus(indices: &[i64]) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 4]));
+    g.add_input(x);
+    let idx = weight(&mut g, DataType::Int64, &[4], indices);
+    let y = op(
+        &mut g,
+        "Gather",
+        &[x, idx],
+        &[1, 4],
+        &[("axis", Attribute::Int(-1))],
+    );
+    let z = op(&mut g, "Softplus", &[y], &[1, 4], &[]);
+    g.set_outputs(vec![z]);
+    g
+}
+#[test]
+fn reverse_requires_full_permutation() {
+    assert!(plan(&reverse_softplus(&[3, 2, 1, 0])).is_ok());
+    assert!(plan(&reverse_softplus(&[3, 2, 1, 1])).is_err());
+}
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_reverse_softplus() {
+    let out = run_native(reverse_softplus(&[3, 2, 1, 0]), &[&[-12., 0., 2., 13.]]);
+    for (x, y) in [13f32, 2., 0., -12.].into_iter().zip(&out[0]) {
+        assert!((x.exp().ln_1p() - y).abs() < 0.003);
+    }
+}
+
+#[test]
+fn plugin_precision_requires_opt_in_and_preserves_boundary_slots() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let replaced = weight(&mut g, DataType::Int64, &[2], &[1i64, 16]);
+    let input = g.create_value(DataType::Float32, static_shape([1, 16]));
+    g.set_inputs(vec![replaced, input]);
+    let y = op(&mut g, "Sigmoid", &[input], &[1, 16], &[]);
+    g.set_outputs(vec![y]);
+    let provider = crate::AneExecutionProvider {
+        allow_fp16_compute: true,
+    };
+    for materialize in [false, true] {
+        assert!(
+            crate::AneExecutionProvider::default()
+                .partition_plan(&g, &Default::default(), materialize)
+                .is_err()
+        );
+        let (plan, dtype) = provider
+            .partition_plan(&g, &Default::default(), materialize)
+            .unwrap();
+        assert_eq!(dtype, DataType::Float32);
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.inputs.values().next().unwrap().0, 1);
+    }
+    // An overridable shape that still feeds a node cannot be frozen.
+    let z = op(&mut g, "Reshape", &[y, replaced], &[1, 16], &[]);
+    g.set_outputs(vec![z]);
+    assert!(
+        provider
+            .partition_plan(&g, &Default::default(), false)
+            .is_err()
+    );
+}
+
+#[test]
+fn borrowed_filters_keep_their_callback_lifetime_and_original_slots() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = [16, 16, 1, 1];
+    let f = DataType::Float32;
+    let w = g.create_value(f, static_shape(shape));
+    let x = g.create_value(f, static_shape([1, 16, 2, 2]));
+    g.set_initializer(
+        w,
+        WeightRef::Unresolved {
+            dtype: f,
+            dims: shape.to_vec(),
+        },
+    );
+    g.set_inputs(vec![w, x]);
+    let y = op(&mut g, "Conv", &[x, w], &[1, 16, 2, 2], &[]);
+    g.set_outputs(vec![y]);
+    assert!(plan(&g).is_err());
+    let compiled = {
+        let data = vec![0.125f32; 256];
+        let bytes = bytemuck::cast_slice(&data);
+        assert!(borrowed_plan(&g, &HashMap::from([(w, &bytes[..1023])])).is_err());
+        let weights = HashMap::from([(w, bytes)]);
+        let source = Source {
+            graph: &g,
+            weights: Some(&weights),
+        };
+        // A caller-overridable graph input remains a runtime input until
+        // the adapter certifies it as a constant on the private graph.
+        assert!(constant(&source, w, f).is_err());
+        borrowed_plan(&g, &weights).unwrap()
+    };
+    assert_eq!(compiled.inputs.len(), 1);
+    assert_eq!(compiled.inputs.values().next().unwrap().0, 1);
+    assert_eq!(compiled.outputs[0].shape(), [1, 16, 2, 2]);
+    assert_eq!(g.inputs(), [w, x]);
+    assert!(!g.is_constant_initializer(w));
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+fn static_shape_program_is_folded_only_on_the_private_partition() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let dims = [1, 16, 2, 2];
+    let x = g.create_value(DataType::Float32, static_shape(dims));
+    g.add_input(x);
+    let shape = g.create_value(DataType::Int64, static_shape([4]));
+    g.insert_node(Node::new(NodeId(0), "Shape", vec![Some(x)], vec![shape]));
+    let y = op(&mut g, "Reshape", &[x, shape], &dims, &[]);
+    let z = op(&mut g, "Sigmoid", &[y], &dims, &[]);
+    g.add_output(z);
+    let batch = nxrt_ir::Dim::Symbolic(g.intern_symbol("output_batch"));
+    g.value_mut(z).set_dim(0, batch);
+    let plan = borrowed_plan(&g, &HashMap::new()).unwrap();
+    assert_eq!(plan.outputs[0].shape(), dims);
+    assert_eq!(plan.output_shapes, [dims]);
+    assert_eq!(g.value(z).shape()[0], batch);
+    assert_eq!(g.num_nodes(), 3);
+    assert!(g.value(shape).producer().is_some());
+    assert!(g.initializer(shape).is_none());
 }

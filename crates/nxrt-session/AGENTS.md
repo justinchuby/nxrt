@@ -3,6 +3,14 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Keep fenced resident outputs private until publication. Offer optional bounded Host inspection inside the decision and recheck the ticket and destination before handing out Device handles.
+- Expose passive in-process write receipts without retaining model state or granting cancellation. Keep operation IDs, request digests and response storage outside the coordinator.
+- Plan growth across static Device profiles under the original write ticket. Bound the explicit Host bridge and new Device inputs, retain destination bindings through completion and publish only the first successful successor.
+- Validate explicit Host feedback growth against the shared spec and target ports. Copy live prefixes using the destination initializer, borrow unchanged inputs and leave the first successor private for the outer writer. Keep capacity choice and logical length policy with the caller.
+- Plan explicit, lossless handoffs of completed resident feedback. Check the exact spec, shape and physical source before changing a representation without advancing its version.
+- Select fixed Device feedback by the ticket’s actual input bank. Preserve explicit publication after a synchronous replay and keep branch overflow policy with the caller.
+- Bind invariant tensor feedback on strict Device partitions. Keep reservations separate from submitted stream loans. Fence before exposing candidates and preserve the plugin runtime's quarantine on ambiguous completion.
+- Select an entire causal convolution chain or its separate stages in provider order, share immutable decoded parameters and stage all chronological feedback at a common caller-selected cut. Leave publication and stream policy to the caller.
 - Select complete typed state regions in provider order. Check invocation provenance and synchronous completion before exposing a candidate.
 - Coordinate opt-in in-process publication of versioned state bundles across executors. Bind explicit tensor feedback to compatible sibling sessions and preserve admission guards. Keep store-specific payloads, device events and application policy with their owners.
 - Admit experimental state through the explicit guarded API. Check concrete bindings before dispatch and offer tensor decomposition to ordinary providers.

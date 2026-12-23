@@ -153,6 +153,28 @@ fn released(
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
+fn prepared_resources(
+    path: &std::ffi::OsStr,
+    cpu: &dyn ExecutionProvider,
+) -> Arc<ExecutionResources> {
+    let factory = NativeArenaFactory::load(path).unwrap();
+    let domain = cpu.resource_domain().unwrap().clone();
+    let funding = domain.funding(DeviceKey::HOST).unwrap();
+    let scopes = [
+        ResourceClass::Weights,
+        ResourceClass::SessionWorkspace,
+        ResourceClass::StepWorkspace,
+    ]
+    .into_iter()
+    .map(|class| {
+        factory
+            .prepare_scope(&funding, class, nxrt_ep_api::CapacityRange::exact(8 << 20))
+            .unwrap()
+    })
+    .collect();
+    Arc::new(ExecutionResources::new(domain, scopes).unwrap())
+}
+
 fn check(compiled: bool) {
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE")
         .expect("supply a fresh trace path for this exact test process");
@@ -180,22 +202,7 @@ fn check(compiled: bool) {
     );
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH")
         .expect("select the resource-enabled owner consumer candidate");
-    let factory = NativeArenaFactory::load(&path).unwrap();
-    let domain = cpu.resource_domain().unwrap().clone();
-    let funding = domain.funding(DeviceKey::HOST).unwrap();
-    let scopes = [
-        ResourceClass::Weights,
-        ResourceClass::SessionWorkspace,
-        ResourceClass::StepWorkspace,
-    ]
-    .into_iter()
-    .map(|class| {
-        factory
-            .prepare_scope(&funding, class, nxrt_ep_api::CapacityRange::exact(8 << 20))
-            .unwrap()
-    })
-    .collect();
-    let resources = Arc::new(ExecutionResources::new(domain, scopes).unwrap());
+    let resources = prepared_resources(&path, cpu.as_ref());
     let plugin = Arc::new(
         crate::PluginExecutionProvider::new(
             crate::plugin_interop::NativePluginSpec::host(
@@ -276,8 +283,6 @@ fn check(compiled: bool) {
     drop(final_input);
     released(&manager, &memory, final_identity);
     drop(cpu);
-    drop(funding);
-    drop(factory);
     memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
@@ -290,14 +295,19 @@ fn check(compiled: bool) {
                 .and_then(serde_json::Value::as_array)
         })
         .unwrap();
-    for mode in ["created", "reused", "scoped"] {
-        assert!(
-            events
-                .iter()
-                .any(|e| e["cat"] == "ep.input_wrap" && e["args"]["mode"] == mode),
-            "must prove actual input wrap mode {mode}"
-        );
-    }
+    let modes: Vec<_> = events
+        .iter()
+        .filter(|e| e["cat"] == "ep.input_wrap")
+        .map(|e| e["args"]["mode"].as_str().unwrap())
+        .collect();
+    // Each registered origin/layout imports on its first use. Only the
+    // three unregistered invocations may take the scoped wrap path.
+    let mut expected = ["reused"; 21];
+    expected[0] = "created";
+    expected[12] = "created";
+    expected[15..18].fill("scoped");
+    expected[18] = "created";
+    assert_eq!(modes, expected);
     let path = if compiled { "general" } else { "eager" };
     assert!(
         events
@@ -323,7 +333,7 @@ fn mlx_eager_session_registered_input_retains_original_funding_and_reads_mutatio
 }
 
 #[test]
-#[ignore = "requires NXRT_MLX_PLUGIN_PATH, forced eager, fresh trace and actual Metal"]
+#[ignore = "requires an MLX plugin with nxrt_query_host_alias_v1 for ScatterElements, forced eager, fresh trace and Metal"]
 fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     use nxrt_ir::{Attribute, TensorData, WeightRef, static_shape};
 
@@ -415,9 +425,12 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         .values()
         .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
         .expect("fixture must execute through the compiled MLX partition");
-    assert!(crate::plugin_interop::plugin_supports_host_alias(
-        partition, "data", "present", "slot", 2, 1
-    ));
+    assert!(
+        crate::plugin_interop::plugin_supports_host_alias(
+            partition, "data", "present", "slot", 2, 1
+        ),
+        "this test needs an MLX plugin certifying a single ScatterElements row via nxrt_query_host_alias_v1. Use the linear TensorScatter test for a plugin without that contract"
+    );
     assert!(!crate::plugin_interop::plugin_supports_host_alias(
         partition, "data", "present", "slot", 2, 2
     ));
@@ -442,7 +455,10 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         // SAFETY: the fixture uses owned Host tensors and synchronous MLX publication.
         unsafe {
             session.run_with_external_tensor_bindings(
-                &[("slot", slot), ("updates", updates)],
+                crate::RegionInputs::ScopedHost(&[
+                    ("slot", slot.borrow_host().unwrap()),
+                    ("updates", updates.borrow_host().unwrap()),
+                ]),
                 std::slice::from_mut(&mut binding),
             )
         }
@@ -498,7 +514,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         // A failed Metal read join quarantines the registered original owner.
         unsafe {
             session.run_with_external_tensor_bindings(
-                &[("slot", &slot), ("updates", &updates)],
+                crate::RegionInputs::Tensors(&[("slot", &slot), ("updates", &updates)]),
                 std::slice::from_mut(&mut alias),
             )
         }
@@ -515,6 +531,13 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
             3,
         );
         let failed_publication = run_registered(&mut session, &mut registered);
+        // The failed join can return before the MLX worker encodes the
+        // queued read. Observe encoding while the event still blocks it.
+        use std::time::{Duration, Instant};
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !probe.encoded() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let was_in_flight = probe.encoded() && probe.value().is_none();
         let rejected_write = registered
             .unique_host_bytes_mut()
@@ -525,7 +548,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         probe.open();
         assert!(
             was_in_flight,
-            "probe must block a real GPU read of the alias"
+            "probe must block a real GPU read of the alias. Compute returned {failed_publication:?}"
         );
         assert!(
             failed_publication
@@ -534,31 +557,200 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
                 .contains("injected completion join failure")
         );
         for error in [rejected_write, rejected_read, rejected_retry] {
-            assert!(error.unwrap().to_string().contains("quarantined"));
+            let error = error.unwrap();
+            assert!(error.to_string().contains("quarantined"), "{error}");
         }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while probe.value().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(probe.value(), Some(expected[0]));
     }
     drop(session);
     let events: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
-    // This scoped alias has no registered backing. Successful runs must
-    // isolate its input before evaluation, even though publication is a delta.
-    let protected_input_copies: Vec<_> = events
+    // No past array is imported, cloned, or submitted to MLX for the three
+    // write-only loans. The independent result must still run the full graph.
+    let writes: Vec<_> = events
         .iter()
-        .filter(|e| e["name"] == "mlx.host_alias_copy_in" && e["args"]["input"] == "data")
+        .filter(|e| e["name"] == "mlx.write_only_scatter")
         .map(|e| e["args"]["bytes"].as_u64().unwrap())
         .collect();
-    assert_eq!(protected_input_copies, [256, 256]);
+    assert_eq!(writes, [32, 32, 32]);
+    assert!(!events.iter().any(|e| e["name"] == "mlx.host_alias_copy_in"));
+    assert_eq!(events.iter().filter(|e| e["cat"] == "ep.path").count(), 1);
     let copies: Vec<_> = events
         .iter()
-        .filter(|e| e["name"] == "mlx.output_copy" && e["args"]["output"] == "present")
-        .map(|e| {
-            (
-                e["args"]["delta"].as_bool().unwrap(),
-                e["args"]["bytes"].as_u64().unwrap(),
-            )
-        })
+        .filter(|e| e["name"] == "mlx.copyout_bytes")
+        .map(|e| (e["args"]["delta"].as_u64(), e["args"]["full"].as_u64()))
         .collect();
-    assert_eq!(copies, [(true, 32), (true, 32), (false, 256), (true, 32)]);
+    assert_eq!(
+        copies,
+        [
+            (Some(32), None),
+            (Some(32), None),
+            (None, Some(256)),
+            (Some(32), None)
+        ]
+    );
+}
+
+#[test]
+#[ignore = "requires Native MLX plugin on Metal"]
+fn mlx_scatter_positions_require_the_exact_compiled_writer() {
+    use nxrt_ir::{Attribute, TensorData, WeightRef, static_shape};
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let shape = [1, 2, 5, 3];
+    let rows = [1, 2, 2, 3];
+    // Each negative control has identical data ports but a different
+    // index expression or reduction. Neither may borrow the write proof.
+    for (gather, eligible) in [(true, true), (true, false), (false, true), (false, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let data = graph.create_named_value("history", DataType::Float32, static_shape(shape));
+        let patch = graph.create_named_value("patch", DataType::Float32, static_shape(rows));
+        let slot = graph.create_named_value("positions", DataType::Int64, static_shape([1, 2]));
+        let out = graph.create_named_value("next", DataType::Float32, static_shape(shape));
+        graph.set_inputs(vec![data, patch, slot]);
+        graph.add_output(out);
+        let literal = |g: &mut Graph, shape: Vec<usize>, values: &[i64]| {
+            let v = g.create_value(DataType::Int64, static_shape(shape.iter().copied()));
+            g.set_initializer(
+                v,
+                WeightRef::Inline(Arc::new(TensorData::from_raw(
+                    DataType::Int64,
+                    shape,
+                    values.iter().flat_map(|x| x.to_le_bytes()).collect(),
+                ))),
+            );
+            v
+        };
+        let mut scatter = if gather {
+            let index = literal(&mut graph, vec![], &[i64::from(!eligible)]);
+            let start = graph.create_value(DataType::Int64, static_shape([1]));
+            let mut node = Node::new(
+                NodeId(0),
+                "Gather",
+                vec![Some(slot), Some(index)],
+                vec![start],
+            );
+            node.attributes.insert("axis".into(), Attribute::Int(1));
+            graph.insert_node(node);
+            Node::new(
+                NodeId(1),
+                "TensorScatter",
+                vec![Some(data), Some(patch), Some(start)],
+                vec![out],
+            )
+        } else {
+            let axes = literal(&mut graph, vec![2], &[1, 3]);
+            let target = literal(&mut graph, vec![4], &[1, 2, 2, 3]);
+            let lifted = graph.create_value(DataType::Int64, static_shape([1, 1, 2, 1]));
+            let expanded = graph.create_value(DataType::Int64, static_shape(rows));
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Unsqueeze",
+                vec![Some(slot), Some(axes)],
+                vec![lifted],
+            ));
+            graph.insert_node(Node::new(
+                NodeId(1),
+                "Expand",
+                vec![Some(lifted), Some(target)],
+                vec![expanded],
+            ));
+            let mut node = Node::new(
+                NodeId(2),
+                "ScatterElements",
+                vec![Some(data), Some(expanded), Some(patch)],
+                vec![out],
+            );
+            if !eligible {
+                node.attributes
+                    .insert("reduction".into(), Attribute::String("add".into()));
+            }
+            node
+        };
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        graph.insert_node(scatter);
+        let mut reference = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+        let plugin = crate::PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path.clone().into(),
+                None,
+                "mlx_rows",
+                "metal",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::Exclusive,
+            )
+            .unwrap(),
+            Arc::new(CpuExecutionProvider::new().unwrap()),
+        )
+        .unwrap();
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(Arc::new(plugin))
+            .build()
+            .unwrap();
+        let region = session
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| crate::plugin_interop::plugin_shape_graph(n).is_some())
+            .unwrap();
+        assert_eq!(
+            crate::plugin_interop::plugin_supports_host_alias(
+                region,
+                "history",
+                "next",
+                "positions",
+                2,
+                2
+            ),
+            eligible,
+            "gather={gather}"
+        );
+        if !eligible {
+            continue;
+        }
+        let mut state = Tensor::from_f32(&shape, &[9.; 30]).unwrap();
+        let patch =
+            Tensor::from_f32(&rows, &std::array::from_fn::<_, 12, _>(|i| i as f32)).unwrap();
+        let mut run = |state: &mut Tensor, indices: &[i64]| {
+            let slots = Tensor::from_i64(&[1, 2], indices).unwrap();
+            let mut alias = crate::ExternalTensorBinding::alias_host("history", "next", state);
+            // SAFETY: checked the compiled declaration above. Inputs are
+            // disjoint and the only writable store is exclusively borrowed.
+            unsafe {
+                session.run_with_external_tensor_bindings(
+                    crate::RegionInputs::Tensors(&[("positions", &slots), ("patch", &patch)]),
+                    std::slice::from_mut(&mut alias),
+                )
+            }
+        };
+        if !gather {
+            let error = run(&mut state, &[1, 3]).unwrap_err();
+            assert!(
+                error.to_string().contains("contiguous positions"),
+                "{error}"
+            );
+        }
+        assert!(run(&mut state, &[4, 5]).is_err());
+        assert_eq!(state.to_vec_f32(), [9.; 30]);
+        for start in [3, 0] {
+            let indices = [start, start + 1];
+            let slots = Tensor::from_i64(&[1, 2], &indices).unwrap();
+            let expected = reference
+                .run(&[
+                    ("history", &state),
+                    ("positions", &slots),
+                    ("patch", &patch),
+                ])
+                .unwrap();
+            assert!(run(&mut state, &indices).unwrap().0[0].is_none());
+            assert_eq!(state.as_bytes(), expected[0].as_bytes());
+        }
+    }
 }
 
 #[test]
@@ -610,6 +802,27 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         .execution_provider(plugin)
         .build()
         .unwrap();
+    let partition = session
+        .graph()
+        .nodes()
+        .values()
+        .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
+        .unwrap();
+    for (data, out, axis, rows, expected) in [
+        ("data", "present", 2, 2, true),
+        ("updates", "present", 2, 2, false),
+        ("data", "other", 2, 2, false),
+        ("data", "present", 1, 2, false),
+        ("data", "present", 2, 1, false),
+        ("data", "present", 2, 0, false),
+    ] {
+        assert_eq!(
+            crate::plugin_interop::plugin_supports_host_alias(
+                partition, data, out, "start", axis, rows
+            ),
+            expected
+        );
+    }
     let shape = [1, 2, 8, 4];
     let mut expected: Vec<f32> = (0..64).map(|v| v as f32).collect();
     let mut state = Tensor::from_f32(&shape, &expected).unwrap();
@@ -621,12 +834,17 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         // synchronous execution, and TensorScatter permits an aliased output.
         unsafe {
             session.run_with_external_tensor_bindings(
-                &[("updates", &updates), ("start", &start)],
+                crate::RegionInputs::ScopedHost(&[
+                    ("updates", updates.borrow_host().unwrap()),
+                    ("start", start.borrow_host().unwrap()),
+                ]),
                 std::slice::from_mut(&mut binding),
             )
         }
     };
-    assert!(run(&mut session, &mut state, 7).is_err());
+    for start in [7, i64::MIN, i64::MAX, -1] {
+        assert!(run(&mut session, &mut state, start).is_err());
+    }
     assert_eq!(
         state.as_bytes(),
         Tensor::from_f32(&shape, &expected).unwrap().as_bytes()
@@ -644,10 +862,15 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
     let output_copies: Vec<_> = events
         .iter()
-        .filter(|e| e["name"] == "mlx.output_copy" && e["args"]["output"] == "present")
-        .map(|e| (e["args"]["delta"].as_bool(), e["args"]["bytes"].as_u64()))
+        .filter(|e| e["name"] == "mlx.copyout_bytes")
+        .map(|e| e["args"]["delta"].as_u64())
         .collect();
-    assert_eq!(output_copies, [(Some(true), Some(64))]);
+    assert_eq!(output_copies, [Some(64)]);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["name"] == "mlx.write_only_scatter" && e["args"]["bytes"] == 64)
+    );
 }
 
 /// Explicit feature-built fixture API. Ordinary production plugins omit these
@@ -1060,3 +1283,430 @@ completion_gate_test!(
     5,
     false
 );
+
+struct MixedFixture {
+    session: crate::InferenceSession,
+    shape: [usize; 1],
+    memory: CpuBufferMemory,
+    manager: ProcessMemoryManager,
+    books: Arc<LedgerGovernor>,
+}
+
+fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
+    use nxrt_ir::{Attribute, static_shape};
+    let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        64 << 20,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books.clone()).unwrap();
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default()
+                .with_buffer_memory(memory.clone())
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let resources = scoped.then(|| prepared_resources(&path, cpu.as_ref()));
+    let plugin = Arc::new(
+        crate::PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path.into(),
+                None,
+                "mlx",
+                "mlx",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            cpu,
+        )
+        .unwrap(),
+    );
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    // The CPU cast produces a full Host page. MLX claims Mul and Neg.
+    let shape = [usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap() / 4];
+    let x = g.create_named_value("x", DataType::Float8E4M3FN, static_shape(shape));
+    let f = g.create_named_value("f", DataType::Float32, static_shape(shape));
+    let square = g.create_named_value("square", DataType::Float32, static_shape(shape));
+    let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
+    g.add_input(x);
+    let factor = if with_factor {
+        let z = g.create_named_value("z", DataType::Float32, static_shape(shape));
+        g.add_input(z);
+        z
+    } else {
+        f
+    };
+    g.add_output(y);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![f]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+    );
+    g.insert_node(cast);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(f), Some(factor)],
+        vec![square],
+    ));
+    g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(square)], vec![y]));
+    let mut builder = crate::InferenceSession::builder()
+        .model_graph(g, Arc::new(WeightStore::new()))
+        .execution_provider(plugin);
+    if let Some(resources) = &resources {
+        builder = builder.execution_resources(resources.clone());
+    }
+    let session = builder.build().unwrap();
+    let report = session.heterogeneous_placement_report().unwrap();
+    assert!(
+        report.contains("2 partition(s)")
+            && report.contains("borrowing shared Host boundaries")
+            && report.contains("2 node(s) on mlx")
+            && report.contains("1 node(s) on cpu_ep"),
+        "{report}"
+    );
+    if let Some(resources) = &resources {
+        assert_eq!(session.exec.native_regions().count(), 2);
+        for region in session.exec.native_regions() {
+            assert!(Arc::ptr_eq(
+                region.execution_resources().unwrap(),
+                resources
+            ));
+        }
+    }
+    MixedFixture {
+        session,
+        shape,
+        memory,
+        manager,
+        books,
+    }
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
+fn mlx_mixed_session_imports_warmed_cpu_boundary() {
+    check_mixed_imports(false);
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
+fn mlx_scoped_mixed_session_imports_warmed_cpu_boundary() {
+    check_mixed_imports(true);
+}
+
+fn check_mixed_imports(scoped: bool) {
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    let MixedFixture {
+        mut session,
+        shape,
+        memory,
+        manager,
+        books,
+    } = mixed_fixture(true, scoped);
+    // z is a direct graph input of the second region. Its registered owner
+    // must survive routing alongside f, the warmed CPU-produced boundary.
+    let cpu = CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default()
+            .with_buffer_memory(memory.clone())
+            .unwrap(),
+    )
+    .unwrap();
+    let factor = HostTensorAllocator::new(Arc::new(cpu))
+        .unwrap()
+        .prepare_retained_host_cache(
+            Tensor::from_f32(&shape, &vec![5.; shape[0]]).unwrap(),
+            shape[0] * 4,
+        )
+        .unwrap();
+    assert!(factor.retained_host_owner().is_some());
+    for (i, (byte, expected)) in [(0x38, -5.0f32), (0x40, -10.), (0x44, -15.)]
+        .into_iter()
+        .enumerate()
+    {
+        if i != 0 {
+            session.warmup(&[]).unwrap();
+        }
+        let x = Tensor::from_raw(
+            DataType::Float8E4M3FN,
+            shape.to_vec(),
+            &vec![byte; shape[0]],
+        )
+        .unwrap();
+        let y = session
+            .execution_lane()
+            .run_scoped_host_inputs(&[
+                ("z", factor.borrow_host().unwrap()),
+                ("x", x.borrow_host().unwrap()),
+            ])
+            .unwrap();
+        assert_eq!(y[0].to_vec_f32(), vec![expected; shape[0]]);
+    }
+    drop(factor);
+    drop(session);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let modes = |port: u64| {
+        events
+            .iter()
+            .filter(|e| e["cat"] == "ep.input_wrap" && e["args"]["input"] == port)
+            .map(|e| e["args"]["mode"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(modes(0), ["scoped", "created", "reused"]);
+    assert_eq!(modes(1), ["created", "reused", "reused"]);
+    assert!(events.iter().any(|e| e["cat"] == "ep.path"
+        && e["args"]["path"] == "general"
+        && e["args"]["cache"] == "HIT"));
+}
+
+#[test]
+#[ignore = "requires the completion-test-probe plugin in a fresh process and actual Metal"]
+fn mlx_mixed_failed_join_blocks_cpu_overwrite() {
+    use std::{
+        sync::mpsc,
+        time::{Duration, Instant},
+    };
+    let path = std::path::PathBuf::from(std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap());
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (go_tx, go_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let MixedFixture {
+            mut session, shape, ..
+        } = mixed_fixture(false, false);
+        session.warmup(&[]).unwrap();
+        let mut run = |byte| {
+            let x = Tensor::from_raw(
+                DataType::Float8E4M3FN,
+                shape.to_vec(),
+                &vec![byte; shape[0]],
+            )
+            .unwrap();
+            session.run_host_inputs(&[("x", x.borrow_host().unwrap())])
+        };
+        run(0x38).unwrap();
+        ready_tx.send(()).unwrap();
+        go_rx.recv().unwrap();
+        let failure = run(0x40).expect_err("injected join failure");
+        let retry = run(0x44).expect_err("CPU must not overwrite a pending MLX read");
+        done_tx
+            .send((failure.to_string(), retry.to_string()))
+            .unwrap();
+    });
+    ready_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let probe = CompletionProbe::install(&path, 3);
+    go_tx.send(()).unwrap();
+    let done = done_rx.recv_timeout(Duration::from_secs(10));
+    let encoded = probe.encoded();
+    probe.open();
+    worker.join().unwrap();
+    let (failure, retry) = done.expect("failed join must quarantine without waiting for the gate");
+    assert!(encoded);
+    assert!(failure.contains("join failure"), "{failure}");
+    assert!(retry.contains("unresolved device work"), "{retry}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe.value().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // The second Cast wrote 2. A premature third producer would have written 3.
+    assert_eq!(probe.value(), Some(2.));
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH and actual Metal"]
+fn mlx_mixed_tensor_scatter_reuses_bound_state() {
+    use nxrt_ir::{Attribute, static_shape};
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    for rows in [1, 2] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let shape = [1, 2, 8, 4];
+        let patch = [1, 2, rows, 4];
+        let data = graph.create_named_value("data", DataType::Float32, static_shape(shape));
+        let raw = graph.create_named_value("raw", DataType::Float8E4M3FN, static_shape(patch));
+        let updates = graph.create_named_value("updates", DataType::Float32, static_shape(patch));
+        let start = graph.create_named_value("start", DataType::Int64, static_shape([1]));
+        let present = graph.create_named_value("present", DataType::Float32, static_shape(shape));
+        graph.set_inputs(vec![data, raw, start]);
+        graph.set_outputs(vec![present, raw]);
+        // The prefix is CPU-only. MLX consumes both its result and a
+        // caller-owned state tensor through the same region invocation.
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(raw)], vec![updates]);
+        cast.attributes.insert(
+            "to".into(),
+            Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+        );
+        graph.insert_node(cast);
+        let mut scatter = Node::new(
+            NodeId(1),
+            "TensorScatter",
+            vec![Some(data), Some(updates), Some(start)],
+            vec![present],
+        );
+        scatter.attributes.insert("axis".into(), Attribute::Int(2));
+        graph.insert_node(scatter);
+
+        let mut reference = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), Arc::new(WeightStore::new()))
+            .execution_provider(Arc::new(CpuExecutionProvider::new().unwrap()))
+            .build()
+            .unwrap();
+        let plugin = Arc::new(
+            crate::PluginExecutionProvider::new(
+                crate::plugin_interop::NativePluginSpec::host(
+                    std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap().into(),
+                    None,
+                    "mlx",
+                    "mlx",
+                    Default::default(),
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+                )
+                .unwrap(),
+                Arc::new(
+                    CpuExecutionProvider::initialized_with_resources(CpuMemoryResources::default())
+                        .unwrap(),
+                ),
+            )
+            .unwrap(),
+        );
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, Arc::new(WeightStore::new()))
+            .execution_provider(plugin)
+            .build()
+            .unwrap();
+        let report = session
+            .heterogeneous_placement_report()
+            .expect("expected CPU and MLX");
+        assert!(
+            report.contains("1 node(s) on mlx") && report.contains("1 node(s) on cpu_ep"),
+            "{report}"
+        );
+        let writer = session
+            .host_alias_writer("data", "present", "start")
+            .unwrap();
+        let query = |n| {
+            crate::plugin_interop::plugin_supports_host_alias(
+                writer, "data", "present", "start", 2, n,
+            )
+        };
+        assert!(query(rows as u32));
+        assert!(!query(3 - rows as u32));
+        assert!(
+            session
+                .host_alias_writer("data", "present", "raw")
+                .is_none()
+        );
+        assert!(
+            session
+                .host_alias_writer("raw", "present", "start")
+                .is_none()
+        );
+        let original: Vec<_> = (0..64).map(|i| 100. + i as f32).collect();
+        let mut expected = original.clone();
+        let mut state = Tensor::from_f32(&shape, &original).unwrap();
+        let address = state.as_bytes().as_ptr();
+        let mut lane = session.execution_lane();
+        let mut run = |state: &mut Tensor, offset: i64, byte: u8| -> crate::Result<()> {
+            let raw = Tensor::from_raw(
+                DataType::Float8E4M3FN,
+                patch.to_vec(),
+                &vec![byte; rows * 8],
+            )
+            .unwrap();
+            let start = Tensor::from_i64(&[1], &[offset]).unwrap();
+            let cpu = reference.run(&[("data", state), ("raw", &raw), ("start", &start)]);
+            let mut binding = crate::ExternalTensorBinding::alias_host("data", "present", state);
+            // SAFETY: this synchronous TensorScatter evaluates the input before
+            // publication. The entire exclusive allocation may be replaced.
+            let (outputs, stats) = unsafe {
+                lane.run_with_external_tensor_bindings(
+                    crate::RegionInputs::ScopedHost(&[
+                        ("raw", raw.borrow_host().unwrap()),
+                        ("start", start.borrow_host().unwrap()),
+                    ]),
+                    std::slice::from_mut(&mut binding),
+                )
+            }?;
+            let cpu = cpu.expect("a successful mixed scatter must have a matching CPU result");
+            assert_eq!(state.as_bytes(), cpu[0].as_bytes());
+            assert!(outputs[0].is_none());
+            assert_eq!(outputs[1].as_ref().unwrap().as_bytes(), raw.as_bytes());
+            assert_eq!(stats.len(), 1);
+            Ok(())
+        };
+        for (offset, byte, value) in [(0, 0x38, 1.), (rows, 0x40, 2.), (rows, 0x44, 3.)] {
+            if value == 2. {
+                let failure = run(&mut state, (9 - rows) as i64, byte).unwrap_err();
+                assert!(failure.to_string().contains("TensorScatter"), "{failure}");
+                assert_eq!(state.to_vec_f32(), expected);
+            }
+            run(&mut state, offset as i64, byte).unwrap();
+            for head in 0..2 {
+                let begin = head * 32 + offset * 4;
+                expected[begin..begin + rows * 4].fill(value);
+            }
+            assert_eq!(state.to_vec_f32(), expected);
+            assert_eq!(state.as_bytes().as_ptr(), address);
+        }
+        // Reset the same allocation for a fresh request, updating the last
+        // legal interval. A distinct destination must receive the full tensor.
+        state
+            .unique_host_bytes_mut()
+            .unwrap()
+            .copy_from_slice(Tensor::from_f32(&shape, &original).unwrap().as_bytes());
+        run(&mut state, (8 - rows) as i64, 0x38).unwrap();
+        expected.clone_from(&original);
+        for head in 0..2 {
+            let end = (head + 1) * 32;
+            expected[end - rows * 4..end].fill(1.);
+        }
+        assert_eq!(state.to_vec_f32(), expected);
+        assert_eq!(state.as_bytes().as_ptr(), address);
+        let raw = Tensor::from_raw(
+            DataType::Float8E4M3FN,
+            patch.to_vec(),
+            &vec![0x40; rows * 8],
+        )
+        .unwrap();
+        let start = Tensor::from_i64(&[1], &[0]).unwrap();
+        let mut distinct = Tensor::from_f32(&shape, &[-1.; 64]).unwrap();
+        let binding = crate::ExternalTensorBinding::output_host("present", &mut distinct);
+        // SAFETY: distinct exclusive destination on a synchronous Host plan.
+        unsafe {
+            session.run_with_external_tensor_bindings(
+                crate::RegionInputs::Tensors(&[("data", &state), ("raw", &raw), ("start", &start)]),
+                &mut [binding],
+            )
+        }
+        .unwrap();
+        assert_eq!(state.to_vec_f32(), expected);
+        for head in 0..2 {
+            expected[head * 32..head * 32 + rows * 4].fill(2.);
+        }
+        assert_eq!(distinct.to_vec_f32(), expected);
+    }
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let bytes: Vec<_> = events
+        .iter()
+        .filter(|e| e["name"] == "mlx.copyout_bytes")
+        .map(|e| (e["args"]["delta"].as_u64(), e["args"]["full"].as_u64()))
+        .collect();
+    let mut expected = Vec::new();
+    for count in [32, 64] {
+        expected.extend([(Some(count), None); 4]);
+        expected.push((None, Some(256)));
+    }
+    assert_eq!(bytes, expected);
+}

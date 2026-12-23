@@ -11,11 +11,56 @@ mod replicas;
 pub use replicas::{AneProgramCache, AneReplicas, Invocation};
 mod specialize;
 
-nxrt_ep_plugin::export_ep_factories!(|| Box::new(AneExecutionProvider));
+nxrt_ep_plugin::export_ep_factories!(|| Box::<AneExecutionProvider>::default());
+
+/// Report the actual compiled kernels' state inventory. ANE programs keep
+/// staging surfaces but expose model state through explicit graph ports.
+///
+/// # Safety
+/// Output pointers must satisfy `nxrt_semantic_state.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_get_semantic_state_api(
+    version: u32,
+    out_api: *mut *const nxrt_ep_plugin::semantic_state::SemanticStateApi,
+    error: *mut std::ffi::c_char,
+    capacity: usize,
+) -> i32 {
+    use nxrt_ep_plugin::semantic_state::{SemanticStateApi, query_plan};
+    unsafe extern "C" fn query(
+        info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
+        kind: *mut u32,
+        error: *mut std::ffi::c_char,
+        capacity: usize,
+    ) -> i32 {
+        // SAFETY: the ABI supplies live compute info from this image and
+        // writable output slots. Only the known partition type is certified.
+        unsafe {
+            query_plan(info, kind, error, capacity, |plan| {
+                if !plan.entries.is_empty()
+                    && plan
+                        .entries
+                        .iter()
+                        .all(|e| e.kernel.as_ref().as_any().is::<Partition>())
+                {
+                    Ok(())
+                } else {
+                    Err(
+                        "ANE cannot certify an unknown kernel. Use a compiled ANE partition with explicit state ports",
+                    )
+                }
+            })
+        }
+    }
+    static API: SemanticStateApi = SemanticStateApi::new(query);
+    unsafe { API.publish(version, out_api, error, capacity) }
+}
 
 /// The host owns the boundary tensors. Each compiled partition exclusively
 /// owns its ANE program, request bindings and staging surfaces.
-pub struct AneExecutionProvider;
+#[derive(Default)]
+pub struct AneExecutionProvider {
+    allow_fp16_compute: bool,
+}
 
 fn error(message: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("ANE: {message}"))
@@ -52,7 +97,16 @@ impl ExecutionProvider for AneExecutionProvider {
     fn device_id(&self) -> DeviceId {
         DeviceId::cpu()
     }
-    fn initialize(&mut self, _: &EpConfig) -> Result<()> {
+    fn plugin_session_option_keys(&self) -> &'static [&'static str] {
+        &["allow_fp16_compute"]
+    }
+    fn initialize(&mut self, config: &EpConfig) -> Result<()> {
+        self.allow_fp16_compute = match config.options.get("allow_fp16_compute").map(String::as_str)
+        {
+            None | Some("0") => false,
+            Some("1") => true,
+            _ => return Err(error("set ep.ane.allow_fp16_compute to 0 or 1")),
+        };
         probe()
     }
     fn shutdown(&mut self) -> Result<()> {
@@ -74,14 +128,36 @@ impl ExecutionProvider for AneExecutionProvider {
             node.op_type
         )))
     }
-    fn admits_whole_partition(&self, g: &Graph) -> bool {
-        current_opset(g).is_ok_and(|g| lower::plan(&g, false).is_ok()) && probe().is_ok()
+    fn borrow_partition_initializers(&self, g: &Graph) -> bool {
+        // Decline symbolic inputs before requesting host payloads.
+        self.allow_fp16_compute
+            && !g.outputs().is_empty()
+            && g.inputs().iter().all(|&v| {
+                g.value(v)
+                    .tensor_shape()
+                    .is_some_and(|s| nxrt_ir::is_fully_static(s))
+            })
+            && g.outputs()
+                .iter()
+                .all(|&v| g.value(v).dtype() == DataType::Float32)
     }
-    fn compile_claimed_partition(&self, g: &Graph) -> Result<Option<Box<dyn Kernel>>> {
+    fn admits_whole_partition(
+        &self,
+        g: &Graph,
+        weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+    ) -> bool {
+        current_opset(g).is_ok_and(|g| self.partition_plan(&g, weights, false).is_ok())
+            && probe().is_ok()
+    }
+    fn compile_claimed_partition(
+        &self,
+        g: &Graph,
+        weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+    ) -> Result<Option<Box<dyn Kernel>>> {
         probe()?;
         let g = &*current_opset(g)?;
-        let plan = lower::plan(g, true)?;
-        Ok(Some(Box::new(compile(g, &plan, DataType::Float16)?)))
+        let (plan, dtype) = self.partition_plan(g, weights, true)?;
+        Ok(Some(Box::new(compile(g, &plan, dtype)?)))
     }
     fn allocate(&self, _: usize, _: usize) -> Result<DeviceBuffer> {
         Err(error(HOST_ONLY))
@@ -101,6 +177,19 @@ impl ExecutionProvider for AneExecutionProvider {
 }
 
 impl AneExecutionProvider {
+    fn partition_plan(
+        &self,
+        g: &Graph,
+        weights: &nxrt_ep_api::provider::PartitionWeights<'_>,
+        materialize: bool,
+    ) -> Result<(lower::Plan, DataType)> {
+        if self.borrow_partition_initializers(g) {
+            Ok((specialize::borrowed_plan(g, weights)?, DataType::Float32))
+        } else {
+            Ok((lower::plan(g, materialize)?, DataType::Float16))
+        }
+    }
+
     /// Explicit FP16 compute with FP32 ports and optional singleton INT64
     /// feeds whose values are explicitly cast to FP32. Specializes a symbolic
     /// leading batch to one and validates that contract on every invocation.
@@ -139,7 +228,12 @@ fn compile(g: &Graph, plan: &lower::Plan, dtype: DataType) -> Result<Partition> 
                 g.num_nodes(), plan.outputs.len()
             ))
         })?;
-    bind_partition(g, plan, dtype, program)
+    bind_partition(g, plan, dtype, program, InputStorage::Dedicated)
+}
+
+enum InputStorage {
+    Dedicated,
+    ShareWithinWave,
 }
 
 fn bind_partition(
@@ -147,6 +241,7 @@ fn bind_partition(
     plan: &lower::Plan,
     dtype: DataType,
     program: ane::Executable,
+    storage: InputStorage,
 ) -> Result<Partition> {
     let mut feeds = Vec::new();
     for &tensor in program.feed_tensors() {
@@ -154,11 +249,10 @@ fn bind_partition(
             .inputs
             .get(&tensor)
             .ok_or_else(|| error("unbound ANE input; check partition input order"))?;
-        let buf = program
+        let spec = program
             .input(tensor)
-            .and_then(|s| Ok(s.allocate()?))
-            .map_err(|e| error(format!("input {index} IOSurface {:?}: {e}", tensor.shape())))?;
-        feeds.push(Feed {
+            .map_err(|e| error(format!("input {index} layout {:?}: {e}", tensor.shape())))?;
+        let feed = Feed {
             fourier: fourier.clone(),
             tensor,
             dtype: g.value(g.inputs()[index]).dtype(),
@@ -168,11 +262,16 @@ fn bind_partition(
             } else {
                 tensor.shape().to_vec()
             },
-            buffer: buf,
+            buffer: Default::default(),
+            spec: spec.clone(),
             resident: None,
-        });
+        };
+        if matches!(storage, InputStorage::Dedicated) {
+            feed.surface()?;
+        }
+        feeds.push(feed);
     }
-    let outputs = plan
+    let outputs: Vec<_> = plan
         .outputs
         .iter()
         .map(|&t| {
@@ -186,6 +285,16 @@ fn bind_partition(
         dtype,
         program,
         feeds,
+        restore_nan: g
+            .outputs()
+            .iter()
+            .map(|&id| {
+                g.value(id)
+                    .producer()
+                    .is_some_and(|node| lower::needs_nan_restore(g.node(node)))
+            })
+            .collect(),
+        output_shapes: plan.output_shapes.clone(),
         outputs,
         arity: g.inputs().len(),
     })
@@ -197,9 +306,37 @@ struct Feed {
     dtype: DataType,
     shape: Vec<usize>,
     index: usize,
-    buffer: ane::TensorData,
+    spec: ane::TensorSpec,
+    // A replica borrows the primary surface until its first distinct input.
+    buffer: std::cell::OnceCell<ane::TensorData>,
     // Only trusted session constants can persist across executions.
     resident: Option<std::cell::Cell<bool>>,
+}
+
+impl Feed {
+    fn validate(&self, present: bool, dtype: DataType, shape: &[usize]) -> Result<()> {
+        if !present || dtype != self.dtype || shape != self.shape {
+            return Err(error(format!(
+                "expected {:?} input {} {:?}, got {:?} {:?} (present={present}); bind the compiled dimensions",
+                self.dtype, self.index, self.shape, dtype, shape
+            )));
+        }
+        Ok(())
+    }
+
+    fn surface(&self) -> Result<&ane::TensorData> {
+        if let Some(surface) = self.buffer.get() {
+            return Ok(surface);
+        }
+        let surface = self.spec.allocate().map_err(|e| {
+            error(format!(
+                "input {} IOSurface {:?}: {e}",
+                self.index,
+                self.tensor.shape()
+            ))
+        })?;
+        Ok(self.buffer.get_or_init(|| surface))
+    }
 }
 
 struct Partition {
@@ -207,9 +344,33 @@ struct Partition {
     program: ane::Executable,
     feeds: Vec<Feed>,
     outputs: Vec<ane::TensorData>,
+    output_shapes: Vec<Vec<usize>>,
+    restore_nan: Vec<bool>,
     arity: usize,
 }
 impl Kernel for Partition {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if inputs.len() != self.arity {
+            return Err(error(format!(
+                "expected {} ANE input slots, received {}",
+                self.arity,
+                inputs.len()
+            )));
+        }
+        for feed in &self.feeds {
+            let v = &inputs[feed.index];
+            feed.validate(v.present, v.dtype, v.shape)?;
+        }
+        Ok(Some(self.output_shapes.clone()))
+    }
+
     fn set_constant_inputs(&mut self, flags: &[bool]) {
         for feed in &mut self.feeds {
             feed.resident = flags
@@ -261,29 +422,20 @@ impl Partition {
                 outputs.len()
             )));
         }
-        for (out, buffer) in outputs.iter().zip(&self.outputs) {
-            if out.is_absent() || out.dtype != self.dtype || out.shape != buffer.shape() {
+        for (out, shape) in outputs.iter().zip(&self.output_shapes) {
+            if out.is_absent() || out.dtype != self.dtype || out.shape != shape.as_slice() {
                 return Err(error(format!(
                     "expected {:?} output {:?}, got {:?} {:?}",
-                    self.dtype,
-                    buffer.shape(),
-                    out.dtype,
-                    out.shape
+                    self.dtype, shape, out.dtype, out.shape
                 )));
             }
             host::validate_host_output("ANE", out)?;
         }
         let mut feeds = Vec::with_capacity(self.feeds.len());
-        for feed in &self.feeds {
+        for (slot, feed) in self.feeds.iter().enumerate() {
             let i = feed.index;
-            let buf = &feed.buffer;
             let v = &inputs[i];
-            if v.is_absent() || v.dtype != feed.dtype || v.shape != feed.shape {
-                return Err(error(format!(
-                    "expected {:?} input {i} {:?}, got {:?} {:?}",
-                    feed.dtype, feed.shape, v.dtype, v.shape
-                )));
-            }
+            feed.validate(!v.is_absent(), v.dtype, v.shape)?;
             // Share the first lane's staged surface only within this wave.
             // The next invocation can reuse the host address for different data.
             if let Some((views, first)) = shared
@@ -293,14 +445,16 @@ impl Partition {
                 && v.byte_offset == views[i].byte_offset
                 && v.strides == views[i].strides
                 && v.is_contiguous()
-                && let Some(src) = first
-                    .iter()
-                    .find(|f| f.tensor == feed.tensor && f.buffer.spec() == buf.spec())
+                // Replicas share one executable and its feed order.
+                && let Some(src) = first.get(slot)
+                && src.tensor == feed.tensor && src.spec == feed.spec
+                && let Some(surface) = src.buffer.get()
             {
                 v.validate()?;
-                feeds.push(&src.buffer);
+                feeds.push(surface);
                 continue;
             }
+            let buf = feed.surface()?;
             feeds.push(buf);
             if feed.resident.as_ref().is_some_and(std::cell::Cell::get) {
                 continue;
@@ -351,15 +505,25 @@ impl Partition {
         })
     }
     fn read(&self, outputs: &mut [TensorMut]) -> Result<()> {
-        for (out, buffer) in outputs.iter_mut().zip(&self.outputs) {
+        for ((out, buffer), restore) in outputs.iter_mut().zip(&self.outputs).zip(&self.restore_nan)
+        {
             if self.dtype == DataType::Float32 && buffer.spec().is_contiguous() {
                 let data = buffer.as_f32_slice().map_err(error)?;
                 host::write_dense_bytes(out, bytemuck::cast_slice(&data[..]))?;
                 continue;
             }
-            let bytes = buffer
+            let mut bytes = buffer
                 .read_bytes()
                 .map_err(|e| error(format!("reading output IOSurface: {e}")))?;
+            if *restore {
+                // Undo the reserved negative probability before publishing
+                // the already dense FP16 readback. No additional tensor copy.
+                for lane in bytes.as_chunks_mut::<2>().0 {
+                    if *lane == half::f16::NEG_ONE.to_ne_bytes() {
+                        *lane = half::f16::NAN.to_ne_bytes();
+                    }
+                }
+            }
             host::write_dense_bytes(out, &bytes)?;
         }
         Ok(())

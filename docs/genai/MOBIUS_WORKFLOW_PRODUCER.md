@@ -249,21 +249,64 @@ executing any chunk. The last slot remains usable. Ordinary Engine
 conversations keep this behavior; preparing a new decoder and replaying
 history is not live migration.
 
-To opt in before decoding, open `PreparedModel::open_fixed_capacity_host_decoder`
-with the initial and larger capacities on an admitted, token-only Native CPU
-GGUF source. Both capacities must fit within the prepared context ceiling:
-prepare for at least 16 to request 8→16. A destination beyond this ceiling
-is refused before reserving decoder resources. The returned
-`FixedCapacityHostDecoder` is an exclusive owner,
-separate from the reusable Engine decoder and all of its conversations. It
-binds both all-visible logical-prefix executors to the same admitted weights,
-Host memory authority and arithmetic profile, with FP16 K/V storage
-independently of the default prepared graph's cache choice. After at least one
-token is committed, call `grow()` once to activate the already prepared larger
-capacity without replay. Both executors and the temporary copied state must
-fit on that authority; failure leaves the current executor intact, and
-unused transitions can be retried. Other physical owners retain their
-original checkpoints. The replacement will reject old-owner checkpoints.
+An admitted, token-only Native CPU GGUF source can open a standalone
+`FixedCapacityHostDecoder`. The caller chooses each capacity within the
+prepared context ceiling. Only the initial executor is built at open.
+For example, prepare for at least 16 slots to allow the following sequence.
+
+```rust
+let mut decoder = prepared.open_fixed_capacity_host_decoder(NonZeroUsize::new(4).unwrap())?;
+drop(prepared);
+decoder.prepare_growth(NonZeroUsize::new(8).unwrap())?;
+decoder.decode(&[0, 1, 3])?;
+decoder.grow()?;  // 8 slots, 3 committed
+decoder.prepare_growth(NonZeroUsize::new(16).unwrap())?;
+decoder.decode(&[2, 4])?;
+decoder.grow()?;  // 16 slots, 5 committed
+```
+
+To let the runtime choose the bucket, start with enough slots for the
+first prefill. Once there is a committed prefix, request the absolute
+token count before submitting the next chunk.
+
+```rust,ignore
+let required = decoder.current_len().checked_add(tokens.len()).unwrap();
+let growth = decoder.ensure_capacity(required)?;
+let logits = decoder.decode(tokens)?;
+```
+
+The shared KV planner checks the unrounded request against the tighter
+of the prepared context and the producer's all-visible limit. Host, CUDA
+and ORT share bucket selection. Each owner chooses how to supply storage.
+Host prepares a graph and migrates the committed cut. CUDA can commit
+mapped pages or replace buffers. No path can round an unsupported request
+down to a smaller successful result.
+
+An already sufficient active executor leaves any preheated target untouched.
+If growth is needed, a prepared target that fits wins over the default
+bucket. A smaller reservation is retained until explicitly discarded.
+The result reports actual capacities and the committed length at the
+successful transition. The call never submits tokens or replays a prefix.
+Plain `decode` still requires enough capacity.
+
+Use `decoder.capacity_limit()` to cap a proposed bucket before preparing it.
+It returns the smaller of the prepared context ceiling and the producer's
+fixed attention bound. It does not reserve memory or prove that a particular
+destination passes graph and state checks. The active allocation stays at
+`decoder.capacity()` until a successful `grow()`.
+
+`prepare_growth` synchronously builds one larger destination. It retains the
+original admitted mappings, Host memory authority, arithmetic policy and
+declared K/V storage across transitions. Key and value may have different
+element widths. Inspect `pending_capacity()` or call `discard_growth()` to
+release an unused destination before choosing another. The active executor,
+destination and temporary copied state must fit on the same authority.
+
+`grow()` takes the latest nonempty committed prefix, including tokens decoded
+after preparation. If staging fails, the active executor can keep decoding
+within its capacity and the pending destination can be retried. Success
+retires the old executor and consumes the target. Its replacement rejects
+checkpoints from the old owner. Other owners keep their own checkpoints.
 
 A live migration needs an explicit capacity family with a shared semantic
 identity and a transfer contract for every carried state port. Prefix ports
@@ -278,11 +321,53 @@ Snapshots and captured bindings must remain associated with the capacity
 family member that created them. Qualification requires bitwise continuation
 against a fresh larger run and fault injection before publication.
 
+The same fixed-attention builder supplies ordinary fixed sessions and each
+requested capacity. The importer selects a supported producer. A producer
+without proven layer cuts returns an empty residual list. This still allows
+whole-graph execution. Growth has additional requirements.
+
+```text
+One admitted source
+  ├─ fixed graph at A ─┐
+  └─ fixed graph at B ─┴─ validate ports, causal reads and write positions
+                                  │
+               committed state at A, logical length n
+                                  │
+                   ┌──────────────┴─────────────┐
+            K/V rows [0,n)               invariant state
+          + destination tail             + conditioning
+                   └──────────────┬─────────────┘
+                            publish B or keep A
+```
+
+The [IR lowering](../../crates/nxrt-ir/src/state/fixed_prefix.rs) checks the
+shared causal mask and contiguous positions for linear TensorScatter and
+position-indexed ScatterElements. Only the attention reads are sliced.
+Present tensors retain their full capacity. The transfer planner verifies
+one key and one value per layer, whether a group represents one layer or
+many. Dense FP32 and FP16 fixtures grow 4→8→16. The hybrid fixture repeats
+this with mixed-width K/V and recurrent carries, injects failure on the
+second transition, decodes another token, retries and compares all state
+bytes with a fresh 16-slot run. These sizes are test inputs.
+
+Equal-capacity Host handoff exchanges exclusive buffers directly. Both
+decoders must agree on reset values, shapes and types. For example, an
+n-gram history may start with a boundary token. The source gets that seed
+back and can immediately start another sequence. This leaves zero-tail
+optimizations restricted to eligible zero-initialized buffers.
+
 The producer qualifies all-visible pairs from one admitted weight source.
-In particular, it rejects Qwen4 2051→2052 because the smaller graph never
-produced the sparse indexer's pooled history or raw tail. The only issuer is
-the exclusive owner constructor; callers cannot attach a transfer plan to
-arbitrary graphs or import a checkpoint from another owner. Adapters,
+For indexed attention, each layer can see `floor(budget / group_size)`
+complete groups plus up to `group_size - 1` unfinished tokens. The tightest
+layer bounds the graph. The synthetic Qwen4 fixture uses a budget of 2048
+and groups of four. It can grow to 2051. At 2052 the next complete group
+requires sparse selection. The active graph omitted the indexer's pooled
+history and raw tail, so the decoder rejects that request before building
+a destination. To cross that boundary, use a decoder that retains the
+index from the start or replay the prefix with the required state.
+
+Only the exclusive owner can prepare a transition. Callers cannot attach a
+transfer plan to arbitrary graphs or import a checkpoint from another owner. Adapters,
 conditioned inputs, semantic node state and proposers are outside this
 contract.
 
@@ -294,7 +379,7 @@ Run the exact ignored test under the shared host lock and the local task
 queue, holding both across model load and execution:
 
 ```sh
-cargo test --offline -p nxrt-engine --no-default-features \
+cargo test --offline -p nxrt-engine \
   --lib \
   native_decode::fixed_capacity_import::real_qwen4_fixed_capacity_import_8_to_16_logical_prefix \
   -- --exact --ignored --nocapture

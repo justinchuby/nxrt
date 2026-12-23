@@ -1,31 +1,42 @@
 use super::*;
 use crate::hetero::{
-    HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision, ProviderPlacement,
-    SelectedDeviceCover,
+    DeviceBuild, DeviceCoverPolicy, HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision,
+    ProviderPlacement,
 };
-use crate::plugin_provider::MixedDeviceMemory;
-use nxrt_ep_api::EpId;
+use crate::plugin_provider::DevicePlacement;
 
-fn compiled_cpu_fallback(
-    cpu: &Arc<dyn ExecutionProvider>,
+pub(crate) fn compiled_host_fallback(
+    host: &Arc<dyn ExecutionProvider>,
     weights: &Arc<WeightStore>,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<Option<Arc<dyn ExecutionProvider>>> {
-    if cpu.host_region_compiler().is_some() {
-        return Ok(Some(Arc::clone(cpu)));
+    if host.host_region_compiler().is_some() {
+        return Ok(Some(Arc::clone(host)));
     }
-    let Some(native) = cpu
-        .as_any()
-        .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+    let Some(fork) = host.fork_with_host_region_compiler(Arc::new(
+        nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits),
+    ))?
     else {
         return Ok(None);
     };
-    Ok(native
-        .fork_with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-            weights.clone(),
-            *limits,
-        )))?
-        .map(|provider| -> Arc<dyn ExecutionProvider> { provider }))
+    // The provider owns the allocator contract. These checks do not certify
+    // that unrelated buffers with matching device or domain labels can alias.
+    let same_domain = match (host.resource_domain(), fork.resource_domain()) {
+        (Some(original), Some(forked)) => original.is_same_domain(forked),
+        (None, None) => true,
+        _ => false,
+    };
+    if fork.host_region_compiler().is_none() || fork.device_id() != host.device_id() || !same_domain
+    {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' on {:?} returned an incompatible Host compiler '{}' on {:?}; preserve the source device and resource domain and install a Host region compiler",
+            host.name(),
+            host.device_id(),
+            fork.name(),
+            fork.device_id(),
+        )));
+    }
+    Ok(Some(fork))
 }
 
 #[allow(
@@ -39,24 +50,25 @@ pub(super) fn try_build_ordered_host_split(
     cpu: &Arc<dyn ExecutionProvider>,
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
-    model_path: Option<&std::path::Path>,
-    limits: &nxrt_loader::OnnxLoadLimits,
+    selected: &BuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
+    let limits = &selected.load_limits;
+    let model_path = selected.model_path.as_deref();
     let Some((fallback, requested)) = slots.split_last() else {
         return Ok(None);
     };
-    if requested.iter().any(|slot| {
-        !slot.provider.device_id().is_host_accessible()
-            || slot.provider.host_region_compiler().is_none()
-    }) || graph
-        .nodes()
-        .values()
-        .any(|node| node.has_runtime_artifact())
+    if requested
+        .iter()
+        .any(|slot| !slot.provider.device_id().is_host_accessible())
+        || graph
+            .nodes()
+            .values()
+            .any(|node| node.has_runtime_artifact())
         || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
     }
-    let Some(compiler) = compiled_cpu_fallback(cpu, weights, limits)? else {
+    let Some(compiler) = compiled_host_fallback(cpu, weights, limits)? else {
         return Ok(None);
     };
     let mut providers = requested.to_vec();
@@ -77,26 +89,76 @@ pub(super) fn try_build_ordered_host_split(
         }
         Err(error) => return Err(error),
     };
-    build(
+    build_host_candidate(
         plan,
         graph,
         weights,
         &providers,
         cpu,
-        None,
         log_growing_symbols,
         preparation,
-        limits,
-        None,
+        selected,
     )
-    .map(Some)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Host cover construction retains the caller's preparation and original fallback"
+)]
+fn build_host_candidate(
+    plan: HeterogeneousPlan,
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    providers: &[ProviderPlacement],
+    cpu: &Arc<dyn ExecutionProvider>,
+    log_growing_symbols: bool,
+    preparation: crate::PreparationOptions,
+    selected: &BuildEnvironment,
+) -> Result<Option<SessionPlan>> {
+    // Ordered placement can append an ungoverned CPU that wins no region.
+    // Keep the normal Host owner for automatic placement and explicit CPUs.
+    let owner = match &selected.execution_resources {
+        Some(resources)
+            if selected.fallback_ep.is_none()
+                && !cpu
+                    .resource_domain()
+                    .is_some_and(|domain| resources.uses_domain(domain)) =>
+        {
+            &providers[0].provider
+        }
+        _ => cpu,
+    };
+    if let Some(resources) = &selected.execution_resources {
+        resources.validate_provider(owner.as_ref())?;
+    }
+    match HeterogeneousExecutor::build_with_logging(
+        plan,
+        graph,
+        weights,
+        providers,
+        selected.execution_resources.clone(),
+        log_growing_symbols,
+        preparation,
+        &selected.load_limits,
+        None,
+        Some(cpu),
+    ) {
+        Ok(execution) => SessionPlan::mixed(execution, owner).map(Some),
+        Err(SessionError::LegacyHostBoundaryDeclined { reason }) => {
+            // Ordinary placement may select different boundaries. No accepted
+            // Host offer has been compiled in this abandoned attempt.
+            tracing::trace!(%reason, "declining Host cover with an extracted region");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn authorize_cuda_fallback(
     request: FallbackRequest<'_>,
     placement: BuildPlacement,
 ) -> Result<Arc<dyn ExecutionProvider>> {
-    if placement.ordered_probe {
+    if matches!(placement.selection, Selection::Ordered(_)) {
         return Err(SessionError::OrderedProviderDeclined {
             reason: request.report.to_string(),
         });
@@ -157,7 +219,7 @@ pub(super) fn build_child(
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
-                ordered_probe: false,
+                selection: Selection::Automatic,
                 preserve_single_opset: false,
             },
             selected: BuildEnvironment {
@@ -182,8 +244,10 @@ pub(super) fn build_with_placement(
         validate_cpu_fallback(fallback.as_ref())?;
     }
     prepare_execution(&mut graph)?;
-    if ep.requires_exclusive_graph_claim() {
-        return build_exclusive(graph, weights, ep, environment);
+    if ep.requires_exclusive_graph_claim()
+        || matches!(environment.placement_mode.selection, Selection::Assigned(_))
+    {
+        return build_whole_candidate(graph, weights, ep, environment);
     }
     if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment)? {
         if let Some(scope) = &environment.selected.node_state_scope {
@@ -199,20 +263,22 @@ pub(super) fn build_with_placement(
         .map(SessionPlan::Selected)
 }
 
+struct CertifiedDevice<'a> {
+    plugin: &'a crate::PluginExecutionProvider,
+    memory: DevicePlacement,
+    policy: DeviceCoverPolicy,
+}
+
 fn certified_device_settings<'a>(
     graph: &Graph,
     ep: &'a dyn ExecutionProvider,
     environment: &SessionBuildEnvironment,
-) -> Result<Option<(&'a crate::PluginExecutionProvider, MixedDeviceMemory)>> {
+) -> Result<Option<CertifiedDevice<'a>>> {
     let mode = environment.placement_mode;
     let selected = &environment.selected;
-    if mode.require_cuda
-        || !mode.hetero_enabled
-        || mode.ordered_probe
+    if (mode.require_cuda && ep.device_type() != DeviceType::Cuda)
         || mode.preserve_single_opset
         || selected.node_state_scope.is_some()
-        || selected.execution_resources.is_some()
-        || selected.shared_weights.is_some()
     {
         return Ok(None);
     }
@@ -222,18 +288,36 @@ fn certified_device_settings<'a>(
     else {
         return Ok(None);
     };
-    let Some(memory) = plugin.certified_mixed_device_memory()? else {
+    let Some(memory) = plugin.device_placement()? else {
         return Ok(None);
+    };
+    let cpu = plugin.host_context();
+    let policy = if let Selection::Ordered(slot) | Selection::Assigned(slot) = mode.selection {
+        DeviceCoverPolicy::WholeDevice(slot)
+    } else if matches!(memory, DevicePlacement::Whole)
+        // The plugin's allocator still owns its complete program. A different
+        // caller fallback must never authorize a fork of this Host compiler.
+        || selected.fallback_ep.as_ref().is_some_and(|configured| !Arc::ptr_eq(configured, cpu))
+        || mode.require_cuda
+        || !mode.hetero_enabled
+        // A shared weight group cannot acquire unregistered Host children.
+        || selected.shared_weights.is_some()
+        // Preserve the exclusive program's verified function catalog. A
+        // partial claim cannot authorize expansion or a different compiler.
+        || nxrt_executor::contains_model_function_calls(graph)
+    {
+        DeviceCoverPolicy::WholeDevice(EpId(1))
+    } else {
+        DeviceCoverPolicy::AllowHostCompilerFork
     };
     if graph
         .nodes()
         .values()
         .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
     }
-    match crate::hetero::validate_execution_subset(graph) {
+    match crate::hetero::validate_device_source(graph, plugin) {
         Ok(()) => {}
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
             tracing::trace!(%placement_summary, "keeping strict Device placement for this source graph");
@@ -241,34 +325,33 @@ fn certified_device_settings<'a>(
         }
         Err(error) => return Err(error),
     }
-    let cpu = plugin.host_context();
-    if !cpu.device_id().is_host_accessible()
-        || selected
-            .fallback_ep
-            .as_ref()
-            .is_some_and(|configured| !Arc::ptr_eq(configured, cpu))
-        || (cpu.host_region_compiler().is_none()
-            && cpu
-                .as_any()
-                .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
-                .is_none())
-    {
+    if !cpu.device_id().is_host_accessible() {
         tracing::trace!(
             provider = ep.name(),
             "declining mixed Device placement without the configured Host compilation context"
         );
         return Ok(None);
     }
-    Ok(Some((plugin, memory)))
+    Ok(Some(CertifiedDevice {
+        plugin,
+        memory,
+        policy,
+    }))
 }
 
-fn build_exclusive(
+/// Compile a prepared candidate. Only automatic placement may complete a
+/// partial Device claim with Host regions.
+pub(super) fn build_whole_candidate(
     graph: Graph,
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
-    let Some((plugin, memory)) = certified_device_settings(&graph, ep.as_ref(), &environment)?
+    let Some(CertifiedDevice {
+        plugin,
+        memory,
+        policy,
+    }) = certified_device_settings(&graph, ep.as_ref(), &environment)?
     else {
         return build_selected_for_session(
             graph,
@@ -281,66 +364,80 @@ fn build_exclusive(
     };
     let mode = environment.placement_mode;
     let selected = environment.selected;
-    let limits = selected.load_limits;
-    let model_path = selected.model_path.clone();
-    // Let the ordinary path prepare and try the full program first. Only a
-    // typed coverage decline authorizes retrying the original source regions.
-    let decline = match build_selected_for_session(
-        graph.clone(),
-        weights.clone(),
-        ep.clone(),
-        mode,
-        selected,
-    ) {
-        Ok(exec) => return Ok(SessionPlan::Selected(exec)),
-        Err(
-            decline @ SessionError::Optimize(
-                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
-            ),
-        ) => decline,
-        Err(error) => return Err(error),
+    let build = DeviceBuild {
+        limits: &selected.load_limits,
+        model_path: selected.model_path.as_deref(),
+        preparation: mode.preparation,
+        log_growing_symbols: mode.log_growing_symbols,
+        resources: crate::executor::bind_execution_resources(
+            ep.as_ref(),
+            &weights,
+            selected.execution_resources.as_ref(),
+        )?,
     };
-    let (device, scratch_bytes): (Arc<dyn ExecutionProvider>, _) = match memory {
-        MixedDeviceMemory::Governed(scratch_bytes) => (ep.clone(), scratch_bytes),
-        #[cfg(target_os = "linux")]
-        MixedDeviceMemory::Probe { ordinal } => {
+    let cpu = plugin.host_context();
+    // The strict plugin has no host-side optimization hook. Keep Native
+    // operator validation ahead of the first GetCapability, as in selection.
+    nxrt_loader::validate_native_operators(&graph)?;
+    let plan = |device, scratch_bytes, policy| {
+        // SAFETY: whole-only placement compiles once. Splitting requires
+        // independent Compile batches on this exact pinned image.
+        let result = unsafe {
+            HeterogeneousExecutor::build_automatic_for_session(
+                &graph,
+                &weights,
+                cpu.clone(),
+                device,
+                scratch_bytes,
+                &build,
+                policy,
+            )
+        };
+        match result {
+            Ok(Some(cover)) => Ok(cover),
+            Ok(None) => Err(SessionError::Internal(format!(
+                "provider '{}' lost its validated Device graph during placement. Check the registered geometry and tensor ports",
+                plugin.name(),
+            ))),
+            Err(SessionError::Optimize(
+                decline @ nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
+            )) if matches!(mode.selection, Selection::Ordered(_)) => {
+                Err(SessionError::OrderedProviderDeclined {
+                    reason: decline.to_string(),
+                })
+            }
+            Err(error) => Err(error),
+        }
+    };
+    let cover = match memory {
+        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy)?,
+        DevicePlacement::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy)?,
+        #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+        DevicePlacement::Probe { ordinal } => {
+            // The standard factory owns its allocations and may support kernels
+            // absent from the governed profile. Only a discovery decline can
+            // authorize a second factory, never a Compile or binding failure.
+            let decline = match plan(
+                ep.clone(),
+                usize::MAX,
+                DeviceCoverPolicy::WholeDevice(policy.device_slot()),
+            ) {
+                Ok(cover) => return SessionPlan::mixed(cover, cpu),
+                Err(
+                    decline @ SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
+                    ),
+                ) if matches!(policy, DeviceCoverPolicy::AllowHostCompilerFork) => decline,
+                Err(error) => return Err(error),
+            };
             let (governed, scratch_bytes) = plugin.probe_governed_mixed_device(ordinal)
                 .map_err(|error| SessionError::ExecutionProviderUnavailable(format!(
                     "{decline}; could not fund mixed Device placement on ordinal {ordinal}: {error}"
                 )))?;
-            (Arc::new(governed), scratch_bytes)
+            plan(Arc::new(governed), scratch_bytes, policy)?
         }
     };
-    let cpu = plugin.host_context();
-    let Some(compiler) = compiled_cpu_fallback(cpu, &weights, &limits)? else {
-        return Err(decline);
-    };
-    // SAFETY: both governed registrations use the exact image that certified
-    // independent Compile batches. No allocation from the whole attempt is reused.
-    let cover = unsafe {
-        SelectedDeviceCover::build_automatic_for_session(
-            &graph,
-            &weights,
-            compiler,
-            device,
-            scratch_bytes,
-            &limits,
-            model_path.as_deref(),
-            mode.preparation,
-            mode.log_growing_symbols,
-        )?
-    };
-    let Some(cover) = cover else {
-        return Err(decline);
-    };
-    with_scaffold(
-        cover.into_executor(),
-        &weights,
-        cpu,
-        None,
-        mode.log_growing_symbols,
-        &limits,
-    )
+    SessionPlan::mixed(cover, cpu)
 }
 
 fn automatic_host_fallback(
@@ -352,7 +449,6 @@ fn automatic_host_fallback(
     if !environment.placement_mode.hetero_enabled
         || environment.placement_mode.preserve_single_opset
         || selected.node_state_scope.is_some()
-        || selected.execution_resources.is_some()
         || selected.shared_weights.is_some()
     {
         return None;
@@ -422,9 +518,16 @@ fn try_build(
         }
         None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
     };
+    if discover_host && environment.selected.execution_resources.is_some() {
+        environment.selected.execution_resources = crate::executor::bind_execution_resources(
+            ep.as_ref(),
+            weights,
+            environment.selected.execution_resources.as_ref(),
+        )?;
+    }
     let limits = &environment.selected.load_limits;
     let placement_cpu = if discover_host {
-        compiled_cpu_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu))
+        compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu))
     } else {
         Arc::clone(&cpu)
     };
@@ -484,6 +587,22 @@ fn try_build(
         }
         Err(error) => return Err(error),
     };
+    if discover_host {
+        let session = build_host_candidate(
+            plan,
+            graph,
+            weights,
+            &providers,
+            &cpu,
+            log_growing_symbols,
+            environment.placement_mode.preparation,
+            &environment.selected,
+        )?;
+        if session.is_none() {
+            environment.placement_mode.hetero_enabled = false;
+        }
+        return Ok(session);
+    }
     match build(
         plan,
         graph,
@@ -526,60 +645,12 @@ pub(super) fn build(
         graph,
         weights,
         providers,
-        execution_resources.clone(),
+        execution_resources,
         log_growing_symbols,
         preparation,
         limits,
         shared_weights,
+        None,
     )?;
-    with_scaffold(
-        heterogeneous,
-        weights,
-        cpu,
-        execution_resources,
-        log_growing_symbols,
-        limits,
-    )
-}
-
-fn with_scaffold(
-    heterogeneous: HeterogeneousExecutor,
-    weights: &Arc<WeightStore>,
-    cpu: &Arc<dyn ExecutionProvider>,
-    execution_resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
-    log_growing_symbols: bool,
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> Result<SessionPlan> {
-    // No whole-model CPU kernels, weights or activations in the coordinator.
-    let mut empty = Graph::new();
-    prepare_execution(&mut empty)?;
-    let scaffold = build_selected_for_session(
-        empty,
-        Arc::clone(weights),
-        Arc::clone(cpu),
-        BuildPlacement {
-            preparation: crate::PreparationOptions::DISABLED,
-            require_cuda: false,
-            log_growing_symbols,
-            hetero_enabled: false,
-            ordered_probe: false,
-            preserve_single_opset: false,
-        },
-        BuildEnvironment {
-            load_limits: *limits,
-            fallback_ep: None,
-            node_state_scope: None,
-            execution_resources,
-            model_path: None,
-            shared_weights: None,
-        },
-    )?;
-    eprintln!(
-        "[onnx-genai-info] heterogeneous placement: {}",
-        heterogeneous.placement_report()
-    );
-    Ok(SessionPlan::Mixed {
-        scaffold,
-        execution: Box::new(heterogeneous),
-    })
+    SessionPlan::mixed(heterogeneous, cpu)
 }

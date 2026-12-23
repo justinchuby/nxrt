@@ -1,9 +1,9 @@
 use crate::{
-    config::declared_dtype,
-    gpt_decoder::{
-        GPT_LEARNED_POSITION, GPT_TOKEN_EMBEDDING, GptDecoder, NormPlacement, Projections,
-        omit_legacy_attention_buffers,
+    affine_decoder::{
+        AffineDecoder, GPT_LEARNED_POSITION, GPT_ROLES, GPT_TOKEN_EMBEDDING, NormPlacement,
+        Projections, omit_legacy_attention_buffers,
     },
+    config::declared_dtype,
     resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
@@ -179,7 +179,7 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
     };
     let windows = config.windows()?;
     let dtype = declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?;
-    let decoder = GptDecoder {
+    let decoder = AffineDecoder {
         family: "GPT-Neo",
         hidden: config.hidden_size,
         heads: config.num_heads,
@@ -191,7 +191,8 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedDecoder> {
         epsilon: config.layer_norm_epsilon,
         activation,
         tied: config.tie_word_embeddings.unwrap_or(true),
-        head_bias: false,
+        head_bias: None,
+        roles: GPT_ROLES,
         token_embedding: GPT_TOKEN_EMBEDDING,
         position: GPT_LEARNED_POSITION,
         norm_placement: NormPlacement::PreResidual,

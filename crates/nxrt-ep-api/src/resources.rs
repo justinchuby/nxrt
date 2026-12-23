@@ -412,6 +412,22 @@ impl ExecutionResources {
     ) -> Result<Option<crate::sources::SourceView<'_>>> {
         self.sources.lookup(input)
     }
+
+    /// Check model ownership before asking this provider to compile or
+    /// execute any part of an already funded graph.
+    pub fn validate_provider(&self, provider: &dyn crate::ExecutionProvider) -> Result<()> {
+        let domain = provider.resource_domain().ok_or_else(|| EpError::KernelFailed(format!(
+            "provider '{}' has no governed model domain for prepared native resources; configure its actual model memory resources before building this session", provider.name(),
+        )))?;
+        if !self.uses_domain(domain) {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' and prepared native resources belong to different model domains; prepare scopes from this provider's actual model domain",
+                provider.name(),
+            )));
+        }
+        Ok(())
+    }
+
     pub fn uses_domain(&self, domain: &ResourceDomain) -> bool {
         self.domain.is_same_domain(domain)
     }

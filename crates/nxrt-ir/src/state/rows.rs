@@ -1,7 +1,34 @@
-//! Whole, single-row full-attention regions with one functional append.
+//! Whole, single-row attention regions with one functional append.
 use super::*;
 
-/// A proven whole region. Inputs are named contiguous FP32 rows, with the
+/// Named, contiguous inputs for one append. Masks use canonical Boolean bytes
+/// (0 hidden, 1 visible) over the post-append length, independent of capacity.
+#[derive(Clone, Copy)]
+pub struct KvRowInputs<'a> {
+    pub rows: &'a [(&'a str, &'a [f32])],
+    pub masks: &'a [(&'a str, &'a [u8])],
+}
+
+impl<'a> KvRowInputs<'a> {
+    pub fn unmasked(rows: &'a [(&'a str, &'a [f32])]) -> Self {
+        Self { rows, masks: &[] }
+    }
+}
+
+struct Reader {
+    query: String,
+    mask: Option<String>,
+}
+
+/// A reader's visibility applies to every query head. Readers may share
+/// a declared mask input. An absent mask means all positions are visible.
+#[derive(Clone, Copy)]
+pub struct KvQueryRow<'a> {
+    pub values: &'a [f32],
+    pub visibility: Option<&'a [u8]>,
+}
+
+/// A proven whole region. Inputs are FP32 rows and optional Bool masks, with the
 /// past pair supplied by a single logical history. No provider, store or
 /// request identity is involved in this proof.
 pub struct KvRowRegion {
@@ -9,7 +36,9 @@ pub struct KvRowRegion {
     nodes: Vec<NodeId>,
     past: [String; 2],
     step: [String; 2],
-    queries: Vec<String>,
+    queries: Vec<Reader>,
+    query_inputs: usize,
+    mask_inputs: usize,
     heads: usize,
 }
 
@@ -44,6 +73,7 @@ impl KvRowRegion {
             return None;
         };
         if pair != past
+            || past[0] == past[1]
             || reads.is_empty()
             || !g.initializers().is_empty()
             || g.outputs().len() != reads.len() + 2
@@ -54,7 +84,7 @@ impl KvRowRegion {
         let name = |id: ValueId| g.value(id).name.clone();
         // Dynamic dimensions are checked again against the concrete row
         // geometry at bind time. Decline already incompatible static geometry.
-        let mut width = None;
+        let mut widths = [None, None];
         for &input in g.inputs() {
             let dims = g.value(input).tensor_shape()?;
             if dims.len() != 4
@@ -63,32 +93,55 @@ impl KvRowRegion {
             {
                 return None;
             }
+            // Boolean inputs are proven mask ports below. Their final
+            // extent is the post-append history length, never a head width.
+            if g.value(input).tensor_dtype() == Some(DataType::Bool) {
+                continue;
+            }
+            // Queries and keys share a contraction width. The value lane
+            // determines each context row independently.
+            let lane = usize::from(input == past[1] || input == step[1]);
             if let Some(d) = dims[3].as_static()
-                && *width.get_or_insert(d) != d
+                && *widths[lane].get_or_insert(d) != d
             {
                 return None;
             }
         }
-        let mut queries = Vec::new();
+        let mut queries = Vec::with_capacity(reads.len());
         let mut heads = None;
+        let mut query_ports = HashSet::new();
+        let mut mask_ports = HashSet::new();
         for &output in &g.outputs()[..reads.len()] {
-            let query = reads.iter().find_map(|op| match op {
+            let (query, mask) = reads.iter().find_map(|op| match op {
                 KvOp::Attention {
                     state,
                     query,
-                    mask: None,
+                    mask,
                     output: y,
-                } if state == next && *y == output => Some(*query),
+                } if state == next && *y == output => Some((*query, *mask)),
                 _ => None,
             })?;
-            if !g.inputs().contains(&query) {
+            if !g.inputs().contains(&query) || past.contains(&query) || step.contains(&query) {
                 return None;
             }
+            query_ports.insert(query);
+            let mask = if let Some(id) = mask {
+                if !g.inputs().contains(&id) {
+                    return None;
+                }
+                mask_ports.insert(id);
+                Some(name(id)?)
+            } else {
+                None
+            };
             let h = g.value(query).tensor_shape()?[1].as_static()?;
             if *heads.get_or_insert(h) != h {
                 return None;
             }
-            queries.push(name(query)?);
+            queries.push(Reader {
+                query: name(query)?,
+                mask,
+            });
         }
         // No other computation, captures, extra inputs or observable results.
         let append_nodes = if g.opset_import(DOMAIN).is_some() {
@@ -98,30 +151,30 @@ impl KvRowRegion {
         } else {
             2
         };
-        if g.num_nodes() != append_nodes + reads.len() || g.inputs().len() != 4 + queries.len() {
+        if g.num_nodes() != append_nodes + reads.len()
+            || g.inputs().len() != 4 + query_ports.len() + mask_ports.len()
+        {
             return None;
         }
         // A projected operand with a coincidentally matching name must
         // never substitute for an input port.
-        if !step.iter().all(|id| g.inputs().contains(id)) {
+        if step[0] == step[1]
+            || !step
+                .iter()
+                .all(|id| g.inputs().contains(id) && !past.contains(id))
+        {
             return None;
         }
         let past = [name(past[0])?, name(past[1])?];
         let step = [name(step[0])?, name(step[1])?];
-        let unique = past
-            .iter()
-            .chain(&step)
-            .chain(&queries)
-            .collect::<std::collections::HashSet<_>>();
-        if unique.len() != g.inputs().len() {
-            return None;
-        }
         Some(Self {
             nodes: g.topological_order().ok()?,
             plan,
             past,
             step,
             queries,
+            query_inputs: query_ports.len(),
+            mask_inputs: mask_ports.len(),
             heads: heads?,
         })
     }
@@ -139,39 +192,77 @@ impl KvRowRegion {
         self.queries.len()
     }
 
+    /// A provider that only implements unrestricted attention must decline
+    /// before compilation whenever this count is nonzero.
+    pub fn mask_inputs(&self) -> usize {
+        self.mask_inputs
+    }
+
     /// Resolve the row ABI once before staging. Queries follow output order.
     pub fn bind<'a>(
         &'a self,
         prefix: usize,
         kv_heads: usize,
-        width: usize,
-        inputs: &[(&str, &'a [f32])],
+        key_width: usize,
+        value_width: usize,
+        inputs: KvRowInputs<'a>,
     ) -> Result<BoundKvRows<'a>, String> {
-        let past = [1, kv_heads, prefix, width];
-        let step = [1, kv_heads, 1, width];
-        let query = [1, self.heads, 1, width];
-        if inputs.len() != 2 + self.queries.len() {
+        let past = [key_width, value_width].map(|width| [1, kv_heads, prefix, width]);
+        let step = [key_width, value_width].map(|width| [1, kv_heads, 1, width]);
+        let query = [1, self.heads, 1, key_width];
+        let context_len = self
+            .heads
+            .checked_mul(value_width)
+            .filter(|&n| n <= isize::MAX as usize / size_of::<f32>())
+            .ok_or_else(|| {
+                error("FP32 context row exceeds addressable size, reduce head count or value width")
+            })?;
+        if inputs.rows.len() != 2 + self.query_inputs || inputs.masks.len() != self.mask_inputs {
             return Err(error(format!(
-                "supply the two append rows and exactly {} query rows, received {} inputs",
-                self.readers(),
-                inputs.len()
+                "supply two append rows, {} queries and {} Boolean masks, received {} FP32 and {} Bool inputs",
+                self.query_inputs,
+                self.mask_inputs,
+                inputs.rows.len(),
+                inputs.masks.len()
             )));
         }
+        let mask_shape = [
+            1,
+            1,
+            1,
+            prefix
+                .checked_add(1)
+                .ok_or_else(|| error("KV row length overflow, reduce prefix"))?,
+        ];
         let get = |name: &str| {
             inputs
+                .rows
+                .iter()
+                .find_map(|&(n, data)| (n == name).then_some(data))
+        };
+        let visibility = |name: &str| {
+            inputs
+                .masks
                 .iter()
                 .find_map(|&(n, data)| (n == name).then_some(data))
         };
         self.plan.bind(|name| {
-            let shape = if self.past.iter().any(|n| n == name) {
-                &past
+            if let Some(mask) = visibility(name) {
+                return Some(Binding {
+                    dtype: DataType::Bool,
+                    shape: &mask_shape,
+                    mask: Some(mask),
+                });
+            }
+            let shape = if let Some(i) = self.past.iter().position(|n| n == name) {
+                &past[i]
             } else {
-                let shape = if self.step.iter().any(|n| n == name) {
-                    &step
+                let shape = if let Some(i) = self.step.iter().position(|n| n == name) {
+                    &step[i]
                 } else {
                     &query
                 };
-                if get(name)?.len() != shape[1].checked_mul(width)? {
+                if get(name)?.len() != shape[1].checked_mul(shape[3])? {
                     return None;
                 }
                 shape
@@ -187,10 +278,29 @@ impl KvRowRegion {
         Ok(BoundKvRows {
             region: self,
             prefix,
-            width,
+            key_width,
+            value_width,
+            context_len,
             kv_heads,
             step: [row(&self.step[0])?, row(&self.step[1])?],
-            queries: self.queries.iter().map(row).collect::<Result<_, _>>()?,
+            queries: self
+                .queries
+                .iter()
+                .map(|reader| {
+                    let mask = reader
+                        .mask
+                        .as_deref()
+                        .map(|name| {
+                            visibility(name)
+                                .ok_or_else(|| error(format!("missing Boolean mask {name:?}")))
+                        })
+                        .transpose()?;
+                    Ok(KvQueryRow {
+                        values: row(&reader.query)?,
+                        visibility: mask,
+                    })
+                })
+                .collect::<Result<_, String>>()?,
         })
     }
 }
@@ -201,9 +311,11 @@ pub struct BoundKvRows<'a> {
     region: &'a KvRowRegion,
     prefix: usize,
     kv_heads: usize,
-    width: usize,
+    key_width: usize,
+    value_width: usize,
+    context_len: usize,
     step: [&'a [f32]; 2],
-    queries: Vec<&'a [f32]>,
+    queries: Vec<KvQueryRow<'a>>,
 }
 impl<'a> BoundKvRows<'a> {
     pub fn region(&self) -> &'a KvRowRegion {
@@ -215,13 +327,20 @@ impl<'a> BoundKvRows<'a> {
     pub fn kv_heads(&self) -> usize {
         self.kv_heads
     }
-    pub fn width(&self) -> usize {
-        self.width
+    pub fn key_width(&self) -> usize {
+        self.key_width
+    }
+    pub fn value_width(&self) -> usize {
+        self.value_width
+    }
+    /// Number of FP32 elements in one reader's output.
+    pub fn context_len(&self) -> usize {
+        self.context_len
     }
     pub fn step(&self) -> [&'a [f32]; 2] {
         self.step
     }
-    pub fn queries(&self) -> &[&'a [f32]] {
+    pub fn queries(&self) -> &[KvQueryRow<'a>] {
         &self.queries
     }
 }

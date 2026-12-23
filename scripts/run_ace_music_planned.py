@@ -3,12 +3,13 @@
 import argparse
 from contextlib import contextmanager
 from functools import partial
-import sys
+import hashlib
 import json
 import math
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import wave
 
@@ -89,6 +90,10 @@ def song_inputs(chat, plan, score, caption, lyrics, language=None):
     return chat + plan + "\n<abc>\n" + score + "\n\n", prompt, lyric, math.floor(duration * FPS)
 
 
+def music_prompt_digest(ids):
+    return hashlib.sha256(np.asarray(ids, dtype="<i8").tobytes()).hexdigest()
+
+
 def verification_stats(directory, manifest, count, *, stopped=False):
     info = manifest.get("verification_counts")
     path = directory / "verification_counts.bin"
@@ -96,8 +101,9 @@ def verification_stats(directory, manifest, count, *, stopped=False):
             or not path.is_file() or path.stat().st_size != 16):
         raise ValueError(f"Expected two int64 verification counters at {path}, got {info}")
     rounds, proposed = np.fromfile(path, dtype="<i8").tolist()
-    # Prefill samples one code. Each subsequent round adds one correction or bonus.
-    # A terminal is counted in the final round but omitted from music_codes.
+    # Prefill samples one code. Each nonfinal round adds one correction or bonus.
+    # The final position can instead be an accepted terminal. In all three
+    # cases exclude that position when counting committed music proposals.
     accepted = count + int(stopped) - 1 - rounds
     if not (0 <= accepted <= proposed and (rounds > 0 or (not stopped and count == 1 and rounds == proposed == 0))):
         raise ValueError(f"Inconsistent verification counts at {path}: {count} codes, {rounds} rounds, {proposed} proposals")
@@ -158,6 +164,13 @@ def render_codes(root, manifest, count):
     return dict(name="music_codes", dtype="i64", file=str(path.relative_to(root)), shape=[count])
 
 
+def add_plugin_arguments(parser):
+    placement = parser.add_mutually_exclusive_group()
+    placement.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    placement.add_argument("--component-plugins", type=Path, metavar="ROUTES.json",
+                           help="Use a trusted workflow plugin deployment file")
+
+
 @contextmanager
 def session(args):
     """Open the package once, with independent workflow state for each song."""
@@ -180,6 +193,8 @@ def session(args):
     if (args.split_stages or args.until_stop) and not {"sample_codes", "render_audio"}.issubset(programs):
         raise ValueError("Re-export --planning --only metadata for separate code and render stages")
     plugin = ["--mapped-plugin", *args.mapped_plugin] if args.mapped_plugin else []
+    if args.component_plugins is not None:
+        plugin = ["--component-plugins", args.component_plugins]
     command = [args.runner, "--variant", variant, *plugin, package, "-"]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as worker:
         yield partial(generate, worker, lm, dit, pipeline, split_stages=args.split_stages, until_stop=args.until_stop)
@@ -187,7 +202,8 @@ def session(args):
         raise subprocess.CalledProcessError(worker.returncode, command)
 
 
-def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *, started=None, split_stages=False, until_stop=False):
+def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *,
+             started=None, split_stages=False, until_stop=False, frozen_score=None):
     if started is None:
         started = time.monotonic()
     root = root.resolve()
@@ -219,6 +235,10 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         workflow = pipeline["workflow"] if name == "planned" else programs[name]
         capacity = workflow["inputs"]["package.sequence_capacity"]["default"]
         ids = lm.encode(prefix, add_special_tokens=False).ids
+        if name == "planned":
+            if frozen_score is not None and ids != frozen_score["prompt_tokens"]:
+                raise ValueError("Music prompt differs from the saved score. Check the tokenizer, plan and ABC text")
+            timing["music_prompt_sha256"] = music_prompt_digest(ids)
         remaining = capacity - len(ids)
         if name == "planned" and until_stop:
             timing["condition_frames"] = count
@@ -283,9 +303,14 @@ def generate(worker, lm, dit, pipeline, root, caption, lyrics, language, seed, *
         (root / f"{name}.txt").write_text(result)
         return result
 
-    plan = invoke("plan", chat, 1024)
-    parse_plan(plan)
-    score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
+    if frozen_score is None:
+        plan = invoke("plan", chat, 1024)
+        parse_plan(plan)
+        score = invoke("abc", chat + plan + "\n<abc>\n", 8192)
+    else:
+        plan, score = frozen_score["plan"], frozen_score["abc"]
+        (root / "plan.txt").write_text(plan)
+        (root / "abc.txt").write_text(score)
     prefix, prompt, words, frames = song_inputs(chat, plan, score, caption, lyrics, language)
     frames = invoke("planned", prefix, frames, prompt_ids=prompt, lyric_ids=words)
     timing["wall_seconds"] = time.monotonic() - started
@@ -310,7 +335,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, help="Override the exported seed for this request")
     parser.add_argument("--lyrics", type=Path)
     parser.add_argument("--lyrics-language")
-    parser.add_argument("--mapped-plugin", nargs=2, metavar=("PROVIDER", "LIBRARY"))
+    add_plugin_arguments(parser)
     parser.add_argument("--until-stop", action="store_true", help="Sample through the first music stop or context budget, then render the actual codes")
     parser.add_argument("--split-stages", action="store_true", help="Time music codes and rendering separately using a request seed")
     parser.add_argument("--dspark", action="store_true", help="Verify draft blocks during music-code generation")

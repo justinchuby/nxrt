@@ -1,9 +1,23 @@
 //! One cache authority for immutable page versions shared by sibling programs.
 //! Never expose sequence IDs through this API. A lineage fork initially owns
 //! the same version, and only a staged append creates another page sequence.
-use super::{PagedKvStep, geometry};
+mod batch;
+mod cost;
+mod layers;
+mod replica;
+pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};
+pub use cost::PagedForkCost;
+pub use layers::{
+    PagedBundle, PagedLayerStep, PagedLayers, PendingPagedLayers, RecoveredPrefix,
+    SparsePagedLayers,
+};
+pub use replica::{
+    PagedReplica, ReplicaInput, ReplicaLayout, ReplicaRowSession, ReplicaView, ReplicaWrites,
+};
+
+use super::PagedKvStep;
 use anyhow::{Result, ensure};
-use nxrt_ir::state::KvRowRegion;
+use nxrt_ir::state::{KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvCacheOps, MaterializedKv, PagedKvCache, SequenceId};
 use nxrt_session::state::{StateConflict, StateHandle, StateProgram, VersionPin, WriteTicket};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -49,7 +63,7 @@ impl Drop for Loan<'_> {
 impl PagedKvStore {
     /// Take ownership of an empty FP32 pool, including any governor lease.
     pub fn new(cache: PagedKvCache) -> Result<Self> {
-        geometry(&cache)?;
+        super::geometries(&cache)?;
         ensure!(
             cache.page_table.sequences.is_empty(),
             "paged state store requires an empty cache, retire existing sequences before transferring ownership"
@@ -73,12 +87,16 @@ impl PagedKvStore {
     }
 
     pub fn start(&self) -> Result<StateHandle<PagedHistory>> {
+        Ok(StateHandle::new(self.empty_history()?))
+    }
+
+    fn empty_history(&self) -> Result<PagedHistory> {
         let sequence = self.borrow()?.cache().create_sequence();
-        Ok(StateHandle::new(PagedHistory {
+        Ok(PagedHistory {
             store: self.clone(),
             sequence,
             length: 0,
-        }))
+        })
     }
 
     pub fn bind(&self, program: StateProgram<KvRowRegion>) -> PagedKvSession {
@@ -106,6 +124,15 @@ pub struct PagedHistory {
 impl PagedHistory {
     pub fn rows(&self) -> usize {
         self.length
+    }
+
+    /// Trim an unpublished private candidate only.
+    fn trim(&mut self, cut: usize) -> Result<()> {
+        if cut != self.length {
+            self.store.borrow()?.cache().rewind_to(self.sequence, cut)?;
+            self.length = cut;
+        }
+        Ok(())
     }
 
     fn prefix(&self, rows: usize) -> Result<Self> {
@@ -163,7 +190,7 @@ impl PagedKvSession {
     pub fn stage(
         &self,
         ticket: WriteTicket<PagedHistory>,
-        inputs: &[(&str, &[f32])],
+        inputs: KvRowInputs<'_>,
     ) -> Result<PendingPagedStep> {
         ticket.ensure_active()?;
         let base = ticket.base().get();
@@ -215,5 +242,7 @@ impl PendingPagedStep {
 pub struct PagedStepResult {
     pub state: VersionPin<PagedHistory>,
     pub contexts: Vec<Vec<f32>>,
+    /// Bytes borrowed by KvRowReader callbacks. Replica paths report their
+    /// batch writes separately and do not measure device memory traffic.
     pub bytes_read: usize,
 }

@@ -1,6 +1,11 @@
 //! Opt-in synchronous Rust EP extension. A profile fixes the entire access,
 //! guard, export and recovery contract. No partial region offers in v1.
 //! Ordinary tensor dispatch and the plugin ABI do not use this extension.
+mod chain;
+mod conv;
+pub use chain::{ConvChainDispatch, ConvChainOutput, ConvOperands};
+pub use conv::{ConvChunk, ConvDispatch, ConvRow};
+
 use crate::{EpError, ExecutionProvider, Result};
 use nxrt_ir::{
     NodeId,
@@ -107,13 +112,13 @@ impl StateRegion for KvRowRegion {
             || result.len() != queries.len()
             || result
                 .iter()
-                .zip(queries)
-                .any(|(out, q)| out.len() != q.len())
+                .any(|out| out.len() != invocation.rows.context_len())
         {
             return Err(EpError::KernelFailed(format!(
-                "{} requires one successful append and {} complete context rows in output order, discard this candidate",
+                "{} requires one successful append and {} complete context rows of {} elements in output order, discard this candidate",
                 Self::PROFILE,
-                queries.len()
+                queries.len(),
+                invocation.rows.context_len()
             )));
         }
         Ok(())

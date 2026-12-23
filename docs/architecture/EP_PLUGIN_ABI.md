@@ -219,11 +219,22 @@ also accepts an explicit stream, completed resident inputs, and exclusive
 output and scratch allocations from the same registered Device runtime.
 Scratch loans are whole allocations supplied in callback request order,
 preserving their device allocator's alignment without suballocating them.
-A caller can run an explicit, byte-budgeted warmup outside capture to learn
-the actual scratch requests and keep the resulting loans. After fencing each
-subsequent dispatch, it can reuse those same loans without guessing scratch
-sizes from source operators. The observed workspace is not guaranteed for
-different geometry or value-dependent requests.
+Outside capture, `prepare_budgeted_dispatch` accepts either an empty list or
+exclusive scratch loans from a completed invocation. Every request consumes
+its current byte budget, including a reused allocation. Matching requests
+reuse the same whole allocation. On a size change, the unissued suffix is
+released before allocating replacement backing. A shorter request list
+retires the unused suffix at completion. No request retries Compute.
+Prebound dispatch retains its allocation-free contract and rejects a missing
+or undersized loan.
+
+Each Native Compute context holds one workspace owner. Host invocations
+serialize scratch callbacks and retire pooled loans after Compute. Device
+invocations keep the selected allocator, caller loans or replay slots on the
+submission thread through the fence. The shared ORT scratch callback checks
+the descriptor against that owner. A Host completion cannot release Device
+loans, and contexts without a workspace reject allocation.
+
 The caller can also recover an output's original allocation after completion.
 Recovery fails without consuming the resident if a prepared or submitted
 reader still owns it. A completed input can likewise be reclaimed and
@@ -261,15 +272,28 @@ at the same address only after outside owners and prepared readers release
 them. A refill updates every in-sequence reader of that input and invalidates
 the prior outputs. A forwarded input is not refillable.
 
+A resolved input upload and a fixed sequence refill share the issuing
+stream's private Host staging and transfer object. The stream must belong
+to the exact compiled runtime. These copies complete synchronously, so
+subsequent ports can reuse the same allocation. Capacity and alignment
+grow to the largest requirements observed on that stream. Only the current
+port's initialized bytes are visible to the transfer. A failed copy
+quarantines the workspace with the bindings. The last stream or sequence
+owner releases idle storage. The stream also retains a separately checked
+transfer for readbacks. Cross-runtime handoff uses the source stream's
+readback and the target stream's upload. Output snapshots remain independent.
+
 An application can explicitly `capture()` a warmed fixed sequence if the
 pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled
 call on that native stream. The CUDA pilot accepts the warmed direct unary
 path and returns a retained executable without installing a shared graph slot.
 The host owns the executable and all captured bindings together, fences each
 replay before publishing Host snapshots, and can refill inputs in place.
-Recording does not execute or publish outputs. A decline leaves ordinary runs
-available; an unproven failure quarantines the owners. This is not default
-mixed-session capture.
+Recording does not execute or publish outputs. A clean decline keeps the
+completed warmup readable and the bindings reusable. The session lane
+publishes that result directly. Later calls still use ordered Compute on the
+same stream. `is_captured()` reports whether the sequence owns a replay
+executable. An unproven failure quarantines the owners.
 
 `retire_capture` releases only that fixed sequence's fenced executable while
 retaining its bindings. The sequence then runs ordinarily and can be warmed
@@ -285,17 +309,47 @@ Published regions can share a caller-opened stream and forward a completed
 resident tensor without copying it between runtimes. This is an opt-in
 contract; strict Device registration alone does not certify repeated Compile.
 
-`SelectedDeviceCover` uses these primitives in the existing heterogeneous
-executor for an explicit static cover: the caller selects compiled Host
+`InferenceSession::from_selected_device_regions` builds a session from
+an explicit static cover. The caller selects zero or more compiled Host
 regions and the governed Device plugin offers the remaining closed regions.
+An empty Host selection requires full Device coverage. The CPU context
+provides Host storage but needs no region compiler in this case.
 The host validates the complete cover before Compile, orders its partitions,
 and issues only the planned inter-provider transfers. Regions on the one
 Device runtime can reuse a resident value without a copy. An execution lane
-keeps the Device stream across runs and budgets scratch for each dispatch
-because a static boundary does not by itself certify stable workspace requests.
-This path is not a change to automatic placement or capture policy.
+retains the Device stream and the last fenced scratch list for each dynamic
+region. Every run still checks actual requests against the per-region limit
+and the shared allocator governs physical backing. Ordinary calls without
+a retained lane release these loans at completion. Failed submissions never
+return loans to the lane. An unproven fence quarantines the submitted owners.
+The ordered and captured paths still require their own certificates.
 
-The opt-in `SelectedDeviceCover::build_automatic` entry point discovers Device
+A retained lane can also reclaim eager Device inputs and outputs after
+the final consumer or output readback. Only exclusive, fenced allocations
+enter the lane's free list. Both ordered and dynamic calls rebind exact
+byte lengths on the same runtime. Each upload still copies the current
+input. A miss drops incompatible idle ports before allocating, so the
+free list cannot accumulate a separate pool for each port size. Enabling
+capture releases idle ports. Private capture bindings never enter the pool.
+
+Output planning selects the exact backing to publish before scheduling last
+uses. If a Host region already reads a Device graph output, its Host copy
+can serve publication. The Device allocation is then eligible for reuse
+after its final transfer or Device consumer. A graph output without such
+a mirror keeps its Device backing through readback.
+
+Native requests a private allocation from the receiving Host provider for
+each download, including synchronous regions, streams, captured sequences
+and fixed append replay. Once the transfer completes, a unique allocation
+of the expected byte length can move directly into a Host mirror or a
+published tensor in the same allocation domain. A shared allocation or a
+different owner requires a copy. The Host charge follows the payload even
+if the caller retains it after the lane and session have been dropped.
+This removes intermediate Host copies while preserving the Device transfer
+and completion boundary. An unresolved submission keeps its destination
+quarantined along with the other live bindings.
+
+The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.
 The Native governed plugin can report partial proposals on a query-only
 registration that refuses Compile; the ordinary ORT publication gate is
@@ -303,34 +357,141 @@ unchanged. Proposals are checked as isolated regions on a strict execution
 registration. A bounded search tests uncovered source singletons for private
 opset rewrites and coalesces adjacent offers only if the resulting whole
 region is independently admitted.
-If there is no complete mixed cover, this entry point returns no plan so
-the caller can keep its existing whole-provider path.
+A complete Device offer becomes one region, with no Host discovery. A
+complete set of disjoint Device regions uses the same planner and preserves
+resident edges. Without a complete cover containing at least one Device
+region this entry point returns no plan.
+
+A single Device region whose runtime ports exactly match the session boundary
+also supports independent resident and external input invocations. Both bind
+the existing compiled kernel through its original provider instance. A plan
+with additional regions, reordered ports or forwarded outputs requires the
+session lane to perform routing and cannot expose an independent invocation.
+External producers require a negotiated range validator before preparation
+succeeds. The callback checks the actual address and length on the invocation
+stream after acquisition. Versioned feedback still requires a shared weight
+group and a complete semantic state inventory.
+
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
 
-Ordinary single-provider Native sessions use this search for governed static
-Device registrations explicitly certified with
-`CAP_INDEPENDENT_COMPUTE_INFOS_V1` from the exact pinned plugin image and
-configured with `PluginExecutionProvider::with_mixed_device_placement`.
-Older plugins stay exclusive. The setting supplies a per-region scratch
-allowance, not permission to fall back to an all-CPU graph. Without a
-complete mixed cover, ordinary strict selection still
-applies. The Host regions share the plugin's configured CPU context; a separate
-caller fallback or advanced resource configuration keeps the original path.
-The built-in governed CUDA selector requests this placement by default and
+Ordinary strict Device sessions with static or explicit symbolic geometry compile a complete
+claim on one factory. The session retains the source graph and declared
+ports. The plugin can register its own device during
+construction. A preassigned ordinal must match the compiled program.
+Single-region execution requires no repeated-Compile guarantee.
+
+A symbolic registration requires a whole claim. Each call binds symbols from
+the supplied feeds, validates all boundary extents before the first upload
+and sizes output loans from that resolved contract. An empty seed owns a
+registered token and skips the copy. Output-only symbols require explicit
+bindings through a prepared resident invocation. A lane can reuse its stream
+and exact-size loans across calls of different lengths. Ordered static capture
+remains unavailable for symbolic calls. A certified fixed append writer uses
+its own capacity and publishes the new prefix after all outputs succeed.
+
+Only a typed coverage miss permits split discovery. A malformed claim or
+failed capability or Compile callback ends construction. A split requires
+a governed factory, `CAP_INDEPENDENT_COMPUTE_INFOS_V1` on the pinned image
+and permission to split, for example via
+`PluginExecutionProvider::with_mixed_device_placement`. Native requests a
+Host compiler only for uncovered nodes. Both whole and split plans retain
+their original allocation provider for `host_tensor_allocator()`.
+
+A session with a shared weight group accepts only the complete
+Device claim. It retains the original group guard. Preparing that invocation
+proves the plugin's semantic inventory is stateless, so explicit feedback can
+use the normal publication protocol. Plans with other participants retain
+their state inventory restrictions. A graph retaining model-local calls
+requires one complete claim. Native checks the pinned plugin's candidacy
+tag against both the declaration and the encoded executable body. The
+strict Device contract independently checks the canonical operation before
+Compile. The source plan retains the original node IDs and immutable weights.
+A missing matcher or a mismatched body cannot authorize a packed operation.
+An ordered candidate or a whole-graph assignment retains its original EP
+slot in the region plan. These candidates must claim the entire graph.
+A caller fallback distinct from the plugin's Host context also requires
+a complete program. It cannot authorize a compiler fork on the plugin's
+Host context. EPContext export keeps the original exclusive path.
+
+Explicit execution resources follow the compiled program. Native checks
+the provider domain and binds every admitted mapping before discovery,
+including mappings unused by the graph. Device kernels and any compiled
+CPU regions receive the same prepared envelope. Device Compute can query
+and retain scopes through the existing `NxrtResourceApi`. Scope identity
+stays fixed through recording, replay and independent invocations after
+session teardown. The scope grants no permission to borrow scratch or
+reinterpret a Host allocation as Device memory. The per-call staged
+adapter continues to reject caller-supplied resources.
+
+Selected Host regions use the same resource API. Native binds the prepared
+resources to the unique compiled kernel before retaining its partition.
+Reusing that partition requires the identical bound resources at graph
+preparation and Compute. This keeps the scopes alive through state release.
+Ordinary unbound Host kernels still validate the domain of each invocation.
+The ORT callback signatures and resource table layout are unchanged.
+
+The built-in governed CUDA selector permits split discovery by default and
 uses the existing Device memory envelope as the maximum scratch allowance for
 one region. A plugin that does not advertise the guarantee remains strict. The
-session tries the ordinary whole-provider build first and searches the original
-source for a mixed cover only on a coverage decline, never after failed Compile.
-Built-in ROCm keeps its standard factory for the whole-provider attempt. On
-a coverage decline, a supporting image reports the selected ordinal's free
+session exposes the actual assignment through `heterogeneous_plan()` even for
+one region. The source graph need not contain a synthetic plugin node.
+For a whole Device program with the original session port order,
+`InferenceSession::prepare_resident_invocation` prepares an independent call
+against the compiled kernel. It does not publish session state.
+`PluginExecutionProvider::resident_program_source` checks the same owner
+and port order before exposing the program source for inspection.
+
+Built-in ROCm uses the same single-region lane with its standard factory,
+including provider-owned weights and scratch allocation. The compiled
+ordinal must match the requested device. Only a coverage decline with
+splitting enabled permits a retry. A supporting image reports the ordinal's free
 physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
 then uses a governed factory funded by that snapshot for the mixed retry.
-An older ROCm image without the probe keeps its original strict path.
-Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local
-Device stream before any region executes; explicit execution lanes may retain a
-stream across calls. Neither path authorizes mixed device-graph capture.
+An older ROCm image without the probe remains whole-only.
+Disabling heterogeneous placement with `NXRT_HETERO=0` or requiring CUDA
+prevents a split. An eligible complete program still uses the
+single-region lane. Explicit and automatic placement produce the same session type. `from_selected_device_regions` can discover
+the remaining Device regions or confirm exact proposed Device cuts. Exact
+cuts must form a complete disjoint, acyclic cover with the Host offers;
+each cut is admitted privately before any region compiles.
+
+The runtime records the factory's `IsStreamAware` capability during Device
+registration. Ordinary `run` opens a submission lane after input validation
+and before the first region executes. For a synchronous Device plugin
+without a stream, the plan stages external inputs and completed Host
+transfers in compiled port order. Every output must finish downloading
+into private Host storage before any consumer or graph result sees it. The same
+rule applies to a whole graph and a region between Host producers and
+consumers. Preparation rejects resident Device edges when the factory lacks
+stream support. Failure to open an advertised stream propagates.
+
+Direct invocations, prepared dispatches and retained replay reserve the
+same runtime before invoking the plugin. The transaction mutex protects
+only state transitions. Plugin callbacks, including external acquisition,
+Compute and Flush, run without that mutex. Reentry on the same runtime
+returns a busy error without opening a stream or changing the active
+bindings. A retained replay keeps its original stream across invocations.
+
+A successful fence permits retirement of a rejected call only when the
+binding contract allows discarding its writes. A failed fence preserves
+both the original rejection and the fence error and quarantines the live
+owners. A later transfer failure still needs its own completion proof.
+
+Both kinds of factory use the same exclusive port loans, bound Compute
+call and output acquisition checks. An explicit execution lane can reuse
+idle allocations of the required size. A synchronous lane also retains
+its allocator and transfer handles. It returns loans to the pool only
+after all downloads succeed. A missing completion quarantines the live
+bindings and prevents reuse. Dropping a healthy lane releases its idle
+storage. Ordinary `run` retains none across invocations.
+
+For stream-aware plugins, `InferenceSession::execution_lane` retains the stream on the calling thread
+across invocations. Only `enable_fixed_sequence_capture` requests capture.
+The plugin must admit the ordered sequence and capture separately, including
+when one call covers the whole graph. Dropping
+the lane releases its captures and stream before another thread can run the session.
 
 Strict Device shape planning can specialize `Reshape` and input-based
 `Squeeze`/`Unsqueeze` using bounded immutable owned rank-1 `Int64` operands in
@@ -363,7 +524,17 @@ scratch slots; each slot has a checked logical extent within its reserved
 capacity. Two disjoint private KV banks carry the last completed state and
 receive the next result. The provider can update and reuse the HIP Graph
 executable across steps within
-the declared extents. It exposes no Device buffer handles; Host results and
+the declared extents.
+
+Retained replay can enqueue multiple uploads before the fence. Each
+nonempty Host input has separate staging that grows on demand within that
+port's admitted capacity. The next step refills the entire logical range
+before validation and upload. Signed index checks and append position
+checks inspect the exact staging sent to the plugin. Empty inputs skip
+upload and release stale staging. Recurrent zero seeds are temporary.
+Unproven completion quarantines every outstanding source with the plan.
+
+Replay exposes no Device buffer handles. Host results and
 new KV state are published only after completion and readback succeed. An
 unconfirmed submission quarantines its graph and backing instead of reusing
 them. Neither retained nor invocation-local execution captures the whole model,

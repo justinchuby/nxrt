@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Compile the closed FP32 causal convolution profile over borrowed history spans. Share tensor convolution arithmetic and leave raw prefix retention to the caller.
 - Compile the closed FP32 KV row profile for standalone Native use. Read the staged successor through borrowed rows and leave publication to the caller.
 - Convert native CPU candidates to opset 29 with `require_current_opset`, then run `nxrt_ep_ops::optimize::standard`, including bounded constant folding. Keep fallback boundary passes separate from ordinary CPU compute fusions so a composite provider can claim its own regions first. Keep legacy kernel semantics available for direct dispatch.
 - Native CPU Execution Provider: SIMD/parallel/portable host kernels, CPU capability dispatch, and CPU-specific claim/fusion passes.

@@ -4353,10 +4353,7 @@ mod pool_sizing_tests {
 
     fn geometry(layers: usize) -> Vec<nxrt_kv::LayerTensorConfig> {
         (0..layers)
-            .map(|_| nxrt_kv::LayerTensorConfig {
-                num_kv_heads: 8,
-                head_dim: 128,
-            })
+            .map(|_| nxrt_kv::LayerTensorConfig::new(8, 128))
             .collect()
     }
 

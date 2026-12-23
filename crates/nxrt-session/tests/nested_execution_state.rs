@@ -285,6 +285,51 @@ fn if_branches_share_progress_across_shapes_and_eviction_but_not_each_other() {
 fn loop_session() -> InferenceSession {
     InferenceSession::from_graph(loop_graph()).unwrap()
 }
+
+#[test]
+fn seeded_loop_body_requires_explicit_feedback_before_any_draw() {
+    use nxrt_session::{
+        DevicePreference, SharedWeightGroup,
+        state::{GraphStateBinding, StateExtent, TensorSlot, TensorStateSpec},
+    };
+    let group = SharedWeightGroup::new("seeded-loop");
+    let session = InferenceSession::builder()
+        .device(DevicePreference::Cpu)
+        .weight_sharing_group(&group)
+        .model_graph(loop_graph(), Default::default())
+        .build()
+        .unwrap();
+    let spec = TensorStateSpec::new(
+        &group,
+        vec![TensorSlot {
+            name: "sample".into(),
+            dtype: DataType::Float32,
+            shape: vec![StateExtent::AtMost(4)],
+        }],
+    )
+    .unwrap();
+    let error = session
+        .bind_state(
+            &spec,
+            &[GraphStateBinding {
+                slot: "sample",
+                input: "data",
+                output: "output",
+            }],
+        )
+        .err()
+        .expect("a seed does not carry the next draw across invocations");
+    let reason = error.to_string();
+    for required in [
+        "implicit node state",
+        "\"body\"",
+        "onnx.random.counter-stream.le.v1",
+        "explicit state ports",
+    ] {
+        assert!(reason.contains(required), "{reason}");
+    }
+}
+
 fn loop_graph() -> Graph {
     let mut root = graph();
     let width = root.intern_symbol("width");

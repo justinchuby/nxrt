@@ -127,6 +127,16 @@ fn tensor_scatter_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), M
         }
     }
 
+    // A single batch and a linear slot describe the same row interval
+    // for every head. Circular and per-batch offsets retain full copy-out.
+    if !circular
+        && axis == 2
+        && length > 0
+        && shape.iter().all(|&d| d > 0)
+        && let [slot] = indices.as_slice()
+    {
+        ctx.record_scatter_interval(&n.inputs[0], &n.outputs[0], *slot, length);
+    }
     let cont = ctx.contiguous(output)?;
     ctx.bind(&n.outputs[0], cont);
     Ok(())

@@ -1,6 +1,11 @@
 use super::*;
 use nxrt_ep_api::resources::ExecutionResources;
 
+/// A placement candidate may consult its caller before switching providers.
+/// An assigned region has no authorizer and cannot reopen placement.
+pub type FallbackAuthorizer<'a> =
+    &'a dyn Fn(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>;
+
 pub struct FallbackRequest<'a> {
     pub before_provider_passes: &'a Graph,
     pub requested: &'a Arc<dyn ExecutionProvider>,
@@ -70,7 +75,7 @@ pub(super) fn prepare(
     artifact_transaction: &mut ArtifactBuildTransaction,
     environment: BuildEnvironment,
     options: SelectedBuildOptions,
-    authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
+    authorize_fallback: Option<FallbackAuthorizer<'_>>,
 ) -> Result<PreparedProviderGraph> {
     let BuildEnvironment {
         load_limits,
@@ -80,12 +85,8 @@ pub(super) fn prepare(
         model_path,
         shared_weights,
     } = environment;
-    validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
-    // Bind the loader-owned mappings once for both direct and nested builds.
-    let execution_resources = execution_resources
-        .as_ref()
-        .map(|resources| resources.bind_initializer_sources(weights.retained_external_mappings()))
-        .transpose()?;
+    let execution_resources =
+        bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
     let execution_provider_fallback_report = place_graph(
         &mut graph,
@@ -101,7 +102,9 @@ pub(super) fn prepare(
         authorize_fallback,
     )?;
     // Placement may change the provider and its graph's initializer inputs.
-    validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
+    if let Some(resources) = &execution_resources {
+        resources.validate_provider(ep.as_ref())?;
+    }
     ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
 
     Ok(PreparedProviderGraph {
@@ -119,20 +122,20 @@ pub(super) fn prepare(
     })
 }
 
-fn validate_native_execution_resources(
+/// Check the selected provider and bind every admitted mapping before
+/// capability discovery. Child executors reuse an already bound envelope.
+pub fn bind_execution_resources(
     provider: &dyn ExecutionProvider,
-    resources: Option<&ExecutionResources>,
-) -> Result<()> {
-    if let Some(resources) = resources {
-        let domain = provider.resource_domain().ok_or_else(|| RuntimeError::Ep(EpError::KernelFailed(format!("provider '{}' has no governed model domain for prepared native resources; configure its actual model memory resources before building this session", provider.name()))))?;
-        if !resources.uses_domain(domain) {
-            return Err(RuntimeError::Ep(EpError::KernelFailed(format!(
-                "provider '{}' and prepared native resources belong to different model domains; prepare scopes from this provider's actual model domain",
-                provider.name()
-            ))));
-        }
-    }
-    Ok(())
+    weights: &WeightStore,
+    resources: Option<&Arc<ExecutionResources>>,
+) -> Result<Option<Arc<ExecutionResources>>> {
+    let Some(resources) = resources else {
+        return Ok(None);
+    };
+    resources.validate_provider(provider)?;
+    Ok(Some(resources.bind_initializer_sources(
+        weights.retained_external_mappings(),
+    )?))
 }
 
 #[allow(
@@ -150,7 +153,7 @@ fn place_graph(
     model_path: Option<&std::path::Path>,
     execution_resources: Option<&Arc<ExecutionResources>>,
     inherits_node_state: bool,
-    authorize_fallback: impl FnOnce(FallbackRequest<'_>) -> Result<Arc<dyn ExecutionProvider>>,
+    authorize_fallback: Option<FallbackAuthorizer<'_>>,
 ) -> Result<Option<ExecutionProviderFallbackReport>> {
     let &SelectedBuildOptions {
         require_cuda,
@@ -166,7 +169,9 @@ fn place_graph(
     let nodes_before_placement = graph.num_nodes();
     // Save the source before any provider-owned work, including weight
     // derivation. A fallback must see the same graph as the first provider.
-    let graph_before_ep_passes = (ep.device_type() == DeviceType::Cuda).then(|| graph.clone());
+    let graph_before_ep_passes = (authorize_fallback.is_some()
+        && ep.device_type() == DeviceType::Cuda)
+        .then(|| graph.clone());
     optimize_candidate(
         graph,
         ep.as_ref(),
@@ -227,17 +232,25 @@ fn place_graph(
     let ep_pass_nodes_after = graph.num_nodes();
     // Capacity rewrites must see the stabilized EP graph and remain subject to coverage checks.
     rewrite_kv_capacity_appends(graph, ep.as_ref());
-    let mut execution_provider_fallback_report = cuda_fallback_report(
-        graph,
-        ep.as_ref(),
-        artifact_transaction.scope(),
-        ordered_probe,
-        require_cuda,
-    )?;
+    // An assigned region goes straight to real scoped compilation. A
+    // speculative factory probe could publish a second set of artifacts.
+    let mut execution_provider_fallback_report = if authorize_fallback.is_some() {
+        cuda_fallback_report(
+            graph,
+            ep.as_ref(),
+            artifact_transaction.scope(),
+            ordered_probe,
+            require_cuda,
+        )?
+    } else {
+        None
+    };
     let fallback_declines = execution_provider_fallback_report
         .as_ref()
         .map_or(0, |report| report.declines.len());
-    if let Some(report) = &mut execution_provider_fallback_report {
+    if let (Some(authorize_fallback), Some(report)) =
+        (authorize_fallback, &mut execution_provider_fallback_report)
+    {
         let graph_before_ep_passes = graph_before_ep_passes.ok_or_else(|| {
             RuntimeError::Ep(EpError::KernelFailed(
                 "fallback requested without a source graph".into(),
@@ -253,7 +266,9 @@ fn place_graph(
         artifact_transaction.rebind(Arc::clone(&cpu))?;
         *graph = graph_before_ep_passes;
         *ep = cpu;
-        validate_native_execution_resources(ep.as_ref(), execution_resources.map(Arc::as_ref))?;
+        if let Some(resources) = execution_resources {
+            resources.validate_provider(ep.as_ref())?;
+        }
         optimize_candidate(
             graph,
             ep.as_ref(),

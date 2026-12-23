@@ -3,6 +3,9 @@ use super::*;
 #[path = "tests/amd_dense_coverage.rs"]
 mod amd_dense_coverage;
 
+#[path = "tests/native_delta.rs"]
+mod native_delta;
+
 #[test]
 fn native_zero_count_rewind_does_not_touch_materialized_state() {
     let mut tokens = (0..10).collect::<Vec<_>>();
@@ -306,6 +309,17 @@ fn check_resident_named_turn(growing: bool) -> anyhow::Result<()> {
     let mut engine = tiny_native_cold_engine()?;
     let (_directory, decoder) =
         crate::native_decode::resident::fixture_decoder(engine.governor(), growing)?;
+    {
+        let session = decoder.inference_session();
+        let plan = session.heterogeneous_plan().expect("one decoder region");
+        assert_eq!(plan.partitions.len(), 1);
+        assert_eq!(
+            plan.partitions[0].device,
+            nxrt_ir::DeviceId::new(nxrt_ir::DeviceType::Custom(42), 7)
+        );
+        assert_eq!(plan.partitions[0].nodes.len(), session.graph().num_nodes());
+        assert!(plan.transfers.is_empty());
+    }
     engine.native_session = Some(decoder);
     exercise_resident_named_turn(&mut engine, growing)
 }
@@ -342,15 +356,7 @@ fn resident_named_growing_governed_cuda_shared_image() -> anyhow::Result<()> {
     )?);
     let session = engine.native_session.as_ref().unwrap().inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .map(|node| node.op_type.as_str())
-            .collect::<Vec<_>>(),
-        ["NativePluginFused"]
-    );
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
     exercise_resident_named_turn(&mut engine, true)?;
     assert!(
         authority.used_bytes() >= 5 * size_of::<f32>() as u64,
@@ -399,15 +405,16 @@ fn explicit_native_cuda_resolves_and_runs_a_named_decoder() -> anyhow::Result<()
     )?);
     let session = engine.native_session.as_ref().unwrap().inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
+    let plan = session
+        .heterogeneous_plan()
+        .expect("one static CUDA decoder region");
+    assert_eq!(plan.partitions.len(), 1);
     assert_eq!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .map(|node| node.op_type.as_str())
-            .collect::<Vec<_>>(),
-        ["NativePluginFused"]
+        plan.partitions[0].device,
+        nxrt_ir::DeviceId::new(nxrt_ir::DeviceType::Cuda, 0)
     );
+    assert_eq!(plan.partitions[0].nodes.len(), session.graph().num_nodes());
+    assert!(plan.transfers.is_empty());
     exercise_resident_named_turn(&mut engine, false)?;
     assert!(authority.used_bytes() > 0);
     Ok(())
@@ -687,10 +694,7 @@ pub(super) fn authored_fixed_resident_engines()
     let host = Engine::from_dir(path, config(crate::NativeDecodeDevice::Cpu))?;
     let session = engine.native_session.as_ref().unwrap().inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        session.graph().nodes().values().next().unwrap().op_type,
-        "NativePluginFused",
-    );
+    assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
     Ok((directory, engine, host))
 }
 
@@ -1279,10 +1283,7 @@ fn check_cuda_symbolic_prefill(indexed: bool, hidden: bool, masked: bool) -> any
     let mut host = Engine::from_dir(package.path(), config(crate::NativeDecodeDevice::Cpu))?;
     let compiled = cuda.native_session.as_ref().unwrap().inference_session();
     assert!(compiled.execution_provider_fallback_report().is_none());
-    assert_eq!(
-        compiled.graph().nodes().values().next().unwrap().op_type,
-        "NativePluginFused"
-    );
+    assert_eq!(compiled.heterogeneous_plan().unwrap().partitions.len(), 1);
     if hidden {
         let expected = host.embed(&[2, 1, 3])?;
         assert_eq!(expected, [if masked { 6. } else { 3. }]);
@@ -1662,7 +1663,6 @@ fn symbolic_cuda_declared_hidden_requires_query_aligned_fp32() -> anyhow::Result
 fn explicit_cuda_bare_gguf_runs_original_indexed_decoder() -> anyhow::Result<()> {
     use crate::NativeDecodeDevice::{Cpu, Cuda};
     use crate::native_decode::resident::take_prefill_rows;
-    use nxrt_ep_api::abi::PluginPartitionArtifact;
 
     let path = PathBuf::from(
         std::env::var_os("QWEN25_CUDA_GGUF_TEST_FILE")
@@ -1737,21 +1737,20 @@ fn explicit_cuda_bare_gguf_runs_original_indexed_decoder() -> anyhow::Result<()>
         .context("the public CUDA Engine omitted its decoder")?;
     let session = decoder.inference_session();
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .and_then(|node| node.runtime_artifact::<PluginPartitionArtifact>())
-        .context(
-            "the public bare-GGUF Engine did not compile as a strict configured plugin partition",
-        )?;
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    assert_eq!(artifact.shape_graph().num_nodes(), 635);
-    assert_eq!(artifact.shape_graph().inputs().len(), 52);
-    assert_eq!(artifact.shape_graph().outputs().len(), 50);
-    let mut structural = artifact.shape_graph().clone();
+    let plan = session
+        .heterogeneous_plan()
+        .context("the public bare-GGUF Engine omitted its CUDA region plan")?;
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(
+        plan.partitions[0].device,
+        nxrt_ir::DeviceId::new(nxrt_ir::DeviceType::Cuda, 0)
+    );
+    assert_eq!(plan.partitions[0].nodes.len(), 635);
+    assert!(plan.transfers.is_empty());
+    assert_eq!(session.graph().num_nodes(), 635);
+    assert_eq!(session.graph().inputs().len(), 52);
+    assert_eq!(session.graph().outputs().len(), 50);
+    let mut structural = session.graph().clone();
     let external = structural
         .initializers()
         .iter()

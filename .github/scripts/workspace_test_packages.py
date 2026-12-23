@@ -174,19 +174,35 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
 # (which jobs in a PR-triggered workflow may carry). Two spellings of one
 # expression would drift silently and each table would keep passing.
 _DOCS_ONLY_GUARD = "needs.changes.outputs.docs_only != 'true'"
+# Heavy jobs skip draft pull requests. GitHub cannot merge a draft, and the
+# `ready_for_review` event runs them, so they still run before every merge.
+_DRAFT_GUARD = "github.event.pull_request.draft != true"
+_DOCS_AND_DRAFT_GUARD = f"{_DOCS_ONLY_GUARD} && {_DRAFT_GUARD}"
+# iOS needs the scarce hosted macOS pool; it runs nightly and on demand.
+_NOT_PULL_REQUEST = "github.event_name != 'pull_request'"
 
 # Condition keys are job display names; None supplies a workflow-wide default.
 PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
     "audit.yml": {},
-    "bazel.yml": {},
-    "ci.yml": {None: frozenset({_DOCS_ONLY_GUARD})},
+    "bazel.yml": {"Bazel Rust targets (${{ matrix.os }})": frozenset({_DRAFT_GUARD})},
+    "ci.yml": {
+        None: frozenset({_DOCS_ONLY_GUARD}),
+        "CLI ORT (${{ matrix.name }})": frozenset({_DOCS_AND_DRAFT_GUARD}),
+        "Rust coverage (${{ matrix.name }})": frozenset({_DOCS_AND_DRAFT_GUARD}),
+    },
     "diff-guard.yml": {},
-    "drift-ep.yml": {},
+    "drift-ep.yml": {
+        "Drift Android ARM64 (cross-build)": frozenset({_DRAFT_GUARD}),
+        "Drift browser WebGPU (package)": frozenset({_DRAFT_GUARD}),
+        "Drift desktop (${{ matrix.os }})": frozenset({_DRAFT_GUARD}),
+        "Drift iOS ARM64 (cross-build)": frozenset({_NOT_PULL_REQUEST}),
+    },
     "fuzz.yml": {},
     "hostlock.yml": {},
-    "miri.yml": {},
+    "miri.yml": {"Miri unsafe-crate soundness": frozenset({_DRAFT_GUARD})},
     "runtime-conformance.yml": {
-        "sanitizer": frozenset({"github.event_name != 'pull_request'"}),
+        "contracts": frozenset({_DRAFT_GUARD}),
+        "sanitizer": frozenset({_NOT_PULL_REQUEST}),
     },
     "visualizer-test.yml": {},
     "weight-cache-guard.yml": {},
@@ -1412,7 +1428,10 @@ def windows_ort_executors(jobs: dict[str, str] | None = None) -> dict[str, set[s
 # A job-level `if:` that still leaves the job running whenever it is scheduled.
 # `_ALLOWED_JOB_IF` is reused deliberately: a docs-only PR is entitled to skip
 # these tests, and the required tier already treats that guard as acceptable.
-_JOB_IF_RUNS_ANYWAY = _ALLOWED_JOB_IF | frozenset({"true", "success()", "always()"})
+# The draft guard defers the job until the pull request is mergeable.
+_JOB_IF_RUNS_ANYWAY = _ALLOWED_JOB_IF | frozenset(
+    {"true", "success()", "always()", _DOCS_AND_DRAFT_GUARD}
+)
 
 # `if: X` and `if: ${{ X }}` are the same expression to Actions. Comparing the
 # raw text would refuse a pure reformat of a guard this gate already credits,

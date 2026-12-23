@@ -1,0 +1,285 @@
+use super::*;
+
+fn initial(plan: &ResidentFeedbackSession) -> StateHandle<ResidentState> {
+    let host = plan
+        .layout
+        .spec
+        .initial(vec![
+            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
+            ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
+        ])
+        .unwrap();
+    StateHandle::new(plan.upload(&host).unwrap())
+}
+
+fn advance(plan: &ResidentFeedbackSession, head: &StateHandle<ResidentState>) {
+    plan.warmup(reserve(head), &[], &mut loans(plan), 65536)
+        .unwrap()
+        .publish()
+        .unwrap();
+}
+
+fn assert_pair(pin: &VersionPin<ResidentState>, x: f32, v: f32) {
+    let host = pin
+        .get()
+        .download(&HostTensorAllocator::standalone())
+        .unwrap();
+    assert_eq!(host.get("x").unwrap().to_vec_f32(), [x]);
+    assert_eq!(host.get("v").unwrap().to_vec_f32(), [v]);
+}
+
+fn same_runtime(plugin: StrictDevicePluginSpec) {
+    let (group, spec) = paired_schema(false);
+    let (provider, session) = paired_session(plugin, &group);
+    let from = bind_pair(&provider, &session, &spec, false);
+    let to = bind_pair(&provider, &session, &spec, false);
+    let head = initial(&from);
+    advance(&from, &head);
+    let old = head.pin().unwrap();
+    let route = to.plan_handoff(&old).unwrap();
+    assert_eq!(route.transfer(), ResidentTransfer::Shared { bytes: 8 });
+    let late = to.plan_handoff(&old).unwrap().stage(0).unwrap();
+    let orphan = to.plan_handoff(&old).unwrap().stage(0).unwrap();
+    assert!(matches!(
+        orphan.install(&old.fork()),
+        Err(SessionError::StateConflict(StateConflict::Foreign))
+    ));
+    route.stage(0).unwrap().install(&head).unwrap();
+    assert!(matches!(
+        late.install(&head),
+        Err(SessionError::StateConflict(StateConflict::Replaced))
+    ));
+    assert_eq!(&head.version().unwrap(), old.version());
+    drop((from, session, provider));
+    let prior = old.try_into_value().ok().unwrap().into_values();
+    // The transferred readers hold the actual allocations. The C fixture
+    // rejects the next dispatch if it observes more than two seed uploads.
+    for value in prior {
+        assert!(value.try_into_allocation().is_err());
+    }
+    advance(&to, &head);
+    assert_pair(&head.pin().unwrap(), 11., 7.);
+}
+
+#[test]
+fn shared_runtime_rebinds_without_transfers_and_pins_the_original_buffers() {
+    let (_dir, plugin) = pair_fixture("share-handoff", "feedback-pair");
+    same_runtime(plugin);
+}
+
+fn siblings(source: StrictDevicePluginSpec, target: StrictDevicePluginSpec) {
+    let (group, spec) = paired_schema(false);
+    let (provider, session) = paired_session(source, &group);
+    let from = bind_pair(&provider, &session, &spec, false);
+    let (provider2, session2) = paired_session(target, &group);
+    let to = bind_pair(&provider2, &session2, &spec, false);
+    let head = initial(&from);
+    advance(&from, &head);
+    drop((from, provider, session));
+    let old = head.pin().unwrap();
+    let branch = old.fork();
+    let plan = to.plan_handoff(&old).unwrap();
+    assert_eq!(
+        plan.transfer(),
+        ResidentTransfer::ViaHost {
+            bytes_per_direction: 8,
+            peak_staging_bytes: 4
+        }
+    );
+    for limit in [0, 3] {
+        let e = to.plan_handoff(&old).unwrap().stage(limit).err().unwrap();
+        assert!(e.to_string().contains("4 Host staging bytes"), "{e}");
+    }
+    assert!(
+        to.stream()
+            .import_resident(to.stream(), old.get().get("v").unwrap(), 0)
+            .is_err()
+    );
+    let replica = plan.stage(4).unwrap();
+    drop((session2, provider2));
+    replica.install(&head).unwrap();
+    assert_eq!(head.version().unwrap(), *old.version());
+    advance(&to, &head);
+    assert_eq!(head.version().unwrap().epoch(), 2);
+    assert_pair(&head.pin().unwrap(), 11., 7.);
+    assert_pair(&branch.pin().unwrap(), 4., 3.);
+}
+
+#[test]
+fn independent_sessions_transfer_both_slots_with_one_slot_of_host_staging() {
+    let (_a, source) = pair_fixture("bridge-a", "feedback-pair");
+    let (_b, target) = pair_fixture("bridge-b", "feedback-pair");
+    siblings(source, target);
+}
+
+#[test]
+fn failed_second_upload_quarantines_only_destination_and_never_installs_a_partial_pair() {
+    let (_a, source) = pair_fixture("fail-a", "feedback-feed");
+    let (_b, target) = pair_fixture("fail-b", "feedback-copy-failure");
+    let (group, spec) = paired_schema(false);
+    let (provider, session) = paired_session(source, &group);
+    let from = bind_pair(&provider, &session, &spec, false);
+    let (provider, session) = paired_session(target, &group);
+    let to = bind_pair(&provider, &session, &spec, false);
+    let head = initial(&from);
+    let old = head.pin().unwrap();
+    let e = to.plan_handoff(&old).unwrap().stage(4).err().unwrap();
+    let message = e.to_string();
+    assert!(
+        message.contains("slot \"v\"")
+            && message.contains("second slot")
+            && message.contains("quarantined"),
+        "{message}"
+    );
+    assert!(
+        to.stream()
+            .allocate(4)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Quarantined")
+    );
+    assert_eq!(head.version().unwrap(), *old.version());
+    advance(&from, &head);
+    assert_pair(&head.pin().unwrap(), 4., 3.);
+    assert_pair(&old, 1., 2.);
+}
+
+#[test]
+fn migration_racing_writer_and_revocation_cannot_replace_newer_data() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("race-handoff");
+    let group = SharedWeightGroup::new("filter");
+    let (provider, session) = build(&path, &group);
+    let spec = schema(&group);
+    let bind = |spec| {
+        provider
+            .prepare_resident_feedback(&session, spec, &[PORT])
+            .unwrap()
+    };
+    let from = bind(&spec);
+    let to = bind(&spec);
+    let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
+    let old = head.pin().unwrap();
+    assert!(bind(&schema(&group)).plan_handoff(&old).is_err());
+    let stage = || to.plan_handoff(&old).unwrap().stage(0);
+    let stale = stage().unwrap();
+    let moved = stage().unwrap();
+    let writer = reserve(&head);
+    moved.install(&head).unwrap();
+    let pending = submit(&from, writer, 7);
+    assert!(
+        stage()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("PendingDispatch")
+    );
+    pending.finish().unwrap().publish().unwrap();
+    assert!(matches!(
+        stale.install(&head),
+        Err(SessionError::StateConflict(StateConflict::Stale { .. }))
+    ));
+    check(&head.pin().unwrap(), 8.);
+    let replica = to
+        .plan_handoff(&head.pin().unwrap())
+        .unwrap()
+        .stage(0)
+        .unwrap();
+    head.revoke();
+    assert!(matches!(
+        replica.install(&head),
+        Err(SessionError::StateConflict(StateConflict::Revoked))
+    ));
+}
+
+#[test]
+#[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
+fn cuda_resident_handoff_shares_and_bridges() {
+    same_runtime(cuda_plugin());
+    siblings(cuda_plugin(), cuda_plugin());
+}
+
+#[test]
+fn quarantined_after_staging_cannot_displace_a_healthy_source() {
+    let (_a, a) = crate::plugin_provider::domain_tests::device_fixture("handoff-live");
+    let (_b, b) = crate::plugin_provider::domain_tests::device_fixture("handoff-lost");
+    let group = SharedWeightGroup::new("filter");
+    let spec = schema(&group);
+    let bind = |path: &Path| {
+        let (provider, session) = build(path, &group);
+        provider
+            .prepare_resident_feedback(&session, &spec, &[PORT])
+            .unwrap()
+    };
+    let from = bind(&a);
+    let to = bind(&b);
+    let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
+    let old = head.pin().unwrap();
+    let replica = to.plan_handoff(&old).unwrap().stage(4).unwrap();
+    let other = StateHandle::new(to.upload(&seed(&spec)).unwrap());
+    assert!(submit(&to, reserve(&other), 14).finish().is_err());
+    let error = replica.install(&head).unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert_eq!(head.version().unwrap(), *old.version());
+    let next = submit(&from, reserve(&head), 7)
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap();
+    check(&next.state, 8.);
+}
+
+#[test]
+fn variable_spec_does_not_authorize_a_different_concrete_slot_extent() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("shape-handoff");
+    let group = SharedWeightGroup::new("filter");
+    let spec = schema(&group);
+    let (provider, session) = build(&path, &group);
+    let bind = || {
+        provider
+            .prepare_resident_feedback(&session, &spec, &[PORT])
+            .unwrap()
+    };
+    let from = bind();
+    let mut to = bind();
+    // Simulate a second static profile under the same AtMost(2) schema.
+    // No kernel or transfer may see this deliberately inconsistent fixture.
+    Rc::get_mut(&mut to.layout).unwrap().slots[0].1[1] = 2;
+    let head = StateHandle::new(from.upload(&seed(&spec)).unwrap());
+    let old = head.pin().unwrap();
+    let error = to.plan_handoff(&old).err().unwrap().to_string();
+    assert!(
+        error.contains("history") && error.contains("[1, 2]"),
+        "{error}"
+    );
+    check(&old, 7.);
+}
+
+#[test]
+fn lost_second_readback_quarantines_source_and_allows_independent_target_recovery() {
+    let (_a, source) = pair_fixture("read-fail-a", "feedback-read-failure");
+    let (_b, target) = pair_fixture("read-fail-b", "feedback-feed");
+    let (group, spec) = paired_schema(false);
+    let (provider, session) = paired_session(source, &group);
+    let from = bind_pair(&provider, &session, &spec, false);
+    let (provider, session) = paired_session(target, &group);
+    let to = bind_pair(&provider, &session, &spec, false);
+    let head = initial(&from);
+    let old = head.pin().unwrap();
+    let e = to.plan_handoff(&old).unwrap().stage(4).err().unwrap();
+    assert!(
+        matches!(&e, SessionError::ResidentHandoff { slot, .. } if slot == "v"),
+        "{e}"
+    );
+    assert!(e.to_string().contains("quarantined"), "{e}");
+    assert_eq!(head.version().unwrap(), *old.version());
+    assert!(from.stream().ensure_idle().is_err());
+    assert!(
+        old.get()
+            .download(&HostTensorAllocator::standalone())
+            .is_err()
+    );
+    let recovered = initial(&to);
+    advance(&to, &recovered);
+    assert_pair(&recovered.pin().unwrap(), 4., 3.);
+}

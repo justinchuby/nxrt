@@ -219,10 +219,11 @@ converter's origin map limits this required preparation to its own helpers.
 IR pass context. The host calls it for every candidate at every optimization
 level. The default implementation leaves the graph unchanged.
 An EP that wants only version conversion can call
-`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. Native CPU, whose nodes
-the host plans individually, calls `nxrt_ep_ops::optimize::require_current_opset`
-instead, which ignores the caller's limits because it cannot execute without
-it. Every other EP converts privately and needs no hook for correctness: a
+`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. The legacy Native CPU
+leaf path calls `nxrt_ep_ops::optimize::require_current_opset` instead, which
+ignores the caller's limits because it cannot execute without it. A compiled
+CPU Host root upgrades and prepares its own candidate, including when CPU is
+one choice in an ordered provider list. Other EPs convert privately: a
 per-node EP routes each node through `nxrt_ep_ops::current_node::route`, and an
 EP that compiles claimed regions converts a private copy inside `claim_graph`,
 `admits_whole_partition` or `compile_claimed_partition` with
@@ -291,16 +292,29 @@ in an inherited logical inventory. Portable state capture does not yet
 include these private streams.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. An operational failure compiling an accepted region is
-reported to the caller, not retried on the next provider. The default CPU
-path for eligible models with known-rank tensor ports probes one complete
-Host region, whether the source is file-backed, encoded in memory, or supplied
-as IR with its original weights. The whole source can contain disconnected
-components; ordinary mixed-region discovery still partitions them
-separately. Symbolic dimensions, initializer defaults, tensor
+reported to the caller, not retried on the next provider. An eligible session
+with an initialized linked CPU provider and typed tensor ports probes one
+complete Host region, even when the caller explicitly selects the provider.
+This applies to files, encoded models, and IR with its original weights.
+The session requests the root through the same provider hook rather than
+looking for a particular implementation. Providers without a complete
+Host offer decline the probe.
+The default probe does not replace an installed graph compiler or an explicit
+routed expert policy. The compiler checks the tensor ports and private graph
+bodies when deciding whether to offer the root; the session chooses when to
+request a whole program. The whole source can contain
+disconnected components; ordinary mixed-region discovery still partitions them
+separately. The offer describes node-produced ports, while the root can also
+return caller inputs and initializers in their original output order.
+Symbolic dimensions, initializer defaults, tensor
 control flow, and portable state for top-level or nested random streams
-remain part of the session interface. It adopts the compiled executor as the
-session root instead of wrapping it as an opaque node, preserving graph inspection,
-bindings, and sibling executors. If the offer lacks coverage, the original
+remain part of the session interface. Straight-line roots can resolve unknown
+tensor ranks from the current invocation; roots with nested bodies still
+require known ranks at the public ports. Straight-line roots may also keep
+fixed-width tensor sequences and optionals private; public ports must still
+be tensors. The session adopts the compiled executor as its root instead of
+wrapping it as an opaque node, preserving graph inspection, bindings, and
+sibling executors. If the offer lacks coverage, the original
 standalone single-provider build runs unchanged; the root probe does not
 try partial regions. Flat root programs also support managed string tensor
 ports through the ordinary executor. Strings in nested graphs, container

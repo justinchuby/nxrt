@@ -1,8 +1,11 @@
 //! The existing causal paged GQA is equivalent to a full read only for the
-//! single new row, no window, equal key/value widths and default scale.
+//! single new row, no window and default scale. K and V may differ in width.
 use nxrt_engine::native_decode::{PagedKvStep, gqa_present_allocations};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{DataType, state::KvRowRegion};
+use nxrt_ir::{
+    DataType,
+    state::{KvRowInputs, KvRowRegion},
+};
 use nxrt_kv::{KvCacheOps, KvDType, LayerKv, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
@@ -13,6 +16,34 @@ use nxrt_session::{InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
 fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_geometry(encoding, 16, 2)
+}
+
+fn fixture_with_geometry(
+    encoding: StateEncoding,
+    capacity: usize,
+    value_width: usize,
+) -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_masks(encoding, capacity, value_width, [None, None])
+}
+
+fn fixture_with_masks(
+    encoding: StateEncoding,
+    capacity: usize,
+    value_width: usize,
+    masks: [Option<&str>; 2],
+) -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_heads(encoding, capacity, value_width, masks, 1, 2)
+}
+
+fn fixture_with_heads(
+    encoding: StateEncoding,
+    capacity: usize,
+    value_width: usize,
+    masks: [Option<&str>; 2],
+    kv_heads: usize,
+    query_heads: usize,
+) -> anyhow::Result<nxrt_ir::Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 0,
@@ -24,27 +55,37 @@ fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
         0,
         KvSpec {
             batch: 1.into(),
-            heads: NonZeroUsize::MIN,
+            heads: kv_heads.try_into()?,
             key_width: two,
-            value_width: two,
-            capacity: NonZeroUsize::new(16).unwrap(),
+            value_width: value_width.try_into()?,
+            capacity: NonZeroUsize::new(capacity).unwrap(),
         },
         p,
     )?;
-    let mut input = |name, h: usize| {
+    let mut input = |name, h: usize, width: usize| {
         g.input(
             name,
             DataType::Float32,
-            vec![1.into(), h.into(), 1.into(), 2.into()],
+            vec![1.into(), h.into(), 1.into(), width.into()],
         )
     };
-    let q = input("q", 2)?;
-    let other = input("q2", 2)?;
-    let k = input("k", 1)?;
-    let v = input("v", 1)?;
+    let q = input("q", query_heads, 2)?;
+    let other = input("q2", query_heads, 2)?;
+    let k = input("k", kv_heads, 2)?;
+    let v = input("v", kv_heads, value_width)?;
     let next = g.ops().kv_append(&past, &k, &v)?;
-    let y = g.ops().kv_attention(&q, &next, None)?;
-    let z = g.ops().kv_attention(&other, &next, None)?;
+    let first = masks[0]
+        .map(|name| g.kv_visibility_input(name, &q, &next))
+        .transpose()?;
+    let second = if masks[1] == masks[0] {
+        first.clone()
+    } else {
+        masks[1]
+            .map(|name| g.kv_visibility_input(name, &other, &next))
+            .transpose()?
+    };
+    let y = g.ops().kv_attention(&q, &next, first.as_ref())?;
+    let z = g.ops().kv_attention(&other, &next, second.as_ref())?;
     g.output("context", &y)?;
     g.output("second", &z)?;
     g.kv_output(&past, &next)?;
@@ -169,11 +210,11 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
             ])?;
             let feeds = [("q2", q2.as_slice()), ("k", &k), ("v", &v), ("q", &q)];
             let before = cache.page_table.sequences.len();
-            let cancelled = plan.stage(&mut cache, root, &feeds)?;
+            let cancelled = plan.stage(&mut cache, root, KvRowInputs::unmasked(&feeds))?;
             assert_eq!(cancelled.contexts().len(), 2);
             drop(cancelled);
             assert_eq!(cache.page_table.sequences.len(), before);
-            let staged = plan.stage(&mut cache, root, &feeds)?;
+            let staged = plan.stage(&mut cache, root, KvRowInputs::unmasked(&feeds))?;
             // Two readers x two query heads x (K + V), two FP32 lanes.
             assert_eq!(staged.bytes_read(), 2 * 2 * 2 * (p + 1) * 2 * 4);
             for (out, want) in staged.contexts().iter().zip(&expected) {
@@ -188,7 +229,10 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
             assert_eq!(result.layers[0].key, expected[2].to_vec_f32());
             assert_eq!(result.layers[0].value, expected[3].to_vec_f32());
             if p == 15 {
-                assert!(plan.stage(&mut cache, branch, &feeds).is_err());
+                assert!(
+                    plan.stage(&mut cache, branch, KvRowInputs::unmasked(&feeds))
+                        .is_err()
+                );
                 assert_eq!(cache.len(branch)?, 16);
             } else {
                 // Continue the actual returned state, not an independently
@@ -201,7 +245,7 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
                     ("k", &dk),
                     ("v", &dv),
                 ])?;
-                let staged = plan.stage(&mut cache, branch, &feeds)?;
+                let staged = plan.stage(&mut cache, branch, KvRowInputs::unmasked(&feeds))?;
                 for (out, want) in staged.contexts().iter().zip(&again[..2]) {
                     for (actual, want) in out.iter().zip(want.to_vec_f32()) {
                         assert!(
@@ -244,7 +288,7 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
                 ("v", &q2[..2]),
             ];
             let error = direct
-                .stage(&mut cache, root, &rows)
+                .stage(&mut cache, root, KvRowInputs::unmasked(&rows))
                 .err()
                 .expect("evicted prefix admitted");
             assert!(
@@ -312,7 +356,7 @@ fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::
         [("q", q), ("q2", q), ("k", row), ("v", row)],
     ] {
         let error = plan
-            .stage(&mut cache, parent, &inputs)
+            .stage(&mut cache, parent, KvRowInputs::unmasked(&inputs))
             .err()
             .expect("invalid or unfunded append succeeded");
         if inputs[1].1.len() == 4 && inputs[3].0 == "v" {
@@ -342,3 +386,69 @@ mod negotiation;
 
 #[path = "state_kv_pages/versions.rs"]
 mod versions;
+
+#[path = "state_kv_pages/batch.rs"]
+mod batch;
+
+#[test]
+fn a_shared_query_obeys_each_output_mask_even_after_reordering() -> anyhow::Result<()> {
+    let mut graph = fixture_with_masks(
+        StateEncoding::ExperimentalV1,
+        16,
+        2,
+        [Some("old"), Some("new")],
+    )?;
+    let first = graph.value(graph.outputs()[0]).producer().unwrap();
+    let second = graph.value(graph.outputs()[1]).producer().unwrap();
+    let q = graph.node(first).inputs()[0].unwrap();
+    let other = graph.node(second).inputs()[0].unwrap();
+    graph.replace_all_uses(other, q);
+    // A whole-program claim must not drop an unconsumed public port.
+    assert!(
+        KvRowRegion::probe(&graph, None)
+            .map_err(anyhow::Error::msg)?
+            .is_none()
+    );
+    graph.retain_inputs(|id| id != other);
+    let mut outputs = graph.outputs().to_vec();
+    outputs.swap(0, 1);
+    graph.set_outputs(outputs);
+    let proof = KvRowRegion::probe(&graph, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let cpu = CpuExecutionProvider::new()?;
+    let step = PagedKvStep::new(StateProgram::select(proof, &[&cpu])?.program.unwrap());
+    let mut cache = PagedKvCache::new_with_layer_tensor_configs(
+        2,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::new(1, 2)],
+        2,
+    );
+    let root = cache.create_sequence();
+    cache.append_token_kv(
+        root,
+        &[LayerKv {
+            key: &[0., 1.],
+            value: &[1., 2.],
+        }],
+    )?;
+    let staged = step.stage(
+        &mut cache,
+        root,
+        KvRowInputs {
+            rows: &[("q", &[1., 0., 0., 1.]), ("k", &[1., 2.]), ("v", &[7., 8.])],
+            masks: &[("old", &[1, 0]), ("new", &[0, 1])],
+        },
+    )?;
+    assert_eq!(
+        staged.contexts(),
+        [vec![7., 8., 7., 8.], vec![1., 2., 1., 2.]]
+    );
+    Ok(())
+}
+
+#[path = "state_kv_pages/layers.rs"]
+mod layers;
+
+#[path = "state_kv_pages/replica.rs"]
+mod replica;

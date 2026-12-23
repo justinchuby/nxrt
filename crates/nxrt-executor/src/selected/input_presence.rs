@@ -1,6 +1,89 @@
 //! One run's canonical host inputs, reusing storage sized by supplied inputs.
 use super::*;
 
+/// Named arguments for one invocation, independent of any separately bound
+/// state or outputs. The input plan retains positions, never borrowed pointers.
+#[derive(Clone, Copy)]
+pub enum RegionInputs<'a> {
+    /// Ordinary tensor inputs, including managed strings.
+    Tensors(&'a [(&'a str, &'a Tensor)]),
+    /// Contiguous Host views with ordinary staging and upload semantics.
+    Host(&'a [(&'a str, crate::HostTensorRef<'a>)]),
+    /// Lend eligible views directly to synchronous Host regions. Unaligned
+    /// views and inputs that also escape as outputs use owned staging.
+    ScopedHost(&'a [(&'a str, crate::HostTensorRef<'a>)]),
+}
+
+impl RegionInputs<'_> {
+    /// Name the caller's tensor entry point in output admission errors.
+    pub fn operation(self) -> &'static str {
+        match self {
+            Self::Tensors(_) => "run",
+            Self::Host(_) => "run_host_inputs",
+            Self::ScopedHost(_) => "run_scoped_host_inputs",
+        }
+    }
+}
+
+/// A region may combine a borrowed caller input with a managed string tensor
+/// produced by an earlier region. Neither reference may outlive this run.
+#[derive(Clone, Copy)]
+pub enum RegionFeed<'a> {
+    Tensor(&'a Tensor),
+    Host(&'a crate::HostTensorRef<'a>),
+}
+
+impl<'a> RegionFeed<'a> {
+    /// Borrow the logical bytes only, keeping the caller's lifetime.
+    pub fn host_bytes(self) -> nxrt_tensor::Result<&'a [u8]> {
+        match self {
+            Self::Tensor(t) => t.try_as_host_bytes(),
+            Self::Host(t) => Ok(t.try_as_bytes()?),
+        }
+    }
+}
+
+impl RunInput for RegionFeed<'_> {
+    fn dtype(&self) -> DataType {
+        match self {
+            Self::Tensor(t) => t.dtype,
+            Self::Host(t) => t.dtype(),
+        }
+    }
+
+    fn shape(&self) -> &[usize] {
+        match self {
+            Self::Tensor(t) => &t.shape,
+            Self::Host(t) => t.shape(),
+        }
+    }
+
+    fn is_contiguous(&self) -> bool {
+        match self {
+            Self::Tensor(t) => t.is_contiguous(),
+            Self::Host(_) => true,
+        }
+    }
+
+    fn strides(&self) -> Option<&[i64]> {
+        match self {
+            Self::Tensor(t) => t.strides(),
+            Self::Host(_) => None,
+        }
+    }
+
+    fn raw_bytes(&self) -> nxrt_tensor::Result<&[u8]> {
+        self.host_bytes()
+    }
+
+    fn strings(&self) -> Option<&Tensor> {
+        match self {
+            Self::Tensor(t) => t.strings(),
+            Self::Host(_) => None,
+        }
+    }
+}
+
 pub(super) fn index_inputs(graph: &Graph) -> (HashMap<String, ValueId>, Vec<ValueId>) {
     let mut input_index = HashMap::new();
     let mut required_inputs = Vec::new();
@@ -84,8 +167,8 @@ pub(super) fn bind_dimensions(
 /// Input ports of a tensor-only region plan. A bind retains only positions,
 /// never a tensor or pointer. The caller passes the same argument slice to
 /// each region and binds again before dispatching a new invocation.
-pub struct TensorInputPlan {
-    graph: Arc<Graph>,
+pub struct TensorInputPlan<G = Arc<Graph>> {
+    graph: G,
     index: HashMap<String, ValueId>,
     required: Vec<ValueId>,
     supplied: SuppliedHostInputs,
@@ -93,52 +176,90 @@ pub struct TensorInputPlan {
 
 impl TensorInputPlan {
     pub fn new(graph: &Arc<Graph>) -> Self {
-        let (index, required) = index_inputs(graph);
+        Self::from_graph(Arc::clone(graph))
+    }
+}
+
+impl<G: std::ops::Deref<Target = Graph>> TensorInputPlan<G> {
+    /// Index either a borrowed final graph or a shared region graph.
+    pub fn from_graph(graph: G) -> Self {
+        let (index, required) = index_inputs(&graph);
         let supplied = SuppliedHostInputs::with_capacity(index.len());
         Self {
-            graph: Arc::clone(graph),
+            graph,
             index,
             required,
             supplied,
         }
     }
 
-    /// Validate the entire boundary before the first region may execute.
-    pub fn bind(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
+    /// Validate all arguments against the graph and the already admitted
+    /// external ports before the first region can touch a caller's outputs.
+    pub fn bind(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<()> {
+        self.bind_extents(inputs, external).map(|_| ())
+    }
+
+    /// Return the exact symbol bindings validated for this call. Replays
+    /// must resolve their geometry from these feeds, never the last call.
+    pub fn bind_extents(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<HashMap<SymbolId, usize>> {
         self.supplied.clear();
-        let result = self.bind_inputs(inputs);
+        let result = match inputs {
+            RegionInputs::Tensors(values) => self.bind_inputs(values, external),
+            RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
+                for (name, view) in values {
+                    view.try_as_bytes().map_err(|error| {
+                        RuntimeError::Internal(format!(
+                            "cannot borrow Host input '{name}' before region dispatch: {error}"
+                        ))
+                    })?;
+                }
+                self.bind_inputs(values, external)
+            }
+        };
         if result.is_err() {
             self.supplied.clear();
         }
         result
     }
 
-    fn bind_inputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
+    fn bind_inputs<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        external: impl Fn(ValueId) -> bool,
+    ) -> Result<HashMap<SymbolId, usize>> {
         let graph = &self.graph;
         let mut symbols = HashMap::new();
-        for (argument, &(name, tensor)) in inputs.iter().enumerate() {
+        for (argument, &(name, ref tensor)) in inputs.iter().enumerate() {
             let &id = self
                 .index
                 .get(name)
                 .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
             let port = graph.value(id);
-            require_contiguous(name, &tensor)?;
-            if tensor.dtype != port.dtype() {
+            require_contiguous(name, tensor)?;
+            if tensor.dtype() != port.dtype() {
                 return Err(RuntimeError::DtypeMismatch {
                     name: name.into(),
                     expected: format!("{:?}", port.dtype()),
-                    got: format!("{:?}", tensor.dtype),
+                    got: format!("{:?}", tensor.dtype()),
                 });
             }
             if let Some(shape) = port.tensor_shape() {
-                bind_dimensions(graph, name, shape, &tensor.shape, &mut symbols)?;
+                bind_dimensions(graph, name, shape, tensor.shape(), &mut symbols)?;
             }
             self.supplied.record(id, argument);
         }
         self.supplied.finish();
-        self.supplied.validate(inputs, |_| false)?;
+        self.supplied.validate(inputs, &external)?;
         for &value in &self.required {
-            if !self.supplied.contains(value) {
+            if !self.supplied.contains(value) && !external(value) {
                 let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
                 return Err(RuntimeError::Internal(format!(
                     "missing required graph input '{name}' (value #{}); supply one matching tensor for this invocation",
@@ -146,12 +267,18 @@ impl TensorInputPlan {
                 )));
             }
         }
-        Ok(())
+        Ok(symbols)
     }
 
-    /// Argument position in the most recent successful bind, empty after failure.
-    pub fn argument(&self, value: ValueId) -> Option<usize> {
-        self.supplied.argument(value)
+    /// Resolve a supplied port against this invocation's original slice.
+    pub fn feed<'a>(&self, value: ValueId, inputs: RegionInputs<'a>) -> Option<RegionFeed<'a>> {
+        let index = self.supplied.argument(value)?;
+        Some(match inputs {
+            RegionInputs::Tensors(values) => RegionFeed::Tensor(values.get(index)?.1),
+            RegionInputs::Host(values) | RegionInputs::ScopedHost(values) => {
+                RegionFeed::Host(&values.get(index)?.1)
+            }
+        })
     }
 }
 
@@ -211,7 +338,7 @@ impl SuppliedHostInputs {
             self.entries.clear();
             let name = inputs[argument].0;
             return Err(RuntimeError::Internal(format!(
-                "input '{name}' is bound both as a host tensor and a persistent device buffer"
+                "input '{name}' is bound both as a host tensor and an external buffer; supply exactly one owner for this input"
             )));
         }
         Ok(())
@@ -243,21 +370,23 @@ mod tests {
         let storage = plan.supplied.entries.as_ptr();
         let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
         let y = Tensor::from_f32(&[1], &[3.]).unwrap();
-        plan.bind(&[("b", &x), ("a", &x)]).unwrap();
-        assert_eq!(plan.argument(a), Some(1));
-        assert_eq!(plan.argument(b), Some(0));
+        plan.bind(RegionInputs::Tensors(&[("b", &x), ("a", &x)]), |_| false)
+            .unwrap();
+        assert_eq!(plan.supplied.argument(a), Some(1));
+        assert_eq!(plan.supplied.argument(b), Some(0));
         for feeds in [
             [("a", &x), ("b", &y)],
             [("b", &y), ("b", &y)],
             [("a", &x), ("typo", &x)],
         ] {
-            assert!(plan.bind(&feeds).is_err());
-            assert_eq!(plan.argument(a), None);
-            assert_eq!(plan.argument(b), None);
+            assert!(plan.bind(RegionInputs::Tensors(&feeds), |_| false).is_err());
+            assert_eq!(plan.supplied.argument(a), None);
+            assert_eq!(plan.supplied.argument(b), None);
         }
-        plan.bind(&[("a", &y), ("b", &y)]).unwrap();
-        assert_eq!(plan.argument(a), Some(0));
-        assert_eq!(plan.argument(b), Some(1));
+        plan.bind(RegionInputs::Tensors(&[("a", &y), ("b", &y)]), |_| false)
+            .unwrap();
+        assert_eq!(plan.supplied.argument(a), Some(0));
+        assert_eq!(plan.supplied.argument(b), Some(1));
         assert_eq!(plan.supplied.entries.as_ptr(), storage);
     }
 

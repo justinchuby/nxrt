@@ -1,38 +1,118 @@
-use crate::executor::{
-    Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
-};
-use crate::hetero::HeterogeneousExecutor;
+use crate::RegionInputs;
+use crate::executor::RegionOutputs;
+use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
+use crate::hetero::{DeviceLane, HeterogeneousExecutor};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
     HostTensorRef, Result, SessionError, SessionOutput, Tensor,
 };
 
+use nxrt_ep_api::{ExecutionProvider, executor_artifacts::ExecutorInstanceId};
+use std::sync::{Arc, OnceLock};
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Keep the single-region executor inline without another allocation or indirection."
+)]
 pub(crate) enum SessionPlan {
     Selected(Executor),
     Mixed {
-        // The empty Host executor provides Host-side bookkeeping only.
-        scaffold: Executor,
         execution: Box<HeterogeneousExecutor>,
+        instance: ExecutorInstanceId,
+        memory_owner: Arc<dyn ExecutionProvider>,
+        workspace_locations: OnceLock<Box<[String]>>,
     },
 }
 
 impl SessionPlan {
-    // Shared bookkeeping only on the mixed path. Operations that would enter
-    // selected execution must dispatch through the plan or check its variant.
-    pub(crate) fn core(&self) -> &Executor {
+    pub(crate) fn mixed(
+        execution: HeterogeneousExecutor,
+        memory_owner: &Arc<dyn ExecutionProvider>,
+    ) -> Result<Self> {
+        let instance = nxrt_executor::issue_executor_instance_id()?;
+        eprintln!(
+            "[onnx-genai-info] heterogeneous placement: {}",
+            execution.placement_report()
+        );
+        Ok(Self::Mixed {
+            execution: Box::new(execution),
+            instance,
+            memory_owner: Arc::clone(memory_owner),
+            workspace_locations: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn instance_id(&self) -> ExecutorInstanceId {
         match self {
-            Self::Selected(exec) | Self::Mixed { scaffold: exec, .. } => exec,
+            Self::Selected(exec) => exec.instance_id(),
+            Self::Mixed { instance, .. } => *instance,
         }
     }
 
-    pub(crate) fn core_mut(&mut self) -> &mut Executor {
+    pub(crate) fn weights(&self) -> &Arc<nxrt_loader::WeightStore> {
         match self {
-            Self::Selected(exec) | Self::Mixed { scaffold: exec, .. } => exec,
+            Self::Selected(exec) => exec.weights(),
+            Self::Mixed { execution, .. } => execution.weights(),
         }
     }
 
-    pub(crate) fn is_mixed(&self) -> bool {
-        matches!(self, Self::Mixed { .. })
+    // Session-level grants belong to the original allocation domain. A region
+    // may use a different provider or a fork with a different allocation pool.
+    pub(crate) fn allocation_provider(&self) -> &Arc<dyn ExecutionProvider> {
+        match self {
+            Self::Selected(exec) => exec.provider(),
+            Self::Mixed { memory_owner, .. } => memory_owner,
+        }
+    }
+
+    pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
+        self.allocation_provider().as_ref()
+    }
+
+    pub(crate) fn workspace_node_locations(&self) -> &[String] {
+        match self {
+            Self::Selected(exec) => exec.workspace_node_locations(),
+            Self::Mixed {
+                execution,
+                workspace_locations,
+                ..
+            } => workspace_locations.get_or_init(|| {
+                execution
+                    .native_regions()
+                    .flat_map(|region| {
+                        region
+                            .workspace_node_locations()
+                            .iter()
+                            .map(move |location| {
+                                format!("executor {}: {location}", region.instance_id().get())
+                            })
+                    })
+                    .collect()
+            }),
+        }
+    }
+
+    pub(crate) fn single(&self) -> Option<&Executor> {
+        match self {
+            Self::Selected(exec) => Some(exec),
+            Self::Mixed { .. } => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn adopted_native_host_program(&self) -> bool {
+        self.single()
+            .is_some_and(Executor::adopted_native_host_program)
+    }
+
+    /// Independent Device invocations require a complete stateless inventory
+    /// at preparation. There can be no other participants on this boundary.
+    pub(crate) fn is_stateless_device_program(&self) -> bool {
+        matches!(self, Self::Mixed { execution, .. } if execution.whole_device_kernel().is_some())
+    }
+
+    pub(crate) fn has_host_partitions(&self) -> bool {
+        matches!(self, Self::Mixed { execution, .. } if execution.native_regions().next().is_some())
     }
 
     pub(crate) fn into_selected(self, error: impl FnOnce() -> SessionError) -> Result<Executor> {
@@ -46,21 +126,37 @@ impl SessionPlan {
         self.into_selected(|| crate::executor::child_workspace_provider_error().into())
     }
 
-    pub(crate) fn require_selected(&self, error: impl FnOnce() -> SessionError) -> Result<()> {
-        if self.is_mixed() {
-            Err(error())
-        } else {
-            Ok(())
+    pub(crate) fn require_selected(
+        &self,
+        error: impl FnOnce() -> SessionError,
+    ) -> Result<&Executor> {
+        self.single().ok_or_else(error)
+    }
+
+    pub(crate) fn require_selected_mut(
+        &mut self,
+        error: impl FnOnce() -> SessionError,
+    ) -> Result<&mut Executor> {
+        match self {
+            Self::Selected(exec) => Ok(exec),
+            Self::Mixed { .. } => Err(error()),
         }
     }
 
-    pub(crate) fn require_persistent(&self, operation: &str) -> Result<()> {
-        self.require_selected(|| SessionError::HeterogeneousExecutionUnsupported {
+    fn persistent_error(operation: &str) -> SessionError {
+        SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
-                "{operation} requires persistent external state or device-graph capture, which the \
-                 first heterogeneous execution slice deliberately rejects before execution"
+                "{operation} requires persistent external state or device-graph capture, which this mixed plan does not support"
             ),
-        })
+        }
+    }
+
+    pub(crate) fn require_persistent(&self, operation: &str) -> Result<&Executor> {
+        self.require_selected(|| Self::persistent_error(operation))
+    }
+
+    pub(crate) fn require_persistent_mut(&mut self, operation: &str) -> Result<&mut Executor> {
+        self.require_selected_mut(|| Self::persistent_error(operation))
     }
 
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
@@ -73,7 +169,7 @@ impl SessionPlan {
     pub(crate) fn pin_fixed_capacity_kv_capture_symbols(&mut self) -> usize {
         match self {
             Self::Selected(exec) => exec.pin_fixed_capacity_kv_capture_symbols(),
-            // Mixed plans are static and deliberately do not capture.
+            // Static region boundaries need no symbol pins for lane capture.
             Self::Mixed { .. } => 0,
         }
     }
@@ -93,9 +189,9 @@ impl SessionPlan {
     }
 
     // A selected executor contributes exactly one Native region. Mixed
-    // plans contribute their real executors, excluding the empty coordinator.
+    // plans contribute one per Native partition.
     // Opaque dispatches have private caches and no Native kernel counters.
-    fn native_regions(&self) -> impl Iterator<Item = &Executor> {
+    pub(crate) fn native_regions(&self) -> impl Iterator<Item = &Executor> {
         let (one, many) = match self {
             Self::Selected(exec) => (Some(exec), None),
             Self::Mixed { execution, .. } => (None, Some(execution)),
@@ -116,6 +212,9 @@ impl SessionPlan {
     pub(crate) fn warmup(&mut self) -> Result<()> {
         for region in self.native_regions_mut() {
             region.warmup()?;
+        }
+        if let Self::Mixed { execution, .. } = self {
+            execution.warmup_boundaries()?;
         }
         Ok(())
     }
@@ -149,20 +248,38 @@ impl SessionPlan {
         }
     }
 
-    pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+    fn execute_inputs(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        lane: Option<&mut DeviceLane>,
+        outputs: RegionOutputs<'_>,
+    ) -> Result<()> {
         match self {
-            Self::Selected(exec) => Ok(exec.run(inputs)?),
-            Self::Mixed { execution, .. } => execution.run(inputs),
+            Self::Selected(exec) => Ok(exec.execute_inputs(inputs, outputs)?),
+            Self::Mixed { execution, .. } => execution.execute_inputs(inputs, lane, outputs),
         }
     }
 
+    pub(crate) fn run_inputs(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<Vec<Tensor>> {
+        RegionOutputs::tensors(
+            self.graph().outputs().len(),
+            inputs.operation(),
+            |outputs| self.execute_inputs(inputs, lane, outputs),
+        )
+    }
+
+    pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+        self.run_inputs(RegionInputs::Tensors(inputs), None)
+    }
+
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
-        match self {
-            Self::Selected(exec) => Ok(exec.run_outputs(inputs)?),
-            Self::Mixed { execution, .. } => execution
-                .run(inputs)
-                .map(|outputs| outputs.into_iter().map(SessionOutput::Tensor).collect()),
-        }
+        RegionOutputs::values(self.graph().outputs().len(), |outputs| {
+            self.execute_inputs(RegionInputs::Tensors(inputs), None, outputs)
+        })
     }
 
     pub(crate) fn run_outputs_with_maps(
@@ -170,30 +287,29 @@ impl SessionPlan {
         inputs: &[(&str, &Tensor)],
         maps: &[(&str, &nxrt_tensor::map_sequence::MapValue)],
     ) -> Result<Vec<SessionOutput>> {
-        self.require_selected(|| SessionError::UnsupportedModel {
+        if maps.is_empty() {
+            return self.run_outputs(inputs);
+        }
+        let exec = self.require_selected_mut(|| SessionError::UnsupportedModel {
             reason:
                 "map inputs require a selected native executor; build a single-provider session"
                     .into(),
         })?;
-        Ok(self.core_mut().run_outputs_with_maps(inputs, maps)?)
+        Ok(exec.run_outputs_with_maps(inputs, maps)?)
     }
 
     pub(crate) fn run_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.require_selected(|| SessionError::UnsupportedModel {
-            reason: "run_host_inputs cannot lend host input views to a heterogeneous plan; use run with owned Tensor inputs or build a single-provider session".into(),
-        })?;
-        Ok(self.core_mut().run_host_inputs(inputs)?)
+        self.run_inputs(RegionInputs::Host(inputs), None)
     }
 
     pub(crate) fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        self.require_selected(|| scoped_host_graph_error().into())?;
-        Ok(self.core_mut().run_scoped_host_inputs(inputs)?)
+        self.run_inputs(RegionInputs::ScopedHost(inputs), None)
     }
 
     pub(crate) fn run_with_device_bindings(
@@ -201,12 +317,9 @@ impl SessionPlan {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        self.require_persistent("execution with persistent device bindings/state")?;
-        Ok(self.core_mut().run_with_device_bindings(inputs, bindings)?)
-    }
-
-    pub(crate) fn require_scoped_device_bindings(&self) -> Result<()> {
-        self.require_selected(|| scoped_device_binding_error().into())
+        let exec =
+            self.require_persistent_mut("execution with persistent device bindings/state")?;
+        Ok(exec.run_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn run_scoped_host_inputs_with_device_bindings(
@@ -214,10 +327,8 @@ impl SessionPlan {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        self.require_scoped_device_bindings()?;
-        Ok(self
-            .core_mut()
-            .run_scoped_host_inputs_with_device_bindings(inputs, bindings)?)
+        let exec = self.require_selected_mut(|| scoped_device_binding_error().into())?;
+        Ok(exec.run_scoped_host_inputs_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn run_with_caller_sized_kv_tails(
@@ -256,20 +367,18 @@ impl SessionPlan {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        self.require_persistent("mixed-provider device-graph capture")?;
-        Ok(self
-            .core_mut()
-            .try_capture_with_device_bindings(inputs, bindings)?)
+        let exec = self.require_persistent_mut("mixed-provider device-graph capture")?;
+        Ok(exec.try_capture_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
-        self.require_persistent("mixed-provider device-graph replay")?;
-        Ok(self.core_mut().replay_device_graph(bindings)?)
+        let exec = self.require_persistent_mut("mixed-provider device-graph replay")?;
+        Ok(exec.replay_device_graph(bindings)?)
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
-        self.require_persistent("mixed-provider device-graph reset")?;
-        Ok(self.core_mut().reset_device_graph()?)
+        let exec = self.require_persistent_mut("mixed-provider device-graph reset")?;
+        Ok(exec.reset_device_graph()?)
     }
 }
 

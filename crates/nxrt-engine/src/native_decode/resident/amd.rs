@@ -1,6 +1,5 @@
 //! Explicit retained AMD scheduling for a single-sequence decoder.
 
-use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_metadata::{
     DecoderAbi, KvOwnership, SequenceInputKind, StateAliasing, StateKind, StatePortRole,
 };
@@ -334,16 +333,11 @@ impl NativeDecodeSession {
             );
             carry[a] = Some(b);
         }
-        let artifact = self
-            .session
-            .graph()
-            .nodes()
-            .values()
-            .next()
-            .and_then(|node| node.runtime_artifact::<PluginPartitionArtifact>())
-            .context("retained AMD decoder requires its exact compiled strict Device partition")?;
+        let source = provider
+            .resident_program_source(&self.session)
+            .context("retained AMD decoder requires its exact compiled strict Device program")?;
         ensure_hidden_independent_of_indices(
-            artifact.shape_graph(),
+            source,
             &outputs[config.hidden].name,
             &inputs[config.host_inputs[3]].name,
         )?;
