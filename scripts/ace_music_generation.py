@@ -615,7 +615,39 @@ def _planned_song(out_dir, root, seed, *, speculative=False):
     return workflow
 
 
-def _lm_capacity(out_dir, *, planning=False):
+def _bind_state_precision(groups, stage, graph):
+    """Derive both ends of each recurrent state contract from the exported graph."""
+    inputs = {v.name: v.type.tensor_type.elem_type for v in graph.input}
+    outputs = {v.name: v.type.tensor_type.elem_type for v in graph.output}
+    names = {onnx.TensorProto.FLOAT: "float32", onnx.TensorProto.FLOAT16: "float16",
+             onnx.TensorProto.BFLOAT16: "bfloat16"}
+    for group in groups.values():
+        templates = group.get("port_templates", {})
+        if group["kind"] != "recurrent" or stage not in templates:
+            continue
+        bound = []
+        for port in templates[stage]:
+            by_type = {}
+            for layer in port["layers"]["indices"]:
+                source = port["input"].format(layer=layer)
+                target = port["output"].format(layer=layer)
+                dtype = inputs.get(source)
+                if dtype not in names or outputs.get(target) != dtype:
+                    raise ValueError(
+                        f"{stage} requires matching floating state ports {source} and {target}. "
+                        "Re-export LM graphs and metadata together."
+                    )
+                by_type.setdefault(names[dtype], []).append(layer)
+            for dtype, indices in by_type.items():
+                item = copy.deepcopy(port)
+                item["layers"]["indices"] = indices
+                item["contract"]["dtype"] = dtype
+                bound.append(item)
+        templates[stage] = bound
+
+
+def _bind_lm_contracts(out_dir, groups, *, planning=False):
+    """Bind recurrent precision and return the shared validated position capacity."""
     lengths = set()
     stages = ["lm_prelude", "lm_recurrent_block", "lm_coda"]
     if planning:
@@ -624,6 +656,7 @@ def _lm_capacity(out_dir, *, planning=False):
         if not (out_dir / f"{stage}.onnx").is_file():
             raise ValueError(f"Missing {stage}.onnx in {out_dir}. Export all requested LM stages with --only lm metadata.")
         model = onnx.load(out_dir / f"{stage}.onnx", load_external_data=False)
+        _bind_state_precision(groups, stage, model.graph)
         tables = {v.name: v for v in model.graph.initializer}
         required = ["rope_cos_cache", "rope_sin_cache"]
         if stage == "lm_prelude":
@@ -707,7 +740,7 @@ def write_package(
         )
     )
     inputs = root["inputs"]
-    capacity = _lm_capacity(out_dir, planning=planning)
+    capacity = _bind_lm_contracts(out_dir, root["serving"]["state_service"]["groups"], planning=planning)
     inputs["package.sequence_capacity"]["default"] = capacity
     program = audio.audio_workflow(steps, group_denoising=group_denoising)
     package["pipeline"]["additional_workflows"] = {"render_audio": program}
