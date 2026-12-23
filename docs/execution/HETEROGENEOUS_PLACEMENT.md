@@ -197,7 +197,14 @@ Graph outputs and their Host mirrors stay live through publication.
   compiled calls certify the exact stream. The second call must not need
   early staging, and no Device input of the first may need to be reclaimed
   before the second. Other regions keep their individual fences. This does
-  not enable graph capture.
+  not enable graph capture in ordinary sessions.
+- An explicit `SelectedDeviceRun` lane can opt into fixed-pair capture.
+  This slice keeps ingress private to the pair and captures only when all
+  pair outputs are graph outputs with no region consumers. The lane refills
+  inputs in place and publishes owned Host results after replay; dropping
+  the lane releases its captures. Declined pairs use ordinary execution.
+  The first eligible run includes a warmup and a recording attempt. A failed
+  capture or replay is reported for that run and is not retried in that lane.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.
