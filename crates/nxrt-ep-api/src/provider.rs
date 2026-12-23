@@ -3503,6 +3503,23 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
+    /// Attempt a complete Host root when the caller has selected only this
+    /// provider, without fallback or restored EP contexts. Prepare a private
+    /// candidate and retain the source graph's ordered public ports. Return
+    /// `Ok(None)` when there is no complete offer; a failure compiling an
+    /// accepted offer is an error. Return only a program from the supplied
+    /// compiler using the original execution context; any other artifact is
+    /// rejected. A wrapper must not delegate in a way that bypasses its own
+    /// placement or admission policy. This hook is not used in mixed placement.
+    fn try_compile_host_root(
+        &self,
+        _graph: &Graph,
+        _compiler: &dyn GraphKernelCompiler,
+        _context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> HostRootBuildResult {
+        Ok(None)
+    }
+
     /// Compile a previously accepted graph-backed node under its executor's
     /// artifact namespace or an explicitly unscoped ORT callback. Providers
     /// requiring executor-owned artifacts must reject `GraphKernelScope::Unscoped`.

@@ -94,21 +94,6 @@ impl CompiledRegion {
 }
 
 impl CpuExecutionProvider {
-    /// Try the runtime's default root compiler without replacing an installed
-    /// graph compiler or routed expert policy.
-    #[doc(hidden)]
-    pub fn try_compile_default_host_program(
-        &self,
-        graph: &Graph,
-        compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
-        context: &PassContext,
-    ) -> nxrt_ep_api::HostRootBuildResult {
-        if !self.initialized || self.graph_compiler.is_some() || self.expert_target.is_some() {
-            return Ok(None);
-        }
-        self.compile_whole_host_program(graph, compiler, context)
-    }
-
     /// Compile one complete source region as a root Host program. A caller
     /// adopting that program can keep ordinary session bindings and graph
     /// APIs rather than wrapping it as an opaque node in another executor.

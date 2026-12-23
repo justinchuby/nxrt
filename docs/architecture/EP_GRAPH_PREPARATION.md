@@ -295,6 +295,9 @@ reported to the caller, not retried on the next provider. An eligible session
 with an initialized linked CPU provider and typed tensor ports probes one
 complete Host region, even when the caller explicitly selects the provider.
 This applies to files, encoded models, and IR with its original weights.
+The session requests the root through the same provider hook rather than
+looking for a particular implementation. Providers without a complete
+Host offer decline the probe.
 The default probe does not replace an installed graph compiler or an explicit
 routed expert policy. The compiler checks the tensor ports and private graph
 bodies when deciding whether to offer the root; the session chooses when to

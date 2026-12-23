@@ -85,7 +85,7 @@ pub(crate) fn build_selected_host_cover(
     )
 }
 
-pub(crate) fn try_compile_cpu_program(
+pub(crate) fn try_compile_host_root(
     graph: &Graph,
     weights: &Arc<WeightStore>,
     providers: &crate::ExecutionProviderOrder,
@@ -93,14 +93,11 @@ pub(crate) fn try_compile_cpu_program(
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
 ) -> Result<Option<Executor>> {
-    let Some(cpu) = providers
-        .primary
-        .as_any()
-        .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
-    else {
-        return Ok(None);
-    };
-    if !providers.additional.is_empty() || nxrt_loader::ep_context_nodes(graph).next().is_some() {
+    let provider = &providers.primary;
+    if !providers.additional.is_empty()
+        || !provider.device_id().is_host_accessible()
+        || nxrt_loader::ep_context_nodes(graph).next().is_some()
+    {
         return Ok(None);
     }
     let compiler = nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits);
@@ -108,7 +105,8 @@ pub(crate) fn try_compile_cpu_program(
     if let Some(path) = model_path {
         context = context.with_model_path(path);
     }
-    cpu.try_compile_default_host_program(graph, &compiler, &context)
+    provider
+        .try_compile_host_root(graph, &compiler, &context)
         .map_err(
             |error| match error.downcast::<nxrt_executor::RuntimeError>() {
                 Ok(error) => SessionError::from(*error),
@@ -121,7 +119,7 @@ pub(crate) fn try_compile_cpu_program(
                     },
                     Err(source) => SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderOperationFailed {
-                            provider: cpu.name().into(),
+                            provider: provider.name().into(),
                             operation: "compiling the root Host program".into(),
                             source,
                         },
