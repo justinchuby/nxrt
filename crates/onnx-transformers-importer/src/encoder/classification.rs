@@ -10,7 +10,7 @@ use nxrt_mobius::models::encoder::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-fn label_count(
+pub(super) fn label_count(
     declared: Option<usize>,
     id_to_label: Option<&BTreeMap<usize, String>>,
     label_to_id: Option<&BTreeMap<String, usize>>,

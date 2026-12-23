@@ -39,6 +39,7 @@ pub(crate) enum EncoderTask {
     ReplacedTokenDetection,
     BertPretraining,
     NextSentencePrediction,
+    AlbertPretraining,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +93,9 @@ impl EncoderTask {
             ),
             Self::BertPretraining | Self::NextSentencePrediction => anyhow::bail!(
                 "{architecture} is not declared as a BERT sentence-relationship checkpoint; use BertForPreTraining, MegatronBertForPreTraining or the corresponding ForNextSentencePrediction class"
+            ),
+            Self::AlbertPretraining => anyhow::bail!(
+                "{architecture} is not declared as a sentence-order pretraining checkpoint; use AlbertForPreTraining"
             ),
             Self::Features => {}
         }
@@ -199,6 +203,21 @@ pub fn import_next_sentence_prediction_checkpoint(
         admission,
         options,
         EncoderTask::NextSentencePrediction,
+    )
+}
+
+/// Build ALBERT pretraining inference with `prediction_logits` and `sop_logits`.
+/// Training losses are not part of the graph.
+pub fn import_albert_pretraining_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::AlbertPretraining,
     )
 }
 

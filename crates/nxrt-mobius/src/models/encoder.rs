@@ -176,7 +176,7 @@ pub enum EncoderHead {
     /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
     MaskedLanguageModel(Box<MaskedLanguageHead>),
     /// Emit both per-token vocabulary logits and the first-token sentence relationship logits.
-    BertPretraining(Box<BertPretrainingHead>),
+    Pretraining(Box<EncoderPretrainingHead>),
     /// Emit one vector of raw scores from the first token of the sequence.
     SequenceClassification(Box<SequenceClassificationHead>),
     /// Apply a task-selected projection, optionally after a normalized transform.
@@ -199,9 +199,25 @@ pub struct MaskedLanguageHead {
 }
 
 #[derive(Clone, Debug)]
-pub struct BertPretrainingHead {
+pub struct EncoderPretrainingHead {
     pub masked: MaskedLanguageHead,
     pub sentence: SequenceClassificationHead,
+    pub objective: SentenceObjective,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SentenceObjective {
+    NextSentence,
+    SentenceOrder,
+}
+
+impl SentenceObjective {
+    fn output_name(self) -> &'static str {
+        match self {
+            Self::NextSentence => "seq_relationship_logits",
+            Self::SentenceOrder => "sop_logits",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1282,11 +1298,11 @@ impl NonCausalEncoder {
                             Some(head.vocab_size),
                         ))
                     }
-                    EncoderHead::BertPretraining(head) => {
+                    EncoderHead::Pretraining(head) => {
                         if head.sentence.labels != 2 {
                             return Err(bad(format!(
-                                "BERT sentence relationship requires two output rows, got {}; restore the original sentence head",
-                                head.sentence.labels
+                                "{} requires two output rows, got {}; restore the original sentence head",
+                                head.objective.output_name(), head.sentence.labels
                             )));
                         }
                         let sentence = self.sequence_classification_logits(scope, &head.sentence, &x)?;
@@ -1294,7 +1310,7 @@ impl NonCausalEncoder {
                         Ok((HeadValues::Pair {
                             primary: masked,
                             secondary: sentence,
-                            secondary_name: "seq_relationship_logits",
+                            secondary_name: head.objective.output_name(),
                         }, "prediction_logits", head.masked.vocab_size, false, Some(head.masked.vocab_size)))
                     }
                     EncoderHead::SequenceClassification(head) => {
