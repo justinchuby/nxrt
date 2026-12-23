@@ -187,7 +187,14 @@ impl PluginRuntime {
             // SAFETY: the factory and its callback are pinned by this runtime.
             let stream_aware = unsafe { (*runtime.factory).IsStreamAware }
                 .is_some_and(|query| unsafe { query(runtime.factory) });
-            runtime.device = Some(super::device::DeviceBoundary::new(info, stream_aware));
+            let access = library.contract.device_access().ok_or_else(|| runtime.load_error(
+                "Device registration requires explicit storage access. Select a Device factory before registering an allocator",
+            ))?;
+            runtime.device = Some(super::device::DeviceBoundary::new(
+                info,
+                stream_aware,
+                access,
+            ));
         } else {
             runtime.require_host_memory_boundary()?;
         }
@@ -492,7 +499,7 @@ pub(super) struct PluginKernelShared {
     pub(super) index: usize,
     pub(super) calls: AtomicU64,
     pub(super) device_label: Arc<str>,
-    pub(super) dynamic_output_dtypes: Option<Vec<nxrt_ir::DataType>>,
+    pub(super) ports: CompiledPorts,
     pub(super) host_provider: Arc<dyn crate::ExecutionProvider>,
     pub(super) resource_domain: Option<crate::resources::ResourceDomain>,
     // Bound once for a selected region. Ordinary per-call Host kernels
@@ -501,13 +508,52 @@ pub(super) struct PluginKernelShared {
     pub(super) scratch_peak: Arc<AtomicUsize>,
     pub(super) input_bindings: super::host::CompiledInputBindings,
     pub(super) context_scratch: Mutex<Vec<super::host::HostContextScratch>>,
-    pub(super) device_contract: Option<super::device::DeviceContract>,
 }
 
 unsafe impl Send for PluginKernelShared {}
 unsafe impl Sync for PluginKernelShared {}
 
+/// A claim has exactly one allocation strategy. Device geometry describes
+/// its ports, while access and synchronization belong to the live runtime.
+#[derive(Clone)]
+pub(super) enum CompiledPorts {
+    Host,
+    KernelSized(Vec<nxrt_ir::DataType>),
+    Device(super::device::DeviceGeometry),
+}
+
+impl CompiledPorts {
+    pub(super) fn device(&self) -> Option<&super::device::DeviceGeometry> {
+        match self {
+            Self::Device(geometry) => Some(geometry),
+            _ => None,
+        }
+    }
+
+    fn kernel_sized(&self) -> Option<&[nxrt_ir::DataType]> {
+        match self {
+            Self::KernelSized(dtypes) => Some(dtypes),
+            _ => None,
+        }
+    }
+}
+
 impl PluginKernelShared {
+    pub(super) fn resident_geometry(&self) -> Result<&super::device::DeviceGeometry> {
+        use super::device::{DeviceAccess, kernel_error};
+        let boundary = self.runtime.device.as_ref().ok_or_else(|| kernel_error(
+            "resident invocation requires an opted-in Device plan; select a registered Device factory",
+        ))?;
+        if boundary.access != DeviceAccess::Resident {
+            return Err(kernel_error(
+                "staged Device partitions do not expose resident tensors or external bindings; use the strict Device profile",
+            ));
+        }
+        self.ports.device().ok_or_else(|| kernel_error(
+            "resident bindings require compiled Device ports; recompile the region with its original Device factory",
+        ))
+    }
+
     pub(super) fn bind_resources(
         &mut self,
         resources: Arc<crate::resources::ExecutionResources>,
@@ -660,6 +706,14 @@ impl ResolvedDeviceInvocation<'_> {
 }
 
 impl PreparedDeviceInvocation {
+    fn geometry(&self) -> &super::device::DeviceGeometry {
+        self.kernel
+            .shared
+            .ports
+            .device()
+            .expect("prepared Device invocation")
+    }
+
     /// Borrow the exact compiled region for independent bindings or a new
     /// output policy without reselecting the provider or recompiling.
     pub fn kernel(&self) -> &PluginCompiledKernel {
@@ -767,10 +821,7 @@ impl PreparedDeviceInvocation {
 
     /// Whether each invocation requires a complete explicit boundary binding.
     pub fn requires_extents(&self) -> bool {
-        matches!(
-            self.kernel.shared.device_contract,
-            Some(super::device::DeviceContract::Explicit(_))
-        )
+        matches!(self.geometry(), super::device::DeviceGeometry::Explicit(_))
     }
 
     /// Resolve every port before allocating or uploading any input. A static
@@ -785,11 +836,7 @@ impl PreparedDeviceInvocation {
             ));
         }
         let shared = &self.kernel.shared;
-        let partition = shared
-            .device_contract
-            .as_ref()
-            .expect("prepared Device invocation")
-            .invocation_partition(extents)?;
+        let partition = self.geometry().invocation_partition(extents)?;
         Ok(ResolvedDeviceInvocation { shared, partition })
     }
 
@@ -954,11 +1001,7 @@ impl PreparedDeviceInvocation {
         fill: impl FnOnce(&mut [u8]) -> Result<()>,
     ) -> Result<super::PluginDeviceTensor> {
         let shared = &self.kernel.shared;
-        let contract = shared
-            .device_contract
-            .as_ref()
-            .expect("prepared Device invocation")
-            .invocation_partition(extents)?;
+        let contract = self.geometry().invocation_partition(extents)?;
         super::device::upload_filled_input(shared, &contract, slot, fill)
     }
 
@@ -989,11 +1032,7 @@ impl PreparedDeviceInvocation {
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PluginDeviceTensor> {
         let shared = &self.kernel.shared;
-        let contract = shared
-            .device_contract
-            .as_ref()
-            .expect("prepared Device invocation")
-            .invocation_partition(extents)?;
+        let contract = self.geometry().invocation_partition(extents)?;
         super::device::upload_resident_input(shared, &contract, slot, bytes, storage, None)
     }
 
@@ -1037,11 +1076,7 @@ impl PreparedDeviceInvocation {
         ports: &mut super::PluginDevicePorts,
     ) -> Result<Vec<super::PluginDeviceOutput<T::Output>>> {
         let shared = &self.kernel.shared;
-        let partition = shared
-            .device_contract
-            .as_ref()
-            .expect("prepared Device invocation")
-            .invocation_partition(extents)?;
+        let partition = self.geometry().invocation_partition(extents)?;
         super::device::execute_prepared_device(
             shared,
             &partition,
@@ -1063,29 +1098,19 @@ impl PluginCompiledKernel {
         &self,
         producer: Box<dyn FnMut(usize) -> Result<usize>>,
     ) -> Result<Vec<u8>> {
-        self.require_external_device_invocation()?;
-        let contract = self
-            .shared
-            .device_contract
-            .as_ref()
-            .expect("checked Device plan")
-            .static_partition()?;
+        let contract = self.external_partition()?;
         super::device::execute_external_to_host(&self.shared, contract, producer)
     }
 
     /// Check that a Session can prepare a single-input external invocation.
     #[doc(hidden)]
     pub fn require_external_device_invocation(&self) -> Result<()> {
+        self.external_partition().map(|_| ())
+    }
+
+    fn external_partition(&self) -> Result<&super::device::Partition> {
         self.require_stateless_semantic_inventory()?;
-        let contract = self
-            .shared
-            .device_contract
-            .as_ref()
-            .ok_or_else(|| {
-                super::device::kernel_error("external producer requires an opted-in Device plan")
-            })?
-            .static_partition()?;
-        contract.require_resident()?;
+        let contract = self.shared.resident_geometry()?.static_partition()?;
         if contract.input_count() != 1 || contract.output_count() != 1 {
             return Err(super::device::kernel_error(
                 "external producer requires exactly one compiled input and output",
@@ -1105,7 +1130,7 @@ impl PluginCompiledKernel {
                 "plugin lacks external device range validation v1; use plugin-owned storage",
             ));
         }
-        Ok(())
+        Ok(contract)
     }
 
     /// Submit one external input on this stateless Device kernel's exact stream.
@@ -1119,13 +1144,7 @@ impl PluginCompiledKernel {
         &self,
         producer: Box<dyn FnMut(usize) -> Result<usize>>,
     ) -> Result<super::PluginDeviceTensor> {
-        self.require_external_device_invocation()?;
-        let contract = self
-            .shared
-            .device_contract
-            .as_ref()
-            .expect("checked Device plan")
-            .static_partition()?;
+        let contract = self.external_partition()?;
         super::device::execute_external_to_device(&self.shared, contract, producer)
     }
 
@@ -1138,9 +1157,7 @@ impl PluginCompiledKernel {
         let shared = Arc::get_mut(&mut self.shared).ok_or_else(|| super::device::kernel_error(
             "cannot attach resources to a shared Device kernel. Bind the original compiled kernel before preparing calls or cloning it",
         ))?;
-        shared.device_contract.as_ref().ok_or_else(|| super::device::kernel_error(
-            "binding Device resources requires a strict Device kernel. Pass Host resources through the invocation context",
-        ))?.resident_output_count()?;
+        shared.resident_geometry()?;
         shared.bind_resources(resources)
     }
 
@@ -1177,14 +1194,7 @@ impl PluginCompiledKernel {
         dispositions: &[super::PluginOutputDisposition],
     ) -> Result<PreparedDeviceInvocation> {
         self.require_stateless_semantic_inventory()?;
-        let contract = self
-            .shared
-            .device_contract
-            .as_ref()
-            .ok_or_else(|| {
-                super::device::kernel_error("resident invocation requires an opted-in Device plan; select the strict Device profile")
-            })?;
-        let output_count = contract.resident_output_count()?;
+        let output_count = self.shared.resident_geometry()?.output_count();
         if dispositions.len() != output_count {
             return Err(super::device::kernel_error(format!(
                 "expected {output_count} output dispositions, got {}; specify one disposition per compiled port",
@@ -1216,12 +1226,12 @@ impl PluginCompiledKernel {
     /// Inspect the allocation protocol selected for this compiled plan.
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub fn uses_kernel_sized_outputs_for_test(&self) -> bool {
-        self.shared.dynamic_output_dtypes.is_some()
+        self.shared.ports.kernel_sized().is_some()
     }
 
     /// Maximum compact Host verification rows certified by this exact plan.
     pub fn host_kv_tail_rows(&self, input: &str, output: &str, positions: &str) -> Option<u32> {
-        self.shared.dynamic_output_dtypes.as_ref()?;
+        self.shared.ports.kernel_sized()?;
         let symbol: &[u8] = b"nxrt_query_host_kv_tail_v1\0";
         #[cfg(feature = "staged-kv-tail-test-probe")]
         let symbol = if staged_tail_opted_in() {
@@ -1239,10 +1249,7 @@ impl PluginCompiledKernel {
         output: &str,
         positions: &str,
     ) -> Option<u32> {
-        if self.shared.dynamic_output_dtypes.is_some()
-            || self.shared.device_contract.is_some()
-            || !staged_tail_opted_in()
-        {
+        if !matches!(self.shared.ports, CompiledPorts::Host) || !staged_tail_opted_in() {
             return None;
         }
         self.query_host_kv_tail_rows(
@@ -1260,7 +1267,7 @@ impl PluginCompiledKernel {
         output: &str,
         positions: &str,
     ) -> Option<u32> {
-        if self.shared.dynamic_output_dtypes.is_some() || self.shared.device_contract.is_some() {
+        if !matches!(self.shared.ports, CompiledPorts::Host) {
             return None;
         }
         self.query_host_kv_tail_rows(
@@ -1490,7 +1497,7 @@ impl Kernel for PluginCompiledKernel {
         outputs: &mut [TensorMut],
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<()> {
-        if let Some(contract) = &self.shared.device_contract {
+        if let Some(contract) = self.shared.ports.device() {
             let contract = contract.static_partition()?;
             if kernel_execution_context.resources().is_some()
                 || kernel_execution_context.workspace().is_some()
@@ -1529,7 +1536,7 @@ impl Kernel for PluginCompiledKernel {
     }
 
     fn has_kernel_sized_outputs(&self) -> bool {
-        self.shared.dynamic_output_dtypes.is_some()
+        self.shared.ports.kernel_sized().is_some()
     }
 
     fn execute_kernel_sized(
@@ -1539,7 +1546,7 @@ impl Kernel for PluginCompiledKernel {
 
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<crate::KernelSizedOutput>>> {
-        let dtypes = self.shared.dynamic_output_dtypes.as_ref().ok_or_else(|| {
+        let dtypes = self.shared.ports.kernel_sized().ok_or_else(|| {
             EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
         })?;
         self.compute(
@@ -1555,7 +1562,7 @@ impl Kernel for PluginCompiledKernel {
     }
 
     fn supports_bound_kernel_sized_outputs(&self) -> bool {
-        self.shared.dynamic_output_dtypes.is_some()
+        self.shared.ports.kernel_sized().is_some()
     }
 
     fn execute_bound_kernel_sized(
@@ -1565,7 +1572,7 @@ impl Kernel for PluginCompiledKernel {
         bound: &mut [Option<TensorMut>],
         kernel_execution_context: crate::resources::KernelExecutionContext<'_>,
     ) -> Result<Vec<Option<crate::KernelSizedOutput>>> {
-        let dtypes = self.shared.dynamic_output_dtypes.as_ref().ok_or_else(|| {
+        let dtypes = self.shared.ports.kernel_sized().ok_or_else(|| {
             EpError::KernelFailed("plugin kernel was compiled with static output allocation".into())
         })?;
         let mut context = HostKernelContext::dynamic_with_compiled_bindings(

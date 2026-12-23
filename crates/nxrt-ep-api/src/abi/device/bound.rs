@@ -476,7 +476,7 @@ impl Drop for DispatchReservation<'_> {
 impl InvocationStream {
     fn ordered_handle(&self, shared: &PluginKernelShared) -> Option<usize> {
         if !Arc::ptr_eq(&self.runtime, &shared.runtime)
-            || !matches!(&shared.device_contract, Some(DeviceContract::Static(partition)) if !partition.staged_only)
+            || !matches!(shared.resident_geometry(), Ok(DeviceGeometry::Static(_)))
         {
             return None;
         }

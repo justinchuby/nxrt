@@ -91,6 +91,11 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
         *pending = *current->scratch;
         current->scratch = NULL;
     }
+    if (mode == 22) {
+        *pending = -*pending;
+        current->pending = NULL;
+        return NULL;
+    }
     if (mode == 20 && packed_projection) {
         current->pending = NULL;
         return NULL;
@@ -99,7 +104,7 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
     if (mode == 18 || mode == 21) current->pending = NULL;
     return NULL;
 }
-static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19 || mode == 20 || mode == 21; }
+static bool stream_aware(const OrtEpFactory *factory) { return mode == 1 || mode == 4 || mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 18 || mode == 19 || mode == 20 || mode == 21 || mode == 22; }
 static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *device,
                                 const OrtKeyValuePairs *options, OrtSyncStreamImpl **out) {
     if (mode == 11 && retained_allocations)
@@ -161,6 +166,12 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
             if (!strcmp(op, mode == 19 ? "TestAppend" : mode == 20 ? "Deferred" : "Add"))
                 return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
         }
+        return NULL;
+    }
+    if (mode == 22) {
+        for (size_t i = 0; i < count; ++i)
+            CHECK(api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(
+                support, &nodes[i], 1, NULL));
         return NULL;
     }
     if (mode == 6) {
@@ -629,22 +640,38 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         *(float *)z = *(const float *)x + compiled_weight - *(const float *)y;
         return NULL;
     }
-    if (mode == 6) {
+    if (mode == 6 || mode == 22) {
         size_t count;
         const OrtValue *input;
         OrtValue *output;
         const void *src;
         void *dst;
-        const int64_t shape[] = {2};
         CHECK(api->KernelContext_GetInputCount(context, &count));
         if (count != 1)
             return api->CreateStatus(ORT_FAIL, "staged initializer leaked into runtime inputs");
         CHECK(api->KernelContext_GetInput(context, 0, &input));
+        size_t bytes;
+        CHECK(api->GetTensorSizeInBytes(input, &bytes));
+        if ((mode == 6 && bytes != 2 * sizeof(float)) ||
+            (mode == 22 && bytes != sizeof(float) && bytes != 3 * sizeof(float)))
+            return api->CreateStatus(ORT_FAIL, "unexpected staged input extent");
+        const int64_t shape[] = {(int64_t)(bytes / sizeof(float))};
         CHECK(api->GetTensorData(input, &src));
         CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
         CHECK(api->GetTensorMutableData(output, &dst));
-        for (size_t i = 0; i < 2; ++i)
-            ((float *)dst)[i] = ((const float *)src)[i] + compiled_weight;
+        for (size_t i = 0; i < (size_t)shape[0]; ++i)
+            ((float *)dst)[i] = mode == 22 ? -((const float *)src)[i] :
+                                             ((const float *)src)[i] + compiled_weight;
+        if (mode == 22) {
+            // Leave the first element unfinished until the issuing stream
+            // flushes. Readback must observe the completed vector.
+            void *stream;
+            CHECK(api->KernelContext_GetGPUComputeStream(context, &stream));
+            if (!stream)
+                return api->CreateStatus(ORT_FAIL, "staged pair requires a stream");
+            *(float *)dst = *(const float *)src;
+            ((struct ResidentStream *)stream)->pending = dst;
+        }
         ++staged_compute_calls;
         return NULL;
     }
@@ -676,6 +703,18 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
     ++compile_calls;
+    if (mode == 22) {
+        if (count != 2)
+            return api->CreateStatus(ORT_FAIL, "expected two independent staged claims");
+        for (size_t i = 0; i < count; ++i) {
+            size_t nodes;
+            CHECK(api->Graph_GetNumNodes(graphs[i], &nodes));
+            if (nodes != 1)
+                return api->CreateStatus(ORT_FAIL, "expected one Neg per staged claim");
+            infos[i] = &info;
+        }
+        return NULL;
+    }
     if (mode == 20) {
         ++deferred_compiles;
         if (fail_deferred_compile)
@@ -858,7 +897,7 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
     int staged = 0;
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
-    if (staged != (mode == 6))
+    if (staged != (mode == 6 || mode == 22))
         return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
     if (mode != 17 && count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
         return api->CreateStatus(ORT_FAIL, "fixture reached Host CreateEp");
@@ -948,7 +987,7 @@ static bool can_copy(const OrtDataTransferImpl *transfer, const OrtMemoryDevice 
                      const OrtMemoryDevice *dst) { return true; }
 static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtValue **dst,
                        OrtSyncStream **streams, size_t count) {
-    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && mode != 20 && streams != NULL))
+    if (count != 1 || (mode == 4 ? !streams || !*streams || copies : mode != 5 && mode != 6 && mode != 7 && mode != 8 && mode != 9 && mode != 10 && mode != 11 && mode != 19 && mode != 20 && mode != 22 && streams != NULL))
         return api->CreateStatus(ORT_FAIL, "expected one synchronous boundary copy");
     if (mode == 5 || mode == 7 || mode == 8 || mode == 9 || mode == 10) {
         if (streams && *streams)
@@ -961,7 +1000,7 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     CHECK(api->GetTensorData(src[0], &from));
     CHECK(api->GetTensorMutableData(dst[0], &to));
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
-    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19 || mode == 20 || mode == 21)
+    if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19 || mode == 20 || mode == 21 || mode == 22)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
     if (mode == 19 || mode == 20) {
         // Synchronous uploads and downloads can both omit the stream.
@@ -1067,6 +1106,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "missing-release") ? 16 :
            name && (!strcmp(name, "host-add") || !strcmp(name, "host-scoped-add")) ? 17 :
            name && !strncmp(name, "growth-", 7) ? 21 :
+           name && !strcmp(name, "staged-pair") ? 22 :
            (pair_feed || pair_decline || (name && !strcmp(name, "feedback-pair"))) ? 18 : 0;
     if (mode == 17) require_scope = !strcmp(name, "host-scoped-add");
     if (mode == 14 || mode == 15) {
