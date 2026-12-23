@@ -698,7 +698,7 @@ pub(super) fn build_whole_candidate(
 
 fn automatic_host_fallback(
     graph: &Graph,
-    ep: &dyn ExecutionProvider,
+    ep: &Arc<dyn ExecutionProvider>,
     environment: &SessionBuildEnvironment,
 ) -> Option<Arc<dyn ExecutionProvider>> {
     let selected = &environment.selected;
@@ -710,7 +710,7 @@ fn automatic_host_fallback(
         return None;
     }
     let fallback = ep.host_region_compiler()?.automatic_host_fallback()?;
-    if fallback.host_region_compiler().is_some()
+    if Arc::ptr_eq(ep, &fallback)
         || selected
             .fallback_ep
             .as_ref()
@@ -747,7 +747,7 @@ fn try_build(
     if require_cuda {
         return Ok(None);
     }
-    let host_fallback = automatic_host_fallback(graph, ep.as_ref(), environment);
+    let host_fallback = automatic_host_fallback(graph, ep, environment);
     let discover_host = host_fallback.is_some();
     if ep.device_type() == DeviceType::Cpu && !discover_host {
         return Ok(None);

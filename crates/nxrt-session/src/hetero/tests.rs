@@ -11284,6 +11284,98 @@ fn ordered_terminal_fallback_does_not_mask_a_selected_region_with_a_missing_hand
 }
 
 #[test]
+fn automatic_host_placement_reuses_the_configured_compiling_cpu() {
+    let mut graph = build_chain(&["Neg"]);
+    let neg = graph.topological_order().unwrap()[0];
+    let negated = graph.outputs()[0];
+    let offset = graph.create_named_value("offset", DataType::Float32, static_shape([4]));
+    graph.set_initializer(offset, inline_f32(&[4], &[10., 20., 30., 40.]));
+    let y = graph.create_named_value("out", DataType::Float32, static_shape([4]));
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(negated), Some(offset)],
+        vec![y],
+    ));
+    graph.set_outputs(vec![y]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    assert!(cpu.host_region_compiler().is_some());
+
+    for (enabled, configured, expect_cover) in [
+        (true, Some(cpu.clone()), true),
+        (true, None, true),
+        (true, Some(cpu_slot(1).provider), false),
+        (false, Some(cpu.clone()), false),
+    ] {
+        let mut primary = AcceleratorEp::new(vec![]);
+        let queries = ModelPathLog::default();
+        primary.host_model_paths = Some(queries.clone());
+        primary.host_offers = Some(vec![SourceRegionClaim {
+            node_ids: vec![neg],
+            input_values: graph.node(neg).input_values().collect(),
+            output_values: vec![negated],
+            lowered_work: None,
+        }]);
+        primary.return_host_artifact = true;
+        primary.automatic_host_fallback = Some(cpu.clone());
+        let primary = Arc::new(primary);
+        let result = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(primary.clone()),
+            false,
+            enabled,
+            configured,
+            None,
+            &limits,
+        );
+        if !expect_cover {
+            assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+            assert!(primary.compiled_host_claims.lock().unwrap().is_empty());
+            if enabled {
+                assert!(
+                    queries.lock().unwrap().is_empty(),
+                    "a different CPU is not authorized"
+                );
+            }
+            continue;
+        }
+
+        let mut plan = result.unwrap();
+        assert!(Arc::ptr_eq(plan.allocation_provider(), &cpu));
+        let plan_view = &plan.routing().unwrap().program.plan;
+        assert!(plan_view.is_compiled_host_cover());
+        assert_eq!(plan_view.partitions.len(), 2);
+        assert_eq!(plan_view.partitions[0].nodes, [neg]);
+        let cpu_region = &plan_view.partitions[1];
+        assert_eq!(cpu_region.ep, EpId(1));
+        assert_eq!(cpu_region.nodes, [add]);
+        let source = plan_view.legalized_graph.as_deref().unwrap();
+        assert!(
+            cpu_region
+                .selected_source_offer(source, &cpu)
+                .unwrap()
+                .is_some(),
+            "compile with the exact installed CPU compiler, not a fork"
+        );
+        assert!(cpu_region.inputs.contains(&offset));
+        assert_eq!(plan_view.transfers.len(), 1);
+        assert_eq!(
+            queries.lock().unwrap().len(),
+            2,
+            "one discovery and one compile"
+        );
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [11., 18., 33., 36.]
+        );
+    }
+}
+
+#[test]
 fn automatic_host_discovery_retries_a_declining_fork_with_the_original_cpu() {
     let graph = build_chain(&["Neg", "RandomUniformLike"]);
     let forks = Arc::new(AtomicUsize::new(0));
