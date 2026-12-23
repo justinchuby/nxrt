@@ -10,6 +10,10 @@
 //! shape the design sanctions for CPU testing. A real CUDA end-to-end check is
 //! gated separately (GPU-only) and is not part of CI.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "device_resources_tests.rs"]
+mod device_resources_tests;
+
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};

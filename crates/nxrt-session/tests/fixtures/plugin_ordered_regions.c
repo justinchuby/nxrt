@@ -50,7 +50,8 @@ static int32_t deferred_api(NxrtBoundDeviceGraphApiV1 *out) {
 static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
     dynamic_scratch = name && !strcmp(name, "dynamic");
-    allow_record = name && !strcmp(name, "record");
+    require_scope = name && !strcmp(name, "scoped");
+    allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     return nxrt_ep_create_governed_factory_v1(
         memory, dynamic_scratch || allow_record || fail_deferred_compile ? "ordered" : name, base, out);

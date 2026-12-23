@@ -85,12 +85,8 @@ pub(super) fn prepare(
         model_path,
         shared_weights,
     } = environment;
-    validate_native_execution_resources(ep.as_ref(), execution_resources.as_deref())?;
-    // Bind the loader-owned mappings once for both direct and nested builds.
-    let execution_resources = execution_resources
-        .as_ref()
-        .map(|resources| resources.bind_initializer_sources(weights.retained_external_mappings()))
-        .transpose()?;
+    let execution_resources =
+        bind_execution_resources(ep.as_ref(), &weights, execution_resources.as_ref())?;
 
     let execution_provider_fallback_report = place_graph(
         &mut graph,
@@ -122,6 +118,19 @@ pub(super) fn prepare(
         child_compiler: options.child_compiler,
         shared_weights,
     })
+}
+
+/// Check the selected provider and bind every admitted mapping before
+/// capability discovery. Child executors reuse an already bound envelope.
+pub fn bind_execution_resources(
+    provider: &dyn ExecutionProvider,
+    weights: &WeightStore,
+    resources: Option<&Arc<ExecutionResources>>,
+) -> Result<Option<Arc<ExecutionResources>>> {
+    validate_native_execution_resources(provider, resources.map(Arc::as_ref))?;
+    Ok(resources
+        .map(|resources| resources.bind_initializer_sources(weights.retained_external_mappings()))
+        .transpose()?)
 }
 
 fn validate_native_execution_resources(

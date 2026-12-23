@@ -962,6 +962,7 @@ fn cold_initializer_owners_survive_model_projection_and_all_runtime_release_call
                     dynamic_output_dtypes: None,
                     host_provider: provider.clone(),
                     resource_domain: None,
+                    device_resources: None,
                     scratch_peak: Arc::new(AtomicUsize::new(0)),
                     input_bindings: CompiledInputBindings::default(),
                     context_scratch: Mutex::new(Vec::new()),

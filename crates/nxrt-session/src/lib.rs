@@ -1125,6 +1125,10 @@ impl SessionBuilder {
     /// foreign-domain receipts fail construction. Unknown/custom receipts are
     /// not certified and remain eligible for copying. Binding does not repeat
     /// mapping funding or add per-run admission.
+    ///
+    /// Compiled Device regions retain the bound scopes with the program.
+    /// Independent invocations may outlive the session and keep the same
+    /// scopes until their last use.
     pub fn execution_resources(
         mut self,
         resources: std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>,
