@@ -863,8 +863,12 @@ impl crate::InferenceSession {
         scratch_bytes_per_region: usize,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
-        let (providers, device_id) =
-            HeterogeneousExecutor::device_cover_providers(host, device.clone(), device.as_ref())?;
+        let (providers, device_id) = HeterogeneousExecutor::device_cover_providers(
+            host,
+            device.clone(),
+            device.as_ref(),
+            DeviceCoverPolicy::SuppliedHostCompiler,
+        )?;
         validate_region_source(graph, &providers, limits)?;
         validate_execution_subset(graph)?;
         let cache = source_view_cache(graph)?;
@@ -1072,7 +1076,7 @@ impl HeterogeneousExecutor {
                 "provider '{}' is not a Native Device plugin; select a compatible governed plugin", device.name(),
             )))?;
         let (mut providers, device_id) =
-            Self::device_cover_providers(host, device.clone(), plugin)?;
+            Self::device_cover_providers(host, device.clone(), plugin, policy)?;
         match validate_region_source(graph, &providers, limits)
             .and_then(|()| validate_execution_subset(graph))
         {
@@ -1281,15 +1285,11 @@ impl HeterogeneousExecutor {
         host: Arc<dyn ExecutionProvider>,
         device: Arc<dyn ExecutionProvider>,
         plugin: &crate::PluginExecutionProvider,
+        policy: DeviceCoverPolicy,
     ) -> Result<([ProviderPlacement; 2], DeviceId)> {
-        use nxrt_ep_api::abi::{PluginDeviceFactory, PluginDeviceGeometry};
-        let Some((PluginDeviceFactory::Governed(memory), PluginDeviceGeometry::Static)) =
-            plugin.spec().contract().resident_binding()
-        else {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "the selected mixed Device path requires a governed strict Device registration with static geometry".into(),
-            });
-        };
+        let ordinal = plugin.static_region_ordinal(policy).ok_or_else(|| SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: "the selected mixed Device path requires a governed strict Device registration with static geometry".into(),
+        })?;
         if host.device_type() != DeviceType::Cpu {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary:
@@ -1297,7 +1297,7 @@ impl HeterogeneousExecutor {
                         .into(),
             });
         }
-        let device_id = DeviceId::new(plugin.spec().device_type(), memory.ordinal());
+        let device_id = DeviceId::new(plugin.spec().device_type(), ordinal);
         if device_id.is_host_accessible() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary:

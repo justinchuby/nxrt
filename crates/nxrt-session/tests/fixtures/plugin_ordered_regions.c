@@ -56,11 +56,37 @@ static OrtStatus *governed(const void *memory, const char *name,
         memory, dynamic_scratch || allow_record || fail_deferred_compile ? "ordered" : name, base, out);
 }
 
+static size_t probes;
+size_t fixture_memory_probes(void) { return probes; }
+
+static int32_t probe(uint32_t ordinal, NxrtDeviceMemoryInfo *out,
+                     char *error, size_t capacity) {
+    ++probes;
+    if (ordinal != 7) return -1;
+    *out = (NxrtDeviceMemoryInfo){64 << 20, 128 << 20};
+    return 0;
+}
+
+static OrtStatus *configured(const void *memory, const char *name,
+                             const OrtApiBase *base, const char *const *keys,
+                             const char *const *values, size_t count, OrtEpFactory **out) {
+    if (memory) return governed(memory, name, base, out);
+    size_t factories = 0;
+    CHECK(CreateEpFactories(name, base, NULL, out, 1, &factories));
+    mode = 20;
+    fail_deferred_compile = name && !strcmp(name, "fail-compile");
+    return NULL;
+}
+
 int32_t nxrt_ep_query_extensions_v1(NxrtEpExtensionsV1 *out, char *error, size_t capacity) {
     if (out->struct_size != sizeof(*out) || out->version != NXRT_EP_EXTENSIONS_VERSION)
         return -1;
     // This image uses immutable ComputeInfos across independent compiles.
-    out->capabilities = NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 |
+    out->probe_device_memory = probe;
+    out->create_configured_factory = configured;
+    out->capabilities = NXRT_EP_EXT_CAP_PROBE_DEVICE_MEMORY_V1 |
+                        NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 |
+                        NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 |
                         NXRT_EP_EXT_CAP_ORDERED_DEVICE_COMPUTE_V1 |
                         NXRT_EP_EXT_CAP_GOVERNED_FACTORY_V1 |
                         NXRT_EP_EXT_CAP_BOUND_DEVICE_GRAPH_V1;

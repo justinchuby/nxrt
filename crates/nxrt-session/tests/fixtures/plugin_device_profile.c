@@ -794,6 +794,7 @@ struct Governance {
     void (*drop_lease)(void *);
     uint64_t (*stat)(const void *, uint8_t);
 };
+static const OrtEpFactory *standard_factory;
 struct GovernedFactory { OrtEpFactory api; struct Governance governor; };
 struct Allocator {
     OrtAllocator api;
@@ -837,7 +838,7 @@ static OrtStatus *create_allocator(OrtEpFactory *factory, const OrtMemoryInfo *i
         return api->CreateStatus(ORT_FAIL, "fixture allocator allocation failed");
     *allocator = (struct Allocator){{.version = ORT_API_VERSION, .Alloc = alloc,
                                      .Free = dealloc, .Info = memory}, info};
-    if (mode == 19 || mode == 20) allocator->governor = &((struct GovernedFactory *)factory)->governor;
+    if (factory != standard_factory && (mode == 19 || mode == 20)) allocator->governor = &((struct GovernedFactory *)factory)->governor;
     *out = &allocator->api;
     return NULL;
 }
@@ -967,6 +968,7 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         staged_infos[0] = staged_infos[1] = NULL;
     }
     copies = 0;
+    standard_factory = &factory;
     *count = capacity ? 1 : 0;
     if (capacity)
         *out = &factory;
@@ -990,7 +992,7 @@ OrtStatus *nxrt_ep_create_governed_factory_v1(const struct Governance *g, const 
 }
 
 OrtStatus *ReleaseEpFactory(OrtEpFactory *factory) {
-    if (mode == 19 || mode == 20) {
+    if (factory != standard_factory && (mode == 19 || mode == 20)) {
         struct GovernedFactory *owned = (struct GovernedFactory *)factory;
         owned->governor.release(owned->governor.context);
         free(owned);

@@ -31,10 +31,32 @@ enum EpContextOverride {
     SuppressDump,
 }
 
+impl crate::InferenceSession {
+    /// Prepare direct Device calls for a complete plugin program in session
+    /// port order. Routed inputs and multi-region programs require a session lane.
+    /// This creates an independent handle. Invoking it does not publish logical
+    /// state or expose any pending outputs from the session.
+    pub fn prepare_resident_invocation(
+        &self,
+        dispositions: &[PluginOutputDisposition],
+    ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
+        use crate::session_plan::SessionPlan;
+        let owner = match &self.exec {
+            SessionPlan::Selected(exec) => exec.provider().as_any()
+                .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>()),
+            SessionPlan::Mixed { execution, .. } =>
+                execution.whole_device_kernel().map(|(owner, _)| owner),
+        }.ok_or_else(|| EpError::KernelFailed(
+            "resident invocation requires one complete Device plugin region. Use the session execution lane for routed ports or multiple regions".into(),
+        ))?;
+        owner.prepare_resident_invocation(self, dispositions)
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum MixedDeviceMemory {
     Governed(usize),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     Probe {
         ordinal: u32,
     },
@@ -924,10 +946,32 @@ impl PluginExecutionProvider {
         self
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     pub(crate) fn prefer_probed_mixed_device_placement(mut self, ordinal: u32) -> Self {
         self.mixed_device_memory = Some(MixedDeviceMemory::Probe { ordinal });
         self
+    }
+
+    pub(crate) fn static_region_ordinal(
+        &self,
+        policy: crate::hetero::DeviceCoverPolicy,
+    ) -> Option<u32> {
+        use nxrt_ep_api::abi::PluginDeviceFactory;
+        let (factory, PluginDeviceGeometry::Static) = self.spec().contract().resident_binding()?
+        else {
+            return None;
+        };
+        match (factory, policy) {
+            (PluginDeviceFactory::Governed(memory), _) => Some(memory.ordinal()),
+            #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
+            (PluginDeviceFactory::Standard(_), crate::hetero::DeviceCoverPolicy::WholeDevice) => {
+                let MixedDeviceMemory::Probe { ordinal } = self.mixed_device_memory? else {
+                    return None;
+                };
+                Some(ordinal)
+            }
+            _ => None,
+        }
     }
 
     fn is_governed_static_device(&self) -> bool {
@@ -965,7 +1009,7 @@ impl PluginExecutionProvider {
         }
         let eligible = match memory {
             MixedDeviceMemory::Governed(_) => self.is_governed_static_device(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
             MixedDeviceMemory::Probe { .. } => {
                 use nxrt_ep_api::abi::{PluginDeviceFactory, extensions};
                 let required = extensions::CAP_PROBE_DEVICE_MEMORY_V1
@@ -982,7 +1026,7 @@ impl PluginExecutionProvider {
         Ok(eligible.then_some(memory))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
     pub(crate) fn probe_governed_mixed_device(
         &self,
         ordinal: u32,
