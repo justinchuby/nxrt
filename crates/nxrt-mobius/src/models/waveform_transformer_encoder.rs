@@ -9,10 +9,11 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     functional::{ConvGeometry, SdpaLayout, SdpaOptions, conv, sdpa},
+    models::encoder::{EncoderActivation, FirstLayerConvParameters, apply_first_layer_convolution},
     nn::{Activation, LayerNorm, Linear, Mlp, read_parameter},
 };
 use disentangled::DisentangledInputs;
-pub use disentangled::DisentangledWaveformPosition;
+pub use disentangled::{DisentangledWaveformPosition, WaveformPositionProjection};
 use nxrt_ir::{Attribute, DataType, Graph};
 use relative::RelativeAttention;
 pub use relative::{GatedRelativePosition, RelativeGate};
@@ -82,11 +83,20 @@ pub struct WaveformTransformerEncoder {
     pub position: PositionEmbedding,
     pub squeeze: Option<TemporalSqueeze>,
     pub relative_position: Option<WaveformRelativePosition>,
+    pub first_layer_conv: Option<WaveformFirstLayerConvolution>,
     pub normalization: EncoderNormalization,
     pub heads: usize,
     pub layers: Vec<TransformerLayer>,
     pub ffn_activation: Activation,
     pub tensors: BTreeMap<String, TensorBinding>,
+}
+
+pub struct WaveformFirstLayerConvolution {
+    pub weight: String,
+    pub bias: String,
+    pub groups: usize,
+    pub activation: EncoderActivation,
+    pub norm: AffineNorm,
 }
 
 pub enum EncoderNormalization {
@@ -101,12 +111,12 @@ pub enum WaveformRelativePosition {
 
 enum RelativeInputs<'a> {
     Gated(&'a GatedRelativePosition, Value),
-    Disentangled(DisentangledInputs),
+    Disentangled(DisentangledInputs<'a>),
 }
 
 enum LayerRelative<'a> {
     Gated(RelativeAttention<'a>),
-    Disentangled(&'a DisentangledInputs),
+    Disentangled(&'a DisentangledInputs<'a>, usize),
 }
 
 pub struct Ports<'a> {
@@ -470,9 +480,9 @@ impl WaveformTransformerEncoder {
                 relative,
                 width,
             )?,
-            Some(LayerRelative::Disentangled(relative)) => self.disentangled_attention(
+            Some(LayerRelative::Disentangled(relative, index)) => self.disentangled_attention(
                 op,
-                layer,
+                (layer, index),
                 relative,
                 [&query, &key, &value],
                 mask,
@@ -613,6 +623,7 @@ impl WaveformTransformerEncoder {
                 None
             };
             let mut mixed = layer_weights.as_ref().map(|weights| weighted(op, &x, weights, 0)).transpose()?;
+            let first_input = self.first_layer_conv.as_ref().map(|_| x.clone());
             let bias = match &self.relative_position {
                 Some(WaveformRelativePosition::Gated(spec)) => {
                     Some(RelativeInputs::Gated(spec, self.relative_bias(op, &x, spec)?))
@@ -626,13 +637,33 @@ impl WaveformTransformerEncoder {
                 x = op.with_scope(format!("transformer/{i}"), |op| {
                     let relative = bias.as_ref().map(|relative| match relative {
                         RelativeInputs::Gated(spec, bias) => LayerRelative::Gated(RelativeAttention { bias, gate: &spec.gates[i] }),
-                        RelativeInputs::Disentangled(input) => LayerRelative::Disentangled(input),
+                        RelativeInputs::Disentangled(input) => LayerRelative::Disentangled(input, i),
                     });
                     self.layer(op, layer, x, keys.as_ref(), width, relative)
                 })?;
                 if let (Some(weights), Some(sum)) = (&layer_weights, &mut mixed) {
                     let term = weighted(op, &x, weights, i + 1)?;
                     *sum = op.add(sum, &term)?;
+                }
+                if i == 0 && (self.layers.len() > 1 || mixed.is_none())
+                    && let (Some(conv), Some(first_input)) = (&self.first_layer_conv, &first_input)
+                {
+                    // The captured block tap precedes the source's external convolution.
+                    x = op.with_scope("first_layer_convolution", |op| {
+                        let weight = self.parameter(&conv.weight, None)?;
+                        let bias = self.parameter(&conv.bias, Some(&[width]))?;
+                        apply_first_layer_convolution(
+                            op,
+                            FirstLayerConvParameters {
+                                weight: &weight, bias: &bias, hidden: width,
+                                groups: conv.groups, activation: conv.activation,
+                            },
+                            first_input,
+                            &x,
+                            encoder_visible.as_ref(),
+                            |op, residual| self.norm(&conv.norm, width)?.forward(op, residual),
+                        )
+                    })?;
                 }
             }
             let visible = if let Some(mixed) = mixed {
