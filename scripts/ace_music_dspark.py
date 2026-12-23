@@ -42,6 +42,7 @@ def target_taps(config, layout, depth):
 
 def export_graphs(
     out, config, taps, music_ids, max_pos, tensor, *, sample=None, sample_history=None, draft_width=None,
+    stop_rows=(),
 ):
     """The tensor callback returns source views, including contiguous vocabulary slices.
 
@@ -50,6 +51,10 @@ def export_graphs(
     """
     if sample is not None and (type(sample_history) is not int or sample_history < 0):
         raise ValueError(f"Set sample_history to the sampler's nonnegative lookback, got {sample_history}")
+    if any(type(i) is not int or not 0 <= i < music_ids.start for i in stop_rows) or (
+        list(stop_rows) != sorted(set(stop_rows))
+    ):
+        raise ValueError("DSpark stop rows must be distinct, sorted token IDs below the music codebook")
     # The drafter declares its own RMSNorm convention, independent of the target.
     model_type = config.get("model_type")
     if model_type not in ("qwen3", "qwen3_5"):
@@ -104,6 +109,11 @@ def export_graphs(
         graph = ir.Graph([], [], nodes=[], opset_imports={"": OPSET}, name=name)
         gb = GraphBuilder(graph)
         op = gb.op
+        # Share one contiguous checkpoint view between both duration modes.
+        # Only eligible logits will reach the sampler, in token-ID order.
+        terminals = stop_rows if name == "draft_propose" else ()
+        rows = slice(terminals[0], music_ids.stop) if terminals else music_ids
+        projection_width = rows.stop - rows.start
 
         def weight(key, shape, rows=None):
             if key in graph.initializers:
@@ -126,7 +136,7 @@ def export_graphs(
 
         def condition(previous, base):
             row = op.Gather(weight("markov_head.markov_w1.weight", (vocab, rank)), previous)
-            bias = linear(row, "markov_head.markov_w2", scores, rank, music_ids)
+            bias = linear(row, "markov_head.markov_w2", projection_width, rank, rows)
             return op.Add(base, bias)
 
         if name == "draft_condition":
@@ -218,7 +228,7 @@ def export_graphs(
                 up = linear(x, prefix + "mlp.up_proj", mid, width)
                 hidden = op.Add(hidden, linear(op.SwiGLU(gate, up), prefix + "mlp.down_proj", width, mid))
             if not append:
-                logits = linear(norm(hidden, "norm"), "lm_head", scores, width, music_ids)
+                logits = linear(norm(hidden, "norm"), "lm_head", projection_width, width, rows)
                 if propose:
                     # Keep the Markov chain and its proposal distributions together.
                     index = gb.input("index", dtype=ir.DataType.INT64, shape=[1])
@@ -228,6 +238,8 @@ def export_graphs(
                     codes, index, draws = onnx_verify.proposal_window(
                         op, codes, index, draws, history=sample_history, width=block,
                     )
+                    if terminals:
+                        allow_stop = gb.input("allow_stop", dtype=ir.DataType.BOOL, shape=[1])
                     previous = anchor
                     proposals = []
                     masses = []
@@ -236,12 +248,16 @@ def export_graphs(
                         row = condition(previous, op.Gather(logits, [i], axis=1))
                         if dtype != ir.DataType.FLOAT:
                             row = op.Cast(row, to=ir.DataType.FLOAT)
+                        if terminals:
+                            end = op.Gather(row, [t - rows.start for t in terminals], axis=2)
+                            end = op.Where(allow_stop, end, [float("-inf")])
+                            row = op.Concat(end, op.Slice(row, [-scores], [projection_width], [2]), axis=2)
                         previous, codes, support, q = sample(op, row, codes, op.Add(index, [i]), draws)
                         proposals.append(previous)
                         masses.append(op.Unsqueeze(q, [0]))
                         supports.append(op.Unsqueeze(support, [0]))
                     # Include one zero-mass bonus row, even for a shortened last block.
-                    def rows(values, zero):
+                    def with_bonus(values, zero):
                         active = op.Slice(op.Concat(*values, axis=0), [0], limit, [0])
                         bonus = op.Expand([zero], op.Shape(values[0]))
                         return op.Concat(active, bonus, axis=0)
@@ -258,7 +274,7 @@ def export_graphs(
                         (supports, "proposal_ids", 0, ir.DataType.INT64),
                         (masses, "proposal_probs", 0.0, ir.DataType.FLOAT),
                     ):
-                        value = rows(values, zero)
+                        value = with_bonus(values, zero)
                         value.type = ir.TensorType(kind)
                         value.shape = ir.Shape(["sequence", "support"])
                         gb.add_output(value, port)

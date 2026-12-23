@@ -101,8 +101,9 @@ def verification_stats(directory, manifest, count, *, stopped=False):
             or not path.is_file() or path.stat().st_size != 16):
         raise ValueError(f"Expected two int64 verification counters at {path}, got {info}")
     rounds, proposed = np.fromfile(path, dtype="<i8").tolist()
-    # Prefill samples one code. Each subsequent round adds one correction or bonus.
-    # A terminal is counted in the final round but omitted from music_codes.
+    # Prefill samples one code. Each nonfinal round adds one correction or bonus.
+    # The final position can instead be an accepted terminal. In all three
+    # cases exclude that position when counting committed music proposals.
     accepted = count + int(stopped) - 1 - rounds
     if not (0 <= accepted <= proposed and (rounds > 0 or (not stopped and count == 1 and rounds == proposed == 0))):
         raise ValueError(f"Inconsistent verification counts at {path}: {count} codes, {rounds} rounds, {proposed} proposals")

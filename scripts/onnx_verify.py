@@ -110,6 +110,13 @@ def prefix_commit(graph, states):
     return ir.Model(commit, ir_version=14)
 
 
+def through_first(op, values, terminal):
+    """Keep a 1-D prefix including its first terminal, or all values if absent."""
+    flags = op.Concat(op.Cast(terminal, to=ir.DataType.INT64), [1], axis=0)
+    first = op.ArgMax(flags, axis=0, keepdims=1)
+    return op.Slice(values, [0], op.Add(first, [1]), [0])
+
+
 def sampled_prefix(op, draft, proposal_ids, proposal_probs, target_ids, target_probs, accept, redraw):
     """Sample a speculative prefix from normalized categorical distributions.
 

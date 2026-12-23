@@ -138,7 +138,8 @@ verifies draft blocks and commits the accepted prefix of each state.
 The workflow emits `verification_counts`, two int64 values for the number
 of rounds and the total proposals including discarded suffixes.
 The runner reports `music_verification` in `timing.json` and in each
-benchmark sample. Its `acceptance` is the fraction of proposals committed.
+benchmark sample. Its `acceptance` counts committed music proposals divided
+by all proposals, excluding a terminal token from the numerator.
 Its `codes_per_round` includes the correction or bonus code and excludes
 the first code sampled during prefill. Undefined ratios are JSON null.
 
@@ -192,8 +193,11 @@ in an existing audio package. Pass `--until-stop --seed 42` to
 `run_ace_music_planned.py`. For DSpark,
 include `--drafter PATH` when exporting the LM and metadata, then combine
 `--dspark` and `--until-stop`. Fixed and variable lengths share the target
-graphs. Only the target can end the song, during prefill, correction or
-bonus sampling. Verification throughput excludes the terminal token.
+and draft graphs. Fixed-length sampling masks both terminal rows. With
+model-selected duration the target can end the song during prefill,
+correction or bonus sampling, or by accepting a proposed terminal.
+The verifier discards everything after the first accepted terminal.
+Verification throughput excludes the terminal token.
 The plan duration conditions the song. The `sample_until_stop` program
 scores both terminal rows alongside the music codebook and stops at the
 first end token, 600 seconds, or the remaining context limit. Only local

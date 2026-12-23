@@ -1233,7 +1233,10 @@ def export_lm(
             out_dir, config, taps, music_ids, max_pos, tensor,
             draft_width=draft_width,
             sample_history=ace_music_generation.REPETITION_WINDOW,
-            sample=ace_music_generation.proposal_sampler(music_ids.start, music_ids.stop - music_ids.start),
+            stop_rows=stops,
+            sample=ace_music_generation.proposal_sampler(
+                music_ids.start, music_ids.stop - music_ids.start + len(stops), stops=stops,
+            ),
         )
         ace_music_generation.write_verify_policy(out_dir, music_ids.start, seed=seed, stops=stops)
 
