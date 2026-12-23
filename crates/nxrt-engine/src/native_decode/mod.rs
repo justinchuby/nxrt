@@ -38,6 +38,13 @@ pub trait HostPlacement: std::any::Any + std::fmt::Debug + Send + Sync {
             "this Host placement only supports a decoder. Select a policy with independent component funding or omit Host placement"
         )
     }
+    /// Bind named input or output axes on this component's private session.
+    /// Returned by the owner from `for_component` or its worker policy.
+    /// Other components may use the same port names with different extents.
+    fn component_dimensions(&self) -> &[(String, usize, usize)] {
+        &[]
+    }
+
     fn attach(
         &self,
         cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,

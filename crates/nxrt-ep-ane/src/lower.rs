@@ -13,6 +13,7 @@ pub(super) struct Plan {
     pub graph: Builder,
     pub inputs: HashMap<Tensor, (usize, Option<super::specialize::Fourier>)>,
     pub outputs: Vec<Tensor>,
+    pub output_shapes: Vec<Vec<usize>>,
 }
 
 fn shape(g: &Graph, id: ValueId) -> Result<Vec<usize>> {
@@ -333,6 +334,11 @@ pub(super) fn plan(g: &Graph, materialize: bool) -> Result<Plan> {
         .collect::<Result<_>>()?;
     Ok(Plan {
         graph: b,
+        output_shapes: g
+            .outputs()
+            .iter()
+            .map(|&id| shape(g, id))
+            .collect::<Result<_>>()?,
         inputs,
         outputs,
     })
