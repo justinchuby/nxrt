@@ -2408,6 +2408,13 @@ pub trait ExecutionProvider: Send + Sync {
     /// Allocate device memory.
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer>;
 
+    /// Allocation granule for prepared, managed Host inputs. Offer only on
+    /// contexts that can export complete granules through stable_input_backing.
+    /// The caller still needs the proof for the exact allocation.
+    fn host_input_granularity(&self) -> Option<usize> {
+        None
+    }
+
     /// Certify physical backing stability for a persistent input export.
     /// Providers opt in per actual allocation, never merely by device type.
     /// `None` keeps the input invocation-bounded. This cold query must not
