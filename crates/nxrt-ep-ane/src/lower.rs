@@ -596,8 +596,19 @@ pub(super) fn op(
             };
             mode.apply(b, x)
         }
+        ("RotaryEmbedding", [x, cos, sin]) if version >= 23 => {
+            return transformer::rotary(b, n, x, cos, sin);
+        }
         ("Attention", [q, k, v])
-            if version >= 23 && only(&["is_causal", "scale", "q_num_heads", "kv_num_heads"]) =>
+            if version >= 23
+                && only(&[
+                    "is_causal",
+                    "scale",
+                    "q_num_heads",
+                    "kv_num_heads",
+                    "softcap",
+                ])
+                && n.attr("softcap").is_none_or(|v| v.as_float() == Some(0.)) =>
         {
             let causal = match n.attr("is_causal").map(|a| a.as_int()) {
                 None | Some(Some(0)) => false,

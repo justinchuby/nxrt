@@ -9,9 +9,9 @@ use crate::{
     resolver::{PreparedComponentDecoder, PreparedDecoder},
     t5::{self, PreparedEncoderDecoder},
     vision::{
-        PreparedVision, VisionKind, beit, clip_classifier, convnext, dinov2, dinov3_vit,
-        efficientnet, levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet,
-        segformer, siglip_classifier, swin, vit,
+        PreparedVision, VisionKind, beit, clip_vision, convnext, dinov2, dinov3_vit, efficientnet,
+        levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet, segformer,
+        siglip_classifier, swin, vit,
     },
     waveform, whisper,
 };
@@ -117,8 +117,9 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     absolute_seq2seq::BLENDERBOT_SMALL,
     FamilyRegistration::new("bloom").with_causal(bloom::prepare),
     FamilyRegistration::new("camembert").with_encoder(roberta::prepare_camembert, true),
-    clip_classifier::REGISTRATION.with_explicit_component("import_clip_text_checkpoint"),
+    clip_vision::REGISTRATION,
     clip_text::REGISTRATION,
+    clip_vision::TOWER,
     convbert::REGISTRATION,
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),

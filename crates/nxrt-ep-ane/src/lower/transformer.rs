@@ -217,6 +217,90 @@ pub(crate) fn attention(
     build().map_err(error)
 }
 
+// Per-token caches are shared by all heads. Keep the unrotated suffix
+// separate so partial RoPE never copies or expands the coefficient tables.
+pub(super) fn rotary(
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+) -> Result<Tensor> {
+    let invalid = || {
+        error(
+            "RotaryEmbedding requires packed [B,S,H*D] with num_heads or [B,H,S,D], even rotary width <= D and matching [B,S,rotary_width/2] caches",
+        )
+    };
+    let mut heads = 0;
+    let mut dim = 0;
+    let mut adjacent = false;
+    for (key, a) in &n.attributes {
+        let v = usize::try_from(a.as_int().ok_or_else(invalid)?).map_err(|_| invalid())?;
+        match key.as_str() {
+            "num_heads" => heads = v,
+            "rotary_embedding_dim" => dim = v,
+            "interleaved" if v <= 1 => adjacent = v == 1,
+            _ => return Err(invalid()),
+        }
+    }
+    let (shape, cache) = match *x.shape() {
+        [batch, seq, width] if heads > 0 && width.is_multiple_of(heads) => {
+            ([batch, seq, heads, width / heads], [batch, seq, 1])
+        }
+        [batch, h, seq, d] if heads == 0 || heads == h => ([batch, h, seq, d], [batch, 1, seq]),
+        _ => return Err(invalid()),
+    };
+    let [batch, m, h, depth] = shape;
+    if dim == 0 {
+        dim = depth;
+    }
+    let half = dim / 2;
+    if half == 0
+        || dim > depth
+        || dim % 2 != 0
+        || cos.shape() != sin.shape()
+        || cos.shape() != [batch, cache[1] * cache[2], half]
+    {
+        return Err(invalid());
+    }
+    let build = || -> std::result::Result<Tensor, ane::GraphError> {
+        let input = if x.shape() == shape {
+            *x
+        } else {
+            b.reshape(x, shape)?
+        };
+        let c = b.reshape(cos, [batch, cache[1], cache[2], half])?;
+        let s = b.reshape(sin, [batch, cache[1], cache[2], half])?;
+        let part = |offset| {
+            if adjacent {
+                b.strided_slice(
+                    &input,
+                    &[0, 0, 0, offset],
+                    &[batch, m, h, dim],
+                    &[1, 1, 1, 2],
+                )
+            } else {
+                b.slice(&input, [0, 0, 0, offset * half], [batch, m, h, half])
+            }
+        };
+        let a = part(0)?;
+        let z = part(1)?;
+        let real = b.subtraction(&b.multiplication(&a, &c)?, &b.multiplication(&z, &s)?)?;
+        let imag = b.addition(&b.multiplication(&z, &c)?, &b.multiplication(&a, &s)?)?;
+        let mut y = b.concat(&[&real, &imag], 3, adjacent)?;
+        if depth > dim {
+            let tail = b.slice(&input, [0, 0, 0, dim], [batch, m, h, depth - dim])?;
+            y = b.concat(&[&y, &tail], 3, false)?;
+        }
+        if let [batch, seq, width] = *x.shape() {
+            b.reshape(&y, [batch, seq, width])
+        } else {
+            Ok(y)
+        }
+    };
+    build().map_err(error)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,6 +340,24 @@ mod tests {
             op(&b, &a, 29, &[q, k, v], false).unwrap().shape(),
             &[2, 16, 64]
         );
+    }
+
+    #[test]
+    fn full_rotary_requires_token_caches_and_supported_revision() {
+        let b = Builder::new();
+        let x = b.placeholder([2, 3, 64], Float16).unwrap();
+        let cache = b.placeholder([2, 3, 8], Float16).unwrap();
+        let mut n = Node::new(NodeId(0), "RotaryEmbedding", vec![], vec![]);
+        assert!(op(&b, &n, 29, &[x, cache, cache], false).is_err());
+        n.attributes.insert("num_heads".into(), Attribute::Int(4));
+        assert_eq!(
+            op(&b, &n, 29, &[x, cache, cache], false).unwrap().shape(),
+            x.shape()
+        );
+        assert!(op(&b, &n, 22, &[x, cache, cache], false).is_err());
+        assert!(op(&b, &n, 29, &[x, cache, x], false).is_err());
+        n.attributes.insert("interleaved".into(), Attribute::Int(2));
+        assert!(op(&b, &n, 29, &[x, cache, cache], false).is_err());
     }
 
     #[test]

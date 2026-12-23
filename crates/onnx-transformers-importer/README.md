@@ -248,6 +248,13 @@ declared Float32 weights. Its classifier averages final patch tokens, excluding
 the class token; joint text-image CLIP and its retrieval embeddings are not
 part of this profile.
 
+`import_clip_vision_checkpoint` accepts original Float32 `CLIPVisionModel`,
+`CLIPVisionModelWithProjection`, or the vision tower of a paired `CLIPModel`.
+Supply normalized square RGB pixels at the original size. The graph returns
+all final token rows without post-normalization, and either a normalized CLS
+pooler row or its raw `image_embeds` projection. These are not L2-normalized
+retrieval embeddings.
+
 Image classification also supports the documented Float32 profiles for BEiT,
 EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
 model's original attention, convolution, and pooling behavior. Supply the

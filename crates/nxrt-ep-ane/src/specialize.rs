@@ -215,6 +215,23 @@ impl Compiler<'_> {
             let shape = dims(g, id)?;
             return projection::projection_constant(g, &self.b, id, &shape, false);
         }
+        if n.op_type == "Attention" && n.inputs().len() == 3 {
+            let dtype = g.value(out).dtype();
+
+            for v in n.input_values() {
+                if g.value(v).dtype() != dtype {
+                    return Err(
+                        "Attention requires matching query, key, value and output types".into(),
+                    );
+                }
+                if matches!(dtype, DataType::Float16 | DataType::BFloat16)
+                    && !self.values.contains_key(&v)
+                {
+                    let t = projection::projection_constant(g, &self.b, v, &dims(g, v)?, false)?;
+                    self.values.insert(v, t);
+                }
+            }
+        }
         if n.op_type == "Gather"
             && n.inputs().len() == 2
             && n.attributes.keys().all(|k| k == "axis")
@@ -495,7 +512,7 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
     matches!(dtype, DataType::Float16 | DataType::BFloat16)
         && !g.value(v).is_graph_output()
         && (n.op_type == "Gemm"
-            || n.op_type == "CausalConvWithState"
+            || matches!(n.op_type.as_str(), "CausalConvWithState" | "Attention")
             || (n.op_type == "Transpose"
                 && n.input_values()
                     .next()
@@ -507,11 +524,12 @@ fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
                     .is_some_and(|x| g.value(x).dtype() == DataType::Float32)))
         && g.uses(v).iter().all(|&(id, slot)| {
             let next = g.node(id);
-            slot == 0
-                && (matches!(
-                    next.op_type.as_str(),
-                    "Gemm" | "CausalConvWithState" | "Transpose"
-                ) || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
+            (next.op_type == "Attention" && slot < 3)
+                || slot == 0
+                    && (matches!(
+                        next.op_type.as_str(),
+                        "Gemm" | "CausalConvWithState" | "Transpose"
+                    ) || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
         })
 }
 

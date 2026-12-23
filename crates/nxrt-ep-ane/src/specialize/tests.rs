@@ -1878,61 +1878,63 @@ fn causal_state_checks_dilation_and_live_history() {
     }
 }
 
+fn run_native(g: Graph, data: &[&[f32]]) -> Vec<Vec<f32>> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    assert_eq!(data.len(), g.inputs().len());
+    let k = crate::AneExecutionProvider
+        .compile_fp32_with_fp16_compute(&g)
+        .unwrap();
+    let layout = |&id| {
+        let d = dims(&g, id).unwrap();
+        let s = compute_contiguous_strides(&d).unwrap();
+        (d, s)
+    };
+    let feeds = g.inputs().iter().map(layout).collect::<Vec<_>>();
+    let dst = g.outputs().iter().map(layout).collect::<Vec<_>>();
+    let inputs = feeds
+        .iter()
+        .zip(data)
+        .map(|((d, s), x)| {
+            assert_eq!(d.iter().product::<usize>(), x.len());
+            TensorView::new(
+                DevicePtr(x.as_ptr().cast()),
+                DataType::Float32,
+                d,
+                s,
+                DeviceId::cpu(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut out = dst
+        .iter()
+        .map(|(d, _)| vec![0f32; d.iter().product()])
+        .collect::<Vec<_>>();
+    let mut outputs = dst
+        .iter()
+        .zip(&mut out)
+        .map(|((d, s), x)| {
+            TensorMut::new(
+                DevicePtrMut(x.as_mut_ptr().cast()),
+                DataType::Float32,
+                d,
+                s,
+                DeviceId::cpu(),
+            )
+        })
+        .collect::<Vec<_>>();
+    k.execute(&inputs, &mut outputs).unwrap();
+    out
+}
+
 #[test]
 #[ignore = "requires Apple Neural Engine"]
 fn native_projection_and_history_match_reference() {
-    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
-    use nxrt_ir::{DeviceId, compute_contiguous_strides};
-    let run = |g: Graph, data: &[&[f32]]| {
-        let k = crate::AneExecutionProvider
-            .compile_fp32_with_fp16_compute(&g)
-            .unwrap();
-        let layout = |&id| {
-            let d = dims(&g, id).unwrap();
-            let s = compute_contiguous_strides(&d).unwrap();
-            (d, s)
-        };
-        let feeds = g.inputs().iter().map(layout).collect::<Vec<_>>();
-        let dst = g.outputs().iter().map(layout).collect::<Vec<_>>();
-        let inputs = feeds
-            .iter()
-            .zip(data)
-            .map(|((d, s), x)| {
-                assert_eq!(d.iter().product::<usize>(), x.len());
-                TensorView::new(
-                    DevicePtr(x.as_ptr().cast()),
-                    DataType::Float32,
-                    d,
-                    s,
-                    DeviceId::cpu(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut out = dst
-            .iter()
-            .map(|(d, _)| vec![0f32; d.iter().product()])
-            .collect::<Vec<_>>();
-        let mut outputs = dst
-            .iter()
-            .zip(&mut out)
-            .map(|((d, s), x)| {
-                TensorMut::new(
-                    DevicePtrMut(x.as_mut_ptr().cast()),
-                    DataType::Float32,
-                    d,
-                    s,
-                    DeviceId::cpu(),
-                )
-            })
-            .collect::<Vec<_>>();
-        k.execute(&inputs, &mut outputs).unwrap();
-        out
-    };
     let x = (0..32)
         .map(|i| if i < 8 { 0. } else { (i as f32 - 16.) / 16. })
         .collect::<Vec<_>>();
     for dtype in [DataType::BFloat16, DataType::Float16] {
-        let out = run(mixed_projection(dtype, 1.), &[&x]);
+        let out = run_native(mixed_projection(dtype, 1.), &[&x]);
         for (row, actual) in x.chunks(8).zip(out[0].chunks(8)) {
             let rms = (row.iter().map(|v| v * v).sum::<f32>() / 8. + 1e-6).sqrt();
             for (i, &v) in actual.iter().enumerate() {
@@ -1947,7 +1949,7 @@ fn native_projection_and_history_match_reference() {
         if past {
             args.push(&previous);
         }
-        let out = run(causal_history(past), &args);
+        let out = run_native(causal_history(past), &args);
         for (i, &v) in out[0].iter().enumerate() {
             let j = i / 2 * 4 + i % 2;
             let z = x[i] * 0.25
@@ -1962,6 +1964,158 @@ fn native_projection_and_history_match_reference() {
             );
             assert_eq!(out[1][j], if past { previous[j + 2] } else { 0. });
             assert_eq!(out[1][j + 2], x[i]);
+        }
+    }
+}
+
+fn rotary_graph(adjacent: bool, packed: bool, first: i64) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = if packed {
+        vec![1, 4, 32]
+    } else {
+        vec![1, 2, 4, 16]
+    };
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape(shape.iter().copied()));
+    g.add_input(x);
+    let positions = weight(&mut g, DataType::Int64, &[1, 4], &[first, 0, 1, -1]);
+    let [cos, sin] = [[1., 0., -1.], [0., 1., 0.]].map(|rows: [f32; 3]| {
+        let data = rows.into_iter().flat_map(|v| [v; 4]).collect::<Vec<_>>();
+        let table = weight(&mut g, f, &[3, 4], &data);
+        op(&mut g, "Gather", &[table, positions], &[1, 4, 4], &[])
+    });
+    let out = op(
+        &mut g,
+        "RotaryEmbedding",
+        &[x, cos, sin],
+        &shape,
+        &[
+            ("num_heads", Attribute::Int(if packed { 2 } else { 0 })),
+            ("rotary_embedding_dim", Attribute::Int(8)),
+            ("interleaved", Attribute::Int(adjacent.into())),
+        ],
+    );
+    g.add_output(out);
+    g
+}
+
+fn cross_attention(dtype: DataType) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([1, 4, 64]));
+    g.add_input(x);
+    let q = g.create_value(dtype, static_shape([1, 4, 64]));
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![q]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(dtype.to_onnx().into()));
+    g.insert_node(cast);
+    let encode = |v| {
+        if dtype == DataType::Float16 {
+            f16::from_f32(v).to_bits()
+        } else {
+            half::bf16::from_f32(v).to_bits()
+        }
+    };
+    let k = weight(&mut g, dtype, &[1, 8, 32], &[0u16; 256]);
+    let values = (0..256)
+        .map(|j| encode((j % 32) as f32 / 32. + (j / 32) as f32 / 8.))
+        .collect::<Vec<_>>();
+    let v = weight(&mut g, dtype, &[1, 8, 32], &values);
+    let y = g.create_value(dtype, static_shape([1, 4, 64]));
+    let mut n = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v)],
+        vec![y],
+    );
+    n.attributes.insert("q_num_heads".into(), Attribute::Int(4));
+    n.attributes
+        .insert("kv_num_heads".into(), Attribute::Int(2));
+    n.attributes.insert("softcap".into(), Attribute::Float(0.));
+    g.insert_node(n);
+    let out = op(
+        &mut g,
+        "Cast",
+        &[y],
+        &[1, 4, 64],
+        &[("to", Attribute::Int(1))],
+    );
+    g.add_output(out);
+    g
+}
+
+#[test]
+fn static_rotary_and_grouped_attention_check_contracts() {
+    for packed in [true, false] {
+        for adjacent in [true, false] {
+            let mut g = rotary_graph(adjacent, packed, 1);
+            let p = plan(&g).unwrap();
+            let program = p.graph.program(&p.outputs, &[Float32]).unwrap();
+            assert_eq!(program.feed_tensors().len(), 1);
+            assert!(!program.mil().unwrap().text.contains("gather("));
+            g.node_mut(NodeId(2))
+                .attributes_mut()
+                .insert("rotary_embedding_dim".into(), Attribute::Int(9));
+            assert!(plan(&g).is_err());
+            assert!(plan(&rotary_graph(adjacent, packed, 3)).is_err());
+        }
+    }
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let mut g = cross_attention(dtype);
+        let p = plan(&g).unwrap();
+        assert_eq!(
+            p.graph
+                .program(&p.outputs, &[Float32])
+                .unwrap()
+                .feed_tensors()
+                .len(),
+            1
+        );
+        g.node_mut(NodeId(1))
+            .attributes_mut()
+            .insert("softcap".into(), Attribute::Float(1.));
+        assert!(plan(&g).is_err());
+        let mut g = cross_attention(dtype);
+        g.add_input(g.node(NodeId(1)).inputs()[1].unwrap());
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_rotary_and_grouped_attention_match_reference() {
+    let data = (0..128).map(|i| i as f32 / 128.).collect::<Vec<_>>();
+    for packed in [true, false] {
+        for adjacent in [true, false] {
+            let out = run_native(rotary_graph(adjacent, packed, 1), &[&data]);
+            for (i, &v) in out[0].iter().enumerate() {
+                let pos = if packed { i / 32 } else { i / 16 % 4 };
+                let lane = i % 16;
+                let expected = if lane >= 8 || pos == 1 {
+                    data[i]
+                } else if pos == 3 {
+                    -data[i]
+                } else {
+                    let step = if adjacent { 1 } else { 4 };
+                    if lane & step == 0 {
+                        -data[i + step]
+                    } else {
+                        data[i - step]
+                    }
+                };
+                assert_eq!(v, expected, "packed={packed} adjacent={adjacent} index={i}");
+            }
+        }
+    }
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let out = run_native(cross_attention(dtype), &[&[0.5; 256]]);
+        for (i, &v) in out[0].iter().enumerate() {
+            let j = (i % 64) / 32 * 16 + i % 16;
+            assert!(
+                (v - (j as f32 / 32. + 3.5 / 8.)).abs() < 0.002,
+                "index={i} got {v}"
+            );
         }
     }
 }
