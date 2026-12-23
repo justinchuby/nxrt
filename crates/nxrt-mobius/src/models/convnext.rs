@@ -42,13 +42,17 @@ pub struct ConvNextStage {
     pub blocks: Vec<ConvNextBlock>,
 }
 
-pub struct ConvNextClassifier {
+pub struct ConvNextHead {
+    pub norm: ChannelNorm,
+    pub projection: LinearWeights,
+}
+
+pub struct ConvNext {
     pub channels: usize,
     pub stem: SpatialProjection,
     pub stem_norm: ChannelNorm,
     pub stages: Vec<ConvNextStage>,
-    pub final_norm: ChannelNorm,
-    pub classifier: LinearWeights,
+    pub head: Option<ConvNextHead>,
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
@@ -56,7 +60,7 @@ fn invalid(message: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("ConvNeXt: {message}"))
 }
 
-impl ConvNextClassifier {
+impl ConvNext {
     fn parameter(&self, name: &str) -> Result<Parameter> {
         self.tensors
             .get(name)
@@ -245,7 +249,7 @@ impl ConvNextClassifier {
             DataType::Float32,
             vec![1usize.into(), self.channels.into(), h, w],
         )?;
-        let (logits, labels) = graph.ops().with_scope("convnext", |op| {
+        let (output, width) = graph.ops().with_scope("convnext", |op| {
             let (mut x, mut channels) = self.conv(op, &input, self.channels, &self.stem)?;
             x = self.norm_nchw(op, &x, channels, &self.stem_norm)?;
             for (index, stage) in self.stages.iter().enumerate() {
@@ -260,16 +264,26 @@ impl ConvNextClassifier {
                     Ok((x, channels))
                 })?;
             }
+            let Some(head) = &self.head else {
+                return Ok((x, channels));
+            };
             let x = op.unary("GlobalAveragePool", &x)?;
             let x = op.reshape_to(&x, &[0, -1])?;
-            let x = self.norm(op, x, channels, &self.final_norm)?;
-            let head = self.linear(&self.classifier)?;
+            let x = self.norm(op, x, channels, &head.norm)?;
+            let head = self.linear(&head.projection)?;
             if head.input_width() != channels || head.output_width() == 0 {
                 return Err(invalid(format!("classifier must consume {channels} pooled channels and produce a positive label count")));
             }
             Ok((head.forward(op, x)?, head.output_width()))
         })?;
-        graph.output("logits", &logits)?;
-        Ok((graph.finish()?, labels))
+        graph.output(
+            if self.head.is_some() {
+                "logits"
+            } else {
+                "hidden_states"
+            },
+            &output,
+        )?;
+        Ok((graph.finish()?, width))
     }
 }

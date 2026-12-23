@@ -2,7 +2,10 @@ use super::{
     Admission, EPSILON, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_image_classification_checkpoint};
+use onnx_transformers_importer::{
+    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -197,7 +200,7 @@ fn norm_grid(weights: &Weights, role: &str, x: &mut Grid) {
     }
 }
 
-fn reference(weights: &Weights, variant: Variant, pixels: &[f32], h: usize, w: usize) -> Vec<f32> {
+fn reference(weights: &Weights, variant: Variant, pixels: &[f32], h: usize, w: usize) -> Grid {
     let input = Grid {
         h,
         w,
@@ -258,6 +261,10 @@ fn reference(weights: &Weights, variant: Variant, pixels: &[f32], h: usize, w: u
             }
         }
     }
+    x
+}
+
+fn classify(weights: &Weights, variant: Variant, x: &Grid) -> Vec<f32> {
     let mean: Vec<_> = (0..WIDTHS[1])
         .map(|c| x.rows.iter().map(|row| row[c]).sum::<f32>() / x.rows.len() as f32)
         .collect();
@@ -323,9 +330,54 @@ fn convnext_layer_scale_and_v2_response_normalization_match_native() {
                     .is_some()
             );
         }
+        let bare = tempfile::tempdir().unwrap();
+        let feature_path = if v2 {
+            cfg["architectures"] = json!(["ConvNextV2Model"]);
+            write_mapped_checkpoint(
+                bare.path(),
+                &w,
+                &cfg,
+                |name| name.strip_prefix("convnextv2.").map(str::to_owned),
+                &[],
+            );
+            bare.path()
+        } else {
+            root.path()
+        };
+        let feature = import_image_feature_checkpoint(
+            feature_path,
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(feature.pixel_dimensions, None);
+        assert_eq!(
+            feature.layout,
+            ImageFeatureLayout::Nchw {
+                channels: WIDTHS[1]
+            }
+        );
+        assert!(
+            feature
+                .weights
+                .named_initializer("classifier.weight")
+                .is_none()
+        );
+        let norm_key = if v2 {
+            "layernorm.weight".into()
+        } else {
+            variant.key("layernorm.weight")
+        };
+        assert!(feature.weights.named_initializer(&norm_key).is_none());
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            let mut feature_session = InferenceSession::builder()
+                .model_graph(feature.graph.clone(), feature.weights.clone())
                 .device(DevicePreference::Cpu)
                 .option("optimization", opt)
                 .build()
@@ -335,7 +387,8 @@ fn convnext_layer_scale_and_v2_response_normalization_match_native() {
                     .map(|i| ((i * 13 + 5) % 29) as f32 * 0.07 - 0.85)
                     .collect();
                 let input = Tensor::from_f32(&[1, CHANNELS, h, width], &pixels).unwrap();
-                let expected = reference(&w, variant, &pixels, h, width);
+                let expected_map = reference(&w, variant, &pixels, h, width);
+                let expected = classify(&w, variant, &expected_map);
                 let output = session.run(&[("pixel_values", &input)]).unwrap();
                 let [output] = output.as_slice() else {
                     panic!("expected one ConvNeXt classifier output")
@@ -345,6 +398,25 @@ fn convnext_layer_scale_and_v2_response_normalization_match_native() {
                     assert!(
                         (a - b).abs() < 5e-4,
                         "{} {opt} classifier[{i}]: Native={a} scalar={b}",
+                        variant.prefix()
+                    );
+                }
+                let feature = feature_session.run(&[("pixel_values", &input)]).unwrap();
+                let [feature] = feature.as_slice() else {
+                    panic!("expected one ConvNeXt feature map")
+                };
+                assert_eq!(
+                    feature.shape,
+                    [1, WIDTHS[1], expected_map.h, expected_map.w]
+                );
+                let nchw =
+                    (0..WIDTHS[1]).flat_map(|c| expected_map.rows.iter().map(move |row| row[c]));
+                let values = feature.to_vec_f32();
+                assert_eq!(values.len(), WIDTHS[1] * expected_map.h * expected_map.w);
+                for (i, (&a, b)) in values.iter().zip(nchw).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-4,
+                        "{} {opt} feature[{i}]: Native={a} scalar={b}",
                         variant.prefix()
                     );
                 }

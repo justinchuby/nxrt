@@ -4,7 +4,8 @@ use super::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -184,7 +185,13 @@ fn vit_preserves_patch_coordinates_and_classifies_the_final_cls_token() {
             ImportOptions::default(),
         )
         .unwrap_or_else(|error| panic!("{error:#}"));
-        assert_eq!(features.sequence_length, POSITIONS);
+        assert_eq!(
+            features.layout,
+            ImageFeatureLayout::Tokens {
+                sequence_length: POSITIONS,
+                hidden_size: HIDDEN
+            }
+        );
         assert!(
             features
                 .weights
@@ -322,8 +329,11 @@ fn vit_and_vit_msn_features_return_cls_and_raster_rows_without_pooling() {
                 .all(|n| n.is_default_domain())
         );
         assert_eq!(
-            (imported.sequence_length, imported.hidden_size),
-            (POSITIONS, HIDDEN)
+            imported.layout,
+            ImageFeatureLayout::Tokens {
+                sequence_length: POSITIONS,
+                hidden_size: HIDDEN
+            }
         );
         for &(name, _, _) in extras {
             assert!(imported.weights.named_initializer(name).is_none());

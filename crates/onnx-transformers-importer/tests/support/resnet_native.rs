@@ -1,6 +1,9 @@
 use super::{Admission, SourceTensor, Weights, linear, write_mapped_checkpoint};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_image_classification_checkpoint};
+use onnx_transformers_importer::{
+    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -177,7 +180,7 @@ fn fixture(bottleneck: bool, early: bool) -> (Weights, Vec<TestBlock>) {
     (w, blocks)
 }
 
-fn reference(w: &Weights, blocks: &[TestBlock], input: Map) -> Vec<f32> {
+fn reference(w: &Weights, blocks: &[TestBlock], input: Map) -> Map {
     let mut x = maxpool(&conv(w, STEM, &input, 2, true));
     for block in blocks {
         let residual = block.projection_stride.map_or_else(
@@ -202,6 +205,10 @@ fn reference(w: &Weights, blocks: &[TestBlock], input: Map) -> Vec<f32> {
             .zip(residual.values)
             .for_each(|(y, r)| *y = (*y + r).max(0.));
     }
+    x
+}
+
+fn classify(w: &Weights, x: &Map) -> Vec<f32> {
     let size = x.h * x.w;
     let pool: Vec<_> = x
         .values
@@ -259,9 +266,49 @@ fn resnet_basic_and_bottleneck_classifiers_preserve_shortcut_geometry_at_two_ima
                     .is_some()
             );
         }
+        let bare = tempfile::tempdir().unwrap();
+        let feature_path = if bottleneck {
+            root.path()
+        } else {
+            let mut cfg = cfg.clone();
+            cfg["architectures"] = json!(["ResNetModel"]);
+            write_mapped_checkpoint(
+                bare.path(),
+                &w,
+                &cfg,
+                |name| name.strip_prefix("resnet.").map(str::to_owned),
+                &[],
+            );
+            bare.path()
+        };
+        let feature = import_image_feature_checkpoint(
+            feature_path,
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|error| panic!("{error:#}"));
+        assert_eq!(feature.pixel_dimensions, None);
+        assert_eq!(
+            feature.layout,
+            ImageFeatureLayout::Nchw {
+                channels: if bottleneck { 8 } else { 4 }
+            }
+        );
+        assert!(
+            feature
+                .weights
+                .named_initializer("classifier.1.weight")
+                .is_none()
+        );
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            let mut feature_session = InferenceSession::builder()
+                .model_graph(feature.graph.clone(), feature.weights.clone())
                 .device(DevicePreference::Cpu)
                 .option("optimization", opt)
                 .build()
@@ -271,7 +318,7 @@ fn resnet_basic_and_bottleneck_classifiers_preserve_shortcut_geometry_at_two_ima
                     .map(|i| ((i * 13 + 5) % 29) as f32 * 0.07 - 0.85)
                     .collect();
                 let input = Tensor::from_f32(&[1, 3, h, width], &pixels).unwrap();
-                let expected = reference(
+                let expected_map = reference(
                     &w,
                     &blocks,
                     Map {
@@ -281,6 +328,7 @@ fn resnet_basic_and_bottleneck_classifiers_preserve_shortcut_geometry_at_two_ima
                         values: pixels,
                     },
                 );
+                let expected = classify(&w, &expected_map);
                 let output = session.run(&[("pixel_values", &input)]).unwrap();
                 let [output] = output.as_slice() else {
                     panic!("expected one ResNet classifier output")
@@ -290,6 +338,22 @@ fn resnet_basic_and_bottleneck_classifiers_preserve_shortcut_geometry_at_two_ima
                     assert!(
                         (a - b).abs() < 5e-5,
                         "{opt} classifier[{i}]: Native={a} scalar={b}"
+                    );
+                }
+                let feature = feature_session.run(&[("pixel_values", &input)]).unwrap();
+                let [feature] = feature.as_slice() else {
+                    panic!("expected one ResNet feature map")
+                };
+                assert_eq!(
+                    feature.shape,
+                    [1, expected_map.channels, expected_map.h, expected_map.w]
+                );
+                let actual = feature.to_vec_f32();
+                assert_eq!(actual.len(), expected_map.values.len());
+                for (i, (&a, &b)) in actual.iter().zip(&expected_map.values).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-5,
+                        "{opt} ResNet map[{i}]: Native={a} scalar={b}"
                     );
                 }
             }

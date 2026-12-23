@@ -54,8 +54,8 @@ pub use encoder::{
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 pub use vision::{
-    ImportedImageClassifier, ImportedImageFeatures, import_image_classification_checkpoint,
-    import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
+    import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
 
 const CONFIG: &str = "config.json";

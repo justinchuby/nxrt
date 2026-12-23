@@ -5,7 +5,8 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::convnext::{
-        ChannelNorm, ConvNextBlock, ConvNextClassifier, ConvNextStage, Response, SpatialProjection,
+        ChannelNorm, ConvNext, ConvNextBlock, ConvNextHead, ConvNextStage, Response,
+        SpatialProjection,
     },
     nn::Activation,
 };
@@ -56,7 +57,8 @@ struct Config {
 struct Geometry {
     channels: usize,
     patch: usize,
-    labels: usize,
+    labels: Option<usize>,
+    kind: VisionKind,
     final_epsilon: f32,
     activation: Activation,
     layer_scale: bool,
@@ -71,28 +73,36 @@ pub(crate) fn prepare_v2(bytes: &[u8], kind: VisionKind) -> Result<PreparedVisio
 }
 
 fn prepare_variant(bytes: &[u8], kind: VisionKind, v2: bool) -> Result<PreparedVision> {
-    let (model, class, prefix) = if v2 {
+    let (model, class, base, prefix) = if v2 {
         (
             "ConvNeXt V2",
             "ConvNextV2ForImageClassification",
-            "convnextv2",
+            "ConvNextV2Model",
+            "convnextv2.",
         )
     } else {
-        ("ConvNeXt", "ConvNextForImageClassification", "convnext")
+        (
+            "ConvNeXt",
+            "ConvNextForImageClassification",
+            "ConvNextModel",
+            "convnext.",
+        )
+    };
+    let c: Config = serde_json::from_slice(bytes).with_context(|| {
+        format!("read {model} config.json; supply the original data-only config")
+    })?;
+    let classifier = match c.architectures.as_deref() {
+        None => kind == VisionKind::Classification,
+        Some([name]) if name == class => true,
+        Some([name]) if name == base => false,
+        _ => anyhow::bail!(
+            "{model} import requires {base} or {class}; got {:?}",
+            c.architectures
+        ),
     };
     ensure!(
-        kind == VisionKind::Classification,
-        "{model} currently emits classifier logits; use import_image_classification_checkpoint"
-    );
-    let c: Config = serde_json::from_slice(bytes).with_context(|| {
-        format!("read {model} config.json; supply the original data-only classification config")
-    })?;
-    ensure!(
-        c.architectures
-            .as_ref()
-            .is_none_or(|names| names.as_slice() == [class]),
-        "{model} image classification requires {class}; got {:?}",
-        c.architectures
+        classifier || kind == VisionKind::Features,
+        "{model} classification requires {class}; use the feature importer for {base}"
     );
     let channels = c.num_channels.unwrap_or(3);
     let patch = c.patch_size.unwrap_or(4);
@@ -135,17 +145,22 @@ fn prepare_variant(bytes: &[u8], kind: VisionKind, v2: bool) -> Result<PreparedV
             "{model} hidden_act={value:?} is unsupported; supply an original GELU checkpoint"
         ),
     };
-    let labels = label_rows(
-        model,
-        c.num_labels,
-        c.id2label.as_ref(),
-        c.label2id.as_ref(),
-    )?;
+    let labels = classifier
+        .then(|| {
+            label_rows(
+                model,
+                c.num_labels,
+                c.id2label.as_ref(),
+                c.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     let g = Geometry {
         channels,
         patch,
         labels,
+        kind,
         final_epsilon,
         activation,
         layer_scale: !v2 && c.layer_scale_init_value.unwrap_or(1e-6) > 0.,
@@ -189,12 +204,22 @@ fn definition(
     prefix: &str,
     v2: bool,
     source: &AdmittedSafeTensors,
-) -> Result<ConvNextClassifier> {
+) -> Result<ConvNext> {
     ensure!(
         source.tensors().count() <= 16_384,
         "{model} checkpoint exceeds the 16384-tensor limit; select a supported model"
     );
-    let patch_name = format!("{prefix}.embeddings.patch_embeddings");
+    const PATCH: &str = "embeddings.patch_embeddings";
+    let patch_weight = format!("{PATCH}.weight");
+    let prefixed = format!("{prefix}{patch_weight}");
+    let bare = source.tensors().any(|(name, _)| name == patch_weight);
+    let has_prefix = source.tensors().any(|(name, _)| name == prefixed);
+    ensure!(
+        bare != has_prefix,
+        "{model} requires exactly one original patch key ({patch_weight} or {prefixed}); restore a single source namespace"
+    );
+    let prefix = if bare { "" } else { prefix };
+    let patch_name = format!("{prefix}{PATCH}");
     let mut roles = Roles::new(source, &format!("{patch_name}.weight"), dtype)?;
     let mut width = c.hidden_sizes[0];
     let stem = spatial(
@@ -207,13 +232,13 @@ fn definition(
     )?;
     let stem_norm = norm(
         &mut roles,
-        &format!("{prefix}.embeddings.layernorm"),
+        &format!("{prefix}embeddings.layernorm"),
         width,
         STAGE_EPSILON,
     )?;
     let mut stages = Vec::with_capacity(c.depths.len());
     for (stage, (&out, &depth)) in c.hidden_sizes.iter().zip(&c.depths).enumerate() {
-        let root = format!("{prefix}.encoder.stages.{stage}");
+        let root = format!("{prefix}encoder.stages.{stage}");
         let downsample = if stage == 0 {
             None
         } else {
@@ -260,25 +285,35 @@ fn definition(
         }
         stages.push(ConvNextStage { downsample, blocks });
     }
-    let final_norm = norm(
-        &mut roles,
-        &format!("{prefix}.layernorm"),
-        width,
-        g.final_epsilon,
-    )?;
-    let classifier = roles.linear("classifier", g.labels, width, true)?;
+    let pooler = format!("{prefix}layernorm");
+    let head = if g.kind == VisionKind::Classification {
+        let labels = g
+            .labels
+            .context("ConvNeXt classification requires the original label geometry")?;
+        Some(ConvNextHead {
+            norm: norm(&mut roles, &pooler, width, g.final_epsilon)?,
+            projection: roles.linear("classifier", labels, width, true)?,
+        })
+    } else {
+        roles.omit(&format!("{pooler}.weight"), &[width])?;
+        roles.omit(&format!("{pooler}.bias"), &[width])?;
+        if let Some(labels) = g.labels {
+            roles.omit("classifier.weight", &[labels, width])?;
+            roles.omit("classifier.bias", &[labels])?;
+        }
+        None
+    };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
             "unexpected {model} tensor {name:?}; restore the original classification checkpoint and stage geometry"
         );
     }
-    Ok(ConvNextClassifier {
+    Ok(ConvNext {
         channels: g.channels,
         stem,
         stem_norm,
         stages,
-        final_norm,
-        classifier,
+        head,
         tensors: roles.bindings,
     })
 }

@@ -21,12 +21,12 @@ pub struct ResidualBlock {
     pub shortcut: Option<ConvBatchNorm>,
 }
 
-pub struct ResNetClassifier {
+pub struct ResNet {
     pub channels: usize,
     pub epsilon: f32,
     pub stem: ConvBatchNorm,
     pub blocks: Vec<ResidualBlock>,
-    pub classifier: LinearWeights,
+    pub classifier: Option<LinearWeights>,
     pub tensors: BTreeMap<String, TensorBinding>,
 }
 
@@ -34,7 +34,7 @@ fn invalid(message: impl std::fmt::Display) -> MobiusError {
     MobiusError::InvalidArgument(format!("residual image classifier: {message}"))
 }
 
-impl ResNetClassifier {
+impl ResNet {
     fn parameter(&self, name: &str) -> Result<Parameter> {
         self.tensors
             .get(name)
@@ -131,7 +131,7 @@ impl ResNetClassifier {
             DataType::Float32,
             vec![1usize.into(), self.channels.into(), height, width],
         )?;
-        let (logits, labels) = graph.ops().with_scope("resnet", |op| {
+        let (output, width) = graph.ops().with_scope("resnet", |op| {
             let (stem, mut channels) = self.conv(op, &pixels, self.channels, &self.stem)?;
             let mut hidden = op.onnx(
                 "MaxPool",
@@ -169,11 +169,14 @@ impl ResNetClassifier {
                     Ok((op.unary("Relu", &sum)?, out))
                 })?;
             }
+            let Some(classifier) = &self.classifier else {
+                return Ok((hidden, channels));
+            };
             let pooled = op.unary("GlobalAveragePool", &hidden)?;
             let flat = op.reshape_to(&pooled, &[0, -1])?;
             let classifier = Linear::new(
-                self.parameter(&self.classifier.weight)?,
-                self.classifier.bias.as_ref().map(|name| self.parameter(name)).transpose()?,
+                self.parameter(&classifier.weight)?,
+                classifier.bias.as_ref().map(|name| self.parameter(name)).transpose()?,
                 DataType::Float32,
             )?;
             if classifier.input_width() != channels || classifier.output_width() == 0 {
@@ -181,7 +184,14 @@ impl ResNetClassifier {
             }
             Ok((classifier.forward(op, flat)?, classifier.output_width()))
         })?;
-        graph.output("logits", &logits)?;
-        Ok((graph.finish()?, labels))
+        graph.output(
+            if self.classifier.is_some() {
+                "logits"
+            } else {
+                "hidden_states"
+            },
+            &output,
+        )?;
+        Ok((graph.finish()?, width))
     }
 }

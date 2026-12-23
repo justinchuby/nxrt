@@ -12,16 +12,16 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     clip::{self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask},
-    convnext::ConvNextClassifier,
-    resnet::ResNetClassifier,
+    convnext::ConvNext,
+    resnet::ResNet,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(crate) enum VisionDefinition {
     Transformer(Box<ClipDefinition>),
-    Residual(Box<ResNetClassifier>),
-    ConvNext(Box<ConvNextClassifier>),
+    Residual(Box<ResNet>),
+    ConvNext(Box<ConvNext>),
 }
 
 pub(crate) type PreparedVision = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<VisionDefinition>>;
@@ -123,10 +123,19 @@ pub struct ImportedImageClassifier {
 pub struct ImportedImageFeatures {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
-    pub pixel_dimensions: (usize, usize),
-    /// Class token followed by raster-ordered patch tokens.
-    pub sequence_length: usize,
-    pub hidden_size: usize,
+    pub pixel_dimensions: Option<(usize, usize)>,
+    pub layout: ImageFeatureLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageFeatureLayout {
+    /// `[1, sequence, features]`, including any special tokens before patches.
+    Tokens {
+        sequence_length: usize,
+        hidden_size: usize,
+    },
+    /// `[1, channels, height, width]` before any pooling or classifier.
+    Nchw { channels: usize },
 }
 
 /// Import an image classification graph from a local data-only Transformers checkpoint.
@@ -158,17 +167,22 @@ pub fn import_image_feature_checkpoint(
     Ok(ImportedImageFeatures {
         graph,
         weights,
-        pixel_dimensions: built
-            .pixel_dimensions
-            .context("image feature profile must declare fixed pixel dimensions")?,
-        sequence_length: built.patch_rows,
-        hidden_size: built.projected_width,
+        pixel_dimensions: built.pixel_dimensions,
+        layout: built.tokens.map_or(
+            ImageFeatureLayout::Nchw {
+                channels: built.projected_width,
+            },
+            |sequence_length| ImageFeatureLayout::Tokens {
+                sequence_length,
+                hidden_size: built.projected_width,
+            },
+        ),
     })
 }
 
 struct VisionGeometry {
     pixel_dimensions: Option<(usize, usize)>,
-    patch_rows: usize,
+    tokens: Option<usize>,
     projected_width: usize,
 }
 
@@ -200,30 +214,30 @@ fn import_vision(
             (
                 VisionGeometry {
                     pixel_dimensions: Some(built.pixel_dimensions),
-                    patch_rows: built.patch_rows,
+                    tokens: Some(built.patch_rows),
                     projected_width: built.projected_width,
                 },
                 graph,
             )
         }
         VisionDefinition::Residual(definition) => {
-            let (graph, labels) = definition.build(options.graph_limits)?;
+            let (graph, width) = definition.build(options.graph_limits)?;
             (
                 VisionGeometry {
                     pixel_dimensions: None,
-                    patch_rows: 0,
-                    projected_width: labels,
+                    tokens: None,
+                    projected_width: width,
                 },
                 graph,
             )
         }
         VisionDefinition::ConvNext(definition) => {
-            let (graph, labels) = definition.build(options.graph_limits)?;
+            let (graph, width) = definition.build(options.graph_limits)?;
             (
                 VisionGeometry {
                     pixel_dimensions: None,
-                    patch_rows: 0,
-                    projected_width: labels,
+                    tokens: None,
+                    projected_width: width,
                 },
                 graph,
             )

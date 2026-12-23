@@ -5,7 +5,8 @@ use super::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_image_classification_checkpoint, import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -151,9 +152,14 @@ fn check_dinov2(with_registers: bool) {
             ImportOptions::default(),
         )
         .unwrap_or_else(|error| panic!("{error:#}"));
-        assert_eq!(feature.pixel_dimensions, (IMAGE, IMAGE));
-        assert_eq!(feature.sequence_length, POSITIONS + registers);
-        assert_eq!(feature.hidden_size, HIDDEN);
+        assert_eq!(feature.pixel_dimensions, Some((IMAGE, IMAGE)));
+        assert_eq!(
+            feature.layout,
+            ImageFeatureLayout::Tokens {
+                sequence_length: POSITIONS + registers,
+                hidden_size: HIDDEN
+            }
+        );
         let mut cases = vec![(
             feature.graph,
             feature.weights,

@@ -3,11 +3,11 @@ use crate::{Roles, config::declared_dtype};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
-use nxrt_mobius::models::resnet::{ConvBatchNorm, ResNetClassifier, ResidualBlock};
+use nxrt_mobius::models::resnet::{ConvBatchNorm, ResNet, ResidualBlock};
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
-const STEM: &str = "resnet.embedder.embedder";
+const STEM: &str = "embedder.embedder";
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,18 +45,20 @@ struct Config {
 }
 
 pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> {
-    ensure!(
-        kind == VisionKind::Classification,
-        "ResNet import currently emits classifier logits; use import_image_classification_checkpoint"
-    );
     let c: Config = serde_json::from_slice(bytes)
-        .context("read ResNet config.json; supply the original data-only ResNetForImageClassification config")?;
+        .context("read ResNet config.json; supply the original data-only ResNet config")?;
+    let classifier = match c.architectures.as_deref() {
+        None => kind == VisionKind::Classification,
+        Some([name]) if name == "ResNetModel" => false,
+        Some([name]) if name == "ResNetForImageClassification" => true,
+        _ => anyhow::bail!(
+            "ResNet import requires ResNetModel or ResNetForImageClassification; got {:?}",
+            c.architectures
+        ),
+    };
     ensure!(
-        c.architectures
-            .as_ref()
-            .is_none_or(|names| names.as_slice() == ["ResNetForImageClassification"]),
-        "ResNet classification requires ResNetForImageClassification; got {:?}",
-        c.architectures
+        classifier || kind == VisionKind::Features,
+        "ResNet classification requires ResNetForImageClassification; use the feature importer for ResNetModel"
     );
     ensure!(
         c.hidden_act.as_deref().is_none_or(|act| act == "relu"),
@@ -92,15 +94,19 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         layer == LayerKind::Bottleneck || c.downsample_in_bottleneck != Some(true),
         "ResNet downsample_in_bottleneck is not an option for Basic blocks; restore the original stage config"
     );
-    let labels = label_rows(
-        "ResNet",
-        c.num_labels,
-        c.id2label.as_ref(),
-        c.label2id.as_ref(),
-    )?;
+    let labels = classifier
+        .then(|| {
+            label_rows(
+                "ResNet",
+                c.num_labels,
+                c.id2label.as_ref(),
+                c.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
-        definition(c, layer, channels, labels, dtype, source)
+        definition(c, layer, channels, labels, dtype, kind, source)
             .map(|d| VisionDefinition::Residual(Box::new(d)))
     }))
 }
@@ -142,16 +148,34 @@ fn definition(
     c: Config,
     layer: LayerKind,
     channels: usize,
-    labels: usize,
+    labels: Option<usize>,
     dtype: Option<DataType>,
+    kind: VisionKind,
     source: &AdmittedSafeTensors,
-) -> Result<ResNetClassifier> {
+) -> Result<ResNet> {
     ensure!(
         source.tensors().count() <= 16_384,
         "ResNet checkpoint exceeds the 16384-tensor limit; select a supported model"
     );
-    let mut roles = Roles::new(source, &format!("{STEM}.convolution.weight"), dtype)?;
-    let stem = conv(&mut roles, STEM, channels, c.embedding_size, 7, 2, true)?;
+    let stem_weight = format!("{STEM}.convolution.weight");
+    let prefixed = format!("resnet.{stem_weight}");
+    let bare = source.tensors().any(|(name, _)| name == stem_weight);
+    let has_prefix = source.tensors().any(|(name, _)| name == prefixed);
+    ensure!(
+        bare != has_prefix,
+        "ResNet requires exactly one original stem key ({stem_weight} or {prefixed}); restore a single source namespace"
+    );
+    let prefix = if bare { "" } else { "resnet." };
+    let mut roles = Roles::new(source, &format!("{prefix}{stem_weight}"), dtype)?;
+    let stem = conv(
+        &mut roles,
+        &format!("{prefix}{STEM}"),
+        channels,
+        c.embedding_size,
+        7,
+        2,
+        true,
+    )?;
     let mut blocks = Vec::new();
     let mut input = c.embedding_size;
     for (stage, (&depth, &output)) in c.depths.iter().zip(&c.hidden_sizes).enumerate() {
@@ -161,7 +185,7 @@ fn definition(
             1
         };
         for index in 0..depth {
-            let path = format!("resnet.encoder.stages.{stage}.layers.{index}");
+            let path = format!("{prefix}encoder.stages.{stage}.layers.{index}");
             let stride = if index == 0 { stage_stride } else { 1 };
             let shortcut = if input != output || stride != 1 {
                 Some(conv(
@@ -207,13 +231,26 @@ fn definition(
             input = output;
         }
     }
-    let classifier = roles.linear("classifier.1", labels, input, true)?;
+    let classifier = if kind == VisionKind::Classification {
+        Some(roles.linear(
+            "classifier.1",
+            labels.context("ResNet classification requires the original label geometry")?,
+            input,
+            true,
+        )?)
+    } else {
+        if let Some(labels) = labels {
+            roles.omit("classifier.1.weight", &[labels, input])?;
+            roles.omit("classifier.1.bias", &[labels])?;
+        }
+        None
+    };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
             "unexpected ResNet tensor {name:?}; restore the original classification checkpoint and stage geometry"
         );
     }
-    Ok(ResNetClassifier {
+    Ok(ResNet {
         channels,
         epsilon: 1e-5,
         stem,

@@ -251,6 +251,12 @@ depthwise and pointwise weights, with LayerScale for V1 or Global Response
 Normalization for V2. Inputs must be large enough for every downsampling
 stage.
 
+The feature importer returns the unpooled `[1, channels, height, width]`
+map for `ResNetModel`, `ConvNextModel`, and `ConvNextV2Model` or their
+classifier backbones. Its `ImageFeatureLayout` distinguishes spatial
+feature maps from Transformer token sequences. The convolutional profiles
+do not retain classification or pooler parameters for feature extraction.
+
 ## Feature extraction
 
 `import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,
