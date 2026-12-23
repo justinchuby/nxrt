@@ -2368,6 +2368,7 @@ mod tests {
             std::sync::atomic::AtomicUsize::new(0);
         static DEVICE_ALLOCS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
+        static COMPUTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FLUSHES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         static FAIL_FLUSH: std::sync::atomic::AtomicBool =
             std::sync::atomic::AtomicBool::new(false);
@@ -2483,6 +2484,7 @@ mod tests {
             state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
+            COMPUTES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             run_reentry_hook();
             let api = unsafe { &*host::ort_api() };
             let (mut input, mut output, mut src, mut dst, mut stream) = (
@@ -3387,6 +3389,75 @@ mod tests {
             assert_eq!(token_of(&result), output_token);
             assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {
+                invocation
+                    .prepare_bound_dispatch(
+                        stream,
+                        &[input],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(scratch_bytes).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            };
+            let alternate_stream = invocation.open_device_stream().unwrap();
+            let mut calls = [
+                prepare(&stream, &first, 4),
+                prepare(&alternate_stream, &input, 4),
+            ];
+            let flushes = FLUSHES.load(Relaxed);
+            let computes = COMPUTES.load(Relaxed);
+            // SAFETY: the mock Compute finishes its work before returning.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            assert!(error.to_string().contains("call 1 uses a different stream"));
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            // Both preparations survive the preflight failure.
+            let [mut left, mut right] = calls;
+            left.enqueue().unwrap().finish().unwrap();
+            right.enqueue().unwrap().finish().unwrap();
+
+            let mut calls = [prepare(&stream, &first, 4), prepare(&stream, &input, 4)];
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock Compute finishes its work before returning.
+            let mut completed = unsafe { stream.run_dispatches(&mut calls) }
+                .unwrap()
+                .into_iter();
+            for expected in [43_u32, 12] {
+                let result = completed.next().unwrap();
+                let token = token_of(&result.outputs[0]);
+                // SAFETY: the mock token owns one initialized Host u32 after
+                // the stream fence. Production Device pointers are opaque.
+                assert_eq!(unsafe { *token.cast::<u32>() }, expected);
+                assert_eq!(result.scratch.len(), 1);
+            }
+            assert!(completed.next().is_none());
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+
+            let mut calls = [
+                prepare(&stream, &first, 4),
+                prepare(&stream, &input, 3),
+                prepare(&stream, &first, 4),
+            ];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let published = kernel.shared.calls.load(Relaxed);
+            // SAFETY: the mock Compute finishes its work before returning.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            let error = error.to_string();
+            assert!(error.contains("sequence call 1 failed"));
+            assert!(error.contains("needs 4 bytes but has 3"));
+            assert_eq!(COMPUTES.load(Relaxed), computes + 2);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(kernel.shared.calls.load(Relaxed), published);
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Idle
+            );
         }
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let failed = super::super::PluginCompiledKernel {
@@ -3445,6 +3516,43 @@ mod tests {
                 .to_string()
                 .contains("Quarantined")
         );
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+            let kernel = super::super::PluginCompiledKernel {
+                shared: shared(runtime.clone(), 0),
+            };
+            let invocation = kernel
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let stream = invocation.open_device_stream().unwrap();
+            let input = invocation.upload_input(0, &seed, None).unwrap();
+            let mut calls = [(); 2].map(|()| {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        &[&input],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            });
+            let frees = DEVICE_FREES.load(Relaxed);
+            let releases = STATE_RELEASES.load(Relaxed);
+            FAIL_FLUSH.store(true, Relaxed);
+            // SAFETY: the mock Compute finishes its work before returning.
+            let error = unsafe { stream.run_dispatches(&mut calls) }.err().unwrap();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(error.to_string().contains("withheld the output"));
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert_eq!(kernel.shared.calls.load(Relaxed), 0);
+            assert_eq!(
+                *runtime.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Quarantined
+            );
+        }
         for (mode, expected, transaction) in [
             (
                 2,
