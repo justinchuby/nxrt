@@ -371,3 +371,6 @@ fn late_pool_exhaustion_releases_the_whole_chunk() -> anyhow::Result<()> {
     assert_eq!(pool.live_page_counts()?, (1, 0));
     Ok(())
 }
+
+#[path = "layers/sampling.rs"]
+mod sampling;
