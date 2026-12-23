@@ -74,12 +74,18 @@ An `mlx.eval` span measures host wall time including GPU completion.
   node in a plugin partition still uses host image decoding.
 * Both providers use the same semantic-state ABI and reject queries they cannot
   validate. NXRT's arena and original-input backing protocols govern MLX storage.
-  For an eager linear TensorScatter with one batch and axis 2, MLX copies
-  just the updated rows when the terminal output shares the past input's
-  address. A distinct destination receives the full result. This reduces
-  Host copy-out and still evaluates the functional scatter on the device.
-  This import does not advertise the optional `nxrt_query_host_alias_v1` sparse
-  Host KV update contract. Device KV aliasing inside MLX is a separate mechanism.
+* The optional [Host alias query](../nxrt-ep-api/include/nxrt_host_alias.h)
+  checks the compiled ports and exact row count. A terminal replacement scatter
+  can publish dense axis-2 updates directly into the exclusive Host destination.
+  The input and output must share an address. No GPU work reads the old cache
+  on this path. A distinct output still evaluates the full MLX graph.
+* Certified plans have static rank-four FP32, FP16 or BF16 data and one output.
+  They support single-batch linear TensorScatter starting at an INT64 index
+  or the first column of positions, and ScatterElements with immutable axes
+  and expansion from a scalar or contiguous positions. Invalid slots and gaps
+  fail before any write. The trace records `mlx.write_only_scatter` bytes.
+  Other plans may reduce copy-out without granting this contract. The caller
+  remains responsible for rollback if a later region fails.
 * The tests cover provider behavior on Apple Silicon. They do not establish
   full-model coverage or throughput.
 

@@ -16,21 +16,23 @@ fn macos_min_flag() -> Option<String> {
         .map(|ver| format!("-mmacosx-version-min={ver}"))
 }
 
-fn probe_metal4_nax() -> bool {
-    let sdk = metal_sdk();
+// A sandboxed Bazel action cannot repair a stale global Clang module.
+// Use the same build-local cache and deployment target for probes and shaders.
+fn metal_compiler(out: &Path) -> Command {
     let mut cmd = Command::new("xcrun");
-    cmd.args([
-        "-sdk",
-        &sdk,
-        "metal",
-        "-x",
-        "metal",
-        "-std=metal4.0",
-        "-fsyntax-only",
-    ]);
+    cmd.args(["-sdk", &metal_sdk(), "metal"]);
+    let mut cache = std::ffi::OsString::from("-fmodules-cache-path=");
+    cache.push(out.join("metal-modules"));
+    cmd.arg(cache);
     if let Some(flag) = macos_min_flag() {
         cmd.arg(flag);
     }
+    cmd
+}
+
+fn probe_metal4_nax(out: &Path) -> bool {
+    let mut cmd = metal_compiler(out);
+    cmd.args(["-x", "metal", "-std=metal4.0", "-fsyntax-only"]);
     cmd.arg("src/metal/probe.metal")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -43,15 +45,12 @@ fn compile_metallib(out: &Path, source: &str, stem: &str, std_flag: Option<&str>
     let source = Path::new(source);
     let air = out.join(format!("{stem}.air"));
     let lib = out.join(format!("{stem}.metallib"));
-    let mut compile_cmd = Command::new("xcrun");
-    compile_cmd.args(["-sdk", &sdk, "metal", "-c"]);
+    let mut compile_cmd = metal_compiler(out);
+    compile_cmd.arg("-c");
     if let Some(std_flag) = std_flag {
         compile_cmd.arg(std_flag);
     }
     compile_cmd.args(["-O3", "-fno-fast-math"]);
-    if let Some(flag) = macos_min_flag() {
-        compile_cmd.arg(flag);
-    }
     let compile = compile_cmd
         .arg("-o")
         .arg(&air)
@@ -119,7 +118,7 @@ pub fn build() {
         "gdn_direct",
         None,
     );
-    let has_metal4_nax = probe_metal4_nax();
+    let has_metal4_nax = probe_metal4_nax(&out);
     if has_metal4_nax {
         compile_metal4_metallib(
             &out,
