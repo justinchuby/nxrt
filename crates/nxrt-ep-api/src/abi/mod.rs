@@ -79,9 +79,9 @@ pub use device::{
     PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
 };
 pub use device::{
-    PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput, PluginDeviceOutput,
-    PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition,
-    PreparedDeviceDispatch,
+    CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput,
+    PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice,
+    PluginOutputDisposition, PreparedDeviceDispatch, PreparedDeviceWarmup,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 

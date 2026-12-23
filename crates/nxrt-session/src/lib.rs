@@ -97,13 +97,13 @@ pub mod plugin_interop {
     pub mod cuda;
     pub use crate::plugin_provider::{ExternalDeviceInvocation, StrictDeviceRegionOffer};
     pub use nxrt_ep_api::abi::{
-        HostPluginPlacement, NativePluginProfile, NativePluginSpec, PendingDeviceDispatch,
-        PluginDeviceAllocation, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-        PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor,
-        PluginHardwareDevice, PluginOutputDisposition, PreparedDeviceDispatch,
-        PreparedDeviceInvocation, StrictDevicePluginSpec, is_plugin_fused_node,
-        plugin_host_kv_tail_rows, plugin_host_retained_kv_tail_rows, plugin_shape_graph,
-        plugin_supports_host_alias,
+        CompletedDeviceDispatch, HostPluginPlacement, NativePluginProfile, NativePluginSpec,
+        PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceEnumeration,
+        PluginDeviceFactory, PluginDeviceGeometry, PluginDeviceInput, PluginDeviceOutput,
+        PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition,
+        PreparedDeviceDispatch, PreparedDeviceInvocation, PreparedDeviceWarmup,
+        StrictDevicePluginSpec, is_plugin_fused_node, plugin_host_kv_tail_rows,
+        plugin_host_retained_kv_tail_rows, plugin_shape_graph, plugin_supports_host_alias,
     };
     #[cfg(feature = "staged-kv-tail-test-probe")]
     pub use nxrt_ep_api::abi::{
