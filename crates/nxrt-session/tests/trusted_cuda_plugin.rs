@@ -1866,7 +1866,9 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_selected_regions_share_one_device_runtime()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::{PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation};
+    use nxrt_ep_api::abi::{
+        DeviceDispatchInput, PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
+    };
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
     use nxrt_session::plugin_interop::StrictDeviceRegionOffer;
@@ -2015,19 +2017,23 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
             &mut warm_a.scratch,
             None,
         )?,
-        second.prepare_bound_dispatch(
+        second.prepare_sequence_dispatch(
             &stream,
-            &[device_a, &device_root],
+            &[
+                DeviceDispatchInput::EarlierOutput { call: 0, output: 0 },
+                DeviceDispatchInput::Resident(&device_root),
+            ],
             &mut vec![recycled],
             &mut warm_y.scratch,
             None,
         )?,
     ];
-    // SAFETY: these first-party routed kernels enqueue on this CUDA stream.
-    // Both calls have independent ComputeInfo, state, outputs, and scratch.
+    // SAFETY: both first-party kernels enqueue on this CUDA stream with
+    // separate ComputeInfo, state, outputs and scratch. The second kernel's
+    // read of the forwarded output follows the first kernel's queued write.
     let completed = unsafe { stream.run_dispatches(&mut calls) }?;
     assert_eq!(completed.len(), 2);
-    for (region, expected) in completed.iter().zip([[3_f32, 0.], [0., 4.]]) {
+    for (region, expected) in completed.iter().zip([[3_f32, 0.], [9., -4.]]) {
         assert_eq!(
             stream.readback(&region.outputs[0])?,
             expected.map(f32::to_ne_bytes).concat()

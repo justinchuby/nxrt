@@ -49,9 +49,28 @@ pub struct PreparedDeviceDispatch {
     call: Option<BoundCall>,
 }
 
+/// One input to a prebound Device dispatch sequence.
+#[derive(Clone, Copy)]
+pub enum DeviceDispatchInput<'a> {
+    Resident(&'a PluginDeviceTensor),
+    /// An output of a strictly earlier call in the same submission.
+    EarlierOutput {
+        call: usize,
+        output: usize,
+    },
+}
+
+struct ForwardedInput {
+    input: usize,
+    call: usize,
+    output: usize,
+    spec: TensorSpec,
+}
+
 struct BoundCall {
     state: State,
     context: HostKernelContext<'static>,
+    forwarded: Vec<ForwardedInput>,
 }
 
 impl BoundCall {
@@ -64,6 +83,7 @@ impl BoundCall {
             |context| unsafe { (shared.compute)(shared.info, self.state.raw, context) },
         )
         .and_then(|()| self.check_scratch())
+        .and_then(|()| self.context.acquired_device_outputs().map(|_| ()))
     }
 
     fn check_scratch(&self) -> Result<()> {
@@ -92,7 +112,9 @@ impl BoundCall {
             .shared
             .calls
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Self { state, mut context } = self;
+        let Self {
+            state, mut context, ..
+        } = self;
         drop(state);
         let scratch = context
             .device_scratch
@@ -293,11 +315,11 @@ impl PluginDeviceStream {
             .map(PluginDeviceAllocation)
     }
 
-    /// Submit independent, prebound calls in order on this exact stream,
-    /// then fence once before publishing any outputs. Later calls must not
-    /// depend on as-yet-unpublished outputs. Invalid or busy admission leaves
-    /// every call intact; after admission this consumes all calls. A Compute
-    /// failure stops further submission, but still requires the fence.
+    /// Submit prebound calls in order on this exact stream, then fence once
+    /// before publishing any outputs. A forwarded input must match a prior
+    /// call's exact output port. Invalid or busy admission leaves every call
+    /// intact; after admission this consumes all calls. A Compute failure
+    /// stops further submission, but still requires the fence.
     ///
     /// # Safety
     /// Every compiled Compute must order its work on the supplied stream and
@@ -314,6 +336,9 @@ impl PluginDeviceStream {
                 "Device dispatch sequence is empty; provide at least one prepared call",
             ));
         }
+        let runtime = &self.stream.runtime;
+        let boundary = runtime.device.as_ref().expect("Device stream");
+        let mut forwarding = Vec::new();
         for (index, dispatch) in dispatches.iter().enumerate() {
             let call = dispatch.call.as_ref().ok_or_else(|| {
                 kernel_error(format!(
@@ -328,14 +353,77 @@ impl PluginDeviceStream {
                     "Device dispatch sequence call {index} uses a different stream; prepare every call on this exact stream"
                 )));
             }
+            if call.forwarded.is_empty() {
+                continue;
+            }
+            let scratch = call
+                .context
+                .device_scratch
+                .as_ref()
+                .expect("bound scratch")
+                .borrow();
+            let mut forwarded_tokens = HashSet::new();
+            for link in &call.forwarded {
+                let prefix =
+                    || format!("Device dispatch sequence call {index} input {}", link.input);
+                let producer = dispatches[..index]
+                    .get(link.call)
+                    .and_then(|dispatch| dispatch.call.as_ref())
+                    .ok_or_else(|| {
+                        kernel_error(format!(
+                            "{} refers to call {}; select a strictly earlier producer in this sequence",
+                            prefix(), link.call,
+                        ))
+                    })?;
+                let output = producer.context.bound_device_output(link.output).ok_or_else(|| {
+                    kernel_error(format!(
+                        "{} refers to absent output {} on call {}; select one of that producer's bound outputs",
+                        prefix(), link.output, link.call,
+                    ))
+                })?;
+                let HostOrtValueStorage::BoundDeviceOutput(buffer) = &output.storage else {
+                    unreachable!("bound output owns its Device backing");
+                };
+                if !matches_device_input(runtime, boundary.info, &link.spec, output, buffer)? {
+                    return Err(kernel_error(format!(
+                        "{} expects {:?} {:?} ({} bytes); select a matching output on this Device runtime instead of call {} output {}",
+                        prefix(),
+                        link.spec.dtype,
+                        link.spec.shape,
+                        link.spec.len,
+                        link.call,
+                        link.output,
+                    )));
+                }
+                if scratch.live.contains(&buffer.token) || !forwarded_tokens.insert(buffer.token) {
+                    return Err(kernel_error(format!(
+                        "{} aliases another binding; use distinct Device backing for every port of a call",
+                        prefix(),
+                    )));
+                }
+                let input = link
+                    .spec
+                    .value(HostOrtValueStorage::Resident(buffer.clone()))?;
+                forwarding.push((index, link.input, buffer.token, input));
+            }
         }
-        let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
-        let calls: Vec<_> = dispatches
+        let mut calls: Vec<_> = dispatches
             .iter_mut()
             .map(|dispatch| dispatch.call.take().expect("checked Device dispatch"))
             .collect();
+        for (call, slot, token, input) in forwarding {
+            let context = &mut calls[call].context;
+            context.device_inputs_mut()[slot] = Some(input);
+            context
+                .device_scratch
+                .as_mut()
+                .expect("bound scratch")
+                .get_mut()
+                .live
+                .insert(token);
+        }
         PendingCalls::submit(calls, reservation)
             .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
     }
@@ -393,11 +481,11 @@ impl PluginDeviceStream {
     }
 }
 
-pub(in crate::abi) fn prepare_dispatch(
+pub(in crate::abi) fn prepare_dispatch<'a>(
     shared: &Arc<PluginKernelShared>,
     partition: &Partition,
     stream: &PluginDeviceStream,
-    inputs: &[&PluginDeviceTensor],
+    inputs: impl ExactSizeIterator<Item = DeviceDispatchInput<'a>>,
     outputs: &mut Vec<PluginDeviceAllocation>,
     workspace: DispatchWorkspace<'_>,
 ) -> Result<PreparedDeviceDispatch> {
@@ -420,14 +508,28 @@ pub(in crate::abi) fn prepare_dispatch(
     let _reservation =
         DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
     let mut live = HashSet::new();
+    let mut forwarded = Vec::new();
     let inputs = partition
         .inputs
         .iter()
         .zip(inputs)
-        .map(|(spec, input)| {
-            let buffer = check_resident_input(runtime, boundary.info, spec, &input.0, &mut live)?;
-            spec.value(HostOrtValueStorage::Resident(buffer.clone()))
-                .map(Some)
+        .enumerate()
+        .map(|(slot, (spec, input))| match input {
+            DeviceDispatchInput::Resident(input) => {
+                let buffer =
+                    check_resident_input(runtime, boundary.info, spec, &input.0, &mut live)?;
+                spec.value(HostOrtValueStorage::Resident(buffer.clone()))
+                    .map(Some)
+            }
+            DeviceDispatchInput::EarlierOutput { call, output } => {
+                forwarded.push(ForwardedInput {
+                    input: slot,
+                    call,
+                    output,
+                    spec: spec.clone(),
+                });
+                Ok(None)
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     let mut check_allocation = |allocation: &PluginDeviceAllocation| {
@@ -461,7 +563,7 @@ pub(in crate::abi) fn prepare_dispatch(
         .outputs
         .iter()
         .zip(std::mem::take(outputs))
-        .map(|(spec, output)| output.0.bind(runtime, spec))
+        .map(|(spec, output)| spec.value(HostOrtValueStorage::BoundDeviceOutput(Rc::new(output.0))))
         .collect::<Result<_>>()?;
     let mut context = HostKernelContext::device(inputs, outputs);
     context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
@@ -484,7 +586,11 @@ pub(in crate::abi) fn prepare_dispatch(
         },
     }));
     Ok(PreparedDeviceDispatch {
-        call: Some(BoundCall { state, context }),
+        call: Some(BoundCall {
+            state,
+            context,
+            forwarded,
+        }),
     })
 }
 
@@ -493,9 +599,15 @@ impl PreparedDeviceDispatch {
     /// flush it. A Compute error still needs an explicit completion fence.
     /// A busy runtime leaves this preparation intact for a later enqueue.
     pub fn enqueue(&mut self) -> Result<PendingDeviceDispatch> {
-        let shared = self.call.as_ref().ok_or_else(|| {
+        let call = self.call.as_ref().ok_or_else(|| {
             kernel_error("this Device dispatch was already enqueued; prepare another dispatch before submitting again")
-        })?.state.shared.clone();
+        })?;
+        if !call.forwarded.is_empty() {
+            return Err(kernel_error(
+                "this Device dispatch reads an unpublished output; submit it with its producer using run_dispatches",
+            ));
+        }
+        let shared = call.state.shared.clone();
         let runtime = &shared.runtime;
         let boundary = runtime.device.as_ref().expect("prepared Device runtime");
         let reservation =
@@ -587,12 +699,7 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
             };
             return Err(reservation.quarantine(calls, error));
         }
-        if let Err(error) = submitted.and_then(|()| {
-            calls
-                .as_ref()
-                .iter()
-                .try_for_each(|call| call.context.acquired_device_outputs().map(|_| ()))
-        }) {
+        if let Err(error) = submitted {
             drop(calls);
             return Err(error);
         }

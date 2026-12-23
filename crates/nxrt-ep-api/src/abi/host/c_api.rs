@@ -2122,7 +2122,9 @@ pub(super) unsafe extern "C" fn host_kernel_context_get_output(
     {
         if matches!(
             value.storage,
-            HostOrtValueStorage::Device(_) | HostOrtValueStorage::Replay { .. }
+            HostOrtValueStorage::Device(_)
+                | HostOrtValueStorage::BoundDeviceOutput(_)
+                | HostOrtValueStorage::Replay { .. }
         ) {
             return status_with_code(
                 ort::ORT_INVALID_ARGUMENT,
