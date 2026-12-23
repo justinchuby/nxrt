@@ -108,7 +108,7 @@ pub(crate) fn try_compile_cpu_program(
     if let Some(path) = model_path {
         context = context.with_model_path(path);
     }
-    cpu.compile_whole_host_program(graph, &compiler, &context)
+    cpu.try_compile_default_host_program(graph, &compiler, &context)
         .map_err(
             |error| match error.downcast::<nxrt_executor::RuntimeError>() {
                 Ok(error) => SessionError::from(*error),

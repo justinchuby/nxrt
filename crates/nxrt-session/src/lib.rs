@@ -1509,6 +1509,7 @@ impl SessionBuilder {
         let prefer_compiled_cpu = matches!(
             &self.execution_policy,
             ExecutionPolicy::Auto(DevicePreference::Auto | DevicePreference::Cpu)
+                | ExecutionPolicy::Explicit(_)
         ) && level == OptimizationLevel::All
             && opset_conversion == OpsetConversionPolicy::Auto
             && !ep_context_config.enable
@@ -2747,7 +2748,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
-                try_root_cpu_program: false,
+                try_root_cpu_program: fallback.is_none(),
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),

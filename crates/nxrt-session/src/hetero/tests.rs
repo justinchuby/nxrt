@@ -1044,6 +1044,51 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
             .build()
             .unwrap();
         assert!(Arc::ptr_eq(bound.initializer_store(), &weights));
+        let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+        let configured = crate::InferenceSession::from_graph_with_provider(
+            graph.clone(),
+            weights.clone(),
+            Path::new("."),
+            cpu.clone(),
+            None,
+        )
+        .unwrap();
+        fn linked_cpu(provider: &dyn ExecutionProvider) -> &CpuExecutionProvider {
+            provider
+                .as_any()
+                .and_then(|provider| provider.downcast_ref::<CpuExecutionProvider>())
+                .unwrap()
+        }
+        let configured_from_bytes = cpu_builder()
+            .model_bytes(bytes.clone())
+            .execution_provider(cpu.clone())
+            .build()
+            .unwrap();
+        let direct_with_fallback = crate::InferenceSession::from_graph_with_provider(
+            graph.clone(),
+            weights.clone(),
+            Path::new("."),
+            cpu.clone(),
+            Some(cpu.clone()),
+        )
+        .unwrap();
+        let uninitialized = Arc::new(CpuExecutionProvider::new().unwrap());
+        let uninitialized_direct = crate::InferenceSession::from_graph_with_provider(
+            graph.clone(),
+            weights,
+            Path::new("."),
+            uninitialized.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            linked_cpu(configured.exec.memory_owner())
+                .shares_host_allocation_context(linked_cpu(cpu.as_ref()))
+        );
+        assert!(
+            linked_cpu(configured_from_bytes.exec.memory_owner())
+                .shares_host_allocation_context(linked_cpu(cpu.as_ref()))
+        );
         let modes = [
             (crate::InferenceSession::from_graph(graph).unwrap(), true),
             (
@@ -1051,10 +1096,14 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
                 true,
             ),
             (bound, true),
+            (configured, true),
+            (configured_from_bytes, true),
+            (direct_with_fallback, false),
+            (uninitialized_direct, false),
             (
                 cpu_builder()
                     .model_bytes(bytes)
-                    .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+                    .execution_provider(uninitialized)
                     .build()
                     .unwrap(),
                 false,
@@ -1272,10 +1321,22 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
         .collect();
     assert_eq!(physical, [1., 0., 79., 3., 0., 83.]);
 
+    let custom = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_graph_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+            weights(),
+            OnnxLoadLimits::default(),
+        )));
     for session in [
         crate::InferenceSession::builder()
             .model(&whole)
+            .execution_provider(Arc::new(custom))
+            .build()
+            .unwrap(),
+        crate::InferenceSession::builder()
+            .model(&whole)
             .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+            .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
             .build()
             .unwrap(),
         crate::InferenceSession::builder()
@@ -1312,6 +1373,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     let mut ordinary_strings = crate::InferenceSession::builder()
         .model(&string_ports)
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
     assert!(strings.exec.adopted_native_host_program());
@@ -1395,6 +1457,7 @@ fn automatic_file_cpu_preserves_portable_random_state() {
     let mut ordinary = crate::InferenceSession::builder()
         .model(&path.0)
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
     assert!(adopted.exec.adopted_native_host_program());
@@ -1500,6 +1563,7 @@ fn automatic_file_cpu_preserves_nested_portable_state() {
     let mut ordinary = crate::InferenceSession::builder()
         .model(&path.0)
         .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+        .cpu_fallback_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
         .build()
         .unwrap();
     assert!(adopted.exec.adopted_native_host_program());

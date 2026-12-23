@@ -291,12 +291,14 @@ in an inherited logical inventory. Portable state capture does not yet
 include these private streams.
 Incomplete covers or portable export requests decline before any source
 nodes are replaced. An operational failure compiling an accepted region is
-reported to the caller, not retried on the next provider. The default CPU
-path for eligible models with typed tensor ports probes one complete
-Host region, whether the source is file-backed, encoded in memory, or supplied
-as IR with its original weights. The compiler checks the tensor ports and
-private graph bodies when deciding whether to offer the root; the session
-only chooses when to request a whole program. The whole source can contain
+reported to the caller, not retried on the next provider. An eligible session
+with an initialized linked CPU provider and typed tensor ports probes one
+complete Host region, even when the caller explicitly selects the provider.
+This applies to files, encoded models, and IR with its original weights.
+The default probe does not replace an installed graph compiler or an explicit
+routed expert policy. The compiler checks the tensor ports and private graph
+bodies when deciding whether to offer the root; the session chooses when to
+request a whole program. The whole source can contain
 disconnected components; ordinary mixed-region discovery still partitions them
 separately. The offer describes node-produced ports, while the root can also
 return caller inputs and initializers in their original output order.
