@@ -788,7 +788,7 @@ pub(super) struct HostKernelContext<'a> {
     acquired_bound_outputs: Option<Vec<bool>>,
     caller_sized_tail_slots: Option<Vec<bool>>,
     workspace: InvocationWorkspace<'a>,
-    pub(super) stream: Option<super::device::ComputeStream>,
+    pub(super) stream: Option<std::rc::Rc<super::device::InvocationStream>>,
     pub(super) device_submission_active: bool,
     pub(super) device_replay: Option<crate::device_recording::ReplaySubmission>,
     pub(super) device_index_seals: [Option<super::device_submission::ActiveIndexSeal>;
