@@ -2182,7 +2182,7 @@ fn build_mixed_capture_fixture(
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
-fn selected_mixed_cuda_lane_retires_only_the_requested_capture()
+fn selected_mixed_cuda_lane_retires_and_recaptures_one_sequence()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -2223,9 +2223,14 @@ fn selected_mixed_cuda_lane_retires_only_the_requested_capture()
     let end = plan.partitions.len();
     let mut lane = session.execution_lane();
     assert!(!lane.retire_fixed_sequence_capture(first)?);
+    assert!(!lane.request_fixed_sequence_recapture(first)?);
     for invalid in [host, end] {
         assert!(matches!(
             lane.retire_fixed_sequence_capture(invalid),
+            Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+        ));
+        assert!(matches!(
+            lane.request_fixed_sequence_recapture(invalid),
             Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
         ));
     }
@@ -2243,7 +2248,15 @@ fn selected_mixed_cuda_lane_retires_only_the_requested_capture()
     assert!(!lane.retire_fixed_sequence_capture(first)?);
     assert_eq!(lane.captured_device_sequence_count(), 1);
 
-    for (x_values, z_values, captured) in [([4., -1.], [-3., 5.], 1), ([0., -2.], [6., -1.], 0)] {
+    for (run, (x_values, z_values, captured)) in [
+        ([4., -1.], [-3., 5.], 1),
+        ([2., -4.], [1., -6.], 2),
+        ([-3., 6.], [7., -4.], 2),
+        ([0., -2.], [6., -1.], 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let x = Tensor::from_f32(&[2], &x_values)?;
         let z = Tensor::from_f32(&[2], &z_values)?;
         let outputs = lane.run(&[("x", &x), ("z", &z)])?;
@@ -2261,16 +2274,35 @@ fn selected_mixed_cuda_lane_retires_only_the_requested_capture()
             }
         }
         assert_eq!(lane.captured_device_sequence_count(), captured);
-        if captured == 1 {
-            assert!(lane.retire_fixed_sequence_capture(second)?);
+        match run {
+            0 => {
+                assert!(lane.request_fixed_sequence_recapture(first)?);
+                assert!(!lane.request_fixed_sequence_recapture(first)?);
+                assert!(!lane.request_fixed_sequence_recapture(second)?);
+                assert!(!lane.request_fixed_sequence_recapture(member)?);
+                assert!(lane.run(&[]).is_err());
+            }
+            2 => {
+                assert!(lane.retire_fixed_sequence_capture(first)?);
+                assert!(lane.retire_fixed_sequence_capture(second)?);
+            }
+            _ => {}
         }
     }
     assert_eq!(prior[1].to_vec_f32(), [0., 1.]);
     assert_eq!(prior[3].to_vec_f32(), [3., 0.]);
+    assert_eq!(
+        events
+            .events()
+            .iter()
+            .filter(|event| event.name == "session.fixed_device_sequence_prepare")
+            .map(|event| event.args.as_ref().unwrap()["recapture"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [false, false, true]
+    );
     for (name, count) in [
-        ("session.fixed_device_sequence_prepare", 2),
         ("session.fixed_device_sequence_run", 3),
-        ("session.device_sequence_replay", 1),
+        ("session.device_sequence_replay", 4),
     ] {
         assert_eq!(
             events
