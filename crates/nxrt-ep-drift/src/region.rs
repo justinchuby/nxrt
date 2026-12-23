@@ -184,6 +184,24 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         }
         return None;
     }
+    // Conversion can lift a reduction's axes into a private literal.
+    // Only the data port is live when the axes prove a channel reduction.
+    if node.op_type == "ReduceMean" && opset >= 18 {
+        let spec = super::reduction::Reduction::for_node(node, opset)?;
+        let [Some(data), Some(axes)] = node.inputs() else {
+            return None;
+        };
+        let input = fp32_shape(*data)?;
+        bhwc(&input)?;
+        let axes = constant_i64(graph, *axes)?;
+        let (mask, reduced, physical) = spec.graph_axes_collapsed(&input, Some(&axes)).ok()?;
+        return (mask == 1 << 3 && physical == input && reduced == output).then_some(Instruction {
+            op: MEAN,
+            first_operand: 0,
+            output: geometry,
+            geometry: [0; 8],
+        });
+    }
     if let Some(layout) = WordLayout::for_node(node, opset) {
         let (data, values) = match node.inputs() {
             [Some(data), Some(parameter)] => (*data, constant_i64(graph, *parameter)?),
@@ -4207,6 +4225,47 @@ impl Deconvolution {
             conv
         };
         Ok(program.compile_resident(backend, shapes, self.output, result))
+    }
+}
+
+#[cfg(test)]
+mod reduction_tests {
+    use super::*;
+    use nxrt_ir::{TensorData, WeightRef, static_shape};
+
+    #[test]
+    fn channel_mean_consumes_only_proven_constant_axes() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let data = graph.create_named_value("data", DataType::Float32, static_shape([2, 3]));
+        let axes = graph.create_named_value("axes", DataType::Int64, static_shape([1]));
+        let output = graph.create_named_value("mean", DataType::Float32, static_shape([2, 1]));
+        graph.add_input(data);
+        graph.add_output(output);
+        let id = graph.insert_node(Node::new(
+            NodeId(0),
+            "ReduceMean",
+            vec![Some(data), Some(axes)],
+            vec![output],
+        ));
+        let literal = |axis: i64| {
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                axis.to_le_bytes().to_vec(),
+            )))
+        };
+        graph.set_initializer(axes, literal(-1));
+        let mean = instruction(&graph, graph.node(id)).unwrap();
+        assert_eq!(mean.op, MEAN);
+        assert_eq!(mean.arity(), 1);
+        graph.set_initializer(axes, literal(0));
+        graph.value_mut(output).set_shape(static_shape([1, 3]));
+        assert!(instruction(&graph, graph.node(id)).is_none());
+        graph.value_mut(output).set_shape(static_shape([2, 1]));
+        graph.set_initializer(axes, literal(-1));
+        graph.add_input(axes);
+        assert!(instruction(&graph, graph.node(id)).is_none());
     }
 }
 

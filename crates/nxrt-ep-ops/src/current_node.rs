@@ -43,6 +43,10 @@ enum Outcome {
 /// binds, so another provider must run that node.
 pub fn current_node(node: &Node, opset: u64, provider: &str) -> CurrentNode {
     if !node.is_default_domain()
+        // ORT also exports this contrib op in the default domain. It has
+        // no standard version adapter. Keep the original provider checks,
+        // including the optional inverse-RMS output.
+        || node.op_type == "SimplifiedLayerNormalization"
         || opset >= CURRENT_OPSET
         || capability::is_control_flow_op(&node.op_type, node.domain())
         || capability::is_container_op(&node.op_type, node.domain())
@@ -229,6 +233,12 @@ mod tests {
         let relu = node("Relu", 1, &[]);
         assert!(matches!(
             current_node(&relu, CURRENT_OPSET, "ep"),
+            CurrentNode::Unchanged
+        ));
+        let mut simplified = node("SimplifiedLayerNormalization", 2, &[]);
+        simplified.push_output(Some(ValueId(101)));
+        assert!(matches!(
+            current_node(&simplified, 23, "ep"),
             CurrentNode::Unchanged
         ));
         let mut contrib = relu.clone();
