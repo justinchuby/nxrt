@@ -3620,10 +3620,12 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(None)
     }
 
-    /// Attempt a complete Host root when the caller has selected only this
-    /// provider, without fallback or restored EP contexts. Prepare a private
-    /// candidate and retain the source graph's ordered public ports. Return
-    /// `Ok(None)` when there is no complete offer; a failure compiling an
+    /// Attempt a complete Host root for this candidate alone, without fallback
+    /// or restored EP contexts. The caller may be probing an ordered list;
+    /// an accepted program must execute the whole graph on this provider's
+    /// context. Prepare a private candidate and retain the source graph's
+    /// ordered public ports. Return `Ok(None)` when there is no complete
+    /// offer; a failure compiling an
     /// accepted offer is an error. Return only a program from the supplied
     /// compiler using the original execution context; any other artifact is
     /// rejected. A wrapper must not delegate in a way that bypasses its own

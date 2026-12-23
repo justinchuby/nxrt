@@ -69,6 +69,7 @@ struct AcceleratorEp {
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_failure: Option<&'static str>,
+    reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     host_offers: Option<Vec<SourceRegionClaim>>,
@@ -99,6 +100,7 @@ impl AcceleratorEp {
             automatic_host_fallback: None,
             host_root_probes: None,
             host_root_failure: None,
+            reject_initializer_defaults: false,
             host_compiler_forks: None,
             host_lowered_work: None,
             host_offers: None,
@@ -224,7 +226,7 @@ impl ExecutionProvider for AcceleratorEp {
         self.device
     }
     fn supports_overridable_initializer_inputs(&self) -> bool {
-        self.inner.supports_overridable_initializer_inputs()
+        !self.reject_initializer_defaults && self.inner.supports_overridable_initializer_inputs()
     }
     fn initialize(&mut self, config: &EpConfig) -> EpResult<()> {
         self.inner.initialize(config)
@@ -1153,17 +1155,25 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
         .unwrap();
     assert!(single.exec.adopted_native_host_program());
     assert_eq!(probes.load(Ordering::Relaxed), 1);
+    let order =
+        crate::ExecutionProviderOrder::new(wrapped).then(accel_slot(1, vec!["Relu"]).provider);
     let mut ordered = builder()
-        .execution_providers(
-            crate::ExecutionProviderOrder::new(wrapped).then(accel_slot(1, vec!["Relu"]).provider),
-        )
+        .execution_providers(order.clone())
         .build()
         .unwrap();
-    assert!(!ordered.exec.adopted_native_host_program());
-    assert_eq!(probes.load(Ordering::Relaxed), 1);
+    assert!(ordered.exec.adopted_native_host_program());
+    assert_eq!(probes.load(Ordering::Relaxed), 2);
+
+    let mut required_only = builder()
+        .execution_providers(order)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    assert!(!required_only.exec.adopted_native_host_program());
+    assert_eq!(probes.load(Ordering::Relaxed), 2);
 
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    for session in [&mut single, &mut ordered] {
+    for session in [&mut single, &mut ordered, &mut required_only] {
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             [0., 2., 0., 4.]
@@ -1178,7 +1188,102 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
         panic!("a failed Host root compilation must not retry ordinary execution");
     };
     assert!(error.to_string().contains("test root compilation failed"));
-    assert_eq!(probes.load(Ordering::Relaxed), 2);
+    assert_eq!(probes.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn ordered_host_root_uses_next_candidate_after_decline_but_not_after_failure() {
+    let graph = build_chain(&["Relu"]);
+    for (legacy_wins, failure) in [
+        (false, None),
+        (false, Some("accepted ordered Host root failed to compile")),
+        (true, None),
+    ] {
+        let probes: [_; 3] = std::array::from_fn(|_| Arc::new(AtomicUsize::new(0)));
+        let mut first = if legacy_wins {
+            AcceleratorEp::claim_only(vec!["Relu"])
+        } else {
+            AcceleratorEp::new(vec!["Neg"])
+        };
+        let first_device = first.device_id();
+        first.host_root_probes = Some(probes[0].clone());
+        let mut second = AcceleratorEp::new(vec!["Relu"]);
+        second.device = DeviceId::cpu();
+        second.host_root_probes = Some(probes[1].clone());
+        second.host_root_failure = failure;
+        second.must_not_probe.push("Relu");
+        let mut last = AcceleratorEp::new(vec!["Relu"]);
+        last.host_root_probes = Some(probes[2].clone());
+        last.must_not_probe.push("Relu");
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(Arc::new(first))
+                    .then(Arc::new(second))
+                    .then(Arc::new(last)),
+            )
+            .build();
+        if let Some(reason) = failure {
+            let Err(error) = result else {
+                panic!("an accepted Host root failure must not try another provider");
+            };
+            assert!(error.to_string().contains(reason), "{error}");
+        } else {
+            let mut session = result.unwrap();
+            assert_eq!(session.exec.adopted_native_host_program(), !legacy_wins);
+            assert_eq!(
+                session.device_id(),
+                if legacy_wins {
+                    first_device
+                } else {
+                    DeviceId::cpu()
+                }
+            );
+            let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [0., 2., 0., 4.]
+            );
+        }
+        assert_eq!(
+            probes.map(|probe| probe.load(Ordering::Relaxed)),
+            [1, usize::from(!legacy_wins), 0],
+        );
+    }
+}
+
+#[test]
+fn ordered_host_root_does_not_bypass_the_candidates_port_or_device_contract() {
+    for mutable_default in [false, true] {
+        let mut graph = build_chain(&["Relu"]);
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut candidate = AcceleratorEp::new(vec!["Relu"]);
+        candidate.host_root_probes = Some(probes.clone());
+        if mutable_default {
+            graph.set_initializer(graph.inputs()[0], inline_f32(&[4], &[1.; 4]));
+            candidate.device = DeviceId::cpu();
+            candidate.reject_initializer_defaults = true;
+        }
+        let Err(error) = crate::InferenceSession::builder()
+            .model_graph(graph, weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(Arc::new(candidate)).then(cpu_slot(1).provider),
+            )
+            .build()
+        else {
+            panic!("an ordered Host root must respect the selected candidate's admission");
+        };
+        let reason = if mutable_default {
+            "does not declare overridable initializer input support"
+        } else {
+            "returned a compiled Host root on"
+        };
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(
+            probes.load(Ordering::Relaxed),
+            usize::from(!mutable_default)
+        );
+    }
 }
 
 #[test]
@@ -2352,7 +2457,7 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
         crate::session_build::try_compile_host_root(
             graph,
             &weights,
-            &crate::ExecutionProviderOrder::new(cpu.clone()),
+            cpu.as_ref(),
             crate::PreparationOptions::default(),
             &OnnxLoadLimits::default(),
             None,

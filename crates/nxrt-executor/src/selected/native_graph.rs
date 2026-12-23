@@ -793,8 +793,11 @@ impl NativeGraphCompiler {
     ) -> nxrt_ep_api::Result<bool> {
         let lowered = match leaf.lower_closed_region(graph) {
             Ok(lowered) => lowered,
-            Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }) => {
-                tracing::trace!(provider = leaf.name(), %reason, "declining root Host offer");
+            Err(
+                error @ (nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                | nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. }),
+            ) => {
+                tracing::trace!(provider = leaf.name(), %error, "declining root Host offer");
                 return Ok(false);
             }
             Err(error) => {

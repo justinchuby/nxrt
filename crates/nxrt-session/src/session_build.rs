@@ -94,17 +94,19 @@ pub(crate) fn build_selected_host_cover(
     )
 }
 
-pub(crate) fn try_compile_host_root(
+pub(super) fn try_compile_host_root(
     graph: &Graph,
     weights: &Arc<WeightStore>,
-    providers: &crate::ExecutionProviderOrder,
+    provider: &dyn ExecutionProvider,
     preparation: crate::PreparationOptions,
     limits: &nxrt_loader::OnnxLoadLimits,
     model_path: Option<&std::path::Path>,
 ) -> Result<Option<Executor>> {
-    let provider = &providers.primary;
-    if !providers.additional.is_empty()
-        || !provider.device_id().is_host_accessible()
+    let device = provider.device_id();
+    if !device.is_host_accessible()
+        || provider.requires_exclusive_graph_claim()
+        || (!provider.supports_overridable_initializer_inputs()
+            && graph.overridable_initializer_inputs().next().is_some())
         || nxrt_loader::ep_context_nodes(graph).next().is_some()
     {
         return Ok(None);
@@ -114,7 +116,7 @@ pub(crate) fn try_compile_host_root(
     if let Some(path) = model_path {
         context = context.with_model_path(path);
     }
-    provider
+    let program = provider
         .try_compile_host_root(graph, &compiler, &context)
         .map_err(
             |error| match error.downcast::<nxrt_executor::RuntimeError>() {
@@ -135,10 +137,19 @@ pub(crate) fn try_compile_host_root(
                     ),
                 },
             },
-        )?
-        .map(Executor::adopt_native_host_program)
-        .transpose()
-        .map_err(Into::into)
+        )?;
+    let Some(program) = program else {
+        return Ok(None);
+    };
+    let executor = Executor::adopt_native_host_program(program)?;
+    if executor.device_id() != device {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' on {device:?} returned a compiled Host root on {:?}; compile with the selected provider's execution context",
+            provider.name(),
+            executor.device_id(),
+        )));
+    }
+    Ok(Some(executor))
 }
 
 /// Shared standalone CPU execution context for callers that also need a
@@ -253,6 +264,7 @@ pub(crate) fn build_ordered(
     model_path: Option<std::path::PathBuf>,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
+    try_host_root: bool,
 ) -> Result<SessionPlan> {
     build_ordered_with_policy(
         graph,
@@ -268,6 +280,7 @@ pub(crate) fn build_ordered(
         model_path,
         shared_weights,
         explicit_plan,
+        try_host_root,
     )
 }
 
@@ -300,6 +313,7 @@ pub(crate) fn build_ordered_with_mode(
         None,
         None,
         None,
+        false,
     )
 }
 
@@ -321,6 +335,7 @@ fn build_ordered_with_policy(
     model_path: Option<std::path::PathBuf>,
     shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
+    try_host_root: bool,
 ) -> Result<SessionPlan> {
     use crate::hetero::{PlacementDecision, ProviderPlacement};
 
@@ -434,7 +449,23 @@ fn build_ordered_with_policy(
             primary.name()
         )));
     }
+    let probe_host_root = |graph: &Graph, provider: &dyn ExecutionProvider| {
+        if !try_host_root || require_cuda || preserve_single_opset {
+            return Ok(None);
+        }
+        try_compile_host_root(
+            graph,
+            &weights,
+            provider,
+            preparation,
+            limits,
+            selected.model_path.as_deref(),
+        )
+    };
     if additional.is_empty() || require_cuda {
+        if let Some(exec) = probe_host_root(&graph, primary.as_ref())? {
+            return Ok(SessionPlan::Selected(exec));
+        }
         return mixed::build_with_placement(
             graph,
             weights,
@@ -464,6 +495,9 @@ fn build_ordered_with_policy(
     prepare_execution(&mut graph)?;
     let mut primary_decline = None;
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
+        if let Some(exec) = probe_host_root(&graph, ep.as_ref())? {
+            return Ok(SessionPlan::Selected(exec));
+        }
         match mixed::build_whole_candidate(
             graph.clone(),
             Arc::clone(&weights),

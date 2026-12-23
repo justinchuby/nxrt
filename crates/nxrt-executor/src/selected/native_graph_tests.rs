@@ -588,6 +588,37 @@ fn selected_host_loop_checks_actual_scan_extent_before_publication() {
 }
 
 #[test]
+fn whole_host_discovery_declines_when_a_required_rewrite_cannot_run() {
+    use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
+
+    let weights = Arc::new(WeightStore::new());
+    let cpu = provider(weights.clone());
+    let leaf = cpu.fork_for_native_execution().unwrap();
+    let compiler = NativeGraphCompiler::new(weights, Default::default());
+    let (mut graph, node) = if_graph();
+    let claim = |graph: &Graph| {
+        compiler.claim_host_regions(
+            graph,
+            leaf.as_ref(),
+            &[],
+            TensorBodyOutputStorage::KernelOwned,
+            GraphKernelScope::Unscoped,
+            HostRegionSearch::CompleteGraph,
+        )
+    };
+    assert_eq!(claim(&graph).unwrap().len(), 1);
+    graph
+        .subgraph_mut(node, &"then_branch".into())
+        .unwrap()
+        .set_opset_import("", u64::MAX);
+    assert!(matches!(
+        leaf.lower_closed_region(&graph),
+        Err(nxrt_ir::graph_rewrite::OptimizerError::RequiredRewrite { .. })
+    ));
+    assert!(claim(&graph).unwrap().is_empty());
+}
+
+#[test]
 fn complete_flat_string_offer_is_not_a_tensor_region_offer() {
     use nxrt_ep_api::{GraphKernelCompiler, HostRegionSearch, TensorBodyOutputStorage};
 

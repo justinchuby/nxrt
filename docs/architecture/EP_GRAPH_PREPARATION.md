@@ -219,10 +219,11 @@ converter's origin map limits this required preparation to its own helpers.
 IR pass context. The host calls it for every candidate at every optimization
 level. The default implementation leaves the graph unchanged.
 An EP that wants only version conversion can call
-`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. Native CPU, whose nodes
-the host plans individually, calls `nxrt_ep_ops::optimize::require_current_opset`
-instead, which ignores the caller's limits because it cannot execute without
-it. Every other EP converts privately and needs no hook for correctness: a
+`nxrt_ep_ops::optimize::upgrade(graph, ctx, self)`. The legacy Native CPU
+leaf path calls `nxrt_ep_ops::optimize::require_current_opset` instead, which
+ignores the caller's limits because it cannot execute without it. A compiled
+CPU Host root upgrades and prepares its own candidate, including when CPU is
+one choice in an ordered provider list. Other EPs convert privately: a
 per-node EP routes each node through `nxrt_ep_ops::current_node::route`, and an
 EP that compiles claimed regions converts a private copy inside `claim_graph`,
 `admits_whole_partition` or `compile_claimed_partition` with
