@@ -48,8 +48,8 @@ impl<'a> RegionBinding<'a> {
     }
 }
 
-/// View the two sets in the same order used for backing lookup. Interior
-/// ports already carry local names. Projected ports keep their source names
+/// View both sets in backing lookup order. Local loans already carry
+/// the executor's port names. Projected ports keep their source names
 /// on the original binding, including on failure and unwind.
 fn ports<'a>(
     bindings: &'a [DeviceIoBinding],
@@ -67,11 +67,32 @@ fn ports<'a>(
         }))
 }
 
-/// Local and projected ports share the same backing index space.
+/// Dense interior edges borrowed for one region. Public bindings keep their
+/// own validation registrations. These buffers complete with the executor.
+pub enum RegionBuffer<'a> {
+    Input {
+        name: &'a str,
+        dtype: DataType,
+        shape: &'a [usize],
+        buffer: &'a DeviceBuffer,
+        retained: Option<&'a dyn nxrt_ep_api::RetainedInputBacking>,
+    },
+    Output {
+        slot: usize,
+        dtype: DataType,
+        shape: &'a [usize],
+        buffer: &'a mut DeviceBuffer,
+    },
+}
+
 struct DevicePort<'a> {
-    binding: &'a DeviceIoBinding,
-    binding_index: usize,
+    source: RunBackingSource,
+    dtype: DataType,
+    device: nxrt_ir::DeviceId,
     ptr: usize,
+    alignment: usize,
+    len: usize,
+    fixed_shape: Option<&'a [usize]>,
 }
 
 impl DevicePort<'_> {
@@ -82,18 +103,17 @@ impl DevicePort<'_> {
         role: &str,
         name: &str,
     ) -> Result<&'a mut ExternalValue> {
-        let binding = self.binding;
         let value = slots.entry(id).or_insert_with(|| ExternalValue {
             backing_source: None,
-            dtype: binding.dtype,
+            dtype: self.dtype,
             shape: Vec::new(),
             accepts_subshape: false,
             strides: None,
             fixed_stride_shape: None,
             ptr: self.ptr,
-            len: binding.allocation_bytes(),
-            alignment: binding.allocation_alignment(),
-            device: binding.device(),
+            len: self.len,
+            alignment: self.alignment,
+            device: self.device,
         });
         // into_scratch clears every source. A populated slot therefore belongs
         // to this invocation, even when a projection renamed the port.
@@ -102,14 +122,13 @@ impl DevicePort<'_> {
                 "duplicate device {role} binding '{name}'"
             )));
         }
-        value.backing_source = Some(RunBackingSource::DeviceBinding(self.binding_index));
-        value.dtype = binding.dtype;
+        value.backing_source = Some(self.source);
+        value.dtype = self.dtype;
         value.ptr = self.ptr;
-        value.len = binding.allocation_bytes();
-        value.alignment = binding.allocation_alignment();
-        value.device = binding.device();
-        if binding.fixed_physical_strides() {
-            let physical = binding.physical_shape();
+        value.len = self.len;
+        value.alignment = self.alignment;
+        value.device = self.device;
+        if let Some(physical) = self.fixed_shape {
             dispatch::refill_contiguous_strides(value.strides.get_or_insert_default(), physical)?;
             let stable_shape = value.fixed_stride_shape.get_or_insert_default();
             stable_shape.clear();
@@ -1892,25 +1911,29 @@ impl Executor {
         }
     }
 
-    /// Bind the current region's external ports for this invocation only.
     pub(super) fn run_region(
         &mut self,
         inputs: &[(&str, RegionFeed<'_>)],
         loans: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
         regional: &mut [RegionBinding<'_>],
+        buffers: &mut [RegionBuffer<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
-        if !loans.is_empty() {
-            let mut tails = HashMap::new();
-            for tail in regional.iter().filter_map(|port| port.compact_history) {
-                if tail.owner != self.instance_id() {
-                    return Err(RuntimeError::Internal("compact KV loan belongs to a different region. Bind it on its original executor".into()));
-                }
-                tails.insert(tail.output, *tail);
+        let mut tails = HashMap::new();
+        for tail in regional.iter().filter_map(|port| port.compact_history) {
+            if tail.owner != self.instance_id() {
+                return Err(RuntimeError::Internal("compact KV loan belongs to a different region. Bind it on its original executor".into()));
             }
-            return self.run_scoped_bound_outputs(loans, inputs, bindings, regional, tails);
+            tails.insert(tail.output, *tail);
         }
-        self.run_device_bindings(inputs, bindings, regional, RunBindingLifetime::Scoped)
+        self.run_scoped_bound_outputs(
+            (!loans.is_empty()).then_some(loans),
+            inputs,
+            bindings,
+            regional,
+            tails,
+            buffers,
+        )
     }
 
     fn run_device_bindings<I: RunInput>(
@@ -2480,6 +2503,107 @@ impl Executor {
         })
     }
 
+    fn validate_tensor_output(&self, id: ValueId, name: &str, dtype: DataType) -> Result<()> {
+        if self.sequence_values.contains(&id) || self.map_values.contains(&id) {
+            return Err(RuntimeError::SequenceOp {
+                op: "<graph output binding>".to_string(),
+                reason: format!(
+                    "graph output '{name}' is a Sequence value and cannot be bound to tensor device storage"
+                ),
+            });
+        }
+        self.validate_binding_dtype(name, id, dtype)
+    }
+
+    pub(super) fn bind_region_buffers<'input>(
+        &self,
+        external: &mut ExternalBindings<'input>,
+        buffers: &'input mut [RegionBuffer<'_>],
+    ) -> Result<()> {
+        for (index, buffer) in buffers.iter_mut().enumerate() {
+            let dense = |name: &str,
+                         dtype,
+                         shape: &[usize],
+                         ptr: usize,
+                         capacity|
+             -> Result<DevicePort<'_>> {
+                let len = crate::tensor::required_binding_bytes(dtype, shape, name)?.max(1);
+                crate::tensor::validate_binding_capacity(name, dtype, shape, len, capacity)?;
+                let alignment = host_dtype_alignment(dtype);
+                if ptr == 0 || !ptr.is_multiple_of(alignment) {
+                    return Err(EpError::InvalidTensorView {
+                        reason: format!("region port '{name}' needs non-null {alignment}-byte aligned {dtype:?} storage. Bind a compatible allocation"),
+                    }.into());
+                }
+                Ok(DevicePort {
+                    source: RunBackingSource::RegionBuffer(index),
+                    dtype,
+                    device: self.ep.device_id(),
+                    len,
+                    alignment,
+                    ptr,
+                    fixed_shape: None,
+                })
+            };
+            let (value, shape) = match buffer {
+                RegionBuffer::Input {
+                    name,
+                    dtype,
+                    shape,
+                    buffer,
+                    retained,
+                } => {
+                    let id = *self.input_ports.index.get(*name).ok_or_else(|| {
+                        RuntimeError::InputNotFound {
+                            name: name.to_string(),
+                        }
+                    })?;
+                    if let Some(owner) = retained
+                        && (!owner.completion_is_valid()
+                            || owner.base().0 != buffer.as_ptr()
+                            || owner.len() < buffer.len())
+                    {
+                        return Err(RuntimeError::Internal(format!(
+                            "region input '{name}' has a mismatched or quarantined backing. Rebuild the session with a live, matching owner"
+                        )));
+                    }
+                    let port = dense(name, *dtype, shape, buffer.as_ptr() as usize, buffer.len())?;
+                    (port.bind(&mut external.inputs, id, "input", name)?, *shape)
+                }
+                RegionBuffer::Output {
+                    slot,
+                    dtype,
+                    shape,
+                    buffer,
+                } => {
+                    let id = *self.graph.outputs().get(*slot).ok_or_else(|| {
+                        RuntimeError::Internal(format!(
+                            "region output slot {slot} is out of range. Rebuild the region with matching outputs"
+                        ))
+                    })?;
+                    let name = self.graph.value(id).name.as_deref().unwrap_or("<unnamed>");
+                    self.validate_tensor_output(id, name, *dtype)?;
+                    let port = dense(
+                        name,
+                        *dtype,
+                        shape,
+                        buffer.as_mut_ptr() as usize,
+                        buffer.len(),
+                    )?;
+                    (
+                        port.bind(&mut external.outputs, id, "output", name)?,
+                        *shape,
+                    )
+                }
+            };
+            value.shape.clear();
+            value.shape.extend_from_slice(shape);
+            value.accepts_subshape = false;
+        }
+        external.region_buffers = buffers;
+        Ok(())
+    }
+
     pub(super) fn prepare_external_bindings<'input>(
         &mut self,
         bindings: &'input mut [DeviceIoBinding],
@@ -2504,11 +2628,11 @@ impl Executor {
         let mut external = std::mem::take(&mut self.scratch_external_bindings);
         external.lifetime = RunBindingLifetime::Persistent;
         self.bind_device_ports(&mut external, bindings, regional, plan_capacity)?;
-        external.finish_input_ports();
+        external.finish_ports();
         Ok(external)
     }
 
-    /// Add device ports before scoped Host loans. Call finish_input_ports
+    /// Add device ports before scoped Host loans. Call finish_ports
     /// after both sources have had a chance to reclaim their shape storage.
     ///
     /// Workspace planning (#1179) sets `plan_capacity` to reserve for the
@@ -2549,9 +2673,13 @@ impl Executor {
             }
             let physical_shape = binding.physical_shape();
             let port = DevicePort {
-                binding,
-                binding_index,
+                source: RunBackingSource::DeviceBinding(binding_index),
+                dtype,
+                device,
+                len,
+                alignment: binding.allocation_alignment(),
                 ptr: ptr as usize,
+                fixed_shape: binding.fixed_physical_strides().then_some(physical_shape),
             };
             let name = crate::tensor::binding_name(bind_input, input_name, output_name)?;
             let required = crate::tensor::required_binding_bytes(dtype, physical_shape, name)?;
@@ -2584,26 +2712,13 @@ impl Executor {
                         "device binding output not found: {output_name}"
                     ))
                 })?;
-                if self.sequence_values.contains(&output_vid)
-                    || self.map_values.contains(&output_vid)
-                {
-                    return Err(RuntimeError::SequenceOp {
-                        op: "<graph output binding>".to_string(),
-                        reason: format!(
-                            "graph output '{output_name}' is a Sequence value and cannot be bound to tensor device storage"
-                        ),
-                    });
-                }
-                self.validate_binding_dtype(output_name, output_vid, dtype)?;
+                self.validate_tensor_output(output_vid, output_name, dtype)?;
                 let value = port.bind(&mut external.outputs, output_vid, "output", output_name)?;
                 value.shape.clear();
                 value.shape.extend_from_slice(physical_shape);
                 value.accepts_subshape = binding.logical_shape() != physical_shape;
             }
         }
-        external
-            .outputs
-            .retain(|_, value| value.backing_source.is_some());
         // If this run mixes logical-exposing and capacity-exposing device input
         // bindings that share a non-batch symbolic dimension (e.g., an input-only
         // binding and an output-aliasing binding sharing `past_tokens`), align the

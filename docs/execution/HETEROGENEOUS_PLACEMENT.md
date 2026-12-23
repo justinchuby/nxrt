@@ -554,6 +554,18 @@ caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
 the producer's allocation and owner.
 
+Native regions borrow dense interior buffers directly from their owners.
+The compiler checks output order before slot-based writes. Inputs carry the
+original backing proof where available. Interior edges share the executor's
+validation receipt and complete before publication. Only public device
+bindings need independent validation recipients.
+
+A failed or unwinding kernel drains its provider before any interior range
+can be recycled. If that drain fails, the execution context holds affected
+inputs, unpublished outputs and outstanding copy endpoints until recovery.
+An invalidated registered input stays quarantined. Persistent external
+bindings retain their own completion rules.
+
 For a private, fixed-size value crossing a single Host provider pair,
 the plan can use the plugin's shared tensor allocator in either direction.
 Both endpoints must share the allocating context and the same Host funding

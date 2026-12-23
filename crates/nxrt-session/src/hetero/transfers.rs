@@ -1,5 +1,6 @@
-//! Transfer stream dependencies for one Native region. Waiting on the compute
-//! queue orders a consumer. It does not authorize the Host to free either end.
+//! One completion scope for a region's transfers and execution. A queue
+//! wait orders a consumer. The Host needs completion before freeing either
+//! end, including borrowed interior inputs and unpublished outputs.
 use super::*;
 use smallvec::SmallVec;
 
@@ -12,9 +13,9 @@ struct Unfinished {
 }
 
 fn drain(owner: &dyn ExecutionProvider) -> Result<()> {
-    nxrt_executor::cleanup_provider_call(owner, "draining region transfers", || owner.sync())
+    nxrt_executor::cleanup_provider_call(owner, "draining region work", || owner.sync())
         .map_err(|error| SessionError::Internal(format!(
-            "provider '{}' could not complete region transfers: {error}. The session quarantined the buffers. Restore provider completion before retrying.",
+            "provider '{}' could not complete region work: {error}. The session quarantined the buffers. Restore provider completion before retrying.",
             owner.name(),
         )))
 }
@@ -40,7 +41,11 @@ impl Drop for TransferRecovery {
     }
 }
 
+type PendingOutputs = SmallVec<[(usize, ValueId, ResidentValue); 2]>;
+
 pub(super) struct TransferBatch<'a> {
+    pub(super) outputs: PendingOutputs,
+    pub(super) submitted: Option<&'a [RegionInput]>,
     pub(super) residents: &'a mut RegionValues,
     owner: &'a Arc<dyn ExecutionProvider>,
     recovery: &'a mut TransferRecovery,
@@ -58,6 +63,8 @@ impl<'a> TransferBatch<'a> {
             owner,
             recovery,
             pending: SmallVec::new(),
+            outputs: SmallVec::new(),
+            submitted: None,
         }
     }
 
@@ -101,7 +108,10 @@ impl<'a> TransferBatch<'a> {
         Ok(())
     }
 
-    pub(super) fn before_consumer(&mut self, consumer: &Arc<dyn ExecutionProvider>) -> Result<()> {
+    pub(super) fn before_consumer(
+        &mut self,
+        consumer: &'a Arc<dyn ExecutionProvider>,
+    ) -> Result<()> {
         // Only the exact destination's compute stream inherits its waits.
         // A Host reader or another provider needs actual completion first.
         if !self.pending.is_empty()
@@ -109,16 +119,22 @@ impl<'a> TransferBatch<'a> {
         {
             self.finish()?;
         }
+        // Any outstanding copies now share this consumer's completion.
+        // A failed kernel must drain the actual executor, even if it differs
+        // from the provider that supplied the destination allocation.
+        self.owner = consumer;
         Ok(())
     }
 
     /// A successful scoped region has completed work on its own provider.
-    pub(super) fn completed(mut self) {
+    pub(super) fn completed(mut self) -> PendingOutputs {
         self.pending.clear();
+        self.submitted = None;
+        std::mem::take(&mut self.outputs)
     }
 
     fn finish(&mut self) -> Result<()> {
-        if self.pending.is_empty() {
+        if self.pending.is_empty() && self.submitted.is_none() {
             return Ok(());
         }
         if let Err(error) = drain(self.owner.as_ref()) {
@@ -126,6 +142,26 @@ impl<'a> TransferBatch<'a> {
                 owner: Arc::clone(self.owner),
                 buffers: Vec::with_capacity(self.pending.len()),
             });
+            if let Some(inputs) = self.submitted.take() {
+                for input in inputs {
+                    if !matches!(input.source, InputSource::External)
+                        && let Some(RegionValue::Buffer(buffer)) =
+                            self.residents.remove(&(input.value, input.owner))
+                    {
+                        if let Some(owner) = buffer
+                            .shared
+                            .as_deref()
+                            .and_then(SharedBacking::registered_input)
+                        {
+                            owner.invalidate_completion();
+                        }
+                        batch.buffers.push(buffer);
+                    }
+                }
+                batch
+                    .buffers
+                    .extend(self.outputs.drain(..).map(|(_, _, buffer)| buffer));
+            }
             for key in self.pending.drain(..) {
                 if let Some(RegionValue::Buffer(buffer)) = self.residents.remove(&key) {
                     batch.buffers.push(buffer);
@@ -142,7 +178,7 @@ impl<'a> TransferBatch<'a> {
 impl Drop for TransferBatch<'_> {
     fn drop(&mut self) {
         if let Err(error) = self.finish() {
-            tracing::error!(%error, "region transfer cleanup failed during error recovery");
+            tracing::error!(%error, "region cleanup failed during error recovery");
         }
     }
 }

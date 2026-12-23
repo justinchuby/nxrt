@@ -58,7 +58,7 @@ use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
 use nxrt_executor::{
     legalize_for_placement,
     selected::{
-        OutputPositions, RegionFeed, RegionInputs, RegionOutputs, SuppliedHostInputs,
+        OutputPositions, RegionBuffer, RegionFeed, RegionInputs, RegionOutputs, SuppliedHostInputs,
         TensorInputPlan,
     },
 };
@@ -72,7 +72,7 @@ use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
 use crate::session_plan::SessionPlan;
-use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
+use crate::tensor::{DeviceIoBinding, Tensor};
 
 mod transfers;
 use transfers::{TransferBatch, TransferRecovery};
@@ -4507,6 +4507,23 @@ impl NativeRegionBuild {
                 error => error,
             },
         )?;
+        // Dense interior outputs use the compiled slot directly. This also
+        // protects positional string publication after private graph rewrites.
+        let compiled = executor.graph();
+        if compiled.outputs().len() != extraction.output_values.len()
+            || compiled
+                .outputs()
+                .iter()
+                .zip(&extraction.output_values)
+                .any(|(&id, &source)| {
+                    compiled.value(id).name.as_deref() != Some(subgraph_value_name(source).as_str())
+                })
+        {
+            return Err(SessionError::Internal(format!(
+                "provider '{}' changed the ordered region outputs. Preserve the extracted ports during compilation",
+                provider.name()
+            )));
+        }
         Ok(BuiltRegion {
             executor,
             inputs: extraction.input_feeds,
@@ -5367,6 +5384,7 @@ impl RegionRouting {
                 SessionError::Internal(format!("missing partition EpId({})", ep.0))
             })?;
         let input_feeds = &part.input_feeds;
+        let consumer = Arc::clone(child.provider());
         let mut batch = TransferBatch::new(residents, owner, &mut self.transfers);
         for input in input_feeds {
             if let InputSource::Materialize(transfer) = input.source {
@@ -5377,9 +5395,9 @@ impl RegionRouting {
                 self.last_transfer_count += 1;
             }
         }
-        batch.before_consumer(child.provider())?;
+        batch.before_consumer(&consumer)?;
         let output_values = &part.output_values;
-        let mut normal_inputs = Vec::new();
+        let mut normal_inputs = smallvec::SmallVec::<[(&str, RegionFeed<'_>); 4]>::new();
         let mut loans = smallvec::SmallVec::<[(&str, crate::HostTensorRef<'_>); 4]>::new();
         for RegionInput {
             value,
@@ -5431,8 +5449,7 @@ impl RegionRouting {
             }
         }
 
-        let mut output_residents = Vec::with_capacity(output_values.len());
-        for &value in output_values {
+        for (slot, &value) in output_values.iter().enumerate() {
             let metadata = self.program.graph.value(value);
             if metadata.dtype() == DataType::String
                 || caller
@@ -5458,16 +5475,10 @@ impl RegionRouting {
                     Arc::clone(owner),
                 )?
             };
-            output_residents.push((value, resident));
+            batch.outputs.push((slot, value, resident));
         }
 
-        let mut caller = caller.map(|(_, group)| group);
-        let mut bindings = caller
-            .as_deref_mut()
-            .map(|ports| std::mem::take(&mut ports.loans))
-            .unwrap_or_default();
-        let caller_count = bindings.len();
-        bindings.reserve(input_feeds.len() + output_residents.len());
+        let mut buffers = smallvec::SmallVec::<[RegionBuffer<'_>; 4]>::new();
         for RegionInput {
             value,
             name,
@@ -5490,61 +5501,41 @@ impl RegionRouting {
                         value.0, ep.0, resident_ep.0,
                     ))
                 })?;
-            let spec = ExternalMemorySpec::input(
+            buffers.push(RegionBuffer::Input {
                 name,
-                None::<String>,
-                resident.dtype,
-                resident.shape.clone(),
-                resident.shape.clone(),
-                resident.buffer().as_ptr().cast_mut(),
-                resident.buffer().len(),
-            );
-            // SAFETY: `resident` owns the allocation through the synchronous
-            // child run. Cross-provider borrows require the verified shared
-            // Host allocator, and liveness releases only after bindings drop.
-            let mut binding = unsafe { child.device_binding_from_external_memory(spec)? };
-            if let Some(owner) = resident
-                .shared
-                .as_deref()
-                .and_then(SharedBacking::registered_input)
-            {
-                // SAFETY: this descriptor borrows the exact managed allocation
-                // that produced the resident. Retention grants lifetime only.
-                unsafe { binding.retain_scoped_input_owner(owner) };
-                binding.require_usable()?;
-            }
-            bindings.push(binding);
+                dtype: resident.dtype,
+                shape: &resident.shape,
+                buffer: resident.buffer(),
+                retained: resident
+                    .shared
+                    .as_deref()
+                    .and_then(SharedBacking::registered_input)
+                    .map(|owner| owner as &dyn nxrt_ep_api::RetainedInputBacking),
+            });
         }
-        for (value, resident) in &output_residents {
-            let spec = ExternalMemorySpec::output(
-                subgraph_value_name(*value),
-                resident.dtype,
-                resident.shape.clone(),
-                resident.shape.clone(),
-                resident.buffer().as_ptr().cast_mut(),
-                resident.buffer().len(),
-            );
-            // SAFETY: each output resident is a distinct governed allocation
-            // owned for the complete child run.
-            bindings.push(unsafe { child.device_binding_from_external_memory(spec)? });
+        for (slot, _, resident) in &mut batch.outputs {
+            buffers.push(RegionBuffer::Output {
+                slot: *slot,
+                dtype: resident.dtype,
+                shape: &resident.shape,
+                buffer: resident.buffer.as_mut().expect("unpublished region output"),
+            });
         }
-
-        let regional = caller
-            .as_deref_mut()
-            .map(|ports| ports.persistent.as_mut_slice())
-            .unwrap_or_default();
-        let returned = self.workspaces.activate(native, index.0)?.run(
-            &normal_inputs,
-            &loans,
-            &mut bindings,
-            regional,
-        )?;
-        batch.completed();
-        // Retire all interior descriptors before their residents move.
-        bindings.truncate(caller_count);
-        if let Some(ports) = caller {
-            ports.loans = bindings;
-        }
+        let (bindings, regional) = match caller {
+            Some((_, group)) => (group.loans.as_mut_slice(), group.persistent.as_mut_slice()),
+            None => (&mut [][..], &mut [][..]),
+        };
+        let execution = self.workspaces.activate(native, index.0)?;
+        // SAFETY: the plan proves the reader's storage access or inserted
+        // a transfer above. Output slots were verified at compile time and
+        // each write owns a distinct resident until scoped completion. Arm
+        // recovery before submission, including for unwinding provider code.
+        batch.submitted = Some(input_feeds);
+        let returned =
+            unsafe { execution.run(&normal_inputs, &loans, bindings, regional, &mut buffers)? };
+        drop(buffers);
+        drop(normal_inputs);
+        let output_residents = batch.completed();
         if returned.len() != output_values.len() {
             return Err(SessionError::Internal(
                 "heterogeneous partition returned the wrong number of outputs".into(),
@@ -5564,7 +5555,7 @@ impl RegionRouting {
                 }
             }
         }
-        for (value, resident) in output_residents {
+        for (_, value, resident) in output_residents {
             residents.insert((value, ep), RegionValue::Buffer(resident));
         }
 
