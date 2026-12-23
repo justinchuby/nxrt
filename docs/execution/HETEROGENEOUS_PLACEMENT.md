@@ -121,7 +121,9 @@ bounds the additional trials, skips unschedulable covers, and checks memory
 and residency with the caller's admission callback before comparing costs.
 Both methods return a `SelectedHostCover` that exposes the selected estimate
 with its lower-bound flag (or no estimate when the cost is unknown). The
-estimate includes planned copy traffic, not residency or measured latency.
+`cost_breakdown()` keeps the individual region and copy estimates in plan
+order, including any unknown components. These are the estimates used for
+selection, not a second pricing pass, residency, or measured latency.
 The cover keeps the exact source, weights,
 and provider instances alive. `into_session()` compiles only its chosen offers
 and reuses those executables across calls to `run`; it does not rerun placement

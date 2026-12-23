@@ -487,6 +487,19 @@ pub struct PlacementPlan {
     pub kv_placement: KvPlacementPreference,
 }
 
+/// Cost of the lowered program and its realized boundary copies. These are
+/// sequential model estimates, not measured latency or admitted storage.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoweredCoverCost {
+    /// Costs in `HeterogeneousPlan::partitions` order, including a dispatch per region.
+    pub regions: Vec<Option<Cost>>,
+    /// Costs in `HeterogeneousPlan::transfers` order. Each realized copy is counted once.
+    pub transfers: Vec<Option<Cost>>,
+    /// `None` if any component or the sum is unknown. A known lower bound
+    /// is flagged and must not decide placement.
+    pub total: Option<Cost>,
+}
+
 impl PlacementPlan {
     /// Human-readable multi-line diagnostic summary covering every partition,
     /// EP budget utilization, and fallback rationale.
@@ -862,8 +875,19 @@ impl PlacementPlanner {
         graph: &Graph,
         cover: &HeterogeneousPlan,
     ) -> Result<Option<Cost>> {
+        Ok(self.lowered_cover_cost(graph, cover)?.total)
+    }
+
+    /// Price a finalized cover and retain each modeled component in plan order.
+    /// Missing work or calibration remains unknown, even when other components
+    /// have estimates. Borrowed boundaries do not appear as copies.
+    pub fn lowered_cover_cost(
+        &self,
+        graph: &Graph,
+        cover: &HeterogeneousPlan,
+    ) -> Result<LoweredCoverCost> {
         let graph = cover.legalized_graph.as_deref().unwrap_or(graph);
-        let mut total = Some(Cost::zero());
+        let mut regions = Vec::with_capacity(cover.partitions.len());
         for partition in &cover.partitions {
             let candidate = self.candidates.iter().find(|candidate| candidate.ep == partition.ep && candidate.provider.device_id() == partition.device).ok_or_else(|| {
                 SessionError::Internal(format!(
@@ -882,10 +906,9 @@ impl PlacementPlanner {
                     candidate.hardware_profile.dispatch_overhead,
                 )
             });
-            total = total
-                .zip(price)
-                .and_then(|(total, cost)| total.checked_add(cost));
+            regions.push(price);
         }
+        let mut transfers = Vec::with_capacity(cover.transfers.len());
         for transfer in &cover.transfers {
             let value = graph.try_value(transfer.value).ok_or_else(|| {
                 SessionError::Internal(format!(
@@ -893,12 +916,17 @@ impl PlacementPlanner {
                     transfer.value.0,
                 ))
             })?;
-            let price = self.estimate_realized_copy(value, transfer.from, transfer.to);
-            total = total
-                .zip(price)
-                .and_then(|(total, cost)| total.checked_add(cost));
+            transfers.push(self.estimate_realized_copy(value, transfer.from, transfer.to));
         }
-        Ok(total)
+        let total = regions
+            .iter()
+            .chain(&transfers)
+            .try_fold(Cost::zero(), |total, price| total.checked_add((*price)?));
+        Ok(LoweredCoverCost {
+            regions,
+            transfers,
+            total,
+        })
     }
 
     /// Compute an explicit, inspectable [`PlacementPlan`] for `graph`.
@@ -2183,8 +2211,8 @@ mod tests {
             } else {
                 PlacementCostModel::new()
             };
-            let plan = PlacementPlanner::new(candidates)
-                .with_cost_model(model)
+            let planner = PlacementPlanner::new(candidates).with_cost_model(model);
+            let plan = planner
                 .plan(&graph, None, &OnnxLoadLimits::default())
                 .unwrap();
             assert_eq!(plan.heterogeneous.transfers.len(), 1);
@@ -2201,6 +2229,15 @@ mod tests {
                 .collect();
             assert_eq!(inbound.len(), 2);
             assert_eq!(inbound[1], Some(Cost::zero()));
+            let lowered = planner
+                .lowered_cover_cost(&graph, &plan.heterogeneous)
+                .unwrap();
+            assert!(
+                lowered.regions.iter().all(Option::is_none),
+                "legacy leaves report no lowered work"
+            );
+            assert_eq!(lowered.transfers, [inbound[0]]);
+            assert_eq!(lowered.total, None);
             if has_link && !symbolic {
                 assert_eq!(inbound[0].unwrap().memory_bytes, 128);
                 assert!(plan.total_estimated_time.is_some());
