@@ -31,10 +31,11 @@
 //!
 //! ## Deferred scope
 //!
-//! This slice deliberately supports fully-static, tensor-only DAGs only.
+//! Mixed plans require tensor-only DAGs with fixed boundary shapes.
+//! Fully compiled Host plans may have private dynamic intermediates.
 //! Persistent state bindings, control flow, sequences, view-producing kernels,
-//! dynamic shapes, partition-level CUDA-graph capture, and multi-GPU peer
-//! copies fail closed before execution.
+//! dynamic boundary shapes, partition-level CUDA-graph capture, and multi-GPU
+//! peer copies fail closed before execution.
 
 use nxrt_cost_model::PlacementCostModel;
 use nxrt_loader::OnnxLoadLimits;
@@ -383,6 +384,11 @@ fn plan_transfers(
 }
 
 pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
+    validate_mixed_tensor_graph(graph)?;
+    validate_static_values(graph, graph.values().keys())
+}
+
+fn validate_mixed_tensor_graph(graph: &Graph) -> Result<()> {
     validate_top_level_tensor_graph(graph)?;
     if graph.overridable_initializer_inputs().next().is_some() {
         return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -392,7 +398,12 @@ pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
                 .into(),
         });
     }
-    for (value_id, value) in graph.values().iter() {
+    Ok(())
+}
+
+fn validate_static_values(graph: &Graph, ids: impl IntoIterator<Item = ValueId>) -> Result<()> {
+    for value_id in ids {
+        let value = graph.value(value_id);
         if value
             .tensor_shape()
             .and_then(|shape| as_static_shape(shape))
@@ -400,9 +411,9 @@ pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "value {} ({}) has unknown rank or symbolic shape {:?}; the first execution slice requires \
-                     fully static tensor shapes so all provider kernels and governed boundary \
-                     allocations are validated before any node executes",
+                    "value {} ({}) has unknown rank or symbolic shape {:?}; mixed execution requires \
+                     fixed shapes for caller-owned buffers. Specialize this value or keep it private \
+                     to a compiled Host region",
                     value_id.0,
                     value.name.as_deref().unwrap_or("<unnamed>"),
                     value.shape()
@@ -476,7 +487,7 @@ pub fn plan(
     plan_selected_regions(graph, legalized, regions)
 }
 
-/// Discover and select whole static Host offers in provider priority order.
+/// Discover and select whole Host offers with fixed ports in provider priority order.
 /// Within each provider, prefer the first eligible offer in discovery order.
 /// This API uses the supplied source snapshot without expanding model functions.
 /// Supply its weight store so discovery can inspect external initializers.
@@ -662,7 +673,8 @@ impl SelectedDeviceCover {
                 placement_summary: "select at least one complete region from a caller-buffer CPU compiler for the Host part of the mixed cover".into(),
             });
         }
-        validate_source_for_host_regions(graph, &providers, limits)?;
+        validate_region_source(graph, &providers, limits)?;
+        validate_execution_subset(graph)?;
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let host_boundary = OrtGraphView::new(&view);
@@ -767,7 +779,9 @@ impl SelectedDeviceCover {
                 "provider '{}' is not a Native Device plugin; select a compatible governed plugin", device.name(),
             )))?;
         let (providers, device_id) = Self::device_cover_providers(host, device.clone(), plugin)?;
-        match validate_source_for_host_regions(graph, &providers, limits) {
+        match validate_region_source(graph, &providers, limits)
+            .and_then(|()| validate_execution_subset(graph))
+        {
             Ok(()) => {}
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                 tracing::trace!(%placement_summary, "declining automatic static mixed Device cover");
@@ -1405,9 +1419,19 @@ fn validate_source_for_host_regions(
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
 ) -> Result<()> {
+    validate_region_source(graph, providers, limits)?;
+    validate_mixed_tensor_graph(graph)?;
+    validate_static_values(graph, graph.inputs().iter().chain(graph.outputs()).copied())
+}
+
+fn validate_region_source(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
+) -> Result<()> {
     if providers.is_empty() {
         return Err(SessionError::Internal(
-            "Host region planning requires at least one provider".into(),
+            "region planning requires at least one provider".into(),
         ));
     }
     let mut provider_ids = HashSet::with_capacity(providers.len());
@@ -1418,10 +1442,11 @@ fn validate_source_for_host_regions(
         )));
     }
     nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits).graph(graph, 0)?;
-    graph.validate().map_err(|errors| SessionError::Internal(format!(
-        "invalid source graph for selected Host regions: {errors:?}; repair the IR before planning"
-    )))?;
-    validate_execution_subset(graph)
+    graph.validate().map_err(|errors| {
+        SessionError::Internal(format!(
+            "invalid source graph for region placement: {errors:?}; repair the IR before planning"
+        ))
+    })
 }
 
 fn select_host_offers<'a>(
@@ -1836,7 +1861,17 @@ fn plan_host_cover<'a>(
     regions: Vec<Partition>,
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<HeterogeneousPlan> {
-    let mut plan = plan_selected_regions(source, true, regions)?;
+    let graph = source.into();
+    let mut plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
+    if plan
+        .partitions
+        .iter()
+        .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    {
+        validate_compiled_host_shapes(&graph, &plan.partitions)?;
+    } else {
+        validate_static_values(&graph, graph.values().keys())?;
+    }
     let mut checked = HashMap::new();
     plan.transfers.retain(|transfer| {
         let pair = (transfer.from_ep, transfer.to_ep);
@@ -1855,6 +1890,51 @@ fn plan_host_cover<'a>(
     shared.sort_unstable();
     plan.shared_host_boundaries = shared.into_boxed_slice();
     Ok(plan)
+}
+
+fn validate_compiled_host_shapes(graph: &Graph, partitions: &[Partition]) -> Result<()> {
+    validate_static_values(
+        graph,
+        partitions
+            .iter()
+            .flat_map(|region| region.inputs.iter().chain(&region.outputs))
+            .copied(),
+    )?;
+    // A region can resolve its own symbols, but separate executions cannot
+    // check source shape relations between their private intermediates.
+    let mut owners = HashMap::new();
+    for (index, region) in partitions.iter().enumerate() {
+        for &node in &region.nodes {
+            for value in graph.node(node).output_values() {
+                for dim in graph.value(value).tensor_shape().into_iter().flatten() {
+                    if let nxrt_ir::Dim::Symbolic(symbol) = *dim
+                        && let Some(previous) = owners.insert(symbol, index)
+                        && previous != index
+                    {
+                        return Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: format!(
+                                "source shape symbol {symbol:?} spans Host regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for &(a, b) in graph
+        .symbol_unifications
+        .iter()
+        .chain(&graph.symbol_derivations)
+    {
+        if owners.get(&a) != owners.get(&b) {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "the source shape relation {a:?} to {b:?} is not private to one Host region; specialize the related shapes or keep them in one compiled region",
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Outcome of classifying a graph against an ordered provider set for the
