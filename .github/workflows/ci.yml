@@ -1138,7 +1138,8 @@ jobs:
           python -m pip install --upgrade
           "hypothesis>=6.130.4"
           "spox>=0.16"
-          "onnx>=1.21"
+          "numpy>=2.0"
+          "onnx>=1.24"
           -e external/onnx-tests
       - name: Check conformance exit-code self-test
         run: python -m unittest conformance.test_run_onnx_tests
@@ -1149,6 +1150,11 @@ jobs:
           python conformance/run_onnx_tests.py
           --onnx-tests external/onnx-tests
           --runner target/debug/examples/conformance_runner
+      - name: Replay state feedback and recovery vectors on Native CPU
+        run: >-
+          python conformance/run_state_tests.py
+          --runner target/debug/examples/conformance_runner
+          --output target/state-conformance
 
   cli-ort:
     name: CLI ORT (${{ matrix.name }})
