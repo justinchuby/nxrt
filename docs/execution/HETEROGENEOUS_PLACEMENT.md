@@ -305,7 +305,7 @@ Later occurrences get independent writable tensor storage or share immutable
 payloads such as strings and map rows. A bound value leaves every occurrence
 empty. The result list keeps the original indices without rebuilding an
 output permutation per invocation. Each unique Device output is read back
-at most once during publication, including fixed-pair replay.
+at most once during publication, including fixed-sequence replay.
 
 Once all scoped bindings have ended, a completed, contiguous Host allocation
 can move directly to its output tensor. The allocation must be owned, agree
@@ -340,21 +340,25 @@ the copy path. Caller inputs and initializers retain their original owners.
   A lane borrows the session exclusively and retains the Device stream across
   runs on the same thread. Host-only plans never open a stream. Scoped input
   loans still require synchronous Host access throughout the plan.
-- A mixed Device lane can opt into `enable_fixed_pair_capture`.
-  This slice keeps ingress private to the pair and requires its outputs to
-  be graph outputs. Later Host consumers use their planned Device-to-Host
-  copies, which also serve public output publication. Pairs with Device
-  consumers of their outputs stay eager. The lane refills inputs in place, owns
-  private Device storage, and releases captures on drop. Ineligible pairs
+- A mixed Device lane can opt into `enable_fixed_sequence_capture`.
+  Capture uses a prefix of at least two calls from a liveness-safe ordered
+  submission. Its calls may read only the first region's private graph
+  inputs, with no readers of that Device storage outside the sequence.
+  Their outputs must be graph outputs. Later Host consumers use their
+  planned Device-to-Host copies, which also serve public output publication.
+  A Device consumer of a captured output is not allowed. The lane refills
+  inputs in place, owns private Device storage, and releases captures on
+  drop. Ineligible sequences
   keep their ordinary placement. The first eligible run warms the sequence
   and attempts recording. A clean recording decline publishes the completed
   warmup once. Later calls refill the same buffers and submit the certified
   sequence with one fence. Only successful captures count toward
-  `captured_device_pair_count`. A failed submission, recording or replay
-  fails that run and disables the pair in that lane.
-  The `session.fixed_device_pair_prepare` span includes the first run and
-  records `captured`. Subsequent calls use `session.device_pair_replay` or
-  `session.fixed_device_pair_run` according to the retained execution mode.
+  `captured_device_sequence_count`. A failed submission, recording or replay
+  fails that run and disables the sequence in that lane.
+  The `session.fixed_device_sequence_prepare` span includes the first run and
+  records `captured`. Subsequent calls use `session.device_sequence_replay`
+  or `session.fixed_device_sequence_run` according to the retained execution
+  mode. Each trace records the number of submitted regions in `calls`.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.

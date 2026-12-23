@@ -7677,7 +7677,7 @@ fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
         {
             let mut lane = session.execution_lane();
             assert!(matches!(
-                lane.enable_fixed_pair_capture(),
+                lane.enable_fixed_sequence_capture(),
                 Err(SessionError::HeterogeneousExecutionUnsupported { .. })
             ));
             assert!(lane.run(&[]).is_err());
@@ -7692,7 +7692,7 @@ fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
                 .unwrap();
             assert_byte_identical(&scoped, &expected);
             assert!(lane.device.stream.is_none());
-            assert!(lane.device.fixed_pairs.is_none());
+            assert!(lane.device.fixed_sequences.is_none());
         }
         let result = std::thread::spawn(move || session.run(&[("x", &input)]).unwrap())
             .join()
