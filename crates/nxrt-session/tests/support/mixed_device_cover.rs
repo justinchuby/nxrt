@@ -243,19 +243,18 @@ pub unsafe fn check(
     }
     drop(cover);
     if automatic {
-        let session = |provider: Arc<dyn nxrt_ep_api::ExecutionProvider>| {
+        let builder = |provider: Arc<dyn nxrt_ep_api::ExecutionProvider>| {
             InferenceSession::builder()
                 .model_graph(source.clone(), weights.clone())
                 .execution_providers(ExecutionProviderOrder::new(provider))
-                .build()
         };
         assert!(
-            session(provider.clone()).is_err(),
+            builder(provider.clone()).build().is_err(),
             "a strict registration alone must not permit Host fallback"
         );
         for preference in [Some(certified), None] {
             let ordinary = match preference {
-                Some(certified) => session(certified),
+                Some(certified) => builder(certified).build(),
                 None => InferenceSession::builder()
                     .model_graph(source.clone(), weights.clone())
                     .device(nxrt_session::DevicePreference::Explicit {

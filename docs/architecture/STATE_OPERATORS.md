@@ -313,7 +313,7 @@ ordinary resident inputs ──► enqueue(ticket, outputs, scratch)
              quarantine               retire loans            │
                                                                ▼
                                                   ReadyResidentStep
-                                          inspect ordinary outputs
+                                          optional bounded inspection
                                               │              │
                                     drop and abort     publish once
                                                              │
@@ -356,15 +356,52 @@ let committed = ready.publish()?;
   fence permits retry. Failed fencing quarantines the physical loans and
   runtime, including on cancellation. Recover from a separately retained
   checkpoint when that device can no longer be read.
-- Inspect ordinary outputs through `ready.outputs()` before deciding.
-  Publication checks the exact attempt again. Only then use committed outputs
-  externally. A fork pins the complete old bundle. Recycle a retired pin with
+- Use `publish()` when no inspection is needed. This path performs no Host
+  readback. Publication rechecks the exact attempt and rejects a runtime
+  quarantined by a later submission. Independent pending work on the same
+  plan can delay readback without invalidating a completed result.
+  A fork pins the complete old bundle. Recycle a retired pin with
   `try_into_value`, then `into_values` in schema order. Each tensor must still
   pass `try_into_allocation` before reuse. Neither a shared pin nor a pending
   reader permits overwriting its storage.
 - An old pin retains readback even after the Session and plan drop.
   Use `download(&host_allocator)` for a full Host snapshot. For a lossless
   change of Device plan use the explicit handoff below.
+
+#### Decide after the fence
+
+Suppose a solver needs to check an ordinary residual before accepting an
+update. A device tensor handle would let another dispatch retain that result
+even if the solver subsequently vetoed the update. Instead, the decision
+can inspect a temporary Host copy of an ordinary output. Select by index in
+graph order after removing feedback ports. The limit bounds one readback.
+
+```rust
+let accepted = ready.publish_with_decision(|candidate| {
+    let ok = candidate.with_readback(0, max_residual_bytes, residual_is_finite)?;
+    Ok(if ok { StateDecision::Publish } else { StateDecision::Abort })
+})?;
+if let Some(committed) = accepted {
+    deliver(committed.outputs);
+}
+```
+
+The decision runs once, outside the state lock. Keep derived values private
+and propagate any sibling error. A veto, error or unwind drops the private
+outputs. Cancellation can still win before commit. Only a successful
+publication yields Device handles. To preserve a previous result, keep it
+and use separate destination allocations. A fixed cycle refuses to write
+an output bank with an outstanding reader. This profile accepts or rejects
+the whole invocation and cannot publish a truncated suffix or atomically
+commit multiple independent heads.
+
+The [publication tests](../../crates/nxrt-session/src/state/feedback/resident/tests/publication.rs)
+inject a sibling failure after writes, a lost fence and a readback failure
+after copying. They also check that a veto permits another attempt with
+the same private bank while the old published result remains unchanged.
+For the fixed-bank case with a matching trusted CUDA plugin, set
+`NXRT_CUDA_PLUGIN_PATH` and run
+`cargo test --locked -p nxrt-session --lib cuda_fixed_output_veto_preserves_the_old_result -- --ignored`.
 
 [Tests](../../crates/nxrt-session/src/state/feedback/resident/tests.rs)
 use a compiled C plugin whose second result becomes valid only during Flush.

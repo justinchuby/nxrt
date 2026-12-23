@@ -1,8 +1,8 @@
 //! Fixed-shape, thread-local feedback on a strict Device plugin. A pending
 //! call owns the actual submitted loans. The coordinator owns the write ticket.
 use super::{
-    GraphStateBinding, InferenceSession, PortMap, Result, TensorState, TensorStateSpec, VersionPin,
-    WriteTicket, rejected,
+    GraphStateBinding, InferenceSession, PortMap, Result, StateDecision, TensorState,
+    TensorStateSpec, VersionPin, WriteTicket, rejected,
 };
 use crate::{
     HostTensorAllocator, IoMeta, PluginExecutionProvider,
@@ -425,7 +425,7 @@ impl Drop for PendingResidentStep {
     }
 }
 
-/// A fenced, private replacement. Inspect ordinary outputs before deciding.
+/// A fenced, private replacement. Only publication releases output handles.
 /// Dropping this value aborts without mutating the committed state.
 #[must_use = "publish or discard the completed step"]
 pub struct ReadyResidentStep {
@@ -444,18 +444,82 @@ pub struct PublishedResidentStep {
     pub scratch: Vec<PluginDeviceAllocation>,
 }
 
+/// Temporary view of ordinary outputs in graph order, excluding feedback
+/// slots. No Device handle can be retained or rebound by a decision.
+///
+/// ```compile_fail
+/// use nxrt_session::state::ResidentCandidate;
+/// fn escape<'a>(view: ResidentCandidate<'a>) -> &'a [u8] {
+///     view.with_readback(0, 4, |bytes| bytes).unwrap()
+/// }
+/// ```
+pub struct ResidentCandidate<'a>(&'a ReadyResidentStep);
+
+impl ResidentCandidate<'_> {
+    pub fn output_count(&self) -> usize {
+        self.0.outputs.len()
+    }
+
+    /// Explicitly inspect one output via a synchronous Host copy. The byte
+    /// limit applies to this read. Keep any derived data private until commit.
+    pub fn with_readback<R>(
+        &self,
+        output: usize,
+        byte_limit: usize,
+        inspect: impl FnOnce(&[u8]) -> R,
+    ) -> Result<R> {
+        let step = self.0;
+        step.ticket.ensure_active()?;
+        let value = step.outputs.get(output).ok_or_else(|| {
+            rejected(format!(
+                "resident candidate has {} ordinary outputs, select a valid zero-based index instead of {output}",
+                self.output_count()
+            ))
+        })?;
+        if value.byte_len() > byte_limit {
+            return Err(rejected(format!(
+                "resident output {output} requires {} Host bytes, exceeding the {byte_limit}-byte readback limit. Increase the limit or decide without readback",
+                value.byte_len()
+            )));
+        }
+        let result = step.state.layout.stream.with_readback(value, |bytes| {
+            step.ticket.ensure_active().map(|()| inspect(bytes))
+        })??;
+        step.ticket.ensure_active()?;
+        Ok(result)
+    }
+}
+
 impl ReadyResidentStep {
-    pub fn outputs(&self) -> &[PluginDeviceTensor] {
-        &self.outputs
+    fn check_destination(&self) -> Result<()> {
+        self.ticket.ensure_active()?;
+        let stream = &self.state.layout.stream;
+        if Rc::ptr_eq(&self.ticket.base().get().layout, &self.state.layout) {
+            // Already fenced on the same plan. Independent work may be pending.
+            stream.ensure_not_quarantined()?;
+        } else {
+            stream.ensure_idle()?;
+        }
+        Ok(())
+    }
+
+    /// Decide once outside coordinator locks. Returning Abort, an error or
+    /// unwinding discards all candidate outputs. Do not perform external
+    /// effects here. Only a successful publication authorizes delivery.
+    pub fn publish_with_decision(
+        self,
+        decide: impl FnOnce(ResidentCandidate<'_>) -> Result<StateDecision>,
+    ) -> Result<Option<PublishedResidentStep>> {
+        self.check_destination()?;
+        match decide(ResidentCandidate(&self))? {
+            StateDecision::Abort => Ok(None),
+            StateDecision::Publish => self.publish().map(Some),
+        }
     }
 
     pub fn publish(self) -> Result<PublishedResidentStep> {
-        // A later submission can quarantine the destination after this
-        // step's own fence. Never migrate a healthy head to that runtime.
-        if !Rc::ptr_eq(&self.ticket.base().get().layout, &self.state.layout) {
-            self.ticket.ensure_active()?;
-            self.state.layout.stream.ensure_idle()?;
-        }
+        // A later submission can quarantine the runtime even during a decision.
+        self.check_destination()?;
         Ok(PublishedResidentStep {
             state: self.ticket.publish_pinned(self.state)?,
             outputs: self.outputs,

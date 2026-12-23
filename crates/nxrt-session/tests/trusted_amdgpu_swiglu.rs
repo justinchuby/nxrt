@@ -1,9 +1,6 @@
 #![cfg(target_os = "linux")]
 
-use nxrt_ep_api::abi::{
-    PLUGIN_FUSED_OP, PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition,
-    PluginPartitionArtifact,
-};
+use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 
@@ -55,18 +52,17 @@ fn strict_rocm_fuses_closed_swish_mul_with_owned_projection()
         })
         .build()?;
     assert!(amd.execution_provider_fallback_report().is_none());
-    assert_eq!(amd.graph().num_nodes(), 1);
-    let node = amd.graph().nodes().values().next().unwrap();
-    assert_eq!(node.op_type, PLUGIN_FUSED_OP);
-    let artifact = node.runtime_artifact::<PluginPartitionArtifact>().unwrap();
-    assert_eq!(artifact.shape_graph().num_nodes(), 3);
-    assert_eq!(node.input_values().count(), 2);
-    let resident = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
-    let readback = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let plan = amd.heterogeneous_plan().expect("complete SwiGLU placement");
+    assert_eq!(plan.partitions.len(), 1);
+    assert_eq!(
+        plan.partitions[0].device,
+        nxrt_ir::DeviceId::new(DeviceType::Rocm, 0)
+    );
+    assert_eq!(plan.partitions[0].nodes.len(), 3);
+    assert!(plan.transfers.is_empty());
+    assert_eq!(amd.inputs().len(), 2);
+    let resident = amd.prepare_resident_invocation(&[PluginOutputDisposition::Resident])?;
+    let readback = amd.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     let x = Tensor::from_f32(&[3, 3], &[-1., 0.5, 0.25, 1., 2., 3., -2., -4., 7.])?;
     let up = Tensor::from_f32(&[3, 3], &[0.25, -2., 5., -4., 1., -1., 2., 8., -3.])?;
     let expected = cpu.run(&[("x", &x), ("up", &up)])?[0].to_vec_f32();

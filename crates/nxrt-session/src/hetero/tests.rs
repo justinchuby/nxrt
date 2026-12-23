@@ -8369,6 +8369,109 @@ fn deferred_device_graph() -> (Graph, NodeId) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
+    use crate::plugin_interop::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+        PluginOutputDisposition, StrictDevicePluginSpec,
+    };
+    for (profile, ordinal, split) in [
+        ("ordered", 7, false),
+        ("ordered", 6, false),
+        ("fail-compile", 7, false),
+        ("ordered", 7, true),
+    ] {
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            "provider-owned",
+            "plugin_ordered_regions.c",
+        );
+        // SAFETY: this test owns the image and keeps the counter function
+        // borrowed only until its library is dropped.
+        let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
+        let probes =
+            unsafe { fixture.get::<unsafe extern "C" fn() -> usize>(b"fixture_memory_probes\0") }
+                .unwrap();
+        // SAFETY: the fixture owns its allocations, uses the supplied stream
+        // and completes each Deferred call on Flush.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new(
+                path,
+                Some(profile.into()),
+                "fixture",
+                DeviceType::Custom(42),
+                Default::default(),
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                PluginDeviceGeometry::Static,
+            )
+        }
+        .unwrap();
+        let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
+        let device = crate::PluginExecutionProvider::new(spec, Arc::new(cpu))
+            .unwrap()
+            .prefer_probed_mixed_device_placement(ordinal);
+        let (mut graph, writer) = deferred_device_graph();
+        if split {
+            let y = graph.outputs()[0];
+            let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+            graph.set_outputs(vec![z]);
+        }
+        let built = crate::InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(Arc::new(device))
+            .build();
+        let retry = split && crate::session_build::hetero_placement_env_enabled(true);
+        assert_eq!(unsafe { probes() }, usize::from(retry));
+        if split && !retry {
+            assert!(matches!(
+                built,
+                Err(SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                ))
+            ));
+        } else if ordinal != 7 || profile == "fail-compile" {
+            let error = built
+                .err()
+                .expect("bad ordinal and failed Compile must propagate");
+            let expected = if ordinal != 7 {
+                "different Device ordinal"
+            } else {
+                "injected Deferred Compile failure"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        } else {
+            let mut session = built.unwrap();
+            let plan = session.heterogeneous_plan().unwrap();
+            assert_eq!(plan.partitions.len(), 1 + usize::from(split));
+            assert_eq!(plan.partitions[0].nodes, [writer]);
+            assert_eq!(
+                plan.partitions[0].device,
+                DeviceId::new(DeviceType::Custom(42), 7)
+            );
+            let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+            let direct = session.prepare_resident_invocation(&[PluginOutputDisposition::Host]);
+            if split {
+                assert!(direct.is_err(), "the Host suffix cannot be skipped");
+            } else {
+                use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
+                let result = direct
+                    .unwrap()
+                    .run(vec![PluginDeviceInput::Host(input.as_bytes())], None)
+                    .unwrap();
+                let [PluginDeviceOutput::Host(bytes)] = result.as_slice() else {
+                    panic!("expected one explicit readback");
+                };
+                assert_eq!(&bytes[..], &(-2.0f32).to_ne_bytes());
+            }
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [if split { 0. } else { -2. }]
+            );
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_governed_session_records_one_complete_device_region() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
