@@ -126,6 +126,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),
     dac::REGISTRATION,
+    crate::decision_transformer::REGISTRATION,
     FamilyRegistration::new("data2vec-text").with_encoder(roberta::prepare_data2vec_text, true),
     waveform::DATA2VEC_AUDIO,
     relative_bias::DATA2VEC_VISION,

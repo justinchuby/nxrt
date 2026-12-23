@@ -179,7 +179,8 @@ impl Linear {
         Self::with_orientation(weight, bias, dtype, WeightOrientation::OutputInput)
     }
 
-    pub(crate) fn with_orientation(
+    /// Bind an original matrix with explicit input/output axes, without repacking it.
+    pub fn with_orientation(
         weight: Parameter,
         bias: Option<Parameter>,
         dtype: DataType,
