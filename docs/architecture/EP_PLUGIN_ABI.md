@@ -256,8 +256,11 @@ It is independent of Compile-batch ownership and capture support.
 bindings across fenced runs. The sequence exposes only owned Host snapshots
 of its outputs, so a later run can overwrite its private buffers at unchanged
 addresses. A submitted failure invalidates the plan; a missing completion
-fence quarantines the retained owners. Input rebinding and graph capture are
-not part of this interface.
+fence quarantines the retained owners. The caller can refill resident inputs
+at the same address only after outside owners and prepared readers release
+them. A refill updates every in-sequence reader of that input and invalidates
+the prior outputs. A forwarded input is not refillable. Replacing bindings
+and graph capture are not part of this interface.
 
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device
