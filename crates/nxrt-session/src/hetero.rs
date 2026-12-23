@@ -61,7 +61,7 @@ use nxrt_tracer::TraceContext;
 
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
-use crate::placement::{EpCandidate, PlacementPlanner};
+use crate::placement::{EpCandidate, PlacementControl, PlacementPlanner};
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
 /// Exhaustive source classification for a value with no producing node.
@@ -1002,10 +1002,11 @@ impl HostRegionOffers {
     }
 
     /// Choose among complete covers of this snapshot's offers in priority
-    /// order, without rediscovery or compilation. The caller must first apply
-    /// its pins, exclusions, and memory/residency budgets. Partial, overlapping,
-    /// or unschedulable covers are errors, never filled with leaves. Execute the
-    /// result with the same providers and initializer store used for discovery.
+    /// order, without rediscovery or compilation. Apply pins, exclusions, and
+    /// exclusivity to whole covers, without splitting any offers. The caller
+    /// must first admit memory and residency for each alternative. Partial,
+    /// overlapping, or unschedulable covers are errors, never filled with leaves.
+    /// Execute the result with the providers and initializer store used for discovery.
     ///
     /// An alternative displaces the current winner only when both estimates
     /// are complete and it is strictly faster. Keep priority when estimates
@@ -1014,10 +1015,15 @@ impl HostRegionOffers {
         &'a self,
         covers: impl IntoIterator<Item = Vec<&'a HostRegionOffer>>,
         model: PlacementCostModel,
+        control: PlacementControl,
     ) -> Result<HeterogeneousPlan> {
         let issued: HashSet<_> = self.offers.iter().map(std::ptr::from_ref).collect();
-        let planner = PlacementPlanner::new(self.candidates.clone()).with_cost_model(model);
+        let planner = PlacementPlanner::new(self.candidates.clone())
+            .with_cost_model(model)
+            .with_control(control);
+        let constraints = planner.host_cover_constraints(&self.source)?;
         let mut best = None;
+        let mut first_decline = None;
         for (index, selected) in covers.into_iter().enumerate() {
             let mut regions = Vec::with_capacity(selected.len());
             for offer in selected {
@@ -1038,6 +1044,12 @@ impl HostRegionOffers {
             };
             let candidate =
                 plan_selected_regions(Arc::clone(&self.source), true, regions).map_err(context)?;
+            if let Some(reason) = constraints.violation(&candidate) {
+                if first_decline.is_none() {
+                    first_decline = Some((index, reason));
+                }
+                continue;
+            }
             if matches!(best, Some((None, _))) {
                 continue;
             }
@@ -1053,9 +1065,16 @@ impl HostRegionOffers {
                 best = Some((time, candidate));
             }
         }
-        let (_, mut plan) = best.ok_or_else(|| SessionError::Internal(
-            "Host cover comparison requires at least one complete cover in provider priority order".into(),
-        ))?;
+        let (_, mut plan) = best.ok_or_else(|| match first_decline {
+            Some((index, reason)) => SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "no complete Host cover satisfies the placement constraints; alternative #{index}: {reason}. Supply compatible whole offers or relax the constraints"
+                ),
+            },
+            None => SessionError::Internal(
+                "Host cover comparison requires at least one complete cover in provider priority order".into(),
+            ),
+        })?;
         plan.host_model_path = self.model_path.clone();
         plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
         Ok(plan)
