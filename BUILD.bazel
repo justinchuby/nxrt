@@ -101,6 +101,7 @@ config_setting(
 
 config_setting(
     name = "release",
+    flag_values = {"//bazel:single_codegen_unit": "True"},
     values = {"compilation_mode": "opt"},
 )
 
