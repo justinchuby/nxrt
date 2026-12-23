@@ -37,6 +37,7 @@ struct BuildPlacement {
     require_cuda: bool,
     log_growing_symbols: bool,
     hetero_enabled: bool,
+    unclaimed_host_discovery: bool,
     selection: Selection,
     preserve_single_opset: bool,
 }
@@ -421,6 +422,7 @@ fn build_ordered_with_policy(
         require_cuda,
         log_growing_symbols,
         hetero_enabled,
+        unclaimed_host_discovery: false,
         selection: Selection::Automatic,
         preserve_single_opset,
     };
@@ -806,6 +808,7 @@ pub(crate) fn build_with_policy_and_mode(
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
+                unclaimed_host_discovery: false,
                 selection: Selection::Automatic,
                 preserve_single_opset: false,
             },
@@ -885,6 +888,7 @@ pub(super) fn build_region(
         require_cuda: ep.device_type() == nxrt_ir::DeviceType::Cuda,
         log_growing_symbols,
         hetero_enabled: false,
+        unclaimed_host_discovery: false,
         selection: Selection::Automatic,
         preserve_single_opset: false,
     };

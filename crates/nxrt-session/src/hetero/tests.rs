@@ -80,6 +80,7 @@ struct AcceleratorEp {
     host_root_input_graph: Option<Arc<Graph>>,
     reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
+    host_compiler_fork_failure: Option<&'static str>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     host_work_failure: Option<&'static str>,
     hardware_profile: Option<EpHardwareProfile>,
@@ -95,6 +96,8 @@ struct AcceleratorEp {
     device_sized: Vec<&'static str>,
     unavailable_kernel: bool,
     device: DeviceId,
+    reported_device_type: Option<DeviceType>,
+    legacy_default_domain: Option<&'static str>,
 }
 
 impl AcceleratorEp {
@@ -122,6 +125,7 @@ impl AcceleratorEp {
             host_root_input_graph: None,
             reject_initializer_defaults: false,
             host_compiler_forks: None,
+            host_compiler_fork_failure: None,
             host_lowered_work: None,
             host_work_failure: None,
             hardware_profile: None,
@@ -139,6 +143,8 @@ impl AcceleratorEp {
             // Mlx is host-accessible, so the CPU execution path stays valid while
             // the device id differs from CPU:0 for transfer planning.
             device: DeviceId::new(DeviceType::Mlx, 0),
+            reported_device_type: None,
+            legacy_default_domain: None,
         }
     }
 
@@ -173,6 +179,9 @@ impl ExecutionProvider for AcceleratorEp {
             return Ok(None);
         };
         forks.fetch_add(1, Ordering::Relaxed);
+        if let Some(message) = self.host_compiler_fork_failure {
+            return Err(nxrt_ep_api::EpError::KernelFailed(message.into()));
+        }
         self.inner.fork_with_host_region_compiler(compiler)
     }
 
@@ -284,10 +293,24 @@ impl ExecutionProvider for AcceleratorEp {
         self.hardware_profile.clone()
     }
     fn device_type(&self) -> DeviceType {
-        self.device.device_type
+        self.reported_device_type.unwrap_or(self.device.device_type)
     }
     fn device_id(&self) -> DeviceId {
         self.device
+    }
+    fn optimize_graph(
+        &self,
+        graph: &mut Graph,
+        _: &nxrt_ir::graph_rewrite::PassContext,
+        _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        _: nxrt_ep_api::GraphPreparationScope,
+    ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if let Some(domain) = self.legacy_default_domain {
+            for mut node in graph.nodes_mut().filter(|node| node.domain() == domain) {
+                node.set_domain("");
+            }
+        }
+        Ok(())
     }
     fn supports_overridable_initializer_inputs(&self) -> bool {
         !self.reject_initializer_defaults && self.inner.supports_overridable_initializer_inputs()
@@ -6104,6 +6127,7 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
         None,
     )
     .unwrap()
+    .into_split()
     .expect("a compiled Add followed by a CPU Relu must split");
     let Err(error) = SessionPlan::build_with_logging(
         plan,
@@ -6354,6 +6378,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
         None,
     )
     .unwrap()
+    .into_split()
     .unwrap();
     assert!(shared.transfers.is_empty());
 
@@ -6377,6 +6402,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let mut providers = [host, replacement];
     let copied = plan_automatic_host_split(&graph, &mut providers, &weights, &limits, None, None)
         .unwrap()
+        .into_split()
         .unwrap();
     assert!(shared::private_edges(&graph, &copied).is_empty());
     assert_eq!(copied.transfers.len(), 1);
@@ -8892,16 +8918,15 @@ fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
         plan.single().is_some(),
         "an appended-only offer must not win"
     );
-    assert_eq!(
+    assert!(
         fallback
             .host_model_paths
             .as_ref()
             .unwrap()
             .lock()
             .unwrap()
-            .len(),
-        1,
-        "the fallback's offer was queried"
+            .is_empty(),
+        "the fallback cannot supply the first offer"
     );
     assert!(fallback.compiled_host_claims.lock().unwrap().is_empty());
     assert_eq!(
@@ -9046,8 +9071,8 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
                 .lock()
                 .unwrap()
                 .len(),
-            usize::from(hetero_enabled),
-            "only cross-provider search may query the appended fallback"
+            0,
+            "a completion-only fallback cannot offer the first region"
         );
         assert_eq!(
             plan.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
@@ -9417,20 +9442,26 @@ fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
             lowered_work: None,
         })
         .collect();
-    for primary_count in [1, 2] {
+    let fork_error = "test fallback compiler setup failed";
+    for (primary_count, fail_fork) in [(0, true), (1, false), (1, true), (2, true)] {
         let forks = Arc::new(AtomicUsize::new(0));
         let mut fallback = AcceleratorEp::new(vec![]);
         fallback.device = DeviceId::cpu();
         fallback.host_compiler_forks = Some(forks.clone());
+        fallback.host_compiler_fork_failure = fail_fork.then_some(fork_error);
         let fallback = Arc::new(fallback);
 
-        let mut primary = AcceleratorEp::new(vec![]);
+        let mut primary = AcceleratorEp::new(if primary_count == 0 {
+            vec!["Neg", "Relu"]
+        } else {
+            vec![]
+        });
         primary.host_model_paths = Some(ModelPathLog::default());
         primary.host_offers = Some(offers[..primary_count].to_vec());
         primary.return_host_artifact = true;
         primary.automatic_host_fallback = Some(fallback.clone());
         let primary = Arc::new(primary);
-        let mut session = crate::session_build::build_ordered_with_mode(
+        let session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights(),
             crate::ExecutionProviderOrder::new(primary.clone()),
@@ -9439,12 +9470,24 @@ fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
             Some(fallback.clone()),
             None,
             &OnnxLoadLimits::default(),
-        )
-        .unwrap();
+        );
         assert_eq!(
             forks.load(Ordering::Relaxed),
             usize::from(primary_count == 1)
         );
+        if primary_count == 1 && fail_fork {
+            let error = session.err().expect("a needed fork failure is terminal");
+            assert!(
+                matches!(
+                    &error,
+                    SessionError::Ep(nxrt_ep_api::EpError::KernelFailed(message)) if message == fork_error
+                ),
+                "{error}"
+            );
+            assert!(primary.compiled_host_claims.lock().unwrap().is_empty());
+            continue;
+        }
+        let mut session = session.unwrap();
         assert_eq!(
             primary.compiled_host_claims.lock().unwrap().as_slice(),
             &offers[..primary_count],
@@ -9455,23 +9498,27 @@ fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
             primary.clone()
         };
         assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
-        let routing = session.routing().expect("the automatic cover must execute");
-        assert!(routing.program.plan.is_compiled_host_cover());
-        if primary_count == 1 {
-            let compiler = routing.program.providers[&EpId(1)]
-                .as_any()
-                .and_then(|provider| provider.downcast_ref::<CpuExecutionProvider>())
-                .expect("the selected fallback must be the compiling CPU fork");
-            assert!(compiler.shares_host_allocation_context(&fallback.inner));
+        if primary_count == 0 {
+            assert!(session.routing().is_none());
         } else {
-            assert!(
-                routing
-                    .program
-                    .plan
-                    .partitions
-                    .iter()
-                    .all(|region| region.ep == EpId(0))
-            );
+            let routing = session.routing().expect("the automatic cover must execute");
+            assert!(routing.program.plan.is_compiled_host_cover());
+            if primary_count == 1 {
+                let compiler = routing.program.providers[&EpId(1)]
+                    .as_any()
+                    .and_then(|provider| provider.downcast_ref::<CpuExecutionProvider>())
+                    .expect("the selected fallback must be the compiling CPU fork");
+                assert!(compiler.shares_host_allocation_context(&fallback.inner));
+            } else {
+                assert!(
+                    routing
+                        .program
+                        .plan
+                        .partitions
+                        .iter()
+                        .all(|region| region.ep == EpId(0))
+                );
+            }
         }
         let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
         assert_eq!(
@@ -9479,6 +9526,117 @@ fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
             [1., 0., 3., 0.]
         );
     }
+}
+
+#[test]
+fn automatic_host_cover_keeps_whole_cpu_preparation_after_no_region_is_retained() {
+    for unseen_source in [true, false] {
+        let graph = if unseen_source {
+            let mut graph = build_chain(&["Relu"]);
+            graph.set_opset_import("fixture.relu", 1);
+            let node = graph.nodes().keys().next().unwrap();
+            graph.node_mut(node).set_domain("fixture.relu");
+            graph
+        } else {
+            build_chain(&["Neg", "Relu"])
+        };
+        let forks = Arc::new(AtomicUsize::new(0));
+        let mut fallback = AcceleratorEp::new(vec!["Relu"]);
+        fallback.device = DeviceId::cpu();
+        fallback.host_compiler_forks = Some(forks.clone());
+        fallback.host_compiler_fork_failure =
+            Some("unclaimed Host discovery must not fork the CPU");
+        fallback.legacy_default_domain = Some("fixture.relu");
+        let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
+
+        let mut primary = AcceleratorEp::new(if unseen_source { vec![] } else { vec!["Neg"] });
+        primary.reported_device_type = Some(DeviceType::Cuda);
+        primary.device = DeviceId::cpu();
+        primary.host_model_paths = Some(ModelPathLog::default());
+        primary.host_offers = Some(vec![]);
+        primary.automatic_host_fallback = Some(fallback.clone());
+        let result = crate::session_build::build_ordered_with_mode(
+            graph,
+            weights(),
+            crate::ExecutionProviderOrder::new(Arc::new(primary)),
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        assert_eq!(forks.load(Ordering::Relaxed), 0);
+        if unseen_source {
+            let mut session = result.unwrap();
+            assert!(session.single().is_some());
+            assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [0., 2., 0., 4.]
+            );
+        } else {
+            let error = result
+                .err()
+                .expect("a viable mixed split must not silently become whole CPU");
+            assert!(
+                matches!(
+                    error,
+                    SessionError::HeterogeneousExecutionUnsupported { .. }
+                ),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
+    let decline = || {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.host_model_paths = Some(ModelPathLog::default());
+        Arc::new(provider)
+    };
+    let first = decline();
+    let second = decline();
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut fallback = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    fallback.device = DeviceId::cpu();
+    fallback.host_compiler_forks = Some(forks.clone());
+    fallback.host_compiler_fork_failure =
+        Some("the terminal fallback must not fork a region compiler");
+    let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
+    let mut session = crate::session_build::build_ordered_with_mode(
+        build_chain(&["Neg", "Relu"]),
+        weights(),
+        crate::ExecutionProviderOrder::new(first.clone()).then(second.clone()),
+        false,
+        true,
+        Some(fallback.clone()),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    for provider in [first, second] {
+        assert_eq!(
+            provider
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    assert_eq!(forks.load(Ordering::Relaxed), 0);
+    assert!(session.routing().is_none());
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
 use super::*;
 use crate::hetero::{
-    DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, PlacementDecision, PrepareHostFallback,
-    ProviderPlacement,
+    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, PlacementDecision,
+    PrepareHostFallback, ProviderPlacement,
 };
 use crate::plugin_provider::DevicePlacement;
 
@@ -64,7 +64,7 @@ pub(super) fn try_build_ordered_host_cover(
 ) -> Result<Option<SessionPlan>> {
     let limits = &selected.load_limits;
     let model_path = selected.model_path.as_deref();
-    let Some((fallback, requested)) = slots.split_last() else {
+    let Some((_, requested)) = slots.split_last() else {
         return Ok(None);
     };
     if requested
@@ -88,16 +88,7 @@ pub(super) fn try_build_ordered_host_cover(
         model_path,
         Some(&compile_fallback),
     ) {
-        // The appended fallback can complete a cover, not replace all
-        // ordered providers. Keep whole-session fallback policy unchanged.
-        Ok(Some(plan))
-            if plan
-                .partitions
-                .iter()
-                .any(|region| region.ep != fallback.ep) =>
-        {
-            plan
-        }
+        Ok(Some(plan)) => plan,
         Ok(_)
         | Err(
             SessionError::UnsupportedOp { .. }
@@ -159,6 +150,7 @@ pub(super) fn try_build_homogeneous_host_cover(
         )
     } else {
         crate::hetero::plan_automatic_host_split(graph, &mut providers, weights, limits, path, None)
+            .map(AutomaticHostCover::into_split)
     };
     match plan {
         Ok(Some(plan)) => build_host_candidate(
@@ -287,12 +279,18 @@ pub(super) fn authorize_cuda_fallback(
             provider: Arc::clone(&cpu),
         },
     ];
-    crate::hetero::guard_heterogeneous_fallback(
+    match crate::hetero::guard_heterogeneous_fallback(
         request.before_provider_passes,
         &providers,
         placement.hetero_enabled,
         request.limits,
-    )?;
+    ) {
+        Ok(()) => {}
+        Err(error @ SessionError::UnsupportedOp { .. }) if placement.unclaimed_host_discovery => {
+            tracing::trace!(%error, "letting the whole CPU provider prepare an unclaimed Host source");
+        }
+        Err(error) => return Err(error),
+    }
     Ok(cpu)
 }
 
@@ -327,6 +325,7 @@ pub(super) fn build_child(
                 require_cuda: runtime_policy.require_cuda,
                 log_growing_symbols: runtime_policy.log_growing_symbols,
                 hetero_enabled,
+                unclaimed_host_discovery: false,
                 selection: Selection::Automatic,
                 preserve_single_opset: false,
             },
@@ -710,19 +709,25 @@ fn try_build(
             ))
         };
         let result = discover(&mut providers, Some(&prepare));
-        if !Arc::ptr_eq(&providers[1].provider, &cpu)
+        let result = if !Arc::ptr_eq(&providers[1].provider, &cpu)
             && matches!(
                 &result,
                 Err(SessionError::UnsupportedOp { .. }
                     | SessionError::HeterogeneousExecutionUnsupported { .. })
-            )
-        {
+            ) {
             // Some eligible legacy splits need CPU leaf behavior (for example
             // scoped random state). Retry only discovery; never retry Compile.
             providers[1].provider = Arc::clone(&cpu);
             discover(&mut providers, None)
         } else {
             result
+        };
+        match result {
+            Ok(AutomaticHostCover::NoRetainedRegion) => {
+                environment.placement_mode.unclaimed_host_discovery = true;
+                Ok(None)
+            }
+            other => other.map(AutomaticHostCover::into_split),
         }
     } else {
         crate::hetero::classify_placement(graph, &providers, limits).map(
