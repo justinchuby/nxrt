@@ -3629,16 +3629,19 @@ mod tests {
             let seed = invocation
                 .upload_input(0, &7_u32.to_ne_bytes(), None)
                 .unwrap();
-            let mut calls = [
+            let prepare = |mut scratch| {
                 invocation
                     .prepare_bound_dispatch(
                         &stream,
                         &[&seed],
                         &mut vec![stream.allocate(4).unwrap()],
-                        &mut vec![],
+                        &mut scratch,
                         None,
                     )
-                    .unwrap(),
+                    .unwrap()
+            };
+            let mut calls = [
+                prepare(vec![]),
                 invocation
                     .prepare_sequence_dispatch(
                         &stream,
@@ -3652,6 +3655,12 @@ mod tests {
             let rejected = stream.prepare_fixed_sequence(&mut calls).err().unwrap();
             assert!(rejected.to_string().contains("does not certify"));
             CERTIFIED_STREAM.with(|expected| expected.set(LAST_STREAM.with(Cell::get)));
+            let mut scratch_bound = [prepare(vec![stream.allocate(4).unwrap()])];
+            let rejected = stream
+                .prepare_fixed_sequence(&mut scratch_bound)
+                .err()
+                .unwrap();
+            assert!(rejected.to_string().contains("no scratch loans"));
             let mut fixed = stream.prepare_fixed_sequence(&mut calls).unwrap();
             assert!(fixed.readback(1, 0).is_err());
             let computes = COMPUTES.load(Relaxed);
@@ -3667,8 +3676,34 @@ mod tests {
             assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            let pending = scratch_bound[0].enqueue().unwrap();
+            let busy = fixed.run().unwrap_err();
+            assert!(busy.to_string().contains("PendingDispatch"));
+            pending.finish().unwrap();
+            assert_eq!(fixed.readback(1, 0).unwrap(), 9_u32.to_ne_bytes());
+            let releases = STATE_RELEASES.load(Relaxed);
             drop(fixed);
             assert_eq!(STATE_RELEASES.load(Relaxed), releases + 2);
+
+            let mut failed = stream
+                .prepare_fixed_sequence(&mut [prepare(vec![])])
+                .unwrap();
+            let releases = STATE_RELEASES.load(Relaxed);
+            let frees = DEVICE_FREES.load(Relaxed);
+            FAIL_FLUSH.store(true, Relaxed);
+            let error = failed.run().unwrap_err();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(error.to_string().contains("quarantined"));
+            assert!(failed.readback(0, 0).is_err());
+            assert!(
+                failed
+                    .run()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("no longer owns")
+            );
+            assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
             CERTIFIED_STREAM.with(|expected| expected.set(0));
         }
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));

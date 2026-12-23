@@ -170,6 +170,13 @@ pub struct FixedDeviceSequence {
     completed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SequenceAdmission {
+    CallerCertified,
+    PluginCertified,
+    Fixed,
+}
+
 pub(in crate::abi) enum DispatchWorkspace<'a> {
     Loans(&'a mut Vec<PluginDeviceAllocation>),
     Warmup { byte_limit: usize },
@@ -362,7 +369,7 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<Vec<CompletedDeviceDispatch>> {
-        self.run_dispatches_impl(dispatches, false)
+        self.run_dispatches_impl(dispatches, SequenceAdmission::CallerCertified)
     }
 
     /// Execute a sequence only if the owning plugin certifies each compiled
@@ -373,19 +380,18 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<Vec<CompletedDeviceDispatch>> {
-        self.run_dispatches_impl(dispatches, true)
+        self.run_dispatches_impl(dispatches, SequenceAdmission::PluginCertified)
     }
 
     /// Retain the certified compiled calls, their state, and their fixed
-    /// bindings across runs. Preparation failures leave the calls intact.
-    /// The resulting sequence cannot expose resident outputs that would be
-    /// overwritten by its next run.
+    /// bindings across runs. Calls must have no scratch loans. Preparation
+    /// failures leave the calls intact. The sequence cannot expose resident
+    /// outputs that would be overwritten by its next run.
     pub fn prepare_fixed_sequence(
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<FixedDeviceSequence> {
-        let (calls, _reservation) =
-            self.admit_dispatches(dispatches, true, DeviceTransaction::PreparingDispatch)?;
+        let (calls, _reservation) = self.admit_dispatches(dispatches, SequenceAdmission::Fixed)?;
         Ok(FixedDeviceSequence {
             stream: Self {
                 stream: self.stream.clone(),
@@ -399,13 +405,9 @@ impl PluginDeviceStream {
     fn run_dispatches_impl(
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
-        require_certificate: bool,
+        admission: SequenceAdmission,
     ) -> Result<Vec<CompletedDeviceDispatch>> {
-        let (calls, reservation) = self.admit_dispatches(
-            dispatches,
-            require_certificate,
-            DeviceTransaction::PendingDispatch,
-        )?;
+        let (calls, reservation) = self.admit_dispatches(dispatches, admission)?;
         PendingCalls::submit(calls, reservation)
             .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
     }
@@ -413,8 +415,7 @@ impl PluginDeviceStream {
     fn admit_dispatches(
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
-        require_certificate: bool,
-        phase: DeviceTransaction,
+        admission: SequenceAdmission,
     ) -> Result<(Vec<BoundCall>, DispatchReservation<'_>)> {
         if dispatches.is_empty() {
             return Err(kernel_error(
@@ -438,9 +439,21 @@ impl PluginDeviceStream {
                     "Device dispatch sequence call {index} uses a different stream; prepare every call on this exact stream"
                 )));
             }
-            if require_certificate && !self.certifies_ordered_call(&call.state.shared) {
+            if admission != SequenceAdmission::CallerCertified
+                && !self.certifies_ordered_call(&call.state.shared)
+            {
                 return Err(kernel_error(format!(
                     "Device dispatch sequence call {index} does not certify ordered execution on this stream; fence the call separately or use a certified compiled region"
+                )));
+            }
+            if admission == SequenceAdmission::Fixed
+                && !matches!(
+                    &call.context.device_scratch.as_ref().expect("bound scratch").borrow().backing,
+                    ScratchBacking::Borrowed(scratch) if scratch.loans.is_empty()
+                )
+            {
+                return Err(kernel_error(format!(
+                    "fixed Device sequence call {index} has scratch backing; prepare it with no scratch loans"
                 )));
             }
             if call.forwarded.is_empty() {
@@ -497,6 +510,11 @@ impl PluginDeviceStream {
                 forwarding.push((index, link.input, buffer.token, input));
             }
         }
+        let phase = if admission == SequenceAdmission::Fixed {
+            DeviceTransaction::PreparingDispatch
+        } else {
+            DeviceTransaction::PendingDispatch
+        };
         let reservation = DispatchReservation::acquire(boundary, phase)?;
         let mut calls: Vec<_> = dispatches
             .iter_mut()
