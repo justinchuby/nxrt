@@ -5,6 +5,11 @@ use crate::config::{
 pub(crate) use crate::family_registry::{causal_prepare, encoder, encoder_decoder, vision_prepare};
 use nxrt_mobius::models::dense::RotaryLayout;
 
+#[path = "seed_oss.rs"]
+mod seed_oss;
+#[path = "vaultgemma.rs"]
+mod vaultgemma;
+
 /// Source-side policies for one built-in checkpoint class. Lowering remains in Mobius.
 pub(crate) struct ModelProfile {
     model_type: &'static str,
@@ -126,6 +131,8 @@ impl ModelProfile {
 }
 
 static BUILT_INS: &[ModelProfile] = &[
+    seed_oss::PROFILE,
+    vaultgemma::PROFILE,
     ModelProfile {
         attention_bias: AttentionBias::DeclaredAll,
         qk_norm: QkNorm::PerHead,
