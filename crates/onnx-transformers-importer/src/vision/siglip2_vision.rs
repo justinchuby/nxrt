@@ -66,8 +66,8 @@ pub fn import_siglip2_vision_checkpoint(
     Ok(ImportedSiglip2Vision {
         graph: artifact.into_parts().0,
         weights,
-        patch_size: profile.config.patch_size,
-        position_grid_side: profile.config.num_patches.isqrt(),
+        patch_size: profile.patch_size(),
+        position_grid_side: profile.position_grid_side(),
         hidden_size: profile.config.hidden_size,
     })
 }
@@ -145,7 +145,7 @@ impl Default for VisionConfig {
     }
 }
 
-struct Profile {
+pub(crate) struct Profile {
     config: VisionConfig,
     patch_width: usize,
     activation: Activation,
@@ -153,7 +153,7 @@ struct Profile {
 }
 
 impl Profile {
-    fn read(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self> {
         let identity = checkpoint_identity(bytes)?;
         let (config, root_dtype, paired) = match identity.model_type.as_str() {
             "siglip2" => {
@@ -248,7 +248,19 @@ impl Profile {
         })
     }
 
-    fn bind(&self, source: &AdmittedSafeTensors) -> Result<PackedPatchTower> {
+    pub(crate) fn patch_size(&self) -> usize {
+        self.config.patch_size
+    }
+
+    pub(crate) fn position_grid_side(&self) -> usize {
+        self.config.num_patches.isqrt()
+    }
+
+    pub(crate) fn has_pooler(&self) -> bool {
+        self.config.vision_use_head
+    }
+
+    pub(crate) fn bind(&self, source: &AdmittedSafeTensors) -> Result<PackedPatchTower> {
         ensure!(
             source.tensors().count() <= 16_384,
             "NaFlex checkpoint exceeds the 16384-tensor limit; select a smaller original model"

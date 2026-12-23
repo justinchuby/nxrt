@@ -1,4 +1,6 @@
-use super::{bad, pooled::PooledVisionTower, probe::ProbeVisionTower};
+use super::{
+    bad, packed_patches::PackedPatchTower, pooled::PooledVisionTower, probe::ProbeVisionTower,
+};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
@@ -29,13 +31,36 @@ pub fn build(
     graph.finish()
 }
 
+/// Input layout of a vision tower with a learned probe readout.
+pub enum BiasedVisionTower<'a> {
+    FixedGrid(&'a ProbeVisionTower),
+    PackedPatches(&'a PackedPatchTower),
+}
+
+impl BiasedVisionTower<'_> {
+    fn pooler_width(&self) -> Option<usize> {
+        match self {
+            Self::FixedGrid(tower) => tower.pooler_width(),
+            Self::PackedPatches(tower) => tower.pooler_width(),
+        }
+    }
+
+    fn encode_images(&self, graph: &mut GraphBuilder) -> Result<Option<Value>> {
+        let (_, pooled) = match self {
+            Self::FixedGrid(tower) => tower.encode_images(graph)?,
+            Self::PackedPatches(tower) => tower.encode_images(graph)?,
+        };
+        Ok(pooled)
+    }
+}
+
 /// Compose last-token text pooling with learned-probe image pooling and
 /// expose scaled and biased cosine logits, without a probability transform.
 pub fn build_biased(
     text: &AbsoluteSequence,
     encoder: &EncoderStack,
     text_projection: &LinearWeights,
-    vision: &ProbeVisionTower,
+    vision: BiasedVisionTower<'_>,
     logit_scale: &Parameter,
     logit_bias: &Parameter,
     limits: Limits,
@@ -47,8 +72,7 @@ pub fn build_biased(
     let mut graph = GraphBuilder::new(limits);
     graph.set_name("paired_biased_contrastive");
     let (_, text) = text.encode_last_token_text(&mut graph, encoder, &projection)?;
-    let (_, image) = vision.encode_images(&mut graph)?;
-    let image = image.ok_or_else(|| {
+    let image = vision.encode_images(&mut graph)?.ok_or_else(|| {
         bad(
             "contrastive image readout",
             "requires the original learned vision pooler",

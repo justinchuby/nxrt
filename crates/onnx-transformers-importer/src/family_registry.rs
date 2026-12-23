@@ -175,7 +175,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     siglip::REGISTRATION,
     siglip_text::REGISTRATION,
     siglip_vision::REGISTRATION,
-    siglip_text::SIGLIP2_PAIRED,
+    siglip::SIGLIP2,
     siglip_text::SIGLIP2_TEXT,
     siglip2_vision::REGISTRATION,
     squeezebert::REGISTRATION,

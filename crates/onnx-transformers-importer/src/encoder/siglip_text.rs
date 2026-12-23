@@ -43,8 +43,6 @@ const SIGLIP2: Family = Family {
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new(SIGLIP.text_key)
     .with_explicit_component("import_siglip_text_checkpoint");
-pub(crate) const SIGLIP2_PAIRED: FamilyRegistration = FamilyRegistration::new(SIGLIP2.paired_key)
-    .with_explicit_component("import_siglip_text_checkpoint");
 pub(crate) const SIGLIP2_TEXT: FamilyRegistration = FamilyRegistration::new(SIGLIP2.text_key)
     .with_explicit_component("import_siglip_text_checkpoint");
 

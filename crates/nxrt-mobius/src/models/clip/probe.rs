@@ -22,6 +22,10 @@ pub struct ProbePool {
 }
 
 impl ProbePool {
+    pub(super) fn width(&self) -> usize {
+        self.hidden
+    }
+
     pub fn new(
         probe: Parameter,
         qkv_weight: Parameter,
@@ -181,7 +185,7 @@ impl ProbeVisionTower {
     }
 
     pub(super) fn pooler_width(&self) -> Option<usize> {
-        self.pooler.as_ref().map(|pool| pool.hidden)
+        self.pooler.as_ref().map(ProbePool::width)
     }
 
     pub(super) fn encode_images(&self, graph: &mut GraphBuilder) -> Result<(Value, Option<Value>)> {

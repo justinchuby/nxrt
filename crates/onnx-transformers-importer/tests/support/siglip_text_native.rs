@@ -221,7 +221,7 @@ fn siglip2_requires_its_matching_text_config_not_a_mixed_family() {
 }
 
 #[test]
-fn siglip2_registry_directs_standalone_and_paired_configs_to_text_import() {
+fn siglip2_registry_distinguishes_standalone_text_and_paired_retrieval() {
     let root = tempfile::tempdir().unwrap();
     for paired in [true, false] {
         fs::write(
@@ -234,9 +234,11 @@ fn siglip2_registry_directs_standalone_and_paired_configs_to_text_import() {
         else {
             panic!("SigLIP2 text must not be dispatched as a causal decoder");
         };
-        assert!(
-            format!("{err:#}").contains("use import_siglip_text_checkpoint"),
-            "{err:#}"
-        );
+        let route = if paired {
+            "use import_siglip_checkpoint"
+        } else {
+            "use import_siglip_text_checkpoint"
+        };
+        assert!(format!("{err:#}").contains(route), "{err:#}");
     }
 }
