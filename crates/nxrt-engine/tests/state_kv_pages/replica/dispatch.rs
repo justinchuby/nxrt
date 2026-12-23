@@ -490,3 +490,6 @@ fn partial_upload_discards_candidates_and_forces_a_full_refresh() -> anyhow::Res
     }
     Ok(())
 }
+
+#[path = "dispatch/probe.rs"]
+mod probe;
