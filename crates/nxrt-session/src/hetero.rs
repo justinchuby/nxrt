@@ -717,7 +717,7 @@ impl SessionExecutionLane<'_> {
     }
 
     /// Allow capture of eligible ordered sequences with private ingress and
-    /// intermediates whose readers are all in the sequence. The plugin must
+    /// intermediates whose Device readers are all in the sequence. The plugin must
     /// separately admit ordered dispatch and capture. If it declines capture,
     /// keep the bindings for ordinary dispatch. Existing prepared sequences
     /// that have not tried recording keep their bindings and get an initial
@@ -3342,6 +3342,16 @@ enum InputSource {
 }
 
 impl RegionInput {
+    // Only a fresh upload can seed a private binding. Existing Device
+    // realizations must stay visible to their other planned readers.
+    fn can_refill_from_host(&self) -> bool {
+        match self.source {
+            InputSource::External => true,
+            InputSource::Materialize(edge) => edge.from.is_host_accessible(),
+            InputSource::Resident => false,
+        }
+    }
+
     fn device_tensor<'a>(
         &self,
         residents: &'a RegionValues,
@@ -3429,7 +3439,37 @@ struct PartitionExecutor {
     input_feeds: Vec<RegionInput>,
     output_values: Vec<ValueId>,
     runner: PartitionRunner,
-    release_after: Vec<(ValueId, EpId)>,
+    release_after: Vec<RegionRelease>,
+}
+
+// A fixed submission owns its uploads. Plan that distinction once, even
+// when the last reader of an upload is a later call in the same batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegionRelease {
+    Resident(ValueId, EpId),
+    Upload(ValueId, EpId),
+}
+
+impl RegionRelease {
+    fn key(self) -> (ValueId, EpId) {
+        match self {
+            Self::Resident(value, ep) | Self::Upload(value, ep) => (value, ep),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CompletedBatch {
+    Ordinary(usize),
+    PrivateIngress(usize),
+}
+
+impl CompletedBatch {
+    fn len(self) -> usize {
+        match self {
+            Self::Ordinary(count) | Self::PrivateIngress(count) => count,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3489,7 +3529,12 @@ impl DeviceRun<'_, '_> {
             let result = executor
                 .run_native_partition(self.native, index, self.inputs, self.residents, None, None)
                 .and_then(|()| {
-                    executor.retire_regions(index, index + 1, false, self.residents, None)
+                    executor.retire_regions(
+                        index,
+                        CompletedBatch::Ordinary(1),
+                        self.residents,
+                        None,
+                    )
                 });
             if let Err(error) = result {
                 self.cpu = Err(error);
@@ -3499,7 +3544,11 @@ impl DeviceRun<'_, '_> {
         self.cpu = Ok(count);
     }
 
-    fn finish(self, start: usize, device: Result<usize>) -> Result<(usize, usize)> {
+    fn finish(
+        self,
+        start: usize,
+        device: Result<CompletedBatch>,
+    ) -> Result<(CompletedBatch, usize)> {
         match (device, self.cpu) {
             (Err(device), Err(host)) => Err(SessionError::Internal(format!(
                 "Device region {start} failed: {device}. Independent CPU execution also failed: {host}"
@@ -3670,13 +3719,14 @@ impl RegionValue {
 /// sequence owns the backing independently of per-run residency.
 fn can_share_fence(
     ep: EpId,
-    release_after: &[(ValueId, EpId)],
+    release_after: &[RegionRelease],
     next: &[RegionInput],
     retain_binding: impl Fn((ValueId, EpId)) -> bool,
 ) -> bool {
     !release_after
         .iter()
-        .any(|&key| key.1 == ep && !retain_binding(key))
+        .map(|release| release.key())
+        .any(|key| key.1 == ep && !retain_binding(key))
         && next
             .iter()
             .all(|input| input.owner == ep && matches!(input.source, InputSource::Resident))
@@ -3820,14 +3870,18 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
                     continue;
                 }
                 InputSource::Materialize(transfer) => {
-                    last.insert((input.value, transfer.from_ep), index);
+                    last.insert((input.value, transfer.from_ep), (index, false));
                 }
                 InputSource::External | InputSource::Resident => {}
             }
             // A synchronous upload lives inside Compute. Its Host source
             // still retires above, but there is no separate Device loan.
             if !staged {
-                last.insert((input.value, input.owner), index);
+                let upload = matches!(part.runner, PartitionRunner::Device(_))
+                    && input.can_refill_from_host();
+                last.entry((input.value, input.owner))
+                    .or_insert((index, upload))
+                    .0 = index;
             }
         }
     }
@@ -3836,12 +3890,18 @@ fn plan_releases(outputs: &[OutputSlot], parts: &mut [PartitionExecutor]) {
             last.remove(&(value, owner));
         }
     }
-    for (key, index) in last {
-        parts[index].release_after.push(key);
+    for ((value, ep), (index, upload)) in last {
+        parts[index].release_after.push(if upload {
+            RegionRelease::Upload(value, ep)
+        } else {
+            RegionRelease::Resident(value, ep)
+        });
     }
     for part in parts {
-        part.release_after
-            .sort_unstable_by_key(|(value, ep)| (value.0, ep.0));
+        part.release_after.sort_unstable_by_key(|release| {
+            let (value, ep) = release.key();
+            (value.0, ep.0)
+        });
     }
 }
 
@@ -4720,6 +4780,7 @@ impl RegionRouting {
         input: &RegionInput,
         inputs: RegionInputs<'run>,
         residents: &'run RegionValues,
+        transfers: &mut usize,
     ) -> Result<&'run [u8]> {
         let RegionInput {
             value,
@@ -4762,6 +4823,7 @@ impl RegionRouting {
                         "Device input '{name}' requires a contiguous completed Host buffer of {bytes} bytes for the planned upload",
                     )));
                 }
+                *transfers += 1;
                 // SAFETY: the source partition completed this fixed-width
                 // Host tensor and `resident` keeps the exact span alive.
                 Ok(unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), bytes) })
@@ -4790,7 +4852,7 @@ impl RegionRouting {
             if matches!(input.source, InputSource::Resident) {
                 continue;
             }
-            let bytes = self.device_input_bytes(input, inputs, residents)?;
+            let bytes = self.device_input_bytes(input, inputs, residents, &mut transfers)?;
             let mut port = workspace
                 .as_deref_mut()
                 .and_then(|w| w.ports.take(bytes.len()));
@@ -4799,7 +4861,6 @@ impl RegionRouting {
                 (input.value, part.partition.ep),
                 RegionValue::Opaque(tensor),
             );
-            transfers += usize::from(matches!(input.source, InputSource::Materialize(_)));
         }
         Ok((resolved, transfers))
     }
@@ -4809,7 +4870,22 @@ impl RegionRouting {
         index: usize,
         run: &mut DeviceRun<'_, '_>,
         lane: &mut DeviceLane,
-    ) -> Result<usize> {
+        append: Option<&mut fixed_append::Submission<'_, '_>>,
+    ) -> Result<CompletedBatch> {
+        if let Some(binding) = append {
+            let part = &self.partitions[index];
+            let mut transfers = 0;
+            let (value, bytes) = binding.run(
+                &part.input_feeds,
+                run.extents,
+                self.readback_owner(),
+                |input| self.device_input_bytes(input, run.inputs, run.residents, &mut transfers),
+            )?;
+            self.last_transfer_count += transfers;
+            run.residents
+                .insert((value, part.partition.ep), RegionValue::Readback(bytes));
+            return Ok(CompletedBatch::PrivateIngress(1));
+        }
         let Some(stream) = &lane.stream else {
             use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
             let part = &self.partitions[index];
@@ -4821,8 +4897,7 @@ impl RegionRouting {
                 .input_feeds
                 .iter()
                 .map(|input| {
-                    transfers += usize::from(matches!(input.source, InputSource::Materialize(_)));
-                    self.device_input_bytes(input, run.inputs, run.residents)
+                    self.device_input_bytes(input, run.inputs, run.residents, &mut transfers)
                         .map(PluginDeviceInput::Host)
                 })
                 .collect::<Result<Vec<_>>>()?;
@@ -4856,7 +4931,7 @@ impl RegionRouting {
                     .insert((value, part.partition.ep), RegionValue::Readback(bytes));
             }
             self.last_transfer_count += transfers;
-            return Ok(1);
+            return Ok(CompletedBatch::Ordinary(1));
         };
         if let Some(sequences) = &mut lane.fixed_sequences
             && (sequences.policy != FixedSequencePolicy::Automatic
@@ -4870,7 +4945,7 @@ impl RegionRouting {
                 lane.workspace.as_deref_mut(),
             ) {
                 Ok(0) => {}
-                Ok(count) => return Ok(count),
+                Ok(count) => return Ok(CompletedBatch::PrivateIngress(count)),
                 Err(error) => {
                     // Report the error for this run, but do not repeatedly
                     // warm or capture a sequence that failed in this lane.
@@ -4906,7 +4981,7 @@ impl RegionRouting {
         if count != 0 {
             self.last_transfer_count += transfers;
             self.run_device_sequence(index, count, run, stream, workspace)?;
-            return Ok(count);
+            return Ok(CompletedBatch::Ordinary(count));
         }
 
         let inputs = part
@@ -4935,7 +5010,7 @@ impl RegionRouting {
         let completed = dispatch.run_during(|| run.advance(self, index + 1))?;
         *loans = completed.scratch;
         Self::publish_device_outputs(&self.partitions[index], completed.outputs, run.residents)?;
-        Ok(1)
+        Ok(CompletedBatch::Ordinary(1))
     }
 
     fn run_device_sequence(
@@ -5016,8 +5091,6 @@ impl RegionRouting {
     fn fixed_sequence_len(
         &self,
         first: usize,
-        inputs: RegionInputs<'_>,
-        residents: &RegionValues,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> usize {
         let front = &self.partitions[first];
@@ -5025,11 +5098,7 @@ impl RegionRouting {
             return 0;
         };
         let ingress = &front.input_feeds;
-        if !ingress.iter().all(|input| {
-            matches!(input.source, InputSource::External)
-                && self.inputs.feed(input.value, inputs).is_some()
-                && !residents.contains_key(&(input.value, input.owner))
-        }) {
+        if !ingress.iter().all(RegionInput::can_refill_from_host) {
             return 0;
         }
         let ingress_keys: HashSet<_> = ingress
@@ -5038,8 +5107,8 @@ impl RegionRouting {
             .collect();
         let mut live_ingress = ingress_keys.clone();
 
-        // A private output is local to the fixed sequence. Only public graph
-        // outputs can escape it, via a planned Host realization or readback.
+        // Device readers must stay in this sequence. A planned Host mirror
+        // can consume a fenced result even when the edge is internal.
         let mut output_lifetimes: HashMap<_, _> = self
             .partitions
             .iter()
@@ -5068,8 +5137,7 @@ impl RegionRouting {
                         *end = end.map(|prior| prior.max(index + 1));
                     }
                     PartitionRunner::Native(_)
-                        if self.graph.value(input.value).is_graph_output()
-                            && input.owner != front.partition.ep
+                        if input.owner != front.partition.ep
                             && self.providers[&input.owner]
                                 .device_id()
                                 .is_host_accessible() => {}
@@ -5118,8 +5186,8 @@ impl RegionRouting {
                 break;
             };
             required_end = end;
-            for key in &part.release_after {
-                live_ingress.remove(key);
+            for release in &part.release_after {
+                live_ingress.remove(&release.key());
             }
             if required_end <= first + offset + 1 && live_ingress.is_empty() {
                 count = offset + 1;
@@ -5142,9 +5210,9 @@ impl RegionRouting {
             entry @ (None | Some(FixedSequence::ReleasedAfterAttempt)) => {
                 let already_attempted = entry.is_some();
                 let count = if automatic {
-                    self.automatic_fixed_sequence_len(first, run, stream)
+                    self.automatic_fixed_sequence_len(first, stream)
                 } else {
-                    self.fixed_sequence_len(first, run.inputs, run.residents, stream)
+                    self.fixed_sequence_len(first, stream)
                 };
                 if count == 0 {
                     sequences.starts.insert(first, FixedSequence::Declined);
@@ -5153,22 +5221,23 @@ impl RegionRouting {
                 // Automatic reuse takes the same port loans as one ordinary
                 // eager submission. Explicit reuse may retain a larger cut.
                 let mut workspace = if automatic { workspace } else { None };
-                let mut private = RegionValues::new();
                 let (_, transfers) = self.upload_device_inputs(
                     stream,
                     run.extents,
                     first,
                     run.inputs,
-                    &mut private,
+                    run.residents,
                     workspace.as_deref_mut(),
                 )?;
                 self.last_transfer_count += transfers;
-                // Like an eager certified submission, every call is prepared
-                // with an empty scratch loan on this exact stream.
                 let mut dispatches =
-                    self.prepare_device_sequence(first, count, &private, stream, workspace)?;
+                    self.prepare_device_sequence(first, count, run.residents, stream, workspace)?;
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
-                drop(private);
+                // The sequence now owns the uploaded ports. Their Host
+                // sources keep their normal last uses, including publication.
+                for input in &self.partitions[first].input_feeds {
+                    run.residents.remove(&(input.value, input.owner));
+                }
                 if sequences.policy == FixedSequencePolicy::Capture && !already_attempted {
                     Self::run_fixed_capture_attempt(&mut sequence, count, false)?;
                 } else {
@@ -5197,15 +5266,13 @@ impl RegionRouting {
                 calls,
                 recording,
             }) => {
+                let mut transfers = 0;
                 for (slot, input) in self.partitions[first].input_feeds.iter().enumerate() {
-                    let tensor = self.inputs.feed(input.value, run.inputs).ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "fixed Device input '{}' must be a graph input; rebuild the execution lane",
-                        input.name
-                    ))
-                })?;
-                    sequence.refill_input(0, slot, tensor.host_bytes()?)?;
+                    let bytes =
+                        self.device_input_bytes(input, run.inputs, run.residents, &mut transfers)?;
+                    sequence.refill_input(0, slot, bytes)?;
                 }
+                self.last_transfer_count += transfers;
                 if let Some(recapture) = recording.take_attempt() {
                     Self::run_fixed_capture_attempt(sequence, *calls, recapture)?;
                 } else {
@@ -5236,7 +5303,6 @@ impl RegionRouting {
     fn automatic_fixed_sequence_len(
         &self,
         first: usize,
-        run: &DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
     ) -> usize {
         let PartitionRunner::Device(call) = &self.partitions[first].runner else {
@@ -5248,7 +5314,7 @@ impl RegionRouting {
         {
             return 0;
         }
-        let count = self.fixed_sequence_len(first, run.inputs, run.residents, stream);
+        let count = self.fixed_sequence_len(first, stream);
         // A shorter or longer cut would change the eager liveness plan.
         if count == call.max_calls { count } else { 0 }
     }
@@ -5455,22 +5521,25 @@ impl RegionRouting {
     fn retire_regions(
         &mut self,
         start: usize,
-        next: usize,
-        private_ingress: bool,
+        batch: CompletedBatch,
         residents: &mut RegionValues,
         mut workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<()> {
         // Retire only after the entire submission has completed.
-        for (index, part) in self.partitions.iter().enumerate().take(next).skip(start) {
-            for &key @ (value, owner) in &part.release_after {
-                if private_ingress
-                    && owner == part.partition.ep
-                    && self.graph.value(value).producer().is_none()
+        for (index, part) in self
+            .partitions
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(batch.len())
+        {
+            for &release in &part.release_after {
+                if matches!(batch, CompletedBatch::PrivateIngress(_))
+                    && matches!(release, RegionRelease::Upload(..))
                 {
-                    // The submission owns this private input. No ordinary
-                    // residency was published for it.
                     continue;
                 }
+                let key @ (value, owner) = release.key();
                 let resident = residents.remove(&key).ok_or_else(|| {
                     SessionError::Internal(format!(
                         "region {index} completed without planned value #{} on EpId({})",
@@ -5518,15 +5587,8 @@ impl RegionRouting {
         let mut next = 0;
         while next < self.partitions.len() {
             let start = next;
-            let (submitted, advanced) = match (&self.partitions[start].runner, append.as_mut()) {
-                (PartitionRunner::Device(_), Some(binding)) => {
-                    let (value, bytes) =
-                        binding.run(&self.inputs, inputs, self.readback_owner())?;
-                    let owner = self.partitions[start].partition.ep;
-                    residents.insert((value, owner), RegionValue::Readback(bytes));
-                    (1, 0)
-                }
-                (PartitionRunner::Device(_), None) => {
+            let (submitted, advanced) = match &self.partitions[start].runner {
+                PartitionRunner::Device(_) => {
                     let mut run = DeviceRun {
                         native,
                         extents,
@@ -5535,10 +5597,10 @@ impl RegionRouting {
                         bound: publication.bindings.as_deref(),
                         cpu: Ok(0),
                     };
-                    let device = self.run_device_regions(start, &mut run, lane);
+                    let device = self.run_device_regions(start, &mut run, lane, append.as_mut());
                     run.finish(start, device)?
                 }
-                (PartitionRunner::Native(_), _) => {
+                PartitionRunner::Native(_) => {
                     self.run_native_partition(
                         native,
                         start,
@@ -5550,24 +5612,16 @@ impl RegionRouting {
                             .as_deref_mut()
                             .and_then(|plan| plan.regions.get_mut(&start)),
                     )?;
-                    (1, 0)
+                    (CompletedBatch::Ordinary(1), 0)
                 }
             };
-            next += submitted;
-            let private_ingress = (append.is_some() && self.first_device == Some(start))
-                || lane.fixed_sequences.as_ref().is_some_and(|sequences| {
-                    matches!(
-                        sequences.starts.get(&start),
-                        Some(FixedSequence::Prepared { .. })
-                    )
-                });
             self.retire_regions(
                 start,
-                next,
-                private_ingress,
+                submitted,
                 &mut residents,
                 lane.workspace.as_deref_mut(),
             )?;
+            next += submitted.len();
             // CPU regions executed during the Device submission retired
             // their own last uses immediately, including on long Host tails.
             next += advanced;

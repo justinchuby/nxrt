@@ -3,7 +3,7 @@
 use super::super::growth::{PrefixFill, PrefixGrowth};
 use super::{
     PendingResidentStep, PluginDeviceAllocation, PluginDeviceTensor, ReadyResidentStep,
-    ResidentFeedbackSession, ResidentState, Result, WriteTicket, rejected,
+    ResidentFeedbackSession, ResidentState, ResidentTransferLimits, Result, WriteTicket, rejected,
 };
 use std::sync::Arc;
 
@@ -17,13 +17,6 @@ pub struct ResidentGrowthCost {
     pub upload_bytes: usize,
     /// Largest simultaneous Host readback and upload staging requirement.
     pub peak_staging_bytes: usize,
-}
-
-/// Independent payload ceilings, in bytes, checked before any transfer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ResidentGrowthLimits {
-    pub host_staging: usize,
-    pub device_inputs: usize,
 }
 
 #[must_use = "stage the growth or drop it to release the write ticket"]
@@ -142,19 +135,14 @@ impl<'a> ResidentGrowth<'a> {
     /// Reject insufficient budgets before the first provider call. Populate
     /// the destination one slot at a time, preserving both transfer owners
     /// in the provider's quarantine if completion cannot be established.
-    pub fn stage(self, limits: ResidentGrowthLimits) -> Result<StagedResidentGrowth<'a>> {
-        let ResidentGrowthLimits {
-            host_staging: host_staging_limit,
-            device_inputs: device_input_limit,
-        } = limits;
+    pub fn stage(self, limits: ResidentTransferLimits) -> Result<StagedResidentGrowth<'a>> {
         self.ticket.ensure_active()?;
-        let cost = self.cost;
-        if cost.peak_staging_bytes > host_staging_limit || cost.upload_bytes > device_input_limit {
-            return Err(rejected(format!(
-                "resident growth needs {} Host staging bytes and {} new Device input bytes, limits {host_staging_limit} and {device_input_limit}. Increase the budgets or choose a smaller profile",
-                cost.peak_staging_bytes, cost.upload_bytes
-            )));
-        }
+        limits.check(
+            "growth",
+            self.cost.peak_staging_bytes,
+            self.cost.upload_bytes,
+        )?;
+        let host_staging_limit = limits.host_staging;
         let base = self.ticket.base().get();
         let source = &base.layout.stream;
         let target = self.target;

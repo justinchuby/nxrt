@@ -10,8 +10,8 @@ pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGro
 pub use feedback::resident::{
     PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
     ResidentFeedbackCycle, ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost,
-    ResidentGrowthLimits, ResidentHandoff, ResidentReplica, ResidentState, ResidentTransfer,
-    StagedResidentGrowth,
+    ResidentHandoff, ResidentPrefetch, ResidentReplica, ResidentState, ResidentTransfer,
+    ResidentTransferLimits, StagedResidentGrowth,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,

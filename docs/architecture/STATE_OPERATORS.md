@@ -444,7 +444,11 @@ pin version n on A ───► B.plan_handoff(pin)
 let old = head.pin()?;
 let plan = target.plan_handoff(&old)?;
 let route = plan.transfer(); // inspect before any transfer
-let ready = plan.stage(host_staging_limit)?;
+let limits = ResidentTransferLimits {
+    host_staging: host_staging_limit,
+    device_inputs: device_input_limit,
+};
+let ready = plan.stage(&head, limits)?;
 ready.install(&head)?;
 let current = head.pin()?;    // same version, destination bindings
 assert_eq!(old.version(), current.version());
@@ -457,9 +461,11 @@ assert_eq!(old.version(), current.version());
 - `ViaHost` applies to independent runtimes, including separately compiled
   Sessions on the same device. `bytes_per_direction` counts tensor payload
   once for readback and once for upload. `peak_staging_bytes` is the largest
-  slot. The upload uses the readback allocation directly. Set the budget to
-  zero to forbid bridging. It covers temporary Host payload, excluding
-  plugin internals and destination storage. Both transfers are synchronous.
+  slot. The upload uses the readback allocation directly. Before copying,
+  the plan checks this peak against `host_staging` and the sum of all new
+  destination inputs against `device_inputs`. These per-transfer payload
+  ceilings exclude allocator overhead and plugin internals. They reserve
+  no global capacity. Default limits permit sharing only.
   This API does not negotiate peer DMA, change precision or resize state.
 - A failed copy with uncertain completion quarantines the affected runtime
   and its outstanding loans. Earlier successful slots remain unpublished.
@@ -472,6 +478,36 @@ assert_eq!(old.version(), current.version());
   writer retains its original input and can still commit a successor. Quiesce
   writers to keep subsequent steps on B. Old pins, forks and any fixed cycles
   stay bound to their original buffers. Prepare fresh bindings on B.
+
+For speculative work, replace `stage` and `install` above with a loop.
+The caller controls pacing and cancellation without holding a write ticket.
+
+```rust
+use std::ops::ControlFlow;
+let mut pending = plan.prefetch(&head, limits)?;
+loop {
+    let (slot, bytes) = pending.next_slot();
+    if !still_needed(slot, bytes) {
+        drop(pending);
+        break;
+    }
+    match pending.advance()? {
+        ControlFlow::Continue(next) => pending = next,
+        ControlFlow::Break(ready) => {
+            ready.install(&head)?;
+            break;
+        }
+    }
+}
+```
+
+Each advance checks the source and completes one slot synchronously. A
+caller can yield or discard partial work between slots. An in-flight copy
+runs to completion. Only a complete replica can reach the final atomic
+source check. With 4-byte and 16-byte slots a bridge needs 16 Host bytes
+and 20 Device bytes. [Fixture tests](../../crates/nxrt-session/src/state/feedback/resident/tests/growth.rs)
+verify that cancellation after the first slot releases its 4 bytes and
+that a superseded source stops the second copy.
 
 [Handoff tests](../../crates/nxrt-session/src/state/feedback/resident/tests/handoff.rs)
 continue the two-slot recurrence after a direct share and after a bridge
@@ -508,7 +544,7 @@ source head n ── reserve ────────────────┐
 ```rust
 let plan = larger.plan_growth(head.reserve(&expected)?, &prefixes)?;
 let cost = plan.cost();
-let inputs = plan.stage(ResidentGrowthLimits {
+let inputs = plan.stage(ResidentTransferLimits {
     host_staging: host_staging_limit,
     device_inputs: device_input_limit,
 })?;

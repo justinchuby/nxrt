@@ -2213,6 +2213,49 @@ fn check_mixed_capture_host_consumer(
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn mixed_cuda_replay_refills_from_published_host_output() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, a, b] = ["x", "a", "b"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![b, a]);
+    let host = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![a]));
+    let device = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(a)], vec![b]));
+    let mut cpu = InferenceSession::from_graph(graph.clone())?;
+    let (mut session, ledger) =
+        build_mixed_capture_fixture(&graph, &[[device]], host, Some(&[&[device]]))?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("explicit mixed placement");
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.partitions[0].nodes, [host]);
+    assert_eq!(plan.partitions[1].device.device_type, DeviceType::Cuda);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, a);
+    let baseline = ledger.used(nxrt_memory_api::Tier::Device);
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture()?;
+    let mut snapshots = Vec::new();
+    for values in [[-3., 1.], [2., -4.], [-7., -2.]] {
+        let x = Tensor::from_f32(&[2], &values)?;
+        let feeds = [("x", &x)];
+        let expected = cpu.run(&feeds)?;
+        let outputs = lane.run(&feeds)?;
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert_eq!(outputs[0].to_vec_f32(), expected[0].to_vec_f32());
+        assert_eq!(outputs[1].to_vec_f32(), expected[1].to_vec_f32());
+        snapshots.push(outputs);
+    }
+    drop(lane);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
+    assert_eq!(snapshots[0][1].to_vec_f32(), [3., -1.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = Graph::new();

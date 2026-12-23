@@ -94,6 +94,14 @@ impl<T> VersionPin<T> {
         &self.value
     }
 
+    fn check_representation(&self, current: &Self) -> Result<(), StateConflict> {
+        self.version.check(&current.version)?;
+        if !Arc::ptr_eq(&self.value, &current.value) {
+            return Err(StateConflict::Replaced);
+        }
+        Ok(())
+    }
+
     /// Reclaim a retired bundle only after every other owner (including
     /// committed heads, forks and in-flight tickets) has released it.
     /// Storage-specific read leases may still prevent allocation reuse.
@@ -261,6 +269,12 @@ impl<T> StateHandle<T> {
         drop(retired);
     }
 
+    /// Avoid starting another transfer after the source changed. This is
+    /// advisory only. Installation repeats the check under the head lock.
+    pub(super) fn check_replica_source(&self, source: &VersionPin<T>) -> Result<(), StateConflict> {
+        source.check_representation(lock(&self.0).current()?)
+    }
+
     /// Install a ready, lossless copy of the exact source allocation. T's
     /// equality must compare all logical data. Existing readers keep their
     /// backing. A representation change is not a semantic update.
@@ -285,10 +299,7 @@ impl<T> StateHandle<T> {
         let retired = {
             let mut head = lock(&self.0);
             let current = head.current.as_mut().ok_or(StateConflict::Revoked)?;
-            source.version.check(&current.version)?;
-            if !Arc::ptr_eq(&current.value, &source.value) {
-                return Err(StateConflict::Replaced);
-            }
+            source.check_representation(current)?;
             std::mem::replace(&mut current.value, replica)
         };
         drop(retired);

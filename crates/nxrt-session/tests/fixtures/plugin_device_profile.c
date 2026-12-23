@@ -12,6 +12,8 @@ static int8_t packed_codes[32];
 static float compiled_weight;
 static size_t copies;
 static size_t growth_bytes;
+static size_t growth_live_allocations;
+size_t fixture_growth_live_allocations(void) { return growth_live_allocations; }
 static size_t growth_fail_fence_at;
 size_t fixture_growth_bytes(void) { return growth_bytes; }
 static size_t staged_compute_calls;
@@ -368,6 +370,10 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         }
         ((struct ResidentStream *)stream)->pending = dst[2];
         ++staged_compute_calls;
+        // Inject failure after writing both provisional rows. Flush still
+        // has to drain the queued output before the caller can retry.
+        if (((const uint16_t *)src[2])[0] == 99)
+            return api->CreateStatus(ORT_FAIL, "fixture failed after private append");
         return NULL;
     }
     if (mode == 18) {
@@ -953,6 +959,7 @@ static void *alloc(OrtAllocator *allocator, size_t size) {
         return block + 1;
     }
     void *data = malloc(size);
+    if (data && mode == 21) ++growth_live_allocations;
     if (data && mode == 11) ++retained_allocations;
     return data;
 }
@@ -965,6 +972,7 @@ static void dealloc(OrtAllocator *allocator, void *data) {
         return;
     }
     if (data && mode == 11) --retained_allocations;
+    if (data && mode == 21) --growth_live_allocations;
     free(data);
 }
 static const OrtMemoryInfo *memory(const OrtAllocator *allocator) {

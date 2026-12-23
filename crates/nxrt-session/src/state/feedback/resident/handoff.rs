@@ -1,7 +1,10 @@
 //! Transfer immutable fixed Device feedback independently of a graph step.
-use super::{ResidentFeedbackSession, ResidentState, Result, VersionPin, rejected};
+use super::{
+    PluginDeviceTensor, ResidentFeedbackSession, ResidentState, ResidentTransferLimits, Result,
+    VersionPin, rejected,
+};
 use crate::state::StateHandle;
-use std::sync::Arc;
+use std::{ops::ControlFlow, sync::Arc};
 
 /// Payloads for a complete, lossless transfer in schema order. Host bridges
 /// copy the payload once in each direction, staging one slot at a time.
@@ -17,7 +20,7 @@ pub enum ResidentTransfer {
 }
 
 /// Preflight tied to an immutable source and an exact destination plan.
-/// No device calls, allocation or copying until [Self::stage].
+/// Planning makes no device calls and allocates no buffers.
 pub struct ResidentHandoff<'a> {
     source: &'a VersionPin<ResidentState>,
     target: &'a ResidentFeedbackSession,
@@ -78,44 +81,97 @@ impl ResidentFeedbackSession {
     }
 }
 
-impl ResidentHandoff<'_> {
+/// An interruptible, private replica. Between calls no provider command
+/// is outstanding. Drop to cancel without disturbing readers or writers.
+#[must_use = "advance the prefetch or drop it to discard completed slots"]
+pub struct ResidentPrefetch<'a> {
+    route: ResidentHandoff<'a>,
+    head: &'a StateHandle<ResidentState>,
+    host_staging: usize,
+    values: Vec<PluginDeviceTensor>,
+}
+
+impl<'a> ResidentHandoff<'a> {
     pub fn transfer(&self) -> ResidentTransfer {
         self.transfer
     }
 
-    /// Zero requires direct sharing. Reject an insufficient budget for any
-    /// slot before starting the first copy. The target remains private.
-    pub fn stage(self, host_staging_limit: usize) -> Result<ResidentReplica> {
+    /// Check the entire payload before the first provider call. A competing
+    /// writer can still publish while individual slots are transferred.
+    pub fn prefetch(
+        self,
+        head: &'a StateHandle<ResidentState>,
+        limits: ResidentTransferLimits,
+    ) -> Result<ResidentPrefetch<'a>> {
+        head.check_replica_source(self.source)?;
         if let ResidentTransfer::ViaHost {
-            peak_staging_bytes, ..
+            peak_staging_bytes,
+            bytes_per_direction,
         } = self.transfer
-            && peak_staging_bytes > host_staging_limit
         {
-            return Err(rejected(format!(
-                "resident handoff needs {peak_staging_bytes} Host staging bytes, limit {host_staging_limit}. Use the same runtime or raise the staging limit"
-            )));
+            limits.check("handoff", peak_staging_bytes, bytes_per_direction)?;
         }
-        let base = self.source.get();
-        let mut values = Vec::with_capacity(base.values.len());
-        for (i, tensor) in base.values.iter().enumerate() {
-            let slot = &base.layout.spec.0.slots[i].name;
-            values.push(
-                self.target
-                    .stream()
-                    .import_resident(&base.layout.stream, tensor, host_staging_limit)
-                    .map_err(|source| crate::SessionError::ResidentHandoff {
-                        slot: slot.clone(),
-                        source,
-                    })?,
-            );
-        }
-        Ok(ResidentReplica {
-            source: self.source.clone(),
-            state: ResidentState {
-                layout: self.target.layout.clone(),
-                values,
-            },
+        Ok(ResidentPrefetch {
+            head,
+            host_staging: limits.host_staging,
+            values: Vec::with_capacity(self.source.get().values.len()),
+            route: self,
         })
+    }
+
+    /// Stage all slots synchronously. Use [Self::prefetch] to schedule the
+    /// same transfers one slot at a time.
+    pub fn stage(
+        self,
+        head: &'a StateHandle<ResidentState>,
+        limits: ResidentTransferLimits,
+    ) -> Result<ResidentReplica> {
+        let mut pending = self.prefetch(head, limits)?;
+        loop {
+            match pending.advance()? {
+                ControlFlow::Continue(next) => pending = next,
+                ControlFlow::Break(ready) => return Ok(ready),
+            }
+        }
+    }
+}
+
+impl ResidentPrefetch<'_> {
+    /// Next schema slot and logical payload size in bytes. A shared route
+    /// reuses the entire payload without copying it.
+    pub fn next_slot(&self) -> (&str, usize) {
+        let i = self.values.len();
+        let base = self.route.source.get();
+        (&base.layout.spec.0.slots[i].name, base.values[i].byte_len())
+    }
+
+    /// Import exactly one slot synchronously. The caller may yield between
+    /// slots. Only a complete replica has installation authority. A failure
+    /// consumes the partial destination, including previously imported slots.
+    pub fn advance(mut self) -> Result<ControlFlow<ResidentReplica, Self>> {
+        let source = self.route.source;
+        self.head.check_replica_source(source)?;
+        let base = source.get();
+        let i = self.values.len();
+        let target = self.route.target;
+        let tensor = target
+            .stream()
+            .import_resident(&base.layout.stream, &base.values[i], self.host_staging)
+            .map_err(|source| crate::SessionError::ResidentHandoff {
+                slot: base.layout.spec.0.slots[i].name.clone(),
+                source,
+            })?;
+        self.values.push(tensor);
+        if self.values.len() < base.values.len() {
+            return Ok(ControlFlow::Continue(self));
+        }
+        Ok(ControlFlow::Break(ResidentReplica {
+            source: source.clone(),
+            state: ResidentState {
+                layout: target.layout.clone(),
+                values: self.values,
+            },
+        }))
     }
 }
 
