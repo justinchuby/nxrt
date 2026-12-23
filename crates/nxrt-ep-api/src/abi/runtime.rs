@@ -547,13 +547,10 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
-    /// Bind a different publication policy to the very same compiled region.
-    /// Revalidate all ports without reselecting or recompiling the provider.
-    pub fn with_output_dispositions(
-        &self,
-        dispositions: &[super::PluginOutputDisposition],
-    ) -> Result<Self> {
-        self.kernel.prepare_device_invocation(dispositions)
+    /// Borrow the exact compiled region for independent bindings or a new
+    /// output policy without reselecting the provider or recompiling.
+    pub fn kernel(&self) -> &PluginCompiledKernel {
+        &self.kernel
     }
 
     /// Open an explicit submission stream for this exact strict Device runtime.
@@ -923,6 +920,20 @@ impl PluginCompiledKernel {
         if contract.input_count() != 1 || contract.output_count() != 1 {
             return Err(super::device::kernel_error(
                 "external producer requires exactly one compiled input and output",
+            ));
+        }
+        // Reject before a producer can enqueue work on a stream that
+        // cannot validate its range. The actual pointer is checked at use.
+        if self
+            .shared
+            .runtime
+            .lib
+            .extensions()
+            .validate_external_device_range
+            .is_none()
+        {
+            return Err(super::device::kernel_error(
+                "plugin lacks external device range validation v1; use plugin-owned storage",
             ));
         }
         Ok(())

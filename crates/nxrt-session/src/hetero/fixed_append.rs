@@ -2,10 +2,7 @@
 use super::*;
 use crate::session_plan::SessionPlan;
 use nxrt_ep_api::{
-    abi::{
-        PluginOutputDisposition, PluginPartitionArtifact, PreparedDeviceReplay,
-        PreparedDeviceReplayTurn,
-    },
+    abi::{PluginOutputDisposition, PreparedDeviceReplay, PreparedDeviceReplayTurn},
     device_recording::FixedReplayStorage,
 };
 use nxrt_ir::{Dim, SymbolId};
@@ -67,11 +64,7 @@ impl<'a> SessionExecutionLane<'a> {
                 {
                     return Err(unsupported());
                 }
-                (
-                    graph.inputs().to_vec(),
-                    graph.outputs(),
-                    Writer::Single(artifact),
-                )
+                (graph.inputs().to_vec(), graph.outputs(), artifact.kernel())
             }
             SessionPlan::Mixed { execution, .. } => {
                 let index = execution.first_device.ok_or_else(unsupported)?;
@@ -99,7 +92,7 @@ impl<'a> SessionExecutionLane<'a> {
                 (
                     part.input_feeds.iter().map(|f| f.value).collect(),
                     part.output_values.as_slice(),
-                    Writer::Mixed(call),
+                    call.invocation.kernel(),
                 )
             }
         };
@@ -149,10 +142,7 @@ impl<'a> SessionExecutionLane<'a> {
         };
         let mut policy = [PluginOutputDisposition::Resident; 3];
         policy[slot] = PluginOutputDisposition::Host;
-        let invocation = match writer {
-            Writer::Single(artifact) => artifact.kernel().prepare_device_invocation(&policy)?,
-            Writer::Mixed(call) => call.invocation.with_output_dispositions(&policy)?,
-        };
+        let invocation = writer.prepare_device_invocation(&policy)?;
         let replay =
             invocation.prepare_fixed_pair_replay(&capacity, &pairs, FixedReplayStorage::Append)?;
         let target = match self.plan {
@@ -171,11 +161,6 @@ impl<'a> SessionExecutionLane<'a> {
             replay,
         })
     }
-}
-
-enum Writer<'a> {
-    Single(&'a PluginPartitionArtifact),
-    Mixed(&'a DeviceCall),
 }
 
 pub(super) struct Submission<'a, 'p> {

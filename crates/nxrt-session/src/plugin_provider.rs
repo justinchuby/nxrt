@@ -720,10 +720,10 @@ impl PluginExecutionProvider {
         if !session.inputs().iter().any(|meta| meta.name == input) {
             return Err(crate::SessionError::InputNotFound { name: input.into() });
         }
-        let artifact = self.resident_partition_artifact(session.graph())?;
-        artifact.kernel().require_external_device_invocation()?;
+        let kernel = self.resident_kernel(session)?;
+        kernel.require_external_device_invocation()?;
         Ok(ExternalDeviceInvocation {
-            kernel: artifact.kernel().clone(),
+            kernel: kernel.clone(),
         })
     }
 
@@ -738,8 +738,32 @@ impl PluginExecutionProvider {
         session: &crate::InferenceSession,
         dispositions: &[PluginOutputDisposition],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
-        let artifact = self.resident_partition_artifact(session.graph())?;
-        let compiled = artifact.shape_graph();
+        self.resident_kernel(session)?
+            .prepare_device_invocation(dispositions)
+    }
+
+    fn resident_kernel<'a>(
+        &self,
+        session: &'a crate::InferenceSession,
+    ) -> nxrt_ep_api::Result<&'a PluginCompiledKernel> {
+        use crate::session_plan::SessionPlan;
+        let (kernel, compiled) = match &session.exec {
+            SessionPlan::Selected(_) => {
+                let artifact = self.resident_partition_artifact(session.graph())?;
+                (artifact.kernel(), artifact.shape_graph())
+            }
+            SessionPlan::Mixed { execution, .. } => {
+                let (owner, kernel) = execution.whole_device_kernel().ok_or_else(|| {
+                    EpError::KernelFailed("resident invocation requires one complete Device region in session port order. Use the session execution lane for routed ports or multiple regions".into())
+                })?;
+                if !Arc::ptr_eq(&self.identity, &owner.identity) {
+                    return Err(EpError::KernelFailed(
+                        "compiled Device region belongs to a different provider instance. Prepare the invocation with the provider that compiled the session".into(),
+                    ));
+                }
+                (kernel, session.graph())
+            }
+        };
         let names_match = |values: &[nxrt_ir::ValueId], ports: &[crate::IoMeta]| {
             values
                 .iter()
@@ -753,7 +777,7 @@ impl PluginExecutionProvider {
                 "resident invocation requires Session ports in compiled partition order; rebuild the Session without remapping the compiled boundary".into(),
             ));
         }
-        artifact.kernel().prepare_device_invocation(dispositions)
+        Ok(kernel)
     }
 
     pub(crate) fn resident_partition_artifact<'a>(
