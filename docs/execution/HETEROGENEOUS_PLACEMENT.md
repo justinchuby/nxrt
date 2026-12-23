@@ -125,9 +125,9 @@ without matching work and calibration, estimates remain unknown rather than
 per-node guesses.
 With mixed placement enabled, a fully pinned Host assignment can also use
 this path when every assigned provider can compile its closed offers and
-there is no finite placement budget or soft placement preference. Only
-assigned providers are queried. The cover must honor every pin; an incomplete
-cover leaves the existing planner in charge.
+there is no finite placement budget, governed Host allocation, or soft
+placement preference. Only assigned providers are queried. The cover must
+honor every pin; an incomplete cover leaves the existing planner in charge.
 Assignments with EPContext cache or export configuration keep their existing
 placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate

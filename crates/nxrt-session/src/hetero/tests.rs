@@ -81,6 +81,8 @@ struct AcceleratorEp {
     reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
+    host_work_failure: Option<&'static str>,
+    hardware_profile: Option<EpHardwareProfile>,
     host_offers: Option<Vec<SourceRegionClaim>>,
     host_retained_offers: Option<Vec<SourceRegionClaim>>,
     exclusive_host: bool,
@@ -121,6 +123,8 @@ impl AcceleratorEp {
             reject_initializer_defaults: false,
             host_compiler_forks: None,
             host_lowered_work: None,
+            host_work_failure: None,
+            hardware_profile: None,
             host_offers: None,
             host_retained_offers: None,
             exclusive_host: false,
@@ -276,6 +280,9 @@ impl ExecutionProvider for AcceleratorEp {
     fn name(&self) -> &str {
         "accel_ep"
     }
+    fn hardware_profile(&self) -> Option<EpHardwareProfile> {
+        self.hardware_profile.clone()
+    }
     fn device_type(&self) -> DeviceType {
         self.device.device_type
     }
@@ -415,6 +422,17 @@ impl ExecutionProvider for AcceleratorEp {
 }
 
 impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
+    fn required_host_work(
+        &self,
+        _: &Graph,
+        _: &SourceRegionClaim,
+    ) -> EpResult<Option<Arc<[KernelStructure]>>> {
+        match self.host_work_failure {
+            Some(message) => Err(nxrt_ep_api::EpError::KernelFailed(message.into())),
+            None => Ok(None),
+        }
+    }
+
     fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
         self.automatic_host_fallback.clone()
     }
@@ -1554,6 +1572,10 @@ fn exclusive_host_placement_checks_pins_before_trying_an_incomplete_cover() {
 
 #[test]
 fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy() {
+    use nxrt_memory_governor::{
+        HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+    };
+
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
     let offered = |id, bytes| {
@@ -1568,6 +1590,7 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
         }
     };
     let neg = offered(nodes[0], 123);
+    let expensive_neg = offered(nodes[0], 300);
     let relu = offered(nodes[1], 57);
     let whole = SourceRegionClaim {
         node_ids: nodes.clone(),
@@ -1578,7 +1601,7 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
     let mut profile = DeviceProfile::new("calibrated Host memory");
     profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
     let mut model = PlacementCostModel::new();
-    model.set_device_profile(DeviceKey::cpu(), profile);
+    model.set_device_profile(DeviceKey::cpu(), profile.clone());
     model.set_transfer_profile(
         DeviceKey::cpu(),
         DeviceKey::cpu(),
@@ -1589,34 +1612,94 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
         },
     );
     let enabled = crate::session_build::hetero_placement_env_enabled(true);
-    for complete in [true, false] {
-        let compiled = complete && enabled;
-        let provider = |op, offers| {
-            let mut provider = AcceleratorEp::new(if compiled { vec![] } else { vec![op] });
+    for (complete, governed_owner, fail_compile) in [
+        (true, false, false),
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let compiled = complete && enabled && !governed_owner;
+        let provider = |op, offers, fail: bool| {
+            let mut provider = AcceleratorEp::new(if compiled && !fail_compile {
+                vec![]
+            } else {
+                vec![op]
+            });
             provider.device = DeviceId::cpu();
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.host_offers = Some(offers);
-            provider.return_host_artifact = true;
+            provider.return_host_artifact = !fail;
+            provider.hardware_profile = Some(
+                EpHardwareProfile::from_device_profile(profile.clone())
+                    .with_dispatch_overhead(Duration::ZERO),
+            );
+            provider.host_work_failure = Some("work was requested for an incompatible offer");
             Arc::new(provider)
         };
-        let unused = provider("Relu", vec![whole.clone()]);
-        let first = provider("Neg", vec![whole.clone(), neg.clone()]);
-        let second = provider("Relu", if complete { vec![relu.clone()] } else { vec![] });
+        let unused = provider("Relu", vec![whole.clone()], false);
+        let first = provider(
+            "Neg",
+            vec![whole.clone(), expensive_neg.clone(), neg.clone()],
+            false,
+        );
+        let mut second = provider("Relu", vec![whole.clone()], fail_compile);
+        if complete {
+            Arc::get_mut(&mut second).unwrap().host_retained_offers = Some(vec![relu.clone()]);
+        }
+        let owner: Arc<dyn ExecutionProvider> = if governed_owner {
+            let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                nxrt_memory_api::DeviceKey::HOST,
+                0,
+                1 << 20,
+                0,
+            )));
+            let pool = HostWorkspacePool::governed(&ProcessMemoryManager::new().unwrap(), governor)
+                .unwrap();
+            let memory = nxrt_ep_cpu::CpuMemoryResources::default()
+                .with_workspace_pool(pool)
+                .unwrap();
+            Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap())
+        } else {
+            unused.clone()
+        };
         let control = PlacementControl::new()
             .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
             .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(2));
-        let mut session = crate::InferenceSession::builder()
+        let result = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_providers(
-                crate::ExecutionProviderOrder::new(unused.clone())
+                crate::ExecutionProviderOrder::new(owner)
                     .then(first.clone())
                     .then(second.clone()),
             )
             .option("optimization", "none")
             .placement_cost_model(model.clone())
             .placement_control(control)
-            .build()
-            .unwrap();
+            .build();
+        if compiled && fail_compile {
+            let error = result
+                .err()
+                .expect("a failed selected Compile must not retry with leaf kernels");
+            assert!(
+                matches!(
+                    &error,
+                    SessionError::RegionBuild { provider, region, source: nxrt_ep_api::EpError::KernelFailed(message) }
+                        if provider == "accel_ep" && region.contains("ai.onnx::Relu@17")
+                            && message == "recorded model source path"
+                ),
+                "{error}"
+            );
+            assert_eq!(
+                first.compiled_host_claims.lock().unwrap().as_slice(),
+                std::slice::from_ref(&neg)
+            );
+            assert_eq!(
+                second.compiled_host_claims.lock().unwrap().as_slice(),
+                std::slice::from_ref(&relu)
+            );
+            continue;
+        }
+        let mut session = result.unwrap();
         let saved = session.placement_plan().unwrap();
         assert_eq!(saved.heterogeneous.is_compiled_host_cover(), compiled);
         assert_eq!(saved.heterogeneous.node_placement[&nodes[0]], EpId(1));
@@ -1641,11 +1724,21 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
                 std::slice::from_ref(&relu)
             );
             assert_eq!(
+                second
+                    .host_model_paths
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .len(),
+                3
+            );
+            assert_eq!(
                 saved.partitions[1].estimated_transfer_in_cost,
                 Some(PlacementCost::estimate(Duration::from_micros(19), 16))
             );
             assert_eq!(saved.total_estimated_time, Some(Duration::from_micros(199)));
-            assert!(saved.has_lower_bound_estimates);
+            assert!(!saved.has_lower_bound_estimates);
         } else {
             assert!(first.compiled_host_claims.lock().unwrap().is_empty());
             assert!(second.compiled_host_claims.lock().unwrap().is_empty());
@@ -1657,7 +1750,7 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
                     .lock()
                     .unwrap()
                     .len(),
-                usize::from(enabled),
+                usize::from(enabled && !governed_owner),
             );
         }
         let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();

@@ -1875,7 +1875,7 @@ impl HostRegionOffers {
             limits,
             control,
             preparation,
-            |_| true,
+            |_, _| true,
         )
     }
 
@@ -1891,7 +1891,7 @@ impl HostRegionOffers {
         limits: &OnnxLoadLimits,
         control: PlacementControl,
         preparation: crate::PreparationOptions,
-        query_provider: impl Fn(EpId) -> bool,
+        admits_members: impl Fn(EpId, &[NodeId]) -> bool,
     ) -> Result<Self> {
         validate_host_offer_path(model_path)?;
         let providers: Vec<_> = candidates
@@ -1917,7 +1917,7 @@ impl HostRegionOffers {
         let mut preferred = Vec::<Partition>::new();
         let mut occupied = HashSet::new();
         for (mut provider, candidate) in providers.into_iter().zip(&mut candidates) {
-            if !query_provider(provider.ep)
+            if !admits_members(provider.ep, &[])
                 || constraints.region_violation(provider.ep, &[]).is_some()
             {
                 continue;
@@ -1940,38 +1940,42 @@ impl HostRegionOffers {
                 &resolver,
                 model_path,
             )?;
-            if !provider.provider.requires_exclusive_graph_claim()
-                && occupied.len() < source.num_nodes()
-            {
-                if claims.iter().any(|claim| {
+            let retain_hints = !provider.provider.requires_exclusive_graph_claim()
+                && occupied.len() < source.num_nodes();
+            if retain_hints
+                && claims.iter().any(|claim| {
                     claim.node_ids.iter().any(|id| occupied.contains(id))
                         && claim.node_ids.iter().any(|id| !occupied.contains(id))
-                }) {
-                    let retained: Vec<_> =
-                        preferred.iter().map(|part| part.nodes.as_slice()).collect();
-                    let mut residual = SourceRegionClaim::query_with_retained_regions(
-                        provider.provider.as_ref(),
-                        &source,
-                        &resolver,
-                        model_path,
-                        &retained,
-                    )?;
-                    let key = |claim: &SourceRegionClaim| {
-                        let mut members = claim.node_ids.clone();
-                        members.sort_unstable_by_key(|id| id.0);
-                        (
-                            members,
-                            claim.input_values.clone(),
-                            claim.output_values.clone(),
-                        )
-                    };
-                    let mut issued: HashSet<_> = claims.iter().map(key).collect();
-                    residual.retain(|claim| {
-                        claim.node_ids.iter().all(|id| !occupied.contains(id))
-                            && issued.insert(key(claim))
-                    });
-                    claims.extend(residual);
-                }
+                })
+            {
+                let retained: Vec<_> = preferred.iter().map(|part| part.nodes.as_slice()).collect();
+                let mut residual = SourceRegionClaim::query_with_retained_regions(
+                    provider.provider.as_ref(),
+                    &source,
+                    &resolver,
+                    model_path,
+                    &retained,
+                )?;
+                let key = |claim: &SourceRegionClaim| {
+                    let mut members = claim.node_ids.clone();
+                    members.sort_unstable_by_key(|id| id.0);
+                    (
+                        members,
+                        claim.input_values.clone(),
+                        claim.output_values.clone(),
+                    )
+                };
+                let mut issued: HashSet<_> = claims.iter().map(key).collect();
+                residual.retain(|claim| {
+                    claim.node_ids.iter().all(|id| !occupied.contains(id))
+                        && issued.insert(key(claim))
+                });
+                claims.extend(residual);
+            }
+            // An incompatible offer can request residual discovery but can
+            // never be retained as a hint or need a lowered-work estimate.
+            claims.retain(|claim| admits_members(provider.ep, &claim.node_ids));
+            if retain_hints {
                 let hints = claims.iter().filter(|claim| {
                     if constraints.region_violation(provider.ep, &claim.node_ids).is_some() {
                         return false;

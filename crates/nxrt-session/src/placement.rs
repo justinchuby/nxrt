@@ -705,6 +705,10 @@ fn implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
             )
 }
 
+fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
+    provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
+}
+
 fn hardware_rejection(
     analysis: &NodeWorkloadAnalysis,
     profile: &EpHardwareProfile,
@@ -938,6 +942,7 @@ impl PlacementPlanner {
         limits: &OnnxLoadLimits,
         hard: &HardPlacementConstraints<'_>,
         effective_budgets: &HashMap<EpId, Option<u64>>,
+        providers: &[ProviderPlacement],
         context: DeclaredHostPlanning<'_>,
     ) -> Result<Option<PricedPinnedHostCover>> {
         let pin_targets: BTreeSet<_> = hard.pins.iter().map(|(_, ep)| *ep).collect();
@@ -946,6 +951,14 @@ impl PlacementPlanner {
         }
         if let Err(error) = self.validate_host_cover_control() {
             tracing::trace!(%error, "keeping legacy placement for unsupported Host cover controls");
+            return Ok(None);
+        }
+        // The builder excludes a custom fallback from this path. Without a
+        // configured CPU slot, execution uses the ordinary ungoverned CPU.
+        if crate::session_build::explicit_mixed_cpu_owner(providers).is_some_and(|owner| {
+            effective_budgets[&owner.ep].is_some()
+                || has_governed_host_resources(owner.provider.as_ref())
+        }) {
             return Ok(None);
         }
         let mut source = graph.clone();
@@ -971,6 +984,7 @@ impl PlacementPlanner {
             if effective_budgets[&ep].is_some()
                 || candidate.provider.requires_exclusive_graph_claim()
                 || !implicit_host_compiler(candidate.provider.as_ref())
+                || has_governed_host_resources(candidate.provider.as_ref())
             {
                 return Ok(None);
             }
@@ -992,7 +1006,7 @@ impl PlacementPlanner {
             limits,
             self.control.clone(),
             context.preparation,
-            |ep| owners.contains(&ep),
+            |ep, nodes| owners.contains(&ep) && constraints.region_violation(ep, nodes).is_none(),
         )
         .and_then(|offers| offers.search_with_constraints(self, &constraints, true, |_| Ok(true)));
         match result {
@@ -1195,6 +1209,7 @@ impl PlacementPlanner {
                 limits,
                 &hard,
                 &effective_budgets,
+                &provider_slots,
                 context,
             )? {
                 (Some(cover.plan), Some((cover.cost, cover.analyses)))
