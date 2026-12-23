@@ -424,7 +424,7 @@ impl SessionPlan {
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
         if let Some(routes) = &mut self.routes {
-            return routes.run_persistent(&mut self.native, inputs, bindings, lane);
+            return routes.run_projected(&mut self.native, inputs, bindings, lane, None);
         }
         let child = &mut self.native[0];
         Ok(match inputs {
@@ -459,7 +459,13 @@ impl SessionPlan {
             positions,
             require_retained,
         )?;
-        routes.run_with_kv_tails(&mut self.native, inputs, bindings, &tails)
+        routes.run_projected(
+            &mut self.native,
+            RegionInputs::ScopedHost(inputs),
+            bindings,
+            None,
+            Some(&tails),
+        )
     }
 
     pub(crate) fn try_capture_with_device_bindings(

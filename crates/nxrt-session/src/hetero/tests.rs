@@ -7776,6 +7776,94 @@ fn persistent_region_state_keeps_original_names_addresses_and_output_order() {
 }
 
 #[test]
+fn persistent_region_reservation_and_dispatch_reclaim_ports_after_failure() {
+    let [whole, mut mixed] = persistent_state_sessions();
+    let allocate = |session: &crate::InferenceSession, name: &str| {
+        session
+            .allocate_device_binding(name, None::<String>, DataType::Float32, vec![4], vec![4])
+            .unwrap()
+    };
+    let mut bindings = [
+        mixed
+            .allocate_device_output_binding("present", DataType::Float32, vec![4], vec![4])
+            .unwrap(),
+        allocate(&mixed, "past"),
+        allocate(&mixed, "x"),
+    ];
+    let tensor = |n| Tensor::from_f32(&[4], &[n; 4]).unwrap();
+    bindings[0].write_bytes(0, tensor(77.).as_bytes()).unwrap();
+    bindings[1].write_bytes(0, tensor(2.).as_bytes()).unwrap();
+    bindings[2].write_bytes(0, tensor(3.).as_bytes()).unwrap();
+    let capacity = |session: &crate::InferenceSession| {
+        let scratch = &session.exec.routing().unwrap().scratch_bound_ports;
+        assert!(scratch.is_empty());
+        scratch.capacity()
+    };
+    mixed
+        .prepare_with_device_bindings(&[], &mut bindings)
+        .unwrap()
+        .require_complete()
+        .unwrap();
+    let warm = capacity(&mixed);
+    assert!(warm >= bindings.len());
+    for (mut bad, expected) in [
+        (allocate(&mixed, "past"), "duplicate binding"),
+        (allocate(&whole, "x"), "allocation domain"),
+    ] {
+        std::mem::swap(&mut bad, &mut bindings[2]);
+        let error = mixed
+            .prepare_with_device_bindings(&[], &mut bindings)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(capacity(&mixed), warm);
+        let error = mixed
+            .run_with_device_bindings(&[], &mut bindings)
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(capacity(&mixed), warm);
+        std::mem::swap(&mut bad, &mut bindings[2]);
+    }
+    let missing = mixed
+        .prepare_with_device_bindings(&[], &mut bindings[..2])
+        .unwrap_err();
+    assert!(
+        missing
+            .to_string()
+            .contains("missing required graph input 'x'"),
+        "{missing}"
+    );
+    assert_eq!(bindings[0].read_bytes().unwrap(), tensor(77.).as_bytes());
+    for step in 0..4 {
+        bindings.rotate_left(1);
+        mixed
+            .prepare_with_device_bindings(&[], &mut bindings)
+            .unwrap()
+            .require_complete()
+            .unwrap();
+        let outputs = mixed.run_with_device_bindings(&[], &mut bindings).unwrap();
+        assert!(outputs[0].is_none() && outputs[2].is_none());
+        assert_eq!(capacity(&mixed), warm);
+        let present = bindings
+            .iter_mut()
+            .find(|b| b.output_name() == Some("present"))
+            .unwrap();
+        assert_eq!(
+            present.read_bytes().unwrap(),
+            tensor(5.).as_bytes(),
+            "step {step}"
+        );
+    }
+    let outputs = mixed
+        .run_with_device_bindings(&[("x", &tensor(4.)), ("past", &tensor(7.))], &mut [])
+        .unwrap();
+    assert_eq!(
+        outputs[0].as_ref().unwrap().as_bytes(),
+        tensor(11.).as_bytes()
+    );
+    assert_eq!(capacity(&mixed), warm);
+}
+
+#[test]
 fn persistent_region_rejects_ambiguous_ports_and_foreign_allocators_before_writing() {
     let [whole, mut mixed] = persistent_state_sessions();
     let allocate = |session: &crate::InferenceSession, input, output| {

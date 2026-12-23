@@ -104,8 +104,6 @@ fn unsupported(reason: String) -> SessionError {
 #[derive(Default)]
 pub(super) struct RegionBindings<'a> {
     pub(super) persistent: Vec<nxrt_executor::selected::RegionBinding<'a>>,
-    pub(super) inputs: HashSet<ValueId>,
-    pub(super) outputs: HashSet<ValueId>,
     pub(super) loans: Vec<DeviceIoBinding>,
     order: Vec<usize>,
 }
@@ -238,36 +236,25 @@ struct HostRoute<'a> {
     output: Option<&'a BoundaryPort>,
 }
 
-impl<'a> HostBindings<'a> {
-    fn register(
-        &mut self,
-        route: &HostRoute<'_>,
-        graph: &Graph,
-    ) -> Result<&mut RegionBindings<'a>> {
-        let group = self.regions.entry(route.region).or_default();
-        // Bound inputs are exclusive and never forwarded, so their IDs
-        // cannot collide with the terminal outputs checked at publication.
-        if let Some(port) = route.input {
-            let id = port.value;
-            if !self.bound.insert(id) {
+impl HostRoute<'_> {
+    fn claim(&self, bound: &mut HashSet<ValueId>, graph: &Graph) -> Result<()> {
+        // BoundaryPorts admits exclusive external inputs and terminal outputs.
+        // Neither can appear as another region's feed or in the opposite role.
+        for (role, port) in [("input", self.input), ("output", self.output)] {
+            if let Some(port) = port
+                && !bound.insert(port.value)
+            {
                 return Err(unsupported(format!(
-                    "duplicate binding for input '{}'",
-                    graph.value(id).name.as_deref().unwrap_or("<unnamed>")
+                    "duplicate binding for {role} '{}'",
+                    graph
+                        .value(port.value)
+                        .name
+                        .as_deref()
+                        .unwrap_or("<unnamed>")
                 )));
             }
-            group.inputs.insert(id);
         }
-        if let Some(port) = route.output {
-            let id = port.value;
-            if !self.bound.insert(id) {
-                return Err(unsupported(format!(
-                    "duplicate binding for output '{}'",
-                    graph.value(id).name.as_deref().unwrap_or("<unnamed>")
-                )));
-            }
-            group.outputs.insert(id);
-        }
-        Ok(group)
+        Ok(())
     }
 }
 
@@ -400,6 +387,20 @@ impl RegionRouting {
         Ok((route, child))
     }
 
+    fn with_host_bindings<'a, T>(
+        &mut self,
+        invoke: impl FnOnce(&mut Self, &mut HostBindings<'a>) -> Result<T>,
+    ) -> Result<T> {
+        let mut plan = HostBindings {
+            bound: std::mem::take(&mut self.scratch_bound_ports),
+            regions: Default::default(),
+        };
+        let result = invoke(self, &mut plan);
+        plan.bound.clear();
+        self.scratch_bound_ports = plan.bound;
+        result
+    }
+
     fn dispatch_host_bindings(
         &mut self,
         native: &mut [Executor],
@@ -422,96 +423,96 @@ impl RegionRouting {
         })
     }
 
-    pub(crate) fn run_persistent(
+    pub(crate) fn run_projected(
         &mut self,
         native: &mut [Executor],
         inputs: RegionInputs<'_>,
         bindings: &mut [DeviceIoBinding],
         lane: Option<&mut DeviceLane>,
+        tails: Option<&HashMap<ValueId, KvTail>>,
     ) -> Result<DeviceBindingOutputs> {
-        let mut plan = self.persistent_bindings(native, bindings, None)?;
-        self.dispatch_host_bindings(native, inputs, &mut plan, lane)
+        self.with_host_bindings(|routes, plan| {
+            for binding in bindings {
+                let tail = tails.and_then(|tails| {
+                    let port = routes
+                        .boundary_ports()
+                        .outputs
+                        .get(binding.output_name()?)?;
+                    tails.get(&port.value)
+                });
+                let (route, child) =
+                    routes.claim_persistent(native, binding, tail, &mut plan.bound)?;
+                let mut port = nxrt_executor::selected::RegionBinding::new(
+                    binding,
+                    route.input.map(|port| port.local.clone()),
+                    route.output.map(|port| port.local.clone()),
+                )?;
+                if let Some(tail) = tail {
+                    port.project_tail(child, tail)?;
+                }
+                plan.regions
+                    .entry(route.region)
+                    .or_default()
+                    .persistent
+                    .push(port);
+            }
+            routes.dispatch_host_bindings(native, inputs, plan, lane)
+        })
     }
 
-    pub(crate) fn run_with_kv_tails(
-        &mut self,
-        native: &mut [Executor],
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
-        bindings: &mut [DeviceIoBinding],
-        tails: &HashMap<ValueId, KvTail>,
-    ) -> Result<DeviceBindingOutputs> {
-        let mut plan = self.persistent_bindings(native, bindings, Some(tails))?;
-        self.dispatch_host_bindings(native, RegionInputs::ScopedHost(inputs), &mut plan, None)
-    }
-
-    fn persistent_bindings<'a>(
+    fn claim_persistent<'a>(
         &self,
-        native: &[Executor],
-        bindings: &'a mut [DeviceIoBinding],
-        tails: Option<&'a HashMap<ValueId, KvTail>>,
-    ) -> Result<HostBindings<'a>> {
-        let mut plan = HostBindings::default();
-        for binding in bindings {
-            binding.require_usable()?;
-            let input = binding.binds_input().then(|| binding.input_name());
-            let output = binding.output_name();
-            let tail = tails.and_then(|tails| {
-                let port = self.boundary_ports().outputs.get(output?)?;
-                tails.get(&port.value)
-            });
-            let (route, child) = self.persistent_route(
-                native,
-                input,
-                output,
-                binding.dtype,
-                tail.map_or(binding.physical_shape(), |tail| tail.history().as_slice()),
-            )?;
-            let name = output.or(input).unwrap_or_default();
-            if !Arc::ptr_eq(binding.allocator(), child.provider())
-                || binding.device() != child.device_id()
-            {
-                return Err(unsupported(format!(
-                    "port '{name}' belongs to a different provider allocation domain; allocate the binding on this session"
-                )));
-            }
-            if binding.logical_shape() != binding.physical_shape() {
-                return Err(unsupported(format!(
-                    "port '{name}' needs a full static binding, got logical {:?} and physical {:?}",
-                    binding.logical_shape(),
-                    binding.physical_shape()
-                )));
-            }
-            let required = nxrt_tensor::tensor::required_binding_bytes(
-                binding.dtype,
-                binding.physical_shape(),
-                name,
-            )?;
-            nxrt_tensor::tensor::validate_binding_capacity(
-                name,
-                binding.dtype,
-                binding.physical_shape(),
-                required,
-                binding.allocation_bytes(),
-            )?;
-            if child.provider().commits_on_demand()
-                && binding.committed_bytes() < binding.allocation_bytes()
-            {
-                return Err(unsupported(format!(
-                    "port '{name}' requires fully committed storage for a static Host region"
-                )));
-            }
-            let group = plan.register(&route, &self.program.graph)?;
-            let mut port = nxrt_executor::selected::RegionBinding::new(
-                binding,
-                route.input.map(|port| port.local.clone()),
-                route.output.map(|port| port.local.clone()),
-            )?;
-            if let Some(tail) = tail {
-                port.project_tail(child, tail)?;
-            }
-            group.persistent.push(port);
+        native: &'a [Executor],
+        binding: &DeviceIoBinding,
+        tail: Option<&KvTail>,
+        bound: &mut HashSet<ValueId>,
+    ) -> Result<(HostRoute<'_>, &'a Executor)> {
+        binding.require_usable()?;
+        let input = binding.binds_input().then(|| binding.input_name());
+        let output = binding.output_name();
+        let (route, child) = self.persistent_route(
+            native,
+            input,
+            output,
+            binding.dtype,
+            tail.map_or(binding.physical_shape(), |tail| tail.history().as_slice()),
+        )?;
+        let name = output.or(input).unwrap_or_default();
+        if !Arc::ptr_eq(binding.allocator(), child.provider())
+            || binding.device() != child.device_id()
+        {
+            return Err(unsupported(format!(
+                "port '{name}' belongs to a different provider allocation domain; allocate the binding on this session"
+            )));
         }
-        Ok(plan)
+        if binding.logical_shape() != binding.physical_shape() {
+            return Err(unsupported(format!(
+                "port '{name}' needs a full static binding, got logical {:?} and physical {:?}",
+                binding.logical_shape(),
+                binding.physical_shape()
+            )));
+        }
+        let required = nxrt_tensor::tensor::required_binding_bytes(
+            binding.dtype,
+            binding.physical_shape(),
+            name,
+        )?;
+        nxrt_tensor::tensor::validate_binding_capacity(
+            name,
+            binding.dtype,
+            binding.physical_shape(),
+            required,
+            binding.allocation_bytes(),
+        )?;
+        if child.provider().commits_on_demand()
+            && binding.committed_bytes() < binding.allocation_bytes()
+        {
+            return Err(unsupported(format!(
+                "port '{name}' requires fully committed storage for a static Host region"
+            )));
+        }
+        route.claim(bound, &self.program.graph)?;
+        Ok((route, child))
     }
 
     pub(crate) fn prepare_workspaces(
@@ -522,8 +523,14 @@ impl RegionRouting {
         lane: Option<&mut DeviceLane>,
     ) -> Result<crate::WorkspacePreparationReport> {
         use crate::WorkspacePreparationReport;
-        let plan = self.persistent_bindings(native, bindings, None)?;
-        self.bind_inputs(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))?;
+        // Reservation needs the exact admission checks, but no executor
+        // consumes a projected port or borrows an address during this pass.
+        self.with_host_bindings(|routes, plan| {
+            for binding in bindings {
+                routes.claim_persistent(native, binding, None, &mut plan.bound)?;
+            }
+            routes.bind_inputs(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))
+        })?;
         self.transfers.settle()?;
         let report = self.workspaces.prepare(native)?;
         let Some(first) = self.program.first_device else {
@@ -567,40 +574,42 @@ impl RegionRouting {
         external: &mut [ExternalTensorBinding<'_>],
         lane: Option<&mut DeviceLane>,
     ) -> Result<(DeviceBindingOutputs, Vec<DeviceBindingTransferStats>)> {
-        let mut plan = HostBindings::default();
-        for (index, binding) in external.iter_mut().enumerate() {
-            let (input, output) = binding.host_ports().ok_or_else(|| {
-                unsupported(format!(
-                    "'{}' requires an exclusive Host tensor for mixed execution",
-                    binding.name()
-                ))
-            })?;
-            let (route, child) = self.host_route(
-                native,
-                input,
-                Some(output),
-                binding.dtype(),
-                binding.shape(),
-            )?;
-            let group = plan.register(&route, &self.program.graph)?;
-            let regional = (
-                route.input.map(|port| port.local.to_string()),
-                route.output.expect("external output").local.to_string(),
-            );
-            // SAFETY: the mapped ports are exclusive to this region, and the
-            // caller keeps each allocation borrowed until all loans retire.
-            let loan = unsafe { binding.loan(child, Some(regional)) }?;
-            loan.require_usable()?;
-            group.loans.push(loan);
-            group.order.push(index);
-        }
-        let outputs = self.dispatch_host_bindings(native, inputs, &mut plan, lane)?;
-        let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
-        for group in plan.regions.values() {
-            for (&index, loan) in group.order.iter().zip(&group.loans) {
-                stats[index] = loan.transfer_stats();
+        self.with_host_bindings(|routes, plan| {
+            for (index, binding) in external.iter_mut().enumerate() {
+                let (input, output) = binding.host_ports().ok_or_else(|| {
+                    unsupported(format!(
+                        "'{}' requires an exclusive Host tensor for mixed execution",
+                        binding.name()
+                    ))
+                })?;
+                let (route, child) = routes.host_route(
+                    native,
+                    input,
+                    Some(output),
+                    binding.dtype(),
+                    binding.shape(),
+                )?;
+                route.claim(&mut plan.bound, &routes.program.graph)?;
+                let group = plan.regions.entry(route.region).or_default();
+                let regional = (
+                    route.input.map(|port| port.local.to_string()),
+                    route.output.expect("external output").local.to_string(),
+                );
+                // SAFETY: the mapped ports are exclusive to this region, and the
+                // caller keeps each allocation borrowed until all loans retire.
+                let loan = unsafe { binding.loan(child, Some(regional)) }?;
+                loan.require_usable()?;
+                group.loans.push(loan);
+                group.order.push(index);
             }
-        }
-        Ok((outputs, stats))
+            let outputs = routes.dispatch_host_bindings(native, inputs, plan, lane)?;
+            let mut stats = vec![DeviceBindingTransferStats::default(); external.len()];
+            for group in plan.regions.values() {
+                for (&index, loan) in group.order.iter().zip(&group.loans) {
+                    stats[index] = loan.transfer_stats();
+                }
+            }
+            Ok((outputs, stats))
+        })
     }
 }
