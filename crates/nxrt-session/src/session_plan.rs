@@ -270,13 +270,27 @@ impl SessionPlan {
         Ok(())
     }
 
-    pub(crate) fn warmup(&mut self) -> Result<()> {
+    pub(crate) fn warmup(&mut self, verify: Option<&mut Self>) -> Result<()> {
         self.ensure_original_host_arena()?;
+        let mut sibling = None;
+        if let Some(routes) = &mut self.routes {
+            routes.finish_graph_boundary(&mut self.native)?;
+            if let Some(verify) = verify {
+                verify.ensure_original_host_arena()?;
+                let (other, regions) = verify.routed_mut().ok_or_else(|| {
+                    SessionError::Internal(
+                        "a routed session requires a routed verification context".into(),
+                    )
+                })?;
+                other.finish_graph_boundary(regions)?;
+                sibling = Some(other);
+            }
+        }
         for region in self.native_regions_mut() {
             region.warmup()?;
         }
-        if let Some(execution) = &mut self.routes {
-            execution.warmup_boundaries()?;
+        if let Some(routes) = &mut self.routes {
+            routes.warmup_boundaries(sibling)?;
         }
         Ok(())
     }

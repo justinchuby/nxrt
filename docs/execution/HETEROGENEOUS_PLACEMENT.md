@@ -523,10 +523,15 @@ storage. An unavailable optional grant also leaves the ordinary path intact.
 
 A fresh shared allocation holds a step workspace grant through its last
 reader. Explicit session warmup can instead retain a fixed allocation and
-one session workspace grant per eligible value. Repeated warmup preserves
-those owners. A new writer requires exclusive access, and a failed run never
-publishes the private bytes. A shared Host address alone does not guarantee
-direct GPU binding. The backend can still stage an incompatible layout.
+one session workspace grant per eligible value and execution context.
+The program negotiates allocator and geometry once. Decode and verification
+keep independent leases whether verification is enabled before or after
+warmup. A later warmup retries missing grants and preserves retained addresses.
+An allocation error unwinds both sets of new leases. An optional budget
+refusal leaves only that port without a lease. A new writer requires
+exclusive access. A failed run never publishes the private bytes. A shared
+Host address alone does not guarantee direct GPU binding. The backend can
+still stage an incompatible layout.
 
 When neither side offers a shared allocator, a producer can declare a
 managed Host input granule. Explicit warmup can retain private edges covering
@@ -535,8 +540,7 @@ certify stable backing for that exact allocation. The consumer receives the
 original owner with its scoped loan and can revalidate cached imports.
 Retaining the owner grants lifetime only. A failed completion revokes reuse
 before another producer write. Ordinary runs without warmup and partial
-granules keep invocation-local bindings. If admission fails during warmup,
-new owners unwind together and previously prepared slots remain intact.
+granules keep invocation-local bindings.
 
 Each invocation stores values by source value and owning EP. The plan
 records the last consumer of each realization independently. When a region

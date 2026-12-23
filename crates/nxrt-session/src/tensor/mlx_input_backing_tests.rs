@@ -1601,6 +1601,7 @@ fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
 fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
     let MixedFixture {
         mut session,
         shape,
@@ -1621,12 +1622,18 @@ fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
     let mut binding = session
         .allocate_device_output_binding("y", DataType::Float32, shape.to_vec(), shape.to_vec())
         .unwrap();
-    for (verify, byte, expected) in [
+    for (step, (verify, byte, expected)) in [
         (false, 0x38, -1.),
         (true, 0x40, -4.),
         (false, 0x44, -9.),
         (true, 0x38, -1.),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if step == 2 {
+            session.warmup(&[]).unwrap();
+        }
         let x = Tensor::from_raw(
             DataType::Float8E4M3FN,
             shape.to_vec(),
@@ -1654,6 +1661,23 @@ fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
     memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let modes = events
+        .iter()
+        .filter(|e| e["cat"] == "ep.input_wrap" && e["args"]["input"] == 0)
+        .map(|e| e["args"]["mode"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(modes, ["created", "created", "reused", "reused"]);
+    // The counters are cumulative and may be emitted by multiple
+    // partition destructors. Check the completed run without summing.
+    let summary = events
+        .iter()
+        .rev()
+        .find(|e| e["name"] == "mlx.session_summary")
+        .unwrap();
+    assert_eq!(summary["args"]["managed_copied_bytes"], 0);
+    assert_eq!(summary["args"]["full_copyout_bytes"], 4 * shape[0] * 4);
 }
 
 #[test]

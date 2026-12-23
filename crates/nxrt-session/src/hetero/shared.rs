@@ -101,7 +101,6 @@ struct Slot {
     dtype: DataType,
     shape: Vec<usize>,
     bytes: usize,
-    prepared: Option<Arc<SharedBacking>>,
 }
 
 impl Slot {
@@ -189,20 +188,31 @@ pub(super) fn private_edges(
     peers
 }
 
-/// Stable iteration gives optional capacity to the same ports across builds.
+/// Immutable allocator negotiation and geometry, ordered by source value.
+/// A second context uses this exact contract without probing providers again.
 #[derive(Default)]
-pub(super) struct SharedBoundaries(BTreeMap<ValueId, Slot>);
+pub(super) struct SharedBoundaryPlan(Box<[(ValueId, Slot)]>);
 
-impl SharedBoundaries {
+/// Empty until explicit warmup. Each context owns its own aligned storage.
+#[derive(Default)]
+pub(super) struct BoundaryLeases(Box<[Option<Arc<SharedBacking>>]>);
+
+impl BoundaryLeases {
+    pub(super) fn warmed(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
+
+impl SharedBoundaryPlan {
     pub(super) fn plan(
         graph: &Graph,
         plan: &HeterogeneousPlan,
         providers: &HashMap<EpId, Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
-        let mut slots = Self::default();
         if plan.shared_host_boundaries.is_empty() {
-            return Ok(slots);
+            return Ok(Self::default());
         }
+        let mut slots = Vec::new();
         let mut allocators = HashMap::new();
         for (value, (from, to)) in private_edges(graph, plan) {
             // Managed backing belongs to the producer, so direction matters.
@@ -223,55 +233,67 @@ impl SharedBoundaries {
                 && bytes <= isize::MAX as usize
                 && allocator.supports(dtype, bytes)
             {
-                slots.0.insert(
+                slots.push((
                     value,
                     Slot {
                         allocator: allocator.clone(),
                         dtype,
                         shape,
                         bytes,
-                        prepared: None,
                     },
-                );
+                ));
             }
         }
-        Ok(slots)
+        Ok(Self(slots.into_boxed_slice()))
     }
 
-    /// Prepare only fixed, private ports. Install new leases together so a
-    /// failed allocation leaves all previously prepared bindings intact.
-    pub(super) fn warmup(&mut self) -> Result<()> {
+    /// Stage both sets before installing either. Optional refusals leave a
+    /// hole for ordinary allocation and a later retry. Existing addresses
+    /// (including those with a failed completion) are never replaced.
+    pub(super) fn warmup(
+        &self,
+        primary: &mut BoundaryLeases,
+        verify: Option<&mut BoundaryLeases>,
+    ) -> Result<()> {
         let mut pending = Vec::new();
-        for slot in self.0.values_mut() {
-            if slot.prepared.is_none()
-                && let Some(backing) = slot.acquire(ResourceClass::SessionWorkspace)?
-            {
-                pending.push((slot, backing));
+        for leases in std::iter::once(primary).chain(verify) {
+            if leases.0.len() == self.0.len() && leases.0.iter().all(Option::is_some) {
+                continue;
             }
+            let mut next = Vec::with_capacity(self.0.len());
+            for (index, (_, slot)) in self.0.iter().enumerate() {
+                next.push(match leases.0.get(index) {
+                    Some(Some(backing)) => Some(backing.clone()),
+                    _ => slot.acquire(ResourceClass::SessionWorkspace)?,
+                });
+            }
+            pending.push((leases, next.into_boxed_slice()));
         }
-        for (slot, backing) in pending {
-            slot.prepared = Some(backing);
+        for (leases, next) in pending {
+            leases.0 = next;
         }
         Ok(())
     }
 
     pub(super) fn resident(
-        &mut self,
+        &self,
+        leases: &mut BoundaryLeases,
         value: ValueId,
         dtype: DataType,
         shape: Vec<usize>,
         owner: Arc<dyn ExecutionProvider>,
     ) -> Result<ResidentValue> {
-        let Some(slot) = self.0.get_mut(&value) else {
+        let Ok(index) = self.0.binary_search_by_key(&value, |(id, _)| *id) else {
             return ResidentValue::allocate(dtype, shape, owner);
         };
+        let slot = &self.0[index].1;
         if slot.dtype != dtype || slot.shape != shape {
             return Err(SessionError::Internal(format!(
                 "shared boundary #{} expected {:?} {:?}, received {dtype:?} {shape:?}; rebuild the region plan",
                 value.0, slot.dtype, slot.shape
             )));
         }
-        let backing = if let Some(prepared) = &mut slot.prepared {
+        let backing = if let Some(Some(prepared)) = leases.0.get_mut(index) {
             if Arc::get_mut(prepared).is_none() {
                 return Err(SessionError::Internal(format!(
                     "shared boundary #{} still has an active binding; wait for the prior run to finish",
@@ -386,35 +408,38 @@ mod tests {
             dtype,
             shape: vec![page / 4],
             bytes: page,
-            prepared: None,
         };
         let a = ValueId(1);
-        let b = ValueId(2);
-        let mut first = SharedBoundaries(BTreeMap::from([(a, slot())]));
-        let mut second = SharedBoundaries(BTreeMap::from([(a, slot()), (b, slot())]));
-        let identity = |slots: &SharedBoundaries| {
-            slots.0[&a]
-                .prepared
+        let plan = SharedBoundaryPlan(Box::new([(a, slot())]));
+        let mut first = BoundaryLeases::default();
+        let mut second = BoundaryLeases::default();
+        let mut third = BoundaryLeases::default();
+        let identity = |leases: &BoundaryLeases| {
+            leases.0[0]
                 .as_ref()
                 .unwrap()
                 .registered_input()
                 .unwrap()
                 .identity()
         };
-        first.warmup().unwrap();
+        plan.warmup(&mut first, None).unwrap();
         let original = identity(&first);
-        assert!(second.warmup().is_err());
-        assert!(second.0.values().all(|s| s.prepared.is_none()));
+        // With one page free, a paired warmup must unwind the first
+        // acquisition when it cannot satisfy the second.
+        assert!(plan.warmup(&mut second, Some(&mut third)).is_err());
+        assert!(!second.warmed() && !third.warmed());
         memory.trim_idle(u64::MAX).unwrap();
         assert_eq!(manager.process_used(Tier::Host), page as u64);
-        second.0.remove(&b);
-        second.warmup().unwrap();
-        assert_ne!(identity(&second), original);
+        plan.warmup(&mut first, Some(&mut second)).unwrap();
+        let sibling = identity(&second);
+        assert_ne!(sibling, original);
         assert_eq!(manager.process_used(Tier::Host), (2 * page) as u64);
-        drop(second);
-        first.warmup().unwrap();
+        assert!(plan.warmup(&mut first, Some(&mut third)).is_err());
+        assert!(!third.warmed());
+        plan.warmup(&mut first, Some(&mut second)).unwrap();
         assert_eq!(identity(&first), original);
-        drop(first);
+        assert_eq!(identity(&second), sibling);
+        drop((first, second));
         memory.trim_idle(u64::MAX).unwrap();
         assert_eq!(manager.process_used(Tier::Host), 0);
     }
@@ -438,6 +463,9 @@ mod tests {
             .unwrap()
             .funding(DeviceKey::HOST)
             .unwrap();
+        let pressure = funding
+            .reserve(ResourceClass::SessionWorkspace, (1 << 20) - 64)
+            .unwrap();
         let storage = Arc::new(Storage::default());
         let value = ValueId(0);
         let dtype = DataType::Float32;
@@ -449,29 +477,51 @@ mod tests {
             dtype,
             shape: vec![16],
             bytes: 64,
-            prepared: None,
         };
-        let mut slots = SharedBoundaries(BTreeMap::from([(value, slot)]));
-        slots.warmup().unwrap();
-        let first = slots
-            .resident(value, dtype, vec![16], owner.clone())
+        let plan = SharedBoundaryPlan(Box::new([(value, slot)]));
+        let mut slots = BoundaryLeases::default();
+        let mut verify = BoundaryLeases::default();
+        // The optional external allocator can fund only the primary.
+        plan.warmup(&mut slots, Some(&mut verify)).unwrap();
+        assert!(verify.0[0].is_none());
+        assert_eq!(storage.0.load(Ordering::Relaxed), 1);
+        drop(pressure);
+        let first = plan
+            .resident(&mut slots, value, dtype, vec![16], owner.clone())
             .unwrap();
         let address = first.buffer().as_ptr();
         assert!(first.buffer().is_borrowed());
         assert!(
-            slots
-                .resident(value, dtype, vec![16], owner.clone())
+            plan.resident(&mut slots, value, dtype, vec![16], owner.clone())
                 .is_err()
         );
+        // Before a warmup retry the unfunded port can still borrow a
+        // step allocation. It must never adopt the primary address.
+        let transient = plan
+            .resident(&mut verify, value, dtype, vec![16], owner.clone())
+            .unwrap();
+        assert_ne!(transient.buffer().as_ptr(), address);
+        assert!(verify.0[0].is_none());
+        transient.release().unwrap();
         first.release().unwrap();
-        slots.warmup().unwrap();
+        plan.warmup(&mut slots, Some(&mut verify)).unwrap();
+        let other = plan
+            .resident(&mut verify, value, dtype, vec![16], owner.clone())
+            .unwrap();
+        assert_ne!(other.buffer().as_ptr(), address);
+        other.release().unwrap();
+        plan.warmup(&mut slots, Some(&mut verify)).unwrap();
         assert!(
-            slots
-                .resident(value, dtype, vec![17], owner.clone())
+            plan.resident(&mut slots, value, dtype, vec![17], owner.clone())
                 .is_err()
         );
-        let second = slots.resident(value, dtype, vec![16], owner).unwrap();
+        let second = plan
+            .resident(&mut slots, value, dtype, vec![16], owner)
+            .unwrap();
         assert_eq!(second.buffer().as_ptr(), address);
-        assert_eq!(storage.0.load(Ordering::Relaxed), 1);
+        assert_eq!(storage.0.load(Ordering::Relaxed), 3);
+        second.release().unwrap();
+        drop((slots, verify));
+        assert_eq!(manager.process_used(nxrt_memory_api::Tier::Host), 0);
     }
 }

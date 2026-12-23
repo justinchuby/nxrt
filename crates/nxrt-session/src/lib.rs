@@ -4088,9 +4088,11 @@ impl InferenceSession {
     /// cache, so this repopulates it for the plan; `shapes` are validated to
     /// name real inputs. Mixed Host plans also prepare eligible private
     /// boundaries for reuse within the session's admitted Host budget.
+    /// A routed verification context gets its own backing, including when
+    /// verification is enabled after this call.
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
         validate_warmup_shapes(&self.inputs, shapes)?;
-        self.exec.warmup()
+        self.exec.warmup(self.verify_exec.as_deref_mut())
     }
 
     /// The EPContext dump configuration parsed from the `ep.context_*` session
