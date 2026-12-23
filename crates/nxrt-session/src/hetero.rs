@@ -4516,6 +4516,7 @@ impl HeterogeneousExecutor {
 
     fn upload_device_inputs(
         &self,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
         extents: &HashMap<nxrt_ir::SymbolId, usize>,
         index: usize,
         inputs: RegionInputs<'_>,
@@ -4538,7 +4539,7 @@ impl HeterogeneousExecutor {
             let mut port = workspace
                 .as_deref_mut()
                 .and_then(|w| w.take_port(bytes.len()));
-            let tensor = resolved.upload_input(slot, bytes, &mut port)?;
+            let tensor = resolved.upload_input(stream, slot, bytes, &mut port)?;
             residents.insert(
                 (input.value, part.partition.ep),
                 RegionValue::Opaque(tensor),
@@ -4618,6 +4619,7 @@ impl HeterogeneousExecutor {
         }
         let mut workspace = lane.workspace.as_deref_mut();
         let (resolved, transfers) = self.upload_device_inputs(
+            stream,
             run.extents,
             index,
             run.inputs,
@@ -4879,8 +4881,14 @@ impl HeterogeneousExecutor {
                     return Ok(0);
                 }
                 let mut private = RegionValues::new();
-                let (_, transfers) =
-                    self.upload_device_inputs(run.extents, first, run.inputs, &mut private, None)?;
+                let (_, transfers) = self.upload_device_inputs(
+                    stream,
+                    run.extents,
+                    first,
+                    run.inputs,
+                    &mut private,
+                    None,
+                )?;
                 self.last_transfer_count += transfers;
                 // Like an eager certified submission, every call is prepared
                 // with an empty scratch loan on this exact stream.

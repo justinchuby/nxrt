@@ -272,14 +272,16 @@ at the same address only after outside owners and prepared readers release
 them. A refill updates every in-sequence reader of that input and invalidates
 the prior outputs. A forwarded input is not refillable.
 
-The first fixed input refill prepares one transfer object and a private Host
-staging allocation for that sequence. Synchronous completion allows later
-ports to reuse the same storage. Capacity and alignment grow to the largest
-requirements seen so far. Only the current port's bytes are visible to the
-transfer. A failed copy quarantines the workspace along with the bindings.
-This avoids repeated staging allocations after warmup while retaining up to
-the largest refilled input until sequence teardown. Snapshot readbacks still
-return independent owned storage.
+A resolved input upload and a fixed sequence refill share the issuing
+stream's private Host staging and transfer object. The stream must belong
+to the exact compiled runtime. These copies complete synchronously, so
+subsequent ports can reuse the same allocation. Capacity and alignment
+grow to the largest requirements observed on that stream. Only the current
+port's initialized bytes are visible to the transfer. A failed copy
+quarantines the workspace with the bindings. The last stream or sequence
+owner releases idle storage. The stream also retains a separately checked
+transfer for readbacks. Cross-runtime handoff uses the source stream's
+readback and the target stream's upload. Output snapshots remain independent.
 
 An application can explicitly `capture()` a warmed fixed sequence if the
 pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled
@@ -502,7 +504,17 @@ scratch slots; each slot has a checked logical extent within its reserved
 capacity. Two disjoint private KV banks carry the last completed state and
 receive the next result. The provider can update and reuse the HIP Graph
 executable across steps within
-the declared extents. It exposes no Device buffer handles; Host results and
+the declared extents.
+
+Retained replay can enqueue multiple uploads before the fence. Each
+nonempty Host input has separate staging that grows on demand within that
+port's admitted capacity. The next step refills the entire logical range
+before validation and upload. Signed index checks and append position
+checks inspect the exact staging sent to the plugin. Empty inputs skip
+upload and release stale staging. Recurrent zero seeds are temporary.
+Unproven completion quarantines every outstanding source with the plan.
+
+Replay exposes no Device buffer handles. Host results and
 new KV state are published only after completion and readback succeed. An
 unconfirmed submission quarantines its graph and backing instead of reusing
 them. Neither retained nor invocation-local execution captures the whole model,

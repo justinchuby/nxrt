@@ -261,7 +261,7 @@ impl AppendSpan {
         }
         let start = i64::try_from(self.start).map_err(|_| geometry_error())?;
         let end = i64::try_from(self.end).map_err(|_| geometry_error())?;
-        // SAFETY: stage_input filled this owned Host allocation. This is the
+        // SAFETY: staging owns the initialized logical prefix. This is the
         // same allocation the invocation uploads, not the caller's slice.
         let bytes = unsafe { std::slice::from_raw_parts(storage.ptr(), storage.len()) };
         for (row, (raw, expected)) in bytes.chunks_exact(8).zip(start..end).enumerate() {
@@ -528,6 +528,9 @@ struct ReplayBank {
 struct ReplayOwner {
     banks: Vec<ReplayBank>,
     inputs: Vec<Option<Rc<DeviceBuffer>>>,
+    // Stream uploads may overlap until the fence. Each compiled port owns
+    // its own staging, including the exact bytes checked by the index seals.
+    uploads: Box<[Option<HostOrtValue>]>,
     transfer: Transfer,
     stream: Option<InvocationStream>,
     generation: u64,
@@ -1678,6 +1681,7 @@ fn prepare_layout(
         shared: shared.clone(),
         owner: Some(ReplayOwner {
             banks,
+            uploads: std::iter::repeat_with(|| None).take(inputs.len()).collect(),
             inputs,
             transfer,
             stream: Some(stream),
@@ -1856,34 +1860,35 @@ impl PreparedDeviceReplay {
             )
         };
         let mut live = HashSet::new();
-        let mut uploads = Vec::new();
         let mut bound = Vec::with_capacity(partition.inputs.len());
+        // Large zero seeds are one-shot. Keep them local so even rejection
+        // before submission retires them without growing the warm workspace.
+        let mut seeds = Vec::new();
         for (index, spec) in partition.inputs.iter().enumerate() {
             let (buffer, writable) = if let Some(output) = self.layout.carry[index] {
                 let seed = self.layout.replace.is_some() && predecessor.is_none() && spec.len != 0;
                 if seed {
-                    uploads.push((
+                    seeds.push((
                         index,
                         spec.value(HostOrtValueStorage::Staging(HostStaging::new(spec)?))?,
                     ));
                 }
                 (&owner.banks[source].outputs[output], seed)
             } else {
+                let upload = &mut owner.uploads[index];
                 if let Some(bytes) = inputs[index].filter(|bytes| !bytes.is_empty()) {
-                    let SubmissionInput::Staged(Some(staged)) = stage_input(spec, bytes)? else {
-                        unreachable!("staging always returns owned bytes")
-                    };
+                    let idle = upload.take().map(HostStaging::reclaim);
+                    let staged = upload.insert(staged_value(spec, bytes, idle)?);
                     if let Some(seal) = index_seals
                         .iter()
                         .flatten()
                         .find(|seal| seal.spec.input == index)
                     {
-                        seal_host_indices(&staged, spec, seal.resolved.rows)?;
+                        seal_host_indices(staged, spec, seal.resolved.rows)?;
                     }
                     if let Some(span) = append.filter(|_| positions == Some(index)) {
-                        span.seal(&staged)?;
+                        span.seal(staged)?;
                     }
-                    uploads.push((index, staged));
                 } else if index_seals
                     .iter()
                     .flatten()
@@ -1892,6 +1897,9 @@ impl PreparedDeviceReplay {
                     return Err(kernel_error(format!(
                         "retained index input {index} requires a nonempty signed Host payload on each submission"
                     )));
+                } else {
+                    // Empty logical inputs cannot inherit a prior upload.
+                    *upload = None;
                 }
                 (
                     owner.inputs[index].as_ref().expect("uncarried allocation"),
@@ -1967,21 +1975,30 @@ impl PreparedDeviceReplay {
         let stream = owner.stream.take().expect("retained stream");
         owner.generation = generation;
         let upload = (|| -> Result<()> {
-            for (index, source) in &uploads {
+            // Merge transient and reusable sources in compiled input order.
+            let mut seeds = seeds.iter().peekable();
+            for (index, source) in owner.uploads.iter().enumerate() {
+                let source = match source {
+                    Some(view) => view,
+                    None => match seeds.next_if(|(slot, _)| *slot == index) {
+                        Some((_, seed)) => seed,
+                        None => continue,
+                    },
+                };
                 owner.transfer.copy_with_stream(
                     shared.index,
                     "retained Host upload",
                     source,
-                    context.device_inputs_mut()[*index]
+                    context.device_inputs_mut()[index]
                         .as_mut()
                         .expect("bound input"),
                     Some(&stream),
                 )?;
-                if self.layout.replace.is_some() && self.layout.carry[*index].is_some() {
+                if self.layout.replace.is_some() && self.layout.carry[index].is_some() {
                     let Some(HostOrtValue {
                         storage: HostOrtValueStorage::Replay { writable, .. },
                         ..
-                    }) = &mut context.device_inputs_mut()[*index]
+                    }) = &mut context.device_inputs_mut()[index]
                     else {
                         return Err(kernel_error(
                             "recurrent seed lost its exact owned input; recreate the plan",
@@ -2044,7 +2061,7 @@ impl PreparedDeviceReplay {
             }
             return Err(quarantine_submission(
                 &mut transaction,
-                (self.owner.take(), context, uploads, readbacks),
+                (self.owner.take(), context, seeds, readbacks),
                 failure.error,
             ));
         }
