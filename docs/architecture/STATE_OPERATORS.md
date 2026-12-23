@@ -856,6 +856,39 @@ only Rust row callback reads and is zero on this path. Use provider
 diagnostics for input packing. Neither counter measures GPU bandwidth.
 See [validation](../validation/state-kv/README.md#tentative-row-dispatch).
 
+#### Reusing bindings across batches
+
+When the executor accepts persistent I/O and synchronous ranged writes,
+the same reader can keep its page pool at stable addresses. Use
+`store.compile_bound_rows(layout, region, builder, binding_byte_limit, try_capture)`.
+The limit covers the six binding payloads. Host scratch and executor
+workspace have separate allocators. Select ordinary `compile_rows` for an
+executor that cannot provide these bindings.
+
+```text
+private forks → one placement for the batch
+                  ├─ changed K/V slots via one page-component scratch buffer
+                  └─ changed spans of the local INT32 table
+                                   ↓
+            each Q + mask → same read graph → completed Host context
+                                   ↓
+                         return pending steps
+```
+
+A matching allocation generation and live row count allow reuse. On first
+use, initialize every slot and the full block table. Later, clear only the
+stale suffix when replacing a longer page. Losing a page or table write
+invalidates the whole projection. Retrying then refreshes all slots even
+if an address or page number was recycled.
+
+Optional recording follows one successful eager read. A pre-submit decline
+allows eager execution. A replay that retires its graph already produced
+the current context. A failed execution or download discards every private
+fork and requires rebuilding the reader. The caller retains the original
+committed versions. Inspect `binding_transfers()`, `capture_decline()` and
+`captured_segments()` separately. A provider may still gather dense KV
+internally. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
+
 ### Independent paged chunks
 
 The scheduler may reorder requests and choose different proposal counts.

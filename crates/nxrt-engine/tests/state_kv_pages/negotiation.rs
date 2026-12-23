@@ -25,6 +25,7 @@ struct Mock {
     inner: CpuExecutionProvider,
     fault: Fault,
     pause: Option<Pause>,
+    fail_upload: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl ExecutionProvider for Mock {
@@ -89,6 +90,19 @@ impl ExecutionProvider for Mock {
     ) -> EpResult<Fence> {
         self.inner.copy_async(src, dst, size)
     }
+    fn copy_from_host_at(&self, src: &[u8], dst: &mut DeviceBuffer, offset: usize) -> EpResult<()> {
+        self.inner.copy_from_host_at(src, dst, offset)?;
+        if self
+            .fail_upload
+            .as_ref()
+            .is_some_and(|armed| armed.swap(false, std::sync::atomic::Ordering::Relaxed))
+        {
+            return Err(EpError::KernelFailed(
+                "injected failure after ranged upload".into(),
+            ));
+        }
+        Ok(())
+    }
     fn sync(&self) -> EpResult<()> {
         self.inner.sync()
     }
@@ -152,6 +166,7 @@ fn one_masked_reader_requires_whole_region_support() -> anyhow::Result<()> {
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Compile,
+        fail_upload: None,
         pause: None,
     };
     let cpu = CpuExecutionProvider::new()?;
@@ -175,6 +190,7 @@ fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() ->
     let mut ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
+        fail_upload: None,
         pause: None,
     };
     let declined = StateProgram::select(proof(), &[&ep])?;
@@ -254,6 +270,7 @@ fn query_sized_context_is_rejected_after_private_append() -> anyhow::Result<()> 
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::QueryWidth,
+        fail_upload: None,
         pause: None,
     };
     let proof = KvRowRegion::probe(&g, None)
@@ -333,6 +350,7 @@ fn opaque_program_rejects_equal_foreign_ids_and_never_publishes_itself() -> anyh
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::Decline,
+        fail_upload: None,
         pause: None,
     };
     let select = || {
@@ -404,6 +422,7 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::AfterAppend,
+        fail_upload: None,
         pause: Some(Pause {
             started,
             released: Arc::new(std::sync::Mutex::new(released)),
@@ -520,6 +539,7 @@ pub(super) fn fail_after_append(
     let ep = Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::AfterAppend,
+        fail_upload: None,
         pause: None,
     };
     let proof = KvRowRegion::probe(graph, None)
@@ -549,6 +569,18 @@ pub(super) fn fail_second_tensor_read() -> anyhow::Result<Arc<dyn ExecutionProvi
     Ok(Arc::new(Mock {
         inner: CpuExecutionProvider::new()?,
         fault: Fault::SecondTensorRead,
+        fail_upload: None,
+        pause: None,
+    }))
+}
+
+pub(super) fn fail_upload_after_copy(
+    armed: Arc<std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<Arc<dyn ExecutionProvider>> {
+    Ok(Arc::new(Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Decline,
+        fail_upload: Some(armed),
         pause: None,
     }))
 }
