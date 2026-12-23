@@ -492,7 +492,9 @@ pub fn decoder_abi(workflow: &WorkflowSpec, component: &str) -> Option<DecoderAb
             Some(DecoderStateGroup {
                 name: (*name).to_string(),
                 kind: group.kind,
-                properties: group.properties.clone(),
+                retention: group.retention,
+                compression: group.compression,
+                extension: group.extension.clone(),
                 sequence_axis: group.sequence_axis,
                 layout: group.layout.clone(),
                 aliasing: group.aliasing,

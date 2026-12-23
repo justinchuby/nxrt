@@ -68,6 +68,18 @@ update:
     assert!(round_trip.contains("kind: recurrent"));
     assert!(round_trip.contains("kind: replace"));
     assert!(!round_trip.contains("sequence_axis"));
+    assert!(!round_trip.contains("properties"));
+    assert!(!round_trip.contains("compression"));
+    assert!(!round_trip.contains("retention"));
+    assert!(!round_trip.contains("extension"));
+
+    // No parallel algorithm declaration, including one with a plausible name.
+    let legacy = format!("{yaml}properties: {{ kind: gru }}\n");
+    let err = serde_yaml::from_str::<StateGroupContract>(&legacy).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown field `properties`"),
+        "{err}"
+    );
 }
 
 #[test]

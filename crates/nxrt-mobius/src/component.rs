@@ -426,7 +426,9 @@ impl ComponentArtifact {
                     ))
                 })?;
             if published.kind != authored.kind
-                || published.properties != authored.properties
+                || published.retention != authored.retention
+                || published.compression != authored.compression
+                || published.extension != authored.extension
                 || published.quantization != authored.quantization
                 || published.aliasing != authored.aliasing
                 || published.sequence_axis != authored.sequence_axis
@@ -434,7 +436,7 @@ impl ComponentArtifact {
                 || published.update != authored.update
             {
                 return Err(invalid(format_args!(
-                    "{name:?} state group {:?} disagrees with workflow kind, properties, quantization, layout, axis, aliasing or update",
+                    "{name:?} state group {:?} disagrees with workflow kind, retention, compression, extension, quantization, layout, axis, aliasing or update",
                     authored.name
                 )));
             }
@@ -483,10 +485,23 @@ impl ComponentArtifact {
                         port.input
                     )));
                 }
-                let initializer = workflow
-                    .state
-                    .get(cell)
-                    .and_then(|state| workflow.inputs.get(&state.initializer));
+                let state = workflow.state.get(cell).ok_or_else(|| {
+                    invalid(format_args!(
+                        "{name:?} state input {:?} has no workflow cell {cell:?}",
+                        port.input
+                    ))
+                })?;
+                // Bind the actual feedback tuple even for operators the runtime
+                // has never seen. An invariant port cannot become growable.
+                if port.recurrence == ShapeRecurrence::Invariant
+                    && (state.recurrence != port.recurrence || state.contract != port.contract)
+                {
+                    return Err(invalid(format_args!(
+                        "{name:?} state cell {cell:?} must preserve invariant input {:?} with tensor contract {:?}, got {:?} and {:?}",
+                        port.input, port.contract, state.contract, state.recurrence
+                    )));
+                }
+                let initializer = workflow.inputs.get(&state.initializer);
                 match &port.initializer {
                     None if initializer.is_some_and(|input| input.default.is_some()) => {
                         return Err(invalid(format_args!(

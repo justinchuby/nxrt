@@ -189,7 +189,7 @@ pipeline:
                   layers: { kind: explicit, indices: [3, 7, 11, 15] }
           sliding_kv:
             kind: sliding_attention
-            properties: { kind: sliding_attention, window_size: 4096, sink_tokens: 4 }
+            retention: { window_size: 4096, sink_tokens: 4 }
             sequence_axis: 2
             layout: bnsh
             aliasing: permitted
@@ -262,8 +262,8 @@ When shipping an explicitly pre-specialized static-shape or edge package:
   ```
 - For compressed-attention architectures (MLA / CSA), use `kind: compressed_attention` with open integer `ratio` and explicit `indexed: true | false`:
   ```yaml
-  properties:
-    kind: compressed_attention
+  kind: compressed_attention
+  compression:
     ratio: 4
     record_format: fp8_e4m3_block64
     indexed: true
@@ -991,7 +991,8 @@ itself, even when the map entry says `ignorable`.
 | Top-level `extensions` | Package-wide settings or a contract that spans components. |
 | `extensions` on a workflow component | Settings for that component alone, such as a placement hint. Available in both the root and additional workflows; it is not inherited from the package map. |
 | `profiles.<name>` | A versioned task or modality profile selected by name, with its own `kind`, `version`, and `requirement`. Use a profile for task semantics, not an accelerator hint or a new algorithm variant. |
-| `StateGroupProperties::Extension` or `SpeculativeProposalExecution::Extension` | An implemented algorithm used by that state group or proposal executor. Declare `kind: extension`, `identity`, `version`, and optional `config` at the typed site. These are required contracts, with no `ignorable` variant. Prefer a built-in typed variant when it already describes the algorithm. |
+| `StateGroupContract.extension` | A required runtime service for one state group. Supply `identity`, `version` and optional `config`. The extension must pass admission and all built-in state constraints still apply. |
+| `SpeculativeProposalExecution::Extension` | A required proposal executor. Supply `kind: extension`, `identity`, `version` and optional `config`. |
 
 Map entries use a namespaced key, a quoted `version` string, an explicit
 `requirement`, and an optional `config` map. Use `pkg.nxrt.<feature>` for
