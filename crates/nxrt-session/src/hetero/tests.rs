@@ -68,6 +68,8 @@ struct AcceleratorEp {
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
     host_model_paths: Option<ModelPathLog>,
+    host_source_addresses: Option<Mutex<Vec<usize>>>,
+    handles_ep_context: bool,
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
@@ -106,6 +108,8 @@ impl AcceleratorEp {
             must_not_probe: Vec::new(),
             probes: None,
             host_model_paths: None,
+            host_source_addresses: None,
+            handles_ep_context: false,
             host_buffer_fallback: None,
             automatic_host_fallback: None,
             host_root_probes: None,
@@ -219,6 +223,10 @@ impl ExecutionProvider for AcceleratorEp {
             .map(|_| self as &dyn nxrt_ep_api::HostRegionCompiler)
     }
 
+    fn handles_ep_context_in_custom_passes(&self) -> bool {
+        self.handles_ep_context
+    }
+
     fn requires_exclusive_graph_claim(&self) -> bool {
         self.exclusive_host
     }
@@ -233,6 +241,12 @@ impl ExecutionProvider for AcceleratorEp {
         let Some(paths) = &self.host_model_paths else {
             return Ok(Vec::new());
         };
+        if let Some(addresses) = &self.host_source_addresses {
+            addresses
+                .lock()
+                .unwrap()
+                .push(std::ptr::from_ref(graph).addr());
+        }
         paths
             .lock()
             .unwrap()
@@ -418,6 +432,12 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
         context: &nxrt_ir::graph_rewrite::PassContext,
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> EpResult<Node> {
+        if let Some(addresses) = &self.host_source_addresses {
+            addresses
+                .lock()
+                .unwrap()
+                .push(std::ptr::from_ref(graph).addr());
+        }
         self.compiled_host_claims
             .lock()
             .unwrap()
@@ -1256,6 +1276,167 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
     };
     assert!(error.to_string().contains("test root compilation failed"));
     assert_eq!(probes.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let offers: Vec<_> = graph
+        .nodes()
+        .iter()
+        .map(|(id, node)| SourceRegionClaim {
+            node_ids: vec![id],
+            input_values: node.input_values().collect(),
+            output_values: node.output_values().collect(),
+            lowered_work: None,
+        })
+        .collect();
+    let mut chosen = AcceleratorEp::new(vec![]);
+    chosen.device = DeviceId::cpu();
+    chosen.host_model_paths = Some(ModelPathLog::default());
+    chosen.host_source_addresses = Some(Mutex::default());
+    chosen.host_offers = Some(offers.clone());
+    chosen.return_host_artifact = true;
+    let chosen = Arc::new(chosen);
+    let control = PlacementControl::new().require_exclusive(EpId(1));
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(chosen.clone()),
+        )
+        .placement_control(control.clone())
+        .build()
+        .unwrap();
+    let saved = session.placement_plan().unwrap();
+    assert!(saved.total_estimated_time.is_none());
+    assert_eq!(saved.heterogeneous.partitions.len(), offers.len());
+    let executed = session.heterogeneous_plan().unwrap();
+    for (part, offer) in saved.heterogeneous.partitions.iter().zip(&offers) {
+        assert_eq!(part.ep, EpId(1));
+        assert_eq!(part.nodes, offer.node_ids);
+        assert!(matches!(
+            part.execution,
+            PartitionExecution::CompiledHost(_)
+        ));
+    }
+    assert_eq!(executed.node_placement, saved.heterogeneous.node_placement);
+    let source = saved.heterogeneous.legalized_graph.as_deref().unwrap();
+    assert_eq!(
+        *chosen
+            .host_source_addresses
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap(),
+        [std::ptr::from_ref(source).addr(); 3],
+        "discovery and both Compiles must see the same saved graph",
+    );
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let slots = [ProviderPlacement {
+        ep: EpId(1),
+        provider: chosen.clone(),
+    }];
+    let limits = OnnxLoadLimits::default();
+    let error = execute(
+        &saved.heterogeneous,
+        &graph,
+        &weights(),
+        &slots,
+        &[("x", &x)],
+        &limits,
+    )
+    .expect_err("the saved offer must keep its discovery initializer store");
+    assert!(
+        error
+            .to_string()
+            .contains("initializer store from discovery"),
+        "{error}"
+    );
+    let mut changed = saved.heterogeneous.clone();
+    changed.legalized_graph = Some(Arc::new(graph.clone()));
+    let error = execute(
+        &changed,
+        &graph,
+        session.initializer_store(),
+        &slots,
+        &[("x", &x)],
+        &limits,
+    )
+    .expect_err("a cloned source is not the selected claim snapshot");
+    assert!(error.to_string().contains("discovery source"), "{error}");
+    assert_eq!(*chosen.compiled_host_claims.lock().unwrap(), offers);
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+
+    let mut budgeted = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    budgeted.device = DeviceId::cpu();
+    let queries = ModelPathLog::default();
+    budgeted.host_model_paths = Some(queries.clone());
+    budgeted.host_offers = Some(offers);
+    let error = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(Arc::new(budgeted)),
+        )
+        .placement_control(control.max_device_bytes(EpId(1), 0))
+        .build()
+        .err()
+        .expect("declared regions must not bypass a finite placement ceiling");
+    assert!(error.to_string().contains("exceeds its budget"), "{error}");
+    assert!(queries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn exclusive_host_placement_preserves_export_and_reports_selected_compile_failure() {
+    let graph = build_chain(&["Relu"]);
+    for handles_ep_context in [true, false] {
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.device = DeviceId::cpu();
+        provider.handles_ep_context = handles_ep_context;
+        let queries = ModelPathLog::default();
+        provider.host_model_paths = Some(queries.clone());
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(Arc::new(provider)),
+            )
+            .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+            .build();
+        if handles_ep_context {
+            let mut session = result.unwrap();
+            assert!(
+                !session
+                    .placement_plan()
+                    .unwrap()
+                    .heterogeneous
+                    .is_compiled_host_cover()
+            );
+            assert!(queries.lock().unwrap().is_empty());
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [0., 2., 0., 4.]
+            );
+        } else {
+            let error = result
+                .err()
+                .expect("a failed selected Compile must not use leaf kernels");
+            assert!(
+                matches!(
+                    &error,
+                    SessionError::RegionBuild {
+                        provider, region, source: nxrt_ep_api::EpError::KernelFailed(message),
+                    } if provider == "accel_ep"
+                        && region.contains("ai.onnx::Relu@17")
+                        && message == "recorded model source path"
+                ),
+                "{error}"
+            );
+            assert_eq!(queries.lock().unwrap().len(), 2);
+        }
+    }
 }
 
 #[test]
@@ -4775,7 +4956,14 @@ fn ordered_host_completion_backtracks_without_replacing_priority_regions() {
                 provider: tail.clone(),
             },
         ];
-        let plan = plan_ordered_host_cover(&graph, &mut providers, &weights, &limits, None, None);
+        let plan = plan_ordered_host_cover(
+            HostCoverSource::Borrowed(&graph),
+            &mut providers,
+            &weights,
+            &limits,
+            None,
+            None,
+        );
         if !symbolic || compatible_alternative {
             let plan = plan.unwrap().expect("complete Host cover");
             let selected: Vec<_> = plan
@@ -7669,9 +7857,16 @@ fn ordered_host_cover_prefers_a_valid_whole_offer_over_its_fragments() {
             vec![head.clone(), tail.clone(), whole]
         };
         providers.push(provider(1, offers));
-        let plan = plan_ordered_host_cover(&graph, &mut providers, &weights, &limits, None, None)
-            .unwrap()
-            .expect("complete Host cover");
+        let plan = plan_ordered_host_cover(
+            HostCoverSource::Borrowed(&graph),
+            &mut providers,
+            &weights,
+            &limits,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("complete Host cover");
         let selected: Vec<_> = plan
             .partitions
             .iter()

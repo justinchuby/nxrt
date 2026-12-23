@@ -469,6 +469,21 @@ fn build_ordered_with_policy(
                         target_ep.0
                     ))
                 })?;
+            if assigned.is_some() && plan.is_compiled_host_cover() {
+                return mixed::build_host_candidate(
+                    plan,
+                    &graph,
+                    &weights,
+                    &slots,
+                    None,
+                    log_growing_symbols,
+                    preparation,
+                    &selected,
+                )?
+                .ok_or_else(|| SessionError::Internal(
+                    "an accepted compiled Host assignment unexpectedly declined; rebuild its source offers before compiling".into(),
+                ));
+            }
             let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
             mixed::prepare_for_placement(&mut effective_graph, selected.fallback_ep.as_ref())?;
             if assigned.is_some()
