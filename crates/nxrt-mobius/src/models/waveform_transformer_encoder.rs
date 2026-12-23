@@ -1,4 +1,5 @@
 //! Valid-strided waveform stem, frame projection, and a bidirectional Transformer.
+mod disentangled;
 mod relative;
 mod squeeze;
 mod xvector;
@@ -10,6 +11,8 @@ use crate::{
     functional::{ConvGeometry, SdpaLayout, SdpaOptions, conv, sdpa},
     nn::{Activation, LayerNorm, Linear, Mlp, read_parameter},
 };
+use disentangled::DisentangledInputs;
+pub use disentangled::DisentangledWaveformPosition;
 use nxrt_ir::{Attribute, DataType, Graph};
 use relative::RelativeAttention;
 pub use relative::{GatedRelativePosition, RelativeGate};
@@ -78,7 +81,7 @@ pub struct WaveformTransformerEncoder {
     pub feature_projection: Option<LinearWeights>,
     pub position: PositionEmbedding,
     pub squeeze: Option<TemporalSqueeze>,
-    pub relative_position: Option<GatedRelativePosition>,
+    pub relative_position: Option<WaveformRelativePosition>,
     pub normalization: EncoderNormalization,
     pub heads: usize,
     pub layers: Vec<TransformerLayer>,
@@ -87,8 +90,23 @@ pub struct WaveformTransformerEncoder {
 }
 
 pub enum EncoderNormalization {
-    PostResidual { input: AffineNorm },
+    PostResidual { input: Option<AffineNorm> },
     PreResidual { output: AffineNorm },
+}
+
+pub enum WaveformRelativePosition {
+    Gated(GatedRelativePosition),
+    Disentangled(DisentangledWaveformPosition),
+}
+
+enum RelativeInputs<'a> {
+    Gated(&'a GatedRelativePosition, Value),
+    Disentangled(DisentangledInputs),
+}
+
+enum LayerRelative<'a> {
+    Gated(RelativeAttention<'a>),
+    Disentangled(&'a DisentangledInputs),
 }
 
 pub struct Ports<'a> {
@@ -420,7 +438,7 @@ impl WaveformTransformerEncoder {
         residual: Value,
         mask: Option<&Value>,
         width: usize,
-        relative: Option<RelativeAttention<'_>>,
+        relative: Option<LayerRelative<'_>>,
     ) -> Result<Value> {
         let project = |op: &mut OpBuilder<'_>, weights: &LinearWeights, input: Value| {
             let linear = self.linear(weights)?;
@@ -443,17 +461,24 @@ impl WaveformTransformerEncoder {
         let key = project(op, &layer.key, attention_input.clone())?;
         let value = project(op, &layer.value, attention_input.clone())?;
         let heads = self.heads as i64;
-        let attended = if let Some(relative) = relative {
-            self.gated_attention(
+        let attended = match relative {
+            Some(LayerRelative::Gated(relative)) => self.gated_attention(
                 op,
                 &attention_input,
                 [&query, &key, &value],
                 mask,
                 relative,
                 width,
-            )?
-        } else {
-            sdpa(
+            )?,
+            Some(LayerRelative::Disentangled(relative)) => self.disentangled_attention(
+                op,
+                layer,
+                relative,
+                [&query, &key, &value],
+                mask,
+                width,
+            )?,
+            None => sdpa(
                 op,
                 &query,
                 &key,
@@ -467,7 +492,7 @@ impl WaveformTransformerEncoder {
                     scale: None,
                     right_aligned_causal: None,
                 },
-            )?
+            )?,
         };
         let attended = project(op, &layer.output, attended)?;
         let x = op.add(&residual, &attended)?;
@@ -572,7 +597,7 @@ impl WaveformTransformerEncoder {
             let keys = encoder_visible.as_ref().map(|mask| {
                 op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 2])], &[])
             }).transpose()?;
-            if let EncoderNormalization::PostResidual { input } = &self.normalization {
+            if let EncoderNormalization::PostResidual { input: Some(input) } = &self.normalization {
                 x = self.norm(input, width)?.forward(op, x)?;
             }
             let layer_key = match &ports.output {
@@ -588,12 +613,21 @@ impl WaveformTransformerEncoder {
                 None
             };
             let mut mixed = layer_weights.as_ref().map(|weights| weighted(op, &x, weights, 0)).transpose()?;
-            let bias = self.relative_position.as_ref().map(|spec| {
-                self.relative_bias(op, &x, spec).map(|bias| (spec, bias))
-            }).transpose()?;
+            let bias = match &self.relative_position {
+                Some(WaveformRelativePosition::Gated(spec)) => {
+                    Some(RelativeInputs::Gated(spec, self.relative_bias(op, &x, spec)?))
+                }
+                Some(WaveformRelativePosition::Disentangled(spec)) => {
+                    Some(RelativeInputs::Disentangled(self.disentangled_inputs(op, &x, width, spec)?))
+                }
+                None => None,
+            };
             for (i, layer) in self.layers.iter().enumerate() {
                 x = op.with_scope(format!("transformer/{i}"), |op| {
-                    let relative = bias.as_ref().map(|(spec, bias)| RelativeAttention { bias, gate: &spec.gates[i] });
+                    let relative = bias.as_ref().map(|relative| match relative {
+                        RelativeInputs::Gated(spec, bias) => LayerRelative::Gated(RelativeAttention { bias, gate: &spec.gates[i] }),
+                        RelativeInputs::Disentangled(input) => LayerRelative::Disentangled(input),
+                    });
                     self.layer(op, layer, x, keys.as_ref(), width, relative)
                 })?;
                 if let (Some(weights), Some(sum)) = (&layer_weights, &mut mixed) {

@@ -533,6 +533,7 @@ substituting a text or image-classifier graph:
 | UniSpeech | `import_unispeech_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | UniSpeech-SAT | `import_unispeech_sat_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | SEW | `import_sew_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| SEW-D | `import_sew_d_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
 
 These entry points expose features, not audio transcription or multimodal
@@ -556,7 +557,7 @@ physical position, even when it is padding; it does not search for EOS or
 L2-normalize the embedding.
 
 `import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2, HuBERT,
-Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, and SEW CTC checkpoints. It returns raw
+Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, SEW and SEW-D CTC checkpoints. It returns raw
 frame logits, the original blank token ID, and the convolution geometry.
 Use the valid waveform length to determine the output frame count before
 CTC collapse or beam search. HuBERT's positional BatchNorm variant is not
@@ -569,14 +570,19 @@ per batch; shorten the waveform or reduce the batch if a request exceeds it.
 SEW runs attention at its configured squeezed frame rate and restores the
 stem frame count with learned upsampling and a zero tail. Supply at least
 `geometry.minimum_samples(batch)` samples to fit a complete squeeze window.
+SEW-D uses the same stem-rate restoration with shared disentangled relative
+projections, key-only visibility and independent feature and Transformer
+normalization epsilons. This profile requires relative attention without a
+first-layer convolution or absolute input bias. Like WavLM, SEW-D caps each
+quadratic relative score tensor at 64 Mi elements per batch.
 
 `import_waveform_classification_checkpoint` returns sequence logits for
-Wav2Vec2, HuBERT, Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, and SEW, or frame
+Wav2Vec2, HuBERT, Data2Vec Audio, WavLM, UniSpeech, UniSpeech-SAT, SEW and SEW-D, or frame
 logits for Wav2Vec2, Data2Vec Audio, WavLM, and UniSpeech-SAT frame classification.
 It preserves the original softmax-weighted block inputs and outputs when
 `use_weighted_layer_sum` is enabled. Sequence pooling averages projected
 frames and excludes right padding when a waveform attention mask is supplied.
-Weighted SEW classification uses the squeezed encoder taps before
+Weighted SEW and SEW-D classification uses the squeezed encoder taps before
 upsampling. Frame logits retain the full frame width, including padded queries. These
 routes do not import UniSpeech pretraining heads.
 

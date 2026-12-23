@@ -86,9 +86,9 @@ pub use waveform::{
     ImportedWaveformClassifier, ImportedWaveformCtc, ImportedWaveformFeatures,
     ImportedWaveformXVector, WaveformGeometry, WaveformMask, XVectorSampleRequirements,
     import_data2vec_audio_checkpoint, import_hubert_checkpoint, import_sew_checkpoint,
-    import_unispeech_checkpoint, import_unispeech_sat_checkpoint, import_wav2vec2_checkpoint,
-    import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
-    import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
+    import_sew_d_checkpoint, import_unispeech_checkpoint, import_unispeech_sat_checkpoint,
+    import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
+    import_waveform_ctc_checkpoint, import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
 };
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,

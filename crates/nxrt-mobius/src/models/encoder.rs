@@ -12,6 +12,7 @@ mod local_window_encoder;
 
 pub use convolution::FirstLayerConvolution;
 pub use disentangled::{DisentangledPosition, DisentangledScale, RelativeProjection};
+pub(crate) use disentangled::{position_heads, select_position_scores};
 pub use dynamic_conv_encoder::DynamicConvEncoderLayer;
 
 use crate::{
