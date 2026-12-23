@@ -1,7 +1,8 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, LayerRoles, SharedLayerGroups, hidden_states_head, omit, qualified,
+        AbsoluteEncoder, LayerLayout, LayerRoles, SharedLayerGroups, hidden_states_head, omit,
+        qualified,
     },
     checkpoint_head,
     classification::{
@@ -204,7 +205,6 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             inner,
             inner_role: "albert_layers",
         }),
-        heads: c.num_attention_heads,
         vocab: c.vocab_size,
         positions: c.max_position_embeddings,
         context: c.max_position_embeddings,
@@ -217,8 +217,14 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
     };
     let tied = c.tie_word_embeddings.unwrap_or(true);
     Ok(Box::new(move |source| {
-        let definition =
-            encoder.definition(source, dtype, &LAYERS, |roles, prefix, embedding| {
+        let definition = encoder.definition(
+            source,
+            dtype,
+            LayerLayout::Attention {
+                roles: &LAYERS,
+                heads: c.num_attention_heads,
+            },
+            |roles, prefix, embedding| {
                 let pooler = qualified(prefix, CLASSIFIER.transform);
                 let hidden = encoder.hidden;
                 if task == EncoderTask::AlbertPretraining {
@@ -261,7 +267,8 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                         }
                     }
                 }
-            })?;
+            },
+        )?;
         Ok((definition, EncoderPositions::SequenceOrder))
     }))
 }

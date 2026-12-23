@@ -1,8 +1,8 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, LayerRoles, PositionEncoding, SharedRelativeBias, hidden_states_head,
-        omit, qualified,
+        AbsoluteEncoder, LayerLayout, LayerRoles, PositionEncoding, SharedRelativeBias,
+        hidden_states_head, omit, qualified,
     },
     checkpoint_head,
     classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
@@ -145,7 +145,6 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         intermediate: c.intermediate_size,
         layers: c.num_hidden_layers,
         shared_groups: None,
-        heads: c.num_attention_heads,
         vocab: c.vocab_size,
         positions: c.max_position_embeddings,
         context,
@@ -162,8 +161,14 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
     };
     let tied = c.tie_word_embeddings.unwrap_or(true);
     Ok(Box::new(move |source| {
-        let definition =
-            encoder.definition(source, dtype, &LAYERS, |roles, prefix, embedding| {
+        let definition = encoder.definition(
+            source,
+            dtype,
+            LayerLayout::Attention {
+                roles: &LAYERS,
+                heads: c.num_attention_heads,
+            },
+            |roles, prefix, embedding| {
                 let pooler = qualified(prefix, "pooler.dense");
                 let hidden = encoder.hidden;
                 omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
@@ -195,7 +200,8 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                     }
                     Ok(hidden_states_head(hidden))
                 }
-            })?;
+            },
+        )?;
         Ok((
             definition,
             EncoderPositions::PaddingOffset { pad_id: PAD_ID },
