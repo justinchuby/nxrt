@@ -1,4 +1,5 @@
-//! Runtime Slice bounds specialize a cached ML Drift graph.
+//! Forward dense views, copy contiguous runs on shared storage, and
+//! specialize a cached ML Drift graph for remaining strided slices.
 
 use super::{Backend, DeviceGraph, bhwc, diagnostic, region::builder};
 use nxrt_ep_api::slice::{SliceAxisPlan, slice_axes_steps, slice_plan};
@@ -167,6 +168,16 @@ fn contiguous_start(input: &[usize], output: &[usize], plan: &[SliceAxisPlan]) -
     Some(offset)
 }
 
+// A unit-step cut that preserves complete inner rows needs only bulk
+// copies. Its changing bounds should never specialize a GPU program.
+// Also cover a single contiguous subrange when the caller needs a copy.
+fn dense_runs(input: &[usize], output: &[usize], plan: &[SliceAxisPlan]) -> bool {
+    contiguous_start(input, output, plan).is_some()
+        || (input.last().is_some_and(|&n| n > 1)
+            && input.last() == output.last()
+            && plan.iter().all(|axis| axis.step == 1))
+}
+
 impl Kernel for SliceKernel {
     fn forwarded_input(
         &self,
@@ -226,6 +237,11 @@ impl Kernel for SliceKernel {
         }
         if output_shape.contains(&0) {
             return Ok(());
+        }
+        if dense_runs(input_shape, &output_shape, &plan) {
+            // SAFETY: execution supplies live initialized inputs and a writable
+            // result. The shared helper validates spans and stages overlap.
+            return unsafe { nxrt_ep_api::tensor::host_slice::copy_slice(inputs, outputs) };
         }
         let mut cache = self
             .compiled
@@ -412,6 +428,27 @@ mod tests {
                 .contains("at most 2")
         );
         assert!(bound_count(&[], 2).is_err());
+    }
+
+    #[test]
+    fn dense_runs_preserve_inner_rows_across_runtime_bounds() {
+        let shape = [2, 3, 11, 7];
+        for end in [1, 3, 9, 11] {
+            let plan = slice_plan(&shape, &[0], &[end], &[2], &[1]).unwrap();
+            let output = [2, 3, end as usize, 7];
+            assert!(dense_runs(&shape, &output, &plan));
+            assert_eq!(
+                contiguous_start(&shape, &output, &plan).is_some(),
+                end == 11
+            );
+        }
+        for (axis, start, end, step) in [(2, 0, 10, 2), (2, 10, 0, -1), (3, 1, 4, 1)] {
+            let plan = slice_plan(&shape, &[start], &[end], &[axis], &[step]).unwrap();
+            let output: Vec<_> = plan.iter().map(|p| p.count).collect();
+            assert!(!dense_runs(&shape, &output, &plan));
+        }
+        let flat = slice_plan(&[12], &[3], &[7], &[0], &[1]).unwrap();
+        assert!(dense_runs(&[12], &[4], &flat));
     }
 
     #[test]
