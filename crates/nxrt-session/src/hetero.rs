@@ -1516,8 +1516,10 @@ impl SelectedHostCover {
 impl HostRegionOffers {
     /// Discover candidates' offers without compiling. Keep unseeded offers
     /// and ask for residual offers when a candidate's region crosses the
-    /// preferred higher-priority cut. An optional model path must be absolute
-    /// so discovery and compilation resolve the same artifacts.
+    /// preferred higher-priority cut. An eligible Host provider can install
+    /// its own compiling fork on the original execution context; the snapshot
+    /// retains that fork for pricing and compilation. An optional model path
+    /// must be absolute so discovery and compilation resolve the same artifacts.
     pub fn query(
         graph: &Graph,
         weights: Arc<WeightStore>,
@@ -1547,7 +1549,7 @@ impl HostRegionOffers {
         graph: &Graph,
         weights: Arc<WeightStore>,
         model_path: Option<&Path>,
-        candidates: Vec<EpCandidate>,
+        mut candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
         control: PlacementControl,
     ) -> Result<Self> {
@@ -1575,9 +1577,20 @@ impl HostRegionOffers {
         let mut offers = Vec::new();
         let mut preferred = Vec::<Partition>::new();
         let mut occupied = HashSet::new();
-        for provider in providers {
+        for (mut provider, candidate) in providers.into_iter().zip(&mut candidates) {
             if constraints.region_violation(provider.ep, &[]).is_some() {
                 continue;
+            }
+            if provider.provider.device_id().is_host_accessible()
+                && provider.provider.host_region_compiler().is_none()
+                && let Some(fork) = crate::session_build::compiled_host_fallback(
+                    &provider.provider,
+                    &weights,
+                    limits,
+                )?
+            {
+                candidate.provider = fork.clone();
+                provider.provider = fork;
             }
             let compiler = require_host_region_compiler(&provider)?;
             let mut claims = SourceRegionClaim::query(
