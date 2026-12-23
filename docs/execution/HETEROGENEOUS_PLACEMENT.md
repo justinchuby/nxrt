@@ -35,6 +35,24 @@ A completion error blocks the retry. A clean routed reset returns `false`
 because there is no session recording to retire. To retire one region
 recording, call `retire_fixed_sequence_capture` on its lane.
 
+### Interleaved verification
+
+`execution_lanes_with_verify` returns a primary lane and a verification
+lane. Routed plans share the selected program, ordered ports, release
+schedule, original weight store and stateless Device invocations. Each
+lane records on its own stream. Retiring a recording or dropping a lane
+releases only its resources. A failed fence still quarantines the shared
+runtime.
+
+The session reserves the verification headers before building fresh Native
+executors under the original compiler and resource policy. Both contexts
+must prove that all mutable model state is explicit. The primary writer's
+in-place authorization stays private. Bind a separate verification output.
+`run_verify_sibling_with_device_bindings` also supports one-shot execution
+without retaining a lane.
+
+### Host fallback
+
 When a mixed plan needs a compiled Host fallback, the session either uses
 the configured provider's compiler or asks it for a compiling fork of the
 same execution context. The fork must retain the device and resource domain;

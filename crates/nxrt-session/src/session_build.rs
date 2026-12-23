@@ -951,38 +951,35 @@ pub(crate) fn build_decode_inline_sibling(
     build_funded_sibling(selected, graph, runtime_policy, storage).map(Some)
 }
 
-/// Build a verify-dedicated sibling executor for native MTP self-speculative
-/// decode. Structurally identical to the main executor (same graph), but with
-/// its **own** interior device-buffer arena (`buffers`/`buffer_shapes`) so the
-/// fixed M=k+1 verify forward's JIT-sized interior scratch is never resized by
-/// the interleaved M=1 base decode running on the main executor — the exact
-/// clobber that made the shared-arena verify capture decline (interior
-/// `Slice` sized `[1,1]` by the M=1 decode vs the `[1,2]` the M=2 verify
-/// needs). Shares ONLY the immutable `Arc<WeightStore>` and
-/// `Arc<dyn ExecutionProvider>` with the main executor, so a verify step
-/// routed here binds the identical persistent **external** state buffers (KV
-/// cache, recurrent/conv state, embeds) supplied through the caller's
-/// `bindings`, while its **interior** scratch stays private and fixed at the
-/// M=k+1 shape across every replay. Drives the [`DeviceGraphSlot::Verify`]
-/// slot so its captured M=k+1 graph is independent of the main executor's
-/// `Primary` M=1 decode graph (both coexist on the shared EP and each replays
-/// by shape key). No graph transform is applied: unlike the decode-inline
-/// sibling this is a plain structural clone, so it is available for **any**
-/// model with recurrent state (including artifacts whose recurrent `Scan` is
-/// not single-trip-inlineable).
+/// Prepare a separate context for verify. Only a direct executor owns
+/// a session capture slot. Routed plans bind their original program to
+/// fresh Native executors and keep Device replay scoped to a lane.
 pub(crate) fn build_verify_sibling(
-    selected: &Executor,
+    plan: &mut SessionPlan,
     runtime_policy: crate::SessionRuntimePolicy,
     storage: Option<&crate::SiblingStoragePolicy>,
 ) -> Result<crate::sibling_storage::OwnedSibling> {
-    let mut sibling =
-        build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
-    let exec = sibling.require_persistent_mut("verify sibling")?;
-    exec.set_graph_slot(DeviceGraphSlot::Verify)?;
-    // Verify replays keep using the StepScoped workspace address captured
-    // at M=k+1, even while M=1 decode borrows the provider's shared arena.
-    exec.set_pin_workspace_lane(true);
-    Ok(sibling)
+    plan.ensure_original_host_arena()?;
+    if let Some(selected) = plan.single() {
+        let mut sibling =
+            build_funded_sibling(selected, selected.graph().clone(), runtime_policy, storage)?;
+        let exec = sibling.require_persistent_mut("verify sibling")?;
+        exec.set_graph_slot(DeviceGraphSlot::Verify)?;
+        exec.set_pin_workspace_lane(true);
+        return Ok(sibling);
+    }
+
+    // A verify request may be rejected. Only explicitly bound state
+    // can cross this boundary, never a hidden per-node cursor.
+    plan.require_stateless_regions()?;
+    let policy = crate::SiblingStoragePolicy::resolve(storage, plan.memory_owner(), None)?;
+    let (routes, native) = plan.routed_mut().expect("routed plan");
+    routes.finish_graph_boundary(native)?;
+    let header = policy.reserve(Some(native))?;
+    Ok(crate::sibling_storage::OwnedSibling::new(
+        routes.verify_context(native.len())?,
+        header,
+    ))
 }
 
 fn build_funded_sibling(
@@ -1000,7 +997,7 @@ fn build_funded_sibling(
         selected.provider().as_ref(),
         selected.fallback_provider().map(Arc::as_ref),
     )?;
-    let header = policy.reserve()?;
+    let header = policy.reserve(None)?;
     let sibling = build_with_policy_and_mode(
         graph,
         Arc::clone(selected.weights()),

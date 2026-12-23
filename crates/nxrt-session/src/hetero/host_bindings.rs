@@ -13,7 +13,7 @@ pub(super) struct BoundaryPorts {
 }
 
 impl BoundaryPorts {
-    fn index(graph: &Graph, parts: &[PartitionExecutor]) -> Self {
+    fn index(graph: &Graph, parts: &[RegionStep]) -> Self {
         let mut ports = Self::default();
         let mut shared = HashSet::new();
         let mut consumed = HashSet::new();
@@ -253,11 +253,11 @@ impl<'a> HostBindings<'a> {
 impl RegionRouting {
     pub(super) fn boundary_ports(&self) -> &BoundaryPorts {
         self.boundary_ports
-            .get_or_init(|| BoundaryPorts::index(&self.graph, &self.partitions))
+            .get_or_init(|| BoundaryPorts::index(&self.program.graph, &self.program.steps))
     }
 
     fn host_writer<'a>(&self, native: &'a [Executor], region: usize) -> Option<&'a Executor> {
-        let PartitionRunner::Native(index) = self.partitions[region].runner else {
+        let RegionTarget::Native(index) = self.program.steps[region].runner else {
             return None;
         };
         let child = &native[index.0];
@@ -275,18 +275,19 @@ impl RegionRouting {
         else {
             return None;
         };
-        let part = &self.partitions[region];
+        let part = &self.program.steps[region];
         // Only a source offer was compiled against the original port names.
         // Extracted subgraphs can have a different plugin namespace.
-        let PartitionExecution::CompiledHost(_) = part.partition.execution else {
+        let PartitionExecution::CompiledHost(_) = self.program.plan.partitions[region].execution
+        else {
             return None;
         };
         let child = self.host_writer(native, region)?;
         let data = part.input_feeds.iter().find(|feed| feed.value == past)?;
         let index = part.input_feeds.iter().find(|feed| {
             matches!(feed.source, InputSource::External)
-                && !self.graph.is_initializer(feed.value)
-                && self.graph.value(feed.value).name.as_deref() == Some(slot)
+                && !self.program.graph.is_initializer(feed.value)
+                && self.program.graph.value(feed.value).name.as_deref() == Some(slot)
         })?;
         child.host_writer(&data.name, &subgraph_value_name(out), &index.name)
     }
@@ -341,7 +342,7 @@ impl RegionRouting {
             }
         };
         for id in route.input.into_iter().chain(route.output) {
-            let port = self.graph.value(id);
+            let port = self.program.graph.value(id);
             if port.dtype().bit_size() == 0
                 || port.dtype() != dtype
                 || as_static_shape(port.shape()).as_deref() != Some(shape)
@@ -372,7 +373,7 @@ impl RegionRouting {
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
         let extents = self.bind_inputs(inputs, |id| plan.bound.contains(&id))?;
-        RegionOutputs::bound(self.outputs.len(), |outputs| {
+        RegionOutputs::bound(self.program.outputs.len(), |outputs| {
             self.dispatch(
                 native,
                 inputs,
@@ -464,7 +465,7 @@ impl RegionRouting {
                     "port '{name}' requires fully committed storage for a static Host region"
                 )));
             }
-            let group = plan.register(&route, &self.graph)?;
+            let group = plan.register(&route, &self.program.graph)?;
             let mut port = nxrt_executor::selected::RegionBinding::new(
                 binding,
                 route.input.map(subgraph_value_name),
@@ -490,7 +491,7 @@ impl RegionRouting {
         self.bind_inputs(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))?;
         self.transfers.settle()?;
         let report = self.workspaces.prepare(native)?;
-        let Some(first) = self.first_device else {
+        let Some(first) = self.program.first_device else {
             return Ok(report);
         };
         // A budget or a past run cannot certify a future stream. A retained
@@ -502,8 +503,8 @@ impl RegionRouting {
             None
         };
         let mut pending = Vec::new();
-        for (index, part) in self.partitions.iter().enumerate().skip(first) {
-            let PartitionRunner::Device(call) = &part.runner else {
+        for (index, part) in self.program.steps.iter().enumerate().skip(first) {
+            let RegionTarget::Device(call) = &part.runner else {
                 continue;
             };
             if !stream.is_some_and(|s| call.invocation.supports_ordered_dispatch_on(s)) {
@@ -546,7 +547,7 @@ impl RegionRouting {
                 binding.dtype(),
                 binding.shape(),
             )?;
-            let group = plan.register(&route, &self.graph)?;
+            let group = plan.register(&route, &self.program.graph)?;
             let regional = (
                 route.input.map(subgraph_value_name),
                 subgraph_value_name(route.output.expect("external output")),

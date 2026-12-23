@@ -11,7 +11,10 @@ The usual case is steady single-token decode. A compatible decoder keeps
 working buffers and outputs at fixed addresses, writes the next token and
 position into its input buffers, then replays the recorded work. Kernel and
 buffer preparation happen before capture. Eligible speculative verification
-can also use a separate graph with a fixed verify width.
+can also use a separate graph with a fixed verify width. Direct executors
+pin the Verify slot's workspace. Routed sessions can keep [two execution
+lanes](HETEROGENEOUS_PLACEMENT.md#interleaved-verification) alive to replay
+eligible regions independently.
 
 Set `NXRT_LOG_CAPTURE_SEGMENTS=1` to print each eager seam's structural
 path kind (`host-seam` or `eager-device-seam`) alongside its existing detailed

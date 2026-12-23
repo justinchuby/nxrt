@@ -6611,11 +6611,11 @@ fn fan_out_boundary_transfer_is_deduplicated() {
     )
     .unwrap();
     assert_eq!(
-        executor.routing().unwrap().partitions[1].release_after,
+        executor.routing().unwrap().program.steps[1].release_after,
         [RegionRelease::Resident(y, EpId(0))]
     );
     assert_eq!(
-        executor.routing().unwrap().partitions[2].release_after,
+        executor.routing().unwrap().program.steps[2].release_after,
         [RegionRelease::Resident(y, EpId(1))]
     );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
@@ -7213,7 +7213,7 @@ fn repeated_results_are_independent_and_keep_the_first_output_position() {
     )
     .unwrap();
     assert_eq!(
-        &*executor.routing().unwrap().outputs,
+        &*executor.routing().unwrap().program.outputs,
         &[
             OutputSlot::Resident(y, EpId(1)),
             OutputSlot::Forward(x),
@@ -7264,16 +7264,17 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
         executor
             .routing()
             .unwrap()
+            .program
             .outputs
             .contains(&OutputSlot::Resident(y, EpId(0)))
     );
     assert!(
-        executor.routing().unwrap().partitions[0]
+        executor.routing().unwrap().program.steps[0]
             .release_after
             .is_empty()
     );
     assert_eq!(
-        executor.routing().unwrap().partitions[1].release_after,
+        executor.routing().unwrap().program.steps[1].release_after,
         [RegionRelease::Resident(y, EpId(1))]
     );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
@@ -7961,7 +7962,7 @@ fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
         let routes = plan
             .routing()
             .expect("retain the declared whole Host offer");
-        let [region] = routes.plan.partitions.as_slice() else {
+        let [region] = routes.program.plan.partitions.as_slice() else {
             panic!("expected exactly one compiled Host region");
         };
         assert_eq!(region.ep, EpId(1));
@@ -7969,7 +7970,7 @@ fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
             region.execution,
             PartitionExecution::CompiledHost(_)
         ));
-        assert!(routes.plan.transfers.is_empty());
+        assert!(routes.program.plan.transfers.is_empty());
         assert_eq!(
             plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
             [1., -2., 3., -4.]
@@ -8101,9 +8102,9 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
                 panic!("ordered={ordered}, hetero={hetero_enabled}: {error}")
             });
             let routes = plan.routing().expect("retain the selected Host regions");
-            assert_eq!(routes.plan.partitions.len(), 2);
-            assert!(routes.plan.transfers.is_empty());
-            assert!(routes.plan.partitions.iter().all(|region| {
+            assert_eq!(routes.program.plan.partitions.len(), 2);
+            assert!(routes.program.plan.transfers.is_empty());
+            assert!(routes.program.plan.partitions.iter().all(|region| {
                 region.ep == EpId(u32::from(ordered))
                     && matches!(region.execution, PartitionExecution::CompiledHost(_))
             }));
@@ -8341,8 +8342,8 @@ fn check_ordered_host_offers(
     let Some(execution) = plan.routing() else {
         panic!("ordered Host offers should form a complete compiled mix");
     };
-    assert_eq!(execution.plan.partitions.len(), 2);
-    for (index, partition) in execution.plan.partitions.iter().enumerate() {
+    assert_eq!(execution.program.plan.partitions.len(), 2);
+    for (index, partition) in execution.program.plan.partitions.iter().enumerate() {
         assert_eq!(partition.ep, EpId(index as u32));
         assert!(matches!(
             partition.execution,
@@ -8399,15 +8400,16 @@ fn check_ordered_host_offers(
     let Some(execution) = plan.routing() else {
         panic!("a wrapped fallback should supply a compiled Host region");
     };
-    assert_eq!(execution.plan.partitions.len(), 2);
+    assert_eq!(execution.program.plan.partitions.len(), 2);
     assert!(
         execution
+            .program
             .plan
             .partitions
             .iter()
             .all(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
     );
-    let fallback = execution.providers[&EpId(2)]
+    let fallback = execution.program.providers[&EpId(2)]
         .as_any()
         .and_then(|provider| provider.downcast_ref::<CpuExecutionProvider>())
         .unwrap();
@@ -8714,7 +8716,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
     let Some(execution) = mixed.routing() else {
         panic!("ordered providers and CPU fallback should form a mixed plan");
     };
-    let [first, second, fallback] = execution.plan.partitions.as_slice() else {
+    let [first, second, fallback] = execution.program.plan.partitions.as_slice() else {
         panic!("expected two legacy regions and one compiled CPU fallback region");
     };
     assert!(matches!(first.execution, PartitionExecution::Extracted));
@@ -8745,6 +8747,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
         panic!("a fallback without a compiled context should retain ordinary mixed placement");
     };
     let fallback = execution
+        .program
         .plan
         .partitions
         .iter()
@@ -9516,7 +9519,7 @@ fn async_transfer_batch_keeps_earlier_copies_on_partial_submission() {
     ));
     graph.set_outputs(vec![sum]);
     let (mut executor, source, dest) = transfer_fixture(&graph);
-    assert_eq!(executor.routing().unwrap().plan.transfers.len(), 2);
+    assert_eq!(executor.routing().unwrap().program.plan.transfers.len(), 2);
     let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
     *dest.fault.lock().unwrap() = Some(CopyFault::SecondSubmission);
     let error = executor.run(&[("x", &input)]).unwrap_err();
@@ -10246,17 +10249,13 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         )
         .unwrap();
         assert_eq!(exec.graph().opset_import(""), Some(17));
-        assert_eq!(exec.routing().unwrap().partitions.len(), 3);
-        for partition in &exec.routing().unwrap().partitions {
-            let PartitionRunner::Native(index) = &partition.runner else {
+        assert_eq!(exec.routing().unwrap().program.steps.len(), 3);
+        for partition in &exec.routing().unwrap().program.steps {
+            let RegionTarget::Native(index) = &partition.runner else {
                 panic!("expected an ordinary partition executor");
             };
             let candidate = exec.native_regions().as_slice()[index.0].graph();
-            let version = if partition.partition.ep == EpId(1) {
-                29
-            } else {
-                17
-            };
+            let version = if partition.ep == EpId(1) { 29 } else { 17 };
             assert_eq!(candidate.opset_import(""), Some(version));
             assert_eq!(candidate.ir_version, Some(9));
         }
@@ -10423,6 +10422,9 @@ fn region_node_state_restores_colliding_local_ids_in_source_order() {
             .to_string()
             .contains("implicit node state")
     );
+    let error = split.enable_verify_sibling().unwrap_err();
+    assert!(error.to_string().contains("implicit node state"), "{error}");
+    assert!(!split.verify_sibling_ready());
     let crate::DeviceGraphCaptureResult::NotCapturable(report) = split
         .try_capture_with_device_bindings(&[("x", &input)], &mut [])
         .unwrap()
@@ -10463,7 +10465,7 @@ fn region_node_state_rejects_reused_slots_without_source_results() {
     let graph = build_chain(&["RandomUniformLike", "RandomUniformLike"]);
     let mut split = two_region_session(&graph, [cpu_slot(0), cpu_slot(1)]);
     let (routes, _) = split.exec.routed_mut().unwrap();
-    routes.partitions[1].partition.nodes[0] = NodeId(0);
+    Arc::get_mut(&mut routes.program).unwrap().plan.partitions[1].nodes[0] = NodeId(0);
     for error in [
         split.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
         split.visit_node_execution_states(|_, _| panic!("partial live inventory")),
@@ -10804,25 +10806,28 @@ fn deferred_region_session(
     let host = plan.partitions[2].ep;
     let published = if host_reads_y { host } else { device };
     if !host_reads_y {
-        let PartitionRunner::Device(writer) = &execution.partitions[0].runner else {
+        let RegionTarget::Device(writer) = &execution.program.steps[0].runner else {
             panic!("expected the ordered Device fixture");
         };
         assert_eq!(writer.independent_cpu, 2);
     }
-    assert_eq!(execution.outputs[1], OutputSlot::Resident(y, published));
     assert_eq!(
-        execution.partitions[0].release_after,
+        execution.program.outputs[1],
+        OutputSlot::Resident(y, published)
+    );
+    assert_eq!(
+        execution.program.steps[0].release_after,
         [RegionRelease::Upload(x, device)]
     );
-    assert!(execution.partitions[1].release_after.is_empty());
+    assert!(execution.program.steps[1].release_after.is_empty());
     if host_reads_y {
         // The Host mirror serves both the Add and publication.
         assert_eq!(
-            execution.partitions[2].release_after,
+            execution.program.steps[2].release_after,
             [RegionRelease::Resident(y, device)]
         );
     } else {
-        assert!(execution.partitions[2].release_after.is_empty());
+        assert!(execution.program.steps[2].release_after.is_empty());
     }
     (session, ledger, stats)
 }
@@ -11274,6 +11279,125 @@ fn ordinary_symbolic_device_binds_current_rows_before_upload() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "verify-recordings",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path, "record", true);
+    let before = stats();
+    let (mut primary, mut verify) = session.execution_lanes_with_verify().unwrap();
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let step = |lane: &mut SessionExecutionLane<'_>, value: f32| {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let outputs = lane.run(&[("x", &x), ("a", &a), ("idx", &idx)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [value + 5.]);
+        assert_eq!(outputs[1].to_vec_f32(), [value + 1.]);
+    };
+    for lane in [&mut primary, &mut verify] {
+        lane.enable_fixed_sequence_capture().unwrap();
+    }
+    step(&mut primary, 1.);
+    step(&mut verify, 9.);
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    assert_eq!(verify.captured_device_sequence_count(), 1);
+    let warm = stats();
+    assert_eq!(warm[0] - before[0], 4);
+    assert_eq!(ledger.used(Tier::Device), 16);
+    step(&mut verify, 3.);
+    step(&mut primary, 6.);
+    assert!(verify.retire_fixed_sequence_capture(0).unwrap());
+    assert_eq!(verify.captured_device_sequence_count(), 0);
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    step(&mut primary, 4.);
+    drop(verify);
+    assert_eq!(ledger.used(Tier::Device), 8);
+    step(&mut primary, 7.);
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    drop(primary);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    let after = stats();
+    assert_eq!(after[0], warm[0]);
+    assert_eq!(after[3], before[3]);
+    assert_eq!((after[1] - before[1], after[2] - before[2]), (24, 24));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn routed_verify_shares_device_program_and_isolates_execution_resources() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "verify-regions",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path, "ordered", true);
+    let mut out = session
+        .allocate_device_output_binding("z", DataType::Float32, vec![1], vec![1])
+        .unwrap();
+    let before = stats();
+    assert!(session.enable_verify_sibling().unwrap());
+    let verify = session.verify_exec.as_deref().unwrap();
+    assert_ne!(verify.instance_id(), session.exec.instance_id());
+    let instance = verify.instance_id();
+    assert!(Arc::ptr_eq(
+        &session.exec.routing().unwrap().program,
+        &verify.routing().unwrap().program,
+    ));
+    assert_eq!(verify.native_regions().len(), 2);
+    for (primary, other) in session.exec.native_regions().zip(verify.native_regions()) {
+        assert_ne!(primary.instance_id(), other.instance_id());
+        assert!(Arc::ptr_eq(primary.provider(), other.provider()));
+        assert!(Arc::ptr_eq(primary.weights(), other.weights()));
+    }
+    assert!(session.enable_verify_sibling().unwrap());
+    assert_eq!(
+        session.verify_exec.as_deref().unwrap().instance_id(),
+        instance
+    );
+    assert_eq!(stats(), before, "no Device recompile or new Device storage");
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let address = out.device_ptr();
+    let sentinel = 91f32.to_ne_bytes();
+    out.write_bytes(0, &sentinel).unwrap();
+    for (verify, value) in [(true, -1.), (false, 2.), (true, 7.), (false, 5.)] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let feeds = [("x", &x), ("a", &a), ("idx", &idx)];
+        let ports = std::slice::from_mut(&mut out);
+        if value < 0. {
+            assert!(matches!(
+                session.try_capture_verify_sibling_with_device_bindings(&feeds, ports),
+                Ok(crate::DeviceGraphCaptureResult::NotCapturable(_))
+            ));
+            assert_eq!(stats(), before);
+            let err = session
+                .run_verify_sibling_with_device_bindings(&feeds, ports)
+                .unwrap_err();
+            assert!(err.to_string().contains("failed after enqueue"), "{err}");
+            assert_eq!(out.read_bytes().unwrap(), sentinel);
+            assert!(!session.reset_verify_sibling_device_graph().unwrap());
+            continue;
+        }
+        let outputs = if verify {
+            session.run_verify_sibling_with_device_bindings(&feeds, ports)
+        } else {
+            session.run_with_device_bindings(&feeds, ports)
+        }
+        .unwrap();
+        assert!(outputs[0].is_none());
+        assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [value + 1.]);
+        assert_eq!(outputs[2].as_ref().unwrap().to_vec_f32(), [4.]);
+        assert_eq!(out.device_ptr(), address);
+        assert_eq!(out.read_bytes().unwrap(), (value + 5.).to_ne_bytes());
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
+    assert_eq!(stats()[3], before[3]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn ordinary_governed_session_records_one_complete_device_region() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -11314,6 +11438,13 @@ fn ordinary_governed_session_records_one_complete_device_region() {
         Ok(crate::DeviceGraphCaptureResult::NotCapturable(_))
     ));
     assert_eq!(stats(), before);
+    assert!(session.enable_verify_sibling().unwrap());
+    assert_eq!(stats(), before);
+    let verify = session
+        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .unwrap();
+    assert_eq!(verify[0].as_ref().unwrap().to_vec_f32(), [4.]);
+    assert_eq!(stats()[3], before[3]);
     let mut lane = session.execution_lane();
     lane.enable_fixed_sequence_capture().unwrap();
     let before = stats();
@@ -11522,9 +11653,9 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
     let Some(execution) = compiled.routing() else {
         panic!("assigned slot must use the region plan");
     };
-    assert_eq!(execution.plan.node_placement[&writer], EpId(0));
+    assert_eq!(execution.program.plan.node_placement[&writer], EpId(0));
     assert_eq!(
-        execution.plan.partitions[0].execution,
+        execution.program.plan.partitions[0].execution,
         PartitionExecution::CompiledDevice
     );
     assert!(matches!(
@@ -12596,9 +12727,9 @@ fn governed_device_cuts_cover_a_graph_without_host_placement() {
         let before = stats();
         let mut plan = build(graph.clone(), order).unwrap();
         let routes = plan.routing().expect("retain the declared Device cuts");
-        assert!(routes.plan.transfers.is_empty());
-        assert_eq!(routes.plan.partitions.len(), 2);
-        for (region, node) in routes.plan.partitions.iter().zip(&nodes) {
+        assert!(routes.program.plan.transfers.is_empty());
+        assert_eq!(routes.program.plan.partitions.len(), 2);
+        for (region, node) in routes.program.plan.partitions.iter().zip(&nodes) {
             assert_eq!(region.ep, EpId(1 + u32::from(ordered)));
             assert_eq!(region.nodes, [*node]);
             assert_eq!(region.execution, PartitionExecution::CompiledDevice);
@@ -12622,6 +12753,7 @@ fn governed_device_cuts_cover_a_graph_without_host_placement() {
     assert!(
         plan.routing()
             .unwrap()
+            .program
             .plan
             .partitions
             .iter()
@@ -12717,7 +12849,7 @@ fn synchronous_automatic_mixed_covers_require_host_boundaries_before_compile() {
 
     let mut plan = build(graph(&["Deferred", "Relu", "Deferred"])).unwrap();
     let routes = plan.routing().unwrap();
-    assert_eq!(routes.plan.transfers.len(), 2);
+    assert_eq!(routes.program.plan.transfers.len(), 2);
     assert_eq!(stats()[3] - before[3], 2);
     let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
     assert_eq!(plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [1.]);
@@ -13063,6 +13195,9 @@ fn check_terminal_host_writers(profile: &str) {
     assert_eq!(other.to_vec_f32(), [16.]);
     drop(lane);
     let before = stats();
+    let error = session.enable_verify_sibling().unwrap_err();
+    assert!(error.to_string().contains("Quarantined"), "{error}");
+    assert!(!session.verify_sibling_ready());
     let error = session.reset_device_graph().unwrap_err();
     assert!(error.to_string().contains("Quarantined"), "{error}");
     let Err(error) = session.try_capture_with_device_bindings(&inputs, &mut []) else {
@@ -13149,16 +13284,17 @@ fn check_device_fence(profile: &str) {
     let (mut session, ledger, stats) = deferred_region_session(path, profile, true);
     let routes = session.exec.routing().unwrap();
     let native_ids: Vec<_> = routes
-        .partitions
+        .program
+        .steps
         .iter()
         .filter_map(|part| match part.runner {
-            PartitionRunner::Native(index) => Some(index.0),
-            PartitionRunner::Device(_) => None,
+            RegionTarget::Native(index) => Some(index.0),
+            RegionTarget::Device(_) => None,
         })
         .collect();
     assert!(matches!(
-        routes.partitions[0].runner,
-        PartitionRunner::Device(_)
+        routes.program.steps[0].runner,
+        RegionTarget::Device(_)
     ));
     assert_eq!(
         native_ids,

@@ -79,8 +79,8 @@ impl<'a> SessionExecutionLane<'a> {
         // Remember only the original upload on the selected destination.
         // The ABI checks both actual position ports before sharing a buffer.
         let mut uploads = HashMap::new();
-        for (region, part) in execution.partitions.iter().enumerate() {
-            let PartitionRunner::Device(call) = &part.runner else {
+        for (region, part) in execution.program.steps.iter().enumerate() {
+            let RegionTarget::Device(call) = &part.runner else {
                 continue;
             };
             let (past, present) = requested.remove(&region).ok_or_else(|| {
@@ -273,7 +273,7 @@ impl FixedAppendLane<'_> {
             turns: &mut turns,
             next: 0,
         };
-        let outputs = RegionOutputs::bound(self.execution.outputs.len(), |outputs| {
+        let outputs = RegionOutputs::bound(self.execution.program.outputs.len(), |outputs| {
             self.execution.execute_bound_plan(
                 self.native,
                 inputs,
