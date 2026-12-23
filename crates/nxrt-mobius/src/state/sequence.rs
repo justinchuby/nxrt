@@ -597,7 +597,8 @@ impl GraphBuilder {
         spec: RecurrentStateSpec,
         layer: Option<usize>,
     ) -> Result<RecurrentState> {
-        self.declare(replacement(names.group), [spec.port(names, layer)?])
+        let group = replacement(names.group);
+        self.declare(group, [spec.port(names, layer)?])
             .map(RecurrentState)
     }
 
@@ -623,7 +624,8 @@ impl GraphBuilder {
         spec: ConvHistorySpec,
         layer: Option<usize>,
     ) -> Result<ConvHistory> {
-        let edge = self.declare(replacement(names.group), [spec.port(names, layer)?])?;
+        let group = replacement(names.group);
+        let edge = self.declare(group, [spec.port(names, layer)?])?;
         Ok(ConvHistory { edge, spec })
     }
 

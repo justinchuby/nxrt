@@ -9,6 +9,7 @@ mod gpt_decoder;
 mod gpt_neo;
 mod gpt_neox;
 mod mpt;
+mod openai_gpt;
 mod opt;
 mod registry;
 mod resolver;
@@ -24,7 +25,7 @@ use nxrt_loader::{
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::Limits,
-    component::{LinearWeights, TensorBinding},
+    component::{ComponentArtifact, LinearWeights, TensorBinding},
     models::{
         decoder::{BuiltModel, TaskOptions},
         dense::{
@@ -48,7 +49,9 @@ use serde::{
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 pub use encoder::{
-    ImportedEncoderCheckpoint, import_encoder_checkpoint, import_masked_lm_checkpoint,
+    ImportedEncoderCheckpoint, import_albert_pretraining_checkpoint,
+    import_bert_pretraining_checkpoint, import_encoder_checkpoint, import_masked_lm_checkpoint,
+    import_next_sentence_prediction_checkpoint, import_question_answering_checkpoint,
     import_replaced_token_detection_checkpoint, import_sequence_classification_checkpoint,
     import_token_classification_checkpoint,
 };
@@ -154,15 +157,39 @@ fn import_checkpoint_impl(
     }
     .build(&module, options.graph_limits)
     .context("build the portable decoder graph; check geometry and graph limits")?;
-    let (graph, weights) = bind_graph_keyed_weights(
-        model.graph,
-        &source.keyed_files(),
-        Some(admission),
-        &Default::default(),
-    )
-    .context("bind decoder initializers to the original SafeTensors mappings")?;
-    model.graph = graph;
+    let (component, weights) = bind_component(
+        "decoder",
+        ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),
+        &source,
+        admission,
+    )?;
+    (model.graph, model.decoder.state_groups) = component.into_parts();
     Ok(ImportedCheckpoint { model, weights })
+}
+
+/// Use the same owner and final graph checks for every task. Source-specific
+/// results keep their task facts; no graph, tensor or mapping is cloned.
+fn bind_component(
+    name: &str,
+    component: ComponentArtifact,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<(ComponentArtifact, Arc<WeightStore>)> {
+    use nxrt_mobius::assembly::ModelAssembly;
+    let (component, weights) = component.bind_weights(|graph| {
+        bind_graph_keyed_weights(
+            graph,
+            &source.keyed_files(),
+            Some(admission),
+            &Default::default(),
+        )
+        .with_context(|| format!("bind {name} initializers to original SafeTensors mappings"))
+    })?;
+    let (entry, _) = ModelAssembly::new(name, component, weights)
+        .finish()
+        .with_context(|| format!("validate final {name} graph, feedback and retained weights"))?
+        .into_single()?;
+    Ok(entry.into_parts())
 }
 
 fn read_checkpoint_metadata(directory: &Path, member: &str, limit: usize) -> Result<Vec<u8>> {

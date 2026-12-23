@@ -336,6 +336,7 @@ fn definition(
                 projection,
                 groups: kv_heads,
                 widths: [hidden / kv_heads, width, width],
+                output_biases: Default::default(),
             }
         };
         layers.push(DenseLayerDefinition {

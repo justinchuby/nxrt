@@ -27,6 +27,13 @@ let graph = imported.model.graph;
 let weights = imported.weights; // Keep with the graph; owns the original byte windows.
 ```
 
+OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,
+input-major Conv1D projections, and a LayerNorm after each residual branch,
+without a final LayerNorm. Both the original bare namespace and
+`transformer.`-prefixed checkpoints are supported. The original `afn="gelu"`
+uses tanh-approximated GELU. This profile exposes token IDs and positions,
+not optional token-type embeddings.
+
 GPT-2 uses learned absolute positions, fused Q/K/V, affine LayerNorm, and
 the original biased Conv1D projections. Its native `[input, output]` weights
 remain mapped in their original order and use `Gemm` without transposing the
@@ -183,7 +190,7 @@ attention and logits caps. Null caps remain disabled.
 Text-only Gemma 3 additionally applies offset RMSNorm to each Q/K head and
 supports independent default or linear RoPE for full and sliding layers.
 Multimodal Gemma 3 checkpoints are not admitted by this text profile.
-Outside GPT-2, projections retain Transformers' `[output, input]` rows even
+Outside the Conv1D profiles, projections retain Transformers' `[output, input]` rows even
 for square matrices. The model uses the same Mobius dense decoder as GGUF,
 but each importer keeps the checkpoint's own rotary basis. The graph has
 `input_ids`, `position_ids`, and append-only K/V ports, and returns `logits`,
@@ -294,7 +301,7 @@ do not retain classification or pooler parameters for feature extraction.
 `ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
-ALBERT, BERT, MegatronBERT, RemBERT, ELECTRA, Data2VecText, and RoBERTa-family
+ALBERT, BERT, MegatronBERT, RemBERT, ELECTRA, RoFormer, Data2VecText, and RoBERTa-family
 graphs additionally take `token_type_ids`;
 DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R,
 CamemBERT, MPNet, and Data2VecText count non-padding tokens from `pad_token_id + 1` independently
@@ -302,6 +309,27 @@ of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
 declaration.
+
+FNet supports features, masked-language logits, and sequence, token and
+span prediction. It takes `input_ids` and `token_type_ids` without an
+attention mask: all positions, including padding, participate in the
+two-axis Fourier transform. The graph uses standard `DFT`, then selects
+the real part before the original residual normalization.
+
+DeBERTa-v2/v3 supports features, masked-language
+logits and sequence, token and span classification. It retains the original
+relative embeddings and uses standard ONNX operations for content-to-position
+and position-to-content attention, including signed logarithmic buckets.
+Its attention mask covers both queries and keys. The optional grouped
+convolution mixes the original masked embeddings into the first layer's
+output. Projected embeddings apply the original bias-free projection before
+normalization; a token-type input is present only when the checkpoint has the
+corresponding table.
+
+Original DeBERTa supports the corresponding feature and task profiles with
+head-interleaved Q/K/V rows, separate Q and V biases, and query-side attention
+scaling. The original Q/K/V matrix remains mapped without repacking.
+Talking-head projections are not supported.
 
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
@@ -312,6 +340,12 @@ and sequence and token classification. MegatronBERT has no embedding
 normalization: it normalizes before both residual branches and after the
 last layer. Data2VecText uses the RoBERTa-style post-residual layout and
 the original `data2vec_text.` parameter namespace.
+
+RoFormer supports bidirectional feature extraction, masked-language logits,
+and sequence and token classification. It uses the original
+`encoder.embed_positions.weight` sine/cosine table with adjacent-pair rotary
+attention. The checkpoint's `rotary_value` setting controls value rotation;
+the attention mask controls key visibility without renumbering positions.
 
 ALBERT sums and normalizes its original narrow word, position and segment
 embeddings before the learned hidden-width projection. Its encoder reuses
@@ -336,6 +370,10 @@ ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
 for its global and bidirectional local layers. The local mask includes both
 boundaries at distance `local_attention / 2` and combines with the padding
 mask. Both the legacy periodic schedule and resolved `layer_types` are supported.
+Its sequence and token classifiers and span predictor keep the original
+dense–activation–LayerNorm transform and classifier weights. Sequence
+classification chooses the first row or the attention-mask-weighted mean
+before applying that transform, according to `classifier_pooling`.
 
 MPNet uses padding-aware absolute embedding indices and a separate shared
 relative attention bias over physical token positions. Both bare and
@@ -348,6 +386,20 @@ The original transform, LayerNorm and decoder bias are retained. For tied
 heads, an explicitly stored decoder weight or duplicate bias must match the
 original tensor it aliases.
 
+Original BERT checkpoints may store LayerNorm as `gamma` and `beta` and
+include pooler and sentence weights even when declared as `BertForMaskedLM`.
+The importer preserves the original affine pair and omits the unused head
+for masked-language logits or features.
+
+`import_bert_pretraining_checkpoint` supports `BertForPreTraining`,
+`MegatronBertForPreTraining`, and `FNetForPreTraining`. It returns
+`prediction_logits` followed by `seq_relationship_logits`.
+`import_next_sentence_prediction_checkpoint`
+returns only the raw `[1, 2]` sentence logits from a pretraining checkpoint
+or the corresponding `ForNextSentencePrediction` class.
+`import_albert_pretraining_checkpoint` supports `AlbertForPreTraining` and
+returns `prediction_logits` followed by the raw `[1, 2]` `sop_logits`.
+
 `import_sequence_classification_checkpoint` selects raw `[1, num_labels]`
 `logits` for the supported `ForSequenceClassification` architectures. It
 keeps the original first-token pooling transform, activation and classifier
@@ -355,13 +407,20 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, MegatronBERT, DistilBERT, ELECTRA, RemBERT,
+checkpoints for ALBERT, BERT, MegatronBERT, DistilBERT, ELECTRA, RemBERT, MPNet,
 RoBERTa (including PreLayerNorm), XLM-R, XLM-R XL, CamemBERT, and Data2VecText.
 It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
 `logits` in checkpoint label order. The attention mask controls key visibility;
 it does not zero the logits at masked token positions. Feature extraction
 can also load these checkpoints without retaining their classifier.
+
+`import_question_answering_checkpoint` selects extractive
+`ForQuestionAnswering` checkpoints for BERT, MegatronBERT, RemBERT, ALBERT,
+DistilBERT, ELECTRA, RoFormer, MPNet, ModernBERT, and the supported RoBERTa and Data2VecText
+profiles. It returns separate Float32 `[1, sequence]` `start_logits` and
+`end_logits` in that order. The original two-row prediction matrix remains
+intact. Tokenization and selecting spans from the logits are caller-owned.
 
 ## Encoder-decoder generation
 

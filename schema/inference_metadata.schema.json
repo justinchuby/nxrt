@@ -1376,6 +1376,35 @@
       ],
       "type": "object"
     },
+    "CompressedRecordContract": {
+      "additionalProperties": false,
+      "description": "How the runtime groups record and carry ports and maps tokens to records.",
+      "properties": {
+        "indexed": {
+          "default": false,
+          "description": "Whether this compressed layer also carries learned index state\n(`index_key` records and `index_carry` state).",
+          "type": "boolean"
+        },
+        "ratio": {
+          "$ref": "#/$defs/CompressionRatio",
+          "description": "Positive number of source tokens accumulated per emitted record."
+        },
+        "record_format": {
+          "$ref": "#/$defs/CompressedRecordFormat",
+          "description": "Storage representation of the compressed-KV record stream."
+        },
+        "recurrence": {
+          "$ref": "#/$defs/CompressionRecurrence",
+          "default": "standard",
+          "description": "Recurrence discipline used by the compressor."
+        }
+      },
+      "required": [
+        "ratio",
+        "record_format"
+      ],
+      "type": "object"
+    },
     "CompressedRecordFormat": {
       "description": "Graph-visible storage format of compressed attention KV records.",
       "oneOf": [
@@ -5654,6 +5683,28 @@
           ],
           "description": "The versioned checkpoint adapter through which this group's state may\nleave the process portably.\n\nAbsent means the group's state is private: it may still move between\nprocesses, but only through a private runtime protocol that requires a\nmatching protocol and build on both ends (prefill/decode disaggregation,\nencoder/decoder interchange). Those transfers are fast precisely because\nthey are not portable, and treating one as a portable export is how a\ncluster silently corrupts state across a rolling upgrade."
         },
+        "compression": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CompressedRecordContract"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Token-to-record progression shared by a compressed stream and its carries."
+        },
+        "extension": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/StateGroupExtension"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Required runtime service, admitted by exact identity and version."
+        },
         "kind": {
           "$ref": "#/$defs/StateKind",
           "description": "Semantic kind of the state in this group."
@@ -5689,17 +5740,6 @@
           "default": {},
           "type": "object"
         },
-        "properties": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/StateGroupProperties"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "description": "Typed algorithmic properties carried by this state group.\n\nMost state kinds need no additional properties. Compressed-attention\nstate must declare its compression cadence and record representation\nbecause neither is recoverable from tensor names or shapes."
-        },
         "quantization": {
           "anyOf": [
             {
@@ -5710,6 +5750,17 @@
             }
           ],
           "description": "Optional quantized state storage contract (e.g., FP8/INT8/INT4 KV cache\nstorage for long-context or edge serving). Absent means the state uses\nthe tensor contract's unquantized element dtype directly."
+        },
+        "retention": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WindowRetention"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Optional group-wide retention guarantee. Never infer eviction from a graph mask."
         },
         "reuse": {
           "$ref": "#/$defs/StateReuse",
@@ -5753,105 +5804,33 @@
       ],
       "type": "object"
     },
-    "StateGroupProperties": {
-      "description": "Algorithmic properties of a semantic state group.",
-      "oneOf": [
-        {
-          "additionalProperties": false,
-          "description": "Properties shared by the record and carry groups of one compressed-\nattention layer.",
-          "properties": {
-            "indexed": {
-              "default": false,
-              "description": "Whether this compressed layer also carries learned index state\n(`index_key` records and `index_carry` state).",
-              "type": "boolean"
-            },
-            "kind": {
-              "const": "compressed_attention",
-              "type": "string"
-            },
-            "ratio": {
-              "$ref": "#/$defs/CompressionRatio",
-              "description": "Positive number of source tokens accumulated per emitted record."
-            },
-            "record_format": {
-              "$ref": "#/$defs/CompressedRecordFormat",
-              "description": "Storage representation of the compressed-KV record stream."
-            },
-            "recurrence": {
-              "$ref": "#/$defs/CompressionRecurrence",
-              "default": "standard",
-              "description": "Recurrence discipline used by the compressor."
-            }
-          },
-          "required": [
-            "kind",
-            "ratio",
-            "record_format"
-          ],
+    "StateGroupExtension": {
+      "additionalProperties": false,
+      "description": "A required state service outside the built-in runtime contract.",
+      "properties": {
+        "config": {
+          "additionalProperties": true,
+          "description": "Extension-owned structured configuration payload.",
           "type": "object"
         },
-        {
-          "additionalProperties": false,
-          "description": "Per-group sliding-window and attention-sink geometry for hybrid or\nstreaming-window attention layers (supports models with multiple\ndistinct window sizes across layer groups).",
-          "properties": {
-            "kind": {
-              "const": "sliding_attention",
-              "type": "string"
-            },
-            "sink_tokens": {
-              "default": 0,
-              "description": "Leading attention-sink tokens pinned permanently alongside the\nsliding window (StreamingLLM); 0 means no sink tokens.",
-              "format": "uint",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "window_size": {
-              "description": "Maximum number of recent tokens retained in the sliding window.",
-              "format": "uint",
-              "minimum": 1,
-              "type": "integer"
-            }
-          },
-          "required": [
-            "kind",
-            "window_size"
-          ],
-          "type": "object"
+        "identity": {
+          "description": "Namespaced extension identifier (e.g. `pkg.nxrt.ring-kv`).",
+          "minLength": 3,
+          "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
+          "type": "string"
         },
-        {
-          "additionalProperties": false,
-          "description": "Forward-compatible namespaced state-group properties for future\nattention or recurrent state mechanisms without mutating core `v1`.\nFails closed unless the runtime explicitly admits `(identity, version)`.",
-          "properties": {
-            "config": {
-              "additionalProperties": true,
-              "description": "Extension-owned structured configuration payload.",
-              "type": "object"
-            },
-            "identity": {
-              "description": "Namespaced extension identifier (e.g. `pkg.nxrt.ring-kv`).",
-              "minLength": 3,
-              "pattern": "^[a-z][a-z0-9_-]*(\\.[a-z][a-z0-9_-]*)+$",
-              "type": "string"
-            },
-            "kind": {
-              "const": "extension",
-              "type": "string"
-            },
-            "version": {
-              "description": "Exact extension version (e.g. `\"1\"`).",
-              "minLength": 1,
-              "pattern": ".*\\S.*",
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind",
-            "identity",
-            "version"
-          ],
-          "type": "object"
+        "version": {
+          "description": "Exact extension version (e.g. `\"1\"`).",
+          "minLength": 1,
+          "pattern": ".*\\S.*",
+          "type": "string"
         }
-      ]
+      },
+      "required": [
+        "identity",
+        "version"
+      ],
+      "type": "object"
     },
     "StateKind": {
       "description": "Semantic kind of a model state group.",
@@ -7293,6 +7272,29 @@
         }
       ],
       "type": "string"
+    },
+    "WindowRetention": {
+      "additionalProperties": false,
+      "description": "A sliding group may retain this window and its pinned prefix across calls.",
+      "properties": {
+        "sink_tokens": {
+          "default": 0,
+          "description": "Leading attention-sink tokens pinned permanently alongside the\nsliding window (StreamingLLM); 0 means no sink tokens.",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "window_size": {
+          "description": "Maximum number of recent tokens retained in the sliding window.",
+          "format": "uint",
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "window_size"
+      ],
+      "type": "object"
     },
     "WorkflowBranchOutput": {
       "additionalProperties": false,

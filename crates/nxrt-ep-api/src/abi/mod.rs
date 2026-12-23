@@ -81,9 +81,10 @@ pub use device::{
     PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
 };
 pub use device::{
-    CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceInput,
-    PluginDeviceOutput, PluginDeviceStream, PluginDeviceTensor, PluginHardwareDevice,
-    PluginOutputDisposition, PreparedDeviceDispatch, PreparedDeviceWarmup,
+    CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceSequence, PendingDeviceDispatch,
+    PluginDeviceAllocation, PluginDeviceInput, PluginDeviceOutput, PluginDeviceStream,
+    PluginDeviceTensor, PluginHardwareDevice, PluginOutputDisposition, PreparedDeviceDispatch,
+    PreparedDeviceWarmup,
 };
 use host::{HostGraph, HostNode, HostSupportInfo, check_status};
 
@@ -606,6 +607,16 @@ impl PluginLibrary {
         let probe = self.image.extensions().probe_device_available?;
         // SAFETY: `self.image` retains the dynamic library for the duration of the call.
         Some(unsafe { probe(ordinal) == 1 })
+    }
+
+    /// Query the free and total memory visible to this exact plugin image on
+    /// `ordinal`. `None` means the image did not advertise a memory probe.
+    /// This is a snapshot, not an allocation or reservation.
+    pub fn probe_device_memory(
+        &self,
+        ordinal: u32,
+    ) -> Result<Option<extensions::DeviceMemoryInfo>> {
+        self.image.extensions().device_memory(&self.path, ordinal)
     }
 
     /// Query the plugin's live retained object count when it advertises

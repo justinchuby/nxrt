@@ -130,9 +130,8 @@ Do not hand-write this. See [Converting a package](#converting-a-package).
 
 ## Compressed attention state
 
-Packages using the following vocabulary declare `schema_version: v1.8` or
-newer. This fail-closed floor is core conformance, not a model/vendor capability
-flag; packages without compressed state need not opt in.
+Use the current `schema_version: v1` and the explicit `compression` contract
+below. The parser rejects unknown state fields and unsupported schema versions.
 
 Compressed records and fixed compressor carries are separate groups because
 they have different update disciplines:
@@ -140,7 +139,7 @@ they have different update disciplines:
 ```yaml
 compressed_records.2:
   kind: compressed_attention
-  properties: {kind: compressed_attention, ratio: ratio4,
+  compression: {ratio: 4, indexed: true,
                record_format: fp8_e4m3_block64, recurrence: standard}
   sequence_axis: 1
   layout: batch_record_feature
@@ -153,7 +152,7 @@ compressed_records.2:
               role: index_key, layer: 2}
 compressed_carries.2:
   kind: compressed_attention
-  properties: {kind: compressed_attention, ratio: ratio4,
+  compression: {ratio: 4, indexed: true,
                record_format: fp8_e4m3_block64, recurrence: standard}
   layout: batch_carry_slot_stream_feature
   update: {kind: replace}

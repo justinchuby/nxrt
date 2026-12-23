@@ -1220,6 +1220,20 @@ fn check_trace(
     trace
 }
 
+fn paired_gguf_options() -> BuildOptions {
+    BuildOptions {
+        sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
+        context_limit: None,
+        max_layers: 16,
+        max_tensors: 1000,
+        max_nodes: 2000,
+        max_inline_bytes: 65536,
+    }
+}
+
+#[path = "support/paired_import_probe.rs"]
+mod paired_import_probe;
+
 #[test]
 fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
     let fixture = fixture();
@@ -1279,18 +1293,7 @@ fn paired_llama_matches_scalar_prefill_decode_and_both_cache_roles() {
         || Ok(()),
     )
     .unwrap();
-    let gguf_model = onnx_gguf_importer::build(
-        &group,
-        BuildOptions {
-            sequence_source: nxrt_metadata::SequenceInputKind::TokenIds,
-            context_limit: None,
-            max_layers: 16,
-            max_tensors: 1000,
-            max_nodes: 2000,
-            max_inline_bytes: 65536,
-        },
-    )
-    .unwrap();
+    let gguf_model = onnx_gguf_importer::build(&group, paired_gguf_options()).unwrap();
     let hf_info = imported.model.graph_info().unwrap();
     let gguf_info = gguf_model.graph_info().unwrap();
     let hf_abi = imported.model.decoder_abi();

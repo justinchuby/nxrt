@@ -263,6 +263,7 @@ fn definition(
                     )?,
                     groups: heads,
                     widths: [geometry.head_width; 3],
+                    output_biases: Default::default(),
                 },
                 output: roles.linear(&format!("{attention}.dense"), hidden, hidden, bias)?,
                 query_key_norm: QueryKeyNorm::None,

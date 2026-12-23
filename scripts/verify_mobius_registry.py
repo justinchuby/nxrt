@@ -27,6 +27,7 @@ from verify_llguidance_registry import QuietHandler, digest, registry_dependenci
 SUITES = {
     "author": ("public", {
         "custom_module_and_host_factory_write_portable_onnx",
+        "kv_component_emits_portable_and_explicit_variants",
         "custom_pt2_lowering_writes_standard_onnx",
         "registration_and_admission_reject_invalid_contracts",
         "rejected_assemblies_release_provisional_owners",
@@ -34,10 +35,13 @@ SUITES = {
     }),
     "checkpoint": ("public", {
         "independent_checkpoint_convention_keeps_original_weight_owner",
+        "compose_audio_conditioned_decoder_with_typed_feedback",
         "resolver_refuses_wrong_revision_and_releases_bad_bindings",
     }),
     "native": ("portable", {
         "native_cpu_reopens_checkpoint_with_only_packaged_external_weights",
+        "reopen_audio_conditioned_decoder_and_replay_cache",
+        "hand_off_standard_feedback_to_a_guarded_session",
         "native_cpu_reopens_portable_onnx_without_author_or_importers",
     }),
 }

@@ -56,13 +56,32 @@ An unmeasured dispatch or launch cost yields a lower bound, not a point
 estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
 placement summaries price the physical copies that were actually selected.
 
+For required-only explicit Host covers, the linked CPU provider reports
+modeled tensor traffic and work for privately prepared bodies consisting only
+of dense FP32 `Add` and `Relu`, which the required CPU passes do not fuse.
+The report lists each kernel in execution order with no Device launches.
+Broadcasting, unknown geometry, or an unmodeled kernel leaves the entire
+offer unpriced.
+
 `HostRegionOffers::query` binds discovery to a source snapshot, its model
 path and initializer store, and the configured provider instances.
 `HostRegionOffers::plan` compares complete covers of those offers after
-the caller applies placement and resource policy. It neither rediscovers
-nor compiles the offers. A calibrated alternative must be strictly faster
+the caller admits their memory and residency. Its `PlacementControl` applies
+pins, exclusions, and exclusive placement, including the active phase's hard
+overrides. An incompatible cover is skipped, never split or reassigned.
+The comparison rejects memory ceilings and soft preferences rather than
+pretending to price memory it does not know. It neither rediscovers nor
+compiles the offers. A calibrated alternative must be strictly faster
 to displace a priced priority cover; missing work, lower bounds, and ties
-preserve priority. Automatic discovery does not enumerate competing covers.
+preserve priority. `HostRegionOffers::search` can enumerate alternatives from
+the same snapshot, using provider order at each uncovered source node. It
+bounds the additional trials, skips unschedulable covers, and checks memory
+and residency with the caller's admission callback before comparing costs.
+Both methods return a `SelectedHostCover` that keeps the exact source, weights,
+and provider instances alive. `into_session()` compiles only its chosen offers
+and reuses those executables across calls to `run`; it does not rerun placement
+or require that the discovery snapshot stay alive. This explicit search does
+not change ordinary session placement.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
@@ -73,32 +92,48 @@ The native priority adapter keeps already selected regions intact when forming
 later leaf-backed offers. It leaves later regions split if grouping them would
 create a cycle in the selected execution graph.
 
-For static Host graphs, `hetero::plan_with_selected_host_regions` accepts
-whole offers from providers exposing a Host region compiler, then uses ordinary
-leaf providers for the remaining nodes. It validates the full source cover
+For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
+whole offers from providers exposing a Host region compiler. It keeps those
+providers restricted to their selected offers, then asks other providers for
+closed regions around them. Only providers without a Host compiler use the
+leaf adapter. It validates the full source cover
 before execution. The mixed executor confirms each selected offer against
 discovery before compiling it, then runs the artifact through the same
 partition executor and transfer plan. Call `hetero::plan_with_host_region_discovery`
 to select whole Host offers in provider priority order instead of supplying
-them explicitly. Discovery uses the original static graph and its weight store,
+them explicitly. Discovery uses the original graph and its weight store,
 without expanding model-local functions. The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
-for later offers or leaf providers.
-Default Native sessions can use this runner for static numeric graphs
+for later offers or leaf providers. A fully compiled Host cover may keep a
+symbolic or data-dependent tensor inside a region. Its shape relations must
+stay private to that region. Graph I/O and region ports still need fixed
+shapes; covers with legacy leaf regions still need a fully static graph.
+Default Native sessions can use this runner for numeric graphs with fixed ports
 when the Host compiler opts into automatic placement with a CPU fallback.
 Absent offers and offers below the configured cost cutoff go to CPU. The
 cutoff uses the source offers before isolated preparation, and the session
 keeps its existing whole-provider path if the plugin wins all or none of the
-nodes. A mixed session reports the original graph, not its private compiled
-regions. These plans have the same direct-binding and capture restrictions as
+nodes. Eligible linked CPU fallback regions are compiled through a facade over
+the same CPU allocation context. If discovery cannot form a complete compiled
+cover, the prior leaf-based split can still be selected before any Compile.
+A mixed session reports the original graph, not its private compiled regions.
+These plans have the same direct-binding and capture restrictions as
 other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
 For file-backed models, discovery and compilation use the same source model
-path and initializer store. Model-local calls, export, governed resources,
+path and initializer store. The linked CPU compiler applies the caller's
+optimization limit to its private Host program without changing the source
+offer or its ordered ports. Model-local calls, export, governed resources,
 and general cost-aware placement do not use this automatic Host path yet.
-When the Host compiler certifies that it shares its allocator with the exact
-CPU fallback, partition inputs borrow the producer's immutable buffer. Other
-provider pairs still copy across the boundary, even if they report the same
-device ID.
+For an ordered list of explicitly configured Host compilers, the session
+tries the normal whole-provider candidates first. If they decline, eligible
+graphs with fixed ports can use a complete compiled Host cover in the caller's provider
+order before the legacy leaf planner is considered. This explicit order does
+not use the automatic Host-offer cost cutoff. Compile failures are not retried.
+In both automatic and explicit Host covers, a crossing borrows the producer's
+immutable buffer when either Host compiler certifies sharing with the exact
+peer. The planner excludes those edges from transfer cost and rechecks the
+allocator proof before compiling. Other provider pairs still copy across the
+boundary, even if they report the same device ID.
 
 ### Supported graph subset
 
@@ -146,6 +181,11 @@ owner after the last consuming partition.
   `copy_to_host` writes directly into a governed CPU `DeviceBuffer`.
 - There is no intermediate host `Vec` and no whole-session synchronization.
 - Realizations are deduplicated by `(value, destination EP)`.
+- Adjacent Device regions may run as a pair with one bridge fence if both
+  compiled calls certify the exact stream. The second call must not need
+  early staging, and no Device input of the first may need to be reclaimed
+  before the second. Other regions keep their individual fences. This does
+  not enable graph capture.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.

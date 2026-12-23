@@ -1,5 +1,8 @@
 //! ORT model-package directory parsing, variant selection, and path resolution.
 
+mod prepared;
+pub use prepared::{PreparedArtifact, PreparedSelection, PreparedTarget};
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Component as PathComponent, Path, PathBuf};
@@ -513,8 +516,11 @@ impl ModelPackage {
         for component_name in self.manifest.components.keys() {
             let component = self.load_component(component_name)?;
             for (variant_name, variant) in &component.variants {
-                self.describe_selected(component_name, variant_name, variant)?
-                    .resolve()?;
+                let index = self.describe_selected(component_name, variant_name, variant)?;
+                index.resolve()?;
+                for artifact in index.prepared_artifacts()? {
+                    index.resolve_artifact(&artifact.file)?;
+                }
             }
         }
         Ok(())

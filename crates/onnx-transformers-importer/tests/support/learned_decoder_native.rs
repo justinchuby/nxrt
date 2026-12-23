@@ -28,6 +28,15 @@ fn config() -> Value {
 }
 
 pub(super) fn fixture(prefix: &str, tied: bool, kv_heads: usize) -> (Weights, Vec<SourceTensor>) {
+    fixture_with_inner(prefix, tied, kv_heads, INNER)
+}
+
+fn fixture_with_inner(
+    prefix: &str,
+    tied: bool,
+    kv_heads: usize,
+    inner: usize,
+) -> (Weights, Vec<SourceTensor>) {
     let mut weights = Weights::new();
     let mut tensors = Vec::new();
     let mut seed = 0xa39e98bdu32;
@@ -70,8 +79,8 @@ pub(super) fn fixture(prefix: &str, tied: bool, kv_heads: usize) -> (Weights, Ve
         for (role, input, output) in [
             ("attn.c_attn", HIDDEN, HIDDEN + 2 * kv_heads * WIDTH),
             ("attn.c_proj", HIDDEN, HIDDEN),
-            ("mlp.c_fc", HIDDEN, INNER),
-            ("mlp.c_proj", INNER, HIDDEN),
+            ("mlp.c_fc", HIDDEN, inner),
+            ("mlp.c_proj", inner, HIDDEN),
         ] {
             write(format!("{stem}.{role}.weight"), &[input, output], None);
             write(format!("{stem}.{role}.bias"), &[output], None);
@@ -140,6 +149,26 @@ pub(super) fn reference_with_activation(
     (windows, kv_heads): ([Option<usize>; LAYERS], usize),
     activate: impl Fn(f32) -> f32,
 ) -> BTreeMap<String, Vec<f32>> {
+    reference_with_layout(
+        w,
+        ids,
+        positions,
+        tied,
+        scale,
+        (windows, kv_heads, false),
+        activate,
+    )
+}
+
+fn reference_with_layout(
+    w: &Weights,
+    ids: &[i64],
+    positions: &[i64],
+    tied: bool,
+    scale: f32,
+    (windows, kv_heads, post_norm): ([Option<usize>; LAYERS], usize, bool),
+    activate: impl Fn(f32) -> f32,
+) -> BTreeMap<String, Vec<f32>> {
     let kv_width = kv_heads * WIDTH;
     let mut x: Vec<Vec<f32>> = ids
         .iter()
@@ -159,11 +188,14 @@ pub(super) fn reference_with_activation(
         let qkv = x
             .iter()
             .map(|x| {
-                input_major(
-                    w,
-                    &format!("{stem}.attn.c_attn"),
-                    &norm(w, &format!("{stem}.ln_1"), x),
-                )
+                let normalized;
+                let input = if post_norm {
+                    x
+                } else {
+                    normalized = norm(w, &format!("{stem}.ln_1"), x);
+                    &normalized
+                };
+                input_major(w, &format!("{stem}.attn.c_attn"), input)
             })
             .collect::<Vec<_>>();
         for (role, field) in [("key", HIDDEN), ("value", HIDDEN + kv_width)] {
@@ -208,14 +240,28 @@ pub(super) fn reference_with_activation(
             }
             let attn = input_major(w, &format!("{stem}.attn.c_proj"), &context);
             x[t].iter_mut().zip(attn).for_each(|(a, b)| *a += b);
-            let n = norm(w, &format!("{stem}.ln_2"), &x[t]);
-            let mut up = input_major(w, &format!("{stem}.mlp.c_fc"), &n);
+            let normalized;
+            let input = if post_norm {
+                x[t] = norm(w, &format!("{stem}.ln_1"), &x[t]);
+                &x[t]
+            } else {
+                normalized = norm(w, &format!("{stem}.ln_2"), &x[t]);
+                &normalized
+            };
+            let mut up = input_major(w, &format!("{stem}.mlp.c_fc"), input);
             up.iter_mut().for_each(|y| *y = activate(*y));
             let down = input_major(w, &format!("{stem}.mlp.c_proj"), &up);
             x[t].iter_mut().zip(down).for_each(|(a, b)| *a += b);
+            if post_norm {
+                x[t] = norm(w, &format!("{stem}.ln_2"), &x[t]);
+            }
         }
     }
-    let final_rows: Vec<_> = x.iter().map(|x| norm(w, "ln_f", x)).collect();
+    let final_rows: Vec<_> = if post_norm {
+        x
+    } else {
+        x.iter().map(|x| norm(w, "ln_f", x)).collect()
+    };
     let head = if tied { "wte.weight" } else { "lm_head.weight" };
     out.insert(
         "logits".into(),
@@ -233,6 +279,89 @@ pub(super) fn reference_with_activation(
         final_rows.into_iter().flatten().collect(),
     );
     out
+}
+
+#[test]
+fn openai_gpt_keeps_original_conv1d_and_post_residual_norms_during_cached_decode() {
+    for (prefix, tied) in [("", true), ("transformer.", false)] {
+        let root = tempfile::tempdir().unwrap();
+        let (w, mut tensors) = fixture_with_inner(prefix, tied, HEADS, 4 * HIDDEN);
+        tensors.retain(|t| !t.name.starts_with(&format!("{prefix}ln_f.")));
+        for tensor in &mut tensors {
+            if tensor.name == format!("{prefix}wte.weight") {
+                tensor.name = format!("{prefix}tokens_embed.weight");
+            } else if tensor.name == format!("{prefix}wpe.weight") {
+                tensor.name = format!("{prefix}positions_embed.weight");
+            }
+        }
+        let mut cfg = json!({
+            "model_type":"openai-gpt", "architectures":["OpenAIGPTLMHeadModel"],
+            "n_embd":HIDDEN, "n_head":HEADS, "n_layer":LAYERS, "n_positions":CONTEXT, "n_ctx":CONTEXT,
+            "n_special":0, "predict_special_tokens":true, "afn":"gelu", "layer_norm_epsilon":EPS,
+            "vocab_size":VOCAB, "tie_word_embeddings":tied, "dtype":"float32",
+        });
+        write_checkpoint(root.path(), &cfg, &tensors, !tied);
+        let imported = import_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let graph = &imported.model.graph;
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .values()
+                .all(|n| n.is_default_domain() && n.op_type != "RotaryEmbedding")
+        );
+        let layernorm = graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "LayerNormalization")
+            .count();
+        assert_eq!(
+            layernorm,
+            2 * LAYERS,
+            "only the two residual norms per layer are allowed"
+        );
+        for tensor in &tensors {
+            let bound = imported.weights.named_initializer(&tensor.name);
+            if tensor.name.ends_with(".attn.bias") {
+                assert!(bound.is_none());
+            } else {
+                let bound = bound.unwrap_or_else(|| panic!("missing {}", tensor.name));
+                assert_eq!(bound.weight().dims(), tensor.shape);
+                assert_eq!(
+                    imported.weights.bytes(bound.weight()).unwrap(),
+                    tensor.bytes
+                );
+                assert!(
+                    imported
+                        .weights
+                        .external_mmap_provenance(bound.weight())
+                        .is_some()
+                );
+            }
+        }
+        let expected = reference_with_layout(
+            &w,
+            &IDS,
+            &POSITIONS,
+            tied,
+            1. / (WIDTH as f32).sqrt(),
+            ([None; LAYERS], HEADS, true),
+            |y| {
+                0.5 * y
+                    * (1.
+                        + ((2. / std::f32::consts::PI).sqrt() * (y + 0.044715 * y.powi(3))).tanh())
+            },
+        );
+        assert_trace(imported, &expected, HEADS);
+        cfg["n_special"] = json!(1);
+        write_config(root.path(), &cfg);
+        reject(root.path(), "n_special");
+    }
 }
 
 #[test]

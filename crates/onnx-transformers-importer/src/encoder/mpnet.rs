@@ -1,15 +1,21 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, LayerRoles, SharedRelativeBias, hidden_states_head, omit, qualified,
+        AbsoluteEncoder, LayerLayout, LayerRoles, PositionEncoding, SharedRelativeBias,
+        hidden_states_head, omit, qualified,
     },
     checkpoint_head,
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
-use nxrt_mobius::{models::encoder::EncoderPositions, nn::Activation};
+use nxrt_mobius::{
+    models::encoder::{EncoderActivation, EncoderPositions},
+    nn::Activation,
+};
 use serde::{Deserialize, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 const PAD_ID: i64 = 1;
 const BUCKETS: usize = 32;
@@ -32,6 +38,9 @@ struct Config {
     hidden_act: Option<String>,
     layer_norm_eps: Option<f32>,
     tie_word_embeddings: Option<bool>,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
     #[serde(rename = "_name_or_path")]
@@ -48,6 +57,8 @@ struct Config {
     _eos_token_id: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
 }
 
 const LAYERS: LayerRoles = LayerRoles {
@@ -69,16 +80,18 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
     decoder_biases: &["lm_head.bias", "lm_head.decoder.bias"],
 };
 
+const CLASSIFIER: ClassifierRoles = ClassifierRoles {
+    transform: "classifier.dense",
+    output: "classifier.out_proj",
+    activation: EncoderActivation::Tanh,
+};
+
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let c: Config = serde_json::from_slice(bytes)
         .context("read MPNet config.json; supply the original data-only MPNet config")?;
     let head = checkpoint_head(c.architectures.as_deref(), "MPNet")?;
-    ensure!(
-        matches!(head, CheckpointHead::Base | CheckpointHead::MaskedLanguage)
-            && matches!(task, EncoderTask::Features | EncoderTask::MaskedLanguage),
-        "MPNet supports feature extraction and masked-language logits; use MPNetModel or MPNetForMaskedLM with a matching task"
-    );
     task.validate_checkpoint(head, "MPNet")?;
+    let labels = task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
     ensure!(
         c.pad_token_id.is_none_or(|id| id == PAD_ID)
             && c.relative_attention_num_buckets
@@ -132,28 +145,46 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         intermediate: c.intermediate_size,
         layers: c.num_hidden_layers,
         shared_groups: None,
-        heads: c.num_attention_heads,
         vocab: c.vocab_size,
         positions: c.max_position_embeddings,
         context,
         token_types: None,
-        relative_bias: Some(SharedRelativeBias {
+        position_encoding: PositionEncoding::LearnedWithRelativeBias(SharedRelativeBias {
             table: "encoder.relative_attention_bias.weight",
             buckets: BUCKETS,
             max_distance: MAX_DISTANCE,
         }),
         normalization: Default::default(),
+        norm_names: Default::default(),
         epsilon,
         activation,
     };
     let tied = c.tie_word_embeddings.unwrap_or(true);
     Ok(Box::new(move |source| {
-        let definition =
-            encoder.definition(source, dtype, &LAYERS, |roles, prefix, embedding| {
+        let definition = encoder.definition(
+            source,
+            dtype,
+            LayerLayout::Attention {
+                roles: &LAYERS,
+                heads: c.num_attention_heads,
+            },
+            |roles, prefix, embedding| {
                 let pooler = qualified(prefix, "pooler.dense");
                 let hidden = encoder.hidden;
                 omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
                 omit(roles, &format!("{pooler}.bias"), &[hidden])?;
+                if head == CheckpointHead::QuestionAnswering {
+                    return span_prediction(roles, hidden, task);
+                }
+                if let Some(labels) = labels {
+                    if head == CheckpointHead::TokenClassification {
+                        return token_classifier(roles, hidden, labels, task);
+                    }
+                    if task == EncoderTask::SequenceClassification {
+                        return CLASSIFIER.bind(roles, CLASSIFIER.transform, hidden, labels);
+                    }
+                    CLASSIFIER.omit(roles, CLASSIFIER.transform, hidden, labels)?;
+                }
                 if task == EncoderTask::MaskedLanguage {
                     HEAD.bind(
                         roles,
@@ -169,7 +200,8 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                     }
                     Ok(hidden_states_head(hidden))
                 }
-            })?;
+            },
+        )?;
         Ok((
             definition,
             EncoderPositions::PaddingOffset { pad_id: PAD_ID },

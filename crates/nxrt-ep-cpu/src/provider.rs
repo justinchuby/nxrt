@@ -294,13 +294,27 @@ impl CpuExecutionProvider {
     /// Create a compile-only Host facade over this initialized CPU context.
     /// Its region compiler borrows the same allocator, registry and workspace
     /// authorities; it does not initialize an independent CPU fallback.
+    /// Explicit routed-expert policies require the native executor and decline
+    /// this facade.
     pub fn fork_with_host_region_compiler(
         &self,
         compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
-    ) -> Result<std::sync::Arc<Self>> {
-        Ok(std::sync::Arc::new(
+    ) -> Result<Option<std::sync::Arc<Self>>> {
+        if self.expert_target.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(std::sync::Arc::new(
             self.compiler_context()?.with_host_region_compiler(compiler),
-        ))
+        )))
+    }
+
+    /// Prove that two initialized CPU facades allocate through the exact
+    /// same context. A matching CPU device ID alone is not sufficient.
+    pub fn shares_host_allocation_context(&self, other: &Self) -> bool {
+        self.initialized
+            && other.initialized
+            && self.device == other.device
+            && std::sync::Arc::ptr_eq(&self.context, &other.context)
     }
 
     /// Explicit expert eligibility and placement policy for factories that

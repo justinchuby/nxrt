@@ -5,7 +5,10 @@ use nxrt_ep_api::{EpConfig, EpId, SourceRegionClaim};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::graph_rewrite::{OptimizerError, PassContext};
 use nxrt_ir::onnx::{FunctionProto, NodeProto, OperatorSetIdProto};
-use nxrt_ir::{DataType, Graph, ModelFunction, Node, NodeId, TensorData, WeightRef, static_shape};
+use nxrt_ir::{
+    Attribute, DataType, Dim, Graph, ModelFunction, Node, NodeId, TensorData, WeightRef,
+    static_shape,
+};
 use nxrt_session::hetero::{
     HostRegionOffers, ProviderPlacement, execute, plan_with_host_region_discovery,
     plan_with_selected_host_regions,
@@ -120,6 +123,8 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         &graph,
         &providers,
         vec![(EpId(0), missing_output)],
+        &weights,
+        None,
         &limits,
     ) else {
         panic!("a selected Host region must expose its escaping output");
@@ -128,8 +133,14 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
 
     let mut reordered = offer.clone();
     reordered.input_values.reverse();
-    let invalid =
-        plan_with_selected_host_regions(&graph, &providers, vec![(EpId(0), reordered)], &limits)?;
+    let invalid = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), reordered)],
+        &weights,
+        None,
+        &limits,
+    )?;
     let Err(error) = execute(&invalid, &graph, &weights, &providers, &inputs, &limits) else {
         panic!("Compile must not silently change a selected input order");
     };
@@ -140,12 +151,17 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     );
     assert_eq!(unsafe { compiled() }, before);
 
-    let plan =
-        plan_with_selected_host_regions(&graph, &providers, vec![(EpId(0), offer)], &limits)?;
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), offer)],
+        &weights,
+        None,
+        &limits,
+    )?;
     assert_eq!(plan.node_placement[&cpu_node], EpId(1));
     assert_eq!(plan.node_placement[&unselected], EpId(1));
-    assert_eq!(plan.transfers.len(), 1);
-    assert_eq!(plan.transfers[0].value, product);
+    assert!(plan.transfers.is_empty(), "CPU shares the plugin allocator");
     assert_eq!(unsafe { compiled() }, before);
     let mut changed_source = graph.clone();
     changed_source
@@ -171,7 +187,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     );
     assert_eq!(discovered.node_placement[&unselected], EpId(0));
     assert_eq!(discovered.node_placement[&cpu_node], EpId(1));
-    assert_eq!(discovered.transfers.len(), 1);
+    assert!(discovered.transfers.is_empty());
     let outputs = execute(&discovered, &graph, &weights, &providers, &inputs, &limits)?;
     assert_eq!(unsafe { compiled() } - before, 5);
     assert_eq!(outputs[0].to_vec_f32(), [-10., -21.]);
@@ -353,7 +369,7 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     )?);
     let mut loaded = InferenceSession::builder()
         .model(fixture.0.join("model.onnx"))
-        .execution_provider(provider)
+        .execution_provider(provider.clone())
         .build()?;
     if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
         assert!(loaded.heterogeneous_placement_report().is_none());
@@ -376,12 +392,13 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
 
     let weights = Arc::new(Default::default());
     let plugin = &providers[0];
+    let selected_ep = EpId(17);
     let offers = HostRegionOffers::query(
         &comparison_graph,
         Arc::clone(&weights),
         None,
         vec![EpCandidate::from_provider(
-            plugin.ep,
+            selected_ep,
             plugin.provider.clone(),
         )],
         &limits,
@@ -392,20 +409,91 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
             .iter()
             .all(|offer| offer.claim().lowered_work.is_none())
     );
-    let plan = offers.plan([offers.offers().iter().collect()], Default::default())?;
-    assert_eq!(unsafe { compiled() } - before, 20);
-    let outputs = execute(
-        &plan,
-        &comparison_graph,
-        &weights,
-        std::slice::from_ref(plugin),
-        &inputs,
-        &limits,
+    let cover = offers.search(
+        Default::default(),
+        nxrt_session::PlacementControl::new().require_exclusive(selected_ep),
+        |_| Ok(true),
     )?;
+    assert_eq!(unsafe { compiled() } - before, 20);
+    drop(offers);
+    drop(weights);
+    drop(comparison_graph);
+    let mut session = cover.into_session()?;
+    assert_eq!(unsafe { compiled() } - before, 23);
+    assert_eq!(
+        session
+            .outputs()
+            .iter()
+            .map(|output| output.name.as_str())
+            .collect::<Vec<_>>(),
+        ["product", "extra"],
+    );
+    let outputs = session.run(&inputs)?;
     assert_eq!(unsafe { compiled() } - before, 23);
     assert_eq!(outputs[0].to_vec_f32(), [10., 21.]);
     assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
+    let a = Tensor::from_f32(&[2], &[3., -2.])?;
+    let b = Tensor::from_f32(&[2], &[2., 3.])?;
+    let outputs = session.run(&[("a", &a), ("b", &b)])?;
+    assert_eq!(outputs[0].to_vec_f32(), [14., 9.]);
+    assert_eq!(outputs[1].to_vec_f32(), [5., 1.]);
+    assert_eq!(unsafe { compiled() } - before, 23);
+
+    let mut automatic = InferenceSession::from_graph_with_provider(
+        private_nonzero_graph(),
+        Arc::new(Default::default()),
+        std::path::Path::new("."),
+        provider,
+        None,
+    )?;
+    if std::env::var("NXRT_HETERO").as_deref() != Ok("0") {
+        let report = automatic
+            .heterogeneous_placement_report()
+            .expect("a private CPU intermediate must not prevent a compiled Host split");
+        assert!(report.contains("0 cross-provider transfer(s)"));
+        assert!(report.contains("ai.onnx::NonZero"));
+    }
+    let x = Tensor::from_f32(&[4], &[1., 0., 0., 1.])?;
+    assert_eq!(automatic.run(&[("x", &x)])?[0].to_vec_f32(), [2., 4.]);
+    let x = Tensor::from_f32(&[4], &[1., 1., 0., 1.])?;
+    assert_eq!(automatic.run(&[("x", &x)])?[0].to_vec_f32(), [2., 6.]);
     Ok(())
+}
+
+fn private_nonzero_graph() -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let count = graph.intern_symbol("nonzeros");
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let coordinates = graph.create_named_value(
+        "coordinates",
+        DataType::Int64,
+        vec![Dim::Static(1), Dim::Symbolic(count)],
+    );
+    let dimensions = graph.create_named_value("dimensions", DataType::Int64, static_shape([2]));
+    let cast = graph.create_named_value("cast", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    for (op, input, output) in [
+        ("NonZero", x, coordinates),
+        ("Shape", coordinates, dimensions),
+    ] {
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+    }
+    let mut node = Node::new(NodeId(0), "Cast", vec![Some(dimensions)], vec![cast]);
+    node.attributes.insert(
+        "to".into(),
+        Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+    );
+    graph.insert_node(node);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(cast), Some(cast)],
+        vec![y],
+    ));
+    graph
 }
 
 struct FileModel(std::path::PathBuf);

@@ -1,16 +1,21 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, LayerRoles, SharedLayerGroups, hidden_states_head, omit, qualified,
+        AbsoluteEncoder, LayerLayout, LayerRoles, SharedLayerGroups, hidden_states_head, omit,
+        qualified,
     },
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{
+        ClassifierRoles, label_count, span_prediction, task_labels, token_classifier,
+    },
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{ClassifierActivation, EncoderPositions},
+    models::encoder::{
+        EncoderActivation, EncoderHead, EncoderPositions, EncoderPretrainingHead, SentenceObjective,
+    },
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -88,18 +93,40 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "pooler",
     output: "classifier",
-    activation: ClassifierActivation::Tanh,
+    activation: EncoderActivation::Tanh,
+};
+const SOP: ClassifierRoles = ClassifierRoles {
+    output: "sop_classifier.classifier",
+    ..CLASSIFIER
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
     let c: Config = serde_json::from_slice(bytes)
         .context("read ALBERT config.json; supply the original data-only ALBERT config")?;
-    let head = checkpoint_head(c.architectures.as_deref(), "Albert")?;
-    task.validate_checkpoint(head, "ALBERT")?;
-    let labels = head
-        .uses_label_mapping()
-        .then(|| label_count(c.num_labels, c.id2label.as_ref(), c.label2id.as_ref()))
-        .transpose()?;
+    let pretraining =
+        matches!(c.architectures.as_deref(), Some([class]) if class == "AlbertForPreTraining");
+    let head = if pretraining {
+        ensure!(
+            matches!(
+                task,
+                EncoderTask::Features
+                    | EncoderTask::MaskedLanguage
+                    | EncoderTask::AlbertPretraining
+            ),
+            "ALBERT pretraining has masked-language and sentence-order heads; select pretraining, masked-language logits or features"
+        );
+        let rows = label_count(c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
+        ensure!(
+            rows == 2,
+            "ALBERT sentence-order prediction requires two output rows, got num_labels={rows}; restore the original pretraining config"
+        );
+        CheckpointHead::MaskedLanguage
+    } else {
+        let head = checkpoint_head(c.architectures.as_deref(), "Albert")?;
+        task.validate_checkpoint(head, "ALBERT")?;
+        head
+    };
+    let labels = task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
     ensure!(
         c.position_embedding_type
             .as_deref()
@@ -177,23 +204,39 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             inner,
             inner_role: "albert_layers",
         }),
-        heads: c.num_attention_heads,
         vocab: c.vocab_size,
         positions: c.max_position_embeddings,
         context: c.max_position_embeddings,
         token_types: Some(c.type_vocab_size),
-        relative_bias: None,
+        position_encoding: Default::default(),
         normalization: Default::default(),
+        norm_names: Default::default(),
         epsilon,
         activation,
     };
     let tied = c.tie_word_embeddings.unwrap_or(true);
     Ok(Box::new(move |source| {
-        let definition =
-            encoder.definition(source, dtype, &LAYERS, |roles, prefix, embedding| {
+        let definition = encoder.definition(
+            source,
+            dtype,
+            LayerLayout::Attention {
+                roles: &LAYERS,
+                heads: c.num_attention_heads,
+            },
+            |roles, prefix, embedding| {
                 let pooler = qualified(prefix, CLASSIFIER.transform);
                 let hidden = encoder.hidden;
-                if head != CheckpointHead::SequenceClassification {
+                if task == EncoderTask::AlbertPretraining {
+                    return Ok(EncoderHead::Pretraining(Box::new(EncoderPretrainingHead {
+                        masked: HEAD
+                            .bind_head(roles, source, &encoder, embedding, tied, activation)?,
+                        sentence: SOP.bind_head(roles, &pooler, hidden, 2)?,
+                        objective: SentenceObjective::SentenceOrder,
+                    })));
+                }
+                if pretraining {
+                    SOP.omit(roles, &pooler, hidden, 2)?;
+                } else if head != CheckpointHead::SequenceClassification {
                     omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
                     omit(roles, &format!("{pooler}.bias"), &[hidden])?;
                 }
@@ -211,6 +254,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                         labels.context("resolve the ALBERT token label count")?,
                         task,
                     ),
+                    CheckpointHead::QuestionAnswering => span_prediction(roles, hidden, task),
                     CheckpointHead::Base => Ok(hidden_states_head(hidden)),
                     CheckpointHead::SequenceClassification => {
                         let labels = labels.context("resolve the ALBERT sequence label count")?;
@@ -222,7 +266,8 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                         }
                     }
                 }
-            })?;
+            },
+        )?;
         Ok((definition, EncoderPositions::SequenceOrder))
     }))
 }

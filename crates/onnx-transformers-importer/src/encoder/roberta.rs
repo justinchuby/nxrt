@@ -1,17 +1,17 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerRoles, hidden_states_head, omit,
-        qualified,
+        AbsoluteEncoder, AbsoluteNormalization, BERT_LAYERS, LayerLayout, LayerRoles,
+        hidden_states_head, omit, qualified,
     },
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{ClassifierActivation, EncoderPositions},
+    models::encoder::{EncoderActivation, EncoderPositions},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -68,6 +68,12 @@ struct RobertaConfig {
     _tokenizer_class: Option<IgnoredAny>,
     #[serde(rename = "mask_token_id")]
     _mask_token_id: Option<IgnoredAny>,
+    #[serde(rename = "gradient_checkpointing")]
+    _gradient_checkpointing: Option<IgnoredAny>,
+    #[serde(rename = "language")]
+    _language: Option<IgnoredAny>,
+    #[serde(rename = "name")]
+    _name: Option<IgnoredAny>,
 }
 
 const HEAD: MaskedLmRoles = MaskedLmRoles {
@@ -79,7 +85,7 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "classifier.dense",
     output: "classifier.out_proj",
-    activation: ClassifierActivation::Tanh,
+    activation: EncoderActivation::Tanh,
 };
 
 struct Profile {
@@ -193,16 +199,12 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
     })?;
     let head = checkpoint_head(config.architectures.as_deref(), profile.class_stem)?;
     task.validate_checkpoint(head, namespace)?;
-    let labels = head
-        .uses_label_mapping()
-        .then(|| {
-            label_count(
-                config.num_labels,
-                config.id2label.as_ref(),
-                config.label2id.as_ref(),
-            )
-        })
-        .transpose()?;
+    let labels = task_labels(
+        head,
+        config.num_labels,
+        config.id2label.as_ref(),
+        config.label2id.as_ref(),
+    )?;
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "{namespace} feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -274,14 +276,14 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
         let encoder = AbsoluteEncoder {
             embedding_projection: None,
             shared_groups: None,
-            relative_bias: None,
+            position_encoding: Default::default(),
             normalization: profile.normalization,
+            norm_names: Default::default(),
             namespace,
             weight_prefix: profile.weight_prefix,
             hidden,
             intermediate: config.intermediate_size,
             layers: config.num_hidden_layers,
-            heads: config.num_attention_heads,
             vocab,
             positions: config.max_position_embeddings,
             context,
@@ -289,8 +291,14 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
             epsilon: config.layer_norm_eps,
             activation,
         };
-        let model =
-            encoder.definition(source, dtype, profile.layers, |roles, prefix, embedding| {
+        let model = encoder.definition(
+            source,
+            dtype,
+            LayerLayout::Attention {
+                roles: profile.layers,
+                heads: config.num_attention_heads,
+            },
+            |roles, prefix, embedding| {
                 if task == EncoderTask::MaskedLanguage {
                     return HEAD.bind(
                         roles,
@@ -300,6 +308,20 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
                         config.tie_word_embeddings.unwrap_or(true),
                         Activation::GeluErf,
                     );
+                }
+                if matches!(
+                    head,
+                    CheckpointHead::Base | CheckpointHead::QuestionAnswering
+                ) {
+                    omit(
+                        roles,
+                        &qualified(prefix, "pooler.dense.weight"),
+                        &[hidden, hidden],
+                    )?;
+                    omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
+                }
+                if head == CheckpointHead::QuestionAnswering {
+                    return span_prediction(roles, hidden, task);
                 }
                 if let Some(labels) = labels {
                     if head == CheckpointHead::TokenClassification {
@@ -311,16 +333,10 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
                     CLASSIFIER.omit(roles, CLASSIFIER.transform, hidden, labels)?;
                 } else if head == CheckpointHead::MaskedLanguage {
                     HEAD.omit(roles, &encoder)?;
-                } else {
-                    omit(
-                        roles,
-                        &qualified(prefix, "pooler.dense.weight"),
-                        &[hidden, hidden],
-                    )?;
-                    omit(roles, &qualified(prefix, "pooler.dense.bias"), &[hidden])?;
                 }
                 Ok(hidden_states_head(hidden))
-            })?;
+            },
+        )?;
         Ok((
             model,
             EncoderPositions::PaddingOffset {

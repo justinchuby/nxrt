@@ -297,41 +297,38 @@ pub(super) fn validate_pipeline_extensions(
             );
         }
     }
-    let check_state_group_ext = |wf: &crate::schema::WorkflowSpec,
-                                 prefix: &str,
-                                 errors: &mut Vec<String>| {
-        if let Some(serving) = &wf.serving {
-            for (group_name, group) in &serving.state_service.groups {
-                if let Some(crate::schema::StateGroupProperties::Extension {
-                    identity,
-                    version,
-                    ..
-                }) = &group.properties
-                {
-                    let path =
-                        format!("{prefix}.serving.state_service.groups.{group_name}.properties");
-                    if !is_valid_extension_id(identity) {
-                        errors.push(format!(
-                            "{path}.identity '{identity}' is not a valid namespaced extension \
-                             identifier"
-                        ));
-                    } else if version.trim().is_empty() {
-                        errors.push(format!(
-                            "{path}.version must be a non-empty contract version string"
-                        ));
-                    } else if !supported_extensions
-                        .iter()
-                        .any(|(s_id, s_ver)| *s_id == identity && *s_ver == version)
+    let check_state_group_ext =
+        |wf: &crate::schema::WorkflowSpec, prefix: &str, errors: &mut Vec<String>| {
+            if let Some(serving) = &wf.serving {
+                for (group_name, group) in &serving.state_service.groups {
+                    if let Some(crate::schema::StateGroupExtension {
+                        identity, version, ..
+                    }) = group.extension.as_deref()
                     {
-                        errors.push(format!(
-                            "{path} requires state-group extension '{identity}@{version}', \
+                        let path =
+                            format!("{prefix}.serving.state_service.groups.{group_name}.extension");
+                        if !is_valid_extension_id(identity) {
+                            errors.push(format!(
+                                "{path}.identity '{identity}' is not a valid namespaced extension \
+                             identifier"
+                            ));
+                        } else if version.trim().is_empty() {
+                            errors.push(format!(
+                                "{path}.version must be a non-empty contract version string"
+                            ));
+                        } else if !supported_extensions
+                            .iter()
+                            .any(|(s_id, s_ver)| *s_id == identity && *s_ver == version)
+                        {
+                            errors.push(format!(
+                                "{path} requires state-group extension '{identity}@{version}', \
                              which this runtime does not implement"
-                        ));
+                            ));
+                        }
                     }
                 }
             }
-        }
-    };
+        };
     check_state_group_ext(&pipeline.workflow, "pipeline.workflow", errors);
     for (wf_name, wf) in &pipeline.additional_workflows {
         check_state_group_ext(
@@ -669,6 +666,18 @@ fn find_speculative_region(
             .chain(default.iter().map(AsRef::as_ref))
             .any(|nested| find_speculative_region(nested, proposer, target, region)),
         WorkflowStep::Invoke { .. } | WorkflowStep::Emit { .. } => false,
+    }
+}
+
+impl WorkflowSpec {
+    /// Components actually invoked, including nested branches and loop setup.
+    /// Additional workflows share the primary registry but have their own state.
+    pub fn invoked_components(&self) -> BTreeSet<String> {
+        let mut invoked = BTreeSet::new();
+        for step in &self.steps {
+            collect_invoked_components(step, &mut invoked);
+        }
+        invoked
     }
 }
 

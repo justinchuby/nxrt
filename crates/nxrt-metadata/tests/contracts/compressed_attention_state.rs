@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use nxrt_metadata::{
-    CompressedRecordFormat, CompressionRatio, SUPPORTED_SCHEMA_VERSION, StateGroupProperties,
+    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, SUPPORTED_SCHEMA_VERSION,
     StateKind, StatePortRole, StateUpdate, load_metadata_from_dir, parse_metadata,
     parse_metadata_json,
     state_plan::{StateCoordinateDomain, StateSemanticRole, resolve_state_plan},
@@ -43,8 +43,7 @@ fn compressed_document() -> serde_json::Value {
                         "groups": {
                             "compressed_records.0": {
                                 "kind": "compressed_attention",
-                                "properties": {
-                                    "kind": "compressed_attention",
+                                "compression": {
                                     "ratio": 4,
                                     "indexed": true,
                                     "record_format": "fp8_e4m3_block64",
@@ -181,7 +180,7 @@ fn matching_errors(metadata: &nxrt_metadata::InferenceMetadata, needle: &str) ->
 }
 
 #[test]
-fn canonical_schedule_lowers_exact_21_20_properties() {
+fn canonical_schedule_lowers_exact_21_20_compression() {
     let metadata = fixture();
     assert_eq!(
         version::normalize(metadata.schema_version.as_deref()).unwrap(),
@@ -197,21 +196,21 @@ fn canonical_schedule_lowers_exact_21_20_properties() {
             .all(|port| port.batch_axis == Some(0)),
         "the lowered ABI must carry the canonical request axis instead of guessing axis zero"
     );
-    let properties = abi
+    let compression = abi
         .state_groups
         .iter()
         .filter(|group| {
             group.kind == StateKind::CompressedAttention
                 && matches!(group.update, Some(StateUpdate::Append))
         })
-        .map(|group| group.properties.clone().expect("typed properties"))
+        .map(|group| group.compression.expect("typed compression"))
         .collect::<Vec<_>>();
     assert_eq!(
-        properties
+        compression
             .iter()
-            .filter(|properties| matches!(
-                properties,
-                StateGroupProperties::CompressedAttention {
+            .filter(|compression| matches!(
+                compression,
+                CompressedRecordContract {
                     ratio,
                     record_format: CompressedRecordFormat::Fp8E4m3Block64,
                     indexed: true,
@@ -222,11 +221,11 @@ fn canonical_schedule_lowers_exact_21_20_properties() {
         21
     );
     assert_eq!(
-        properties
+        compression
             .iter()
-            .filter(|properties| matches!(
-                properties,
-                StateGroupProperties::CompressedAttention {
+            .filter(|compression| matches!(
+                compression,
+                CompressedRecordContract {
                     ratio,
                     record_format: CompressedRecordFormat::F32,
                     indexed: false,
@@ -280,9 +279,9 @@ fn malformed_and_unknown_compressed_fields_fail_closed() {
         ),
         (
             "zero compression ratio",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/properties/ratio",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression/ratio",
             serde_json::json!(0),
-            "properties",
+            "compression",
             "nonzero",
         ),
         (
@@ -301,10 +300,10 @@ fn malformed_and_unknown_compressed_fields_fail_closed() {
         ),
         (
             "malformed compression recurrence",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/properties/recurrence",
-            serde_json::json!(4),
-            "properties",
-            "invalid type",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression/recurrence",
+            serde_json::json!("future_recurrence"),
+            "compression.recurrence",
+            "unknown variant",
         ),
         (
             "malformed snapshot capability",
@@ -324,14 +323,14 @@ fn malformed_and_unknown_compressed_fields_fail_closed() {
     let mut missing = compressed_document();
     object_at_mut(
         &mut missing,
-        "/pipeline/workflow/serving/state_service/groups/compressed_records.0/properties",
+        "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression",
     )
     .remove("record_format")
     .expect("fixture declares record_format");
     assert_rejected_in_every_input_form(
         "missing record format",
         &missing,
-        "properties",
+        "compression",
         "missing field `record_format`",
     );
 }
@@ -353,10 +352,10 @@ fn unknown_fields_fail_closed_at_every_compressed_state_object_boundary() {
             "state_service.groups",
         ),
         (
-            "compressed properties",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/properties",
+            "compression contract",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression",
             "future_compression_codec",
-            "properties",
+            "compression",
         ),
         (
             "state reuse",
@@ -499,6 +498,9 @@ fn published_schema_closes_every_compressed_state_object() {
         "ServingServiceContract",
         "StateServiceContract",
         "StateGroupContract",
+        "CompressedRecordContract",
+        "WindowRetention",
+        "StateGroupExtension",
         "StateCheckpointContract",
         "StateReuse",
         "StateGroupCapabilities",
@@ -511,17 +513,16 @@ fn published_schema_closes_every_compressed_state_object() {
         );
     }
 
-    for definition in ["StateGroupProperties", "StateUpdate"] {
-        let variants = schema["$defs"][definition]["oneOf"]
-            .as_array()
-            .unwrap_or_else(|| panic!("{definition} has tagged object variants"));
-        assert!(
-            variants
-                .iter()
-                .all(|variant| variant["additionalProperties"] == serde_json::json!(false)),
-            "{definition} variants must reject fields outside the typed core schema: {variants:#?}"
-        );
-    }
+    let definition = "StateUpdate";
+    let variants = schema["$defs"][definition]["oneOf"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{definition} has tagged object variants"));
+    assert!(
+        variants
+            .iter()
+            .all(|variant| variant["additionalProperties"] == serde_json::json!(false)),
+        "{definition} variants must reject fields outside the typed core schema: {variants:#?}"
+    );
 }
 
 #[test]
@@ -558,18 +559,35 @@ fn compressed_records_and_carries_are_attention_state() {
 }
 
 #[test]
-fn compressed_group_without_properties_is_rejected() {
+fn compressed_group_without_compression_is_rejected() {
     let mut metadata = fixture();
     let group = state_service(&mut metadata)
         .groups
         .get_mut("compressed_records.0")
         .unwrap();
-    group.properties = None;
+    group.compression = None;
     let errors = validate_metadata(&metadata).unwrap_err();
     assert!(
         errors
             .iter()
-            .any(|error| error.contains("no compressed_attention properties"))
+            .any(|error| error.contains("no compression contract"))
+    );
+}
+
+#[test]
+fn compression_is_reserved_for_record_and_carry_groups() {
+    let mut metadata = fixture();
+    state_service(&mut metadata)
+        .groups
+        .get_mut("compressed_records.0")
+        .unwrap()
+        .kind = StateKind::Recurrent;
+    assert!(
+        validate_metadata(&metadata)
+            .unwrap_err()
+            .iter()
+            .any(|error| error.contains("compressed_records.0")
+                && error.contains("only compressed_attention"))
     );
 }
 
@@ -620,7 +638,7 @@ fn fp4_is_not_a_compressed_kv_record_format() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap();
-    group.properties = Some(StateGroupProperties::CompressedAttention {
+    group.compression = Some(CompressedRecordContract {
         ratio: CompressionRatio::new(4).unwrap(),
         record_format: CompressedRecordFormat::Fp4E2m1Block32,
         indexed: true,
@@ -641,7 +659,7 @@ fn unsupported_compression_recurrence_is_rejected() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap();
-    group.properties = Some(StateGroupProperties::CompressedAttention {
+    group.compression = Some(CompressedRecordContract {
         ratio: CompressionRatio::new(4).unwrap(),
         record_format: CompressedRecordFormat::Fp8E4m3Block64,
         indexed: true,
@@ -703,20 +721,23 @@ fn duplicate_layer_role_is_reported_once_by_the_property_index() {
 }
 
 #[test]
-fn contradictory_layer_properties_are_reported_once_by_the_property_index() {
+fn contradictory_compression_contracts_are_reported_once_per_layer() {
     let mut metadata = fixture();
     state_service(&mut metadata)
         .groups
         .get_mut("compressed_carries.0")
         .unwrap()
-        .properties = Some(StateGroupProperties::CompressedAttention {
+        .compression = Some(CompressedRecordContract {
         ratio: CompressionRatio::new(128).unwrap(),
         record_format: CompressedRecordFormat::F32,
         indexed: false,
         recurrence: nxrt_metadata::CompressionRecurrence::Standard,
     });
 
-    let errors = matching_errors(&metadata, "contradictory properties across state groups");
+    let errors = matching_errors(
+        &metadata,
+        "contradictory compression contracts across state groups",
+    );
     assert_eq!(errors.len(), 1, "{errors:#?}");
 }
 

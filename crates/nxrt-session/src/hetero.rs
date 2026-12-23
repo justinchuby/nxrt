@@ -31,10 +31,11 @@
 //!
 //! ## Deferred scope
 //!
-//! This slice deliberately supports fully-static, tensor-only DAGs only.
+//! Mixed plans require tensor-only DAGs with fixed boundary shapes.
+//! Fully compiled Host plans may have private dynamic intermediates.
 //! Persistent state bindings, control flow, sequences, view-producing kernels,
-//! dynamic shapes, partition-level CUDA-graph capture, and multi-GPU peer
-//! copies fail closed before execution.
+//! dynamic boundary shapes, partition-level CUDA-graph capture, and multi-GPU
+//! peer copies fail closed before execution.
 
 use nxrt_cost_model::PlacementCostModel;
 use nxrt_loader::OnnxLoadLimits;
@@ -61,7 +62,7 @@ use nxrt_tracer::TraceContext;
 
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
-use crate::placement::{EpCandidate, PlacementPlanner};
+use crate::placement::{EpCandidate, PlacementControl, PlacementPlanner};
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
 /// Exhaustive source classification for a value with no producing node.
@@ -204,33 +205,29 @@ pub struct HeterogeneousPlan {
     // The absolute source model path seen during Host capability discovery.
     host_model_path: Option<PathBuf>,
     host_offer_weights: Option<Weak<WeightStore>>,
-    shared_host_boundary: Option<SharedHostBoundary>,
+    shared_host_boundaries: Box<[(EpId, EpId)]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SharedHostBoundary {
-    host: EpId,
-    fallback: EpId,
+fn shares_host_boundary(
+    from: &Arc<dyn ExecutionProvider>,
+    to: &Arc<dyn ExecutionProvider>,
+) -> bool {
+    let device = from.device_id();
+    device.is_host_accessible()
+        && device == to.device_id()
+        && (from
+            .host_region_compiler()
+            .is_some_and(|compiler| compiler.shares_host_buffers_with(to))
+            || to
+                .host_region_compiler()
+                .is_some_and(|compiler| compiler.shares_host_buffers_with(from)))
 }
 
-impl SharedHostBoundary {
-    fn between(host: &ProviderPlacement, fallback: &ProviderPlacement) -> Option<Self> {
-        let device = host.provider.device_id();
-        (device.is_host_accessible()
-            && device == fallback.provider.device_id()
-            && host
-                .provider
-                .host_region_compiler()?
-                .shares_host_buffers_with(&fallback.provider))
-        .then_some(Self {
-            host: host.ep,
-            fallback: fallback.ep,
-        })
-    }
-
-    fn covers(self, from: EpId, to: EpId) -> bool {
-        (from == self.host && to == self.fallback) || (from == self.fallback && to == self.host)
-    }
+fn host_provider(providers: &[ProviderPlacement], ep: EpId) -> Option<&Arc<dyn ExecutionProvider>> {
+    providers
+        .iter()
+        .find(|slot| slot.ep == ep)
+        .map(|slot| &slot.provider)
 }
 
 fn provider_partitions(
@@ -387,6 +384,11 @@ fn plan_transfers(
 }
 
 pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
+    validate_mixed_tensor_graph(graph)?;
+    validate_static_values(graph, graph.values().keys())
+}
+
+fn validate_mixed_tensor_graph(graph: &Graph) -> Result<()> {
     validate_top_level_tensor_graph(graph)?;
     if graph.overridable_initializer_inputs().next().is_some() {
         return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -396,7 +398,12 @@ pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
                 .into(),
         });
     }
-    for (value_id, value) in graph.values().iter() {
+    Ok(())
+}
+
+fn validate_static_values(graph: &Graph, ids: impl IntoIterator<Item = ValueId>) -> Result<()> {
+    for value_id in ids {
+        let value = graph.value(value_id);
         if value
             .tensor_shape()
             .and_then(|shape| as_static_shape(shape))
@@ -404,9 +411,9 @@ pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "value {} ({}) has unknown rank or symbolic shape {:?}; the first execution slice requires \
-                     fully static tensor shapes so all provider kernels and governed boundary \
-                     allocations are validated before any node executes",
+                    "value {} ({}) has unknown rank or symbolic shape {:?}; mixed execution requires \
+                     fixed shapes for caller-owned buffers. Specialize this value or keep it private \
+                     to a compiled Host region",
                     value_id.0,
                     value.name.as_deref().unwrap_or("<unnamed>"),
                     value.shape()
@@ -480,7 +487,7 @@ pub fn plan(
     plan_selected_regions(graph, legalized, regions)
 }
 
-/// Discover and select whole static Host offers in provider priority order.
+/// Discover and select whole Host offers with fixed ports in provider priority order.
 /// Within each provider, prefer the first eligible offer in discovery order.
 /// This API uses the supplied source snapshot without expanding model functions.
 /// Supply its weight store so discovery can inspect external initializers.
@@ -491,7 +498,7 @@ pub fn plan_with_host_region_discovery(
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
     let regions = discover_host_region_cover(graph, providers, weights, limits, None, false)?;
-    plan_selected_regions(graph.clone(), true, regions)
+    plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
 }
 
 pub(crate) fn plan_automatic_host_split(
@@ -502,27 +509,37 @@ pub(crate) fn plan_automatic_host_split(
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
     let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
-    if !regions
-        .iter()
-        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
-        || !regions
-            .iter()
-            .any(|region| region.execution == PartitionExecution::Extracted)
+    let primary = providers[0].ep;
+    if !regions.iter().any(|region| {
+        region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
+    }) || !regions.iter().any(|region| region.ep != primary)
     {
         return Ok(None);
     }
-    let mut plan = plan_selected_regions(graph.clone(), true, regions)?;
+    let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
-    if let [host, fallback] = providers
-        && let Some(shared) = SharedHostBoundary::between(host, fallback)
+    Ok(Some(plan))
+}
+
+pub(crate) fn plan_ordered_host_split(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    weights: &WeightStore,
+    limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
+) -> Result<Option<HeterogeneousPlan>> {
+    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, false)?;
+    if regions
+        .iter()
+        .any(|region| !matches!(region.execution, PartitionExecution::CompiledHost(_)))
+        || regions
+            .first()
+            .is_none_or(|first| regions.iter().all(|region| region.ep == first.ep))
     {
-        let before = plan.transfers.len();
-        plan.transfers
-            .retain(|transfer| !shared.covers(transfer.from_ep, transfer.to_ep));
-        if plan.transfers.len() != before {
-            plan.shared_host_boundary = Some(shared);
-        }
+        return Ok(None);
     }
+    let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
+    plan.host_model_path = model_path.map(Path::to_path_buf);
     Ok(Some(plan))
 }
 
@@ -548,32 +565,68 @@ fn discover_host_region_cover(
     )
 }
 
-/// Plan an explicit set of already selected Host offers, filling uncovered
-/// nodes with leaf-backed providers in priority order. Offers are kept whole
-/// and checked against the source graph before compilation.
+fn validate_host_offer_path(model_path: Option<&Path>) -> Result<()> {
+    if model_path.is_some_and(|path| !path.is_absolute()) {
+        return Err(SessionError::Internal(
+            "Host offer discovery requires the absolute source model path; resolve the path before querying file-backed offers".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Plan an explicit set of already selected Host offers. Providers named in
+/// `selected` are restricted to those offers. Other providers may offer
+/// further compiled regions around them in priority order, or use the legacy
+/// leaf adapter if they have no Host compiler. All compiled offers use this
+/// original source, model path and initializer store.
 pub fn plan_with_selected_host_regions(
     graph: &Graph,
     providers: &[ProviderPlacement],
     selected: Vec<(EpId, SourceRegionClaim)>,
+    weights: &Arc<WeightStore>,
+    model_path: Option<&Path>,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
     if selected.is_empty() {
         return plan(graph, providers, limits);
     }
+    validate_host_offer_path(model_path)?;
     validate_source_for_host_regions(graph, providers, limits)?;
+    let seeded: HashSet<_> = selected.iter().map(|(ep, _)| *ep).collect();
     let regions = selected_host_partitions(providers, selected)?;
-    let leaf_providers: Vec<_> = providers
+    let fallback_providers: Vec<_> = providers
         .iter()
-        .filter(|slot| slot.provider.host_region_compiler().is_none())
+        .filter(|slot| !seeded.contains(&slot.ep))
         .cloned()
         .collect();
-    if leaf_providers.is_empty() {
-        return plan_selected_regions(graph.clone(), true, regions);
+    let source = Arc::new(graph.clone());
+    let mut regions = if fallback_providers.is_empty() {
+        regions
+    } else {
+        let cache = source_view_cache(&source)?;
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        select_priority_regions(
+            &source,
+            &cache,
+            &fallback_providers,
+            regions,
+            Some(HostOfferDiscovery {
+                initializers: &resolver,
+                model_path,
+                automatic: false,
+            }),
+        )?
+        .into_cover(&source, &cache)
+    };
+    for region in &mut regions {
+        if let PartitionExecution::CompiledHost(offer) = &mut region.execution {
+            offer.source = Some(Arc::downgrade(&source));
+        }
     }
-    let cache = source_view_cache(graph)?;
-    let regions = select_priority_regions(graph, &cache, &leaf_providers, regions, None)?
-        .into_cover(graph, &cache);
-    plan_selected_regions(graph.clone(), true, regions)
+    let mut plan = plan_host_cover(source, regions, |ep| host_provider(providers, ep))?;
+    plan.host_model_path = model_path.map(Path::to_path_buf);
+    plan.host_offer_weights = Some(Arc::downgrade(weights));
+    Ok(plan)
 }
 
 /// An explicit static mixed cover. Host assignments are supplied by the
@@ -620,7 +673,8 @@ impl SelectedDeviceCover {
                 placement_summary: "select at least one complete region from a caller-buffer CPU compiler for the Host part of the mixed cover".into(),
             });
         }
-        validate_source_for_host_regions(graph, &providers, limits)?;
+        validate_region_source(graph, &providers, limits)?;
+        validate_execution_subset(graph)?;
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let host_boundary = OrtGraphView::new(&view);
@@ -725,7 +779,9 @@ impl SelectedDeviceCover {
                 "provider '{}' is not a Native Device plugin; select a compatible governed plugin", device.name(),
             )))?;
         let (providers, device_id) = Self::device_cover_providers(host, device.clone(), plugin)?;
-        match validate_source_for_host_regions(graph, &providers, limits) {
+        match validate_region_source(graph, &providers, limits)
+            .and_then(|()| validate_execution_subset(graph))
+        {
             Ok(()) => {}
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                 tracing::trace!(%placement_summary, "declining automatic static mixed Device cover");
@@ -948,6 +1004,58 @@ pub struct HostRegionOffers {
     model_path: Option<PathBuf>,
     candidates: Vec<EpCandidate>,
     offers: Vec<HostRegionOffer>,
+    limits: OnnxLoadLimits,
+}
+
+type RankedHostCover = (Option<std::time::Duration>, HeterogeneousPlan);
+
+/// An admitted Host cover and the exact source, weights and providers that
+/// issued its offers. Its execution plan is inspectable but not mutable.
+pub struct SelectedHostCover {
+    plan: HeterogeneousPlan,
+    weights: Arc<WeightStore>,
+    providers: Vec<ProviderPlacement>,
+    limits: OnnxLoadLimits,
+}
+
+impl std::fmt::Debug for SelectedHostCover {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedHostCover")
+            .field("partitions", &self.plan.partitions.len())
+            .field("transfers", &self.plan.transfers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SelectedHostCover {
+    pub fn plan(&self) -> &HeterogeneousPlan {
+        &self.plan
+    }
+
+    /// Compile the selected offers once into a reusable Native session.
+    /// The caller has already admitted the cover's resources. The compiled
+    /// regions keep their original source ports and use required rewrites only.
+    /// The session uses the graph's I/O metadata and default runtime settings;
+    /// model-container metadata is not part of an offer snapshot.
+    /// Use owned tensors with `InferenceSession::run`; persistent bindings and
+    /// capture remain unavailable on this path.
+    pub fn into_session(self) -> Result<crate::InferenceSession> {
+        let source = self.plan.legalized_graph.as_ref().cloned().ok_or_else(|| {
+            SessionError::Internal(
+                "selected Host cover has no source snapshot; discover and select the offers again"
+                    .into(),
+            )
+        })?;
+        let execution = crate::session_build::build_selected_host_cover(
+            self.plan,
+            &source,
+            &self.weights,
+            &self.providers,
+            &self.limits,
+        )?;
+        Ok(crate::InferenceSession::from_selected_host_cover(execution))
+    }
 }
 
 impl HostRegionOffers {
@@ -961,11 +1069,7 @@ impl HostRegionOffers {
         candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
-        if model_path.is_some_and(|path| !path.is_absolute()) {
-            return Err(SessionError::Internal(
-                "Host offer discovery requires the absolute source model path; resolve the path before querying file-backed offers".into(),
-            ));
-        }
+        validate_host_offer_path(model_path)?;
         let providers: Vec<_> = candidates
             .iter()
             .map(|candidate| ProviderPlacement {
@@ -978,17 +1082,22 @@ impl HostRegionOffers {
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let mut offers = Vec::new();
         for provider in providers {
-            require_host_region_compiler(&provider)?;
+            let compiler = require_host_region_compiler(&provider)?;
             let claims = SourceRegionClaim::query(
                 provider.provider.as_ref(),
                 &source,
                 &resolver,
                 model_path,
             )?;
-            offers.extend(claims.into_iter().map(|claim| HostRegionOffer {
-                provider: provider.clone(),
-                claim,
-            }));
+            for mut claim in claims {
+                if claim.lowered_work.is_none() {
+                    claim.lowered_work = compiler.required_host_work(&source, &claim)?;
+                }
+                offers.push(HostRegionOffer {
+                    provider: provider.clone(),
+                    claim,
+                });
+            }
         }
         Ok(Self {
             source,
@@ -996,6 +1105,7 @@ impl HostRegionOffers {
             model_path: model_path.map(Path::to_path_buf),
             candidates,
             offers,
+            limits: *limits,
         })
     }
 
@@ -1004,10 +1114,11 @@ impl HostRegionOffers {
     }
 
     /// Choose among complete covers of this snapshot's offers in priority
-    /// order, without rediscovery or compilation. The caller must first apply
-    /// its pins, exclusions, and memory/residency budgets. Partial, overlapping,
-    /// or unschedulable covers are errors, never filled with leaves. Execute the
-    /// result with the same providers and initializer store used for discovery.
+    /// order, without rediscovery or compilation. Apply pins, exclusions, and
+    /// exclusivity to whole covers, without splitting any offers. The caller
+    /// must first admit memory and residency for each alternative. Partial,
+    /// overlapping, or unschedulable covers are errors, never filled with leaves.
+    /// The result retains the providers and initializer store used for discovery.
     ///
     /// An alternative displaces the current winner only when both estimates
     /// are complete and it is strictly faster. Keep priority when estimates
@@ -1016,10 +1127,15 @@ impl HostRegionOffers {
         &'a self,
         covers: impl IntoIterator<Item = Vec<&'a HostRegionOffer>>,
         model: PlacementCostModel,
-    ) -> Result<HeterogeneousPlan> {
+        control: PlacementControl,
+    ) -> Result<SelectedHostCover> {
         let issued: HashSet<_> = self.offers.iter().map(std::ptr::from_ref).collect();
-        let planner = PlacementPlanner::new(self.candidates.clone()).with_cost_model(model);
+        let planner = PlacementPlanner::new(self.candidates.clone())
+            .with_cost_model(model)
+            .with_control(control);
+        let constraints = planner.host_cover_constraints(&self.source)?;
         let mut best = None;
+        let mut first_decline = None;
         for (index, selected) in covers.into_iter().enumerate() {
             let mut regions = Vec::with_capacity(selected.len());
             for offer in selected {
@@ -1038,44 +1154,249 @@ impl HostRegionOffers {
                 index,
                 source: Box::new(source),
             };
-            let candidate =
-                plan_selected_regions(Arc::clone(&self.source), true, regions).map_err(context)?;
-            if matches!(best, Some((None, _))) {
+            let candidate = self.finalize_cover(regions).map_err(context)?;
+            if let Some(reason) = constraints.violation(&candidate) {
+                if first_decline.is_none() {
+                    first_decline = Some((index, reason));
+                }
                 continue;
             }
-            let time = planner
-                .estimate_lowered_cover(&self.source, &candidate)
-                .map_err(context)?
-                .filter(|cost| !cost.is_lower_bound)
-                .map(|cost| cost.time);
-            if best.as_ref().is_none_or(|(best_time, _)| {
-                time.zip(*best_time)
-                    .is_some_and(|(new, current)| new < current)
-            }) {
-                best = Some((time, candidate));
+            self.consider_cover(&planner, &mut best, candidate)
+                .map_err(context)?;
+        }
+        let (_, plan) = best.ok_or_else(|| match first_decline {
+            Some((index, reason)) => SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "no complete Host cover satisfies the placement constraints; alternative #{index}: {reason}. Supply compatible whole offers or relax the constraints"
+                ),
+            },
+            None => SessionError::Internal(
+                "Host cover comparison requires at least one complete cover in provider priority order".into(),
+            ),
+        })?;
+        Ok(self.bind_plan(plan))
+    }
+
+    /// Search this snapshot for complete covers, keeping each offer intact.
+    /// At each uncovered source node, try offers in provider and discovery
+    /// order. Search allows one trial per source node plus a bounded number
+    /// of additional trials, including overlapping offers. A result is not a
+    /// proof of global optimality. An unpriced first admitted cover ends the
+    /// search because priority cannot be displaced.
+    ///
+    /// `admit_resources` checks memory and residency on a complete plan before
+    /// it is priced. It must not compile, mutate providers, or reserve resources
+    /// for an alternative. `false` declines that cover. If the search finds no
+    /// admitted cover, select explicit covers or adjust the policy.
+    pub fn search(
+        &self,
+        model: PlacementCostModel,
+        control: PlacementControl,
+        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+    ) -> Result<SelectedHostCover> {
+        let planner = PlacementPlanner::new(self.candidates.clone())
+            .with_cost_model(model)
+            .with_control(control);
+        let constraints = planner.host_cover_constraints(&self.source)?;
+        let cache = source_view_cache(&self.source)?;
+        let view = nxrt_ir::GraphView::new(&self.source, &cache);
+        let ports = OrtGraphView::new(&view);
+        let nodes = self.source.topological_order()?;
+        let mut by_node = HashMap::<_, Vec<_>>::new();
+        for offer in &self.offers {
+            if constraints
+                .region_violation(offer.ep(), &offer.claim.node_ids)
+                .is_some()
+                || !ports.closed_source_ports(&offer.claim)
+            {
+                continue;
+            }
+            for &node in &offer.claim.node_ids {
+                by_node.entry(node).or_default().push(offer);
             }
         }
-        let (_, mut plan) = best.ok_or_else(|| SessionError::Internal(
-            "Host cover comparison requires at least one complete cover in provider priority order".into(),
-        ))?;
+        if let Some(node) = nodes.iter().find(|node| !by_node.contains_key(node)) {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "no compatible closed Host offer covers source node #{} ({}); supply a provider offer with its complete boundary or relax placement constraints",
+                    node.0,
+                    self.source.node(*node).op_type,
+                ),
+            });
+        }
+        let mut best = None;
+        let limit_reached = visit_host_covers(&nodes, &by_node, |selected| {
+            if !ports.source_regions_are_schedulable(
+                selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
+            ) {
+                return Ok(true);
+            }
+            let regions = selected
+                .iter()
+                .map(|offer| {
+                    compiled_host_partition(
+                        &offer.provider,
+                        offer.claim.clone(),
+                        Some(&self.source),
+                    )
+                })
+                .collect();
+            let candidate = match self.finalize_cover(regions) {
+                Ok(candidate) => candidate,
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                    tracing::trace!(%placement_summary, "declining a complete Host cover");
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            if admit_resources(&candidate)? {
+                self.consider_cover(&planner, &mut best, candidate)?;
+            }
+            // An unpriced priority winner can never be displaced.
+            Ok(!matches!(best, Some((None, _))))
+        })?;
+        if limit_reached {
+            tracing::debug!(
+                source_nodes = nodes.len(),
+                "Host cover search reached its trial limit"
+            );
+        }
+        best.map(|(_, plan)| self.bind_plan(plan)).ok_or_else(|| {
+            let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
+            SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "Host cover search found no complete schedulable, resource-admitted cover {reason}; supply explicit covers or relax placement constraints"
+                ),
+            }
+        })
+    }
+
+    fn finalize_cover(&self, regions: Vec<Partition>) -> Result<HeterogeneousPlan> {
+        plan_host_cover(Arc::clone(&self.source), regions, |ep| {
+            self.candidates
+                .iter()
+                .find(|candidate| candidate.ep == ep)
+                .map(|candidate| &candidate.provider)
+        })
+    }
+
+    fn consider_cover(
+        &self,
+        planner: &PlacementPlanner,
+        best: &mut Option<RankedHostCover>,
+        candidate: HeterogeneousPlan,
+    ) -> Result<()> {
+        if matches!(best, Some((None, _))) {
+            return Ok(());
+        }
+        let time = planner
+            .estimate_lowered_cover(&self.source, &candidate)?
+            .filter(|cost| !cost.is_lower_bound)
+            .map(|cost| cost.time);
+        if best.as_ref().is_none_or(|(best_time, _)| {
+            time.zip(*best_time)
+                .is_some_and(|(new, current)| new < current)
+        }) {
+            *best = Some((time, candidate));
+        }
+        Ok(())
+    }
+
+    fn bind_plan(&self, mut plan: HeterogeneousPlan) -> SelectedHostCover {
         plan.host_model_path = self.model_path.clone();
         plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
-        Ok(plan)
+        let selected_eps: HashSet<_> = plan
+            .partitions
+            .iter()
+            .map(|partition| partition.ep)
+            .collect();
+        SelectedHostCover {
+            plan,
+            weights: self.weights.clone(),
+            providers: self
+                .candidates
+                .iter()
+                .filter(|candidate| selected_eps.contains(&candidate.ep))
+                .map(|candidate| ProviderPlacement {
+                    ep: candidate.ep,
+                    provider: candidate.provider.clone(),
+                })
+                .collect(),
+            limits: self.limits,
+        }
     }
 }
 
-fn require_host_region_compiler(slot: &ProviderPlacement) -> Result<()> {
-    if !slot.provider.device_id().is_host_accessible()
-        || slot.provider.host_region_compiler().is_none()
-    {
-        return Err(SessionError::HeterogeneousExecutionUnsupported {
+/// Visit disjoint complete covers, returning whether the trial limit was hit.
+fn visit_host_covers<'a>(
+    nodes: &[NodeId],
+    by_node: &HashMap<NodeId, Vec<&'a HostRegionOffer>>,
+    mut visit: impl FnMut(&[&'a HostRegionOffer]) -> Result<bool>,
+) -> Result<bool> {
+    const EXTRA_HOST_COVER_TRIALS: usize = 64;
+    if nodes.is_empty() {
+        visit(&[])?;
+        return Ok(false);
+    }
+    let mut remaining = nodes.len().saturating_add(EXTRA_HOST_COVER_TRIALS);
+    let mut covered = HashSet::with_capacity(nodes.len());
+    let mut selected: Vec<&HostRegionOffer> = Vec::new();
+    // Each frame tries offers for the first uncovered node. Its parent
+    // owns the last selected offer, undone when this frame is exhausted.
+    let mut frames = vec![(0, 0)];
+    while let Some((pivot, choice)) = frames.last_mut() {
+        let next = by_node
+            .get(&nodes[*pivot])
+            .and_then(|offers| offers.get(*choice))
+            .copied();
+        let Some(offer) = next else {
+            frames.pop();
+            if let Some(parent) = selected.pop() {
+                for id in &parent.claim.node_ids {
+                    covered.remove(id);
+                }
+            }
+            continue;
+        };
+        if remaining == 0 {
+            return Ok(true);
+        }
+        remaining -= 1;
+        *choice += 1;
+        if offer.claim.node_ids.iter().any(|id| covered.contains(id)) {
+            continue;
+        }
+        covered.extend(offer.claim.node_ids.iter().copied());
+        selected.push(offer);
+        if let Some(next_pivot) =
+            ((*pivot + 1)..nodes.len()).find(|&index| !covered.contains(&nodes[index]))
+        {
+            frames.push((next_pivot, 0));
+        } else {
+            if !visit(&selected)? {
+                return Ok(false);
+            }
+            selected.pop();
+            for id in &offer.claim.node_ids {
+                covered.remove(id);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn require_host_region_compiler(
+    slot: &ProviderPlacement,
+) -> Result<&dyn nxrt_ep_api::HostRegionCompiler> {
+    slot.provider
+        .host_region_compiler()
+        .filter(|_| slot.provider.device_id().is_host_accessible())
+        .ok_or_else(|| SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
                 "provider '{}' cannot compile a selected Host region; choose a Host compiler with caller-owned boundaries",
                 slot.provider.name(),
             ),
-        });
-    }
-    Ok(())
+        })
 }
 
 fn selected_host_partitions(
@@ -1098,9 +1419,19 @@ fn validate_source_for_host_regions(
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
 ) -> Result<()> {
+    validate_region_source(graph, providers, limits)?;
+    validate_mixed_tensor_graph(graph)?;
+    validate_static_values(graph, graph.inputs().iter().chain(graph.outputs()).copied())
+}
+
+fn validate_region_source(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    limits: &OnnxLoadLimits,
+) -> Result<()> {
     if providers.is_empty() {
         return Err(SessionError::Internal(
-            "Host region planning requires at least one provider".into(),
+            "region planning requires at least one provider".into(),
         ));
     }
     let mut provider_ids = HashSet::with_capacity(providers.len());
@@ -1111,10 +1442,11 @@ fn validate_source_for_host_regions(
         )));
     }
     nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits).graph(graph, 0)?;
-    graph.validate().map_err(|errors| SessionError::Internal(format!(
-        "invalid source graph for selected Host regions: {errors:?}; repair the IR before planning"
-    )))?;
-    validate_execution_subset(graph)
+    graph.validate().map_err(|errors| {
+        SessionError::Internal(format!(
+            "invalid source graph for region placement: {errors:?}; repair the IR before planning"
+        ))
+    })
 }
 
 fn select_host_offers<'a>(
@@ -1520,8 +1852,89 @@ fn plan_selected_regions(
         legalized_graph: retain_source.then_some(planned_graph),
         host_model_path: None,
         host_offer_weights: None,
-        shared_host_boundary: None,
+        shared_host_boundaries: Box::default(),
     })
+}
+
+fn plan_host_cover<'a>(
+    source: impl Into<Arc<Graph>>,
+    regions: Vec<Partition>,
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Result<HeterogeneousPlan> {
+    let graph = source.into();
+    let mut plan = plan_selected_regions(Arc::clone(&graph), true, regions)?;
+    if plan
+        .partitions
+        .iter()
+        .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    {
+        validate_compiled_host_shapes(&graph, &plan.partitions)?;
+    } else {
+        validate_static_values(&graph, graph.values().keys())?;
+    }
+    let mut checked = HashMap::new();
+    plan.transfers.retain(|transfer| {
+        let pair = (transfer.from_ep, transfer.to_ep);
+        !*checked.entry(pair).or_insert_with(|| {
+            transfer.from.is_host_accessible()
+                && transfer.from == transfer.to
+                && provider(pair.0)
+                    .zip(provider(pair.1))
+                    .is_some_and(|(from, to)| shares_host_boundary(from, to))
+        })
+    });
+    let mut shared: Vec<_> = checked
+        .into_iter()
+        .filter_map(|(pair, shared)| shared.then_some(pair))
+        .collect();
+    shared.sort_unstable();
+    plan.shared_host_boundaries = shared.into_boxed_slice();
+    Ok(plan)
+}
+
+fn validate_compiled_host_shapes(graph: &Graph, partitions: &[Partition]) -> Result<()> {
+    validate_static_values(
+        graph,
+        partitions
+            .iter()
+            .flat_map(|region| region.inputs.iter().chain(&region.outputs))
+            .copied(),
+    )?;
+    // A region can resolve its own symbols, but separate executions cannot
+    // check source shape relations between their private intermediates.
+    let mut owners = HashMap::new();
+    for (index, region) in partitions.iter().enumerate() {
+        for &node in &region.nodes {
+            for value in graph.node(node).output_values() {
+                for dim in graph.value(value).tensor_shape().into_iter().flatten() {
+                    if let nxrt_ir::Dim::Symbolic(symbol) = *dim
+                        && let Some(previous) = owners.insert(symbol, index)
+                        && previous != index
+                    {
+                        return Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: format!(
+                                "source shape symbol {symbol:?} spans Host regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for &(a, b) in graph
+        .symbol_unifications
+        .iter()
+        .chain(&graph.symbol_derivations)
+    {
+        if owners.get(&a) != owners.get(&b) {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "the source shape relation {a:?} to {b:?} is not private to one Host region; specialize the related shapes or keep them in one compiled region",
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Outcome of classifying a graph against an ordered provider set for the
@@ -1673,7 +2086,7 @@ pub fn placement_summary(
         fallback_ops.into_iter().collect::<Vec<_>>().join(", ")
     };
 
-    let sharing = if plan.shared_host_boundary.is_some() {
+    let sharing = if !plan.shared_host_boundaries.is_empty() {
         "; borrowing shared Host boundaries"
     } else {
         ""
@@ -1804,8 +2217,7 @@ fn extract_compiled_host_region(
     partition: &Partition,
     claim: &SourceRegionClaim,
     provider: &dyn ExecutionProvider,
-    weights: &WeightStore,
-    model_path: Option<&Path>,
+    context: &nxrt_ir::graph_rewrite::PassContext,
     execution_resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<SubgraphExtraction> {
     let compiler = provider.host_region_compiler().ok_or_else(|| {
@@ -1822,13 +2234,8 @@ fn extract_compiled_host_region(
                 provider.name()
             ))
         })?;
-    let node = compiler.compile_selected_host_region(
-        source,
-        claim,
-        &nxrt_executor::WeightStoreInitializerResolver(weights),
-        model_path,
-        execution_resources,
-    )?;
+    let node =
+        compiler.compile_selected_host_region(source, claim, context, execution_resources)?;
     if !node.has_runtime_artifact()
         || !node
             .inputs()
@@ -1988,6 +2395,7 @@ pub(crate) struct HeterogeneousExecutor {
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     plan: HeterogeneousPlan,
+    primary_device: DeviceId,
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     partitions: Vec<PartitionExecutor>,
     placement_report: String,
@@ -2089,17 +2497,15 @@ impl HeterogeneousExecutor {
             .map(|slot| (slot.ep, Arc::clone(&slot.provider)))
             .collect();
 
-        if let Some(shared) = plan.shared_host_boundary {
-            let host = providers.iter().find(|slot| slot.ep == shared.host);
-            let fallback = providers.iter().find(|slot| slot.ep == shared.fallback);
-            if host
-                .zip(fallback)
-                .and_then(|(host, fallback)| SharedHostBoundary::between(host, fallback))
-                != Some(shared)
+        for &(from, to) in plan.shared_host_boundaries.iter() {
+            if !provider_by_ep
+                .get(&from)
+                .zip(provider_by_ep.get(&to))
+                .is_some_and(|(from, to)| shares_host_boundary(from, to))
             {
                 return Err(SessionError::Internal(format!(
-                    "Host boundary sharing between EpId({}) and EpId({}) lost its allocator proof; replan with the configured CPU fallback",
-                    shared.host.0, shared.fallback.0,
+                    "Host boundary sharing between EpId({}) and EpId({}) lost its allocator proof; replan with the configured provider instances",
+                    from.0, to.0,
                 )));
             }
         }
@@ -2236,6 +2642,7 @@ impl HeterogeneousExecutor {
         }
 
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
+        let mut host_preparation = None;
         for (partition, (provider, offer)) in plan.partitions.iter().zip(bound_partitions) {
             if partition.execution == PartitionExecution::CompiledDevice {
                 let (inputs, kernel) = device_kernels
@@ -2265,8 +2672,14 @@ impl HeterogeneousExecutor {
                     partition,
                     offer,
                     provider.as_ref(),
-                    weights,
-                    plan.host_model_path.as_deref(),
+                    host_preparation.get_or_insert_with(|| {
+                        let context = preparation.pass_context(weights, false);
+                        if let Some(path) = plan.host_model_path.as_deref() {
+                            context.with_model_path(path)
+                        } else {
+                            context
+                        }
+                    }),
                     execution_resources.as_ref(),
                 )?,
             };
@@ -2302,16 +2715,14 @@ impl HeterogeneousExecutor {
                     .input_feeds
                     .into_iter()
                     .map(|(value, name)| {
-                        let resident_ep = plan
-                            .shared_host_boundary
-                            .and_then(|shared| {
-                                graph
-                                    .value(value)
-                                    .producer()
-                                    .and_then(|producer| {
-                                        plan.node_placement.get(&producer).copied()
-                                    })
-                                    .filter(|&producer_ep| shared.covers(producer_ep, partition.ep))
+                        let resident_ep = graph
+                            .value(value)
+                            .producer()
+                            .and_then(|producer| plan.node_placement.get(&producer).copied())
+                            .filter(|&producer_ep| {
+                                plan.shared_host_boundaries
+                                    .binary_search(&(producer_ep, partition.ep))
+                                    .is_ok()
                             })
                             .unwrap_or(partition.ep);
                         (value, name, resident_ep)
@@ -2327,6 +2738,9 @@ impl HeterogeneousExecutor {
             graph,
             weights: Arc::clone(weights),
             plan,
+            primary_device: providers
+                .first()
+                .map_or_else(DeviceId::cpu, |slot| slot.provider.device_id()),
             providers: provider_by_ep,
             partitions: partition_executors,
             last_transfer_count: 0,
@@ -2337,6 +2751,15 @@ impl HeterogeneousExecutor {
 
     pub(crate) fn placement_report(&self) -> &str {
         &self.placement_report
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn compiled_host_partition_count(&self) -> usize {
+        self.plan
+            .partitions
+            .iter()
+            .filter(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
+            .count()
     }
 
     pub(crate) fn graph(&self) -> &Graph {
@@ -2363,9 +2786,7 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn primary_device(&self) -> DeviceId {
-        self.providers
-            .get(&EpId(0))
-            .map_or_else(DeviceId::cpu, |provider| provider.device_id())
+        self.primary_device
     }
 
     pub(crate) fn set_trace_context(&mut self, trace: TraceContext) {
@@ -2532,19 +2953,17 @@ impl HeterogeneousExecutor {
         Ok(true)
     }
 
-    fn run_device_partition(
+    fn upload_device_inputs(
         &mut self,
         index: usize,
         input_by_value: &HashMap<ValueId, &Tensor>,
         residents: &HashMap<(ValueId, EpId), ResidentValue>,
         device: &mut DeviceRunValues,
-        lane: &mut DeviceCoverLane,
     ) -> Result<()> {
         let part = &self.partitions[index];
         let PartitionRunner::Device(invocation) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
-        let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
         for (slot, (value, name, _)) in part.input_feeds.iter().enumerate() {
             if device.produced.contains_key(value) || device.uploads.contains_key(value) {
                 continue;
@@ -2596,6 +3015,39 @@ impl HeterogeneousExecutor {
                 .insert(*value, invocation.upload_input(slot, bytes, None)?);
             self.last_transfer_count += usize::from(transfer);
         }
+        Ok(())
+    }
+
+    fn allocate_device_outputs(
+        &self,
+        part: &PartitionExecutor,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<Vec<nxrt_ep_api::abi::PluginDeviceAllocation>> {
+        part.output_values
+            .iter()
+            .map(|&value| {
+                let metadata = self.graph.value(value);
+                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
+                    .expect("validated Device port");
+                stream.allocate(bytes).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    fn run_device_partition(
+        &mut self,
+        index: usize,
+        input_by_value: &HashMap<ValueId, &Tensor>,
+        residents: &HashMap<(ValueId, EpId), ResidentValue>,
+        device: &mut DeviceRunValues,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<()> {
+        self.upload_device_inputs(index, input_by_value, residents, device)?;
+        let part = &self.partitions[index];
+        let PartitionRunner::Device(invocation) = &part.runner else {
+            unreachable!("selected Device partition runner");
+        };
         let inputs = part
             .input_feeds
             .iter()
@@ -2606,17 +3058,7 @@ impl HeterogeneousExecutor {
                     .unwrap_or_else(|| &device.uploads[value])
             })
             .collect::<Vec<_>>();
-        let mut outputs = part
-            .output_values
-            .iter()
-            .map(|&value| {
-                let metadata = self.graph.value(value);
-                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
-                    .expect("validated Device port");
-                stream.allocate(bytes)
-            })
-            .collect::<nxrt_ep_api::Result<Vec<_>>>()?;
+        let mut outputs = self.allocate_device_outputs(part, stream)?;
         // A static boundary does not promise stable scratch requests.
         // Budget each execution until the plugin can certify a reusable layout.
         let completed = invocation
@@ -2628,14 +3070,124 @@ impl HeterogeneousExecutor {
                 None,
             )?
             .run()?;
-        if completed.outputs.len() != part.output_values.len() {
+        self.publish_device_outputs(index, completed.outputs, device)
+    }
+
+    fn device_pair_is_admitted(
+        &self,
+        index: usize,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+        device: &DeviceRunValues,
+        remaining_consumers: &HashMap<ValueId, usize>,
+        graph_outputs: &HashSet<ValueId>,
+    ) -> bool {
+        let Some(second) = self.partitions.get(index + 1) else {
+            return false;
+        };
+        let first = &self.partitions[index];
+        let (PartitionRunner::Device(a), PartitionRunner::Device(b)) =
+            (&first.runner, &second.runner)
+        else {
+            return false;
+        };
+        // The second call must not need early staging, and no Device input
+        // of the first call may have been freed before the second call.
+        // Thus both output allocations fit the same boundary liveness peak
+        // as individually fenced calls.
+        first.input_feeds.iter().all(|(value, _, _)| {
+            if let Some(count) = device.upload_consumers.get(value) {
+                *count > 1
+            } else {
+                graph_outputs.contains(value)
+                    || remaining_consumers
+                        .get(value)
+                        .is_some_and(|&count| count > 1)
+            }
+        }) && second.input_feeds.iter().all(|(value, _, _)| {
+            device.produced.contains_key(value)
+                || device.uploads.contains_key(value)
+                || first.output_values.contains(value)
+                || first.input_feeds.iter().any(|(input, _, _)| input == value)
+        }) && a.supports_ordered_dispatch_on(stream)
+            && b.supports_ordered_dispatch_on(stream)
+    }
+
+    fn run_device_pair(
+        &mut self,
+        first: usize,
+        input_by_value: &HashMap<ValueId, &Tensor>,
+        residents: &HashMap<(ValueId, EpId), ResidentValue>,
+        device: &mut DeviceRunValues,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<()> {
+        use nxrt_ep_api::abi::DeviceDispatchInput;
+
+        self.upload_device_inputs(first, input_by_value, residents, device)?;
+        let parts = &self.partitions[first..first + 2];
+        let mut dispatches = Vec::with_capacity(parts.len());
+        for (index, part) in parts.iter().enumerate() {
+            let PartitionRunner::Device(invocation) = &part.runner else {
+                unreachable!("admitted Device pair");
+            };
+            let inputs = part
+                .input_feeds
+                .iter()
+                .map(|(value, _, _)| {
+                    if index == 1
+                        && let Some(output) = parts[0].output_values.iter().position(|id| id == value)
+                    {
+                        return Ok(DeviceDispatchInput::EarlierOutput { call: 0, output });
+                    }
+                    device
+                        .produced
+                        .get(value)
+                        .or_else(|| device.uploads.get(value))
+                        .map(DeviceDispatchInput::Resident)
+                        .ok_or_else(|| {
+                            SessionError::Internal(format!(
+                                "Device pair input value#{} is not resident; only batch calls whose inputs are already available on the planned stream",
+                                value.0,
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut outputs = self.allocate_device_outputs(part, stream)?;
+            dispatches.push(invocation.prepare_sequence_dispatch(
+                stream,
+                &inputs,
+                &mut outputs,
+                &mut Vec::new(),
+                None,
+            )?);
+        }
+        let _span = nxrt_tracer::current_context()
+            .or_else(nxrt_tracer::global_context)
+            .map(|trace| trace.span("session.device_pair", "session"));
+        for (offset, completed) in stream
+            .run_certified_dispatches(&mut dispatches)?
+            .into_iter()
+            .enumerate()
+        {
+            self.publish_device_outputs(first + offset, completed.outputs, device)?;
+        }
+        Ok(())
+    }
+
+    fn publish_device_outputs(
+        &mut self,
+        index: usize,
+        outputs: Vec<nxrt_ep_api::abi::PluginDeviceTensor>,
+        device: &mut DeviceRunValues,
+    ) -> Result<()> {
+        let part = &self.partitions[index];
+        if outputs.len() != part.output_values.len() {
             return Err(SessionError::Internal(
                 "selected Device region did not produce its full output boundary".into(),
             ));
         }
         device
             .produced
-            .extend(part.output_values.iter().copied().zip(completed.outputs));
+            .extend(part.output_values.iter().copied().zip(outputs));
         for &(value, _, _) in &part.input_feeds {
             if let Some(remaining) = device.upload_consumers.get_mut(&value) {
                 *remaining -= 1;
@@ -2797,26 +3349,49 @@ impl HeterogeneousExecutor {
         let mut host_strings: HashMap<ValueId, Tensor> = HashMap::new();
         self.last_transfer_count = 0;
         self.last_release_counts.clear();
-        for partition_index in 0..self.partitions.len() {
+        let mut next_partition = 0;
+        while next_partition < self.partitions.len() {
+            let partition_index = next_partition;
+            next_partition += 1;
             if matches!(
                 self.partitions[partition_index].runner,
                 PartitionRunner::Device(_)
             ) {
-                self.run_device_partition(
+                let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
+                if self.device_pair_is_admitted(
                     partition_index,
-                    &input_by_value,
-                    &residents,
-                    &mut device,
-                    lane,
-                )?;
-                self.release_consumed(
-                    partition_index,
-                    &mut remaining_consumers,
+                    stream,
+                    &device,
+                    &remaining_consumers,
                     &graph_outputs,
-                    &mut residents,
-                    &mut device.produced,
-                    &mut host_strings,
-                )?;
+                ) {
+                    self.run_device_pair(
+                        partition_index,
+                        &input_by_value,
+                        &residents,
+                        &mut device,
+                        stream,
+                    )?;
+                    next_partition += 1;
+                } else {
+                    self.run_device_partition(
+                        partition_index,
+                        &input_by_value,
+                        &residents,
+                        &mut device,
+                        stream,
+                    )?;
+                }
+                for completed in partition_index..next_partition {
+                    self.release_consumed(
+                        completed,
+                        &mut remaining_consumers,
+                        &graph_outputs,
+                        &mut residents,
+                        &mut device.produced,
+                        &mut host_strings,
+                    )?;
+                }
                 continue;
             }
             let ep = self.partitions[partition_index].partition.ep;

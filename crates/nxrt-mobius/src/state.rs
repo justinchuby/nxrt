@@ -27,6 +27,7 @@ use crate::{
     component::ComponentArtifact,
     nn::SlidingWindowMask,
 };
+use nxrt_ir::state::KvOp;
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
@@ -50,11 +51,15 @@ pub enum StateEncoding {
 }
 
 #[derive(Default)]
-pub(crate) struct Declarations(Vec<Declaration>);
+pub(crate) struct Declarations {
+    groups: Vec<Declaration>,
+    // IDs already issued by the typed builder. No graph search or second forward.
+    kv: Vec<KvOp>,
+}
 
 impl Declarations {
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.groups.is_empty()
     }
 }
 
@@ -113,7 +118,9 @@ fn group(
     DecoderStateGroup {
         name,
         kind,
-        properties: None,
+        retention: None,
+        compression: None,
+        extension: None,
         sequence_axis,
         layout: layout.into(),
         aliasing,
@@ -185,7 +192,13 @@ impl GraphBuilder {
         mut group: DecoderStateGroup,
         ports: [Port; N],
     ) -> Result<Edge<N>> {
-        if group.name.is_empty() || self.states.0.iter().any(|d| d.group.name == group.name) {
+        if group.name.is_empty()
+            || self
+                .states
+                .groups
+                .iter()
+                .any(|d| d.group.name == group.name)
+        {
             return Err(invalid(format!(
                 "group {:?} is empty or already declared; use a distinct component-local state name",
                 group.name
@@ -208,7 +221,7 @@ impl GraphBuilder {
                 if !names.insert(name)
                     || self
                         .states
-                        .0
+                        .groups
                         .iter()
                         .any(|d| d.group.ports.iter().any(|p| p.output == *name))
                 {
@@ -275,8 +288,8 @@ impl GraphBuilder {
         let values = values
             .try_into()
             .map_err(|_| invalid("state port count changed during declaration"))?;
-        let declaration = self.states.0.len();
-        self.states.0.push(Declaration {
+        let declaration = self.states.groups.len();
+        self.states.groups.push(Declaration {
             group,
             inputs,
             outputs: None,
@@ -292,7 +305,7 @@ impl GraphBuilder {
     fn check_edge<const N: usize>(&self, state: &Edge<N>) -> Result<&Declaration> {
         let anchor = self.check(&state.anchor)?;
         self.states
-            .0
+            .groups
             .get(state.declaration)
             .filter(|d| d.inputs.first() == Some(&anchor))
             .ok_or_else(|| {
@@ -314,7 +327,7 @@ impl GraphBuilder {
     fn bind<const N: usize>(&mut self, input: &Edge<N>, next: &Edge<N>) -> Result<()> {
         self.check_write(input)?;
         self.check_edge(next)?;
-        let decl = &self.states.0[input.declaration];
+        let decl = &self.states.groups[input.declaration];
         if !input.is_input || next.is_input || input.anchor != next.anchor {
             return Err(invalid(format!(
                 "incompatible or stale feedback for group {:?}; bind its original input to a successor from the same declaration",
@@ -369,7 +382,7 @@ impl GraphBuilder {
             .iter()
             .map(|v| self.check(v))
             .collect::<Result<_>>()?;
-        self.states.0[input.declaration].outputs = Some(outputs);
+        self.states.groups[input.declaration].outputs = Some(outputs);
         Ok(())
     }
 
@@ -382,15 +395,45 @@ impl GraphBuilder {
         mut self,
         encoding: StateEncoding,
     ) -> Result<ComponentArtifact> {
-        if matches!(encoding, StateEncoding::ExperimentalV1) && !self.states.is_empty() {
-            return Err(MobiusError::UnsupportedStateExport(
-                "pkg.nxrt.state v1 is not enabled; use the portable opset-29 tensor graph and its feedback contract",
-            ));
+        let Declarations {
+            groups: declarations,
+            kv,
+        } = std::mem::take(&mut self.states);
+        let explicit =
+            matches!(encoding, StateEncoding::ExperimentalV1) && !declarations.is_empty();
+        if explicit {
+            // Each import adds one node. Append and projection replace two
+            // Concats, and each read replaces one Attention.
+            self.check_extra_nodes(
+                kv.iter()
+                    .filter(|op| matches!(op, KvOp::Import { .. }))
+                    .count(),
+            )?;
+            let successors: std::collections::HashSet<_> = kv
+                .iter()
+                .filter_map(|op| match op {
+                    KvOp::Append { next, .. } => Some(*next),
+                    _ => None,
+                })
+                .collect();
+            if declarations.iter().any(|d| {
+                d.outputs
+                    .as_deref()
+                    .is_none_or(|out| !matches!(out, [k,v] if successors.contains(&[*k,*v])))
+            }) {
+                return Err(MobiusError::UnsupportedStateExport(
+                    "pkg.nxrt.state v1 requires a bounded kv_input and a kv_append successor for each feedback group; use Portable for other transitions",
+                ));
+            }
         }
-        let declarations = std::mem::take(&mut self.states).0;
         let origin = self.origin();
         let parameters = self.parameter_requirements();
         let graph = self.finish_graph()?;
+        let graph = if explicit {
+            nxrt_ir::state::encode_kv(graph, &kv).map_err(invalid)?
+        } else {
+            graph
+        };
         let groups = declarations
             .into_iter()
             .map(|decl| {
@@ -464,7 +507,16 @@ struct KvDeclaration {
 
 /// A persistent version of a graph-local key/value pair. Reads never mutate it.
 #[derive(Clone, Debug)]
-pub struct KvCache {
+pub struct KvCache(KvVersion);
+
+#[derive(Clone, Debug)]
+enum KvVersion {
+    Feedback(DeclaredKv),
+    Transient([Value; 2]),
+}
+
+#[derive(Clone, Debug)]
+struct DeclaredKv {
     edge: Edge<2>,
     update: KvUpdate,
     capacity: NonZeroUsize,
@@ -498,7 +550,7 @@ impl PendingCausalKv {
     }
 
     pub(crate) fn finish(self, op: &mut OpBuilder<'_>) -> Result<KvCache> {
-        op.builder.check_write(&self.past.edge)?;
+        self.past.check_causal_write(op)?;
         let KvBank { key, value } = self.present;
         let present = match self.retention {
             Some(window) => [
@@ -507,16 +559,100 @@ impl PendingCausalKv {
             ],
             None => [key, value],
         };
-        Ok(KvCache {
-            edge: self.past.edge.successor(present),
-            ..self.past
-        })
+        Ok(self.past.successor(present))
     }
 }
 
 impl KvCache {
     pub(crate) fn operands(&self) -> &[Value; 2] {
-        &self.edge.values
+        match &self.0 {
+            KvVersion::Feedback(state) => &state.edge.values,
+            KvVersion::Transient(values) => values,
+        }
+    }
+
+    fn declared(&self) -> Result<&DeclaredKv> {
+        match &self.0 {
+            KvVersion::Feedback(state) => Ok(state),
+            KvVersion::Transient(_) => Err(invalid(
+                "transient KV has no feedback ports; declare persistent state with kv_input or indexed_kv_input",
+            )),
+        }
+    }
+
+    fn successor(&self, present: [Value; 2]) -> Self {
+        Self(match &self.0 {
+            KvVersion::Feedback(state) => KvVersion::Feedback(DeclaredKv {
+                edge: state.edge.successor(present),
+                ..state.clone()
+            }),
+            KvVersion::Transient(_) => KvVersion::Transient(present),
+        })
+    }
+
+    pub(crate) fn check_dense_layer(
+        &self,
+        op: &OpBuilder<'_>,
+        layer: usize,
+        spec: KvSpec,
+    ) -> Result<bool> {
+        self.check_causal_write(op)?;
+        let [key, value] = self.operands();
+        let key = rank4(op, key, "dense cache key")?;
+        let value = rank4(op, value, "dense cache value")?;
+        if key.shape[..3] != value.shape[..3]
+            || key.shape[0] != spec.batch.into()
+            || key.shape[1] != Dim::Static(spec.heads.get()).into()
+            || key.shape[3] != Dim::Static(spec.key_width.get()).into()
+            || value.shape[3] != Dim::Static(spec.value_width.get()).into()
+        {
+            return Err(invalid(format!(
+                "dense layer {layer} KV shapes {:?} / {:?} disagree with {spec:?}; use DenseForward::cache_specs in source layer order",
+                key.shape, value.shape
+            )));
+        }
+        let KvVersion::Feedback(state) = &self.0 else {
+            return Ok(false);
+        };
+        let group = &op.builder.check_edge(&state.edge)?.group;
+        if group.ports.iter().any(|p| p.layer != Some(layer)) || state.capacity != spec.capacity {
+            return Err(invalid(format!(
+                "dense layer {layer} expects capacity {}, got group {:?} layer {:?} capacity {}; use the cache declared for this layer and lowering context",
+                spec.capacity,
+                group.name,
+                group.ports.first().and_then(|p| p.layer),
+                state.capacity
+            )));
+        }
+        Ok(state.update == KvUpdate::Indexed)
+    }
+
+    fn check_causal_write(&self, op: &OpBuilder<'_>) -> Result<()> {
+        match &self.0 {
+            KvVersion::Feedback(state) => op.builder.check_write(&state.edge),
+            KvVersion::Transient(values) => {
+                for value in values {
+                    op.type_info(value)?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl OpBuilder<'_> {
+    /// Use graph-local BNSH values for a self-contained forward, e.g. an empty
+    /// decision-prefill seed. This version can never bind public feedback.
+    pub fn transient_kv(&self, key: Value, value: Value) -> Result<KvCache> {
+        let k = rank4(self, &key, "transient KV key")?;
+        let v = rank4(self, &value, "transient KV value")?;
+        if k.shape[..3] != v.shape[..3] {
+            return Err(invalid(format!(
+                "transient KV key {:?} and value {:?} must share batch, heads and past length; supply matching BNSH tensors",
+                k.shape, v.shape
+            )));
+        }
+        Ok(KvCache(KvVersion::Transient([key, value])))
     }
 }
 
@@ -700,15 +836,52 @@ impl GraphBuilder {
                 port("value", StatePortRole::Value, spec.value_width),
             ],
         )?;
-        Ok(KvCache {
+        if update == KvUpdate::Append {
+            let [k, v] = &edge.values;
+            self.states.kv.push(KvOp::Import {
+                pair: [self.check(k)?, self.check(v)?],
+                capacity: spec.capacity.get(),
+            });
+        }
+        Ok(KvCache(KvVersion::Feedback(DeclaredKv {
             edge,
             update,
             capacity: spec.capacity,
-        })
+        })))
+    }
+
+    /// Declare a Boolean visibility input [B, 1, U, L] for this exact read.
+    /// For a successor L includes the appended rows. The caller supplies
+    /// visibility, including the past offset for a causal chunk.
+    pub fn kv_visibility_input(
+        &mut self,
+        name: &str,
+        query: &Value,
+        state: &KvCache,
+    ) -> Result<Value> {
+        let state = state.declared()?;
+        self.check_edge(&state.edge)?;
+        let key = &state.edge.values[0];
+        let op = self.ops();
+        op.validate_kv_query(query, key)?;
+        let q = rank4(&op, query, "KV query")?;
+        let k = rank4(&op, key, "KV key")?;
+        self.inferred_input(
+            name,
+            TypeInfo::new(
+                DataType::Bool,
+                vec![
+                    q.shape[0].clone(),
+                    nxrt_shape_inference::DimExpr::constant(1),
+                    q.shape[2].clone(),
+                    k.shape[2].clone(),
+                ],
+            ),
+        )
     }
 
     pub fn kv_output(&mut self, input: &KvCache, next: &KvCache) -> Result<()> {
-        self.bind(&input.edge, &next.edge)
+        self.bind(&input.declared()?.edge, &next.declared()?.edge)
     }
 }
 
@@ -727,6 +900,7 @@ impl OpBuilder<'_> {
         value: &Value,
         update: KvUpdate,
     ) -> Result<()> {
+        let past = past.declared()?;
         self.builder.check_write(&past.edge)?;
         let name = &self.builder.check_edge(&past.edge)?.group.name;
         if past.update != update {
@@ -772,13 +946,15 @@ impl OpBuilder<'_> {
     /// Append exactly once, then use the returned version for any number of reads.
     pub fn kv_append(&mut self, past: &KvCache, key: &Value, value: &Value) -> Result<KvCache> {
         self.kv_write_check(past, key, value, KvUpdate::Append)?;
-        let [pk, pv] = &past.edge.values;
-        let key = append_component(self, pk, key)?;
-        let value = append_component(self, pv, value)?;
-        Ok(KvCache {
-            edge: past.edge.successor([key, value]),
-            ..past.clone()
-        })
+        let [pk, pv] = past.operands();
+        let k = append_component(self, pk, key)?;
+        let v = append_component(self, pv, value)?;
+        self.builder.states.kv.push(KvOp::Append {
+            past: [self.builder.check(pk)?, self.builder.check(pv)?],
+            step: [self.builder.check(key)?, self.builder.check(value)?],
+            next: [self.builder.check(&k)?, self.builder.check(&v)?],
+        });
+        Ok(past.successor([k, v]))
     }
 
     /// Advance through Attention's own past/present ports. Local state keeps
@@ -806,23 +982,26 @@ impl OpBuilder<'_> {
         scores: bool,
         window: Option<&SlidingWindowMask>,
     ) -> Result<(Value, PendingCausalKv, Option<Value>)> {
-        self.builder.check_write(&past.edge)?;
-        let retention = match past.update {
-            KvUpdate::Append | KvUpdate::UnboundedAppend => None,
-            KvUpdate::Local { .. } => {
-                let name = &self.builder.check_edge(&past.edge)?.group.name;
-                Some(window.ok_or_else(|| {
-                    invalid(format!(
-                        "local KV group {name:?} requires its attention window"
-                    ))
-                })?)
-            }
-            update => {
-                let name = &self.builder.check_edge(&past.edge)?.group.name;
-                return Err(invalid(format!(
-                    "KV group {name:?} declares {update:?}; causal Attention feedback requires append or local KV"
-                )));
-            }
+        past.check_causal_write(self)?;
+        let retention = match &past.0 {
+            KvVersion::Transient(_) => None,
+            KvVersion::Feedback(state) => match state.update {
+                KvUpdate::Append | KvUpdate::UnboundedAppend => None,
+                KvUpdate::Local { .. } => {
+                    let name = &self.builder.check_edge(&state.edge)?.group.name;
+                    Some(window.ok_or_else(|| {
+                        invalid(format!(
+                            "local KV group {name:?} requires its attention window"
+                        ))
+                    })?)
+                }
+                update => {
+                    let name = &self.builder.check_edge(&state.edge)?.group.name;
+                    return Err(invalid(format!(
+                        "KV group {name:?} declares {update:?}; causal Attention feedback requires append or local KV"
+                    )));
+                }
+            },
         };
         let [key, value] = past.operands();
         let (context, [key, value], scores) =
@@ -882,15 +1061,12 @@ impl OpBuilder<'_> {
         start: &Value,
     ) -> Result<KvCache> {
         self.kv_write_check(past, key, value, KvUpdate::Indexed)?;
-        let [pk, pv] = &past.edge.values;
+        let [pk, pv] = past.operands();
         let batch = rank4(self, pk, "indexed KV storage")?.shape[0].clone();
         self.kv_control(start, &batch, "write offsets")?;
         let key = indexed_component(self, pk, key, start)?;
         let value = indexed_component(self, pv, value, start)?;
-        Ok(KvCache {
-            edge: past.edge.successor([key, value]),
-            ..past.clone()
-        })
+        Ok(past.successor([key, value]))
     }
 
     /// Write one physical slot per query row, not a contiguous slice at a start
@@ -932,10 +1108,7 @@ impl OpBuilder<'_> {
         let [pk, pv] = past.operands();
         let key = scatter(self, pk, key)?;
         let value = scatter(self, pv, value)?;
-        Ok(KvCache {
-            edge: past.edge.successor([key, value]),
-            ..past.clone()
-        })
+        Ok(past.successor([key, value]))
     }
 
     /// Read a specific version with standard Attention. The caller supplies any
@@ -946,7 +1119,10 @@ impl OpBuilder<'_> {
         state: &KvCache,
         mask: Option<&Value>,
     ) -> Result<Value> {
-        if !matches!(state.update, KvUpdate::Append | KvUpdate::UnboundedAppend) {
+        if !matches!(
+            state.declared()?.update,
+            KvUpdate::Append | KvUpdate::UnboundedAppend
+        ) {
             return Err(invalid(
                 "kv_attention reads append storage; indexed KV requires valid lengths via kv_indexed_attention and local KV requires its window mask",
             ));
@@ -960,9 +1136,19 @@ impl OpBuilder<'_> {
         state: &KvCache,
         mask: Option<&Value>,
     ) -> Result<Value> {
+        let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
         let [key, value] = &state.edge.values;
-        self.kv_read(query, key, value, mask)
+        let result = self.kv_read(query, key, value, mask)?;
+        if state.update == KvUpdate::Append {
+            self.builder.states.kv.push(KvOp::Attention {
+                state: [self.builder.check(key)?, self.builder.check(value)?],
+                query: self.builder.check(query)?,
+                mask: mask.map(|v| self.builder.check(v)).transpose()?,
+                output: self.builder.check(&result)?,
+            });
+        }
+        Ok(result)
     }
 
     /// Read only the valid prefix of each fixed buffer. The caller provides
@@ -974,6 +1160,7 @@ impl OpBuilder<'_> {
         valid_lengths: &Value,
         mask: Option<&Value>,
     ) -> Result<Value> {
+        let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
         if state.update != KvUpdate::Indexed {
             return Err(invalid(

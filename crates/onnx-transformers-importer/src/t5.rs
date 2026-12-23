@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
-use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
@@ -74,19 +74,20 @@ pub fn import_encoder_decoder_checkpoint(
         options.graph_limits,
         decoder_options,
     )?;
-    let files = source.keyed_files();
-    let (graph, encoder_weights) = bind_graph_keyed_weights(
-        encoder.graph,
-        &files,
-        Some(admission.clone()),
-        &Default::default(),
-    )
-    .context("bind T5 encoder initializers to the original SafeTensors mappings")?;
-    encoder.graph = graph;
-    let (graph, decoder_weights) =
-        bind_graph_keyed_weights(decoder.graph, &files, Some(admission), &Default::default())
-            .context("bind T5 decoder initializers to the original SafeTensors mappings")?;
-    decoder.graph = graph;
+    let (graph, encoder_weights) = crate::bind_component(
+        "encoder",
+        crate::ComponentArtifact::from_graph(encoder.graph),
+        &source,
+        admission.clone(),
+    )?;
+    encoder.graph = graph.into_parts().0;
+    let (graph, decoder_weights) = crate::bind_component(
+        "decoder",
+        crate::ComponentArtifact::from_parts(decoder.graph, decoder.state_groups),
+        &source,
+        admission,
+    )?;
+    (decoder.graph, decoder.state_groups) = graph.into_parts();
     Ok(ImportedEncoderDecoderCheckpoint {
         encoder,
         decoder,
@@ -386,34 +387,37 @@ fn definition(
     let mut layers = Vec::with_capacity(config.num_layers);
     for i in 0..config.num_layers {
         let block = format!("encoder.block.{i}");
-        layers.push(EncoderLayerDefinition {
-            heads: config.num_heads,
-            kv_heads: config.num_heads,
-            head_width: config.d_kv,
-            attention_scale: 1.,
-            qkv: qkv(&mut roles, &format!("{block}.layer.0.SelfAttention"))?,
-            qk_norm: EncoderQkNorm::None,
-            attn_out: roles.linear(
-                &format!("{block}.layer.0.SelfAttention.o"),
-                hidden,
-                width,
-                false,
-            )?,
-            positional: EncoderPosEncoding::T5RelativeBias {
-                table: encoder_bias.clone(),
-                num_buckets: profile.buckets,
-                max_distance: profile.distance,
-            },
-            symmetric_window: None,
-            attn_norm: Some(norm(&mut roles, &format!("{block}.layer.0.layer_norm"))?),
-            attn_post_norm: None,
-            attn_norm_2: None,
-            ffn_norm: Some(norm(&mut roles, &format!("{block}.layer.1.layer_norm"))?),
-            ffn_post_norm: None,
-            ffn_pre_dwconv: None,
-            ffn: ffn(&mut roles, &format!("{block}.layer.1.DenseReluDense"))?,
-            per_layer_embed: None,
-        });
+        layers.push(
+            EncoderLayerDefinition {
+                heads: config.num_heads,
+                kv_heads: config.num_heads,
+                head_width: config.d_kv,
+                attention_scale: 1.,
+                qkv: qkv(&mut roles, &format!("{block}.layer.0.SelfAttention"))?,
+                qk_norm: EncoderQkNorm::None,
+                attn_out: roles.linear(
+                    &format!("{block}.layer.0.SelfAttention.o"),
+                    hidden,
+                    width,
+                    false,
+                )?,
+                positional: EncoderPosEncoding::T5RelativeBias {
+                    table: encoder_bias.clone(),
+                    num_buckets: profile.buckets,
+                    max_distance: profile.distance,
+                },
+                symmetric_window: None,
+                attn_norm: Some(norm(&mut roles, &format!("{block}.layer.0.layer_norm"))?),
+                attn_post_norm: None,
+                attn_norm_2: None,
+                ffn_norm: Some(norm(&mut roles, &format!("{block}.layer.1.layer_norm"))?),
+                ffn_post_norm: None,
+                ffn_pre_dwconv: None,
+                ffn: ffn(&mut roles, &format!("{block}.layer.1.DenseReluDense"))?,
+                per_layer_embed: None,
+            }
+            .into(),
+        );
     }
     let output_norm = norm(&mut roles, "encoder.final_layer_norm")?;
     let mut decoder_layers = Vec::with_capacity(profile.decoder_layers);
@@ -474,6 +478,8 @@ fn definition(
             token_embd_proj: None,
             token_types: None,
             position_embedding: None,
+            mask_embeddings: false,
+            first_layer_convolution: None,
             embedding_norm: None,
             norm_placement: EncoderNormPlacement::PreNorm,
             per_layer_input: None,

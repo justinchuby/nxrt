@@ -122,6 +122,10 @@ impl Path<'_> {
             return true;
         }
         match self {
+            Path::Key(
+                Path::Key(Path::Key(Path::Key(_, "state_service"), "groups"), _),
+                "extension",
+            ) => true,
             Path::Key(parent, _) => parent.is_ignorable_entry_map(),
             _ => false,
         }

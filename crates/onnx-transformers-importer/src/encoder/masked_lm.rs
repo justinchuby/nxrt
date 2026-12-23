@@ -1,4 +1,4 @@
-use super::absolute::{AbsoluteEncoder, omit};
+use super::absolute::{AbsoluteEncoder, LayerNormNames, omit};
 use crate::Roles;
 use anyhow::{Context, Result, ensure};
 use nxrt_loader::AdmittedSafeTensors;
@@ -6,7 +6,7 @@ use nxrt_mobius::{
     component::LinearWeights,
     models::{
         dense::NormalizationKind,
-        encoder::{EncoderHead, MaskedLanguageHead, NormSpec},
+        encoder::{EncoderHead, MaskedLanguageHead, NormSpec, PredictionTransform},
     },
     nn::Activation,
 };
@@ -18,6 +18,13 @@ pub(super) struct MaskedLmRoles {
     pub decoder_biases: &'static [&'static str],
 }
 
+pub(super) const BERT_HEAD: MaskedLmRoles = MaskedLmRoles {
+    transform: "cls.predictions.transform.dense",
+    norm: "cls.predictions.transform.LayerNorm",
+    decoder_weight: "cls.predictions.decoder.weight",
+    decoder_biases: &["cls.predictions.bias", "cls.predictions.decoder.bias"],
+};
+
 #[derive(Clone, Copy)]
 pub(super) struct MaskedLmGeometry {
     pub hidden: usize,
@@ -26,6 +33,7 @@ pub(super) struct MaskedLmGeometry {
     pub epsilon: f32,
     pub transform_bias: bool,
     pub norm_bias: bool,
+    pub norm_names: LayerNormNames,
     pub decoder_bias: bool,
 }
 
@@ -38,6 +46,7 @@ impl From<&AbsoluteEncoder> for MaskedLmGeometry {
             epsilon: encoder.epsilon,
             transform_bias: true,
             norm_bias: true,
+            norm_names: encoder.norm_names,
             decoder_bias: true,
         }
     }
@@ -50,6 +59,21 @@ impl MaskedLmRoles {
         encoder: impl Into<MaskedLmGeometry>,
     ) -> Result<()> {
         let encoder = encoder.into();
+        self.omit_transform(roles, encoder)?;
+        omit(roles, self.decoder_weight, &[encoder.vocab, encoder.width])?;
+        if encoder.decoder_bias {
+            for &name in self.decoder_biases {
+                omit(roles, name, &[encoder.vocab])?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn omit_transform(
+        &self,
+        roles: &mut Roles<'_>,
+        encoder: MaskedLmGeometry,
+    ) -> Result<()> {
         let width = encoder.width;
         omit(
             roles,
@@ -59,17 +83,40 @@ impl MaskedLmRoles {
         if encoder.transform_bias {
             omit(roles, &format!("{}.bias", self.transform), &[width])?;
         }
-        omit(roles, &format!("{}.weight", self.norm), &[width])?;
+        let [scale, bias] = encoder.norm_names.select(roles, self.norm)?;
+        omit(roles, &scale, &[width])?;
         if encoder.norm_bias {
-            omit(roles, &format!("{}.bias", self.norm), &[width])?;
-        }
-        omit(roles, self.decoder_weight, &[encoder.vocab, width])?;
-        if encoder.decoder_bias {
-            for &name in self.decoder_biases {
-                omit(roles, name, &[encoder.vocab])?;
-            }
+            omit(roles, &bias, &[width])?;
         }
         Ok(())
+    }
+
+    pub(super) fn bind_transform(
+        &self,
+        roles: &mut Roles<'_>,
+        encoder: MaskedLmGeometry,
+        activation: Activation,
+    ) -> Result<PredictionTransform> {
+        let width = encoder.width;
+        let [scale, bias] = encoder.norm_names.select(roles, self.norm)?;
+        Ok(PredictionTransform {
+            dense: roles.linear(
+                self.transform,
+                width,
+                encoder.hidden,
+                encoder.transform_bias,
+            )?,
+            activation,
+            norm: NormSpec {
+                kind: NormalizationKind::Layer,
+                weight: roles.take(&scale, &[width])?,
+                bias: encoder
+                    .norm_bias
+                    .then(|| roles.take(&bias, &[width]))
+                    .transpose()?,
+                epsilon: encoder.epsilon,
+            },
+        })
     }
 
     pub(super) fn bind(
@@ -81,24 +128,23 @@ impl MaskedLmRoles {
         tied: bool,
         activation: Activation,
     ) -> Result<EncoderHead> {
+        self.bind_head(roles, source, encoder, embedding, tied, activation)
+            .map(|head| EncoderHead::MaskedLanguageModel(Box::new(head)))
+    }
+
+    pub(super) fn bind_head(
+        &self,
+        roles: &mut Roles<'_>,
+        source: &AdmittedSafeTensors,
+        encoder: impl Into<MaskedLmGeometry>,
+        embedding: &str,
+        tied: bool,
+        activation: Activation,
+    ) -> Result<MaskedLanguageHead> {
         let encoder = encoder.into();
         let width = encoder.width;
         let vocab = encoder.vocab;
-        let transform = roles.linear(
-            self.transform,
-            width,
-            encoder.hidden,
-            encoder.transform_bias,
-        )?;
-        let norm = NormSpec {
-            kind: NormalizationKind::Layer,
-            weight: roles.take(&format!("{}.weight", self.norm), &[width])?,
-            bias: encoder
-                .norm_bias
-                .then(|| roles.take(&format!("{}.bias", self.norm), &[width]))
-                .transpose()?,
-            epsilon: encoder.epsilon,
-        };
+        let transform = self.bind_transform(roles, encoder, activation)?;
         let weight = if tied {
             if roles.source.contains_key(self.decoder_weight) {
                 roles.take(self.decoder_weight, &[vocab, width])?;
@@ -139,18 +185,14 @@ impl MaskedLmRoles {
         } else {
             None
         };
-        Ok(EncoderHead::MaskedLanguageModel(Box::new(
-            MaskedLanguageHead {
-                transform,
-                activation,
-                norm,
-                decoder: LinearWeights {
-                    weight,
-                    bias,
-                    scale: None,
-                },
-                vocab_size: vocab,
+        Ok(MaskedLanguageHead {
+            transform,
+            decoder: LinearWeights {
+                weight,
+                bias,
+                scale: None,
             },
-        )))
+            vocab_size: vocab,
+        })
     }
 }

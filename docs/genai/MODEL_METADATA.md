@@ -92,9 +92,11 @@ compaction, row activity, and accepted length without model-family logic and wit
 any serialized row identity — state groups declare semantic kind, geometry, graph ABI
 `aliasing`, reuse, and rollback/snapshot/fork bounds, never a storage mode or
 runtime policy (cache eviction capacities, chunked-prefill schedules, and lease TTLs
-live on the runtime). Parameterized state properties such as
-`compressed_attention.compression_ratio` accept any positive integer alongside an
-explicit `indexed: bool` flag.
+live on the runtime). A compressed group declares `compression.ratio` as a
+positive integer alongside `compression.record_format` and `compression.indexed`.
+Sliding groups can declare `retention` when the graph guarantees a bounded window.
+Recurrent groups expose their feedback tensors and update discipline. The graph
+defines how each successor is computed.
 
 Top-level `adapters` migrates the durable `InferenceMetadata.adapters` and
 `LoraTargetManifest` contracts from LoRA PRs #318/#374 into

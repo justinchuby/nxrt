@@ -1,10 +1,13 @@
 use super::{
-    EncoderTask,
+    CheckpointHead, EncoderTask,
     absolute::{hidden_states_head, omit},
 };
 use crate::Roles;
 use anyhow::{Result, ensure};
-use nxrt_mobius::models::encoder::{ClassifierActivation, EncoderHead, SequenceClassificationHead};
+use nxrt_mobius::models::encoder::{
+    ClassificationHead, ClassificationTask, EncoderActivation, EncoderHead,
+    SequenceClassificationHead,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) fn label_count(
@@ -45,10 +48,49 @@ pub(super) fn label_count(
     Ok(labels)
 }
 
+pub(super) fn task_labels(
+    head: CheckpointHead,
+    declared: Option<usize>,
+    id_to_label: Option<&BTreeMap<usize, String>>,
+    label_to_id: Option<&BTreeMap<String, usize>>,
+) -> Result<Option<usize>> {
+    match head {
+        CheckpointHead::SequenceClassification | CheckpointHead::TokenClassification => {
+            label_count(declared, id_to_label, label_to_id).map(Some)
+        }
+        CheckpointHead::QuestionAnswering => {
+            let labels = label_count(declared, id_to_label, label_to_id)?;
+            ensure!(
+                labels == 2,
+                "extractive question answering requires two output rows (start/end), got num_labels={labels}; restore the original span head config"
+            );
+            Ok(None)
+        }
+        CheckpointHead::Base | CheckpointHead::MaskedLanguage => Ok(None),
+    }
+}
+
+pub(super) fn span_prediction(
+    roles: &mut Roles<'_>,
+    hidden: usize,
+    task: EncoderTask,
+) -> Result<EncoderHead> {
+    if task == EncoderTask::QuestionAnswering {
+        return Ok(EncoderHead::Classification(Box::new(ClassificationHead {
+            task: ClassificationTask::Span,
+            transform: None,
+            output: roles.linear("qa_outputs", 2, hidden, true)?,
+        })));
+    }
+    omit(roles, "qa_outputs.weight", &[2, hidden])?;
+    omit(roles, "qa_outputs.bias", &[2])?;
+    Ok(hidden_states_head(hidden))
+}
+
 pub(super) struct ClassifierRoles {
     pub transform: &'static str,
     pub output: &'static str,
-    pub activation: ClassifierActivation,
+    pub activation: EncoderActivation,
 }
 
 pub(super) fn token_classifier(
@@ -58,10 +100,11 @@ pub(super) fn token_classifier(
     task: EncoderTask,
 ) -> Result<EncoderHead> {
     if task == EncoderTask::TokenClassification {
-        return Ok(EncoderHead::TokenClassification {
+        return Ok(EncoderHead::Classification(Box::new(ClassificationHead {
+            task: ClassificationTask::Token,
+            transform: None,
             output: roles.linear("classifier", labels, hidden, true)?,
-            labels,
-        });
+        })));
     }
     omit(roles, "classifier.weight", &[labels, hidden])?;
     omit(roles, "classifier.bias", &[labels])?;
@@ -76,14 +119,23 @@ impl ClassifierRoles {
         hidden: usize,
         labels: usize,
     ) -> Result<EncoderHead> {
-        Ok(EncoderHead::SequenceClassification(Box::new(
-            SequenceClassificationHead {
-                transform: roles.linear(transform, hidden, hidden, true)?,
-                activation: self.activation,
-                output: roles.linear(self.output, labels, hidden, true)?,
-                labels,
-            },
-        )))
+        self.bind_head(roles, transform, hidden, labels)
+            .map(|head| EncoderHead::SequenceClassification(Box::new(head)))
+    }
+
+    pub(super) fn bind_head(
+        &self,
+        roles: &mut Roles<'_>,
+        transform: &str,
+        hidden: usize,
+        labels: usize,
+    ) -> Result<SequenceClassificationHead> {
+        Ok(SequenceClassificationHead {
+            transform: roles.linear(transform, hidden, hidden, true)?,
+            activation: self.activation,
+            output: roles.linear(self.output, labels, hidden, true)?,
+            labels,
+        })
     }
 
     pub(super) fn omit(

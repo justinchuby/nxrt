@@ -337,8 +337,28 @@ impl PluginLibrary {
     pub unsafe fn open_native(spec: &NativePluginSpec) -> Result<Self> {
         // SAFETY: the caller chooses and trusts the native image. Only the
         // unsafe spec constructors can select the Device contracts below.
-        let library =
-            unsafe { Self::open(spec.library()) }?.with_session_config(spec.options.clone());
+        unsafe { Self::open(spec.library()) }?.into_native_profile(spec)
+    }
+
+    /// Apply a Native profile to this exact loaded image, without reopening
+    /// the path. The specification must identify the same trusted path.
+    pub fn into_native_profile(self, spec: &NativePluginSpec) -> Result<Self> {
+        if self.path != spec.library {
+            return Err(EpError::EpLoadFailed {
+                path: self.path,
+                reason: format!(
+                    "the loaded image does not match the Native profile's path '{}'; configure the profile for the exact opened plugin",
+                    spec.library.display(),
+                ),
+            });
+        }
+        let library = Self {
+            session_options: spec.options.clone(),
+            execution: super::PluginExecution::Host,
+            device_candidate: None,
+            governed_device: None,
+            ..self
+        };
         if spec.require_configured_factory
             && library
                 .image

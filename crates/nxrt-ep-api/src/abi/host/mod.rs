@@ -219,6 +219,7 @@ pub(super) enum HostOrtValueStorage {
     Retained(nxrt_ir::TensorBytes),
     Staging(super::device::HostStaging),
     Device(super::device::DeviceBuffer),
+    BoundDeviceOutput(std::rc::Rc<super::device::DeviceBuffer>),
     Resident(std::rc::Rc<super::device::DeviceBuffer>),
     Replay {
         buffer: std::rc::Rc<super::device::DeviceBuffer>,
@@ -236,7 +237,8 @@ impl HostOrtValue {
     pub(super) fn memory_info(&self) -> *const ort::OrtMemoryInfo {
         match &self.storage {
             HostOrtValueStorage::Device(buffer) => buffer.info,
-            HostOrtValueStorage::Resident(buffer) => buffer.info,
+            HostOrtValueStorage::BoundDeviceOutput(buffer)
+            | HostOrtValueStorage::Resident(buffer) => buffer.info,
             HostOrtValueStorage::Replay { buffer, .. } => buffer.info,
             HostOrtValueStorage::ExternalDevice { info, .. } => *info,
             _ => host_cpu_memory_info(),
@@ -252,7 +254,8 @@ impl HostOrtValue {
             HostOrtValueStorage::Retained(bytes) => bytes.as_ptr().cast(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token.cast_const(),
-            HostOrtValueStorage::Resident(buffer) => buffer.token.cast_const(),
+            HostOrtValueStorage::BoundDeviceOutput(buffer)
+            | HostOrtValueStorage::Resident(buffer) => buffer.token.cast_const(),
             HostOrtValueStorage::Replay { buffer, .. } => buffer.token.cast_const(),
             HostOrtValueStorage::ExternalDevice { ptr, .. } => *ptr,
         }
@@ -273,7 +276,8 @@ impl HostOrtValue {
             | HostOrtValueStorage::ExternalDevice { .. } => ptr::null_mut(),
             HostOrtValueStorage::Staging(bytes) => bytes.ptr().cast(),
             HostOrtValueStorage::Device(buffer) => buffer.token,
-            HostOrtValueStorage::Replay {
+            HostOrtValueStorage::BoundDeviceOutput(buffer)
+            | HostOrtValueStorage::Replay {
                 buffer,
                 writable: true,
                 ..
@@ -291,7 +295,8 @@ impl HostOrtValue {
             HostOrtValueStorage::Retained(bytes) => bytes.len(),
             HostOrtValueStorage::Staging(bytes) => bytes.len(),
             HostOrtValueStorage::Device(buffer) => buffer.len,
-            HostOrtValueStorage::Resident(buffer) => buffer.len,
+            HostOrtValueStorage::BoundDeviceOutput(buffer)
+            | HostOrtValueStorage::Resident(buffer) => buffer.len,
             HostOrtValueStorage::Replay { len, .. } => *len,
             HostOrtValueStorage::ExternalDevice { len, .. } => *len,
         }
@@ -851,6 +856,23 @@ impl<'a> HostKernelContext<'a> {
 
     pub(super) fn device_inputs_mut(&mut self) -> &mut [Option<HostOrtValue>] {
         &mut self.inputs
+    }
+
+    pub(super) fn device_inputs(&self) -> &[Option<HostOrtValue>] {
+        &self.inputs
+    }
+
+    pub(super) fn bound_device_output(&self, slot: usize) -> Option<&HostOrtValue> {
+        self.outputs
+            .get(slot)
+            .filter(|value| matches!(value.storage, HostOrtValueStorage::BoundDeviceOutput(_)))
+    }
+
+    pub(super) fn reset_bound_device_outputs(&mut self) {
+        self.acquired_bound_outputs
+            .as_mut()
+            .expect("device output tracking")
+            .fill(false);
     }
 
     pub(super) fn matches_sealed_index(&self, slot: usize, address: usize) -> bool {

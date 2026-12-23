@@ -49,6 +49,13 @@ pub(super) struct CompactGqaBinding {
 }
 
 impl CompactGqaBinding {
+    fn local_window(node: &nxrt_ir::Node) -> Option<usize> {
+        node.attr("local_window_size")
+            .and_then(|attr| attr.as_int())
+            .and_then(|window| usize::try_from(window).ok())
+            .filter(|window| *window > 0)
+    }
+
     pub fn resolve(graph: &Graph) -> Result<Vec<Self>> {
         let mut ports = std::collections::HashSet::new();
         graph.nodes().values().filter(|node| {
@@ -65,11 +72,7 @@ impl CompactGqaBinding {
                     format!("compact GQA input slot {index} must be a named Host graph port")
                 })
         };
-        let window = node
-            .attr("local_window_size")
-            .and_then(|attr| attr.as_int())
-            .and_then(|window| usize::try_from(window).ok())
-            .filter(|window| *window > 0)
+        let window = Self::local_window(node)
             .context("compact GQA requires a positive local_window_size")?;
         let binding = Self {
             past: [port(3)?, port(4)?],
@@ -191,15 +194,13 @@ impl CompactGqaBinding {
         forward_rows: nxrt_ir::Dim,
     ) -> Result<bool> {
         use nxrt_ir::{DataType, Dim};
+        let Some(window) = Self::local_window(node) else {
+            return Ok(false);
+        };
         if node.has_runtime_artifact()
             || !node.overload.is_empty()
             || node.inputs().iter().skip(7).any(Option::is_some)
             || node.outputs().iter().skip(3).any(Option::is_some)
-            || node
-                .attr("local_window_size")
-                .and_then(|attr| attr.as_int())
-                .unwrap_or(0)
-                <= 0
             || node.attributes.keys().any(|name| {
                 !matches!(
                     name.as_str(),
@@ -217,6 +218,11 @@ impl CompactGqaBinding {
         };
         if !abi.state_groups.iter().any(|group| {
             group.kind == nxrt_metadata::StateKind::SlidingAttention
+                // The compact binder persists only a contiguous suffix. It
+                // cannot preserve a pinned prefix or a different window.
+                && group.retention.is_none_or(|bound| {
+                    bound.sink_tokens == 0 && bound.window_size.get() == window
+                })
                 && [*ck, *cv].iter().all(|output| {
                     graph
                         .value(*output)
@@ -680,6 +686,33 @@ pub(super) fn paged_gqa_decode_step_with_sinks(
         debug_assert_eq!(appended, past_len + t);
     }
 
+    read_paged_gqa(
+        cache,
+        seq,
+        cfg,
+        q,
+        q_seq,
+        past_len,
+        sink_tokens,
+        out,
+        &mut key_row[..d],
+    )
+}
+
+/// A read never appends. Multiple readers of a staged successor share its pages.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn read_paged_gqa(
+    cache: &PagedKvCache,
+    seq: SequenceId,
+    cfg: &PagedGqaConfig,
+    q: &[f32],
+    q_seq: usize,
+    past_len: usize,
+    sink_tokens: usize,
+    out: &mut [f32],
+    scratch: &mut [f32],
+) -> Result<()> {
+    let d = cfg.head_dim;
     // Attend: each query row reads its KV window straight from the pages.
     let group = cfg.group();
     for qh in 0..cfg.num_heads {
@@ -715,7 +748,7 @@ pub(super) fn paged_gqa_decode_step_with_sinks(
                 // agreement.
                 None,
                 out_row,
-                &mut key_row[..d],
+                scratch,
             )?;
         }
     }
@@ -1217,7 +1250,9 @@ mod tests {
             state_groups: vec![DecoderStateGroup {
                 name: "sliding_kv".into(),
                 kind: StateKind::SlidingAttention,
-                properties: None,
+                retention: None,
+                compression: None,
+                extension: None,
                 sequence_axis: Some(2),
                 layout: "head_major_bnsh".into(),
                 aliasing: StateAliasing::Forbidden,
@@ -1247,6 +1282,24 @@ mod tests {
             ..Default::default()
         };
         (graph, abi, attention, values)
+    }
+
+    #[test]
+    fn compact_gqa_respects_declared_retention_before_dropping_rows() -> Result<()> {
+        let (graph, mut abi, _, _) = compact_gqa_fixture();
+        for (window, sinks, admitted) in [(3, 0, true), (3, 1, false), (4, 0, false), (2, 0, false)]
+        {
+            abi.state_groups[0].retention = Some(nxrt_metadata::WindowRetention {
+                window_size: std::num::NonZeroUsize::new(window).unwrap(),
+                sink_tokens: sinks,
+            });
+            assert_eq!(
+                CompactGqaBinding::lower_admitted_compact_gqa(&graph, &abi)?.is_some(),
+                admitted,
+                "window={window}, sinks={sinks}"
+            );
+        }
+        Ok(())
     }
 
     #[test]

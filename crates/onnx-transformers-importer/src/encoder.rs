@@ -2,18 +2,21 @@ mod absolute;
 pub(crate) mod albert;
 pub(crate) mod bert;
 mod classification;
+pub(crate) mod deberta;
 pub(crate) mod distilbert;
 pub(crate) mod electra;
+pub(crate) mod fnet;
 mod masked_lm;
 pub(crate) mod modernbert;
 pub(crate) mod mpnet;
 pub(crate) mod roberta;
+pub(crate) mod roformer;
 
 use crate::{
     CONFIG, ImportOptions, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,
 };
 use anyhow::{Context, Result, ensure};
-use nxrt_loader::{AdmittedSafeTensors, WeightStore, bind_graph_keyed_weights};
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::encoder::{
     BuiltEncoderModel, EncoderDefinition, EncoderPositions, EncoderRequestPorts, NonCausalEncoder,
@@ -34,7 +37,11 @@ pub(crate) enum EncoderTask {
     MaskedLanguage,
     SequenceClassification,
     TokenClassification,
+    QuestionAnswering,
     ReplacedTokenDetection,
+    BertPretraining,
+    NextSentencePrediction,
+    AlbertPretraining,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,15 +50,7 @@ enum CheckpointHead {
     MaskedLanguage,
     SequenceClassification,
     TokenClassification,
-}
-
-impl CheckpointHead {
-    fn uses_label_mapping(self) -> bool {
-        matches!(
-            self,
-            Self::SequenceClassification | Self::TokenClassification
-        )
-    }
+    QuestionAnswering,
 }
 
 fn checkpoint_head(architectures: Option<&[String]>, stem: &str) -> Result<CheckpointHead> {
@@ -65,8 +64,9 @@ fn checkpoint_head(architectures: Option<&[String]>, stem: &str) -> Result<Check
         Some("ForMaskedLM") => Ok(CheckpointHead::MaskedLanguage),
         Some("ForSequenceClassification") => Ok(CheckpointHead::SequenceClassification),
         Some("ForTokenClassification") => Ok(CheckpointHead::TokenClassification),
+        Some("ForQuestionAnswering") => Ok(CheckpointHead::QuestionAnswering),
         _ => anyhow::bail!(
-            "architectures {architectures:?} are unsupported; use {stem}Model, {stem}ForMaskedLM, {stem}ForSequenceClassification, or {stem}ForTokenClassification"
+            "architectures {architectures:?} are unsupported; use {stem}Model, {stem}ForMaskedLM, {stem}ForSequenceClassification, {stem}ForTokenClassification, or a supported {stem}ForQuestionAnswering"
         ),
     }
 }
@@ -86,8 +86,18 @@ impl EncoderTask {
                 head == CheckpointHead::TokenClassification,
                 "{architecture} is not declared as a token-classification checkpoint; use the ForTokenClassification architecture"
             ),
+            Self::QuestionAnswering => ensure!(
+                head == CheckpointHead::QuestionAnswering,
+                "{architecture} is not declared as an extractive question-answering checkpoint; use the ForQuestionAnswering architecture"
+            ),
             Self::ReplacedTokenDetection => anyhow::bail!(
                 "{architecture} is not declared as a replaced-token detection checkpoint; use an ELECTRA ForPreTraining checkpoint"
+            ),
+            Self::BertPretraining | Self::NextSentencePrediction => anyhow::bail!(
+                "{architecture} is not declared as a BERT-style sentence-relationship checkpoint; use a supported ForPreTraining or ForNextSentencePrediction class"
+            ),
+            Self::AlbertPretraining => anyhow::bail!(
+                "{architecture} is not declared as a sentence-order pretraining checkpoint; use AlbertForPreTraining"
             ),
             Self::Features => {}
         }
@@ -159,6 +169,60 @@ pub fn import_replaced_token_detection_checkpoint(
     )
 }
 
+/// Build an extractive question-answering encoder with Float32 `[1, sequence]`
+/// `start_logits` and `end_logits`. Tokenization and span selection are caller-owned.
+pub fn import_question_answering_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::QuestionAnswering,
+    )
+}
+
+/// Build BERT-style pretraining inference with `prediction_logits` and
+/// `seq_relationship_logits`; training losses are not part of the graph.
+pub fn import_bert_pretraining_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(directory, admission, options, EncoderTask::BertPretraining)
+}
+
+/// Build the BERT-style next-sentence classifier with `[1, 2]` raw `logits`.
+pub fn import_next_sentence_prediction_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::NextSentencePrediction,
+    )
+}
+
+/// Build ALBERT pretraining inference with `prediction_logits` and `sop_logits`.
+/// Training losses are not part of the graph.
+pub fn import_albert_pretraining_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::AlbertPretraining,
+    )
+}
+
 fn import_encoder_task(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -181,26 +245,26 @@ fn import_encoder_task(
         "encoder checkpoint exceeds the 16384-tensor limit; select a supported encoder"
     );
     let (definition, positions) = resolve(&source)?;
+    let token_type_ids = definition.token_types.is_some();
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius encoder; verify source weights and graph limits")?;
     let mut model = module
         .build_with_token_ports(
             EncoderRequestPorts {
                 attention_mask: profile.attention_mask,
-                token_type_ids: profile.token_type_ids,
+                token_type_ids,
                 positions,
             },
             options.context_limit,
             options.graph_limits,
         )
         .context("build the encoder task; verify original tensor roles and geometry")?;
-    let (graph, weights) = bind_graph_keyed_weights(
-        model.graph,
-        &source.keyed_files(),
-        Some(admission),
-        &Default::default(),
-    )
-    .context("bind encoder initializers to the original SafeTensors mappings")?;
-    model.graph = graph;
+    let (graph, weights) = crate::bind_component(
+        "encoder",
+        crate::ComponentArtifact::from_graph(model.graph),
+        &source,
+        admission,
+    )?;
+    model.graph = graph.into_parts().0;
     Ok(ImportedEncoderCheckpoint { model, weights })
 }

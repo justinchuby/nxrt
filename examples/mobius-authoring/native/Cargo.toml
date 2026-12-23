@@ -5,6 +5,7 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
+nxrt-loader = { version = "=0.1.0-dev.9", registry = "mobius-conformance" }
 nxrt-session = { version = "=0.1.0-dev.9", default-features = false, registry = "mobius-conformance" }
 
 [workspace]
