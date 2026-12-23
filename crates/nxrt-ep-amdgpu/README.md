@@ -119,7 +119,7 @@ tq run scripts/hostlock.sh run --owner your-name --reason "AMD recurrent region"
     cargo build --locked -p nxrt-ep-amdgpu
     export RECURRENT_REAL_LIBRARY="$CARGO_TARGET_DIR/debug/libnxrt_ep_amdgpu.so"
     export HIP_VISIBLE_DEVICES=0 ORT_DYLIB_PATH="$PWD/no-reference-ort.so"
-    cargo test --locked -p nxrt-mobius --test qwen35_native -- \
+    cargo test --locked -p onnx-gguf-importer --test qwen35_native -- \
       --ignored --exact recurrent::authored_replacement_only_amdgpu_rms_epilogue --nocapture
   '
 ```
@@ -163,7 +163,7 @@ tq run scripts/hostlock.sh run --owner your-name --reason "AMD paired recurrent 
     cargo build --locked -p nxrt-ep-amdgpu
     export RECURRENT_REAL_LIBRARY="$CARGO_TARGET_DIR/debug/libnxrt_ep_amdgpu.so"
     export HIP_VISIBLE_DEVICES=0 ORT_DYLIB_PATH="$PWD/no-reference-ort.so"
-    cargo test --locked -p nxrt-mobius --test qwen35_native -- \
+    cargo test --locked -p onnx-gguf-importer --test qwen35_native -- \
       --ignored --exact recurrent::paired::authored_paired_q8_amdgpu_region --nocapture
   '
 ```
