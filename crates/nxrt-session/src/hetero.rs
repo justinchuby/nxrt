@@ -4135,6 +4135,8 @@ pub(crate) struct RegionRouting {
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     partitions: Vec<PartitionExecutor>,
     shared: SharedBoundaries,
+    // Stays set after failed retirement, even if a prefix was restored.
+    pub(crate) private_outputs: Option<crate::HostTensorAllocator>,
     placement_report: String,
     last_transfer_count: usize,
     #[cfg(test)]
@@ -4524,6 +4526,7 @@ impl SessionPlan {
             workspace_locations: Default::default(),
             workspaces: nxrt_executor::selected::RegionWorkspaces::plan(&native),
             shared,
+            private_outputs: None,
             transfers: TransferRecovery::default(),
             inputs: TensorInputPlan::new(&graph),
             boundary_ports: Default::default(),
@@ -4555,6 +4558,55 @@ impl SessionPlan {
 }
 
 impl RegionRouting {
+    pub(crate) fn private_output_allocator(
+        &self,
+        native: &[Executor],
+        funding: &nxrt_ep_api::resources::ResourceFunding,
+    ) -> Result<crate::HostTensorAllocator> {
+        self.require_host_schedule(native)?;
+        // A pending transfer could keep a private owner past restoration.
+        // Every boundary here must be consumed synchronously in place.
+        let Some(first) = native.first() else {
+            return Err(SessionError::UnsupportedModel { reason: "private Host replay needs an owning Native region. Use ordinary execution for a forwarding-only graph".into() });
+        };
+        if !self.plan.transfers.is_empty()
+            || self
+                .graph
+                .inputs()
+                .iter()
+                .any(|&v| self.graph.is_initializer(v))
+            || self.graph.outputs().iter().any(|&v| {
+                self.graph
+                    .value(v)
+                    .tensor_dtype()
+                    .is_none_or(|d| d.bit_size() == 0)
+            })
+            || native
+                .iter()
+                .any(|child| child.provider().defers_device_validation())
+        {
+            return Err(SessionError::UnsupportedModel {
+                reason: "private Host replay requires synchronous tensor regions with fixed-width outputs, immutable initializers and no asynchronous transfer owners. Use ordinary session execution for this plan".into(),
+            });
+        }
+        // Repeated and forwarded outputs must also use an admitted owner.
+        // Without a configured copy allocator, use the first validated
+        // participant instead of constructing standalone Host tensors.
+        let allocator = match &self.host_output_allocator {
+            Some(allocator) => allocator.clone(),
+            None => crate::HostTensorAllocator::new(first.provider().clone())?,
+        };
+        if !allocator
+            .host_payload_funding()
+            .is_some_and(|proof| funding.matches_host_payload(&proof))
+        {
+            return Err(SessionError::UnsupportedModel {
+                reason: "private output copies require the same Host funding as the region buffers. Bind the session's original Host authority".into(),
+            });
+        }
+        Ok(allocator)
+    }
+
     pub(crate) fn warmup_boundaries(&mut self) -> Result<()> {
         self.transfers.settle()?;
         self.shared.warmup()
@@ -4887,9 +4939,17 @@ impl RegionRouting {
                 continue;
             }
             let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-            let resident =
+            // A warmed boundary belongs to the ordinary plan. Never lend
+            // its bytes to a private replay, including on a failing turn.
+            let resident = if self.private_outputs.is_some() {
+                let mut fresh =
+                    ResidentValue::allocate(metadata.dtype(), shape, Arc::clone(owner))?;
+                fresh.buffer_mut().require_backing_release();
+                fresh
+            } else {
                 self.shared
-                    .resident(value, metadata.dtype(), shape, Arc::clone(owner))?;
+                    .resident(value, metadata.dtype(), shape, Arc::clone(owner))?
+            };
             output_residents.push((value, resident));
         }
 
@@ -5656,20 +5716,26 @@ impl RegionRouting {
         self.copy_host_output_bytes(metadata.dtype(), shape, bytes)
     }
 
+    fn output_allocator(&self) -> Option<&crate::HostTensorAllocator> {
+        self.private_outputs
+            .as_ref()
+            .or(self.host_output_allocator.as_ref())
+    }
+
     fn copy_host_output_bytes(
         &self,
         dtype: DataType,
         shape: Vec<usize>,
         bytes: &[u8],
     ) -> Result<Tensor> {
-        Ok(match &self.host_output_allocator {
+        Ok(match self.output_allocator() {
             Some(allocator) => allocator.from_raw(dtype, shape, bytes)?,
             None => Tensor::from_raw(dtype, shape, bytes)?,
         })
     }
 
     fn copy_host_output(&self, tensor: &Tensor) -> nxrt_executor::RuntimeResult<Tensor> {
-        if let Some(allocator) = &self.host_output_allocator
+        if let Some(allocator) = self.output_allocator()
             && tensor.dtype != DataType::String
         {
             Ok(allocator.copy_tensor(tensor)?)
@@ -5793,6 +5859,15 @@ impl RegionRouting {
         mut publication: Publication<'_, '_>,
         mut append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
+        // Only a successful ticket entry can open the common permit.
+        // If even one retirement failed, refuse before any writer runs.
+        if self.private_outputs.is_some()
+            && !native.first().is_some_and(Executor::in_private_host_arena)
+        {
+            return Err(SessionError::Internal(
+                "private Host storage is active or unsettled. Use the issuing ticket or reload after failed cleanup".into()
+            ));
+        }
         self.transfers.settle()?;
         if append.is_some()
             && lane
@@ -5863,12 +5938,18 @@ impl RegionRouting {
             )));
         }
 
+        let mark_output = |mut tensor: Tensor| {
+            if self.private_outputs.is_some() {
+                tensor.require_backing_release();
+            }
+            tensor
+        };
         for &slot in &self.outputs {
             let tensor = match slot {
                 OutputSlot::Repeat(index) => {
-                    publication
-                        .outputs
-                        .repeat_with(index, |tensor| self.copy_host_output(tensor))?;
+                    publication.outputs.repeat_with(index, |tensor| {
+                        self.copy_host_output(tensor).map(mark_output)
+                    })?;
                     continue;
                 }
                 OutputSlot::Forward(value) => {
@@ -5951,7 +6032,7 @@ impl RegionRouting {
                     }
                 }
             };
-            publication.outputs.push_tensor(tensor)?;
+            publication.outputs.push_tensor(mark_output(tensor))?;
         }
         for (_key, resident) in residents {
             resident.release(lane.workspace.as_deref_mut())?;

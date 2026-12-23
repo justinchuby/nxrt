@@ -36,7 +36,7 @@ pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
     ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, HostArenaTicket, SeamReason,
+    ExecutionProviderFallbackReport, SeamReason,
 };
 pub use nxrt_cost_model::{
     DynamicShapeSupport, EpHardwareProfile, ExecutionPhase, MemoryTopology, PhaseKind,
@@ -85,6 +85,11 @@ mod load_limit_tests;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
 pub use nxrt_executor::selected::RegionInputs;
+
+/// Authority for one bounded private replay on the issuing session.
+/// Only the session may open the underlying execution permit.
+#[must_use = "finish the temporary Host arena to restore the original session"]
+pub struct HostArenaTicket(executor::HostArenaTicket);
 pub use nxrt_executor::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
 };
@@ -3189,42 +3194,32 @@ impl InferenceSession {
         &self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<()> {
-        let exec = self
-            .exec
-            .require_selected(|| executor::synchronous_host_arena_error().into())?;
-        Ok(exec.validate_temporary_host_arena_funding(funding)?)
+        self.exec.validate_temporary_host_arena(funding).map(drop)
     }
-    /// Prepare a bounded synchronous Host storage transaction. Unlike scoped
-    /// input loans, this preserves the original activation containers by move.
+    /// Prepare a bounded synchronous Host storage transaction. Preserve
+    /// every participating region's activation containers by move.
     /// Semantic KV/RNG state must be restored separately by its complete owner.
     pub fn begin_temporary_host_arena(
         &mut self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
         maximum_runs: usize,
     ) -> Result<HostArenaTicket> {
-        let exec = self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?;
-        Ok(exec.begin_temporary_host_arena(funding, maximum_runs)?)
+        self.exec.begin_temporary_host_arena(funding, maximum_runs)
     }
     /// Retire transaction-issued backing and restore original live storage.
     /// Unborrowed idle blocks may be reissued and physically released. A failed
     /// provider cleanup permanently invalidates reuse and retains real ownership.
     pub fn finish_temporary_host_arena(&mut self, ticket: HostArenaTicket) -> Result<()> {
-        Ok(self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
-            .finish_temporary_host_arena(ticket)?)
+        self.exec.finish_temporary_host_arena(ticket)
     }
     pub fn run_in_temporary_host_arena(
         &mut self,
         ticket: &HostArenaTicket,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        Ok(self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
-            .run_in_temporary_host_arena(ticket, inputs)?)
+        ticket.0.execute(self.exec.instance_id(), || {
+            self.exec.run_scoped_host_inputs(inputs)
+        })
     }
     pub fn run_in_temporary_host_arena_with_device_bindings(
         &mut self,
@@ -3232,17 +3227,14 @@ impl InferenceSession {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        Ok(self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
-            .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)?)
+        ticket.0.execute(self.exec.instance_id(), || {
+            self.exec
+                .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+        })
     }
     /// Reject semantic writes while storage retirement is unresolved.
     pub fn ensure_original_host_arena(&self) -> Result<()> {
-        for exec in self.exec.native_regions() {
-            exec.ensure_original_host_arena()?;
-        }
-        Ok(())
+        self.exec.ensure_original_host_arena()
     }
 
     /// Attach the shared runtime trace context. When enabled, the executor opens
