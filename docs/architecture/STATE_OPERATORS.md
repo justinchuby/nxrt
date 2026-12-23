@@ -216,6 +216,69 @@ on Linux or macOS. For hardware qualification on Linux set
 The local C callbacks test ordering and ownership. Actual CUDA overlap,
 device memory peaks and capture remain unverified.
 
+### Reuse fixed device addresses across committed steps
+
+A graph executable binds physical addresses. A solver advances only when
+its ticket commits. If a step is discarded, alternating by invocation
+count would read the rejected solution. Instead, bind both directions once
+and match every state input of the ticket against the actual allocations.
+
+```text
+            input bank A  ── executable AB ──► private B
+                  ▲                            │
+     drop or cancel B → retry AB               │ publish B
+                  │                            ▼
+            private A     ◄── executable BA ── input bank B
+
+   Before either launch, all readers of the destination must have retired.
+   Each successful call fences before handing out any new read-only views.
+```
+
+```rust
+// The cycle takes the supplied output allocations. Release the seed pin
+// before it becomes a destination. The head still owns the live version.
+let mut cycle = plan.prepare_cycle(head.pin()?.get(), &feeds, &mut outputs, true)?;
+for _ in 0..steps {
+    let ready = cycle.run(head.reserve(&head.version()?)?)?;
+    let committed = ready.publish()?;
+    consume(&committed.outputs)?;
+    // Release ordinary results and old versions at the end of this iteration.
+}
+let captured = cycle.captured_count(); // 0, 1 or 2 directions
+```
+
+- The strict plugin must certify ordered static execution without caller
+  scratch. Use the regular enqueue path with independent loans otherwise.
+  The last argument requests capture. Each direction warms and attempts
+  recording on first use. A clean decline retains ordinary fixed dispatch.
+  A successful recording replays before returning a candidate. This assumes
+  the same explicit, repeatable tensor transition as the regular path.
+  Use `retire_captures()` to release recorded executables and disable future
+  recording while retaining the bindings, committed state and snapshots.
+- Feedback ports swap in pairs. Ordinary outputs share a single destination,
+  so consume and drop them before launching again. Ordinary inputs keep
+  stable addresses. To change one, release its original uploaded tensor and
+  other readers, then call `cycle.refill_input(graph_index, bytes)`.
+- A retained fork, candidate, output or prepared reader blocks overwriting
+  its allocation. Release the reader or explicitly use fresh storage with
+  `enqueue`. After switching to a different bank, prepare a new cycle.
+  A submitted error never advances the head. Discard an invalidated cycle.
+  Failed fences still quarantine the runtime.
+- The [ABI wrapper](../../crates/nxrt-ep-api/src/abi/device/bound/feedback.rs)
+  privately owns both sequences. Each backing appears once in each call.
+  Any additional owner prevents writing. No public mutable alias, state
+  pointer embedded in the model or new plugin extension is required.
+
+The C fixture exercises both captured directions and checks the final
+position and velocity against eight reference steps. It rejects extra
+transfers between the two seed uploads and final readback. Additional cases
+cover disabled and declined capture, ordinary feed replacement, cancellation,
+a prepared reader outliving the fork, an unrelated bank and replay failures
+with and without confirmed completion. To require actual CUDA capture, use
+the same trusted plugin environment and run
+`cargo test --locked -p nxrt-session --lib cuda_fixed_feedback_captures_both_directions -- --ignored`.
+The fixture is a correctness check. It provides no evidence of GPU speedup.
+
 ## Which state belongs in the model?
 
 Each transition consumes an explicit input and produces a candidate. A

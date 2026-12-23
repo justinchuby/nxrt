@@ -5,8 +5,8 @@
 //! Providers must retain each in-flight use until completion, even on abort.
 mod feedback;
 pub use feedback::resident::{
-    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentFeedbackSession,
-    ResidentState,
+    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentFeedbackCycle,
+    ResidentFeedbackSession, ResidentState,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
