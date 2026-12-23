@@ -136,7 +136,11 @@ independently compilable regions can win with a complete Device-only cover
 when a single program is declined. This also applies with mixed placement
 disabled. An automatic standard-factory registration configured for a
 governed retry can also use a complete Device-only cover after its whole
-program declines. The `built_in_rocm_discovers_and_executes_a_mixed_device_cover`
+program declines. Ordered candidates with that same opt-in can make a
+Device-only retry on the original ordinal when no caller resource scope
+is attached. A clean coverage or zero-free-memory decline advances to the
+next provider; a failed probe or accepted Compile is terminal. The
+`built_in_rocm_discovers_and_executes_a_mixed_device_cover`
 fixture checks automatic governed retry across a Device/Host/Device chain
 and preservation of its original source opset.
 

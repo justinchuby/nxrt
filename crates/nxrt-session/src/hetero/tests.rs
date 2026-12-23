@@ -13990,18 +13990,33 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
         PluginOutputDisposition, StrictDevicePluginSpec,
     };
-    for (profile, ordinal, suffix, hetero_enabled) in [
-        ("ordered", 7, None, false),
-        ("ordered", 6, None, false),
-        ("fail-compile", 7, None, false),
-        ("duplicate-claim", 7, None, false),
-        ("ordered", 7, Some("Relu"), false),
-        ("ordered", 7, Some("Relu"), true),
-        ("ordered", 7, Some("Deferred"), false),
-        ("ordered", 7, Some("Deferred"), true),
+    use nxrt_ep_api::resources::ExecutionResources;
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
+    for (profile, ordinal, suffix, hetero_enabled, ordered_selection, scoped) in [
+        ("ordered", 7, None, false, false, false),
+        ("ordered", 6, None, false, false, false),
+        ("fail-compile", 7, None, false, false, false),
+        ("duplicate-claim", 7, None, false, false, false),
+        ("ordered", 7, Some("Relu"), false, false, false),
+        ("ordered", 7, Some("Relu"), true, false, false),
+        ("ordered", 7, Some("Deferred"), false, false, false),
+        ("ordered", 7, Some("Deferred"), true, false, false),
+        ("ordered", 7, None, false, true, false),
+        ("ordered", 7, Some("Deferred"), false, true, false),
+        ("ordered", 7, Some("Deferred"), true, true, false),
+        ("ordered", 7, Some("Deferred"), false, true, true),
+        ("ordered", 7, Some("Relu"), false, true, false),
+        ("ordered", 7, Some("Relu"), true, true, false),
+        ("ordered", 6, Some("Deferred"), false, true, false),
+        ("fail-compile", 7, Some("Deferred"), true, true, false),
+        ("no-free-memory", 7, Some("Deferred"), false, false, false),
+        ("no-free-memory", 7, Some("Deferred"), true, true, false),
     ] {
         let label = format!(
-            "provider-owned-{profile}-{ordinal}-{hetero_enabled}-{}",
+            "provider-owned-{profile}-{ordinal}-{hetero_enabled}-{ordered_selection}-{scoped}-{}",
             suffix.unwrap_or("root")
         );
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -14028,10 +14043,36 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             )
         }
         .unwrap();
-        let cpu = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
-        let device = crate::PluginExecutionProvider::new(spec, Arc::new(cpu))
-            .unwrap()
-            .prefer_probed_mixed_device_placement(ordinal);
+        let memory = if scoped {
+            let manager = ProcessMemoryManager::new().unwrap();
+            let ledger = LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1 << 20, 0);
+            CpuMemoryResources::default()
+                .with_buffer_memory(
+                    CpuBufferMemory::governed(&manager, Arc::new(LedgerGovernor::new(ledger)))
+                        .unwrap(),
+                )
+                .unwrap()
+        } else {
+            CpuMemoryResources::default()
+        };
+        let scoped_primary = scoped.then(|| {
+            let mut primary = AcceleratorEp::new(vec![]);
+            primary.inner =
+                CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap();
+            primary.host_compiler_forks = Some(Default::default());
+            Arc::new(primary)
+        });
+        let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap());
+        let resources = scoped.then(|| {
+            Arc::new(
+                ExecutionResources::new(cpu.resource_domain().unwrap().clone(), vec![]).unwrap(),
+            )
+        });
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(spec, cpu.clone())
+                .unwrap()
+                .prefer_probed_mixed_device_placement(ordinal),
+        );
         let (mut graph, writer) = deferred_device_graph();
         if let Some(op) = suffix {
             let y = graph.outputs()[0];
@@ -14043,14 +14084,39 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             graph.insert_node(node);
             graph.set_outputs(vec![z]);
         }
+        let next_candidate = if ordered_selection && profile == "no-free-memory" {
+            let (dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+                "provider-owned-next-device",
+                "plugin_ordered_regions.c",
+            );
+            let (provider, _, _) = deferred_region_provider(path, "dynamic");
+            Some((
+                dir,
+                Arc::new(provider.with_mixed_device_placement(8).unwrap()),
+            ))
+        } else {
+            None
+        };
+        let mut order = if let Some(primary) = scoped_primary {
+            crate::ExecutionProviderOrder::new(primary).then(device)
+        } else if ordered_selection {
+            crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+                .then(Arc::new(AcceleratorEp::new(vec![])))
+                .then(device)
+        } else {
+            crate::ExecutionProviderOrder::new(device)
+        };
+        if let Some((_, provider)) = &next_candidate {
+            order = order.then(provider.clone());
+        }
         let built = crate::session_build::build_ordered_with_mode(
             graph,
             weights(),
-            crate::ExecutionProviderOrder::new(Arc::new(device)),
+            order,
             false,
             hetero_enabled,
             None,
-            None,
+            resources,
             &OnnxLoadLimits::default(),
         )
         .map(crate::InferenceSession::from_region_plan);
@@ -14078,14 +14144,74 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
         if suffix.is_none() {
             assert_eq!(counts, [1, 1, 1], "one factory, capability and Compile");
         }
-        assert_eq!(unsafe { probes() }, usize::from(suffix.is_some()));
-        if suffix == Some("Relu") && !hetero_enabled {
-            assert!(matches!(
-                built,
-                Err(SessionError::Optimize(
-                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-                ))
-            ));
+        assert_eq!(
+            unsafe { probes() },
+            usize::from(suffix.is_some() && !scoped),
+            "{label}"
+        );
+        if scoped {
+            let error = built
+                .err()
+                .expect("the caller scope forbids factory replacement");
+            assert!(
+                matches!(error, SessionError::OrderedProviderDeclined { .. }),
+                "{label}: {error}"
+            );
+            assert_eq!(counts, [1, 1, 0], "{label}");
+            continue;
+        }
+        if ordinal != 7 && suffix.is_some() {
+            let error = built
+                .err()
+                .expect("an operational probe failure must propagate");
+            assert!(
+                matches!(&error, SessionError::ExecutionProviderUnavailable(reason)
+                if reason.contains("could not fund Device regions on ordinal 6")),
+                "{label}: {error}"
+            );
+            assert_eq!(counts[2], 0);
+            continue;
+        }
+        if profile == "no-free-memory" {
+            assert_eq!(counts[2], 0, "an unfunded retry must not Compile");
+            if ordered_selection {
+                let mut session = built.unwrap();
+                let plan = session.heterogeneous_plan().unwrap();
+                assert_eq!(plan.partitions.len(), 2);
+                assert!(plan.partitions.iter().all(|region| region.ep == EpId(3)
+                    && region.execution == PartitionExecution::CompiledDevice));
+                let input = Tensor::from_f32(&[1], &[5.]).unwrap();
+                assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [7.]);
+            } else {
+                assert!(matches!(
+                    built,
+                    Err(SessionError::ExecutionProviderUnavailable(reason))
+                        if reason.contains("no free memory on Device ordinal 7")
+                ));
+            }
+            continue;
+        }
+        if suffix == Some("Relu") && (!hetero_enabled || ordered_selection) {
+            if ordered_selection {
+                let error = built
+                    .err()
+                    .expect("the ordered retry cannot use Host completion");
+                // With mixed placement enabled, the subsequent compatibility
+                // search reports the unclaimed source op.
+                let expected = if hetero_enabled {
+                    matches!(error, SessionError::UnsupportedOp { .. })
+                } else {
+                    matches!(error, SessionError::OrderedProviderDeclined { .. })
+                };
+                assert!(expected, "{label}: {error}");
+            } else {
+                assert!(matches!(
+                    built,
+                    Err(SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                    ))
+                ));
+            }
             assert_eq!(
                 counts[2], 0,
                 "an incomplete Device-only cover never compiles"
@@ -14117,6 +14243,9 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
                         .all(|region| region.execution == PartitionExecution::CompiledDevice)
                 );
                 assert!(plan.transfers.is_empty());
+            }
+            if ordered_selection {
+                assert!(plan.partitions.iter().all(|region| region.ep == EpId(2)));
             }
             let value = if suffix == Some("Deferred") { -4. } else { -3. };
             let input = Tensor::from_f32(&[1], &[value]).unwrap();
