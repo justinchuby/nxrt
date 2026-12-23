@@ -1,5 +1,6 @@
-//! Synchronous typed convolution. The store derives every possible successor
-//! from the raw input, so the accelerator only needs to return the signal.
+//! Synchronous typed convolution. For one filter the store can derive any
+//! successor from its input. A chain emits histories at the requested cut
+//! because intermediate signals stay inside the executable.
 use super::{DeviceGraph, OP, Spec, diagnostic, error, shader, shader_descriptor};
 use crate::DriftProvider;
 use nxrt_ep_api::{
@@ -148,6 +149,8 @@ impl StateKernel<ConvRegion> for Filter {
         Ok(output)
     }
 }
+
+mod chain;
 
 #[cfg(test)]
 mod tests;
