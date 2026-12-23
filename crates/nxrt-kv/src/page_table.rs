@@ -1263,11 +1263,28 @@ impl PageTable {
         Ok(())
     }
 
-    pub(crate) fn allocation_checkpoint(
+    // Growth always constructs a Host store in the pool layout. A migrated
+    // page may have a different physical size. Reserve before evicting.
+    fn reserve_growth(&self) -> Result<Option<nxrt_memory_governor::MemoryLease>, KvError> {
+        let Some(lease) = &self.pool_lease else {
+            return Ok(None);
+        };
+        let bytes = Self::planned_pool_bytes(
+            self.page_size,
+            1,
+            &self.layer_configs,
+            self.quant_config.as_ref(),
+        );
+        lease
+            .reserve_sibling(bytes)
+            .map(Some)
+            .map_err(KvError::MigrationPressure)
+    }
+
+    pub(crate) fn allocate_for_copy(
         &mut self,
-        source_page: PageId,
         device: Device,
-    ) -> Result<PageAllocationCheckpoint, KvError> {
+    ) -> Result<(PageId, PageAllocationCheckpoint), KvError> {
         let reused_page_ref = self
             .free_pages
             .get(&device)
@@ -1287,26 +1304,19 @@ impl PageTable {
         } else {
             None
         };
-        let source = self
-            .pages
-            .get(&source_page)
-            .ok_or(KvError::PageNotFound(source_page))?;
         let reused_snapshot_bytes = reused_page_ref.map_or(0, Page::allocated_bytes);
         let victim_snapshot_bytes = evicted_page.map_or(0, |(_, page)| page.allocated_bytes());
-        let replacement_bytes = if reused_page_ref.is_none() {
-            // allocate_page constructs a new Host store from the pool layout.
-            // A migrated source may have a different physical allocation size.
-            source.store_layout.host_allocated_bytes()
+        let persistent_growth = if reused_page_ref.is_none() {
+            self.reserve_growth()?
         } else {
-            0
+            None
         };
-        let persistent_growth = self.reserve_transient(replacement_bytes)?;
         // Only state displaced by allocation needs rollback storage.
         let transient_bytes = reused_snapshot_bytes.saturating_add(victim_snapshot_bytes);
         let transient_lease = self.reserve_transient(transient_bytes)?;
         let reused_page = reused_page_ref.cloned();
         let evicted_hot = evicted_page.map(|(page_id, page)| (page_id, page.store.clone()));
-        Ok(PageAllocationCheckpoint {
+        let checkpoint = PageAllocationCheckpoint {
             device,
             reused_page,
             evicted_hot,
@@ -1316,14 +1326,28 @@ impl PageTable {
             next_page_id: self.next_page_id,
             persistent_growth,
             _transient_lease: transient_lease,
-        })
+        };
+        let page = self
+            .allocate_counted(device, Some(&checkpoint))
+            .ok_or_else(|| KvError::OutOfMemory {
+                needed: 1,
+                available: self.free_count(device),
+            })?;
+        Ok((page, checkpoint))
     }
 
     pub(crate) fn commit_allocation(
         &mut self,
         checkpoint: &mut PageAllocationCheckpoint,
     ) -> Result<(), KvError> {
-        let Some(growth) = checkpoint.persistent_growth.take() else {
+        self.absorb_growth(checkpoint.persistent_growth.take())
+    }
+
+    fn absorb_growth(
+        &mut self,
+        grant: Option<nxrt_memory_governor::MemoryLease>,
+    ) -> Result<(), KvError> {
+        let Some(growth) = grant else {
             return Ok(());
         };
         self.pool_lease
@@ -1631,7 +1655,15 @@ impl PageTable {
 
     /// Allocate a new page on the specified device.
     pub fn allocate(&mut self, device: Device) -> Option<PageId> {
-        let allocated = self.allocate_page(device);
+        self.allocate_counted(device, None)
+    }
+
+    fn allocate_counted(
+        &mut self,
+        device: Device,
+        checkpoint: Option<&PageAllocationCheckpoint>,
+    ) -> Option<PageId> {
+        let allocated = self.allocate_page(device, checkpoint);
         match allocated {
             Some(_) => self.stats.allocations += 1,
             None => self.stats.allocation_failures += 1,
@@ -1755,14 +1787,11 @@ impl PageTable {
         self.publish_counters();
     }
 
-    fn allocate_page(&mut self, device: Device) -> Option<PageId> {
-        if matches!(device, Device::Gpu(_))
-            && self.free_count(device) == 0
-            && self.hot_used_count() >= self.hot_capacity
-        {
-            self.evict_lru_hot(None).ok()?;
-        }
-
+    fn allocate_page(
+        &mut self,
+        device: Device,
+        checkpoint: Option<&PageAllocationCheckpoint>,
+    ) -> Option<PageId> {
         if let Some(free_list) = self.free_pages.get_mut(&device)
             && let Some(page_id) = free_list.pop()
         {
@@ -1777,7 +1806,22 @@ impl PageTable {
             self.note_ref_count_change(0, 1);
             return Some(page_id);
         }
-        if matches!(device, Device::Gpu(_)) && self.hot_used_count() < self.hot_capacity {
+        if matches!(device, Device::Gpu(_)) {
+            // COW holds its grant until the copy commits. Ordinary growth
+            // can absorb immediately once migration succeeds.
+            let growth = if checkpoint.is_none() {
+                self.reserve_growth().ok()?
+            } else {
+                None
+            };
+            let hot = self.hot_used_count();
+            if hot > self.hot_capacity {
+                return None;
+            }
+            if hot == self.hot_capacity {
+                self.evict_lru_hot(None).ok()?;
+            }
+            self.absorb_growth(growth).ok()?;
             let page_id = self.next_page_id;
             self.next_page_id = self.next_page_id.saturating_add(1);
             let mut page = Page::new(
