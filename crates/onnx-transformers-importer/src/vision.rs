@@ -11,9 +11,9 @@ pub(crate) mod qwen2_vl_tower;
 pub(crate) mod regnet;
 pub(crate) mod relative_bias;
 pub(crate) mod resnet;
-pub(crate) mod segformer;
 pub(crate) mod siglip2_vision;
 pub(crate) mod siglip_vision;
+pub(crate) mod spatial_reduction;
 pub(crate) mod swin;
 pub(crate) mod vit;
 

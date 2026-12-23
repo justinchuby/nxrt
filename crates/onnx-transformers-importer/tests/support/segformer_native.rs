@@ -68,7 +68,7 @@ fn legacy_key(name: &str) -> String {
     }
 }
 
-fn fixture() -> Weights {
+fn fixture(widths: [usize; 2]) -> Weights {
     let mut weights = Weights::new();
     let mut state = 0x59d3_146au32;
     let mut affine = |name: &str, shape: &[usize]| {
@@ -93,7 +93,7 @@ fn fixture() -> Weights {
         }
     };
     let mut input = 2;
-    for (i, &width) in WIDTHS.iter().enumerate() {
+    for (i, &width) in widths.iter().enumerate() {
         let root = format!("segformer.stages.{i}");
         let patch = PATCH[i];
         let ratio = REDUCTION[i];
@@ -146,8 +146,8 @@ impl Grid {
         }
     }
 
-    fn norm(&self, weights: &Weights, stem: &str) -> Self {
-        self.map(|x| norm(weights, stem, x, 1e-5))
+    fn norm(&self, weights: &Weights, stem: &str, epsilon: f32) -> Self {
+        self.map(|x| norm(weights, stem, x, epsilon))
     }
 
     fn residual(&self, rhs: &Self) -> Self {
@@ -208,11 +208,11 @@ impl Grid {
     }
 }
 
-fn attention(w: &Weights, x: &Grid, stem: &str, heads: usize, ratio: usize) -> Grid {
+fn attention(w: &Weights, x: &Grid, stem: &str, heads: usize, ratio: usize, epsilon: f32) -> Grid {
     let kv = if ratio > 1 {
         let r = format!("{stem}.sequence_reduction");
         x.conv(w, &format!("{r}.sequence_reduction"), ratio, 0, 1)
-            .norm(w, &format!("{r}.layer_norm"))
+            .norm(w, &format!("{r}.layer_norm"), epsilon)
     } else {
         x.clone()
     };
@@ -249,7 +249,14 @@ fn attention(w: &Weights, x: &Grid, stem: &str, heads: usize, ratio: usize) -> G
     })
 }
 
-fn reference(weights: &Weights, pix: &[f32], h: usize, w: usize) -> Vec<f32> {
+fn reference(
+    weights: &Weights,
+    pix: &[f32],
+    h: usize,
+    w: usize,
+    widths: [usize; 2],
+    epsilon: f32,
+) -> Vec<f32> {
     let rows = (0..h * w).map(|i| vec![pix[i], pix[h * w + i]]).collect();
     let mut x = Grid { h, w, rows };
     for (i, &depth) in DEPTHS.iter().enumerate() {
@@ -257,21 +264,22 @@ fn reference(weights: &Weights, pix: &[f32], h: usize, w: usize) -> Vec<f32> {
         let patch = format!("{stage}.patch_embeddings");
         x = x
             .conv(weights, &format!("{patch}.proj"), 2, PATCH[i] / 2, 1)
-            .norm(weights, &format!("{patch}.layer_norm"));
+            .norm(weights, &format!("{patch}.layer_norm"), epsilon);
         for j in 0..depth {
             let block = format!("{stage}.blocks.{j}");
-            let before = x.norm(weights, &format!("{block}.layernorm_before"));
+            let before = x.norm(weights, &format!("{block}.layernorm_before"), epsilon);
             let mix = attention(
                 weights,
                 &before,
                 &format!("{block}.attention"),
                 HEADS[i],
                 REDUCTION[i],
+                epsilon,
             );
             x = x.residual(&mix);
-            let inner = 2 * WIDTHS[i];
+            let inner = 2 * widths[i];
             let expanded = x
-                .norm(weights, &format!("{block}.layernorm_after"))
+                .norm(weights, &format!("{block}.layernorm_after"), epsilon)
                 .map(|row| linear(weights, &format!("{block}.mlp.fc1"), row));
             let spatial =
                 expanded.conv(weights, &format!("{block}.mlp.dwconv.dwconv"), 1, 1, inner);
@@ -281,7 +289,7 @@ fn reference(weights: &Weights, pix: &[f32], h: usize, w: usize) -> Vec<f32> {
             });
             x = x.residual(&out);
         }
-        x = x.norm(weights, &format!("{stage}.layer_norm"));
+        x = x.norm(weights, &format!("{stage}.layer_norm"), epsilon);
     }
     let pooled: Vec<_> = (0..x.rows[0].len())
         .map(|c| x.rows.iter().map(|row| row[c]).sum::<f32>() / x.rows.len() as f32)
@@ -291,7 +299,7 @@ fn reference(weights: &Weights, pix: &[f32], h: usize, w: usize) -> Vec<f32> {
 
 #[test]
 fn segformer_classifier_matches_scalar_on_rectangular_grids() {
-    let fixture = fixture();
+    let fixture = fixture(WIDTHS);
     for legacy in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let key = |k: &str| if legacy { legacy_key(k) } else { k.to_owned() };
@@ -347,7 +355,7 @@ fn segformer_classifier_matches_scalar_on_rectangular_grids() {
                 let pixels: Vec<_> = (0..2 * h * w)
                     .map(|i| ((i * 13 + 7) % 31) as f32 * 0.063 - 0.97)
                     .collect();
-                let expected = reference(&fixture, &pixels, h, w);
+                let expected = reference(&fixture, &pixels, h, w, WIDTHS, 1e-5);
                 let input = Tensor::from_f32(&[1, 2, h, w], &pixels).unwrap();
                 let output = session.run(&[("pixel_values", &input)]).unwrap();
                 assert_eq!(output[0].shape, [1, LABELS]);
@@ -392,7 +400,7 @@ fn segformer_rejects_unsupported_source_profiles_and_mixed_keys() {
     }
     write_mapped_checkpoint(
         root.path(),
-        &fixture(),
+        &fixture(WIDTHS),
         &config(true),
         |k| Some(k.to_owned()),
         &[(
@@ -406,4 +414,165 @@ fn segformer_rejects_unsupported_source_profiles_and_mixed_keys() {
         format!("{error:#}").contains("unmixed source namespace"),
         "{error:#}"
     );
+}
+
+const PVT_WIDTHS: [usize; 2] = [4, 6];
+const PVT_EPSILON: f32 = 0.07;
+
+fn pvt_config(qkv_bias: bool) -> Value {
+    let mut cfg = config(true);
+    cfg["model_type"] = json!("pvt_v2");
+    cfg["architectures"] = json!(["PvtV2ForImageClassification"]);
+    cfg["hidden_sizes"] = json!(PVT_WIDTHS);
+    cfg["layer_norm_eps"] = json!(PVT_EPSILON);
+    cfg["qkv_bias"] = json!(qkv_bias);
+    cfg["linear_attention"] = json!(false);
+    cfg["image_size"] = json!({"height": 7, "width": 11});
+    cfg["stage_names"] = json!(["stage1", "stage2"]);
+    cfg["out_features"] = json!(["stage2"]);
+    cfg["out_indices"] = json!([1]);
+    cfg
+}
+
+fn pvt_key(name: &str) -> String {
+    let Some(rest) = name.strip_prefix("segformer.stages.") else {
+        return name.to_owned();
+    };
+    let (stage, rest) = rest.split_once('.').unwrap();
+    let prefix = format!("pvt_v2.encoder.layers.{stage}");
+    if let Some(rest) = rest.strip_prefix("patch_embeddings.") {
+        return format!("{prefix}.patch_embedding.{rest}");
+    }
+    let Some(rest) = rest.strip_prefix("blocks.") else {
+        return format!("{prefix}.{rest}");
+    };
+    let (block, rest) = rest.split_once('.').unwrap();
+    let (stem, parameter) = rest.rsplit_once('.').unwrap();
+    let source = match stem {
+        "attention.q_proj" => "attention.query",
+        "attention.k_proj" => "attention.key",
+        "attention.v_proj" => "attention.value",
+        "attention.o_proj" => "attention.proj",
+        "attention.sequence_reduction.sequence_reduction" => "attention.spatial_reduction",
+        "attention.sequence_reduction.layer_norm" => "attention.layer_norm",
+        "layernorm_before" => "layer_norm_1",
+        "layernorm_after" => "layer_norm_2",
+        "mlp.fc1" => "mlp.dense1",
+        "mlp.fc2" => "mlp.dense2",
+        other => other,
+    };
+    format!("{prefix}.blocks.{block}.{source}.{parameter}")
+}
+
+#[test]
+fn pvt_v2_classifier_preserves_qkv_bias_and_configured_norm() {
+    let is_qkv_bias = |key: &str| {
+        ["q_proj", "k_proj", "v_proj"]
+            .iter()
+            .any(|stem| key.ends_with(&format!(".attention.{stem}.bias")))
+    };
+    for qkv_bias in [false, true] {
+        let mut w = fixture(PVT_WIDTHS);
+        if !qkv_bias {
+            for (key, tensor) in &mut w {
+                if is_qkv_bias(key) {
+                    tensor.values.fill(0.);
+                }
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &pvt_config(qkv_bias),
+            |k| (qkv_bias || !is_qkv_bias(k)).then(|| pvt_key(k)),
+            &[],
+        );
+        let imported = import_image_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(imported.pixel_dimensions.is_none());
+        assert_eq!(imported.num_labels, LABELS);
+        assert_eq!(imported.graph.opset_import(""), Some(29));
+        assert!(
+            imported
+                .graph
+                .nodes()
+                .values()
+                .all(|n| n.is_default_domain())
+        );
+        for key in [
+            "segformer.stages.0.blocks.0.attention.q_proj.weight",
+            "segformer.stages.0.blocks.0.attention.q_proj.bias",
+            "segformer.stages.0.blocks.0.attention.sequence_reduction.sequence_reduction.weight",
+        ] {
+            let initializer = imported.weights.named_initializer(&pvt_key(key));
+            if !qkv_bias && is_qkv_bias(key) {
+                assert!(initializer.is_none());
+            } else {
+                let initializer = initializer.unwrap();
+                let weight = initializer.weight();
+                let expected: Vec<_> = w[key].values.iter().flat_map(|x| x.to_le_bytes()).collect();
+                assert_eq!(imported.weights.bytes(weight).unwrap(), expected.as_slice());
+                assert!(imported.weights.external_mmap_provenance(weight).is_some());
+            }
+        }
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            for (h, width) in [(7, 11), (6, 9)] {
+                let pixels: Vec<_> = (0..2 * h * width)
+                    .map(|i| (i as f32 * 0.53).cos() - 0.17)
+                    .collect();
+                let expected = reference(&w, &pixels, h, width, PVT_WIDTHS, PVT_EPSILON);
+                let input = Tensor::from_f32(&[1, 2, h, width], &pixels).unwrap();
+                let output = session.run(&[("pixel_values", &input)]).unwrap();
+                assert_eq!(output[0].shape, [1, LABELS]);
+                for (a, b) in output[0].to_vec_f32().into_iter().zip(expected) {
+                    assert!(
+                        (a - b).abs() < 5e-5,
+                        "PVT v2 {optimization} bias={qkv_bias} {h}x{width}: {a} != {b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn pvt_v2_classifier_rejects_linear_attention_and_invalid_head_geometry() {
+    let root = tempfile::tempdir().unwrap();
+    for (field, value, message) in [
+        ("linear_attention", json!(true), "requires adaptive pooling"),
+        (
+            "hidden_sizes",
+            json!([4, 5]),
+            "must be divisible by num_attention_heads",
+        ),
+        ("layer_norm_eps", json!(0.), "finite and positive"),
+        (
+            "architectures",
+            json!(["PvtV2Model"]),
+            "PvtV2ForImageClassification",
+        ),
+    ] {
+        let mut cfg = pvt_config(true);
+        cfg[field] = value;
+        fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+        let Err(err) = import_image_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        ) else {
+            panic!("accepted unsupported PVT v2 configuration: {message}");
+        };
+        assert!(format!("{err:#}").contains(message), "{err:#}");
+    }
 }
