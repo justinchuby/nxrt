@@ -49,6 +49,8 @@ The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
 runtime. In eligible default sessions, each Host candidate can compile the
 whole source graph privately before its legacy compatibility path is tried.
+The whole-program path also honors `optimization=none` and `basic`; the
+level limits optional rewrites, not closed-region compilation.
 A root decline keeps that candidate's existing coverage check; an accepted
 root that fails compilation is terminal. If no whole-provider probe wins,
 ordered placement can also accept a single closed Host offer covering the

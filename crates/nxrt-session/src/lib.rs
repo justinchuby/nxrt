@@ -1594,8 +1594,7 @@ impl SessionBuilder {
             }
         }
 
-        let prefer_compiled_host_root = level == OptimizationLevel::All
-            && opset_conversion == OpsetConversionPolicy::Auto
+        let prefer_compiled_host_root = opset_conversion == OpsetConversionPolicy::Auto
             && !ep_context_config.enable
             && !self.runtime_policy.require_cuda
             && !self.runtime_policy.log_growing_symbols
