@@ -88,6 +88,14 @@ struct Compiled {
     graph: DeviceGraph,
 }
 
+// Half rows can end mid-word. Small standalone joins also use shared
+// storage to avoid a graph submission and repacking.
+fn use_shared_storage(dtype: DataType, bytes: Option<usize>) -> bool {
+    matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        || (matches!(dtype, DataType::Float32 | DataType::Int64)
+            && bytes.is_some_and(|size| size <= super::MAX_HOST_LAYOUT_BYTES))
+}
+
 impl Kernel for Concat {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -117,9 +125,7 @@ impl Kernel for Concat {
             ));
         };
         let dtype = output.dtype;
-        if matches!(dtype, DataType::Float16 | DataType::BFloat16) {
-            // A row can end halfway through a GPU word. Join slabs directly
-            // in shared storage without repacking either source.
+        if use_shared_storage(dtype, output.checked_byte_size()) {
             // SAFETY: Kernel execution provides live initialized inputs and
             // writable output. The helper handles host access and aliasing.
             return unsafe {
@@ -256,4 +262,18 @@ fn concat_admits_matching_half_caches_with_odd_row_width() {
         assert!(supports(&node, &shapes, &[dt, dt]));
         assert!(!supports(&node, &shapes, &[dt, DataType::Float32]));
     }
+}
+
+#[test]
+fn standalone_concat_uses_the_shared_layout_budget() {
+    let limit = super::MAX_HOST_LAYOUT_BYTES;
+    for dt in [DataType::Float32, DataType::Int64] {
+        assert!(use_shared_storage(dt, Some(limit)));
+        assert!(!use_shared_storage(dt, Some(limit + 8)));
+        assert!(!use_shared_storage(dt, None));
+    }
+    for dt in [DataType::BFloat16, DataType::Float16] {
+        assert!(use_shared_storage(dt, Some(limit + 2)));
+    }
+    assert!(!use_shared_storage(DataType::Int32, Some(4)));
 }
