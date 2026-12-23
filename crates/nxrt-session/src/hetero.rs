@@ -1515,6 +1515,32 @@ impl HostRegionOffers {
         candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
+        Self::query_with_control(
+            graph,
+            weights,
+            model_path,
+            candidates,
+            limits,
+            PlacementControl::default(),
+        )
+    }
+
+    /// Discover offers around preferred cuts that respect the active hard
+    /// placement controls. Excluded providers are not queried, and an offer
+    /// that disagrees with a pin cannot become a retained cut. A compatible
+    /// residual of such an offer may still be discovered.
+    ///
+    /// Use the same controls when comparing the resulting covers. Discovery
+    /// does not authorize or compile any cover. It rejects memory ceilings
+    /// and soft preferences; admit resources for complete alternatives.
+    pub fn query_with_control(
+        graph: &Graph,
+        weights: Arc<WeightStore>,
+        model_path: Option<&Path>,
+        candidates: Vec<EpCandidate>,
+        limits: &OnnxLoadLimits,
+        control: PlacementControl,
+    ) -> Result<Self> {
         validate_host_offer_path(model_path)?;
         let providers: Vec<_> = candidates
             .iter()
@@ -1525,6 +1551,8 @@ impl HostRegionOffers {
             .collect();
         validate_source_for_host_regions(graph, &providers, limits)?;
         let source = Arc::new(graph.clone());
+        let planner = PlacementPlanner::new(candidates.clone()).with_control(control);
+        let constraints = planner.host_cover_constraints(&source)?;
         let cache = source_view_cache(&source)?;
         let view = nxrt_ir::GraphView::new(&source, &cache);
         let ports = OrtGraphView::new(&view);
@@ -1538,6 +1566,9 @@ impl HostRegionOffers {
         let mut preferred = Vec::<Partition>::new();
         let mut occupied = HashSet::new();
         for provider in providers {
+            if constraints.region_violation(provider.ep, &[]).is_some() {
+                continue;
+            }
             let compiler = require_host_region_compiler(&provider)?;
             let mut claims = SourceRegionClaim::query(
                 provider.provider.as_ref(),
@@ -1578,6 +1609,9 @@ impl HostRegionOffers {
                     claims.extend(residual);
                 }
                 let hints = claims.iter().filter(|claim| {
+                    if constraints.region_violation(provider.ep, &claim.node_ids).is_some() {
+                        return false;
+                    }
                     if let Err(error) = validate_host_hint_shapes(&source, &symbols, claim) {
                         tracing::trace!(provider = provider.provider.name(), %error, "not retaining a Host discovery hint");
                         return false;

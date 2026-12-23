@@ -101,6 +101,10 @@ higher-priority cuts with fixed ports and private shape relations, discovery
 also asks it once for offers around those cuts.
 For example, linked CPU can offer both the whole graph and the residual after
 an accelerator region, letting the same search price either cover.
+When using hard placement controls, `query_with_control` applies them to
+discovery too: it skips disallowed providers and doesn't retain offers that
+conflict with pins as cuts. It rejects memory ceilings and soft preferences;
+use only hard controls here and pass those same controls to the comparison.
 `HostRegionOffers::plan` compares complete covers of those offers after
 the caller admits their memory and residency. Its `PlacementControl` applies
 pins, exclusions, and exclusive placement, including the active phase's hard
