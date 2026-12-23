@@ -175,6 +175,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     siglip::REGISTRATION,
     siglip_text::REGISTRATION,
     siglip_vision::REGISTRATION,
+    siglip_text::SIGLIP2_PAIRED,
+    siglip_text::SIGLIP2_TEXT,
     squeezebert::REGISTRATION,
     swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),

@@ -1,6 +1,6 @@
 use super::{Admission, SourceTensor, Weights, clip_text, linear, write_mapped_checkpoint};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_siglip_text_checkpoint};
+use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_siglip_text_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
@@ -41,7 +41,7 @@ pub(super) fn fixture(width: usize) -> Weights {
     weights
 }
 
-fn write(root: &Path, weights: &Weights, paired: bool) {
+fn write(root: &Path, weights: &Weights, config: &Value, paired: bool) {
     let extras: &[(&str, &[usize], &[f32])] = if paired {
         &[
             ("logit_scale", &[1], &[1.7]),
@@ -54,7 +54,7 @@ fn write(root: &Path, weights: &Weights, paired: bool) {
     write_mapped_checkpoint(
         root,
         weights,
-        &config(paired),
+        config,
         |name| {
             Some(if paired {
                 format!("text_model.{name}")
@@ -66,15 +66,34 @@ fn write(root: &Path, weights: &Weights, paired: bool) {
     );
 }
 
+fn siglip2_config(paired: bool) -> Value {
+    let mut config = config(paired);
+    if paired {
+        config["model_type"] = json!("siglip2");
+        config["architectures"] = json!(["Siglip2Model"]);
+        config["text_config"]["model_type"] = json!("siglip2_text_model");
+        config["vision_config"] = json!({"model_type":"siglip2_vision_model", "num_patches": 256});
+    } else {
+        config["model_type"] = json!("siglip2_text_model");
+        config["architectures"] = json!(["Siglip2TextModel"]);
+    }
+    config
+}
+
 #[test]
 fn siglip_text_is_bidirectional_and_projects_the_last_row_even_if_masked() {
     let ids = [[9, 3, 5, 0, 0], [1, 5, 9, 3, 8]];
     let keep = [[1, 1, 1, 0, 0], [1, 0, 1, 1, 1]];
     let activation = |x: f32| 0.5 * x * (1. + (0.797_884_6 * (x + 0.044715 * x.powi(3))).tanh());
-    for (paired, width) in [(false, 4), (true, HIDDEN)] {
+    for (config, paired, width) in [
+        (config(false), false, 4),
+        (config(true), true, HIDDEN),
+        (siglip2_config(false), false, 4),
+        (siglip2_config(true), true, HIDDEN),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let weights = fixture(width);
-        write(root.path(), &weights, paired);
+        write(root.path(), &weights, &config, paired);
         let imported = import_siglip_text_checkpoint(
             root.path(),
             Arc::new(Admission),
@@ -161,7 +180,8 @@ fn siglip_text_is_bidirectional_and_projects_the_last_row_even_if_masked() {
                 for (i, (&a, &b)) in values.iter().zip(expected).enumerate() {
                     assert!(
                         (a - b).abs() < 7e-5,
-                        "paired={paired} {opt} [{i}]: Native={a} scalar={b}"
+                        "{} {opt} [{i}]: Native={a} scalar={b}",
+                        config["model_type"]
                     );
                 }
             }
@@ -174,11 +194,49 @@ fn siglip_text_requires_the_original_projection_bias() {
     let root = tempfile::tempdir().unwrap();
     let mut weights = fixture(4);
     weights.remove("head.bias").unwrap();
-    write(root.path(), &weights, false);
+    write(root.path(), &weights, &config(false), false);
     let Err(err) =
         import_siglip_text_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
     else {
         panic!("SigLIP text must not replace its learned head bias");
     };
     assert!(format!("{err:#}").contains("head.bias"), "{err:#}");
+}
+
+#[test]
+fn siglip2_requires_its_matching_text_config_not_a_mixed_family() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config = siglip2_config(true);
+    config["text_config"]["model_type"] = json!("siglip_text_model");
+    fs::write(root.path().join("config.json"), config.to_string()).unwrap();
+    let Err(err) =
+        import_siglip_text_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+    else {
+        panic!("paired SigLIP2 must not silently consume a SigLIP text config");
+    };
+    assert!(
+        format!("{err:#}").contains("requires Siglip2TextModel"),
+        "{err:#}"
+    );
+}
+
+#[test]
+fn siglip2_registry_directs_standalone_and_paired_configs_to_text_import() {
+    let root = tempfile::tempdir().unwrap();
+    for paired in [true, false] {
+        fs::write(
+            root.path().join("config.json"),
+            siglip2_config(paired).to_string(),
+        )
+        .unwrap();
+        let Err(err) =
+            import_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+        else {
+            panic!("SigLIP2 text must not be dispatched as a causal decoder");
+        };
+        assert!(
+            format!("{err:#}").contains("use import_siglip_text_checkpoint"),
+            "{err:#}"
+        );
+    }
 }
