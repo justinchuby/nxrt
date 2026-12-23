@@ -10,7 +10,8 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::encodec::{
-    CodecConvolution, CodecLstm, CodecPadding, CodecResidual, CodecUpsample, EncodecDecoder,
+    CodecAlignment, CodecConvolution, CodecConvolutionPolicy, CodecLstm, CodecPadding,
+    CodecResidual, CodecUpsample, CodecWeights, EncodecDecoder,
 };
 use serde::{Deserialize, de::IgnoredAny};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
@@ -27,14 +28,17 @@ pub struct ImportedEncodecDecoder {
     pub hop_length: usize,
     pub sampling_rate: u32,
     pub audio_channels: usize,
+    pub requires_audio_scale: bool,
 }
 
-/// Import one chunk's causal, weight-normalized, unscaled EnCodec decode graph.
+/// Import one chunk's EnCodec decode graph.
 /// `audio_codes` is Int64 `[batch, codebooks, frames]` with nonempty frames and
 /// code IDs in `0..codebook_size`. `audio_values` is Float32
 /// `[batch, audio_channels, frames * hop_length]`. The number of codebooks is
 /// fixed to the selected prefix. Chunk overlap-add and final trimming belong
 /// to the caller; each invocation starts with zero recurrent state.
+/// For checkpoints with `normalize=true`, supply Float32 `audio_scale` as
+/// `[batch, 1]`, using the corresponding chunk scale from the encoder.
 pub fn import_encodec_decoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -74,6 +78,7 @@ pub fn import_encodec_decoder_checkpoint(
         hop_length: profile.hop_length,
         sampling_rate: config.sampling_rate,
         audio_channels: config.audio_channels,
+        requires_audio_scale: config.normalize,
     })
 }
 
@@ -158,8 +163,15 @@ struct Profile<'a> {
     stored_codebooks: usize,
     hop_length: usize,
     initial_channels: usize,
-    padding: CodecPadding,
+    convolution_policy: CodecConvolutionPolicy,
+    normalization: Normalization,
     dilations: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+enum Normalization {
+    Weight,
+    TimeGroup,
 }
 
 impl Config {
@@ -173,15 +185,26 @@ impl Config {
         );
         let dtype = declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())?;
         ensure!(
-            dtype == Some(FLOAT)
-                && self.use_causal_conv
-                && self.norm_type == "weight_norm"
-                && !self.normalize,
-            "EnCodec chunk decode needs explicitly declared Float32, causal weight_norm and no per-chunk audio scale; got {dtype:?}, use_causal_conv={}, norm_type={:?}, normalize={}",
-            self.use_causal_conv,
-            self.norm_type,
-            self.normalize
+            dtype == Some(FLOAT),
+            "EnCodec chunk decode requires explicitly declared original Float32 weights, got {dtype:?}"
         );
+        let normalization = match self.norm_type.as_str() {
+            "weight_norm" => Normalization::Weight,
+            "time_group_norm" => Normalization::TimeGroup,
+            mode => anyhow::bail!(
+                "unsupported EnCodec normalization {mode:?}; supply original weight_norm or time_group_norm weights"
+            ),
+        };
+        let alignment = if self.use_causal_conv {
+            CodecAlignment::Causal
+        } else {
+            ensure!(
+                self.trim_right_ratio == 1.,
+                "noncausal EnCodec requires the original trim_right_ratio=1.0, got {}",
+                self.trim_right_ratio
+            );
+            CodecAlignment::Centered
+        };
         let padding = match self.pad_mode.as_str() {
             "reflect" => CodecPadding::Reflect,
             "constant" => CodecPadding::Constant,
@@ -284,7 +307,8 @@ impl Config {
             stored_codebooks: stored as usize,
             hop_length,
             initial_channels,
-            padding,
+            convolution_policy: CodecConvolutionPolicy { padding, alignment },
+            normalization,
             dilations,
         })
     }
@@ -313,9 +337,10 @@ impl Profile<'_> {
         let mut channels = self.initial_channels;
         let input = convolution(
             &mut roles,
-            "decoder.layers.0.conv",
+            "decoder.layers.0",
             [channels, c.hidden_size, c.kernel_size],
             channels,
+            self.normalization,
         )?;
         let gates = channels
             .checked_mul(4)
@@ -345,9 +370,10 @@ impl Profile<'_> {
             let out = channels / 2;
             let up = convolution(
                 &mut roles,
-                &format!("decoder.layers.{layer}.conv"),
+                &format!("decoder.layers.{layer}"),
                 [channels, out, 2 * stride],
                 out,
+                self.normalization,
             )?;
             layer += 1;
             let mut residuals = Vec::new();
@@ -357,24 +383,27 @@ impl Profile<'_> {
                 residuals.push(CodecResidual {
                     dilated: convolution(
                         &mut roles,
-                        &format!("{stem}.block.1.conv"),
+                        &format!("{stem}.block.1"),
                         [bottleneck, out, c.residual_kernel_size],
                         bottleneck,
+                        self.normalization,
                     )?,
                     pointwise: convolution(
                         &mut roles,
-                        &format!("{stem}.block.3.conv"),
+                        &format!("{stem}.block.3"),
                         [out, bottleneck, 1],
                         out,
+                        self.normalization,
                     )?,
                     shortcut: c
                         .use_conv_shortcut
                         .then(|| {
                             convolution(
                                 &mut roles,
-                                &format!("{stem}.shortcut.conv"),
+                                &format!("{stem}.shortcut"),
                                 [out, out, 1],
                                 out,
+                                self.normalization,
                             )
                         })
                         .transpose()?,
@@ -385,20 +414,24 @@ impl Profile<'_> {
             upsample.push(CodecUpsample {
                 convolution: up,
                 stride,
-                trim_right: (stride as f64 * c.trim_right_ratio).ceil() as usize,
+                trim_right: match self.convolution_policy.alignment {
+                    CodecAlignment::Causal => (stride as f64 * c.trim_right_ratio).ceil() as usize,
+                    CodecAlignment::Centered => stride / 2,
+                },
                 residuals,
             });
             channels = out;
         }
         let output = convolution(
             &mut roles,
-            &format!("decoder.layers.{}.conv", layer + 1),
+            &format!("decoder.layers.{}", layer + 1),
             [c.audio_channels, channels, c.last_kernel_size],
             c.audio_channels,
+            self.normalization,
         )?;
         if let Some(key) = roles.source.keys().find(|key| !self.unused(key)) {
             anyhow::bail!(
-                "unexpected EnCodec decoder tensor {key:?}; restore the original weight-normalized layout"
+                "unexpected EnCodec decoder tensor {key:?}; restore the original checkpoint normalization layout"
             );
         }
         Ok(EncodecDecoder {
@@ -407,7 +440,8 @@ impl Profile<'_> {
             recurrent,
             upsample,
             output,
-            padding: self.padding,
+            convolution_policy: self.convolution_policy,
+            audio_scale: c.normalize,
         })
     }
 
@@ -435,7 +469,26 @@ fn convolution(
     stem: &str,
     shape: [usize; 3],
     out: usize,
+    normalization: Normalization,
 ) -> Result<CodecConvolution> {
+    let conv = format!("{stem}.conv");
+    let bias = roles.take_parameter(&format!("{conv}.bias"), &[out])?;
+    let weights = match normalization {
+        Normalization::Weight => normalized_weights(roles, &conv, shape)?,
+        Normalization::TimeGroup => CodecWeights::TimeGroupNormalized {
+            weight: roles.take_parameter(&format!("{conv}.weight"), &shape)?,
+            scale: roles.take_parameter(&format!("{stem}.norm.weight"), &[out])?,
+            shift: roles.take_parameter(&format!("{stem}.norm.bias"), &[out])?,
+        },
+    };
+    Ok(CodecConvolution { weights, bias })
+}
+
+fn normalized_weights(
+    roles: &mut Roles<'_>,
+    stem: &str,
+    shape: [usize; 3],
+) -> Result<CodecWeights> {
     let legacy = [format!("{stem}.weight_g"), format!("{stem}.weight_v")];
     let modern = [
         format!("{stem}.parametrizations.weight.original0"),
@@ -453,9 +506,8 @@ fn convolution(
             "EnCodec {stem} requires one original weight-normalization pair; do not mix legacy and parametrized weights"
         ),
     };
-    Ok(CodecConvolution {
+    Ok(CodecWeights::WeightNormalized {
         magnitude: roles.take_parameter(&g, &[shape[0], 1, 1])?,
         direction: roles.take_parameter(&v, &shape)?,
-        bias: roles.take_parameter(&format!("{stem}.bias"), &[out])?,
     })
 }

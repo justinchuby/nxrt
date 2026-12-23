@@ -11,14 +11,27 @@ const STRIDES: [usize; 2] = [2, 3];
 const QUANTIZERS: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 type Rows = Vec<Vec<f32>>;
 
-fn config(reflect: bool, shortcut: bool) -> Value {
+#[derive(Clone, Copy)]
+struct Layout {
+    reflect: bool,
+    shortcut: bool,
+    stereo: bool,
+}
+
+fn config(layout: Layout) -> Value {
     json!({
         "model_type":"encodec", "architectures":["EncodecModel"], "torch_dtype":"float32",
-        "hidden_size":WIDTH, "codebook_size":VOCAB, "sampling_rate":24000, "num_filters":2,
-        "upsampling_ratios":STRIDES, "kernel_size":5, "last_kernel_size":3,
+        "hidden_size":WIDTH, "codebook_size":VOCAB,
+        "sampling_rate":if layout.stereo { 48000 } else { 24000 },
+        "audio_channels":if layout.stereo { 2 } else { 1 },
+        "target_bandwidths":if layout.stereo { vec![16., 32., 48.] } else { vec![8., 16., 24.] },
+        "norm_type":if layout.stereo { "time_group_norm" } else { "weight_norm" },
+        "normalize":layout.stereo, "use_causal_conv":!layout.stereo,
+        "num_filters":2, "upsampling_ratios":STRIDES,
+        "kernel_size":if layout.stereo { 4 } else { 5 }, "last_kernel_size":3,
         "residual_kernel_size":3, "dilation_growth_rate":2, "num_residual_layers":2,
-        "pad_mode":if reflect { "reflect" } else { "constant" },
-        "use_conv_shortcut":shortcut, "trim_right_ratio":0.25,
+        "pad_mode":if layout.reflect { "reflect" } else { "constant" },
+        "use_conv_shortcut":layout.shortcut, "trim_right_ratio":if layout.stereo { 1. } else { 0.25 },
     })
 }
 
@@ -33,7 +46,7 @@ fn names(stem: &str, legacy: bool) -> (String, String) {
     }
 }
 
-fn fixture(legacy: bool, shortcut: bool) -> Weights {
+fn fixture(layout: Layout) -> Weights {
     let mut weights = Weights::new();
     let mut seed = 0x3c15_a4d9u32;
     let mut put = |name, shape: Vec<usize>, center| {
@@ -67,12 +80,23 @@ fn fixture(legacy: bool, shortcut: bool) -> Weights {
         }
     }
     let mut conv = |stem: &str, shape: [usize; 3], out| {
-        let (g, v) = names(stem, legacy);
-        put(g, vec![shape[0], 1, 1], 0.8);
-        put(v, shape.to_vec(), 0.);
+        if layout.stereo {
+            let norm = stem.strip_suffix(".conv").unwrap();
+            put(format!("{stem}.weight"), shape.to_vec(), 0.);
+            put(format!("{norm}.norm.weight"), vec![out], 0.9);
+            put(format!("{norm}.norm.bias"), vec![out], 0.);
+        } else {
+            let (g, v) = names(stem, layout.reflect);
+            put(g, vec![shape[0], 1, 1], 0.8);
+            put(v, shape.to_vec(), 0.);
+        }
         put(format!("{stem}.bias"), vec![out], 0.);
     };
-    conv("decoder.layers.0.conv", [INITIAL, WIDTH, 5], INITIAL);
+    conv(
+        "decoder.layers.0.conv",
+        [INITIAL, WIDTH, if layout.stereo { 4 } else { 5 }],
+        INITIAL,
+    );
     let mut layer = 2;
     let mut channels = INITIAL;
     for stride in STRIDES {
@@ -86,23 +110,31 @@ fn fixture(legacy: bool, shortcut: bool) -> Weights {
             let stem = format!("decoder.layers.{}", layer + 2 + i);
             conv(&format!("{stem}.block.1.conv"), [out / 2, out, 3], out / 2);
             conv(&format!("{stem}.block.3.conv"), [out, out / 2, 1], out);
-            if shortcut {
+            if layout.shortcut {
                 conv(&format!("{stem}.shortcut.conv"), [out, out, 1], out);
             }
         }
         channels = out;
         layer += 4;
     }
+    let output = if layout.stereo { 2 } else { 1 };
     conv(
         &format!("decoder.layers.{}.conv", layer + 1),
-        [1, channels, 3],
-        1,
+        [output, channels, 3],
+        output,
     );
     weights
 }
 
-fn weight(w: &Weights, stem: &str, legacy: bool) -> (Vec<f32>, [usize; 3]) {
-    let (g, v) = names(stem, legacy);
+fn weight(w: &Weights, stem: &str, layout: Layout) -> (Vec<f32>, [usize; 3]) {
+    if layout.stereo {
+        let weight = &w[&format!("{stem}.weight")];
+        return (
+            weight.values.clone(),
+            weight.shape.as_slice().try_into().unwrap(),
+        );
+    }
+    let (g, v) = names(stem, layout.reflect);
     let direction = &w[&v];
     let shape: [usize; 3] = direction.shape.as_slice().try_into().unwrap();
     let values = direction
@@ -117,18 +149,40 @@ fn weight(w: &Weights, stem: &str, legacy: bool) -> (Vec<f32>, [usize; 3]) {
     (values, shape)
 }
 
-fn causal(
-    w: &Weights,
-    stem: &str,
-    x: &[Vec<f32>],
-    dilation: usize,
-    legacy: bool,
-    reflect: bool,
-) -> Rows {
-    let (kernel, [out, input, taps]) = weight(w, stem, legacy);
-    let left = ((taps - 1) * dilation) as isize;
+fn normalize(w: &Weights, stem: &str, mut rows: Rows, layout: Layout) -> Rows {
+    if layout.stereo {
+        let stem = stem.strip_suffix(".conv").unwrap();
+        let scale = &w[&format!("{stem}.norm.weight")].values;
+        let shift = &w[&format!("{stem}.norm.bias")].values;
+        let count = (rows.len() * scale.len()) as f32;
+        let mean = rows.iter().flatten().sum::<f32>() / count;
+        let variance = rows
+            .iter()
+            .flatten()
+            .map(|x| (x - mean).powi(2))
+            .sum::<f32>()
+            / count;
+        let denominator = (variance + 1e-5).sqrt();
+        for row in &mut rows {
+            for (i, value) in row.iter_mut().enumerate() {
+                *value = (*value - mean) / denominator * scale[i] + shift[i];
+            }
+        }
+    }
+    rows
+}
+
+fn convolution(w: &Weights, stem: &str, x: &[Vec<f32>], dilation: usize, layout: Layout) -> Rows {
+    let (kernel, [out, input, taps]) = weight(w, stem, layout);
+    let total = (taps - 1) * dilation;
+    let left = (if layout.stereo {
+        total - total / 2
+    } else {
+        total
+    }) as isize;
+    let reflection_extent = x.len().max(left as usize + 1) as isize;
     let bias = &w[&format!("{stem}.bias")].values;
-    (0..x.len())
+    let y = (0..x.len())
         .map(|t| {
             (0..out)
                 .map(|o| {
@@ -136,7 +190,9 @@ fn causal(
                     for i in 0..input {
                         for k in 0..taps {
                             let pos = (t + k * dilation) as isize - left;
-                            let row = if reflect {
+                            let row = if layout.reflect && pos >= reflection_extent {
+                                Some((2 * reflection_extent - 2 - pos) as usize)
+                            } else if layout.reflect {
                                 Some(pos.unsigned_abs())
                             } else {
                                 usize::try_from(pos).ok()
@@ -150,7 +206,8 @@ fn causal(
                 })
                 .collect()
         })
-        .collect()
+        .collect();
+    normalize(w, stem, y, layout)
 }
 
 fn lstm(w: &Weights, x: &[Vec<f32>], layer: usize) -> Rows {
@@ -193,8 +250,8 @@ fn elu(mut x: Rows) -> Rows {
     x
 }
 
-fn upsample(w: &Weights, stem: &str, x: &[Vec<f32>], stride: usize, legacy: bool) -> Rows {
-    let (kernel, [out_in, out, taps]) = weight(w, stem, legacy);
+fn upsample(w: &Weights, stem: &str, x: &[Vec<f32>], stride: usize, layout: Layout) -> Rows {
+    let (kernel, [out_in, out, taps]) = weight(w, stem, layout);
     let bias = &w[&format!("{stem}.bias")].values;
     let mut full = vec![bias.clone(); (x.len() - 1) * stride + taps];
     for (t, row) in x.iter().enumerate() {
@@ -206,10 +263,11 @@ fn upsample(w: &Weights, stem: &str, x: &[Vec<f32>], stride: usize, legacy: bool
             }
         }
     }
+    let full = normalize(w, stem, full, layout);
     full[stride - 1..full.len() - 1].to_vec()
 }
 
-fn reference(w: &Weights, codes: &[i64], frames: usize, reflect: bool, shortcut: bool) -> Vec<f32> {
+fn reference(w: &Weights, codes: &[i64], frames: usize, layout: Layout, scale: f32) -> Vec<f32> {
     let embeddings: Rows = (0..frames)
         .map(|t| {
             (0..WIDTH)
@@ -224,7 +282,7 @@ fn reference(w: &Weights, codes: &[i64], frames: usize, reflect: bool, shortcut:
                 .collect()
         })
         .collect();
-    let x = causal(w, "decoder.layers.0.conv", &embeddings, 1, reflect, reflect);
+    let x = convolution(w, "decoder.layers.0.conv", &embeddings, 1, layout);
     let first = lstm(w, &x, 0);
     let mut y = lstm(w, &first, 1);
     y.iter_mut()
@@ -238,28 +296,20 @@ fn reference(w: &Weights, codes: &[i64], frames: usize, reflect: bool, shortcut:
             &format!("decoder.layers.{}.conv", layer + 1),
             &elu(y),
             stride,
-            reflect,
+            layout,
         );
         for i in 0..2 {
             let stem = format!("decoder.layers.{}", layer + 2 + i);
-            let hidden = causal(
+            let hidden = convolution(
                 w,
                 &format!("{stem}.block.1.conv"),
                 &elu(y.clone()),
                 i + 1,
-                reflect,
-                reflect,
+                layout,
             );
-            let hidden = causal(
-                w,
-                &format!("{stem}.block.3.conv"),
-                &elu(hidden),
-                1,
-                reflect,
-                reflect,
-            );
-            if shortcut {
-                y = causal(w, &format!("{stem}.shortcut.conv"), &y, 1, reflect, reflect);
+            let hidden = convolution(w, &format!("{stem}.block.3.conv"), &elu(hidden), 1, layout);
+            if layout.shortcut {
+                y = convolution(w, &format!("{stem}.shortcut.conv"), &y, 1, layout);
             }
             y.iter_mut()
                 .flatten()
@@ -268,28 +318,43 @@ fn reference(w: &Weights, codes: &[i64], frames: usize, reflect: bool, shortcut:
         }
         layer += 4;
     }
-    causal(
+    let waveform = convolution(
         w,
         &format!("decoder.layers.{}.conv", layer + 1),
         &elu(y),
         1,
-        reflect,
-        reflect,
-    )
-    .into_iter()
-    .map(|row| row[0])
-    .collect()
+        layout,
+    );
+    (0..waveform[0].len())
+        .flat_map(|i| waveform.iter().map(move |row| row[i] * scale))
+        .collect()
 }
 
 #[test]
-fn encodec_decoder_matches_per_chunk_rvq_lstm_and_causal_synthesis() {
-    for (reflect, shortcut) in [(true, true), (false, false)] {
+fn encodec_decoder_matches_per_chunk_rvq_lstm_and_synthesis() {
+    for layout in [
+        Layout {
+            reflect: true,
+            shortcut: true,
+            stereo: false,
+        },
+        Layout {
+            reflect: false,
+            shortcut: false,
+            stereo: false,
+        },
+        Layout {
+            reflect: true,
+            shortcut: true,
+            stereo: true,
+        },
+    ] {
         let root = tempfile::tempdir().unwrap();
-        let w = fixture(reflect, shortcut);
+        let w = fixture(layout);
         write_mapped_checkpoint(
             root.path(),
             &w,
-            &config(reflect, shortcut),
+            &config(layout),
             |name| Some(name.into()),
             &[
                 ("encoder.layers.0.conv.bias", &[1], &[0.1]),
@@ -303,6 +368,11 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_causal_synthesis() {
             QUANTIZERS,
         )
         .unwrap_or_else(|e| panic!("{e:#}"));
+        let (rate, channels) = if layout.stereo {
+            (48000, 2)
+        } else {
+            (24000, 1)
+        };
         assert_eq!(
             (
                 model.codebook_size,
@@ -310,8 +380,9 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_causal_synthesis() {
                 model.sampling_rate,
                 model.audio_channels
             ),
-            (VOCAB, 6, 24000, 1)
+            (VOCAB, 6, rate, channels)
         );
+        assert_eq!(model.requires_audio_scale, layout.stereo);
         assert_eq!(model.graph.opset_import(""), Some(29));
         assert!(
             model
@@ -330,10 +401,14 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_causal_synthesis() {
         let file = fs::read(root.path().join("model.safetensors")).unwrap();
         let data = 8 + u64::from_le_bytes(file[..8].try_into().unwrap()) as usize;
         let header: Value = serde_json::from_slice(&file[8..data]).unwrap();
-        for key in [
+        let mut original_weights = vec![
             "decoder.layers.1.lstm.weight_ih_l1",
             "quantizer.layers.0.codebook.embed",
-        ] {
+        ];
+        if layout.stereo {
+            original_weights.push("decoder.layers.3.norm.weight");
+        }
+        for key in original_weights {
             let weight = model.weights.named_initializer(key).unwrap();
             let (_, offset, len) = model
                 .weights
@@ -348,6 +423,12 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_causal_synthesis() {
                 &file[from..to]
             );
         }
+        let scales = if layout.stereo {
+            [0.83, 1.31]
+        } else {
+            [1., 1.]
+        };
+        let scale = Tensor::from_f32(&[2, 1], &scales).unwrap();
         for opt in ["none", "all"] {
             let mut session = InferenceSession::builder()
                 .model_graph(model.graph.clone(), model.weights.clone())
@@ -361,23 +442,39 @@ fn encodec_decoder_matches_per_chunk_rvq_lstm_and_causal_synthesis() {
                     .map(|i| ((i * 3 + i / 3) % VOCAB) as i64)
                     .collect();
                 let input = Tensor::from_i64(&[2, QUANTIZERS.get(), frames], &codes).unwrap();
-                let actual = session.run(&[("audio_codes", &input)]).unwrap();
-                assert_eq!(actual[0].shape, [2, 1, frames * 6]);
+                let mut feeds = vec![("audio_codes", &input)];
+                if layout.stereo {
+                    feeds.push(("audio_scale", &scale));
+                }
+                let actual = session.run(&feeds).unwrap();
+                assert_eq!(actual[0].shape, [2, channels, frames * 6]);
                 let expected: Vec<_> = codes
                     .chunks_exact(QUANTIZERS.get() * frames)
-                    .flat_map(|codes| reference(&w, codes, frames, reflect, shortcut))
+                    .zip(scales)
+                    .flat_map(|(codes, scale)| reference(&w, codes, frames, layout, scale))
                     .collect();
                 let values = actual[0].to_vec_f32();
                 assert_eq!(values.len(), expected.len());
                 for (i, (&a, &b)) in values.iter().zip(&expected).enumerate() {
                     assert!(
                         (a - b).abs() < 5e-4,
-                        "{reflect} {opt} {frames} [{i}]: Native={a} scalar={b}"
+                        "stereo={} reflect={} {opt} {frames} [{i}]: Native={a} scalar={b}",
+                        layout.stereo,
+                        layout.reflect,
                     );
                 }
             }
             let invalid = Tensor::from_i64(&[1, 2, 1], &[-1, 0]).unwrap();
-            assert!(session.run(&[("audio_codes", &invalid)]).is_err());
+            if layout.stereo {
+                let scale = Tensor::from_f32(&[1, 1], &[1.]).unwrap();
+                assert!(
+                    session
+                        .run(&[("audio_codes", &invalid), ("audio_scale", &scale)])
+                        .is_err()
+                );
+            } else {
+                assert!(session.run(&[("audio_codes", &invalid)]).is_err());
+            }
         }
     }
 }
@@ -387,7 +484,12 @@ fn encodec_decoder_rejects_more_quantizers_than_the_checkpoint_declares() {
     let root = tempfile::tempdir().unwrap();
     fs::write(
         root.path().join("config.json"),
-        config(true, true).to_string(),
+        config(Layout {
+            reflect: true,
+            shortcut: true,
+            stereo: false,
+        })
+        .to_string(),
     )
     .unwrap();
     let Err(err) = import_encodec_decoder_checkpoint(
@@ -399,4 +501,28 @@ fn encodec_decoder_rejects_more_quantizers_than_the_checkpoint_declares() {
         panic!("this configuration declares only three original codebooks");
     };
     assert!(format!("{err:#}").contains("declares 3"), "{err:#}");
+}
+
+#[test]
+fn encodec_decoder_rejects_causal_trim_override_for_centered_convolution() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(Layout {
+        reflect: true,
+        shortcut: true,
+        stereo: true,
+    });
+    cfg["trim_right_ratio"] = json!(0.25);
+    fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+    let Err(err) = import_encodec_decoder_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        QUANTIZERS,
+    ) else {
+        panic!("source centered convolution does not allow an asymmetric causal trim override");
+    };
+    assert!(
+        format!("{err:#}").contains("noncausal EnCodec requires"),
+        "{err:#}"
+    );
 }
