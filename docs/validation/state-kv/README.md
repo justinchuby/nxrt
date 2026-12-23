@@ -148,6 +148,56 @@ with the shared host lock. Confirm one test runs per invocation.
 /usr/bin/time -l "$TEST" --exact paired_import_probe::safetensors --ignored --nocapture
 ```
 
+### Historical control for the GGUF extraction
+
+The [per-process measurements](gguf-extraction.csv) compare the parent
+`dbbda489e` with the extraction commit `6ca2b6888`. This is a retrospective
+replay of the paired fixture on the same M5 Ultra with Rust 1.100.1.
+Both release executables import 38 nodes and 23 initializers with 13,024
+mapped bytes and release all leases on drop. Timing excludes fixture
+creation and destruction. A and B ran as ABBA three times under one
+exclusive host lock. Values are medians across six processes per arm.
+
+|Revision|First µs|Warm p50 µs|Warm p95 µs|Peak RSS bytes|
+|---|---:|---:|---:|---:|
+|A, before|629.0|248.0|341.7|7,086,080|
+|B, after|703.4|252.2|344.5|7,192,576|
+
+The warm p50 ranges overlap (195–275 and 204–271 µs). The experiment
+does not establish a speedup or a regression. These are standalone
+executables. Do not compare their RSS directly with a Rust test binary.
+
+Run from the version of this repository containing the validation kit.
+The [generator](gguf_probe.py) takes both arms from the same fixture and
+probe source. Only the import path changes. Its outputs were compared
+byte for byte with the sources used for the recorded binaries.
+
+```sh
+out=$(mktemp -d)
+build_probe() {
+    side=$1
+    rev=$2
+    package=$3
+    dir="$out/$side"
+    mkdir "$dir"
+    git archive "$rev" | tar -xf - -C "$dir"
+    mkdir -p "$dir/crates/$package/examples"
+    python3 docs/validation/state-kv/gguf_probe.py "$side" > "$dir/crates/$package/examples/paired_gguf.rs"
+    (cd "$dir" && cargo build --release --locked -p "$package" --example paired_gguf --target-dir "$out/target")
+    mv "$out/target/release/examples/paired_gguf" "$dir/probe"
+}
+build_probe before dbbda489ecf2aed052f3499c6af4dc28a77a1a93 nxrt-mobius
+build_probe after 6ca2b68882da1395907acc9001e18d11a9b8cac1 onnx-gguf-importer
+# Hold the shared host lock for this loop on Darwin.
+for round in 1 2 3
+do
+    for side in before after after before
+    do
+        /usr/bin/time -l "$out/$side/probe"
+    done
+done
+```
+
 ## What an ONNX consumer can reuse
 
 Run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
@@ -175,13 +225,13 @@ case where bindings and existing operators cannot express the required result.
 ## Acceptance record for Mobius and functional state
 
 These local runs use the same host as the probe. Counts are per run.
-The first row covers revision `921f0c9c4`. The next row reruns its Mobius
-subset after the component expansion change. Do not add these counts.
+The six-crate and Engine integration runs include the multi-append and
+window checkpoint fixes. The Engine library and independent consumers
+were tested earlier in the series. Counts overlap across runs.
 
 |Scope|Passed|Skipped or excluded|
 |---|---:|---|
-|IR, KV, Mobius, GGUF, Transformers and Torch unit and integration tests|1065|21 ignored, including two import probes run separately above|
-|Mobius unit and integration tests after single-build export|173|0|
+|IR, KV, Mobius, GGUF, Transformers and Torch unit and integration tests|1067|21 ignored, including two import probes run separately above|
 |Session library|174|20 ignored|
 |Engine library, Native run|2032|34 ignored, 40 reference-only tests filtered out|
 |Engine package and page integration targets|4|0|
@@ -210,12 +260,14 @@ python3 .github/scripts/verify_hotpath_invariants.py
   Torch importer does not pull in the GGUF frontend. The dependency checker
   verified eight product roots under default, minimal and CUDA features.
 - The [state tests](../../../crates/nxrt-mobius/src/state/tests.rs)
-  ran 35 tests across KV, linear attention, causal convolution, recurrent
+  ran 36 tests across KV, linear attention, causal convolution, recurrent
   cells, Philox and windowing. They include all five cuts of a four-token
   hybrid candidate, stochastic diffusion retry and 256 logical Philox
   streams split across two workers in reverse order. The projection tests
   include dynamic masks, a changed transpose, an overridable split vector,
-  distinct group capacities and a stale feedback declaration. Only the KV subset
+  distinct group capacities and a stale feedback declaration. Additional tests
+  exercise consecutive appends with and without a reader and 256 partitions
+  of nine samples for each of two window tail policies. Only the KV subset
   described in the wire contract has experimental serialization.
 - The [page tests](../../../crates/nxrt-engine/tests/state_kv_pages.rs)
   check unchanged full-page identities and a distinct partial tail, two
@@ -230,5 +282,4 @@ python3 .github/scripts/verify_hotpath_invariants.py
 This evidence is limited to the tested profiles. GPU-native paged execution,
 GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
-assembly and decoder fixtures are deliberately small. There is no historical
-before/after timing for the original GGUF extraction.
+assembly and decoder fixtures are deliberately small.
