@@ -1291,12 +1291,13 @@ mod tests {
 
     #[derive(Debug)]
     struct ToggleCopyFactory {
+        max_padding: u64,
         fail_copy: Arc<AtomicBool>,
     }
 
     impl KvPageStoreFactory for ToggleCopyFactory {
         fn allocation_bytes(&self, _residency: Device, layout: PageStoreLayout) -> u64 {
-            layout.host_allocated_bytes()
+            layout.host_allocated_bytes() + self.max_padding
         }
 
         fn create(
@@ -1305,6 +1306,7 @@ mod tests {
             layout: PageStoreLayout,
         ) -> Result<Box<dyn KvPageStore>, KvError> {
             Ok(Box::new(ToggleCopyStore {
+                padding: vec![0; if residency == Device::Cpu { 64 } else { 0 }],
                 residency,
                 data: vec![0.0; layout.f32_len],
                 quantized_data: vec![0; layout.int8_len],
@@ -1318,6 +1320,7 @@ mod tests {
 
     #[derive(Debug, Clone)]
     struct ToggleCopyStore {
+        padding: Vec<u8>,
         residency: Device,
         data: Vec<f32>,
         quantized_data: Vec<i8>,
@@ -1333,7 +1336,8 @@ mod tests {
         }
 
         fn allocated_bytes(&self) -> u64 {
-            (self.data.len() * std::mem::size_of::<f32>()
+            (self.padding.len()
+                + self.data.len() * std::mem::size_of::<f32>()
                 + self.quantized_data.len()
                 + self.f16_data.len() * std::mem::size_of::<half::f16>()
                 + self.fp8_data.len()
@@ -1380,7 +1384,7 @@ mod tests {
                 });
             }
             target.copy_from_host(self.host_view().unwrap())?;
-            Ok(self.allocated_bytes())
+            Ok(self.allocated_bytes() - self.padding.len() as u64)
         }
 
         fn copy_from_host(&mut self, source: HostPageStoreView<'_>) -> Result<(), KvError> {
@@ -2335,15 +2339,115 @@ mod tests {
         assert_eq!(cache.len(forked).unwrap(), 3);
     }
 
+    fn padded_cache(
+        pages: usize,
+        budget: u64,
+    ) -> (PagedKvCache, Arc<nxrt_memory_governor::LeaseLedger>) {
+        use nxrt_memory_api::Tier;
+        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+
+        let ledger = LeaseLedger::new(0, budget, 0);
+        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let cache = PagedKvCache::new_leased(
+            2,
+            KvDType::F32,
+            vec![LayerTensorConfig::new(1, 4)],
+            pages,
+            &governor,
+            Tier::Host,
+            HolderId::new(110),
+        )
+        .unwrap();
+        (cache, ledger)
+    }
+
+    #[test]
+    fn padded_batch_one_byte_short_releases_staging_and_keeps_both_sources() {
+        use nxrt_memory_api::Tier;
+        let (mut cache, ledger) = padded_cache(2, 128 + 2 * 128 - 1);
+        let source = cache.create_sequence();
+        for _ in 0..4 {
+            cache
+                .append_token_kv(source, &borrowed_layers(&small_layers([1., 2., 3., 4.])))
+                .unwrap();
+        }
+        let table = &mut cache.page_table;
+        let meter = Arc::new(crate::KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        table.set_migration_factory(Arc::new(ToggleCopyFactory {
+            max_padding: 64,
+            fail_copy: Arc::new(AtomicBool::new(false)),
+        }));
+        assert!(matches!(
+            table.evict_sequence_to_cold(source),
+            Err(KvError::MigrationPressure(_))
+        ));
+        assert_eq!(table.sequence_hot_pages(source), 2);
+        assert_eq!(meter.page_traffic().migration_pages, 1);
+        assert_eq!(meter.page_traffic().peak_store_bytes, 256);
+        assert_eq!(meter.page_traffic().store_bytes, 128);
+        assert_eq!(table.leased_bytes(), Some(128));
+        assert_eq!(ledger.used(Tier::Host), 128);
+        table.set_migration_factory(Arc::new(crate::HostPageStoreFactory));
+        assert_eq!(table.evict_sequence_to_cold(source).unwrap(), 2);
+        assert_eq!(ledger.used(Tier::Host), 128);
+    }
+
+    #[test]
+    fn padded_migrations_keep_exact_grants_for_the_installed_backing() {
+        use nxrt_memory_api::Tier;
+        // Two 64-byte hot stores. CPU adds 64 bytes of padding per store.
+        let (mut cache, ledger) = padded_cache(2, 512);
+        let source = cache.create_sequence();
+        for _ in 0..4 {
+            cache
+                .append_token_kv(source, &borrowed_layers(&small_layers([1., 2., 3., 4.])))
+                .unwrap();
+        }
+        let table = &mut cache.page_table;
+        let id = table.get_sequence(source).unwrap()[0];
+        let meter = Arc::new(crate::KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let factory = |max_padding| {
+            Arc::new(ToggleCopyFactory {
+                max_padding,
+                fail_copy: Arc::new(AtomicBool::new(false)),
+            })
+        };
+        // A conservative estimate must release the unused allowance.
+        table.set_migration_factory(factory(80));
+        assert_eq!(
+            table.migrate_page(id, Device::Cpu).unwrap().bytes_copied,
+            64
+        );
+        assert_eq!(table.pool_bytes(), 192);
+        assert_eq!(table.leased_bytes(), Some(192));
+        assert_eq!(ledger.used(Tier::Host), 192);
+        table.migrate_page(id, Device::Gpu(0)).unwrap();
+        assert_eq!(ledger.used(Tier::Host), 128);
+        for _ in 0..3 {
+            assert_eq!(table.evict_sequence_to_cold(source).unwrap(), 2);
+            assert_eq!(ledger.used(Tier::Host), 256);
+            assert_eq!(table.leased_bytes(), Some(table.pool_bytes()));
+            assert_eq!(table.restore_sequence_to_hot(source).unwrap(), 2);
+            assert_eq!(table.leased_bytes(), Some(128));
+            assert_eq!(ledger.used(Tier::Host), 128);
+        }
+        table.set_migration_factory(factory(63));
+        let before = meter.page_traffic();
+        let err = table.migrate_page(id, Device::Cpu).unwrap_err();
+        assert!(err.to_string().contains("allocation_bytes"), "{err}");
+        assert_eq!(meter.page_traffic().migration_pages, before.migration_pages);
+        assert_eq!(table.sequence_hot_pages(source), 2);
+        assert_eq!(ledger.used(Tier::Host), 128);
+        drop(cache);
+        assert_eq!(ledger.used(Tier::Host), 0);
+    }
+
     #[test]
     fn failed_cow_copy_rolls_back_allocation_without_capacity_loss() {
-        let mut cache = PagedKvCache::new_with_tensor_config(
-            PageTensorConfig {
-                page_size: 2,
-                ..small_config(KvDType::F32)
-            },
-            3,
-        );
+        use nxrt_memory_api::Tier;
+        let (mut cache, ledger) = padded_cache(3, 512);
         let source = cache.create_sequence();
         cache
             .append_token_kv(
@@ -2357,6 +2461,7 @@ mod tests {
         cache
             .page_table
             .set_migration_factory(Arc::new(ToggleCopyFactory {
+                max_padding: 64,
                 fail_copy: Arc::clone(&fail_copy),
             }));
         cache
@@ -2384,7 +2489,10 @@ mod tests {
             .iter()
             .map(|(page_id, page)| (*page_id, page.residency()))
             .collect::<std::collections::HashMap<_, _>>();
-        for _ in 0..4 {
+        let meter = Arc::new(crate::KvTelemetry::default());
+        cache.page_table.attach_telemetry(meter.clone());
+        let bytes = cache.page_table.pool_bytes() / 3;
+        for attempt in 1..=4 {
             assert!(
                 cache
                     .append_token_kv(
@@ -2408,6 +2516,17 @@ mod tests {
                 residency_before
             );
             assert_eq!(cache.len(forked).unwrap(), 1);
+            // Restoring metadata cannot undo an already copied eviction.
+            let traffic = meter.page_traffic();
+            assert_eq!(traffic.cow_pages, 0);
+            assert_eq!(traffic.cow_bytes, 0);
+            assert_eq!(traffic.migration_pages, attempt);
+            assert_eq!(traffic.migration_bytes, attempt * bytes);
+            assert_eq!(traffic.snapshot_pages, attempt);
+            assert_eq!(traffic.snapshot_bytes, attempt * bytes);
+            assert_eq!(traffic.store_bytes, cache.page_table.pool_bytes());
+            assert_eq!(traffic.peak_store_bytes, 5 * bytes + 64);
+            assert_eq!(ledger.used(Tier::Host), 3 * bytes);
         }
 
         fail_copy.store(false, Ordering::Relaxed);
@@ -2417,6 +2536,10 @@ mod tests {
                 &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
             )
             .unwrap();
+        assert_eq!(meter.page_traffic().cow_bytes, bytes);
+        assert_eq!(meter.page_traffic().store_bytes, 4 * bytes + 64);
+        assert_eq!(meter.page_traffic().peak_store_bytes, 5 * bytes + 64);
+        assert_eq!(ledger.used(Tier::Host), 4 * bytes + 64);
         assert_eq!(cache.len(forked).unwrap(), 2);
         assert_eq!(cache.page_table.pages[&shared_page].ref_count, 1);
     }

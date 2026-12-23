@@ -42,6 +42,10 @@
 //! allocation with its own truncation semantics, and it has no consumer until a
 //! per-page view exists to read it.
 
+mod traffic;
+pub use traffic::KvPageTraffic;
+pub(crate) use traffic::TemporaryStore;
+
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 /// Whether the paged pool is the mechanism the decoder actually uses.
@@ -64,6 +68,7 @@ pub enum Applicability {
 /// stores.
 #[derive(Debug, Default)]
 pub struct KvTelemetry {
+    traffic: traffic::Traffic,
     pages_in_use: AtomicUsize,
     pages_shared: AtomicUsize,
     hot_capacity: AtomicUsize,

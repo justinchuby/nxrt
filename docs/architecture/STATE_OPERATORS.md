@@ -1176,6 +1176,36 @@ after migration succeeds. A split holds the grant until the copy commits.
 Free pages retain their backing and grant for reuse until pool drop.
 These are pool payload charges. They exclude allocator and provider scratch.
 
+A store factory declares its maximum allocation including alignment
+padding. Migration reserves that bound before creating each replacement.
+The pool adopts the actual allocation, even if the transferred payload
+is smaller. It releases the old grant after dropping the old store.
+Grouped moves finish all copies before replacing any source. A later
+refusal discards the entire group. Restoring an evicted page after a
+failed split also restores its original charge. These grants stay on
+the pool's accounting authority and tier.
+
+To compare the plan with execution, attach one `Arc<KvTelemetry>` to the
+cache's page table before transferring it to the store. Check applicability
+for the selected path. Sample [`page_traffic()`](../../crates/nxrt-kv/src/telemetry/traffic.rs)
+between operations. Each attachment starts a new interval. A cloned table
+has no observer. Concurrent reads of individual counters can span events.
+
+- `cow_bytes` and `migration_bytes` count bytes reported by successful store
+  copies. Discarding a branch or aborting a later migration preserves these
+  counts. A failed copy provides no byte count.
+- `snapshot_bytes` sums the sizes of rollback clones. Adding this number to
+  the copy counters would conflate allocation size and transfer volume.
+- `peak_store_bytes` includes free slots, simultaneous migration candidates
+  and rollback clones. It excludes allocator overhead, graph temporaries,
+  replicas and device traffic. `store_bytes` returns to zero on pool drop.
+
+The [fork test](../../crates/nxrt-engine/tests/state_kv_pages/batch.rs)
+uses eight 320-byte pages. At 16 rows the first append copies zero KV
+bytes. At 19 rows a single chunk copies 320 bytes even if it spans two
+private pages. The rollback clone raises store occupancy from 2,560 to
+2,880 bytes. Dropping the proposed update leaves the copy count intact.
+
 A mask belongs to a read. It never changes the stored history. For
 example, after two cached rows the next append gives three positions.
 Two readers can share the same query or mask port. Supply each named

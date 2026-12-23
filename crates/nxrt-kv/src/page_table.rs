@@ -3,8 +3,9 @@
 use crate::{
     Device, KvError, SequenceId,
     fp8::{Fp8Format, decode_f32 as decode_fp8, encode_f32 as encode_fp8},
-    telemetry::KvTelemetry,
+    telemetry::{KvTelemetry, TemporaryStore},
 };
+use nxrt_memory_governor::MemoryLease;
 use std::sync::Arc;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -53,6 +54,8 @@ pub trait KvPageStore: fmt::Debug + Send + Sync {
     /// is a GPU emulation location; callers must use `host_view` to determine
     /// addressability rather than inferring it from this value.
     fn residency(&self) -> Device;
+    /// Physical bytes held throughout the store's lifetime. Clones must
+    /// preserve this size so rollback storage can be reserved up front.
     fn allocated_bytes(&self) -> u64;
     fn reset_storage(&mut self);
     fn host_view(&self) -> Option<HostPageStoreView<'_>>;
@@ -125,8 +128,8 @@ pub trait KvPageStoreFactory: fmt::Debug + Send + Sync {
 
 /// Completed migration details for telemetry and future transfer accounting.
 ///
-/// Replacement allocation is already covered by a transient sibling lease
-/// before this result can be returned.
+/// A governed pool owns the installed backing's grant on return. The
+/// transferred payload may be smaller than the padded allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PageMigration {
     pub from: Device,
@@ -744,7 +747,9 @@ impl Page {
         &self,
         target: Device,
         factory: &dyn KvPageStoreFactory,
-    ) -> Result<(Box<dyn KvPageStore>, PageMigration), KvError> {
+        telemetry: &TelemetryHandle,
+        maximum: u64,
+    ) -> Result<PreparedMigration, KvError> {
         let from = self.residency();
         let storage_types = self.storage_type_summary();
         let migration_error = |error: KvError| KvError::StateMigrationFailed {
@@ -761,6 +766,13 @@ impl Page {
         let mut replacement = factory
             .create(target, self.store_layout)
             .map_err(migration_error)?;
+        let allocated = replacement.allocated_bytes();
+        let observed = telemetry.0.as_ref().map(|t| t.temporary_store(allocated));
+        if allocated > maximum {
+            return Err(migration_error(KvError::MigrationLeaseInvariant(
+                "target exceeds allocation_bytes, include all store padding in the factory bound",
+            )));
+        }
         if replacement.residency() != target {
             return Err(migration_error(KvError::PageStoreWrongResidency {
                 requested: target,
@@ -771,14 +783,24 @@ impl Page {
             .store
             .copy_to(replacement.as_mut())
             .map_err(migration_error)?;
-        Ok((
+        if let Some(t) = &telemetry.0 {
+            t.note_migration(bytes_copied);
+        }
+        if replacement.allocated_bytes() != allocated {
+            return Err(migration_error(KvError::MigrationLeaseInvariant(
+                "target changed size during copy, allocate the complete store in create",
+            )));
+        }
+        Ok(PreparedMigration {
             replacement,
-            PageMigration {
+            allocated,
+            observed,
+            migration: PageMigration {
                 from,
                 to: target,
                 bytes_copied,
             },
-        ))
+        })
     }
 
     fn storage_type_summary(&self) -> String {
@@ -1103,11 +1125,10 @@ pub struct PageTable {
     next_page_id: PageId,
     /// The governor's grant covering this pool's page storage.
     ///
-    /// `None` for a bookkeeping-only table, which occupies nothing and so has
-    /// nothing to lease. Dropping the table drops the lease, which is the only
-    /// way the bytes are returned — there is deliberately no release call to
-    /// forget.
-    pool_lease: Option<nxrt_memory_governor::MemoryLease>,
+    /// Includes free slots. Migrations transfer replacement grants into the
+    /// pool and release the displaced stores. Dropping the pool returns the
+    /// remaining bytes. Ungoverned tables carry no grant.
+    pool_lease: Option<MemoryLease>,
     /// Cumulative page activity, for reporting.
     stats: PageStats,
     /// Optional lock-free mirror of this pool's aggregate state.
@@ -1128,6 +1149,42 @@ pub struct PageTable {
 /// wrong in no direction.
 #[derive(Debug, Default)]
 struct TelemetryHandle(Option<Arc<KvTelemetry>>);
+
+impl Drop for TelemetryHandle {
+    fn drop(&mut self) {
+        if let Some(t) = &self.0 {
+            t.end_traffic();
+        }
+    }
+}
+
+struct PreparedMigration {
+    allocated: u64,
+    replacement: Box<dyn KvPageStore>,
+    observed: Option<TemporaryStore>,
+    migration: PageMigration,
+}
+
+impl Page {
+    // Adopt the incoming grant before this infallible swap. Release the
+    // displaced grant only after dropping the old store, including on undo.
+    fn install_store(
+        &mut self,
+        store: Box<dyn KvPageStore>,
+        observed: &mut Option<TemporaryStore>,
+        pool: &mut Option<MemoryLease>,
+    ) {
+        let displaced = self.allocated_bytes();
+        if let Some(t) = observed {
+            t.replaces(displaced);
+        }
+        self.store = store;
+        if let Some(lease) = pool {
+            let returned = lease.shrink(displaced);
+            debug_assert_eq!(returned, displaced);
+        }
+    }
+}
 
 impl Clone for TelemetryHandle {
     fn clone(&self) -> Self {
@@ -1165,12 +1222,13 @@ pub(crate) struct PageAllocationCheckpoint {
     device: Device,
     reused_page: Option<Page>,
     evicted_hot: Option<(PageId, Box<dyn KvPageStore>)>,
+    observed_snapshot: Option<TemporaryStore>,
     free_pages: HashMap<Device, Vec<PageId>>,
     stats: PageStats,
     clock: u64,
     next_page_id: PageId,
-    persistent_growth: Option<nxrt_memory_governor::MemoryLease>,
-    _transient_lease: Option<nxrt_memory_governor::MemoryLease>,
+    persistent_growth: Option<MemoryLease>,
+    snapshot_grant: Option<MemoryLease>,
 }
 
 impl PageTable {
@@ -1187,7 +1245,6 @@ impl PageTable {
         page_id: PageId,
         target: Device,
     ) -> Result<PageMigration, KvError> {
-        let factory = Arc::clone(&self.migration_factory);
         let page = self
             .pages
             .get(&page_id)
@@ -1199,39 +1256,65 @@ impl PageTable {
                 bytes_copied: 0,
             });
         }
-        let transient_bytes = factory.allocation_bytes(target, page.store_layout);
-        let _transient_lease = self.reserve_transient(transient_bytes)?;
-        let (replacement, migration) = page.prepare_migration(target, factory.as_ref())?;
-        self.pages
-            .get_mut(&page_id)
-            .expect("prepared page exists")
-            .store = replacement;
-        Ok(migration)
+        let mut grant = None;
+        let prepared = self.prepare_move(page, target, &mut grant)?;
+        self.absorb_grant(grant)?;
+        Ok(self.install_move(page_id, prepared))
     }
 
     fn migrate_residency_set(
         &mut self,
         moves: impl IntoIterator<Item = (PageId, Device)>,
     ) -> Result<(), KvError> {
+        // One grant for the complete write set. On failure candidates drop
+        // before the grant. No page changes until the whole set is funded.
+        let mut grant = None;
         let mut candidates = Vec::new();
         for (id, target) in moves {
             let page = self.pages.get(&id).ok_or(KvError::PageNotFound(id))?;
-            let factory = self.migration_factory.as_ref();
-            let lease =
-                self.reserve_transient(factory.allocation_bytes(target, page.store_layout))?;
-            let (store, _) = page.prepare_migration(target, factory)?;
-            candidates.push((id, store, lease));
+            let prepared = self.prepare_move(page, target, &mut grant)?;
+            candidates.push((id, prepared));
         }
-        for (id, store, _lease) in candidates {
-            self.pages.get_mut(&id).expect("prepared page exists").store = store;
+        self.absorb_grant(grant)?;
+        for (id, prepared) in candidates {
+            self.install_move(id, prepared);
         }
         Ok(())
     }
 
-    fn reserve_transient(
+    fn prepare_move(
         &self,
-        bytes: u64,
-    ) -> Result<Option<nxrt_memory_governor::MemoryLease>, KvError> {
+        page: &Page,
+        target: Device,
+        grant: &mut Option<MemoryLease>,
+    ) -> Result<PreparedMigration, KvError> {
+        let factory = self.migration_factory.as_ref();
+        let maximum = factory.allocation_bytes(target, page.store_layout);
+        if let Some(lease) = grant {
+            lease.grow(maximum).map_err(KvError::MigrationPressure)?;
+        } else {
+            *grant = self.reserve_transient(maximum)?;
+        }
+        let prepared = page.prepare_migration(target, factory, &self.telemetry, maximum)?;
+        if let Some(lease) = grant {
+            lease.shrink(maximum - prepared.allocated);
+        }
+        Ok(prepared)
+    }
+
+    fn install_move(&mut self, id: PageId, mut prepared: PreparedMigration) -> PageMigration {
+        self.pages
+            .get_mut(&id)
+            .expect("prepared page exists")
+            .install_store(
+                prepared.replacement,
+                &mut prepared.observed,
+                &mut self.pool_lease,
+            );
+        prepared.migration
+    }
+
+    fn reserve_transient(&self, bytes: u64) -> Result<Option<MemoryLease>, KvError> {
         self.pool_lease
             .as_ref()
             .map(|lease| {
@@ -1258,14 +1341,17 @@ impl PageTable {
         let [from, to] = self.pages.get_disjoint_mut([&source, &target]);
         let from = from.ok_or(KvError::PageNotFound(source))?;
         let to = to.ok_or(KvError::PageNotFound(target))?;
-        from.store.copy_to(to.store.as_mut())?;
+        let copied = from.store.copy_to(to.store.as_mut())?;
+        if let Some(t) = &self.telemetry.0 {
+            t.note_cow(copied);
+        }
         to.filled = from.filled;
         Ok(())
     }
 
     // Growth always constructs a Host store in the pool layout. A migrated
     // page may have a different physical size. Reserve before evicting.
-    fn reserve_growth(&self) -> Result<Option<nxrt_memory_governor::MemoryLease>, KvError> {
+    fn reserve_growth(&self) -> Result<Option<MemoryLease>, KvError> {
         let Some(lease) = &self.pool_lease else {
             return Ok(None);
         };
@@ -1316,8 +1402,25 @@ impl PageTable {
         let transient_lease = self.reserve_transient(transient_bytes)?;
         let reused_page = reused_page_ref.cloned();
         let evicted_hot = evicted_page.map(|(page_id, page)| (page_id, page.store.clone()));
+        // A free destination and an eviction victim are mutually exclusive.
+        let snapshot_bytes = reused_page.as_ref().map(Page::allocated_bytes).or_else(|| {
+            evicted_hot
+                .as_ref()
+                .map(|(_, store)| store.allocated_bytes())
+        });
+        let observed_snapshot = self
+            .telemetry
+            .0
+            .as_ref()
+            .and_then(|t| snapshot_bytes.map(|bytes| t.snapshot_store(bytes)));
+        if snapshot_bytes.unwrap_or_default() != transient_bytes {
+            return Err(KvError::MigrationLeaseInvariant(
+                "rollback clone changed size, preserve allocated_bytes in clone_store",
+            ));
+        }
         let checkpoint = PageAllocationCheckpoint {
             device,
+            observed_snapshot,
             reused_page,
             evicted_hot,
             free_pages: self.free_pages.clone(),
@@ -1325,7 +1428,7 @@ impl PageTable {
             clock: self.clock,
             next_page_id: self.next_page_id,
             persistent_growth,
-            _transient_lease: transient_lease,
+            snapshot_grant: transient_lease,
         };
         let page = self
             .allocate_counted(device, Some(&checkpoint))
@@ -1340,20 +1443,17 @@ impl PageTable {
         &mut self,
         checkpoint: &mut PageAllocationCheckpoint,
     ) -> Result<(), KvError> {
-        self.absorb_growth(checkpoint.persistent_growth.take())
+        self.absorb_grant(checkpoint.persistent_growth.take())
     }
 
-    fn absorb_growth(
-        &mut self,
-        grant: Option<nxrt_memory_governor::MemoryLease>,
-    ) -> Result<(), KvError> {
+    fn absorb_grant(&mut self, grant: Option<MemoryLease>) -> Result<(), KvError> {
         let Some(growth) = grant else {
             return Ok(());
         };
         self.pool_lease
             .as_mut()
             .ok_or(KvError::MigrationLeaseInvariant(
-                "governed growth lost its owning pool lease",
+                "governed storage lost its owning pool lease",
             ))?
             .absorb_sibling(growth)
             .map_err(KvError::MigrationPressure)
@@ -1365,21 +1465,31 @@ impl PageTable {
         allocated_page: PageId,
     ) -> Result<(), KvError> {
         if let Some(page) = checkpoint.reused_page.take() {
+            if let Some(t) = &mut checkpoint.observed_snapshot {
+                t.replaces(self.pages[&allocated_page].allocated_bytes());
+            }
             self.pages.insert(allocated_page, page);
-        } else {
-            self.pages.remove(&allocated_page);
+        } else if let Some(page) = self.pages.remove(&allocated_page)
+            && let Some(t) = &self.telemetry.0
+        {
+            t.remove_store(page.allocated_bytes());
         }
         self.free_pages = std::mem::take(&mut checkpoint.free_pages);
         self.stats = checkpoint.stats;
         self.clock = checkpoint.clock;
         self.next_page_id = checkpoint.next_page_id;
         if let Some((page_id, store)) = checkpoint.evicted_hot.take() {
+            self.absorb_grant(checkpoint.snapshot_grant.take())?;
             let page = self
                 .pages
                 .get_mut(&page_id)
                 .ok_or(KvError::PageNotFound(page_id))?;
             debug_assert_eq!(store.residency(), checkpoint.device);
-            page.store = store;
+            page.install_store(
+                store,
+                &mut checkpoint.observed_snapshot,
+                &mut self.pool_lease,
+            );
         }
         self.note_ref_count_change(1, 0);
         self.publish_counters();
@@ -1672,8 +1782,8 @@ impl PageTable {
         allocated
     }
 
-    /// Cumulative page activity since this table was created.
-    /// Attach a lock-free telemetry mirror to this pool.
+    /// Attach a dedicated lock-free telemetry mirror to this pool. Traffic
+    /// starts at attachment. Existing allocation statistics retain their history.
     ///
     /// Seeds the mirror from the pool's current state rather than leaving it at
     /// zero, because attaching to an already-warm pool would otherwise publish
@@ -1683,7 +1793,8 @@ impl PageTable {
         telemetry.publish_counters(&self.stats);
         let (in_use, shared) = self.live_page_counts();
         telemetry.set_live_gauges(in_use, shared);
-        self.telemetry = TelemetryHandle(Some(telemetry));
+        self.telemetry = TelemetryHandle(Some(Arc::clone(&telemetry)));
+        telemetry.start_traffic(self.pool_bytes());
     }
 
     /// Count live and shared pages by walking the pool.
@@ -1821,7 +1932,7 @@ impl PageTable {
             if hot == self.hot_capacity {
                 self.evict_lru_hot(None).ok()?;
             }
-            self.absorb_growth(growth).ok()?;
+            self.absorb_grant(growth).ok()?;
             let page_id = self.next_page_id;
             self.next_page_id = self.next_page_id.saturating_add(1);
             let mut page = Page::new(
@@ -1834,6 +1945,9 @@ impl PageTable {
             page.ref_count = 1;
             self.clock += 1;
             page.last_access = self.clock;
+            if let Some(t) = &self.telemetry.0 {
+                t.add_store(page.allocated_bytes());
+            }
             self.pages.insert(page_id, page);
             self.note_ref_count_change(0, 1);
             return Some(page_id);
@@ -2167,6 +2281,33 @@ mod migration_tests {
     }
 
     #[test]
+    fn observing_a_warm_pool_scopes_traffic_to_one_attachment() {
+        let (mut table, page) = mixed_table();
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes();
+        table.migrate_page(page, Device::Cpu).unwrap();
+        let observed = meter.page_traffic();
+        assert_eq!(observed.migration_pages, 1);
+        assert_eq!(observed.peak_store_bytes, bytes * 2);
+        table.clone().migrate_page(page, Device::Gpu(0)).unwrap();
+        assert_eq!(meter.page_traffic(), observed);
+        table.attach_telemetry(meter.clone());
+        table.migrate_page(page, Device::Cpu).unwrap();
+        assert_eq!(
+            meter.page_traffic(),
+            crate::KvPageTraffic {
+                store_bytes: bytes,
+                peak_store_bytes: bytes,
+                ..Default::default()
+            }
+        );
+        drop(table);
+        assert_eq!(meter.page_traffic().store_bytes, 0);
+        assert_eq!(meter.page_traffic().peak_store_bytes, bytes);
+    }
+
+    #[test]
     fn later_page_refusal_keeps_the_sequence_in_its_source_tier() {
         let (mut table, first) = mixed_table();
         table.hot_capacity = 2;
@@ -2176,6 +2317,9 @@ mod migration_tests {
             table.pages.get_mut(&id).unwrap().ref_count = 1;
             table.push_page(1, id);
         }
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes() / 2;
         let before = [first, second].map(|id| snapshot(&table.pages[&id]));
 
         table.set_migration_factory(Arc::new(FailSecondMigration::default()));
@@ -2183,6 +2327,11 @@ mod migration_tests {
         assert!(error.to_string().contains("second page refused"));
         assert_eq!(table.sequence_hot_pages(1), 2);
         assert_eq!(table.stats.hot_evictions, 0);
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.migration_pages, 1);
+        assert_eq!(traffic.migration_bytes, bytes);
+        assert_eq!(traffic.store_bytes, 2 * bytes);
+        assert_eq!(traffic.peak_store_bytes, 3 * bytes);
 
         table.set_migration_factory(Arc::new(HostPageStoreFactory));
         assert_eq!(table.evict_sequence_to_cold(1).unwrap(), 2);
@@ -2199,6 +2348,11 @@ mod migration_tests {
         table.set_migration_factory(Arc::new(HostPageStoreFactory));
         assert_eq!(table.restore_sequence_to_hot(1).unwrap(), 2);
         assert_eq!(table.get_sequence(1).unwrap(), [first, second]);
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.migration_pages, 6);
+        assert_eq!(traffic.migration_bytes, 6 * bytes);
+        assert_eq!(traffic.store_bytes, 2 * bytes);
+        assert_eq!(traffic.peak_store_bytes, 4 * bytes);
         assert_eq!(
             [first, second].map(|id| snapshot(&table.pages[&id])),
             before
@@ -2292,7 +2446,8 @@ mod migration_tests {
 
     impl KvPageStoreFactory for DeviceOnlyFactory {
         fn allocation_bytes(&self, _residency: Device, layout: PageStoreLayout) -> u64 {
-            layout.host_allocated_bytes()
+            // Deliberate padding distinguishes store size from payload copied.
+            layout.host_allocated_bytes() + 64
         }
 
         fn create(
@@ -2302,14 +2457,7 @@ mod migration_tests {
         ) -> Result<Box<dyn KvPageStore>, KvError> {
             Ok(Box::new(DeviceOnlyStore {
                 residency,
-                bytes: vec![
-                    0;
-                    layout.f32_len * size_of::<f32>()
-                        + layout.f16_len * size_of::<half::f16>()
-                        + layout.int8_len
-                        + layout.fp8_len
-                        + layout.scale_len * size_of::<f32>()
-                ],
+                bytes: vec![0; self.allocation_bytes(residency, layout) as usize],
             }))
         }
     }
@@ -2517,8 +2665,15 @@ mod migration_tests {
     #[test]
     fn device_only_store_has_no_implicit_host_view_or_materialization() {
         let (mut table, page_id) = mixed_table();
+        let meter = Arc::new(KvTelemetry::default());
+        table.attach_telemetry(meter.clone());
+        let bytes = table.pool_bytes();
         table.set_migration_factory(Arc::new(DeviceOnlyFactory));
         table.migrate_page(page_id, Device::Gpu(1)).unwrap();
+        let moved = meter.page_traffic();
+        assert_eq!(moved.migration_bytes, bytes);
+        assert_eq!(moved.store_bytes, bytes + 64);
+        assert_eq!(moved.peak_store_bytes, 2 * bytes + 64);
         let page = &table.pages[&page_id];
         assert_eq!(page.residency(), Device::Gpu(1));
         assert!(page.host_view().is_none());
@@ -2527,6 +2682,11 @@ mod migration_tests {
             Err(KvError::PageNotHostAddressable(id)) if id == page_id
         ));
         assert!(table.migrate_page(page_id, Device::Cpu).is_err());
+        let failed = meter.page_traffic();
+        assert_eq!(failed.peak_store_bytes, 2 * (bytes + 64));
+        assert_eq!(failed.store_bytes, table.pool_bytes());
+        assert_eq!(failed.migration_bytes, bytes);
+        assert_eq!(failed.migration_pages, 1);
     }
 }
 
