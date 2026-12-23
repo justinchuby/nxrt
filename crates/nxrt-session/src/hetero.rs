@@ -2076,7 +2076,19 @@ impl HostRegionOffers {
     pub(crate) fn populate_required_work(&mut self) -> Result<()> {
         if self.preparation.level == crate::OptimizationLevel::None {
             for offer in &mut self.offers {
-                if offer.closed && offer.claim.lowered_work.is_none() {
+                if offer.closed
+                    && offer.claim.lowered_work.is_none()
+                    && validate_static_values(
+                        &self.source,
+                        offer
+                            .claim
+                            .input_values
+                            .iter()
+                            .chain(&offer.claim.output_values)
+                            .copied(),
+                    )
+                    .is_ok()
+                {
                     let compiler = require_host_region_compiler(&offer.provider)?;
                     offer.claim.lowered_work =
                         compiler.required_host_work(&self.source, &offer.claim)?;
