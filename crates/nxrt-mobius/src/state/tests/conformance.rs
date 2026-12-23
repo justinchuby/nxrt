@@ -6,6 +6,7 @@ use crate::{
 };
 use nxrt_ir::{TensorData, WeightRef};
 
+mod circular;
 mod denoising;
 mod rng_loop;
 mod rng_tensor;
@@ -96,12 +97,35 @@ fn indexed_kv_keeps_unwritten_rows_and_cross_attention_never_writes() {
             .contains("valid lengths")
     );
     assert!(
-        op.kv_indexed_attention(&q, &next, &q, None)
+        op.kv_indexed_attention(&q, &next, IndexedKvRead::Prefix { valid_lengths: &q }, None)
             .unwrap_err()
             .to_string()
             .contains("valid lengths")
     );
-    let read = op.kv_indexed_attention(&q, &next, &length, None).unwrap();
+    assert!(
+        op.kv_indexed_attention(
+            &q,
+            &next,
+            IndexedKvRead::Circular {
+                oldest: &start,
+                valid_lengths: &length
+            },
+            None
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("IndexedKvRead::Prefix")
+    );
+    let read = op
+        .kv_indexed_attention(
+            &q,
+            &next,
+            IndexedKvRead::Prefix {
+                valid_lengths: &length,
+            },
+            None,
+        )
+        .unwrap();
     let cross = op.kv_cross_attention(&q, &bank, None).unwrap();
     g.output("read", &read).unwrap();
     g.output("cross", &cross).unwrap();

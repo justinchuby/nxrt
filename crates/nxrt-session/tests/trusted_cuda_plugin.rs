@@ -2227,13 +2227,56 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
     let cuts = [device[0].as_slice(), device[1].as_slice()];
     let (mut session, ledger) = build_mixed_capture_fixture(&graph, &device, cpu, Some(&cuts))?;
     let baseline = ledger.used(nxrt_memory_api::Tier::Device);
+    {
+        let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+        trace.set_enabled(true);
+        let _span = trace.span("test.automatic_fixed_reuse", "test");
+        let mut lane = session.execution_lane();
+        let input = Tensor::from_f32(&[2], &[-1., 2.])?;
+        assert_eq!(lane.run(&[("x", &input)])?[1].to_vec_f32(), [0., 2.]);
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+        assert!(events.events().iter().any(|entry| {
+            entry.name == "session.fixed_device_sequence_run"
+                && entry.args.as_ref().unwrap()["calls"].as_u64() == Some(2)
+        }));
+        let retained = ledger.used(nxrt_memory_api::Tier::Device);
+        lane.enable_fixed_sequence_capture()?;
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), retained);
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+        assert!(
+            !lane.request_fixed_sequence_recapture(0)?,
+            "initial recording is already scheduled"
+        );
+        assert_eq!(lane.run(&[("x", &input)])?[1].to_vec_f32(), [0., 2.]);
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+    }
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
     let _span = trace.span("test.independent_host", "test");
     let mut lane = session.execution_lane();
-    for (step, input) in [[-1f32, 2.], [3., -2.], [-4., 5.]].into_iter().enumerate() {
-        if step == 1 {
-            lane.enable_fixed_sequence_capture()?;
+    lane.disable_fixed_sequences();
+    for (step, input) in [
+        [-1f32, 2.],
+        [3., -2.],
+        [-4., 5.],
+        [0.5, -0.5],
+        [2., 4.],
+        [-3., 1.],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        match step {
+            1 => lane.enable_fixed_sequence_reuse()?,
+            2 => assert!(!lane.request_fixed_sequence_recapture(0)?),
+            3 => lane.enable_fixed_sequence_capture()?,
+            4 => {
+                assert!(lane.retire_fixed_sequence_capture(0)?);
+                assert!(lane.request_fixed_sequence_recapture(0)?);
+            }
+            5 => lane.enable_fixed_sequence_reuse()?,
+            _ => {}
         }
         let tensor = Tensor::from_f32(&[2], &input)?;
         let outputs = lane.run(&[("x", &tensor)])?;
@@ -2248,18 +2291,37 @@ fn mixed_cuda_independent_host_runs_before_eager_and_replay_fences()
                 assert!((got - want).abs() <= 2e-6);
             }
         }
+        assert_eq!(
+            lane.captured_device_sequence_count(),
+            usize::from(step >= 3)
+        );
     }
-    assert_eq!(lane.captured_device_sequence_count(), 1);
     drop(lane);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
-    // One eager submission and one steady replay. Preparation is fenced.
+    // One ordinary submission, two prepared eager runs, and one steady
+    // replay can overlap independent Host work. Recording is fenced.
     let spans = events.events();
     assert_eq!(
         spans
             .iter()
             .filter(|e| e.name == "session.independent_cpu_regions")
             .count(),
-        2
+        4
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|e| e.name == "session.fixed_device_sequence_run")
+            .count(),
+        2,
+    );
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|e| e.name == "session.fixed_device_sequence_prepare")
+            .map(|e| e.args.as_ref().unwrap()["recapture"].as_bool().unwrap())
+            .collect::<Vec<_>>(),
+        [false, true],
     );
     assert_eq!(
         spans
@@ -2368,6 +2430,8 @@ fn mixed_cuda_capture_cost_probe() -> Result<(), Box<dyn std::error::Error>> {
             captured.execution_lane(),
             eager_null.execution_lane(),
         ];
+        lanes[0].disable_fixed_sequences();
+        lanes[3].disable_fixed_sequences();
         let values = [-0.25_f32, 0.25].map(|bias| {
             (0..width)
                 .map(|i| (i % 17) as f32 * 0.125 - 1.0 + bias)
