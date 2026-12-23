@@ -194,6 +194,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     siglip2_vision::REGISTRATION,
     hifi_gan::SPEECHT5_REGISTRATION,
     squeezebert::REGISTRATION,
+    crate::vision::swiftformer::REGISTRATION,
     swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
     waveform::UNISPEECH,
