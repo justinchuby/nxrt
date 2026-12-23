@@ -929,6 +929,10 @@ impl Engine {
         self.workflow_runtime().speculative_rollback_state(run)
     }
 
+    /// Recover a common prefix of complete, zero-based append histories
+    /// from one verified pass. Other cells stay untouched. An error leaves
+    /// all supplied tensors unchanged. A trimmed or ring-buffer history
+    /// needs an exact recovery plan from its owner.
     pub fn rollback_speculative_state(
         &self,
         state: &mut PipelineTensors,

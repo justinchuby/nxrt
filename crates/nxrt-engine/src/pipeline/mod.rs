@@ -1471,6 +1471,7 @@ impl WorkflowRuntime {
         let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
         Ok(Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
+                dense_prefix_axes: Default::default(),
                 package_root,
                 #[cfg(feature = "workflow-test-support")]
                 provider_test_observer: None,
@@ -1794,6 +1795,7 @@ impl WorkflowRuntime {
         let fast_index = workflow::WorkflowFastIndex::build(&workflow, &compiled_workflow);
         let runtime = Self {
             plan: Arc::new(runtime_state::WorkflowPlan {
+                dense_prefix_axes: Default::default(),
                 package_root: directory.root.clone(),
                 #[cfg(feature = "workflow-test-support")]
                 provider_test_observer: config.__test_hooks.workflow_provider_test_observer.clone(),
@@ -3567,6 +3569,7 @@ impl WorkflowRuntime {
             }
             Ok(Self {
                 plan: Arc::new(runtime_state::WorkflowPlan {
+                    dense_prefix_axes: Default::default(),
                     #[cfg(feature = "workflow-test-support")]
                     provider_test_observer: self.plan.provider_test_observer.clone(),
                     package_root: self.plan.package_root.clone(),

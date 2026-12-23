@@ -196,8 +196,116 @@ fn rejection_rolls_declared_state_back() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A width beyond the package's declared rollback bound is refused, because the
-/// package cannot undo that many positions.
+/// A bad last participant must leave even the first provider's input intact.
+#[test]
+fn failed_recovery_preserves_the_entire_pass_and_can_retry() -> anyhow::Result<()> {
+    let mut fixture = ChainedFixture::new(engine(&fixture_root())?)?;
+    let proposal = fixture.propose(PROMPT_TOKENS, 4)?;
+    let mut state = fixture.verification_state(&proposal.tokens)?;
+    let engine = fixture.engine();
+    let names = &engine.speculative_contract().unwrap().rollback_state;
+    assert!(names.len() > 1);
+    let cut = PROMPT_TOKENS.len() + 1;
+    let last = names.last().unwrap();
+    let saved = state.remove(last).unwrap();
+    let initial = state
+        .iter()
+        .map(|(name, value)| Ok((name.clone(), value.shape().to_vec(), value.to_vec_f32()?)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let verify_original = |values: &nxrt_engine::PipelineTensors| -> anyhow::Result<()> {
+        for (name, shape, contents) in &initial {
+            assert_eq!(values[name].shape(), shape, "partial update of {name}");
+            assert_eq!(&values[name].to_vec_f32()?, contents);
+        }
+        Ok(())
+    };
+    let err = engine
+        .rollback_speculative_state(&mut state, cut)
+        .unwrap_err();
+    assert!(err.to_string().contains(last), "{err}");
+    verify_original(&state)?;
+    state.insert(
+        last.clone(),
+        nxrt_model_io::Value::from_slice_i64(&[9], &[1])?,
+    );
+    let err = engine
+        .rollback_speculative_state(&mut state, cut)
+        .unwrap_err();
+    assert!(err.to_string().contains(last), "{err}");
+    verify_original(&state)?;
+    state.insert(last.clone(), saved);
+    let end = PROMPT_TOKENS.len() + proposal.tokens.len();
+    assert!(
+        engine
+            .rollback_speculative_state(&mut state, end + 1)
+            .is_err()
+    );
+    verify_original(&state)?;
+    state.insert(
+        "unrelated".into(),
+        nxrt_model_io::Value::from_slice_i64(&[9], &[1])?,
+    );
+    for length in (0..=proposal.tokens.len())
+        .rev()
+        .map(|accepted| PROMPT_TOKENS.len() + accepted)
+    {
+        engine.rollback_speculative_state(&mut state, length)?;
+        for name in names {
+            assert_eq!(state[name].shape()[2] as usize, length);
+        }
+        assert_eq!(state["unrelated"].to_vec_i64()?, [9]);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_recovery_rejects_retention_and_missing_companions() -> anyhow::Result<()> {
+    let root = fixture_root();
+    let scratch = tempfile::tempdir()?;
+    let dir = scratch.path();
+    for component in ["assistant", "target"] {
+        std::fs::create_dir(dir.join(component))?;
+        let path = format!("{component}/model.onnx.textproto");
+        std::fs::copy(root.join(&path), dir.join(path))?;
+    }
+    for file in ["tokenizer.json", "input_embedding.f32"] {
+        std::fs::copy(root.join(file), dir.join(file))?;
+    }
+    let file = "inference_metadata.yaml";
+    let source = std::fs::read_to_string(root.join(file))?;
+    let mut fixture = ChainedFixture::new(engine(&root)?)?;
+    let proposal = fixture.propose(PROMPT_TOKENS, 4)?;
+    let mut state = fixture.verification_state(&proposal.tokens)?;
+    for (retained, expected) in [
+        (true, "requires recovery through its store"),
+        (false, "omits coordinated group 'full_attention'"),
+    ] {
+        let mut doc: serde_yaml::Value = serde_yaml::from_str(&source)?;
+        let group = &mut doc["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["sliding_attention"];
+        if retained {
+            group["retention"] = serde_yaml::from_str("{window_size: 4}")?;
+        } else {
+            group["recovery"]["coordinate_with"] = serde_yaml::from_str("[full_attention]")?;
+            doc["speculative"]["rollback_state"] =
+                serde_yaml::from_str("[past_key_values.0.key, past_key_values.0.value]")?;
+        }
+        std::fs::write(dir.join(file), serde_yaml::to_string(&doc)?)?;
+        let engine = engine(dir)?;
+        for _ in 0..2 {
+            let error = engine
+                .rollback_speculative_state(&mut state, PROMPT_TOKENS.len())
+                .unwrap_err();
+            assert!(error.to_string().contains(expected), "{error}");
+            assert!(
+                state.values().all(|value| value.shape()[2] as usize
+                    == PROMPT_TOKENS.len() + proposal.tokens.len())
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The requested proposal width must respect the workflow bound.
 #[test]
 fn proposal_width_is_bounded_by_the_contract() -> anyhow::Result<()> {
     let mut fixture = ChainedFixture::new(engine(&fixture_root())?)?;
