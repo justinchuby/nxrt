@@ -97,6 +97,8 @@ pub(super) fn convolution(
     } else {
         ""
     };
+    // Only the final row offset fits the checked signal extent. Subtract
+    // history before adding the base in both reads to avoid signed overflow.
     let save_history = if present {
         format!(
             r#"
@@ -109,7 +111,7 @@ pub(super) fn convolution(
       int position = length + index % history;
       float value = 0.0f;
       if (position >= history) {{
-        int current = row * length + position - history;
+        int current = row * length + (position - history);
         value = args.x.Read(0, 0, current / 4)[current % 4];
       }} else {{
         {prior}
@@ -196,7 +198,7 @@ MAIN_FUNCTION($0) {{
       int position = time + tap * dilation;
       float value = 0.0f;
       if (position >= history) {{
-        int index = row * length + position - history;
+        int index = row * length + (position - history);
         value = args.x.Read(0, 0, index / 4)[index % 4];
       }} else {{
         {prior}

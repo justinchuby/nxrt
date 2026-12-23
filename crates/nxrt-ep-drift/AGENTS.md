@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Offer synchronous typed convolution to explicit in-process Rust callers. Reuse the backend and shader from tensor execution. Keep history publication, placement and fallback outside Drift.
 - Match GGUF and projection patterns before `region_defaults` supplies literal ONNX attributes for region fusion. Convert privately to opset 29. Keep physical input/output counts because kernel selection can depend on arity.
 - MLDrift-backed graph-compiling dynamic plugin EP (`metal` / `opencl` / `opengl_es` / `webgpu`) lowering claimed ONNX subgraphs to MLDrift executables.
 - Drift-owned ordinary Host backing shared with its control-flow and portable compact-row leaves.
