@@ -1515,6 +1515,24 @@ class DraftGraphTest(FloatWorkflowTest):
                 np.testing.assert_array_equal(verify, [sequence[:width + 1]])
                 np.testing.assert_array_equal(support[:-1, 0], proposed - 4)
                 np.testing.assert_array_equal(probs[:, 0], [1] * width + [0])
+            angles = np.arange(16, dtype=np.float32)[:, None]
+            for dtype in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16):
+                def low_precision(name, rows, dtype=dtype):
+                    return ir.tensor(tensor(name, rows).numpy().astype(dtype.numpy()))
+
+                draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, low_precision, sample=greedy)
+                for stage in ("append", "block", "extend", "propose"):
+                    graph = ir.load(Path(directory) / f"draft_{stage}.onnx").graph
+                    rotations = [n for n in graph if n.op_type == "RotaryEmbedding"]
+                    self.assertTrue(rotations, stage)
+                    for rotation in rotations:
+                        for value, fn in zip(rotation.inputs[1:3], (np.cos, np.sin), strict=True):
+                            literal = value.producer()
+                            self.assertEqual(literal.op_type, "Constant")
+                            table = literal.attributes["value"].as_tensor()
+                            self.assertEqual(table.dtype, dtype)
+                            np.testing.assert_array_equal(table.numpy(), fn(angles).astype(dtype.numpy()))
+
             for invalid in (0, -1, 4, True):
                 with self.assertRaisesRegex(ValueError, "draft width"):
                     draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, draft_width=invalid)
