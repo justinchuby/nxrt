@@ -123,6 +123,7 @@ mod fp16_decode;
 pub mod hetero;
 pub mod placement;
 mod plugin_provider;
+pub mod state;
 pub use nxrt_ep_api::HostTensorRef;
 pub use nxrt_tensor::map_sequence;
 pub use nxrt_tensor::sequence;
@@ -1508,6 +1509,9 @@ impl SessionBuilder {
             model_path,
             metadata: model_metadata,
         } = self.load_model_source(&providers.primary)?;
+        // A provider rewrite or dead-code elimination must never silently drop
+        // an experimental state requirement before its admission checks.
+        state::require_portable(&graph)?;
         executor::prepare_execution(&mut graph)?;
         apply_dimension_overrides(&mut graph, &self.dimension_overrides)?;
         shape_specialization::declare_varying_extents(&mut graph, &self.varying_boundary_extents)?;

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Record typed state transitions at construction. Default to standard ONNX 29. Only explicit ExperimentalV1 requests may emit the bounded state profile.
 - Proposal head graph options and default port names. Signature inspection consumes graph I/O directly. Keep executor state in nxrt-decode.
 - MTP and EAGLE-3 graph recognition, target hidden-output precedence, port binding, cache geometry and model-specific translation into generic speculative contracts. Read typed IR port declarations without constructing a session.
 - Typed ONNX opset-29 model graph construction and source-neutral architecture topology.

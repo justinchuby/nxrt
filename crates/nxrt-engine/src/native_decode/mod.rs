@@ -129,6 +129,8 @@ mod fixed_capacity_import;
 mod kv_commit;
 mod load;
 mod paged_gqa;
+mod paged_state;
+pub use paged_state::{PagedKvStep, StagedKvStep};
 mod parameter_bindings;
 mod prefix_window;
 mod request_bindings;

@@ -235,11 +235,22 @@ using any output. An undersized workspace fails rather than falling back to
 allocation. An abandoned submission or unproven fence quarantines the
 runtime and retains all in-flight owners. A caller that can certify same-stream
 ordering and independent in-flight lifetimes for its compiled kernels can
-submit prebound calls on the exact same stream with `run_dispatches`. The
-bridge enqueues them in order and fences once; it stops after a Compute error
-and publishes no outputs unless the whole sequence succeeds. No call can bind
-an unpublished output from another call in the sequence. This is not capture
-admission or ordinary mixed-session scheduling.
+submit prebound calls on the exact same stream with `run_dispatches`. A call
+can borrow an earlier output as immutable Device input within that sequence
+when the source and destination port metadata match exactly. The bridge
+enqueues in order and fences once. It stops before submitting a consumer if
+the producer fails or does not acquire all its outputs. No output is published
+unless the whole sequence succeeds. This is not capture admission or ordinary
+mixed-session scheduling.
+
+`run_certified_dispatches` admits the same sequence without a caller override.
+It uses the size-negotiated `CAP_ORDERED_DEVICE_COMPUTE_V1` callback from the
+pinned image to check every live `ComputeInfo` on the exact native stream.
+The host limits this route to prebound, static strict Device invocations.
+A missing or declined certificate leaves all preparations usable with
+individual fences. A certified call needs no host-provided Device scratch.
+The certificate does not promise that backend initialization never synchronizes.
+It is independent of Compile-batch ownership and capture support.
 
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device

@@ -1866,7 +1866,9 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_selected_regions_share_one_device_runtime()
 -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::{PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation};
+    use nxrt_ep_api::abi::{
+        DeviceDispatchInput, PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation,
+    };
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
     use nxrt_session::plugin_interop::StrictDeviceRegionOffer;
@@ -1930,6 +1932,8 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     let first = first.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
     let second = second.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
     let stream = first.open_device_stream()?;
+    assert!(!first.supports_ordered_dispatch_on(&stream));
+    assert!(!second.supports_ordered_dispatch_on(&stream));
     let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
         let mut output = vec![stream.allocate(8)?];
         let mut warmed = invocation
@@ -2015,25 +2019,98 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
             &mut warm_a.scratch,
             None,
         )?,
-        second.prepare_bound_dispatch(
+        second.prepare_sequence_dispatch(
             &stream,
-            &[device_a, &device_root],
+            &[
+                DeviceDispatchInput::EarlierOutput { call: 0, output: 0 },
+                DeviceDispatchInput::Resident(&device_root),
+            ],
             &mut vec![recycled],
             &mut warm_y.scratch,
             None,
         )?,
     ];
-    // SAFETY: these first-party routed kernels enqueue on this CUDA stream.
-    // Both calls have independent ComputeInfo, state, outputs, and scratch.
+    // SAFETY: both first-party kernels enqueue on this CUDA stream with
+    // separate ComputeInfo, state, outputs and scratch. The second kernel's
+    // read of the forwarded output follows the first kernel's queued write.
     let completed = unsafe { stream.run_dispatches(&mut calls) }?;
     assert_eq!(completed.len(), 2);
-    for (region, expected) in completed.iter().zip([[3_f32, 0.], [0., 4.]]) {
+    for (region, expected) in completed.iter().zip([[3_f32, 0.], [9., -4.]]) {
         assert_eq!(
             stream.readback(&region.outputs[0])?,
             expected.map(f32::to_ne_bytes).concat()
         );
     }
 
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nxrt_ep_api::abi::{DeviceDispatchInput, PluginOutputDisposition};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::LeaseLedger;
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger, PluginDeviceGeometry::Static)?;
+    let mut source = Graph::new();
+    source.set_opset_import("", 29);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([2]));
+    source.add_input(x);
+    source.add_output(y);
+    source.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(x)], vec![y]));
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let compile = || {
+        let mut offers = provider.strict_device_region_offers(&source, &resolver, None, &[])?;
+        assert_eq!(offers.len(), 1);
+        offers
+            .pop()
+            .unwrap()
+            .compile()?
+            .prepare_device_invocation(&[PluginOutputDisposition::Resident])
+    };
+    let invocation = compile()?;
+    let foreign = compile()?;
+    let stream = invocation.open_device_stream()?;
+    assert!(invocation.supports_ordered_dispatch_on(&stream));
+    assert!(!foreign.supports_ordered_dispatch_on(&stream));
+    let values = [-1_f32, 1.];
+    let input = invocation.upload_input(0, &values.map(f32::to_ne_bytes).concat(), None)?;
+    let mut calls = [
+        invocation.prepare_bound_dispatch(
+            &stream,
+            &[&input],
+            &mut vec![stream.allocate(8)?],
+            &mut vec![],
+            None,
+        )?,
+        invocation.prepare_sequence_dispatch(
+            &stream,
+            &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+            &mut vec![stream.allocate(8)?],
+            &mut vec![],
+            None,
+        )?,
+    ];
+    let outputs = stream.run_certified_dispatches(&mut calls)?;
+    assert_eq!(outputs.len(), 2);
+    let sigmoid = |x: f32| 1. / (1. + (-x).exp());
+    let mut expected = values;
+    for output in outputs {
+        expected = expected.map(sigmoid);
+        let actual = Tensor::from_raw(
+            DataType::Float32,
+            vec![2],
+            &stream.readback(&output.outputs[0])?,
+        )?;
+        for (actual, expected) in actual.to_vec_f32().into_iter().zip(expected) {
+            assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+        }
+    }
     Ok(())
 }
 

@@ -956,6 +956,7 @@ pub(crate) fn resolve(
             token_types,
             position_embedding,
             embedding_norm,
+            mask_embeddings: false,
             norm_placement,
             per_layer_input,
             layers,

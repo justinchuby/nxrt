@@ -117,3 +117,38 @@ fn reopen_audio_conditioned_decoder_and_replay_cache() {
         assert!((a - b).abs() < 1e-5, "split {a} versus full {b}");
     }
 }
+
+#[test]
+fn hand_off_standard_feedback_to_a_guarded_session() {
+    let dir = PathBuf::from(std::env::var_os("MOBIUS_CONFORMANCE_ARTIFACTS").unwrap());
+    let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+    let mut prefill = cpu().model(dir.join("feedback.onnx")).build().unwrap();
+    let (graph, weights) = nxrt_loader::load_model_ir_with_weights(
+        dir.join("feedback-state.onnx"),
+        &Default::default(),
+    )
+    .unwrap();
+    let mut decode = cpu().build_state_graph(graph, weights).unwrap();
+    let data = |v: &[f32]| Tensor::from_f32(&[1, 1, v.len(), 1], v).unwrap();
+    let q = data(&[0.]);
+    let k = data(&[2.]);
+    let v = data(&[7.]);
+    let empty = data(&[]);
+    let feeds = |key, value| {
+        [
+            ("past_key_values.0.key", key),
+            ("past_key_values.0.value", value),
+            ("key", &k),
+            ("value", &v),
+            ("query", &q),
+        ]
+    };
+    let first = prefill.run(&feeds(&empty, &empty)).unwrap();
+    drop(prefill);
+    let second = decode.run(&feeds(&first[1], &first[2])).unwrap();
+    assert_eq!(second[0].to_vec_f32(), [7.]);
+    assert_eq!(second[1].to_vec_f32(), [2., 2.]);
+    assert_eq!(second[2].to_vec_f32(), [7., 7.]);
+    let err = decode.run(&feeds(&second[1], &second[2])).err().unwrap();
+    assert!(err.to_string().contains("capacity"), "{err}");
+}

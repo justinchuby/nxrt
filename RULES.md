@@ -37,7 +37,7 @@ See [`docs/architecture/CRATE_RESERVATION.md`](docs/architecture/CRATE_RESERVATI
 **Debuggability and predictability beat cleverness, silent convenience, and hidden heuristics.**
 
 - Optimization and placement decisions flow through explicit, inspectable cost models and capability checks.
-- First-party importers and graph builders emit standard ONNX opset 29 directly. Use Gemm for dense Linear projections and transB for stored output rows. Preserve external ONNX revisions until the version converter can prove a semantic upgrade.
+- First-party importers and graph builders emit standard ONNX opset 29 directly by default. Only an explicit experimental export may add the [pkg.nxrt.state v1 profile](docs/architecture/STATE_OPERATORS.md) with validated, reversible tensor expansion. Keep §2 ingress and provider boundaries unchanged. Use Gemm for dense Linear projections and transB for stored output rows. Preserve external ONNX revisions until the version converter can prove a semantic upgrade.
 - Checkpoint exporters preserve each weight’s original dtype, including through slicing and layout changes. Reject unsupported precision. FP32 exports require an explicit declaration and reason, which never permits retyping weights. Python producers use [the export precision checks](scripts/export_precision.py).
 - Exporters reference original SafeTensors byte ranges directly via ONNX external data. Share a package-local copy across graphs and variants, using copy-on-write when available. Represent layout changes in the graph.
 - Eager execution never performs implicit cross-device transfers; users request `.to(device)` explicitly.

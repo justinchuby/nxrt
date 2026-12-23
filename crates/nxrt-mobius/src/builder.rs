@@ -147,6 +147,15 @@ pub struct GraphBuilder {
     pub(crate) states: crate::state::Declarations,
 }
 impl GraphBuilder {
+    pub(crate) fn check_extra_nodes(&self, count: usize) -> Result<()> {
+        if count > self.limits.max_nodes.saturating_sub(self.graph.num_nodes()) {
+            return Err(invalid(format!(
+                "adding {count} node(s) would exceed max_nodes {}",
+                self.limits.max_nodes
+            )));
+        }
+        Ok(())
+    }
     pub fn new(limits: Limits) -> Self {
         Self::with_registry(limits, InferenceRegistry::native_runtime_registry())
     }
@@ -259,6 +268,17 @@ impl GraphBuilder {
         let v = self.typed_source(name, dtype, shape)?;
         self.graph.add_input(v.id);
         Ok(v)
+    }
+    /// Bind an input whose shape is derived from existing graph-local facts.
+    /// Lower compound dimensions together with their producers at finish.
+    pub(crate) fn inferred_input(&mut self, name: &str, facts: TypeInfo) -> Result<Value> {
+        self.vacant(name)?;
+        let id = self.graph.create_named_value(name, facts.dtype, vec![]);
+        self.graph.mark_value_shape_unknown(id);
+        self.names.insert(name.into());
+        self.facts.insert(id, NodeIo::typed(facts));
+        self.graph.add_input(id);
+        Ok(self.handle(id))
     }
     pub fn output(&mut self, name: &str, value: &Value) -> Result<()> {
         let id = self.check(value)?;
