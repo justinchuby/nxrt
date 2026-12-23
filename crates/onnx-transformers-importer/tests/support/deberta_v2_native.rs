@@ -173,6 +173,8 @@ fn reference(w: &Weights, shared: bool) -> Vec<f32> {
         );
         let pq = if shared {
             projection(&table, "attention.self.query")
+        } else if w.contains_key(&stem("attention.self.pos_query_proj.bias")) {
+            projection(&table, "attention.self.pos_query_proj")
         } else {
             let w = &w[&stem("attention.self.pos_query_proj.weight")].values;
             table
@@ -229,6 +231,166 @@ fn reference(w: &Weights, shared: bool) -> Vec<f32> {
         }
     }
     state.into_iter().flatten().collect()
+}
+
+#[test]
+fn original_deberta_preserves_grouped_qkv_and_separate_query_value_biases() {
+    let ids = Tensor::from_i64(&[1, IDS.len()], &IDS).unwrap();
+    let mask = Tensor::from_i64(&[1, IDS.len()], &KEEP).unwrap();
+    let width = HIDDEN / HEADS;
+    for span in [2, POSITIONS] {
+        let root = tempfile::tempdir().unwrap();
+        let mut scalar = fixture(false);
+        let table = scalar.get_mut(TABLE).unwrap();
+        table.shape[0] = 2 * span;
+        table.values.truncate(2 * span * HIDDEN);
+        for i in 0..LAYERS {
+            let stem = format!("encoder.layer.{i}.attention.self");
+            scalar
+                .get_mut(&format!("{stem}.key.bias"))
+                .unwrap()
+                .values
+                .fill(0.);
+            scalar
+                .get_mut(&format!("{stem}.pos_key_proj.bias"))
+                .unwrap()
+                .values
+                .fill(0.);
+            put(
+                &mut scalar,
+                format!("{stem}.pos_query_proj.bias"),
+                &[HIDDEN],
+                16 + i,
+            );
+        }
+        let mut source: Weights = scalar
+            .iter()
+            .map(|(key, tensor)| {
+                (
+                    key.clone(),
+                    SourceTensor {
+                        shape: tensor.shape.clone(),
+                        values: tensor.values.clone(),
+                    },
+                )
+            })
+            .collect();
+        for i in 0..LAYERS {
+            let stem = format!("encoder.layer.{i}.attention.self");
+            let mut rows = Vec::new();
+            for head in 0..HEADS {
+                for which in ["query", "key", "value"] {
+                    let weight = &scalar[&format!("{stem}.{which}.weight")].values;
+                    rows.extend_from_slice(
+                        &weight[head * width * HIDDEN..(head + 1) * width * HIDDEN],
+                    );
+                }
+            }
+            source.insert(
+                format!("{stem}.in_proj.weight"),
+                SourceTensor {
+                    shape: vec![3 * HIDDEN, HIDDEN],
+                    values: rows,
+                },
+            );
+            for which in ["query", "key", "value"] {
+                source.remove(&format!("{stem}.{which}.weight")).unwrap();
+                let bias = source.remove(&format!("{stem}.{which}.bias")).unwrap();
+                if which != "key" {
+                    source.insert(format!("{stem}.{}_bias", &which[..1]), bias);
+                }
+            }
+            for (old, new) in [
+                ("pos_key_proj.weight", "pos_proj.weight"),
+                ("pos_query_proj.weight", "pos_q_proj.weight"),
+                ("pos_query_proj.bias", "pos_q_proj.bias"),
+            ] {
+                let tensor = source.remove(&format!("{stem}.{old}")).unwrap();
+                source.insert(format!("{stem}.{new}"), tensor);
+            }
+            source.remove(&format!("{stem}.pos_key_proj.bias")).unwrap();
+        }
+        let mut cfg = config(false);
+        cfg["model_type"] = json!("deberta");
+        cfg["architectures"] = json!(["DebertaForSequenceClassification"]);
+        cfg["max_relative_positions"] = json!(span);
+        cfg["tokenizer_class"] = json!("DebertaTokenizerFast");
+        write_mapped_checkpoint_with_positions(
+            root.path(),
+            &source,
+            &cfg,
+            |name| Some(disk_key(name)),
+            &[],
+            None,
+        );
+        let imported = import_sequence_classification_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let features =
+            import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .unwrap_or_else(|e| panic!("{e:#}"));
+        let hidden = reference(&scalar, false);
+        let first: Vec<_> = linear(&scalar, "pooler.dense", &hidden[..HIDDEN])
+            .into_iter()
+            .map(gelu_exact)
+            .collect();
+        let logits = linear(&scalar, "classifier", &first);
+        for (role, data) in &source {
+            let name = disk_key(role);
+            let bound = imported.weights.named_initializer(&name).unwrap();
+            assert_eq!(bound.weight().dims(), data.shape);
+            assert_eq!(
+                imported.weights.bytes(bound.weight()).unwrap(),
+                data.values
+                    .iter()
+                    .flat_map(|x| x.to_le_bytes())
+                    .collect::<Vec<_>>()
+            );
+            assert!(
+                imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .is_some()
+            );
+        }
+        for (model, expected, shape) in [
+            (&features, &hidden, vec![1, IDS.len(), HIDDEN]),
+            (&imported, &logits, vec![1, LABELS]),
+        ] {
+            assert_eq!(model.model.graph.opset_import(""), Some(29));
+            assert!(
+                model
+                    .model
+                    .graph
+                    .nodes()
+                    .values()
+                    .all(|n| n.is_default_domain())
+            );
+            for opt in ["none", "all"] {
+                let mut session = InferenceSession::builder()
+                    .model_graph(model.model.graph.clone(), model.weights.clone())
+                    .device(DevicePreference::Cpu)
+                    .option("optimization", opt)
+                    .build()
+                    .unwrap();
+                let out = session
+                    .run(&[("input_ids", &ids), ("attention_mask", &mask)])
+                    .unwrap();
+                assert_eq!(out[0].shape, shape);
+                let actual = out[0].to_vec_f32();
+                assert_eq!(actual.len(), expected.len());
+                for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-4,
+                        "{span} {opt}[{i}]: Native={a} scalar={b}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn conv_reference(w: &Weights, embeddings: &[Vec<f32>], first: &[Vec<f32>]) -> Vec<Vec<f32>> {

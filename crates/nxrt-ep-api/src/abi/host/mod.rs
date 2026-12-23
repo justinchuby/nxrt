@@ -858,6 +858,10 @@ impl<'a> HostKernelContext<'a> {
         &mut self.inputs
     }
 
+    pub(super) fn device_inputs(&self) -> &[Option<HostOrtValue>] {
+        &self.inputs
+    }
+
     pub(super) fn bound_device_output(&self, slot: usize) -> Option<&HostOrtValue> {
         self.outputs
             .get(slot)
