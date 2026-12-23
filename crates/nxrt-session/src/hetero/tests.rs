@@ -5423,12 +5423,13 @@ fn repeated_terminal_bindings_keep_original_positions_on_whole_and_mixed_plans()
     assert!(mixed.heterogeneous_plan().is_some());
     for mut session in [whole, mixed] {
         let mut output = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
+        let mut lane = session.execution_lane();
         for value in [7., 4.] {
             let x = Tensor::from_f32(&[4], &[value; 4]).unwrap();
             let binding = crate::ExternalTensorBinding::output_host("t1", &mut output);
             // SAFETY: the synchronous Host writer owns this distinct terminal destination.
             let (results, stats) = unsafe {
-                session.run_with_external_tensor_bindings(
+                lane.run_with_external_tensor_bindings(
                     crate::RegionInputs::Tensors(&[("x", &x)]),
                     &mut [binding],
                 )
@@ -8173,8 +8174,9 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
     let binding = crate::ExternalTensorBinding::alias_host("x", "t1", &mut state);
     // SAFETY: exclusive synchronous Host state. The requested writer is
     // distinct from the reader and must be rejected during admission.
-    let error = unsafe { regions.run_external_host(RegionInputs::Tensors(&[]), &mut [binding]) }
-        .unwrap_err();
+    let error =
+        unsafe { regions.run_external_host(RegionInputs::Tensors(&[]), &mut [binding], None) }
+            .unwrap_err();
     assert!(error.to_string().contains("read exclusively"), "{error}");
     assert_eq!(state.to_vec_f32(), [3.; 4]);
     assert!(
@@ -8252,7 +8254,13 @@ fn deferred_region_session(
         vec![Some(a), Some(idx)],
         vec![b],
     ));
-    let addend = if host_reads_y { y } else { a };
+    let addend = if host_reads_y {
+        y
+    } else {
+        let past = graph.create_named_value("past", DataType::Float32, static_shape([1]));
+        graph.add_input(past);
+        past
+    };
     let dependent = graph.insert_node(Node::new(
         NodeId(2),
         "Add",
@@ -8311,6 +8319,12 @@ fn deferred_region_session(
     let device = plan.partitions[0].ep;
     let host = plan.partitions[2].ep;
     let published = if host_reads_y { host } else { device };
+    if !host_reads_y {
+        let PartitionRunner::Device(writer) = &execution.partitions[0].runner else {
+            panic!("expected the ordered Device fixture");
+        };
+        assert_eq!(writer.independent_cpu, 2);
+    }
     assert_eq!(execution.outputs[1], OutputSlot::Resident(y, published));
     assert_eq!(execution.partitions[0].release_after, [(x, device)]);
     assert!(execution.partitions[1].release_after.is_empty());
@@ -8336,7 +8350,7 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     let idx = Tensor::from_i64(&[1], &[0]).unwrap();
     let first = Tensor::from_f32(&[1], &[2.]).unwrap();
     let second = Tensor::from_f32(&[1], &[9.]).unwrap();
-    let inputs = [("a", &a), ("x", &first), ("idx", &idx)];
+    let inputs = [("a", &a), ("x", &first), ("idx", &idx), ("past", &a)];
     let reference = session.run(&inputs).unwrap();
     assert_eq!(ledger.used(Tier::Device), 0);
 
@@ -8344,7 +8358,7 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     let snapshot = lane.run(&inputs).unwrap();
     let before = stats();
     let changed = lane
-        .run(&[("a", &a), ("x", &second), ("idx", &idx)])
+        .run(&[("a", &a), ("x", &second), ("idx", &idx), ("past", &a)])
         .unwrap();
     assert_eq!(changed[1].to_vec_f32(), [10.]);
     assert_eq!(snapshot[1].to_vec_f32(), [3.]);
@@ -8361,6 +8375,101 @@ fn mixed_lane_reclaims_direct_outputs_only_after_readback() {
     let workspace = lane.device.workspace.as_deref_mut().unwrap();
     assert!(workspace.take_port(16).is_none());
     assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_device_plan_routes_only_terminal_host_writers() {
+    use crate::ExternalTensorBinding;
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "bound-regions",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path, "ordered", false);
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let x = Tensor::from_f32(&[1], &[2.]).unwrap();
+    let past = Tensor::from_f32(&[1], &[7.]).unwrap();
+    let inputs = [("a", &a), ("x", &x), ("idx", &idx), ("past", &past)];
+    let mut out = Tensor::from_f32(&[1], &[91.]).unwrap();
+    let mut invalid = Tensor::from_f32(&[1], &[92.]).unwrap();
+
+    let before = stats();
+    // SAFETY: exclusive, disjoint outputs. A private Device writer must
+    // fail admission before the first upload or any external writes.
+    let error = unsafe {
+        session.run_with_external_tensor_bindings(
+            RegionInputs::Tensors(&inputs),
+            &mut [
+                ExternalTensorBinding::output_host("z", &mut out),
+                ExternalTensorBinding::output_host("y", &mut invalid),
+            ],
+        )
+    }
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("output 'y' belongs to region #0"),
+        "{error}"
+    );
+    assert_eq!(stats(), before);
+    assert_eq!(out.to_vec_f32(), [91.]);
+    assert_eq!(invalid.to_vec_f32(), [92.]);
+
+    // SAFETY: the terminal Add has exclusive access to this output.
+    let (outputs, transfers) = unsafe {
+        session.run_with_external_tensor_bindings(
+            RegionInputs::Tensors(&inputs),
+            &mut [ExternalTensorBinding::output_host("z", &mut out)],
+        )
+    }
+    .unwrap();
+    assert!(outputs[0].is_none());
+    assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [3.]);
+    assert_eq!(out.to_vec_f32(), [11.]);
+    assert_eq!(transfers, [crate::DeviceBindingTransferStats::default()]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    let mut lane = session.execution_lane();
+    // This plan could run Gather and Add before Flush with ordinary
+    // outputs. A caller-owned write must wait for that receipt.
+    let mut step = |x: f32, prior: &Tensor, next: &mut Tensor| {
+        let input = Tensor::from_f32(&[1], &[x]).unwrap();
+        let views = [
+            ("a", a.borrow_host().unwrap()),
+            ("idx", idx.borrow_host().unwrap()),
+            ("x", input.borrow_host().unwrap()),
+            ("past", prior.borrow_host().unwrap()),
+        ];
+        // SAFETY: the synchronous CPU region receives a separate next state.
+        let output = ExternalTensorBinding::output_host("z", next);
+        unsafe { lane.run_with_external_tensor_bindings(RegionInputs::Host(&views), &mut [output]) }
+    };
+    let mut state = Tensor::from_f32(&[1], &[5.]).unwrap();
+    let mut other = Tensor::from_f32(&[1], &[8.]).unwrap();
+    let (outputs, _) = step(1., &other, &mut state).unwrap();
+    assert!(outputs[0].is_none());
+    assert_eq!(state.to_vec_f32(), [12.]);
+    let warmed = stats();
+    let (outputs, _) = step(7., &state, &mut other).unwrap();
+    assert_eq!(outputs[1].as_ref().unwrap().to_vec_f32(), [8.]);
+    assert_eq!(outputs[2].as_ref().unwrap().to_vec_f32(), [4.]);
+    assert_eq!(other.to_vec_f32(), [16.]);
+    assert_eq!(state.to_vec_f32(), [12.]);
+    assert_eq!(stats()[0], warmed[0]);
+
+    let error = step(-1., &other, &mut state).unwrap_err().to_string();
+    assert!(error.contains("failed after enqueue"), "{error}");
+    assert_eq!(state.to_vec_f32(), [12.]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    step(1., &other, &mut state).unwrap();
+    assert_eq!(state.to_vec_f32(), [20.]);
+    let error = step(-2., &state, &mut other).unwrap_err().to_string();
+    assert!(error.contains("fixture replay fence failed"), "{error}");
+    assert_eq!(other.to_vec_f32(), [16.]);
+    assert!(ledger.used(Tier::Device) >= 8);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
