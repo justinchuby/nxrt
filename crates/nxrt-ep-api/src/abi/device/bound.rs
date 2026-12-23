@@ -342,16 +342,22 @@ impl DispatchScratch {
 
 struct DispatchReservation<'a>(Option<&'a DeviceBoundary>);
 
-impl<'a> DispatchReservation<'a> {
-    fn acquire(boundary: &'a DeviceBoundary, phase: DeviceTransaction) -> Result<Self> {
-        let mut guard = boundary.transaction.try_lock().map_err(|error| match error {
+impl DeviceBoundary {
+    fn try_transaction(&self) -> Result<std::sync::MutexGuard<'_, DeviceTransaction>> {
+        self.transaction.try_lock().map_err(|error| match error {
             std::sync::TryLockError::WouldBlock => kernel_error(
                 "Device transaction is inside another callback; retry after that invocation returns",
             ),
             std::sync::TryLockError::Poisoned(_) => kernel_error(
                 "Device transaction lock is poisoned; recreate the runtime before submitting",
             ),
-        })?;
+        })
+    }
+}
+
+impl<'a> DispatchReservation<'a> {
+    fn acquire(boundary: &'a DeviceBoundary, phase: DeviceTransaction) -> Result<Self> {
+        let mut guard = boundary.try_transaction()?;
         if *guard != DeviceTransaction::Idle {
             return Err(kernel_error(format!(
                 "Device runtime is {:?}; finish any active submission or restart after quarantine before using the stream",
@@ -645,6 +651,20 @@ impl PluginDeviceStream {
     pub fn ensure_idle(&self) -> Result<()> {
         let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
         DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch).map(drop)
+    }
+
+    /// Check an already fenced result before handing it to its owner.
+    /// An unrelated in-flight reader does not invalidate the result, but
+    /// losing a later fence quarantines every allocation in this runtime.
+    /// This grants no permission to submit, transfer or recycle storage.
+    pub fn ensure_not_quarantined(&self) -> Result<()> {
+        let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
+        if *boundary.try_transaction()? == DeviceTransaction::Quarantined {
+            return Err(kernel_error(
+                "Device runtime is Quarantined after an unproven fence. Discard the candidate and restore a checkpoint on a healthy runtime",
+            ));
+        }
+        Ok(())
     }
 
     /// True only for streams backed by the same live plugin runtime.

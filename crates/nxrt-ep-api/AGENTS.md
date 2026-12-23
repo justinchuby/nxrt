@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Expose runtime quarantine separately from stream idleness. A health check on an already fenced Device result grants no new submission or transfer rights.
 - Provide checked Host staging for a compiled Device input. Run caller fills outside the transaction lock and keep their owned bytes through synchronous upload or quarantine. Leave state shape and migration policy with the caller.
 - Keep Device transfer provenance, synchronous staging and quarantine with the owning runtime. Share read-only backing only within that exact runtime.
 - Keep both fixed Device feedback directions private. Prove destination exclusivity before capture, dispatch and replay. Only expose fenced read-only tensors to the caller.
