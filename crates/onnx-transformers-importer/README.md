@@ -271,9 +271,12 @@ when `vision_use_head` is enabled, `pooler_output` from learned probe
 attention and its residual MLP. It does not normalize the pooled embedding
 for retrieval or compute image-text scores.
 
-`import_siglip_checkpoint` imports paired Float32 `SiglipModel` checkpoints for
-retrieval. Supply the same text and image inputs as the individual towers,
-with independent text and image batch sizes. The graph returns
+`import_siglip_checkpoint` imports paired Float32 `SiglipModel` and
+`Siglip2Model` checkpoints for retrieval. Supply the same text and image
+inputs as the individual towers, with independent batch sizes.
+`vision_input` distinguishes fixed-grid pixels (`SiglipVisionInput::FixedGrid`)
+from NaFlex packed patches with a mask and grids (`SiglipVisionInput::PackedPatches`).
+The graph returns
 `logits_per_image`, `logits_per_text`, `text_embeds`, and `image_embeds` in that
 order. It L2-normalizes the tower outputs and applies the original learned
 `exp(logit_scale)` and `logit_bias` to cosine scores. It requires the vision
@@ -287,8 +290,8 @@ Int64 `pixel_attention_mask` (`[images, patches]`), and Int64 `spatial_shapes`
 the padded sequence, and have at least one visible key per image. Different
 images may use different grids in one batch. The graph resamples the original
 position table with antialiasing and returns post-LayerNorm patch features
-and optionally the masked probe pooler output. It does not import SigLIP2
-joint scoring or the image classifier.
+and optionally the masked probe pooler output. Use `import_siglip_checkpoint`
+for joint scoring rather than raw tower features.
 
 Image classification also supports the documented Float32 profiles for BEiT,
 EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each

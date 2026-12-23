@@ -3,7 +3,7 @@ use super::{
     tanh_gelu, write_mapped_checkpoint,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_siglip_checkpoint};
+use onnx_transformers_importer::{ImportOptions, SiglipVisionInput, import_siglip_checkpoint};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
@@ -11,7 +11,7 @@ const IMAGE: usize = 5;
 const SCALE: f32 = 1.17;
 const BIAS: f32 = -0.83;
 
-fn write(
+pub(super) fn write(
     root: &Path,
     text: &Weights,
     vision: &Weights,
@@ -76,11 +76,15 @@ fn siglip_joint_preserves_learned_scale_and_bias_for_asymmetric_batches() {
             .unwrap_or_else(|e| panic!("{e:#}"));
     assert_eq!(
         (
-            model.image_size,
+            model.vision_input,
             model.projected_width,
             model.max_sequence_length
         ),
-        (IMAGE, HIDDEN, 7)
+        (
+            SiglipVisionInput::FixedGrid { image_size: IMAGE },
+            HIDDEN,
+            7
+        )
     );
     assert_eq!(model.graph.opset_import(""), Some(29));
     assert!(model.graph.nodes().values().all(|n| n.is_default_domain()));

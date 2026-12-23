@@ -69,7 +69,7 @@ pub use encoder::{
     import_token_classification_checkpoint,
 };
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
-pub use siglip::{ImportedSiglip, import_siglip_checkpoint};
+pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
