@@ -11036,9 +11036,6 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
     let device = plan.partitions[1].ep;
     let mut lane = session.execution_lane();
     for (round, value) in [-3., -7., -4., -9.].into_iter().enumerate() {
-        if round == 2 {
-            lane.enable_fixed_sequence_capture().unwrap();
-        }
         let before = stats();
         let x = Tensor::from_f32(&[1], &[value]).unwrap();
         let out = if round % 2 == 0 {
@@ -11058,7 +11055,7 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
         ));
         assert_eq!(
             lane.captured_device_sequence_count(),
-            usize::from(round >= 2)
+            usize::from(round > 0)
         );
         let routes = lane.plan.routing().unwrap();
         assert_eq!(routes.last_transfer_count(), 2);

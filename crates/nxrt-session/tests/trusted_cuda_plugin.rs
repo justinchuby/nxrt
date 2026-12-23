@@ -2236,14 +2236,16 @@ fn mixed_cuda_replay_refills_from_published_host_output() -> Result<(), Box<dyn 
     assert_eq!(plan.transfers[0].value, a);
     let baseline = ledger.used(nxrt_memory_api::Tier::Device);
     let mut lane = session.execution_lane();
-    lane.enable_fixed_sequence_capture()?;
     let mut snapshots = Vec::new();
-    for values in [[-3., 1.], [2., -4.], [-7., -2.]] {
+    for (round, values) in [[-3., 1.], [2., -4.], [-7., -2.]].into_iter().enumerate() {
         let x = Tensor::from_f32(&[2], &values)?;
         let feeds = [("x", &x)];
         let expected = cpu.run(&feeds)?;
         let outputs = lane.run(&feeds)?;
-        assert_eq!(lane.captured_device_sequence_count(), 1);
+        assert_eq!(
+            lane.captured_device_sequence_count(),
+            usize::from(round > 0)
+        );
         assert_eq!(outputs[0].to_vec_f32(), expected[0].to_vec_f32());
         assert_eq!(outputs[1].to_vec_f32(), expected[1].to_vec_f32());
         snapshots.push(outputs);
