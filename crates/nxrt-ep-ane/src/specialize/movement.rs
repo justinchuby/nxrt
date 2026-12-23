@@ -8,6 +8,40 @@ fn axis(n: &Node, rank: usize) -> Result<usize> {
         .ok_or_else(|| format!("invalid {} axis for rank {rank}", n.op_type).into())
 }
 
+pub(super) fn pad(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    if !(2..=3).contains(&n.inputs().len())
+        || x.shape().len() != 4
+        || x.shape() != dims(g, input(n, 0)?)?
+        || !n
+            .attributes
+            .iter()
+            .all(|(key, a)| key == "mode" && a.as_str() == Some("constant"))
+    {
+        return Err("Pad requires untiled NCHW input, spatial pads and constant mode".into());
+    }
+    let pads = ints(g, input(n, 1)?)?;
+    let [0, 0, top, left, 0, 0, bottom, right] = pads[..] else {
+        return Err("Pad supports spatial axes only".into());
+    };
+    let fill = if n.inputs().len() == 3 {
+        scalar_float(g, input(n, 2)?)?
+    } else {
+        0.
+    };
+    let padding = [top, bottom, left, right];
+    if !f16::from_f32(fill).is_finite()
+        || padding.iter().any(|&v| !(0..=i32::MAX as i64).contains(&v))
+    {
+        return Err("Pad requires nonnegative INT32 widths and finite FP16 fill".into());
+    }
+    Ok(b.pad(
+        x,
+        padding.map(|v| v as usize),
+        ane::PadFillMode::Constant,
+        fill,
+    )?)
+}
+
 pub(super) fn slice(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
     if !(3..=5).contains(&n.inputs().len())
         || !n.attributes.is_empty()
@@ -83,20 +117,24 @@ pub(super) fn slice(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tens
 
 impl Compiler<'_> {
     pub(super) fn split(&mut self, n: &Node) -> Result<()> {
-        if n.inputs().len() != 2 || n.attributes.keys().any(|k| k != "axis") {
-            return Err("expected explicit Split sizes and optional axis".into());
-        }
         let id = input(n, 0)?;
         let x = self.value(id)?;
-        let a = axis(n, x.shape().len())?;
-        let sizes = input(n, 1)?;
-        if x.shape() != dims(self.g, id)? || dims(self.g, sizes)? != [n.outputs().len()] {
-            return Err("expected one size per Split result and an untiled input".into());
+        if x.shape() != dims(self.g, id)? {
+            return Err("expected an untiled Split input".into());
         }
-        let sizes = ints(self.g, sizes)?
-            .into_iter()
-            .map(usize::try_from)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let spec = nxrt_ir::split::Split::parse(
+            n,
+            self.g.effective_opset(n).ok_or("missing Split opset")?,
+        )?;
+        let sizes = if let Some(Some(sizes)) = n.inputs().get(1) {
+            if dims(self.g, *sizes)? != [n.outputs().len()] {
+                return Err("expected one size per Split result".into());
+            }
+            Some(ints(self.g, *sizes)?)
+        } else {
+            None
+        };
+        let (a, sizes) = spec.plan(x.shape(), sizes.as_deref())?;
         let parts = self.b.split(&x, &sizes, a)?;
         for (&id, t) in n.outputs().iter().flatten().zip(parts) {
             if dims(self.g, id)? != t.shape() {

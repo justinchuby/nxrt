@@ -1242,7 +1242,7 @@ fn fourier_features_preserve_phase_and_distinct_bindings() {
 
 #[test]
 fn channels_last_filter_packs_once_without_mil_transpose() {
-    let order: Vec<_> = lower::filter_indices([2, 2, 1, 3]).collect();
+    let order: Vec<_> = lower::filter_indices([2, 2, 1, 3], false).collect();
     assert_eq!(order, [0, 2, 4, 1, 3, 5, 6, 8, 10, 7, 9, 11]);
     for dtype in [DataType::Float16, DataType::Float32] {
         let mut g = Graph::new();
@@ -1379,5 +1379,254 @@ fn unbatched_spatial_shuffle_checks_the_removed_axis() {
         let y = op(&mut g, "Squeeze", &[packed, remove], &[12, 8, 12], &[]);
         g.add_output(y);
         assert_eq!(build(&g).is_ok(), axis != 1, "axis {axis}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Upsample {
+    Temporal,
+    Spatial,
+    Width,
+}
+use Upsample::{Spatial, Temporal, Width};
+
+fn upsample_graph(case: Upsample) -> Graph {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 4, 16]));
+    g.add_input(x);
+    let identity: Vec<_> = (0..16)
+        .map(|i| if i % 5 == 0 { 1f32 } else { 0. })
+        .collect();
+    let projection = weight(&mut g, f, &[4, 4, 1], &identity);
+    let h = op(
+        &mut g,
+        "Conv",
+        &[x, projection],
+        &[1, 4, 16],
+        &[("kernel_shape", Attribute::Ints(vec![1]))],
+    );
+    let taps = if case == Width { 24 } else { 4 };
+    let values: Vec<_> = (0..32 * taps)
+        .map(|i| ((i % 13) as f32 - 6.) / 8.)
+        .collect();
+    let bias = weight(&mut g, f, &[8], &[0.125f32; 8]);
+    let y = if case == Temporal {
+        let w = weight(&mut g, f, &[4, 8, 4], &values);
+        op(
+            &mut g,
+            "ConvTranspose",
+            &[h, w, bias],
+            &[1, 8, 32],
+            &[
+                ("pads", Attribute::Ints(vec![1, 1])),
+                ("strides", Attribute::Ints(vec![2])),
+                ("kernel_shape", Attribute::Ints(vec![4])),
+            ],
+        )
+    } else {
+        let shape = weight(&mut g, DataType::Int64, &[4], &[1i64, 4, 4, 4]);
+        let spatial = op(&mut g, "Reshape", &[h, shape], &[1, 4, 4, 4], &[]);
+        let (h, w, strides, pads, out) = if case == Width {
+            (3, 8, vec![1, 4], vec![1, 2, 1, 2], [1, 8, 4, 16])
+        } else {
+            (2, 2, vec![2, 2], vec![0; 4], [1, 8, 8, 8])
+        };
+        let raw = weight(&mut g, f, &[8, h, w, 4], &values);
+        let w = op(
+            &mut g,
+            "Transpose",
+            &[raw],
+            &[4, 8, h, w],
+            &[("perm", Attribute::Ints(vec![3, 0, 1, 2]))],
+        );
+        op(
+            &mut g,
+            "ConvTranspose",
+            &[spatial, w, bias],
+            &out,
+            &[
+                ("strides", Attribute::Ints(strides)),
+                ("pads", Attribute::Ints(pads)),
+            ],
+        )
+    };
+    g.add_output(y);
+    g
+}
+
+#[test]
+fn constant_upsampling_weights_stay_in_mil() {
+    let order: Vec<_> = lower::filter_indices([2, 3, 1, 2], true).collect();
+    assert_eq!(order, [0, 2, 4, 6, 8, 10, 1, 3, 5, 7, 9, 11]);
+    for case in [Temporal, Spatial, Width] {
+        let mut g = upsample_graph(case);
+        let p = plan(&g).unwrap();
+        let program = p
+            .graph
+            .program(&p.outputs, &[ane::DataType::Float16])
+            .unwrap();
+        let mil = program.mil().unwrap();
+        assert_eq!(program.feed_tensors().len(), 1);
+        if case == Width {
+            assert!(!mil.text.contains("conv_transpose("));
+            assert!(mil.text.contains("conv("));
+        } else {
+            assert!(mil.text.contains("conv_transpose("));
+            assert!(
+                !mil.text
+                    .replace("conv_transpose(", "")
+                    .contains("transpose(")
+            );
+        }
+        let weight = g.node(NodeId(0)).inputs()[1].unwrap();
+        g.add_input(weight);
+        assert!(plan(&g).is_err());
+    }
+}
+
+#[test]
+#[ignore = "requires Apple Neural Engine"]
+fn native_constant_upsampling_matches_scatter() {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DeviceId, compute_contiguous_strides};
+    for case in [Temporal, Spatial, Width] {
+        let g = upsample_graph(case);
+        let kernel = crate::AneExecutionProvider
+            .compile_fp32_with_fp16_compute(&g)
+            .unwrap();
+        let data: Vec<_> = (0..64).map(|i| ((i % 11) as f32 - 5.) / 8.).collect();
+        let shape = dims(&g, g.outputs()[0]).unwrap();
+        let mut out = vec![0f32; shape.iter().product()];
+        let strides = compute_contiguous_strides(&shape).unwrap();
+        let input = TensorView::new(
+            DevicePtr(data.as_ptr().cast()),
+            DataType::Float32,
+            &[1, 4, 16],
+            &[64, 16, 1],
+            DeviceId::cpu(),
+        );
+        let output = TensorMut::new(
+            DevicePtrMut(out.as_mut_ptr().cast()),
+            DataType::Float32,
+            &shape,
+            &strides,
+            DeviceId::cpu(),
+        );
+        kernel.execute(&[input], &mut [output]).unwrap();
+        let mut expected = vec![0.125f32; out.len()];
+        for c in 0..4 {
+            for i in 0..16 {
+                for o in 0..8 {
+                    for k in 0..if case == Width { 24 } else { 4 } {
+                        let (dst, w) = if case == Temporal {
+                            let j = i * 2 + k;
+                            if !(1..=32).contains(&j) {
+                                continue;
+                            }
+                            (o * 32 + j - 1, (c * 8 + o) * 4 + k)
+                        } else if case == Width {
+                            let y = i / 4 + k / 8;
+                            let x = i % 4 * 4 + k % 8;
+                            if !(1..=4).contains(&y) || !(2..18).contains(&x) {
+                                continue;
+                            }
+                            (o * 64 + (y - 1) * 16 + x - 2, (o * 24 + k) * 4 + c)
+                        } else {
+                            (
+                                o * 64 + ((i / 4) * 2 + k / 2) * 8 + (i % 4) * 2 + k % 2,
+                                (o * 4 + k) * 4 + c,
+                            )
+                        };
+                        expected[dst] += data[c * 16 + i] * ((w % 13) as f32 - 6.) / 8.;
+                    }
+                }
+            }
+        }
+        for (i, (x, y)) in out.iter().zip(expected).enumerate() {
+            assert_eq!(*x, y, "{case:?} at {i}");
+        }
+    }
+}
+
+#[test]
+fn wide_transpose_accumulates_ragged_channel_tiles() {
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let f = DataType::Float32;
+    let x = g.create_value(f, static_shape([1, 1025, 2, 2]));
+    g.add_input(x);
+    let w = weight(&mut g, f, &[1025, 2, 4, 4], &vec![0.125f32; 1025 * 32]);
+    let bias = weight(&mut g, f, &[2], &[1f32, 2.]);
+    let y = op(
+        &mut g,
+        "ConvTranspose",
+        &[x, w, bias],
+        &[1, 2, 6, 6],
+        &[("strides", Attribute::Ints(vec![2, 2]))],
+    );
+    g.add_output(y);
+    let p = plan(&g).unwrap();
+    let program = p
+        .graph
+        .program(&p.outputs, &[ane::DataType::Float16])
+        .unwrap();
+    let mil = program.mil().unwrap();
+    assert_eq!(mil.text.matches("conv_transpose(").count(), 3);
+    assert_eq!(mil.text.matches("bias =").count(), 1);
+    g.add_input(bias);
+    assert!(plan(&g).is_err());
+}
+
+#[test]
+fn spatial_pad_and_static_split_validate_attributes() {
+    for (top, count, valid) in [(1, 2, true), (-1, 2, false), (1, 3, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let f = DataType::Float32;
+        let x = g.create_value(f, static_shape([1, 4, 8, 8]));
+        g.add_input(x);
+        let pads = weight(
+            &mut g,
+            DataType::Int64,
+            &[8],
+            &[0i64, 0, top, 2, 0, 0, 3, 4],
+        );
+        let value = weight(&mut g, f, &[], &[0.25f32]);
+        let shape = [1, 4, (11 + top) as usize, 14];
+        let y = op(&mut g, "Pad", &[x, pads, value], &shape, &[]);
+        let outputs = [0, 1].map(|_| g.create_value(f, static_shape([1, 2, shape[2], 14])));
+        let mut split = Node::new(NodeId(0), "Split", vec![Some(y)], outputs.to_vec());
+        split.attributes.insert("axis".into(), Attribute::Int(1));
+        split
+            .attributes
+            .insert("num_outputs".into(), Attribute::Int(count));
+        g.insert_node(split);
+        for v in outputs {
+            g.add_output(v);
+        }
+        assert_eq!(plan(&g).is_ok(), valid);
+    }
+}
+
+#[test]
+fn half_temporal_filters_stay_constant_and_reject_unsafe_strides() {
+    for stride in [2, 4] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let f = DataType::Float16;
+        let x = g.create_value(f, static_shape([1, 2, 4]));
+        g.add_input(x);
+        let w = weight(&mut g, f, &[2, 4, 4], &[f16::ONE.to_bits(); 32]);
+        let y = g.create_value(f, static_shape([1, 4, 3 * stride + 4]));
+        let mut n = Node::new(NodeId(0), "ConvTranspose", vec![Some(x), Some(w)], vec![y]);
+        n.attributes
+            .insert("strides".into(), Attribute::Ints(vec![stride as i64]));
+        g.insert_node(n);
+        g.add_output(y);
+        for materialize in [false, true] {
+            assert_eq!(lower::plan(&g, materialize).is_ok(), stride == 2);
+        }
     }
 }

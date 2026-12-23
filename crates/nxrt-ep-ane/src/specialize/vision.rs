@@ -256,3 +256,173 @@ pub(super) fn instance_norm(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Res
         &parameter(2)?,
     )?)
 }
+
+// A wide strided transposed convolution can exceed the ANE compiler's
+// filter budget even when the output fits. Limit each output channel to
+// 16 KiB of FP16 coefficients per partial sum. Keep ordinary layers intact.
+pub(super) fn transpose_tile(g: &Graph, n: &Node) -> Result<Option<usize>> {
+    if !(2..=3).contains(&n.inputs().len())
+        || !lower::static_convolution(g, n)
+        || n.attr("group").is_some_and(|a| a.as_int() != Some(1))
+        || !n
+            .attr("strides")
+            .and_then(|a| a.as_ints())
+            .is_some_and(|s| s.iter().any(|&v| v > 1))
+    {
+        return Ok(None);
+    }
+    let [ic, _, h, w] = dims(g, input(n, 1)?)?[..] else {
+        return Ok(None);
+    };
+    let tile = 8192 / (h * w);
+    Ok((tile > 0 && tile < ic && ic.div_ceil(tile) <= 16).then_some(tile))
+}
+
+// Embed only the coefficients for this input slice, directly from IOHW
+// or OHWI storage. Accumulate on device and include the bias exactly once.
+pub(super) fn tiled_conv_transpose(
+    g: &Graph,
+    b: &Builder,
+    n: &Node,
+    x: &Tensor,
+    tile: usize,
+) -> Result<Tensor> {
+    let view = input(n, 1)?;
+    let [ic, oc, h, w] = dims(g, view)?[..] else {
+        return Err("expected IOHW filter".into());
+    };
+    if x.shape().len() != 4 || x.shape()[1] != ic || x.shape() != dims(g, input(n, 0)?)? {
+        return Err("expected matching NCHW input for tiled ConvTranspose".into());
+    }
+    let raw = lower::filter_source(g, view).map_or(view, |(id, _)| id);
+    let data = floats(g, raw)?;
+    let row = oc * h * w;
+    if data.len() != ic * row {
+        return Err("invalid ConvTranspose filter size".into());
+    }
+    let version = g.effective_opset(n).ok_or("missing ConvTranspose opset")?;
+    let mut sum = None;
+    for start in (0..ic).step_by(tile) {
+        let count = (ic - start).min(tile);
+        let shape = [count, oc, h, w];
+        let filter = if raw == view {
+            embed(
+                b,
+                &shape,
+                data[start * row..(start + count) * row].iter().copied(),
+            )?
+        } else {
+            embed(
+                b,
+                &shape,
+                (start..start + count).flat_map(|i| (0..row).map(move |j| data[j * ic + i])),
+            )?
+        };
+        let mut size = x.shape().to_vec();
+        size[1] = count;
+        let part = b.slice(x, [0, start, 0, 0], size)?;
+        let mut args = vec![part, filter];
+        if start == 0 && n.inputs().len() == 3 {
+            let bias = input(n, 2)?;
+            if dims(g, bias)? != [oc] {
+                return Err("expected channel bias for ConvTranspose".into());
+            }
+            args.push(embed(b, &[oc], floats(g, bias)?.iter().copied())?);
+        }
+        let y = lower::op(b, n, version, &args, true)?;
+        sum = Some(match sum {
+            None => y,
+            Some(prev) => b.addition(&prev, &y)?,
+        });
+    }
+    sum.ok_or_else(|| "empty ConvTranspose input".into())
+}
+
+// Native asymmetric ConvTranspose can corrupt odd output columns. Compute
+// each phase as one output channel, then interleave without zero-stuffing x.
+pub(super) fn width_upsample(g: &Graph, b: &Builder, n: &Node, x: &Tensor) -> Result<Tensor> {
+    let view = input(n, 1)?;
+    let [ic, oc, h, w] = dims(g, view)?[..] else {
+        return Err("expected IOHW filter".into());
+    };
+    let d = lower::convolution_descriptor(n, false, [ic, oc, h, w])?;
+    let [top, bottom, left, right] = d.padding;
+    let [1, s] = d.strides else {
+        return Err("expected width-only ConvTranspose stride".into());
+    };
+    if !(2..=3).contains(&n.inputs().len())
+        || d.groups != 1
+        || d.dilations != [1, 1]
+        || s <= 2
+        || !w.is_multiple_of(s)
+        || top >= h
+        || bottom >= h
+        || x.shape() != dims(g, input(n, 0)?)?
+        || x.shape().len() != 4
+        || x.shape()[1] != ic
+        || oc * s > i32::MAX as usize
+    {
+        return Err("width ConvTranspose requires matching NCHW input, unit groups and dilation, kernel width divisible by stride and vertical pads below kernel height".into());
+    }
+    let raw = lower::filter_source(g, view).map_or(view, |(id, _)| id);
+    let data = floats(g, raw)?;
+    if data.len() != ic * oc * h * w {
+        return Err("invalid width ConvTranspose filter size".into());
+    }
+    let k = w / s;
+    // Output phase p uses columns p, p+s, ... . Reverse both kernel
+    // axes for cross-correlation and pack phases next to each channel.
+    let filter = embed(
+        b,
+        &[oc * s, ic, h, k],
+        (0..data.len()).map(|j| {
+            let p = j / (k * h * ic);
+            let i = j / (k * h) % ic;
+            let y = h - 1 - j / k % h;
+            let col = (k - 1 - j % k) * s + p % s;
+            let tap = (p / s * h + y) * w + col;
+            if raw == view {
+                data[i * oc * h * w + tap]
+            } else {
+                data[tap * ic + i]
+            }
+        }),
+    )?;
+    let bias = if n.inputs().len() == 3 {
+        let id = input(n, 2)?;
+        if dims(g, id)? != [oc] {
+            return Err("expected ConvTranspose channel bias".into());
+        }
+        Some(embed(
+            b,
+            &[oc * s],
+            floats(g, id)?
+                .iter()
+                .flat_map(|&v| std::iter::repeat_n(v, s)),
+        )?)
+    } else {
+        None
+    };
+    let desc = ane::Convolution2dDescriptor {
+        padding: [h - 1 - top, h - 1 - bottom, k - 1, k - 1],
+        ..Default::default()
+    };
+    let y = b.convolution_2d(x, &filter, bias.as_ref(), &desc)?;
+    let [batch, _, rows, cols] = y.shape()[..] else {
+        return Err("expected NCHW output".into());
+    };
+    let expanded = cols
+        .checked_mul(s)
+        .ok_or("width ConvTranspose output overflow")?;
+    if batch * oc > i32::MAX as usize || expanded > i32::MAX as usize || left + right >= expanded {
+        return Err("invalid width ConvTranspose output".into());
+    }
+    let y = b.reshape(&y, [batch * oc, s, rows, cols])?;
+    let y = b.transpose(&y, [0, 2, 3, 1])?;
+    let y = b.reshape(&y, [batch, oc, rows, expanded])?;
+    Ok(b.slice(
+        &y,
+        [0, 0, 0, left],
+        [batch, oc, rows, expanded - left - right],
+    )?)
+}
