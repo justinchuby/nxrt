@@ -610,30 +610,33 @@ impl PreparedDeviceInvocation {
         )
     }
 
-    /// Prepare a cold trial on the exact caller stream. Its explicit `run` may
-    /// allocate Device scratch up to `scratch_byte_limit` in requested bytes,
-    /// subject to the allocator's physical budget. It returns real outputs
-    /// and the scratch loans observed for this invocation after fencing.
-    pub fn prepare_bound_warmup(
+    /// Prepare one fenced invocation with dynamic scratch outside capture.
+    /// Supply exclusive loans from an earlier completed run, or an empty Vec.
+    /// Every request is rechecked against the current byte limit. Only the
+    /// matching prefix is reused. A changed suffix is allocated on demand.
+    /// Preparation takes the output and scratch loans only after admission.
+    pub fn prepare_budgeted_dispatch(
         &self,
         stream: &super::PluginDeviceStream,
         inputs: &[&super::PluginDeviceTensor],
         outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
         scratch_byte_limit: usize,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
-    ) -> Result<super::PreparedDeviceWarmup> {
+    ) -> Result<super::PreparedBudgetedDispatch> {
         self.prepare_dispatch_with_workspace(
             stream,
             inputs
                 .iter()
                 .map(|&input| super::DeviceDispatchInput::Resident(input)),
             outputs,
-            super::device::DispatchWorkspace::Warmup {
+            super::device::DispatchWorkspace::Budgeted {
+                loans: scratch,
                 byte_limit: scratch_byte_limit,
             },
             extents,
         )
-        .map(super::PreparedDeviceWarmup::new)
+        .map(super::PreparedBudgetedDispatch::new)
     }
 
     fn prepare_dispatch_with_workspace<'a>(

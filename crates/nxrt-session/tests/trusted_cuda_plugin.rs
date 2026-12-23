@@ -2848,7 +2848,14 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
     let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
         let mut output = vec![stream.allocate(8)?];
         let mut warmed = invocation
-            .prepare_bound_warmup(&stream, inputs, &mut output, 64 << 10, None)?
+            .prepare_budgeted_dispatch(
+                &stream,
+                inputs,
+                &mut output,
+                &mut Vec::new(),
+                64 << 10,
+                None,
+            )?
             .run()?;
         assert!(
             !warmed.scratch.is_empty(),
@@ -2856,23 +2863,37 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
         );
         let cold = stream.readback(&warmed.outputs[0])?;
         let sizes: Vec<_> = warmed.scratch.iter().map(|loan| loan.byte_len()).collect();
-        for _ in 0..2 {
+        for dynamic in [true, false] {
             let output = warmed
                 .outputs
                 .pop()
                 .expect("one completed output")
                 .try_into_allocation()
                 .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
-            warmed = invocation
-                .prepare_bound_dispatch(
-                    &stream,
-                    inputs,
-                    &mut vec![output],
-                    &mut warmed.scratch,
-                    None,
-                )?
-                .enqueue()?
-                .finish_with_scratch()?;
+            warmed = if dynamic {
+                invocation
+                    .prepare_budgeted_dispatch(
+                        &stream,
+                        inputs,
+                        &mut vec![output],
+                        &mut warmed.scratch,
+                        64 << 10,
+                        None,
+                    )?
+                    .run()?
+            } else {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        inputs,
+                        &mut vec![output],
+                        &mut warmed.scratch,
+                        None,
+                    )?
+                    .enqueue()?
+                    .finish_with_scratch()?
+            };
+            assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
             assert_eq!(
                 warmed
                     .scratch

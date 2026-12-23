@@ -3,12 +3,13 @@
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
 static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
-    return mode == 20 && actual == &info && stream;
+    return mode == 20 && !dynamic_scratch && actual == &info && stream;
 }
 
 static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
-    return nxrt_ep_create_governed_factory_v1(memory, name, base, out);
+    dynamic_scratch = name && !strcmp(name, "dynamic");
+    return nxrt_ep_create_governed_factory_v1(memory, dynamic_scratch ? "ordered" : name, base, out);
 }
 
 int32_t nxrt_ep_query_extensions_v1(NxrtEpExtensionsV1 *out, char *error, size_t capacity) {

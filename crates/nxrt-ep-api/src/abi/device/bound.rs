@@ -88,28 +88,14 @@ impl BoundCall {
             shared.index,
             |context| unsafe { (shared.compute)(shared.info, self.state.raw, context) },
         )
-        .and_then(|()| self.check_scratch())
+        .and_then(|()| {
+            self.context
+                .device_scratch()
+                .expect("bound scratch")
+                .borrow()
+                .require_complete()
+        })
         .and_then(|()| self.context.acquired_device_outputs().map(|_| ()))
-    }
-
-    fn check_scratch(&self) -> Result<()> {
-        let scratch = self
-            .context
-            .device_scratch()
-            .expect("bound scratch")
-            .borrow();
-        match &scratch.backing {
-            ScratchBacking::Borrowed(loans) if loans.refused => Err(kernel_error(
-                "Device Compute ignored a refused scratch request; withhold the outputs and correct the scratch bindings",
-            )),
-            ScratchBacking::Warmup(warmup) => match &warmup.refusal {
-                Some(reason) => Err(kernel_error(format!(
-                    "Device Compute ignored a failed scratch request: {reason}"
-                ))),
-                None => Ok(()),
-            },
-            _ => Ok(()),
-        }
     }
 
     fn record_completion(&self) {
@@ -128,8 +114,12 @@ impl BoundCall {
         let scratch = context.take_device_scratch();
         let scratch = match scratch.backing {
             ScratchBacking::Borrowed(loans) => loans.loans,
-            ScratchBacking::Warmup(warmup) => warmup.loans,
-            _ => unreachable!("prepared dispatch uses bound or warmup workspace"),
+            ScratchBacking::Dynamic(mut dynamic) => {
+                // A shorter request list retires the unclaimed suffix at the fence.
+                dynamic.loans.truncate(dynamic.next);
+                dynamic.loans
+            }
+            ScratchBacking::Replay(_) => unreachable!("bound dispatch cannot own replay slots"),
         };
         let outputs = context
             .take_device_outputs()
@@ -151,9 +141,9 @@ struct PendingCalls<C: AsRef<[BoundCall]>> {
     submitted: Option<(C, Result<()>)>,
 }
 
-/// An explicit, budgeted trial run on the caller's Device stream. It may
+/// A budgeted invocation on the caller's Device stream. It may
 /// allocate scratch and waits for completion; do not run it during capture.
-pub struct PreparedDeviceWarmup(PreparedDeviceDispatch);
+pub struct PreparedBudgetedDispatch(PreparedDeviceDispatch);
 
 /// Completed resident outputs and exclusive scratch allocations in callback
 /// request order. No allocation can be reused before the stream is fenced.
@@ -244,18 +234,37 @@ enum SequenceAdmission {
 
 pub(in crate::abi) enum DispatchWorkspace<'a> {
     Loans(&'a mut Vec<PluginDeviceAllocation>),
-    Warmup { byte_limit: usize },
+    Budgeted {
+        loans: &'a mut Vec<PluginDeviceAllocation>,
+        byte_limit: usize,
+    },
 }
 
-pub(super) struct DispatchWarmup {
+pub(super) struct DynamicScratch {
+    next: usize,
     allocator: Rc<DeviceAllocator>,
     loans: Vec<PluginDeviceAllocation>,
     limit: usize,
     remaining: usize,
-    refusal: Option<String>,
+    pub(super) refusal: Option<String>,
 }
 
-impl DispatchWarmup {
+impl DynamicScratch {
+    pub(super) fn new(
+        allocator: Rc<DeviceAllocator>,
+        loans: Vec<PluginDeviceAllocation>,
+        limit: usize,
+    ) -> Self {
+        Self {
+            allocator,
+            loans,
+            next: 0,
+            limit,
+            remaining: limit,
+            refusal: None,
+        }
+    }
+
     pub(super) fn note_refusal(&mut self, error: &EpError) {
         if self.refusal.is_none() {
             self.refusal = Some(error.to_string());
@@ -270,19 +279,33 @@ impl DispatchWarmup {
     ) -> Result<*mut c_void> {
         if let Some(reason) = &self.refusal {
             return Err(kernel_error(format!(
-                "Device warmup scratch has already failed: {reason}"
+                "Device dynamic scratch has already failed: {reason}"
             )));
         }
         let result = (|| {
             let remaining = self.remaining.checked_sub(bytes.max(1)).ok_or_else(|| {
                 kernel_error(format!(
-                    "Device warmup scratch request for {bytes} bytes exceeds the remaining {} bytes of its {}-byte budget; increase the workspace allowance or select another region",
+                    "Device dynamic scratch request for {bytes} bytes exceeds the remaining {} bytes of its {}-byte budget; increase the workspace allowance or select another region",
                     self.remaining, self.limit,
                 ))
             })?;
-            let allocation = self.allocator.allocate_scratch(info, bytes, live)?;
-            let token = allocation.token;
-            self.loans.push(PluginDeviceAllocation(allocation));
+            // Only the unissued suffix belongs to a previous, fenced run.
+            // Match exact extents so an oversized loan cannot consume budget
+            // needed by a later request. A miss never retries Compute.
+            if self
+                .loans
+                .get(self.next)
+                .is_none_or(|loan| loan.byte_len() != bytes.max(1))
+            {
+                for stale in self.loans.drain(self.next..) {
+                    live.remove(&stale.0.token);
+                }
+                self.loans.push(PluginDeviceAllocation(
+                    self.allocator.allocate_scratch(info, bytes, live)?,
+                ));
+            }
+            let token = self.loans[self.next].0.token;
+            self.next += 1;
             self.remaining = remaining;
             Ok(token)
         })();
@@ -1188,9 +1211,16 @@ pub(in crate::abi) fn prepare_dispatch<'a>(
             )));
         }
     }
-    if let DispatchWorkspace::Loans(scratch) = &workspace {
-        for allocation in scratch.iter() {
-            check_allocation(allocation)?;
+    let (loans, mut remaining) = match &workspace {
+        DispatchWorkspace::Loans(loans) => (loans.as_slice(), None),
+        DispatchWorkspace::Budgeted { loans, byte_limit } => (loans.as_slice(), Some(*byte_limit)),
+    };
+    for allocation in loans {
+        check_allocation(allocation)?;
+        if let Some(bytes) = &mut remaining {
+            *bytes = bytes.checked_sub(allocation.byte_len()).ok_or_else(|| kernel_error(
+                "retained Device scratch exceeds the current byte budget; release excess loans before preparing this dispatch"
+            ))?;
         }
     }
     let state = State::create(shared)?;
@@ -1231,13 +1261,9 @@ fn bind_call(
                 next: 0,
                 refused: false,
             }),
-            DispatchWorkspace::Warmup { byte_limit } => ScratchBacking::Warmup(DispatchWarmup {
-                allocator: stream.allocator.clone(),
-                loans: Vec::new(),
-                limit: byte_limit,
-                remaining: byte_limit,
-                refusal: None,
-            }),
+            DispatchWorkspace::Budgeted { loans, byte_limit } => ScratchBacking::Dynamic(
+                DynamicScratch::new(stream.allocator.clone(), std::mem::take(loans), byte_limit),
+            ),
         },
     };
     let mut context = HostKernelContext::device(inputs, outputs, Some(scratch));
@@ -1276,7 +1302,7 @@ impl PreparedDeviceDispatch {
     }
 }
 
-impl PreparedDeviceWarmup {
+impl PreparedBudgetedDispatch {
     pub(in crate::abi) fn new(dispatch: PreparedDeviceDispatch) -> Self {
         Self(dispatch)
     }
