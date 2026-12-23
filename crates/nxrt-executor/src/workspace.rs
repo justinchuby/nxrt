@@ -32,6 +32,42 @@ impl WorkspaceBounds {
         bounds
     }
 
+    pub(crate) fn serial_peak(self, other: Self) -> Self {
+        Self::from_requirements([self.persistent, self.step, other.persistent, other.step])
+    }
+
+    /// Independent lanes hold memory concurrently. Report their total, while
+    /// retaining the strongest alignment requested by any one lane.
+    pub(crate) fn checked_sum(self, other: Self) -> RuntimeResult<Self> {
+        fn add(
+            a: WorkspaceRequirement,
+            b: WorkspaceRequirement,
+        ) -> RuntimeResult<WorkspaceRequirement> {
+            let sum = |x: u64, y: u64| {
+                x.checked_add(y).ok_or_else(|| {
+                    RuntimeError::Internal(format!(
+                        "combined {:?} workspace bounds exceed u64. Reduce region sizes",
+                        a.lifetime
+                    ))
+                })
+            };
+            let capacity = nxrt_ep_api::CapacityRange::new(
+                sum(a.capacity.minimum(), b.capacity.minimum())?,
+                sum(a.capacity.preferred(), b.capacity.preferred())?,
+            )
+            .expect("sum preserves ordered bounds");
+            Ok(WorkspaceRequirement {
+                capacity,
+                alignment: a.alignment.max(b.alignment),
+                ..a
+            })
+        }
+        Ok(Self {
+            persistent: add(self.persistent, other.persistent)?,
+            step: add(self.step, other.step)?,
+        })
+    }
+
     pub fn persistent(self) -> WorkspaceRequirement {
         self.persistent
     }
@@ -75,14 +111,7 @@ impl WorkspacePreparationReport {
     /// Combine preparation passes (for example prefill and decode) without
     /// treating one completed pass as proof that another deferred pass finished.
     pub fn merge(self, other: Self) -> Self {
-        let left = self.known();
-        let right = other.known();
-        let known = WorkspaceBounds::from_requirements([
-            left.persistent,
-            left.step,
-            right.persistent,
-            right.step,
-        ]);
+        let known = self.known().serial_peak(other.known());
         let deferred =
             matches!(self, Self::Deferred { .. }) || matches!(other, Self::Deferred { .. });
         let mut pending = Vec::new();
@@ -145,6 +174,23 @@ mod tests {
             WorkspaceBounds::NONE
         );
     }
+    #[test]
+    fn independent_peaks_add_both_capacity_bounds_and_report_overflow() {
+        let bounds = |minimum, preferred, alignment| {
+            WorkspaceBounds::from_requirements([WorkspaceRequirement {
+                capacity: nxrt_ep_api::CapacityRange::new(minimum, preferred).unwrap(),
+                alignment,
+                ..WorkspaceRequirement::NONE
+            }])
+        };
+        let a = bounds(32, 48, 64);
+        let b = bounds(16, 96, 16);
+        assert_eq!(a.checked_sum(b).unwrap(), bounds(48, 144, 64));
+        assert_eq!(a.serial_peak(b), bounds(32, 96, 64));
+        assert!(a.checked_sum(bounds(0, u64::MAX, 8)).is_err());
+        assert!(a.checked_sum(bounds(u64::MAX, u64::MAX, 8)).is_err());
+    }
+
     #[test]
     fn serial_peaks_preserve_minimum_and_preferred_independently() {
         let range = |minimum, preferred| WorkspaceRequirement {

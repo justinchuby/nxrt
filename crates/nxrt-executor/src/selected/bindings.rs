@@ -780,10 +780,20 @@ impl Executor {
         self.resolve_awaiting_validation()?;
         let external = self.prepare_external_bindings_mode(bindings, true)?;
         let symbols = self.bind_symbols(inputs, &external)?;
+        let request = self.workspace_reservation(&symbols, &external)?;
+        self.reserve_prepared_workspaces(request.bounds.persistent(), request.bounds.step())?;
+        self.finish_workspace_reservation(&external, request)
+    }
+
+    pub(super) fn workspace_reservation(
+        &mut self,
+        symbols: &HashMap<SymbolId, usize>,
+        external: &ExternalBindings<'_>,
+    ) -> Result<WorkspaceReservation> {
         let workspace_context = self.ep.workspace_preparation_context().read();
         let candidate = self.workspace_collection_candidate(
-            &symbols,
-            &external,
+            symbols,
+            external,
             workspace_context,
             WorkspaceCollectionPolicy::ReservationBounds,
         )?;
@@ -798,14 +808,24 @@ impl Executor {
                     .collected;
                 (collected.persistent, collected.step)
             });
-        // Metadata hits never prove physical ownership. Reserve on every call;
-        // a failed reservation keeps the previous memo rather than publishing
-        // a new candidate or manufacturing a complete preparation report.
-        self.reserve_prepared_workspaces(persistent, step)?;
+        Ok(WorkspaceReservation {
+            bounds: WorkspaceBounds::from_requirements([persistent, step]),
+            context: workspace_context,
+            candidate,
+        })
+    }
+
+    // Metadata hits never prove physical ownership. Publish only after
+    // admission of the physical lane, including on a metadata hit.
+    pub(super) fn finish_workspace_reservation(
+        &mut self,
+        external: &ExternalBindings<'_>,
+        request: WorkspaceReservation,
+    ) -> Result<WorkspacePreparationReport> {
         self.persistent_workspace_upgrades.reset();
         self.step_workspace_upgrades.reset();
-        if let Some(candidate) = candidate {
-            self.publish_workspace_candidate(&external, workspace_context, candidate)?;
+        if let Some(candidate) = request.candidate {
+            self.publish_workspace_candidate(external, request.context, candidate)?;
         }
         Ok(self
             .workspace_collection_memo
@@ -1322,7 +1342,7 @@ impl Executor {
         })
     }
 
-    fn reserve_prepared_workspaces(
+    pub(super) fn reserve_prepared_workspaces(
         &mut self,
         peak_persistent: WorkspaceRequirement,
         peak_step: WorkspaceRequirement,
@@ -1879,7 +1899,7 @@ impl Executor {
     }
 
     /// Bind the current region's external ports for this invocation only.
-    pub fn run_region(
+    pub(super) fn run_region(
         &mut self,
         inputs: &[(&str, RegionFeed<'_>)],
         loans: &[(&str, crate::HostTensorRef<'_>)],

@@ -1729,6 +1729,14 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
         persistent.write_bytes(0, distinct.as_bytes()).unwrap();
         let address = persistent.device_ptr();
         let mut lane = session.execution_lane();
+        lane.prepare_with_device_bindings(
+            &[("raw", &raw), ("start", &start)],
+            std::slice::from_mut(&mut persistent),
+        )
+        .unwrap()
+        .require_complete()
+        .unwrap();
+        assert_eq!(persistent.read_bytes().unwrap(), distinct.as_bytes());
         for offset in [rows, 9 - rows, 2 * rows] {
             let start = Tensor::from_i64(&[1], &[offset as i64]).unwrap();
             let inputs = [

@@ -294,6 +294,18 @@ impl SessionPlan {
         self.run_inputs(RegionInputs::ScopedHost(inputs), None)
     }
 
+    pub(crate) fn prepare_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<crate::WorkspacePreparationReport> {
+        match &mut self.routes {
+            Some(routes) => routes.prepare_workspaces(&mut self.native, inputs, bindings, lane),
+            None => Ok(self.native[0].prepare_with_device_bindings(inputs, bindings)?),
+        }
+    }
+
     pub(crate) fn run_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
