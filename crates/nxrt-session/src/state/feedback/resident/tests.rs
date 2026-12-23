@@ -141,14 +141,17 @@ fn resident_ticket_fences_before_commit_and_recycles_only_unpinned_history() {
     ));
     assert!(plan.stream().allocate(4).is_err());
     let step = pending.finish().unwrap();
-    assert_eq!(step.outputs().len(), 1);
-    assert_eq!(
-        plan.stream().readback(&step.outputs()[0]).unwrap(),
-        7f32.to_ne_bytes()
-    );
     assert_eq!(step.scratch[0].byte_len(), 64);
     check(&head.pin().unwrap(), 7.);
-    let committed = step.publish().unwrap();
+    let committed = step
+        .publish_with_decision(|candidate| {
+            assert_eq!(candidate.output_count(), 1);
+            candidate.with_readback(0, 4, |bytes| assert_eq!(bytes, 7f32.to_ne_bytes()))?;
+            assert_eq!(head.version().unwrap(), *old.version());
+            Ok(StateDecision::Publish)
+        })
+        .unwrap()
+        .unwrap();
     check(&committed.state, 8.);
     assert_eq!(committed.scratch[0].byte_len(), 64);
     assert_eq!(
@@ -465,6 +468,7 @@ fn bind_pair(
 
 mod growth;
 mod handoff;
+mod publication;
 
 fn paired_feedback(plugin: StrictDevicePluginSpec) {
     let (plan, head) = paired_plan(plugin, false);
@@ -483,8 +487,9 @@ fn paired_feedback(plugin: StrictDevicePluginSpec) {
             .unwrap();
         let step = pending.finish().unwrap();
         assert_eq!(original.version(), &head.version().unwrap());
-        assert!(step.outputs().is_empty());
-        scratch = step.publish().unwrap().scratch;
+        let published = step.publish().unwrap();
+        assert!(published.outputs.is_empty());
+        scratch = published.scratch;
         v += x;
         x += v;
         outputs.extend(

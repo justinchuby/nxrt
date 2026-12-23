@@ -6,9 +6,10 @@
 mod feedback;
 pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
 pub use feedback::resident::{
-    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentFeedbackCycle,
-    ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost, ResidentGrowthLimits,
-    ResidentHandoff, ResidentReplica, ResidentState, ResidentTransfer, StagedResidentGrowth,
+    PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentCandidate,
+    ResidentFeedbackCycle, ResidentFeedbackSession, ResidentGrowth, ResidentGrowthCost,
+    ResidentGrowthLimits, ResidentHandoff, ResidentReplica, ResidentState, ResidentTransfer,
+    StagedResidentGrowth,
 };
 pub use feedback::{
     FeedbackSession, GraphStateBinding, PublishedStep, StagedFeedback, StateDecision, StateExtent,
