@@ -358,7 +358,10 @@ region. Every run still checks actual requests against the per-region limit
 and the shared allocator governs physical backing. Ordinary calls without
 a retained lane release these loans at completion. Failed submissions never
 return loans to the lane. An unproven fence quarantines the submitted owners.
-The ordered and captured paths still require their own certificates.
+A single budgeted dispatch can run independent Host work between successful
+Compute and Flush. The runtime retains the submission and its scratch through
+the fence even when the callback unwinds. This grants no right to submit a
+second Device call. Ordered sequences and capture require their own certificates.
 
 A retained lane can also reclaim eager Device inputs and outputs after
 the final consumer or output readback. Only exclusive, fenced allocations

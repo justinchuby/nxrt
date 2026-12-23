@@ -418,10 +418,12 @@ the copy path. Caller inputs and initializers retain their original owners.
   before enqueue. Certified single calls follow the same path. Other calls
   retain per-call scratch budgets and fences. The `session.device_sequence`
   trace records the number of certified calls in `calls`. Ordinary `run` stays eager.
-- After a successful ordered submission or steady fixed-sequence replay,
-  the calling thread runs the next consecutive CPU regions whose inputs
-  are external or already local. The plan stops at the first import,
-  transfer, caller-bound writer or new Device submission. A failed Device
+- After a successful stream submission (including a single call with
+  dynamic scratch) or steady fixed-sequence replay, the calling thread
+  runs consecutive compiled CPU regions with a complete, empty semantic
+  state inventory and external or already local inputs. Unknown or mutable
+  state waits for completion, as do imports, transfers, caller-bound writers
+  and subsequent Device submissions. A failed Device
   fence therefore cannot expose writes by a later bound region. The plan
   never moves a later region ahead of a blocked one. The `session.independent_cpu_regions` span records the
   planned count in `regions`. A CPU error still drains the stream. A partial
