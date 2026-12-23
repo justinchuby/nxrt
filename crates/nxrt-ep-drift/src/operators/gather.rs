@@ -15,6 +15,22 @@ pub(super) struct GatherShape {
 }
 
 impl GatherShape {
+    // A single index selects one dense interval only when there is no
+    // repetition across outer dimensions. The index is normalized first.
+    fn row_offset(&self, normalized: &[i32], dtype: DataType) -> Option<usize> {
+        let &[row] = normalized else { return None };
+        if self.outer != 1
+            || self.indices != 1
+            || self.columns == 0
+            || !(0..self.rows).contains(&row)
+        {
+            return None;
+        }
+        (row as usize)
+            .checked_mul(self.columns as usize)?
+            .checked_mul(dtype.byte_size())
+    }
+
     pub(crate) fn axis(node: &Node, opset: u64, rank: usize) -> Option<usize> {
         if node.op_type != "Gather"
             || !node.is_default_domain()
@@ -563,7 +579,43 @@ pub(super) struct GatherKernel {
     pub(super) host_lookup: bool,
 }
 
+impl GatherKernel {
+    fn matches_inputs(&self, inputs: &[TensorView<'_>]) -> bool {
+        let [table, indices] = inputs else {
+            return false;
+        };
+        self.shape.supports(&[table.dtype, indices.dtype])
+            && inputs.len() == self.input_shapes.len()
+            && inputs.iter().zip(&self.input_shapes).all(|(input, shape)| {
+                input.shape == shape
+                    && input.device.is_host_accessible()
+                    && input.is_contiguous()
+                    && !input.is_absent()
+            })
+    }
+}
+
 impl Kernel for GatherKernel {
+    fn forwarded_input(
+        &self,
+        inputs: &[TensorView<'_>],
+        output_shape: &[usize],
+    ) -> Option<(usize, usize)> {
+        let [table, indices] = inputs else {
+            return None;
+        };
+        if self.shape.indices != 1
+            || self.shape.outer != 1
+            || output_shape != self.shape.output
+            || !self.matches_inputs(inputs)
+            || inputs.iter().any(|input| input.validate().is_err())
+        {
+            return None;
+        }
+        let normalized = normalize_indices(indices, self.shape.rows).ok()?;
+        Some((0, self.shape.row_offset(&normalized, table.dtype)?))
+    }
+
     fn set_constant_inputs(&mut self, constants: &[bool]) {
         self.immutable_table = constants.first() == Some(&true);
     }
@@ -574,13 +626,7 @@ impl Kernel for GatherKernel {
                 "ML Drift Gather requires two inputs and one output".into(),
             ));
         };
-        if !self.shape.supports(&[table.dtype, indices.dtype])
-            || inputs.iter().zip(&self.input_shapes).any(|(input, shape)| {
-                input.shape != shape
-                    || !input.device.device_type.is_host_accessible()
-                    || !input.is_contiguous()
-                    || input.is_absent()
-            })
+        if !self.matches_inputs(inputs)
             || output.dtype != table.dtype
             || output.shape != self.shape.output
             || !output.device.device_type.is_host_accessible()
@@ -604,6 +650,18 @@ impl Kernel for GatherKernel {
             normalize_indices(indices, self.shape.rows)?
         };
         if self.shape.output.contains(&0) {
+            return Ok(());
+        }
+        if let Some(start) = self.shape.row_offset(&normalized, table.dtype) {
+            // SAFETY: validated dense host views, a checked row index, and
+            // the exact output shape bound this range. Allow overlapping views.
+            unsafe {
+                std::ptr::copy(
+                    table.data_ptr::<u8>().add(start),
+                    output.data_ptr_mut::<u8>(),
+                    output.byte_size(),
+                );
+            }
             return Ok(());
         }
         let geometry = self.shape.geometry(table.dtype).ok_or_else(|| {
@@ -696,5 +754,57 @@ impl Kernel for GatherKernel {
         } else {
             execute(source, dest)
         }
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use nxrt_ep_api::DevicePtr;
+
+    #[test]
+    fn one_index_selects_a_dense_row_only_without_outer_repeats() {
+        let mut shape = GatherShape {
+            outer: 1,
+            rows: 5,
+            columns: 7,
+            indices: 1,
+            output: vec![1, 7],
+            embedding: false,
+        };
+        for (index, row) in [(-5_i64, 0), (-1, 4), (2, 2)] {
+            let view = TensorView::new(
+                DevicePtr((&raw const index).cast()),
+                DataType::Int64,
+                &[],
+                &[],
+                DeviceId::cpu(),
+            );
+            let normalized = normalize_indices(&view, shape.rows).unwrap();
+            for dtype in [
+                DataType::Uint8,
+                DataType::BFloat16,
+                DataType::Float32,
+                DataType::Int64,
+            ] {
+                assert_eq!(
+                    shape.row_offset(&normalized, dtype),
+                    Some(row * 7 * dtype.byte_size())
+                );
+            }
+        }
+        for index in [-6_i32, 5] {
+            let view = TensorView::new(
+                DevicePtr((&raw const index).cast()),
+                DataType::Int32,
+                &[1],
+                &[1],
+                DeviceId::cpu(),
+            );
+            assert!(normalize_indices(&view, shape.rows).is_err());
+        }
+        assert_eq!(shape.row_offset(&[0, 1], DataType::Float32), None);
+        shape.outer = 2;
+        assert_eq!(shape.row_offset(&[1], DataType::Float32), None);
     }
 }
