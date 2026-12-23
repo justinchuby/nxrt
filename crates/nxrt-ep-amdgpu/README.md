@@ -9,7 +9,10 @@ The provider explicitly targets MIGraphX on Linux. It does not import the
 upstream umbrella provider's model-name routing or DirectML default for gfx9.
 Like the upstream MIGraphX path, it disables automatic host transfers, binds
 device inputs and the caller's device output, and executes on an explicit
-HIP stream. Calls currently synchronize before returning.
+HIP stream. Ordinary calls synchronize before returning. Direct pointwise
+kernels with resident bindings can defer that wait to a fenced Native
+submission on the same stream. A certified sequence can pass one call's
+output to the next without an intermediate host wait.
 
 The admitted surface includes contiguous, concrete, rank-2 FP32 ONNX opset-29
 `MatMul`, verified portable `pkg.gguf::MulMat` with Q8_0, Q5_0, Q4_K or

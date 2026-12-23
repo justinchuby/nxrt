@@ -1484,6 +1484,27 @@ pub fn check_arity(
     Ok(())
 }
 
+/// A direct, workspace-free Device call that can follow a queued producer.
+/// Ordered execution alone does not certify graph capture.
+pub trait OrderedDeviceKernel {
+    /// All device work, including reads of forwarded operands, must be
+    /// ordered on this exact stream. Private backing must survive errors.
+    fn orders_on(&self, native_stream: std::num::NonZeroUsize) -> bool;
+
+    /// Submit without waiting. Copy launch metadata before returning and
+    /// never retain the borrowed host views. An error may follow submission.
+    ///
+    /// # Safety
+    /// The caller must certify the active stream with `orders_on` and keep
+    /// this kernel and every device allocation alive and free of conflicting
+    /// accesses until completion, including on error, or quarantine them.
+    unsafe fn enqueue(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()>;
+}
+
 /// A kernel ready to execute a specific op with specific shapes.
 pub trait Kernel: Send + KernelType {
     /// Optional synchronous, workspace-free composition of a single output
@@ -1813,12 +1834,9 @@ pub trait Kernel: Send + KernelType {
         true
     }
 
-    /// Certify that prebound Device execution can be queued on this exact
-    /// native stream with no intervening fence. Reads of forwarded operands
-    /// must follow their queued producers, and private backing must outlive
-    /// all uses, including on an error path. This is not capture admission.
-    fn orders_device_dispatch_on(&self, _native_stream: std::num::NonZeroUsize) -> bool {
-        false
+    /// Opt in to ordered dispatch for direct, resident Device bindings.
+    fn ordered_device_dispatch(&self) -> Option<&dyn OrderedDeviceKernel> {
+        None
     }
 
     /// Certify capture of the warmed, prebound Device call. All address-bearing

@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use crate::AmdGpuExecutionProvider;
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_api::abi::extensions::{
-    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1, CAP_PROBE_DEVICE_MEMORY_V1,
+    CAP_CREATE_CONFIGURED_FACTORY_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1,
+    CAP_ORDERED_DEVICE_COMPUTE_V1, CAP_PROBE_DEVICE_MEMORY_V1,
     CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1, CAP_RETAIN_MODEL_FUNCTION_V1, DeviceMemoryInfo,
     NxrtEpExtensionsV1, respond_extensions_v1, write_c_error,
 };
@@ -352,6 +353,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             NxrtEpExtensionsV1 {
                 capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1
                     | CAP_INDEPENDENT_COMPUTE_INFOS_V1
+                    | CAP_ORDERED_DEVICE_COMPUTE_V1
                     | CAP_PROBE_DEVICE_MEMORY_V1
                     | CAP_RETAIN_MODEL_FUNCTION_V1
                     | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
@@ -359,6 +361,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
                 retain_model_function: Some(retain_model_function),
                 retain_configured_model_function: Some(retain_configured_model_function),
                 independent_compute_infos: Some(independent_compute_infos),
+                ordered_device_compute: Some(nxrt_ep_plugin::compute::ordered_device_compute),
                 probe_device_memory: Some(probe_device_memory),
                 ..NxrtEpExtensionsV1::default()
             },

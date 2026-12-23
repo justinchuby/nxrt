@@ -808,7 +808,7 @@ pub(crate) struct HipKernel {
 }
 
 // SAFETY: A loaded module and its function are immutable until the final owner
-// drops. Each invocation pins the module, selects its device, and synchronizes.
+// drops. The invocation or its enclosing submission pins the module through completion.
 unsafe impl Send for HipKernel {}
 // SAFETY: HIP permits concurrent host enqueues through a live loaded function.
 unsafe impl Sync for HipKernel {}
@@ -1027,6 +1027,37 @@ impl HipKernel {
         args: &mut [Handle],
     ) -> Result<()> {
         let _guard = self.device.select()?;
+        // SAFETY: The caller supplies the ABI and storage, and this scope
+        // always fences the selected stream, even on a failed launch.
+        let launch = unsafe { self.enqueue_selected(blocks, threads, shared, args) };
+        let completion = self.device.synchronize_selected();
+        launch.and(completion)
+    }
+
+    pub(crate) fn stream(&self) -> Handle {
+        self.device.stream()
+    }
+
+    /// Same requirements as `launch`. The enclosing submission must retain
+    /// this module and all device buffers and fence even on error.
+    pub(crate) unsafe fn enqueue(
+        &self,
+        blocks: u32,
+        threads: u32,
+        args: &mut [Handle],
+    ) -> Result<()> {
+        let _guard = self.device.select()?;
+        // SAFETY: The owning device is selected and the caller owns the fence.
+        unsafe { self.enqueue_selected(blocks, threads, 0, args) }
+    }
+
+    unsafe fn enqueue_selected(
+        &self,
+        blocks: u32,
+        threads: u32,
+        shared: u32,
+        args: &mut [Handle],
+    ) -> Result<()> {
         let status = unsafe {
             (self.device.api.module_launch_kernel)(
                 self.function.as_ptr(),
@@ -1042,12 +1073,9 @@ impl HipKernel {
                 ptr::null_mut(),
             )
         };
-        let launch = self
-            .device
+        self.device
             .api
-            .check(status, "hipModuleLaunchKernel", self.device.ordinal);
-        let completion = self.device.synchronize_selected();
-        launch.and(completion)
+            .check(status, "hipModuleLaunchKernel", self.device.ordinal)
     }
 }
 
