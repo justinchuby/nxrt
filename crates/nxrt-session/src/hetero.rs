@@ -778,6 +778,27 @@ impl SessionExecutionLane<'_> {
             .run_inputs(RegionInputs::Tensors(inputs), Some(&mut self.device))
     }
 
+    /// Use the session's external binding contract with this lane's Device
+    /// stream, workspace and captures. Caller bindings last for this run only.
+    ///
+    /// # Safety
+    /// The caller must satisfy the ownership, completion and alias guarantees
+    /// of [`crate::InferenceSession::run_with_external_tensor_bindings`].
+    pub unsafe fn run_with_external_tensor_bindings(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        external: &mut [crate::ExternalTensorBinding<'_>],
+    ) -> Result<(
+        crate::DeviceBindingOutputs,
+        Vec<crate::DeviceBindingTransferStats>,
+    )> {
+        // SAFETY: the same checked invocation borrows all caller bindings.
+        unsafe {
+            self.plan
+                .run_external(inputs, external, Some(&mut self.device))
+        }
+    }
+
     /// Borrow Host bytes for this invocation only.
     pub fn run_host_inputs(
         &mut self,
@@ -2922,6 +2943,7 @@ struct DeviceCall {
 struct DeviceRun<'a, 'input> {
     inputs: RegionInputs<'input>,
     residents: &'a mut RegionValues,
+    bound: Option<&'a HostBindings>,
     cpu: Result<usize>,
 }
 
@@ -2930,7 +2952,14 @@ impl DeviceRun<'_, '_> {
         let PartitionRunner::Device(last) = &executor.partitions[next - 1].runner else {
             unreachable!("last submitted Device call");
         };
-        let count = last.independent_cpu;
+        // Caller writes are externally visible. Stop at the first such
+        // writer until the pending Device submission has succeeded.
+        let mut count = last.independent_cpu;
+        if let Some(bound) = self.bound {
+            count = (next..next + count)
+                .take_while(|index| !bound.regions.contains_key(index))
+                .count();
+        }
         if count == 0 {
             return;
         }
@@ -4580,21 +4609,7 @@ impl HeterogeneousExecutor {
         }
         self.inputs.bind(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
-        let target = Publication::Tensors(&mut outputs);
-        match lane {
-            Some(lane) => {
-                if self.first_device.is_some() {
-                    lane.workspace.get_or_insert_default();
-                }
-                if let Err(error) = self.execute_bound_plan(inputs, lane, target, None) {
-                    // Submitted, unfenced loans belong to runtime quarantine.
-                    // Only previously completed loans can still be here.
-                    lane.workspace = None;
-                    return Err(error);
-                }
-            }
-            None => self.execute_bound_plan(inputs, &mut DeviceLane::default(), target, None)?,
-        }
+        self.dispatch(inputs, lane, Publication::Tensors(&mut outputs))?;
         Ok(outputs)
     }
 
@@ -4605,13 +4620,29 @@ impl HeterogeneousExecutor {
         let inputs = RegionInputs::Tensors(inputs);
         self.inputs.bind(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
-        self.execute_bound_plan(
-            inputs,
-            &mut DeviceLane::default(),
-            Publication::Values(&mut outputs),
-            None,
-        )?;
+        self.dispatch(inputs, None, Publication::Values(&mut outputs))?;
         Ok(outputs)
+    }
+
+    fn dispatch(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        lane: Option<&mut DeviceLane>,
+        target: Publication<'_>,
+    ) -> Result<()> {
+        let Some(lane) = lane else {
+            return self.execute_bound_plan(inputs, &mut DeviceLane::default(), target, None);
+        };
+        if self.first_device.is_some() {
+            lane.workspace.get_or_insert_default();
+        }
+        let result = self.execute_bound_plan(inputs, lane, target, None);
+        if result.is_err() {
+            // Submitted, unfenced loans belong to runtime quarantine.
+            // Only previously completed loans can still be here.
+            lane.workspace = None;
+        }
+        result
     }
 
     fn retire_regions(
@@ -4679,6 +4710,10 @@ impl HeterogeneousExecutor {
                     let mut run = DeviceRun {
                         inputs,
                         residents: &mut residents,
+                        bound: match &publication {
+                            Publication::Bound(bindings, _) => Some(bindings),
+                            _ => None,
+                        },
                         cpu: Ok(0),
                     };
                     let device = self.run_device_regions(start, &mut run, lane);

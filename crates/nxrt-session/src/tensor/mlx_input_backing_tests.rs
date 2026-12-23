@@ -1589,6 +1589,7 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
         let mut expected = original.clone();
         let mut state = Tensor::from_f32(&shape, &original).unwrap();
         let address = state.as_bytes().as_ptr();
+        let mut lane = session.execution_lane();
         let mut run = |state: &mut Tensor, offset: i64, byte: u8| -> crate::Result<()> {
             let raw = Tensor::from_raw(
                 DataType::Float8E4M3FN,
@@ -1602,7 +1603,7 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
             // SAFETY: this synchronous TensorScatter evaluates the input before
             // publication. The entire exclusive allocation may be replaced.
             let (outputs, stats) = unsafe {
-                session.run_with_external_tensor_bindings(
+                lane.run_with_external_tensor_bindings(
                     crate::RegionInputs::ScopedHost(&[
                         ("raw", raw.borrow_host().unwrap()),
                         ("start", start.borrow_host().unwrap()),
