@@ -39,8 +39,8 @@ Inputs, outputs, model weights and full process RSS are separate.
 
 The [schedule probe](../../../crates/nxrt-session/tests/softmax_workspace/probe.rs)
 uses the same threaded matrix. Hold the host benchmark lock across all
-four rounds. On macOS use the Darwin flock in
-[stream_probe.py](stream_probe.py). With ORT unavailable run
+four rounds. On macOS use the wrapper below. For a single process under
+an existing lock with ORT unavailable run
 
 ```sh
 cargo test --release --locked -p nxrt-session --test softmax_workspace \
@@ -55,3 +55,53 @@ scheduling. Session construction and post-step allocation checks are outside
 the timer. Verify the same allocation IDs across all steps. The ordinary
 test runs three pairs per mode and checks both active loans before release.
 No latency threshold or speedup is implied by the memory results.
+
+### Measured cost of waiting
+
+On Apple M5 Ultra (30 logical CPUs, macOS 27.2.1), sharing the pool
+saved 48 KiB only when B could wait for A. Overlap used the same 144 KiB
+with either pool configuration. B started earlier with overlap in every
+paired round. The warm pair p50 fell in 11 of 12 shared-pool comparisons
+and 12 of 12 separate-pool comparisons. The test enforces overlapping
+reservations. The OS decides how much computation runs concurrently.
+
+[Raw measurements](scratch.csv) come from three release processes with
+four rotated rounds each. Each column reports the median of 12 round
+summaries per mode in microseconds. The range covers the smallest and
+largest round p50. Each warm distribution contains 100 pairs.
+
+|Pools|Schedule|Scratch KiB|First pair|Warm p50 (range)|Warm p95|B start p50|
+|---|---|---:|---:|---:|---:|---:|
+|Separate|Serial|144|299.1|192.8 (169.0–328.6)|251.5|105.9|
+|Separate|Overlap|144|210.2|130.4 (121.8–217.0)|196.1|44.7|
+|Shared|Serial|96|311.3|226.0 (170.2–307.7)|285.1|140.5|
+|Shared|Overlap|144|205.9|186.4 (121.2–232.9)|242.2|43.6|
+
+The warm p50 ranges overlap. Use this as evidence for budgeting the
+live workspaces separately from the scheduling decision. These small
+graphs give no universal latency threshold for selecting a schedule.
+
+Measured at `829bbee61` with Rust 1.100.1 and ORT unavailable. The
+executable SHA-256 was
+`96fa58df386adeca014654f9e9641d7861338230c58974f4d314dda384589683`.
+The wrapper held `/tmp/onnx-genai-hostlock-darwin.flock` throughout.
+All four samples of one-minute load and cumulative pageouts read 5.55
+and 1,280 respectively. Uncoordinated host activity remains possible.
+
+### Reproduce the macOS comparison
+
+Build first. Pass the exact executable Cargo reports for this invocation
+to [scratch_probe.py](scratch_probe.py). The script holds the shared
+Darwin lock across three fresh processes and checks the selected test,
+mode order, byte counts and executable digest. It writes the per-round
+measurements to stdout and the machine load and pageout counters to stderr.
+
+```sh
+TEST_EXECUTABLE=$(NXRT_ORT_LIB=/nonexistent/nxrt-no-ort cargo test --release --locked \
+  -p nxrt-session --test softmax_workspace --no-run --message-format=json | python3 -c '
+import json, sys
+binary, = (r["executable"] for r in map(json.loads, sys.stdin)
+           if r.get("executable") and r["target"]["name"] == "softmax_workspace")
+print(binary)')
+python3 docs/validation/state-kv/scratch_probe.py "$TEST_EXECUTABLE" > scratch.csv
+```
