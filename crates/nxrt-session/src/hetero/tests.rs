@@ -3539,6 +3539,180 @@ fn host_cover_search_prices_linked_cpu_completion_against_its_whole_offer() {
 }
 
 #[test]
+fn whole_host_search_skips_mixed_prefixes_before_spending_trials() {
+    let graph = build_chain(&["Relu", "Abs"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let tail = SourceRegionClaim::from_membership(&view, &nodes[1..], |node| node == nodes[1]);
+    let mut first = AcceleratorEp::new(vec!["Relu"]);
+    first.host_model_paths = Some(ModelPathLog::default());
+    let mut second = AcceleratorEp::new(vec!["Abs"]);
+    second.host_model_paths = Some(ModelPathLog::default());
+    second.host_offers = Some(vec![tail; 70]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), Arc::new(first)),
+            EpCandidate::from_provider(EpId(1), Arc::new(second)),
+            EpCandidate::from_provider(EpId(2), linked_compile_only_cpu(&weights, limits)),
+        ],
+        &limits,
+    )
+    .unwrap();
+    let selected = snapshot
+        .search_with_policy(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            false,
+            |cover| {
+                assert_eq!(cover.partitions.len(), 1);
+                assert_eq!(cover.partitions[0].ep, EpId(2));
+                Ok(true)
+            },
+        )
+        .unwrap();
+    assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+}
+
+#[test]
+fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadata() {
+    let graph = primitive_add_relu_graph();
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let mut add = AcceleratorEp::new(vec!["Add"]);
+    add.device = DeviceId::cpu();
+    add.host_model_paths = Some(ModelPathLog::default());
+    add.return_host_artifact = true;
+    let add = Arc::new(add);
+    let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+    assert!(
+        cpu.host_region_compiler().is_none(),
+        "test provider starts without a compiler"
+    );
+    let order = crate::ExecutionProviderOrder::new(add.clone()).then(cpu);
+    let prepared = crate::PreparedSessionModel {
+        graph,
+        weights,
+        model_dir: PathBuf::from("."),
+        model_path: None,
+        metadata: nxrt_loader::ModelMetadata {
+            producer_name: "compiled host builder fixture".into(),
+            ..Default::default()
+        },
+    };
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(5)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let builder = || {
+        crate::InferenceSession::builder()
+            .prepared_model(prepared.clone())
+            .execution_providers(order.clone())
+            .compiled_host_placement(|_| Ok(true))
+            .placement_cost_model(model.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0))
+                    .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1)),
+            )
+    };
+    let Err(error) = builder().build() else {
+        panic!("modeled Host work must reject optional rewrites");
+    };
+    assert!(error.to_string().contains("optimization=none"), "{error}");
+    assert!(
+        add.host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let Err(error) = builder()
+            .compiled_host_placement(|cover| {
+                assert_eq!(cover.partitions.len(), 2);
+                Ok(false)
+            })
+            .option("optimization", "none")
+            .build()
+        else {
+            panic!("a resource decline must prevent compilation");
+        };
+        assert!(error.to_string().contains("resource-admitted"), "{error}");
+        assert!(add.compiled_host_claims.lock().unwrap().is_empty());
+    }
+
+    let result = builder().option("optimization", "none").build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let Err(error) = result else {
+            panic!("disabled mixed placement must not split");
+        };
+        assert!(error.to_string().contains("NXRT_HETERO=0"), "{error}");
+        assert!(add.compiled_host_claims.lock().unwrap().is_empty());
+        return;
+    }
+    let mut session = result.unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement[&nodes[0]], EpId(0));
+    assert_eq!(plan.node_placement[&nodes[1]], EpId(1));
+    assert!(session.placement_plan().is_none());
+    assert_eq!(
+        session.model_metadata().producer_name,
+        "compiled host builder fixture"
+    );
+    let cost = session.lowered_cover_cost().unwrap();
+    assert_eq!(cost.regions.len(), 2);
+    assert_eq!(
+        cost.transfers,
+        [Some(PlacementCost::estimate(Duration::from_micros(21), 16))]
+    );
+    let x = Tensor::from_f32(&[4], &[2., 2., -15., 25.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [3., 0., 0., 5.]
+    );
+    assert_eq!(add.compiled_host_claims.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn host_offer_discovery_rejects_a_fork_that_weakens_provider_policy() {
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device = DeviceId::cpu();
+    provider.host_compiler_forks = Some(forks.clone());
+    provider.exclusive_host = true;
+    let Err(error) = HostRegionOffers::query(
+        &build_chain(&["Relu"]),
+        weights(),
+        None,
+        vec![EpCandidate::from_provider(EpId(0), Arc::new(provider))],
+        &Default::default(),
+    ) else {
+        panic!("a compiling fork must preserve exclusive graph ownership");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("the fork changed graph exclusivity"),
+        "{error}"
+    );
+    assert_eq!(forks.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
     use nxrt_cost_model::{ExecutionPhase, PhaseKind};
 
@@ -3608,26 +3782,35 @@ fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
         );
     }
 
-    let exclusive = PlacementControl::new().require_exclusive(EpId(2));
-    let no_compiler = crate::session_build::auto_detect_cpu_ep().unwrap();
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut no_compiler = AcceleratorEp::new(vec!["Relu"]);
+    no_compiler.device = DeviceId::cpu();
+    no_compiler.host_compiler_forks = Some(forks.clone());
+    let no_compiler = Arc::new(no_compiler);
     assert!(no_compiler.host_region_compiler().is_none());
-    let snapshot = HostRegionOffers::query_with_control(
-        &graph,
-        weights,
-        None,
-        vec![
-            EpCandidate::from_provider(EpId(0), no_compiler),
-            candidates[2].clone(),
-        ],
-        &limits,
-        exclusive.clone(),
-    )
-    .unwrap();
-    let selected = snapshot
-        .search(PlacementCostModel::new(), exclusive, |_| Ok(true))
+    for control in [
+        PlacementControl::new().exclude_ep(EpId(0)),
+        PlacementControl::new().require_exclusive(EpId(2)),
+    ] {
+        let snapshot = HostRegionOffers::query_with_control(
+            &graph,
+            weights.clone(),
+            None,
+            vec![
+                EpCandidate::from_provider(EpId(0), no_compiler.clone()),
+                candidates[2].clone(),
+            ],
+            &limits,
+            control.clone(),
+        )
         .unwrap();
-    assert_eq!(selected.plan().partitions.len(), 1);
-    assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+        let selected = snapshot
+            .search(PlacementCostModel::new(), control, |_| Ok(true))
+            .unwrap();
+        assert_eq!(selected.plan().partitions.len(), 1);
+        assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+    }
+    assert_eq!(forks.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -9088,6 +9271,98 @@ fn deferred_device_graph() -> (Graph, NodeId) {
     let writer = graph.insert_node(node);
 
     (graph, writer)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() {
+    use nxrt_ep_api::abi::{DeviceDispatchInput, PluginOutputDisposition};
+    use nxrt_memory_api::Tier;
+
+    for profile in ["ordered", "queues"] {
+        let label = format!("queue-edge-{profile}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (provider, ledger, stats) = deferred_region_provider(path, profile);
+        let (graph, _) = deferred_device_graph();
+        let session = crate::InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider)
+            .build()
+            .unwrap();
+        let invocation = session
+            .prepare_resident_invocation(&[PluginOutputDisposition::Resident])
+            .unwrap();
+        let producer = invocation.open_device_stream().unwrap();
+        let consumer = invocation.open_device_stream().unwrap();
+        for (x, cancel) in [(3f32, false), (4., true), (-7., false)] {
+            if cancel && profile != "queues" {
+                continue;
+            }
+            let seed = invocation.upload_input(0, &x.to_ne_bytes(), None).unwrap();
+            let mut calls = [
+                invocation
+                    .prepare_bound_dispatch(
+                        &producer,
+                        &[&seed],
+                        &mut vec![producer.allocate(4).unwrap()],
+                        &mut vec![],
+                        None,
+                    )
+                    .unwrap(),
+                invocation
+                    .prepare_sequence_dispatch(
+                        &consumer,
+                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        &mut vec![consumer.allocate(4).unwrap()],
+                        &mut vec![],
+                        None,
+                    )
+                    .unwrap(),
+            ];
+            let before = stats();
+            if cancel {
+                let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = producer.run_certified_dispatches_during(&mut calls, || {
+                        panic!("independent Host work cancelled");
+                    });
+                }));
+                assert!(unwind.is_err());
+                producer.ensure_idle().unwrap();
+                assert_eq!(stats(), before);
+                assert_eq!(ledger.used(Tier::Device), 4, "only the seed remains");
+                continue;
+            }
+            let results = producer.run_certified_dispatches(&mut calls);
+            assert_eq!(
+                stats(),
+                before,
+                "the edge allocates and copies no tensor payloads"
+            );
+            if profile == "ordered" {
+                let error = results.err().unwrap().to_string();
+                assert!(error.contains("certified queue transition"), "{error}");
+                let result = calls[0].enqueue().unwrap().finish().unwrap();
+                assert_eq!(
+                    producer.readback(&result[0]).unwrap(),
+                    (x + 1.).to_ne_bytes()
+                );
+            } else {
+                let results = results.unwrap();
+                assert_eq!(
+                    consumer.readback(&results[1].outputs[0]).unwrap(),
+                    (x + 2.).to_ne_bytes()
+                );
+                assert_eq!(
+                    producer.readback(&results[0].outputs[0]).unwrap(),
+                    (x + 1.).to_ne_bytes()
+                );
+            }
+        }
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

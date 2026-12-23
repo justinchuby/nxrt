@@ -150,6 +150,7 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
     let mut input_bytes = 0;
     let mut evaluated = 0;
     let mut reused = 0;
+    crate::generation_payload::history::HISTORY_WRITES.set(0);
     for turn in 0..TURNS {
         let delta: Vec<TokenId> = (0..WIDTH).map(|i| ((turn >> i) & 1) as TokenId).collect();
         let prior = history.len() - 1;
@@ -216,7 +217,15 @@ fn trace(dir: &Path, route: Route) -> anyhow::Result<()> {
             TURNS * (WIDTH + 1)
         }
     );
-    eprintln!("{route:?}: input={input_bytes} B, evaluated={evaluated}, reused={reused}");
+    let writes = crate::generation_payload::history::HISTORY_WRITES.get();
+    eprintln!(
+        "{route:?}: input={input_bytes} B, evaluated={evaluated}, reused={reused}, history writes={} B",
+        writes * size_of::<TokenId>()
+    );
+    match route {
+        Route::Delta => assert_eq!(writes, INITIAL + 1 + TURNS * (WIDTH + 1)),
+        Route::Fresh | Route::Full => assert_eq!(writes, all + TURNS),
+    }
     Ok(())
 }
 
@@ -238,5 +247,56 @@ fn a_hundred_tool_results_match_fresh_kv_after_a_32k_prompt() -> anyhow::Result<
     for route in [Route::Fresh, Route::Full, Route::Delta] {
         trace(path, route)?;
     }
+    Ok(())
+}
+
+#[test]
+fn cancelled_tail_retries_in_place_and_a_pinned_fork_splits() -> anyhow::Result<()> {
+    use crate::pipeline::{GenerationBoundary, GenerationCancelled, GenerationControl};
+    let mut engine = tiny_native_cold_engine()?;
+    let id = engine.create_session()?;
+    let append = |x| request(vec![x], SessionPromptMode::Append);
+    engine.generate_in_session(id, request(vec![0, 1, 0], SessionPromptMode::Full))?;
+    engine.generate_in_session(id, append(0))?;
+    let base = engine.native_session_version(id)?;
+    let address = engine.native_sessions[&id].tokens.as_ptr();
+    let control = GenerationControl::new();
+    let stop = control.clone();
+    let control = control.with_checkpoint(move |boundary| {
+        if boundary == GenerationBoundary::BeforeSemanticCommit {
+            assert!(stop.cancel());
+        }
+        Ok(())
+    });
+    let err = engine
+        .generate_in_session_with_control_callbacks(id, append(1), control, None, None)
+        .unwrap_err();
+    assert!(err.is::<GenerationCancelled>(), "{err:#}");
+    assert_eq!(engine.native_session_version(id)?, base);
+    assert_eq!(&*engine.native_sessions[&id].tokens, [0, 1, 0, 1, 0, 1]);
+    engine.generate_native_delta(base, append(0))?;
+    assert_eq!(engine.native_sessions[&id].tokens.as_ptr(), address);
+    assert_eq!(
+        &*engine.native_sessions[&id].tokens,
+        [0, 1, 0, 1, 0, 1, 0, 1]
+    );
+    engine.generate_in_session(id, append(1))?;
+    let saved = engine.checkpoint_native_session(id)?;
+    let plan = engine.prepare_session_fork(id, saved.position())?;
+    let sibling = engine.fork_session(plan)?;
+    engine.generate_native_delta(saved.version(), append(0))?;
+    assert!(
+        !engine.native_sessions[&id]
+            .tokens
+            .shares_backing(&saved.tokens)
+    );
+    assert!(
+        engine.native_sessions[&sibling]
+            .tokens
+            .shares_backing(&saved.tokens)
+    );
+    assert_eq!(&*saved.tokens, [0, 1, 0, 1, 0, 1, 0, 1, 1, 1]);
+    engine.restore_native_session_checkpoint(&saved)?;
+    assert_eq!(engine.native_sessions[&id].tokens, saved.tokens);
     Ok(())
 }

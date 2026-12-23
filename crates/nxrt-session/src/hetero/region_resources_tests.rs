@@ -493,6 +493,59 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
     assert_eq!(calls[2], 2);
     drop(selected);
     assert!(retained.upgrade().is_none());
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let z = graph.create_named_value("z", DataType::Float32, static_shape([2]));
+        let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![z]));
+        graph.set_outputs(vec![z]);
+        let mut foreign = AcceleratorEp::new(vec!["Relu"]);
+        let paths = ModelPathLog::default();
+        foreign.host_model_paths = Some(paths.clone());
+        let order = crate::ExecutionProviderOrder::new(primary.clone())
+            .then(Arc::new(foreign))
+            .then(cpu.clone());
+        let (resources, identity) = envelope(&domain);
+        let builder = || {
+            crate::InferenceSession::builder()
+                .model_graph(graph.clone(), store.clone())
+                .execution_providers(order.clone())
+                .execution_resources(resources.clone())
+                .compiled_host_placement(|_| Ok(true))
+                .option("optimization", "none")
+        };
+        let controls =
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([add].into()), EpId(0));
+        let Err(error) = builder()
+            .placement_control(
+                controls
+                    .clone()
+                    .pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(1)),
+            )
+            .build()
+        else {
+            panic!("a pin to an incompatible domain must not compile");
+        };
+        assert!(error.to_string().contains("EpId(1)"), "{error}");
+        assert!(
+            error.to_string().contains("no governed model domain"),
+            "{error}"
+        );
+        unsafe { counts(calls.as_mut_ptr()) };
+        assert_eq!(calls[2], 2);
+        let mut session = builder().placement_control(controls).build().unwrap();
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.partitions.len(), 2);
+        assert_eq!(plan.partitions[1].ep, EpId(2));
+        assert_eq!(plan.partitions[1].nodes, [relu, neg]);
+        assert!(
+            paths.lock().unwrap().is_empty(),
+            "the incompatible provider must not shape the cover"
+        );
+        assert_eq!(
+            session.run(&[("x", &input), ("bias", &bias)]).unwrap()[0].to_vec_f32(),
+            [-8., 0.]
+        );
+        assert_eq!(unsafe { seen() }, identity);
+    }
     drop(primary);
     drop(plugin);
     drop(cpu);

@@ -259,7 +259,7 @@ pub(crate) enum NativeTurnBaseline {
         /// Only named turns advance the decoder's shared cursor.
         rollback_position: Option<usize>,
     },
-    ExactCpu(crate::native_decode::sequence_state::SequenceState),
+    ExactCpu(crate::native_decode::sequence_state::CpuRollback),
     CudaPrefix {
         length: usize,
         checkpoint: crate::native_decode::RecurrentStateSnapshot,
@@ -335,7 +335,7 @@ impl NativeDecoderTurnParticipant {
             && matches!(state.tokens.len().checked_sub(length), Some(0 | 1))
             && native.request_conditioning_matches_materialized()
             && SequenceState::eligible(native)?
-            && prompt.starts_with(&state.tokens)
+            && state.tokens.is_prefix_of(prompt)
         {
             self.output_authority.ensure_native(native)?;
             let checkpoint = SequenceState::capture(native, state.tokens.clone())?;
@@ -343,7 +343,7 @@ impl NativeDecoderTurnParticipant {
             *prepared = crate::decode_loop::PreparedPrompt::Exact {
                 tokens: prompt.len() - suffix.len(),
             };
-            self.baseline = NativeTurnBaseline::ExactCpu(checkpoint);
+            self.baseline = NativeTurnBaseline::ExactCpu(checkpoint.into_rollback());
         }
         Ok(())
     }

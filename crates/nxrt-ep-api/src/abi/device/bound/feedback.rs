@@ -51,9 +51,8 @@ impl PluginDeviceStream {
         pairs: &[(usize, usize)],
         try_capture: bool,
     ) -> Result<FixedDeviceFeedback> {
-        let (calls, _reservation) =
-            self.admit_dispatches(&mut [dispatch], SequenceAdmission::Fixed)?;
-        let forward = &calls[0];
+        let admitted = self.admit_dispatches(&mut [dispatch], SequenceAdmission::Fixed)?;
+        let forward = &admitted.calls[0];
         let shared = &forward.state.shared;
         let partition = partition(forward);
         if pairs.is_empty() {
@@ -122,7 +121,7 @@ impl PluginDeviceStream {
         );
         Ok(FixedDeviceFeedback {
             directions: [
-                self.fixed_sequence(calls),
+                self.fixed_sequence(admitted.calls),
                 self.fixed_sequence(vec![reverse]),
             ],
             inputs: pairs.iter().map(|&(i, _)| i).collect(),

@@ -1,5 +1,8 @@
-# CI deliberately runs tests on every platform on every PR, main push, nightly
-# schedule, and manual dispatch. Coverage instrumentation runs where it is
+# CI runs the cheap jobs on every PR push and on every commit to main. The
+# heavy jobs (Rust coverage, Windows ARM64, CLI ORT) run on every main push,
+# nightly schedule and manual dispatch, but on a pull request only once it is
+# ready for review and carries the `ci:full` label -- see
+# .github/scripts/heavy_ci.py. Coverage instrumentation runs where it is
 # informative; Windows ARM64 keeps platform tests but skips coverage because the
 # coverage signal duplicates x64/macOS while owning the critical path.
 #
@@ -28,9 +31,10 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  # A pull request keeps only its newest run. Other events keep at most one run
-  # in progress and one pending per ref, instead of one run per commit.
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  # A pull request keeps only its newest run. Every other run has its own group,
+  # so each commit to main is tested and none is cancelled. Heavy jobs add a
+  # job-level group per ref so main queues at most one waiting run of each.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -64,10 +68,24 @@ jobs:
     # event, so schedule and workflow_dispatch get full CI by construction.
     outputs:
       docs_only: ${{ steps.filter.outputs.docs_only }}
+      heavy: ${{ steps.heavy.outputs.heavy }}
+    permissions:
+      contents: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      # Heavy jobs run unless this says `false`, so a crash here runs them
+      # rather than skipping the required checks with this job.
+      - name: Decide whether heavy jobs run
+        id: heavy
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/heavy_ci.py gate
       - name: Verify workspace dependency sources before any Rust build
         run: |
           python3 -I scripts/check_internal_sources.py
@@ -661,6 +679,8 @@ jobs:
         run: python -m unittest discover -s .github/scripts -p test_drift_cargo_artifacts.py
       - name: Test offline tokenizer fixture setup controls
         run: python -m unittest discover -s .github/scripts -p test_prepare_tokenizer_test_fixtures.py
+      - name: Test the heavy CI gate and ci:full re-run
+        run: python -m unittest discover -s .github/scripts -p test_heavy_ci.py
       - name: Check maintained template source and distribution policies
         run: python -m unittest discover -s scripts -p test_minijinja_distribution.py
       - name: Check matcher and template provenance and lint the toktrie adapter strictly
@@ -864,7 +884,10 @@ jobs:
     # see #2027 and #2123, both of which reached production that way.
     timeout-minutes: 130
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.heavy != 'false'
+    concurrency:
+      group: ${{ github.workflow }}-rust-coverage-${{ matrix.name }}-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       # macOS arm64 runs on pushes to main and on the daily schedule, not per
@@ -976,7 +999,10 @@ jobs:
     # see #2027 and #2123, both of which reached production that way.
     timeout-minutes: 120
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.heavy != 'false'
+    concurrency:
+      group: ${{ github.workflow }}-rust-windows-arm64-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: false
     runs-on: windows-11-arm
     env:
       CARGO_TERM_COLOR: always
@@ -1135,7 +1161,10 @@ jobs:
     # see #2027 and #2123, both of which reached production that way.
     timeout-minutes: 250
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true' && github.event.pull_request.draft != true
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.heavy != 'false'
+    concurrency:
+      group: ${{ github.workflow }}-cli-ort-${{ matrix.name }}-${{ github.event_name }}-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:

@@ -1,6 +1,8 @@
 use super::*;
 mod feedback;
+mod queue;
 pub use feedback::FixedDeviceFeedback;
+use queue::QueueEdge;
 
 /// Caller-owned stream and allocator from one exact compiled Device runtime.
 /// This object and its allocations stay on the creating thread.
@@ -128,6 +130,13 @@ struct BoundCall {
 }
 
 impl BoundCall {
+    fn stream(&self) -> &Rc<InvocationStream> {
+        self.context
+            .stream
+            .as_ref()
+            .expect("prebound Device stream")
+    }
+
     fn compute(&mut self) -> Result<()> {
         self.compute_outputs().map(|_| ())
     }
@@ -181,6 +190,13 @@ pub struct PendingDeviceDispatch {
 
 struct PendingCalls<C: AsRef<[BoundCall]>> {
     submitted: Option<(C, Result<()>)>,
+    edges: Vec<QueueEdge>,
+}
+
+struct AdmittedCalls<'a> {
+    calls: Vec<BoundCall>,
+    edges: Vec<QueueEdge>,
+    reservation: DispatchReservation<'a>,
 }
 
 /// A budgeted invocation on the caller's Device stream. It may
@@ -457,6 +473,22 @@ impl Drop for DispatchReservation<'_> {
     }
 }
 
+impl InvocationStream {
+    fn ordered_handle(&self, shared: &PluginKernelShared) -> Option<usize> {
+        if !Arc::ptr_eq(&self.runtime, &shared.runtime)
+            || !matches!(&shared.device_contract, Some(DeviceContract::Static(partition)) if !partition.staged_only)
+        {
+            return None;
+        }
+        let query = shared.runtime.lib.extensions().ordered_device_compute?;
+        // SAFETY: stream creation validates GetHandle. Both the stream and
+        // compiled info belong to this exact pinned runtime.
+        let get = unsafe { (*self.raw).GetHandle }.expect("validated Device stream");
+        let handle = unsafe { get(self.raw) }.addr();
+        (handle != 0 && unsafe { query(shared.info, handle) } == 1).then_some(handle)
+    }
+}
+
 impl PluginDeviceStream {
     pub(in crate::abi) fn try_open(shared: &PluginKernelShared) -> Result<Option<Self>> {
         let runtime = &shared.runtime;
@@ -484,19 +516,7 @@ impl PluginDeviceStream {
     }
 
     pub(in crate::abi) fn certifies_ordered_call(&self, shared: &PluginKernelShared) -> bool {
-        if !Arc::ptr_eq(&self.stream.runtime, &shared.runtime)
-            || !matches!(&shared.device_contract, Some(DeviceContract::Static(partition)) if !partition.staged_only)
-        {
-            return false;
-        }
-        let Some(query) = shared.runtime.lib.extensions().ordered_device_compute else {
-            return false;
-        };
-        // SAFETY: stream creation validates the live GetHandle callback. The
-        // compiled info and stream are owned by this exact pinned runtime.
-        let get_handle = unsafe { (*self.stream.raw).GetHandle }.expect("validated Device stream");
-        let handle = unsafe { get_handle(self.stream.raw) };
-        !handle.is_null() && (unsafe { query(shared.info, handle.addr()) }) == 1
+        self.stream.ordered_handle(shared).is_some()
     }
 
     /// Reserve exact caller-owned output or scratch storage before enqueue.
@@ -540,9 +560,10 @@ impl PluginDeviceStream {
         self.run_dispatches_impl(dispatches, SequenceAdmission::CallerCertified, || {})
     }
 
-    /// Execute a sequence only if the owning plugin certifies each compiled
-    /// call on this exact stream. A missing or declined certificate leaves
-    /// every call intact; use the individually fenced path instead.
+    /// Execute an ordered sequence starting on this stream. Each call must
+    /// certify its own stream on this runtime. Switching streams additionally
+    /// requires a certified device-side notification for each transition.
+    /// Rejected admission leaves every call intact.
     /// The pinned plugin is trusted to honor its certificate.
     pub fn run_certified_dispatches(
         &self,
@@ -553,7 +574,7 @@ impl PluginDeviceStream {
 
     /// Run independent Host work on the calling thread between successful
     /// submission and the completion fence. No results or reusable backing
-    /// are exposed until the stream completes. A partial submission skips
+    /// are exposed until all touched streams complete. Partial submission skips
     /// the callback and still fences every enqueued call.
     pub fn run_certified_dispatches_during(
         &self,
@@ -571,8 +592,8 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
     ) -> Result<FixedDeviceSequence> {
-        let (calls, _reservation) = self.admit_dispatches(dispatches, SequenceAdmission::Fixed)?;
-        Ok(self.fixed_sequence(calls))
+        let admitted = self.admit_dispatches(dispatches, SequenceAdmission::Fixed)?;
+        Ok(self.fixed_sequence(admitted.calls))
     }
 
     fn fixed_sequence(&self, calls: Vec<BoundCall>) -> FixedDeviceSequence {
@@ -594,8 +615,8 @@ impl PluginDeviceStream {
         admission: SequenceAdmission,
         independent: impl FnOnce(),
     ) -> Result<Vec<CompletedDeviceDispatch>> {
-        let (calls, reservation) = self.admit_dispatches(dispatches, admission)?;
-        PendingCalls::submit(calls, reservation)
+        let admitted = self.admit_dispatches(dispatches, admission)?;
+        PendingCalls::submit(admitted.calls, admitted.reservation, admitted.edges)
             .during(independent)
             .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
     }
@@ -604,7 +625,7 @@ impl PluginDeviceStream {
         &self,
         dispatches: &mut [PreparedDeviceDispatch],
         admission: SequenceAdmission,
-    ) -> Result<(Vec<BoundCall>, DispatchReservation<'_>)> {
+    ) -> Result<AdmittedCalls<'_>> {
         if dispatches.is_empty() {
             return Err(kernel_error(
                 "Device dispatch sequence is empty; provide at least one prepared call",
@@ -612,6 +633,15 @@ impl PluginDeviceStream {
         }
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
+        let phase = if admission == SequenceAdmission::Fixed {
+            DeviceTransaction::PreparingDispatch
+        } else {
+            DeviceTransaction::PendingDispatch
+        };
+        let reservation = DispatchReservation::acquire(boundary, phase)?;
+        let mut edges = Vec::new();
+        let mut previous = None;
+        let mut seen = None;
         let mut forwarding = Vec::new();
         for (index, dispatch) in dispatches.iter().enumerate() {
             let call = dispatch.call.as_ref().ok_or_else(|| {
@@ -619,20 +649,30 @@ impl PluginDeviceStream {
                     "Device dispatch sequence call {index} was already enqueued; prepare a new call before submitting the sequence"
                 ))
             })?;
-            if !matches!(
-                &call.context.stream,
-                Some(stream) if Rc::ptr_eq(stream, &self.stream)
-            ) {
-                return Err(kernel_error(format!(
-                    "Device dispatch sequence call {index} uses a different stream; prepare every call on this exact stream"
-                )));
-            }
-            if admission != SequenceAdmission::CallerCertified
-                && !self.certifies_ordered_call(&call.state.shared)
+            let stream = call.stream();
+            if !Rc::ptr_eq(stream, &self.stream)
+                && (index == 0
+                    || admission != SequenceAdmission::PluginCertified
+                    || !Arc::ptr_eq(&stream.runtime, runtime))
             {
                 return Err(kernel_error(format!(
-                    "Device dispatch sequence call {index} does not certify ordered execution on this stream; fence the call separately or use a certified compiled region"
+                    "Device dispatch sequence call {index} uses a different stream; start on the issuing stream and use one runtime with certified queue transitions"
                 )));
+            }
+            if admission != SequenceAdmission::CallerCertified {
+                let handle = stream.ordered_handle(&call.state.shared).ok_or_else(|| kernel_error(format!(
+                    "Device dispatch sequence call {index} does not certify ordered execution on this stream; fence the call separately or use a certified compiled region"
+                )))?;
+                let current = (call, handle);
+                if let Some(prior) = previous.replace(current)
+                    && !Rc::ptr_eq(prior.0.stream(), stream)
+                {
+                    let first_use = !Rc::ptr_eq(stream, &self.stream)
+                        && seen
+                            .get_or_insert_with(HashSet::new)
+                            .insert(Rc::as_ptr(stream));
+                    edges.push(QueueEdge::prepare(index, prior, current, first_use)?);
+                }
             }
             if admission == SequenceAdmission::Fixed
                 && !matches!(
@@ -697,12 +737,6 @@ impl PluginDeviceStream {
                 forwarding.push((index, link.input, buffer.token, input));
             }
         }
-        let phase = if admission == SequenceAdmission::Fixed {
-            DeviceTransaction::PreparingDispatch
-        } else {
-            DeviceTransaction::PendingDispatch
-        };
-        let reservation = DispatchReservation::acquire(boundary, phase)?;
         let mut calls: Vec<_> = dispatches
             .iter_mut()
             .map(|dispatch| dispatch.call.take().expect("checked Device dispatch"))
@@ -717,7 +751,11 @@ impl PluginDeviceStream {
                 .live
                 .insert(token);
         }
-        Ok((calls, reservation))
+        Ok(AdmittedCalls {
+            calls,
+            edges,
+            reservation,
+        })
     }
 
     /// Reject a busy or quarantined target before installing a completed
@@ -1161,7 +1199,7 @@ impl FixedDeviceSequence {
         let mut calls = self.calls.take().expect("validated fixed Device sequence");
         if let Some(executable) = self.executable.take() {
             let retained = CapturedCalls { executable, calls };
-            let completed = PendingCalls::launch(retained, reservation, |graph| {
+            let completed = PendingCalls::launch(retained, reservation, Vec::new(), |graph, _| {
                 let replay = graph
                     .executable
                     .api
@@ -1181,7 +1219,7 @@ impl FixedDeviceSequence {
                 call.context.reset_bound_device_outputs();
             }
             self.calls = Some(
-                PendingCalls::submit(calls, reservation)
+                PendingCalls::submit(calls, reservation, Vec::new())
                     .during(independent)
                     .finish(|calls| {
                         for call in &calls {
@@ -1527,6 +1565,7 @@ impl PreparedDeviceDispatch {
             pending: PendingCalls::submit(
                 [self.call.take().expect("checked Device dispatch")],
                 reservation,
+                Vec::new(),
             ),
         })
     }
@@ -1560,17 +1599,21 @@ impl PendingDeviceDispatch {
 }
 
 impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
-    fn submit(calls: C, reservation: DispatchReservation<'_>) -> Self
+    fn submit(calls: C, reservation: DispatchReservation<'_>, edges: Vec<QueueEdge>) -> Self
     where
         C: AsMut<[BoundCall]>,
     {
-        Self::launch(calls, reservation, |calls| {
+        Self::launch(calls, reservation, edges, |calls, edges| {
+            let mut edges = edges.iter_mut().peekable();
             let sequence = calls.as_ref().len() > 1;
             calls
                 .as_mut()
                 .iter_mut()
                 .enumerate()
                 .try_for_each(|(index, call)| {
+                    if let Some(edge) = edges.next_if(|edge| edge.before == index) {
+                        edge.enqueue()?;
+                    }
                     call.compute().map_err(|error| {
                         if sequence {
                             kernel_error(format!(
@@ -1587,14 +1630,16 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
     fn launch(
         calls: C,
         reservation: DispatchReservation<'_>,
-        launch: impl FnOnce(&mut C) -> Result<()>,
+        edges: Vec<QueueEdge>,
+        launch: impl FnOnce(&mut C, &mut [QueueEdge]) -> Result<()>,
     ) -> Self {
         let mut pending = Self {
             submitted: Some((calls, Ok(()))),
+            edges,
         };
         reservation.leave_pending();
         let (calls, result) = pending.submitted.as_mut().expect("pending Device calls");
-        *result = launch(calls);
+        *result = launch(calls, &mut pending.edges);
         pending
     }
 
@@ -1622,13 +1667,30 @@ impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
             .device
             .as_ref()
             .expect("prepared Device runtime");
-        let stream = first.context.stream.as_ref().expect("bound Device stream");
-        let fence = stream.flush(shared.index);
+        // Flush each touched queue once, including a consumer whose wait
+        // failed. Keep draining the others if any completion is uncertain.
+        let mut fence = first.stream().flush(shared.index);
+        for edge in self.edges.iter().filter(|edge| edge.needs_fence()) {
+            let call = &calls.as_ref()[edge.before];
+            if let Err(error) = call.stream().flush(call.state.shared.index) {
+                let index = edge.before;
+                fence = Err(match fence {
+                    Ok(()) => kernel_error(format!(
+                        "fencing the queue for call {index} failed: {error}"
+                    )),
+                    Err(previous) => kernel_error(format!(
+                        "{previous}; fencing the queue for call {index} also failed: {error}"
+                    )),
+                });
+            }
+        }
         let (calls, submitted) = self.submitted.take().expect("fenced Device calls");
         let reservation = DispatchReservation(Some(boundary));
+        let edges = std::mem::take(&mut self.edges);
         if let Err(failure) = after_fence(submitted, fence) {
-            return Err(failure.resolve(reservation, calls));
+            return Err(failure.resolve(reservation, (edges, calls)));
         }
+        drop(edges);
         Ok(publish(calls))
     }
 }
@@ -1643,7 +1705,8 @@ impl<C: AsRef<[BoundCall]>> Drop for PendingCalls<C> {
                     "pending Device dispatch was dropped without an explicit completion fence",
                 )
             });
-            let error = DispatchReservation(Some(boundary)).quarantine(calls, error);
+            let error = DispatchReservation(Some(boundary))
+                .quarantine((std::mem::take(&mut self.edges), calls), error);
             eprintln!("{error}");
         }
     }

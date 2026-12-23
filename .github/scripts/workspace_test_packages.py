@@ -64,9 +64,13 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
     ),
     "bazel.yml": (
         "Bazel Rust targets (${{ matrix.os }})",
+        "Heavy CI gate",
     ),
     "benchmark.yml": (
         "Kernel micro-benchmarks",
+    ),
+    "ci-full-label.yml": (
+        "Start heavy CI",
     ),
     "ci.yml": (
         "CLI ORT (${{ matrix.name }})",
@@ -88,6 +92,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Drift browser WebGPU (package)",
         "Drift desktop (${{ matrix.os }})",
         "Drift iOS ARM64 (cross-build)",
+        "Heavy CI gate",
     ),
     "fuzz.yml": (
         "IR pattern parser fuzz",
@@ -96,6 +101,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "Host lock conformance",
     ),
     "miri.yml": (
+        "Heavy CI gate",
         "Miri unsafe-crate soundness",
     ),
     "mobius-producer-conformance.yml": (
@@ -118,6 +124,7 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
         "verify-crates",
     ),
     "runtime-conformance.yml": (
+        "Heavy CI gate",
         "contracts",
         "sanitizer",
     ),
@@ -174,34 +181,44 @@ WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
 # (which jobs in a PR-triggered workflow may carry). Two spellings of one
 # expression would drift silently and each table would keep passing.
 _DOCS_ONLY_GUARD = "needs.changes.outputs.docs_only != 'true'"
-# Heavy jobs skip draft pull requests. GitHub cannot merge a draft, and the
-# `ready_for_review` event runs them, so they still run before every merge.
-_DRAFT_GUARD = "github.event.pull_request.draft != true"
-_DOCS_AND_DRAFT_GUARD = f"{_DOCS_ONLY_GUARD} && {_DRAFT_GUARD}"
+# Heavy jobs run on every push to main, schedule and manual dispatch, but on a
+# pull request only once it is ready for review and carries the `ci:full`
+# label. The gate reads that from the live pull request and answers `false`
+# only when it is sure, so a gate that fails runs the jobs
+# (.github/scripts/heavy_ci.py).
+_HEAVY_GUARD = "needs.gate.outputs.heavy != 'false'"
+_DOCS_AND_HEAVY_GUARD = f"{_DOCS_ONLY_GUARD} && needs.changes.outputs.heavy != 'false'"
+# `ci-full-label.yml` re-runs the heavy workflows when the label is added; any
+# other label skips its one job, which reports no test result.
+_CI_FULL_LABEL_ADDED = (
+    "github.event.label.name == 'ci:full' && github.event.pull_request.draft != true"
+)
 # iOS needs the scarce hosted macOS pool; it runs nightly and on demand.
 _NOT_PULL_REQUEST = "github.event_name != 'pull_request'"
 
 # Condition keys are job display names; None supplies a workflow-wide default.
 PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
     "audit.yml": {},
-    "bazel.yml": {"Bazel Rust targets (${{ matrix.os }})": frozenset({_DRAFT_GUARD})},
+    "bazel.yml": {"Bazel Rust targets (${{ matrix.os }})": frozenset({_HEAVY_GUARD})},
+    "ci-full-label.yml": {"Start heavy CI": frozenset({_CI_FULL_LABEL_ADDED})},
     "ci.yml": {
         None: frozenset({_DOCS_ONLY_GUARD}),
-        "CLI ORT (${{ matrix.name }})": frozenset({_DOCS_AND_DRAFT_GUARD}),
-        "Rust coverage (${{ matrix.name }})": frozenset({_DOCS_AND_DRAFT_GUARD}),
+        "CLI ORT (${{ matrix.name }})": frozenset({_DOCS_AND_HEAVY_GUARD}),
+        "Rust (Windows ARM64)": frozenset({_DOCS_AND_HEAVY_GUARD}),
+        "Rust coverage (${{ matrix.name }})": frozenset({_DOCS_AND_HEAVY_GUARD}),
     },
     "diff-guard.yml": {},
     "drift-ep.yml": {
-        "Drift Android ARM64 (cross-build)": frozenset({_DRAFT_GUARD}),
-        "Drift browser WebGPU (package)": frozenset({_DRAFT_GUARD}),
-        "Drift desktop (${{ matrix.os }})": frozenset({_DRAFT_GUARD}),
+        "Drift Android ARM64 (cross-build)": frozenset({_HEAVY_GUARD}),
+        "Drift browser WebGPU (package)": frozenset({_HEAVY_GUARD}),
+        "Drift desktop (${{ matrix.os }})": frozenset({_HEAVY_GUARD}),
         "Drift iOS ARM64 (cross-build)": frozenset({_NOT_PULL_REQUEST}),
     },
     "fuzz.yml": {},
     "hostlock.yml": {},
-    "miri.yml": {"Miri unsafe-crate soundness": frozenset({_DRAFT_GUARD})},
+    "miri.yml": {"Miri unsafe-crate soundness": frozenset({_HEAVY_GUARD})},
     "runtime-conformance.yml": {
-        "contracts": frozenset({_DRAFT_GUARD}),
+        "contracts": frozenset({_HEAVY_GUARD}),
         "sanitizer": frozenset({_NOT_PULL_REQUEST}),
     },
     "visualizer-test.yml": {},
@@ -1428,9 +1445,10 @@ def windows_ort_executors(jobs: dict[str, str] | None = None) -> dict[str, set[s
 # A job-level `if:` that still leaves the job running whenever it is scheduled.
 # `_ALLOWED_JOB_IF` is reused deliberately: a docs-only PR is entitled to skip
 # these tests, and the required tier already treats that guard as acceptable.
-# The draft guard defers the job until the pull request is mergeable.
+# The heavy guard runs the job on every push to main, schedule and manual
+# dispatch; a pull request runs it with the `ci:full` label.
 _JOB_IF_RUNS_ANYWAY = _ALLOWED_JOB_IF | frozenset(
-    {"true", "success()", "always()", _DOCS_AND_DRAFT_GUARD}
+    {"true", "success()", "always()", _DOCS_AND_HEAVY_GUARD}
 )
 
 # `if: X` and `if: ${{ X }}` are the same expression to Actions. Comparing the
