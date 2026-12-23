@@ -5,7 +5,8 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::relative_bias_vision::{
-        AffineNormWeights, FixedGrid, Pooling, RelativeBiasBlock, RelativeBiasVision,
+        AffineNormWeights, FixedGrid, Pooling, RelativeBiasBlock, RelativeBiasOutput,
+        RelativeBiasVision,
     },
     nn::Activation,
 };
@@ -95,36 +96,39 @@ struct Config {
 
 fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<PreparedVision> {
     let family = source.family;
-    ensure!(
-        kind == VisionKind::Classification,
-        "{family} import exposes classifier logits only; use the image classification importer"
-    );
     let c: Config = serde_json::from_slice(bytes).with_context(|| {
-        format!("read {family} config.json; supply the original data-only classifier config")
+        format!("read {family} config.json; supply the original data-only vision config")
     })?;
+    let classifier = c.architectures == [source.classifier];
+    let features = kind == VisionKind::Features;
+    let base = c.architectures == [source.encoder];
     ensure!(
-        c.model_type == source.model_type && c.architectures == [source.architecture],
-        "{family} import requires model_type={} with architecture {}; got {:?} {:?}",
+        c.model_type == source.model_type && (classifier || (features && base)),
+        "{family} import requires model_type={} with {}; got {:?} {:?}",
         source.model_type,
-        source.architecture,
+        if features {
+            format!("{} or {}", source.encoder, source.classifier)
+        } else {
+            source.classifier.to_owned()
+        },
         c.model_type,
         c.architectures
     );
     ensure!(
-        !c.use_mask_token.unwrap_or(false),
+        features || !c.use_mask_token.unwrap_or(false),
         "{family} use_mask_token=true is outside the unmasked classification profile; supply an original classifier without a mask token"
     );
     ensure!(
         !c.is_decoder.unwrap_or(false),
-        "{family} is_decoder=true is outside the bidirectional classifier profile; restore the original encoder config"
+        "{family} is_decoder=true is outside the bidirectional vision profile; restore the original encoder config"
     );
     ensure!(
         !c.output_attentions.unwrap_or(false) && !c.output_hidden_states.unwrap_or(false),
-        "{family} output_attentions and output_hidden_states are unsupported; use a logits-only classifier config"
+        "{family} output_attentions and intermediate output_hidden_states are unsupported; disable optional encoder outputs"
     );
     ensure!(
         c.pruned_heads.as_ref().is_none_or(BTreeMap::is_empty),
-        "{family} pruned_heads is unsupported; supply an original unpruned classifier"
+        "{family} pruned_heads is unsupported; supply an original unpruned checkpoint"
     );
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     ensure!(
@@ -169,12 +173,16 @@ fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<Prep
         c.num_attention_heads,
         head_dim,
     )?;
-    let labels = label_rows(
-        family,
-        c.num_labels,
-        c.id2label.as_ref(),
-        c.label2id.as_ref(),
-    )?;
+    let labels = classifier
+        .then(|| {
+            label_rows(
+                family,
+                c.num_labels,
+                c.id2label.as_ref(),
+                c.label2id.as_ref(),
+            )
+        })
+        .transpose()?;
     let epsilon = c.layer_norm_eps.unwrap_or(1e-12);
     ensure!(
         epsilon.is_finite() && epsilon > 0.,
@@ -189,13 +197,28 @@ fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<Prep
         "gelu" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
         other => anyhow::bail!(
-            "{family} hidden_act={other:?} is unsupported; supply an original GELU classifier"
+            "{family} hidden_act={other:?} is unsupported; supply an original GELU checkpoint"
+        ),
+    };
+    let (output, tokens, width) = match (kind, labels) {
+        (VisionKind::Features, labels) => (
+            SourceOutput::Features {
+                classifier_labels: labels,
+            },
+            Some(grid.tokens()),
+            c.hidden_size,
+        ),
+        (VisionKind::Classification, Some(labels)) => {
+            (SourceOutput::Classification(labels), None, labels)
+        }
+        (VisionKind::Classification, None) => anyhow::bail!(
+            "{family} classification requires a checkpoint with an original classifier head"
         ),
     };
     let geometry = Geometry {
         patch,
         grid,
-        labels,
+        output,
         epsilon,
         activation,
         layer_scale: scale_init > 0.,
@@ -203,8 +226,13 @@ fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<Prep
     Ok(Box::new(move |weights| {
         let model = definition(c, geometry, source, weights)?;
         Ok(VisionDefinition::from_builder(move |limits| {
-            let (graph, dims, labels) = model.build(limits)?;
-            Ok(super::VisionGeometry::projected(graph, dims, None, labels))
+            let graph = model.build(limits)?;
+            Ok(super::VisionGeometry::projected(
+                graph,
+                (image, image),
+                tokens,
+                width,
+            ))
         }))
     }))
 }
@@ -213,7 +241,8 @@ fn prepare(bytes: &[u8], kind: VisionKind, source: SourceProfile) -> Result<Prep
 struct SourceProfile {
     family: &'static str,
     model_type: &'static str,
-    architecture: &'static str,
+    encoder: &'static str,
+    classifier: &'static str,
     root: &'static str,
     layouts: &'static [Names],
     explicit_head_dim: bool,
@@ -222,7 +251,8 @@ struct SourceProfile {
 const BEIT_SOURCE: SourceProfile = SourceProfile {
     family: "BEiT",
     model_type: "beit",
-    architecture: "BeitForImageClassification",
+    encoder: "BeitModel",
+    classifier: "BeitForImageClassification",
     root: "beit",
     layouts: &[CURRENT, LEGACY],
     explicit_head_dim: true,
@@ -231,7 +261,8 @@ const BEIT_SOURCE: SourceProfile = SourceProfile {
 const DATA2VEC_SOURCE: SourceProfile = SourceProfile {
     family: "Data2Vec Vision",
     model_type: "data2vec-vision",
-    architecture: "Data2VecVisionForImageClassification",
+    encoder: "Data2VecVisionModel",
+    classifier: "Data2VecVisionForImageClassification",
     root: "data2vec_vision",
     layouts: &[LEGACY],
     explicit_head_dim: false,
@@ -240,10 +271,25 @@ const DATA2VEC_SOURCE: SourceProfile = SourceProfile {
 struct Geometry {
     patch: usize,
     grid: FixedGrid,
-    labels: usize,
+    output: SourceOutput,
     epsilon: f32,
     activation: Activation,
     layer_scale: bool,
+}
+
+#[derive(Clone, Copy)]
+enum SourceOutput {
+    Classification(usize),
+    Features { classifier_labels: Option<usize> },
+}
+
+impl SourceOutput {
+    fn is_classifier_checkpoint(self) -> bool {
+        match self {
+            Self::Classification(_) => true,
+            Self::Features { classifier_labels } => classifier_labels.is_some(),
+        }
+    }
 }
 
 struct Names {
@@ -287,6 +333,18 @@ fn norm(roles: &mut Roles<'_>, stem: &str, hidden: usize) -> Result<AffineNormWe
     })
 }
 
+fn unused_norm(roles: &mut Roles<'_>, stem: &str, hidden: usize, required: bool) -> Result<()> {
+    if required
+        || roles.source.contains_key(format!("{stem}.weight").as_str())
+        || roles.source.contains_key(format!("{stem}.bias").as_str())
+    {
+        let pair = norm(roles, stem, hidden)?;
+        roles.bindings.remove(&pair.scale);
+        roles.bindings.remove(&pair.bias);
+    }
+    Ok(())
+}
+
 fn bias_table(roles: &mut Roles<'_>, stem: &str, grid: &FixedGrid, heads: usize) -> Result<String> {
     let table = roles.take(
         &format!("{stem}.relative_position_bias_table"),
@@ -314,9 +372,15 @@ fn definition(
     let family = profile.family;
     ensure!(
         source.tensors().count() <= 16_384,
-        "{family} checkpoint exceeds the 16384-tensor limit; select a supported classifier"
+        "{family} checkpoint exceeds the 16384-tensor limit; select a smaller original checkpoint"
     );
-    let name = |role: &str| format!("{}.{role}", profile.root);
+    let name = |role: &str| {
+        if g.output.is_classifier_checkpoint() {
+            format!("{}.{role}", profile.root)
+        } else {
+            role.to_owned()
+        }
+    };
     let patch = name("embeddings.patch_embeddings.projection");
     let mut roles = Roles::new(source, &format!("{patch}.weight"), Some(DataType::Float32))?;
     let mut layouts = profile.layouts.iter().filter(|layout| {
@@ -327,13 +391,16 @@ fn definition(
     let matching = layouts.next().filter(|_| layouts.next().is_none());
     let names = matching.with_context(|| {
         let expected = profile.layouts.iter().map(|layout| name(layout.layers)).collect::<Vec<_>>();
-        format!("{family} requires exactly one original layer namespace from {expected:?}; restore the full unmixed classifier checkpoint")
+        format!("{family} requires exactly one original layer namespace from {expected:?}; restore the full unmixed checkpoint")
     })?;
     let hidden = c.hidden_size;
     let attn = g.grid.attention_width();
     let patch_weight = roles.take(&format!("{patch}.weight"), &[hidden, 3, g.patch, g.patch])?;
     let patch_bias = roles.take(&format!("{patch}.bias"), &[hidden])?;
     let class_token = roles.take(&name("embeddings.cls_token"), &[1, 1, hidden])?;
+    if matches!(g.output, SourceOutput::Features { .. }) && c.use_mask_token.unwrap_or(false) {
+        roles.omit(&name("embeddings.mask_token"), &[1, 1, hidden])?;
+    }
     let absolute_positions = c
         .use_absolute_position_embeddings
         .unwrap_or(false)
@@ -356,13 +423,44 @@ fn definition(
             )
         })
         .transpose()?;
-    let pooling = if c.use_mean_pooling.unwrap_or(true) {
-        Pooling::MeanPatches(norm(&mut roles, &name("pooler.layernorm"), hidden)?)
-    } else {
-        Pooling::ClassToken(norm(&mut roles, &name("layernorm"), hidden)?)
+    let mean = c.use_mean_pooling.unwrap_or(true);
+    let output = match g.output {
+        SourceOutput::Classification(labels) => {
+            let pooling = if mean {
+                Pooling::MeanPatches(norm(&mut roles, &name("pooler.layernorm"), hidden)?)
+            } else {
+                Pooling::ClassToken(norm(&mut roles, &name("layernorm"), hidden)?)
+            };
+            let classifier = roles.linear("classifier", labels, hidden, true)?;
+            RelativeBiasOutput::Classifier {
+                pooling,
+                classifier,
+                labels,
+            }
+        }
+        SourceOutput::Features { classifier_labels } => {
+            if let Some(labels) = classifier_labels {
+                let classifier = roles.linear("classifier", labels, hidden, true)?;
+                roles.bindings.remove(&classifier.weight);
+                if let Some(name) = classifier.bias {
+                    roles.bindings.remove(&name);
+                }
+            }
+            let final_norm = if mean {
+                unused_norm(
+                    &mut roles,
+                    &name("pooler.layernorm"),
+                    hidden,
+                    classifier_labels.is_some(),
+                )?;
+                None
+            } else {
+                Some(norm(&mut roles, &name("layernorm"), hidden)?)
+            };
+            RelativeBiasOutput::Features { final_norm }
+        }
     };
-    let classifier = roles.linear("classifier", g.labels, hidden, true)?;
-    let [query, key, value, output] = names.attention;
+    let [query, key, value, attention_output] = names.attention;
     let [up, down] = names.feed_forward;
     let mut blocks = Vec::with_capacity(c.num_hidden_layers);
     for i in 0..c.num_hidden_layers {
@@ -373,7 +471,7 @@ fn definition(
             query: roles.linear(&path(query), attn, hidden, true)?,
             key: roles.linear(&path(key), attn, hidden, false)?,
             value: roles.linear(&path(value), attn, hidden, true)?,
-            attention_output: roles.linear(&path(output), hidden, attn, true)?,
+            attention_output: roles.linear(&path(attention_output), hidden, attn, true)?,
             local_bias: c
                 .use_relative_position_bias
                 .unwrap_or(false)
@@ -401,7 +499,7 @@ fn definition(
     }
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected {family} tensor {name:?}; restore the unmixed classifier weights and matching bias, layer-scale and pooling config"
+            "unexpected {family} tensor {name:?}; restore the unmixed weights and matching bias, layer-scale and pooling config"
         );
     }
     Ok(RelativeBiasVision {
@@ -415,9 +513,7 @@ fn definition(
         intermediate: c.intermediate_size,
         activation: g.activation,
         epsilon: g.epsilon,
-        pooling,
-        classifier,
-        labels: g.labels,
+        output,
         tensors: roles.bindings,
     })
 }

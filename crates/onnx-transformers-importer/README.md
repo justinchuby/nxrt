@@ -308,8 +308,15 @@ unsupported resolutions rather than resizing or changing attention.
 `Data2VecVisionForImageClassification` uses its original `data2vec_vision`
 SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves
 per-layer and shared relative position bias, layer scales, and class-token
-or patch-mean pooling. Base-model features and segmentation are not part of
-this classifier route.
+or patch-mean pooling.
+
+`import_image_feature_checkpoint` accepts `BeitModel`, `Data2VecVisionModel`,
+and their classifier backbones at the same fixed grid. It returns unmasked
+`hidden_states` `[1, 1 + patches, hidden]`, including the CLS row. For
+mean-pooling checkpoints, these are the raw final block rows; otherwise
+the graph applies the source's final LayerNorm to each token. Unused pooler,
+classifier, and mask parameters are not retained, and segmentation is not
+part of this route.
 
 The LeViT and DINOv3 ViT feature profiles return final token rows. DINOv3
 preserves register tokens and applies rotary positions to patch tokens only.
