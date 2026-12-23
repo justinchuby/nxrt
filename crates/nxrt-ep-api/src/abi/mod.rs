@@ -1019,6 +1019,7 @@ impl StrictDeviceProbe {
                 reason,
             })?;
         let mut support = query_plugin_support(&self.runtime, &host)?;
+        support.validate_strict_device_membership(graph)?;
         support.exclude_runtime_artifacts(graph)?;
         Ok(support)
     }
@@ -1560,6 +1561,9 @@ impl PluginExecutionPlan {
         })?;
 
         let mut support = query_plugin_support(runtime, &host)?;
+        if access == Some(device::DeviceAccess::Resident) {
+            support.validate_strict_device_membership(graph)?;
+        }
         support.exclude_runtime_artifacts(graph)?;
         let mut claims = match access {
             Some(device::DeviceAccess::Resident) => vec![strict_device_claim(graph, support)?],

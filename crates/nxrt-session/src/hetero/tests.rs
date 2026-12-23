@@ -10224,14 +10224,22 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
         PluginOutputDisposition, StrictDevicePluginSpec,
     };
-    for (profile, ordinal, split) in [
-        ("ordered", 7, false),
-        ("ordered", 6, false),
-        ("fail-compile", 7, false),
-        ("ordered", 7, true),
+    for (profile, ordinal, suffix, hetero_enabled) in [
+        ("ordered", 7, None, false),
+        ("ordered", 6, None, false),
+        ("fail-compile", 7, None, false),
+        ("duplicate-claim", 7, None, false),
+        ("ordered", 7, Some("Relu"), false),
+        ("ordered", 7, Some("Relu"), true),
+        ("ordered", 7, Some("Deferred"), false),
+        ("ordered", 7, Some("Deferred"), true),
     ] {
+        let label = format!(
+            "provider-owned-{profile}-{ordinal}-{hetero_enabled}-{}",
+            suffix.unwrap_or("root")
+        );
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-            "provider-owned",
+            &label,
             "plugin_ordered_regions.c",
         );
         // SAFETY: this test owns the image and keeps the counter function
@@ -10259,16 +10267,27 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             .unwrap()
             .prefer_probed_mixed_device_placement(ordinal);
         let (mut graph, writer) = deferred_device_graph();
-        if split {
+        if let Some(op) = suffix {
             let y = graph.outputs()[0];
             let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
-            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+            let mut node = Node::new(NodeId(0), op, vec![Some(y)], vec![z]);
+            if op == "Deferred" {
+                node.set_domain("fixture");
+            }
+            graph.insert_node(node);
             graph.set_outputs(vec![z]);
         }
-        let built = crate::InferenceSession::builder()
-            .model_graph(graph, Default::default())
-            .execution_provider(Arc::new(device))
-            .build();
+        let built = crate::session_build::build_ordered_with_mode(
+            graph,
+            weights(),
+            crate::ExecutionProviderOrder::new(Arc::new(device)),
+            false,
+            hetero_enabled,
+            None,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .map(crate::InferenceSession::from_region_plan);
         // SAFETY: the fixture synchronously fills three counters in this array.
         let mut counts = [0usize; 3];
         unsafe {
@@ -10276,18 +10295,35 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
                 .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
                 .unwrap()(counts.as_mut_ptr());
         }
-        if !split {
+        if profile == "duplicate-claim" {
+            let error = built.err().expect("malformed membership must fail");
+            assert!(
+                matches!(
+                    error,
+                    SessionError::Ep(EpError::KernelFailed(ref reason))
+                        if reason.contains("repeats source node")
+                ),
+                "{error}"
+            );
+            assert_eq!(counts, [1, 1, 0]);
+            assert_eq!(unsafe { probes() }, 0);
+            continue;
+        }
+        if suffix.is_none() {
             assert_eq!(counts, [1, 1, 1], "one factory, capability and Compile");
         }
-        let retry = split && crate::session_build::hetero_placement_env_enabled(true);
-        assert_eq!(unsafe { probes() }, usize::from(retry));
-        if split && !retry {
+        assert_eq!(unsafe { probes() }, usize::from(suffix.is_some()));
+        if suffix == Some("Relu") && !hetero_enabled {
             assert!(matches!(
                 built,
                 Err(SessionError::Optimize(
                     nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
                 ))
             ));
+            assert_eq!(
+                counts[2], 0,
+                "an incomplete Device-only cover never compiles"
+            );
         } else if ordinal != 7 || profile == "fail-compile" {
             let error = built
                 .err()
@@ -10301,16 +10337,26 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
         } else {
             let mut session = built.unwrap();
             let plan = session.heterogeneous_plan().unwrap();
-            assert_eq!(plan.partitions.len(), 1 + usize::from(split));
+            assert_eq!(plan.partitions.len(), 1 + usize::from(suffix.is_some()));
             assert_eq!(plan.partitions[0].nodes, [writer]);
             assert_eq!(
                 plan.partitions[0].device,
                 DeviceId::new(DeviceType::Custom(42), 7)
             );
-            let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+            if suffix == Some("Deferred") {
+                assert_eq!(counts[2], 2);
+                assert!(
+                    plan.partitions
+                        .iter()
+                        .all(|region| region.execution == PartitionExecution::CompiledDevice)
+                );
+                assert!(plan.transfers.is_empty());
+            }
+            let value = if suffix == Some("Deferred") { -4. } else { -3. };
+            let input = Tensor::from_f32(&[1], &[value]).unwrap();
             let direct = session.prepare_resident_invocation(&[PluginOutputDisposition::Host]);
-            if split {
-                assert!(direct.is_err(), "the Host suffix cannot be skipped");
+            if suffix.is_some() {
+                assert!(direct.is_err(), "a suffix cannot be skipped");
             } else {
                 use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput};
                 let result = direct
@@ -10324,7 +10370,10 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             }
             assert_eq!(
                 session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-                [if split { 0. } else { -2. }]
+                [match suffix {
+                    Some("Relu") => 0.,
+                    _ => -2.,
+                }]
             );
         }
     }

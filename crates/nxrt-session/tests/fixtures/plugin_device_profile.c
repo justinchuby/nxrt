@@ -19,6 +19,7 @@ size_t fixture_growth_bytes(void) { return growth_bytes; }
 static size_t staged_compute_calls;
 static size_t deferred_compiles;
 static bool synchronous_deferred;
+static bool duplicate_deferred_claim;
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
     counts[0] = factory_calls;
@@ -160,6 +161,10 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (duplicate_deferred_claim && count > 0) {
+        const OrtNode *repeated[] = {nodes[0], nodes[0]};
+        return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, repeated, 2, NULL);
+    }
     if (mode == 17 || mode == 19 || mode == 20) {
         for (size_t i = 0; i < count; ++i) {
             const char *op = NULL;
