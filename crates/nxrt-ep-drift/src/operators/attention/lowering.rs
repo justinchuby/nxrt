@@ -583,8 +583,16 @@ fn flat_cache_read(
 // use the same row addressing and see the full logical sequence length.
 pub(super) enum CacheLayout<P> {
     Dense,
+    Indexed {
+        table: P,
+        pages: super::indexed::Pages,
+        batches: i32,
+    },
     Flat([i32; 4], super::FlatCache),
-    Append { prefix: P, tokens: i32 },
+    Append {
+        prefix: P,
+        tokens: i32,
+    },
 }
 
 impl<P> From<Option<([i32; 4], super::FlatCache)>> for CacheLayout<P> {
@@ -607,6 +615,19 @@ impl<P> CacheLayout<P> {
     ) -> ([i32; 4], Option<String>) {
         let (source, length, storage) = match self {
             Self::Dense => return (shape, None),
+            Self::Indexed {
+                table,
+                pages,
+                batches,
+            } => {
+                inputs.push((c"blocks", table));
+                let size = pages.size;
+                let cols = pages.columns;
+                let index = format!("({head} * {cols} + {position} / {size})");
+                let page = format!("args.blocks.Read(0, 0, {index} / 4, 0)[{index} % 4]");
+                let read = format!("args.{tensor}.Read({position} % {size}, {page}, {slice}, 0)");
+                return ([1, batches, cols * size, shape[3]], Some(read));
+            }
             Self::Flat(full, kind) => {
                 shape = full;
                 (tensor, full[2], kind)
@@ -2976,6 +2997,15 @@ pub(crate) fn compile(
     d: [i32; 16],
     mask_shape: Option<[i32; 4]>,
 ) -> Result<crate::drift::HostExecutable> {
+    compile_with_pages(api, d, mask_shape, None)
+}
+
+pub(super) fn compile_with_pages(
+    api: &Api,
+    d: [i32; 16],
+    mask_shape: Option<[i32; 4]>,
+    pages: Option<super::indexed::Pages>,
+) -> Result<crate::drift::HostExecutable> {
     let [
         batch,
         qh,
@@ -3004,7 +3034,8 @@ pub(crate) fn compile(
     // `matmul2d`) for standalone unmasked Attention nodes without O(S^2) score
     // matrix DRAM materialization.
     let total_keys = keys + past;
-    if api.supports_subgroup()
+    if pages.is_none()
+        && api.supports_subgroup()
         && !contrib
         && !external
         && !packed
@@ -3098,7 +3129,13 @@ pub(crate) fn compile(
             builder.float_input([1, batch * heads, seq, channels])
         }
     };
-    let (q, mut k, mut v) = if packed {
+    let (q, mut k, mut v) = if let Some(pages) = pages {
+        (
+            bind(&mut builder, qh, queries, depth)?,
+            builder.float_input([1, pages.count, pages.size, depth])?,
+            builder.float_input([1, pages.count, pages.size, value_depth])?,
+        )
+    } else if packed {
         let input =
             builder.float_input([batch, queries, 1, qh * depth + kh * (depth + value_depth)])?;
         let mut select = |offset, heads, channels| {
@@ -3154,7 +3191,22 @@ pub(crate) fn compile(
         k = builder.concat(&[past_k, k], [1, batch * kh, keys + past, depth], 2)?;
         v = builder.concat(&[past_v, v], [1, batch * kh, keys + past, value_depth], 2)?;
     }
-    let logits = scores(
+    let table = pages
+        .map(|p| {
+            builder
+                .word_input([1, 1, 1, batch * p.columns])
+                .map(|t| (p, t))
+        })
+        .transpose()?;
+    let layout = || match table {
+        Some((pages, table)) => CacheLayout::Indexed {
+            table,
+            pages,
+            batches: batch,
+        },
+        None => CacheLayout::Dense,
+    };
+    let logits = scores_with_cache(
         &mut builder,
         q,
         k,
@@ -3174,9 +3226,11 @@ pub(crate) fn compile(
             exporter_bias: false,
             empty_external_bias: false,
         },
+        layout(),
+        None,
     )?;
     let probability = softmax(&mut builder, logits, None, false)?;
-    let mut output = values(&mut builder, probability, v, false, None)?;
+    let mut output = values_with_bound(&mut builder, probability, v, false, None, false, layout())?;
     if sequence_first && queries > 1 && qh > 1 {
         output = builder.reshape(output, [batch, qh, queries, value_depth])?;
         output = builder.transpose(output, [0, 2, 1, 3], [batch, queries, qh, value_depth])?;
