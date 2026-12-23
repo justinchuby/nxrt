@@ -850,8 +850,8 @@ fn q6_k_tile_gemm_m_is_bit_identical_to_scalar() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn avx_vnni_q4_k_rows8_rows16_and_gemm4_match_scalar_bit_for_bit() {
-    let run_vex = super::super::rows8_common::has_avx_vnni();
-    let run_evex = super::super::rows8_common::has_avx512_vnni();
+    let run_vex = crate::isa::avx_vnni();
+    let run_evex = crate::isa::avx512_vnni();
     if !run_vex && !run_evex {
         return;
     }

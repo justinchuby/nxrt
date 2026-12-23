@@ -51,7 +51,26 @@ static OrtStatus *create_stream(OrtEpFactory *factory, const OrtMemoryDevice *de
     return NULL;
 }
 
+static char claimed_model_path[4096];
+static unsigned batch_compiles, batch_releases, live_batch_infos, invalid_batch_release;
+static OrtNodeComputeInfo *staged_infos[2];
+static char first_fused_name[80];
+
+static OrtStatus *check_model_path(const OrtGraph *graph, int allow_first_claim) {
+    const ORTCHAR_T *path = NULL;
+    CHECK(api->Graph_GetModelPath(graph, &path));
+    if (!path || path[0] != '/' || strlen(path) >= sizeof(claimed_model_path))
+        return api->CreateStatus(ORT_FAIL, "fixture expected an absolute model path");
+    if (!claimed_model_path[0] && allow_first_claim)
+        memcpy(claimed_model_path, path, strlen(path) + 1);
+    if (strcmp(claimed_model_path, path))
+        return api->CreateStatus(ORT_FAIL, "selected model path changed since discovery");
+    return NULL;
+}
+
 static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupportInfo *support) {
+    if (mode == 16)
+        return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach GetCapability");
     const OrtNode *nodes[4];
     size_t count;
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
@@ -59,6 +78,8 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
         return status;
     if (count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
+    if (mode == 13)
+        CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
@@ -354,6 +375,10 @@ uint8_t nxrt_query_retained_device_v3(const OrtNodeComputeInfo *actual,
 
 static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fused,
                           size_t count, OrtNodeComputeInfo **infos, OrtNode **contexts) {
+    if (mode == 12)
+        return api->CreateStatus(ORT_FAIL, "claim-only fixture must not run Compile during discovery");
+    if (mode == 16)
+        return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach Compile");
     size_t nodes;
     if (count != 1)
         return api->CreateStatus(ORT_FAIL, "fixture expected one compiled region");
@@ -362,6 +387,28 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
         return status;
     if (nodes != (mode == 10 ? 4 : mode == 6 ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
+    if (mode == 13)
+        CHECK(check_model_path(graphs[0], 0));
+    if (mode == 14 || mode == 15) {
+        const char *name = NULL;
+        CHECK(api->Node_GetName(fused[0], &name));
+        if (!name || !*name || strlen(name) >= sizeof(first_fused_name) || batch_compiles >= 2)
+            return api->CreateStatus(ORT_FAIL, "unexpected fused name or batch width");
+        if (!batch_compiles)
+            memcpy(first_fused_name, name, strlen(name) + 1);
+        else if (!strcmp(first_fused_name, name))
+            return api->CreateStatus(ORT_FAIL, "fused names collided across Compile calls");
+        OrtNodeComputeInfo *staged = malloc(sizeof(info));
+        if (!staged)
+            return api->CreateStatus(ORT_FAIL, "fixture could not allocate a staged ComputeInfo");
+        *staged = info;
+        infos[0] = staged;
+        staged_infos[batch_compiles++] = staged;
+        ++live_batch_infos;
+        if (mode == 14 && batch_compiles == 2)
+            return api->CreateStatus(ORT_FAIL, "injected second region Compile failure");
+        return NULL;
+    }
     if (mode == 3 || mode == 6) {
         size_t n;
         const OrtValueInfo *inputs[2], *output;
@@ -406,10 +453,22 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     return NULL;
 }
 
-static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {}
+static void release_infos(OrtEp *ep, OrtNodeComputeInfo **infos, size_t count) {
+    if (mode == 14 || mode == 15) {
+        if (count != 1 || batch_releases >= batch_compiles ||
+            infos[0] != staged_infos[batch_compiles - batch_releases - 1])
+            ++invalid_batch_release;
+        for (size_t i = 0; i < count; ++i) {
+            free(infos[i]);
+            --live_batch_infos;
+            ++batch_releases;
+        }
+    }
+}
 
 static int32_t semantic(const OrtNodeComputeInfo *actual, uint32_t *kind, char *error, size_t len) {
-    if (actual != &info)
+    if (actual != &info && !((mode == 14 || mode == 15) &&
+        (actual == staged_infos[0] || actual == staged_infos[1])))
         return 1;
     *kind = 1;
     return 0;
@@ -453,6 +512,10 @@ static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const
     return status;
 }
 
+static OrtStatus *unexpected_default_memory_device(const OrtEp *ep, const OrtMemoryDevice **device) {
+    return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach GetDefaultMemoryDevice");
+}
+
 static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                             const OrtKeyValuePairs *const *metadata, size_t count,
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
@@ -470,6 +533,8 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                 .Compile = compile,
                 .ReleaseNodeComputeInfos = release_infos,
             };
+            compiled.ReleaseNodeComputeInfos = mode == 16 ? NULL : release_infos;
+            compiled.GetDefaultMemoryDevice = mode == 16 ? unexpected_default_memory_device : NULL;
             *ep = &compiled;
             return NULL;
         }
@@ -582,7 +647,10 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
         }
         custom_domain = domain;
     }
-    mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success")) ? 1 :
+    if (name && !strcmp(name, "batch-check") &&
+        (batch_compiles != 2 || batch_releases != 2 || live_batch_infos || invalid_batch_release))
+        return api->CreateStatus(ORT_FAIL, "each staged Compile batch must be released separately after failure");
+    mode = name && (!strcmp(name, "whole") || !strcmp(name, "domain-success") || !strcmp(name, "batch-check")) ? 1 :
            name && !strcmp(name, "partial") ? 2 :
            name && !strcmp(name, "initializer") ? 3 :
            name && !strcmp(name, "resident") ? 4 :
@@ -592,7 +660,16 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "explicit-extents") ? 7 :
            name && !strcmp(name, "decoder-growing") ? 8 :
            name && !strcmp(name, "decoder-retained-close") ? 11 :
-           name && !strcmp(name, "decoder-hidden") ? 10 : 0;
+           name && !strcmp(name, "decoder-hidden") ? 10 :
+           name && !strcmp(name, "claim-only") ? 12 :
+           name && !strcmp(name, "path-aware") ? 13 :
+           name && !strcmp(name, "batch-failure") ? 14 :
+           name && !strcmp(name, "batch-success") ? 15 :
+           name && !strcmp(name, "missing-release") ? 16 : 0;
+    if (mode == 14 || mode == 15) {
+        batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
+        staged_infos[0] = staged_infos[1] = NULL;
+    }
     copies = 0;
     *count = capacity ? 1 : 0;
     if (capacity)

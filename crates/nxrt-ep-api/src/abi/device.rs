@@ -349,12 +349,25 @@ impl RegisteredDevice {
 pub(super) struct DeviceBoundary {
     pub(super) info: *const ort::OrtMemoryInfo,
     pub(super) transaction: Mutex<DeviceTransaction>,
+    allocations: Mutex<HashSet<usize>>,
+}
+
+impl DeviceBoundary {
+    pub(super) fn new(info: *const ort::OrtMemoryInfo) -> Self {
+        Self {
+            info,
+            transaction: Mutex::new(DeviceTransaction::Idle),
+            allocations: Mutex::new(HashSet::new()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DeviceTransaction {
     Idle,
     Acquiring,
+    PreparingDispatch,
+    PendingDispatch,
     Quarantined,
 }
 
@@ -365,6 +378,31 @@ pub(super) struct InvocationStream {
     pub(super) raw: *mut ort::OrtSyncStreamImpl,
     release: unsafe extern "C" fn(*mut ort::OrtSyncStreamImpl),
     runtime: Arc<PluginRuntime>,
+}
+
+pub(super) enum ComputeStream {
+    Owned(InvocationStream),
+    Shared(Rc<InvocationStream>),
+}
+
+impl std::ops::Deref for ComputeStream {
+    type Target = InvocationStream;
+
+    fn deref(&self) -> &InvocationStream {
+        match self {
+            Self::Owned(stream) => stream,
+            Self::Shared(stream) => stream,
+        }
+    }
+}
+
+impl ComputeStream {
+    fn into_owned(self) -> InvocationStream {
+        match self {
+            Self::Owned(stream) => stream,
+            Self::Shared(_) => unreachable!("retained replay keeps its original owned stream"),
+        }
+    }
 }
 
 impl InvocationStream {
@@ -471,7 +509,13 @@ pub(super) struct DeviceBuffer {
     allocator: Rc<DeviceAllocator>,
 }
 
+mod bound;
 mod replay;
+pub use bound::{
+    CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
+    PreparedDeviceDispatch, PreparedDeviceWarmup,
+};
+pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
     AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
     PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
@@ -514,11 +558,19 @@ struct DeviceAllocator {
 }
 
 pub(super) struct DeviceScratch {
-    allocator: Rc<DeviceAllocator>,
     info: *const ort::OrtMemoryInfo,
     live: HashSet<*mut c_void>,
-    buffers: Vec<DeviceBuffer>,
-    replay: Option<replay::ScratchLoans>,
+    backing: ScratchBacking,
+}
+
+enum ScratchBacking {
+    Allocating {
+        allocator: Rc<DeviceAllocator>,
+        buffers: Vec<DeviceBuffer>,
+    },
+    Replay(replay::ScratchLoans),
+    Borrowed(bound::DispatchScratch),
+    Warmup(bound::DispatchWarmup),
 }
 
 impl DeviceScratch {
@@ -530,26 +582,31 @@ impl DeviceScratch {
         if memory_info::identity(info)
             .is_none_or(|identity| Some(identity) != memory_info::identity(self.info))
         {
-            return Err(kernel_error(
+            let error = kernel_error(
                 "scratch memory descriptor differs from the registered device; request scratch on this invocation's device",
-            ));
+            );
+            match &mut self.backing {
+                ScratchBacking::Borrowed(loans) => loans.refused = true,
+                ScratchBacking::Warmup(warmup) => warmup.note_refusal(&error),
+                _ => {}
+            }
+            return Err(error);
         }
-        if self.replay.is_some() {
-            return Err(kernel_error(
-                "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
-            ));
-        }
-        let buffer = self.allocator.allocate(
-            &TensorSpec {
-                dtype: DataType::Uint8,
-                shape: vec![bytes],
-                len: bytes.max(1),
-            },
-            self.info,
-            &mut self.live,
-        )?;
+        let (allocator, buffers) = match &mut self.backing {
+            ScratchBacking::Allocating { allocator, buffers } => (allocator, buffers),
+            ScratchBacking::Replay(_) => {
+                return Err(kernel_error(
+                    "retained Device scratch must name its compiled slot and dtype; use the active Native replay scratch callback",
+                ));
+            }
+            ScratchBacking::Borrowed(loans) => return loans.allocate(bytes),
+            ScratchBacking::Warmup(warmup) => {
+                return warmup.allocate(self.info, bytes, &mut self.live);
+            }
+        };
+        let buffer = allocator.allocate_scratch(self.info, bytes, &mut self.live)?;
         let token = buffer.token;
-        self.buffers.push(buffer);
+        buffers.push(buffer);
         Ok(token)
     }
 
@@ -567,11 +624,11 @@ impl DeviceScratch {
                 "retained scratch descriptor is not from the exact Device; use the compiled invocation's device",
             ));
         }
-        let replay = self.replay.as_mut().ok_or_else(|| {
-            kernel_error(
+        let ScratchBacking::Replay(replay) = &mut self.backing else {
+            return Err(kernel_error(
                 "no retained scratch authorizes this Compute call; use a prepared replay slot",
-            )
-        })?;
+            ));
+        };
         replay.take(slot, onnx_dtype, bytes, &mut self.live)
     }
 }
@@ -596,6 +653,17 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
+        // Transfer the token back to the allocator. A valid allocator can
+        // publish its replacement from inside Free, before that callback returns.
+        self.allocator
+            .runtime
+            .device
+            .as_ref()
+            .expect("registered Device allocator")
+            .allocations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.token.addr());
         unsafe { (self.allocator.free)(self.allocator.raw, self.token) };
     }
 }
@@ -776,6 +844,18 @@ pub(super) enum DeviceContract {
 }
 
 impl DeviceContract {
+    pub(super) fn for_geometry(
+        graph: &Graph,
+        geometry: super::PluginDeviceGeometry,
+    ) -> Result<Self> {
+        match geometry {
+            super::PluginDeviceGeometry::Static => Partition::new(graph).map(Self::Static),
+            super::PluginDeviceGeometry::Symbolic => {
+                PartitionTemplate::new(graph).map(Self::Explicit)
+            }
+        }
+    }
+
     pub(super) fn static_partition(&self) -> Result<&Partition> {
         match self {
             Self::Static(partition) => Ok(partition),
@@ -1131,6 +1211,23 @@ impl Drop for Transfer {
 }
 
 impl DeviceAllocator {
+    fn allocate_scratch(
+        self: &Rc<Self>,
+        info: *const ort::OrtMemoryInfo,
+        bytes: usize,
+        live: &mut HashSet<*mut c_void>,
+    ) -> Result<DeviceBuffer> {
+        self.allocate(
+            &TensorSpec {
+                dtype: DataType::Uint8,
+                shape: vec![bytes],
+                len: bytes.max(1),
+            },
+            info,
+            live,
+        )
+    }
+
     fn create(runtime: &Arc<PluginRuntime>, info: *const ort::OrtMemoryInfo) -> Result<Rc<Self>> {
         let factory = unsafe { &*runtime.factory };
         let create = factory.CreateAllocator.ok_or_else(|| kernel_error("factory has no CreateAllocator; use a plugin that provides its registered allocator"))?;
@@ -1187,11 +1284,17 @@ impl DeviceAllocator {
                 allocation_len, spec.dtype, spec.shape
             )));
         }
-        if !live.insert(token) {
+        if live.contains(&token)
+            || !self.runtime.device.as_ref().expect("registered Device allocator")
+                .allocations.lock().map_err(|_| {
+                    kernel_error("Device allocation registry is poisoned; recreate the runtime before acquiring another owner")
+                })?.insert(token.addr())
+        {
             return Err(kernel_error(
                 "allocator returned the same live token twice; use an allocator that keeps input and output storage separate",
             ));
         }
+        live.insert(token);
         Ok(DeviceBuffer {
             token,
             len: spec.len,
@@ -1310,10 +1413,7 @@ fn compute_and_flush(
     index: usize,
     compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
 ) -> std::result::Result<(), ComputeFailure> {
-    context.device_submission_active = true;
-    let status = compute(ptr::from_mut(context).cast());
-    context.device_submission_active = false;
-    if let Err(error) = check_compute_status(&runtime.path, index, status) {
+    if let Err(error) = invoke_device_compute(context, runtime, index, compute) {
         #[allow(
             clippy::unnecessary_cast,
             reason = "OrtErrorCode is platform-dependent"
@@ -1346,6 +1446,18 @@ fn compute_and_flush(
         stream.flush(index)?;
     }
     Ok(())
+}
+
+fn invoke_device_compute(
+    context: &mut HostKernelContext<'_>,
+    runtime: &PluginRuntime,
+    index: usize,
+    compute: impl FnOnce(*mut ort::OrtKernelContext) -> ort::OrtStatusPtr,
+) -> Result<()> {
+    context.device_submission_active = true;
+    let status = compute(ptr::from_mut(context).cast());
+    context.device_submission_active = false;
+    check_compute_status(&runtime.path, index, status)
 }
 
 enum SubmissionInput<'a> {
@@ -1480,6 +1592,11 @@ fn submit(
                 "Device invocation is reserved by an external producer; retry after its acquisition completes",
             ));
         }
+        DeviceTransaction::PreparingDispatch | DeviceTransaction::PendingDispatch => {
+            return Err(kernel_error(
+                "a Device dispatch is pending; finish it before starting a new invocation",
+            ));
+        }
         DeviceTransaction::Quarantined => {
             return Err(kernel_error(
                 "a previous submission has no completion receipt; this plan is quarantined, restart the process before retrying",
@@ -1489,23 +1606,7 @@ fn submit(
     let mut live = HashSet::new();
     for (spec, input) in contract.inputs.iter().zip(&inputs) {
         if let SubmissionInput::Resident(value) = input {
-            let HostOrtValueStorage::Resident(buffer) = &value.storage else {
-                unreachable!("resident tensor owns a Device allocation");
-            };
-            let expected = HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape)
-                .map_err(kernel_error)?;
-            if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
-                || buffer.info != boundary.info
-                || buffer.len != spec.len
-                || value.tensor.dtype != expected.dtype
-                || value.tensor.dims != expected.dims
-                || !live.insert(buffer.token)
-            {
-                return Err(kernel_error(format!(
-                    "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
-                    spec.dtype, spec.shape
-                )));
-            }
+            check_resident_input(runtime, boundary.info, spec, value, &mut live)?;
         }
     }
     let stream = InvocationStream::create(runtime, boundary)?;
@@ -1572,15 +1673,16 @@ fn submit(
     let mut context = HostKernelContext::device(device_inputs, outputs);
     if stream.is_some() {
         context.device_scratch = Some(std::cell::RefCell::new(DeviceScratch {
-            allocator,
             info: boundary.info,
             live,
-            buffers: Vec::new(),
-            replay: None,
+            backing: ScratchBacking::Allocating {
+                allocator,
+                buffers: Vec::new(),
+            },
         }));
     }
     let state = State::create(shared)?;
-    context.stream = stream;
+    context.stream = stream.map(ComputeStream::Owned);
     if !producers.is_empty() {
         let stream = context.stream.as_ref().ok_or_else(|| {
             kernel_error("external producer requires a stream-aware Device invocation")
@@ -1676,7 +1778,7 @@ fn submit(
                         if legacy_readback {
                             None
                         } else {
-                            stream.as_ref()
+                            stream.as_deref()
                         },
                     )?;
             }
@@ -1744,6 +1846,33 @@ fn submit(
     })
 }
 
+fn check_resident_input<'a>(
+    runtime: &Arc<PluginRuntime>,
+    info: *const ort::OrtMemoryInfo,
+    spec: &TensorSpec,
+    value: &'a HostOrtValue,
+    live: &mut HashSet<*mut c_void>,
+) -> Result<&'a Rc<DeviceBuffer>> {
+    let HostOrtValueStorage::Resident(buffer) = &value.storage else {
+        unreachable!("resident tensor owns a Device allocation");
+    };
+    let expected =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
+        || buffer.info != info
+        || buffer.len != spec.len
+        || value.tensor.dtype != expected.dtype
+        || value.tensor.dims != expected.dims
+        || !live.insert(buffer.token)
+    {
+        return Err(kernel_error(format!(
+            "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
+            spec.dtype, spec.shape
+        )));
+    }
+    Ok(buffer)
+}
+
 fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
     let HostOrtValueStorage::Device(buffer) = value.storage else {
         unreachable!("completed resident output owns a Device allocation");
@@ -1785,6 +1914,11 @@ pub(super) fn upload_resident_input(
         DeviceTransaction::Acquiring => {
             return Err(kernel_error(
                 "Device invocation is reserved by an external producer; retry after acquisition",
+            ));
+        }
+        DeviceTransaction::PreparingDispatch | DeviceTransaction::PendingDispatch => {
+            return Err(kernel_error(
+                "a Device dispatch is pending; finish it before uploading an input",
             ));
         }
         DeviceTransaction::Quarantined => {
@@ -2036,6 +2170,19 @@ mod tests {
         use std::cell::Cell;
 
         type MockAllocation = [u32; 4];
+        type ReentryHook = Box<dyn FnOnce()>;
+        type FreeHandoff = Box<dyn FnOnce(*mut c_void)>;
+        thread_local! {
+            static BOUND_REENTRY: RefCell<Option<ReentryHook>> = const { RefCell::new(None) };
+            static FREE_HANDOFF: RefCell<Option<FreeHandoff>> = const { RefCell::new(None) };
+            static LAST_ALLOCATION: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
+            static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
+        }
+        fn run_reentry_hook() {
+            if let Some(hook) = BOUND_REENTRY.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+        }
 
         #[repr(C)]
         struct Allocator {
@@ -2047,10 +2194,19 @@ mod tests {
                 return ptr::null_mut();
             }
             DEVICE_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if DUPLICATE_NEXT.with(|flag| flag.replace(false)) {
+                return LAST_ALLOCATION.with(Cell::get);
+            }
             let fill = FIXED_POISON.with(|poison| if poison.get() { 0x7e00_7e00 } else { 0 });
-            Box::into_raw(Box::new([fill; 4])).cast()
+            let token = Box::into_raw(Box::new([fill; 4])).cast();
+            LAST_ALLOCATION.with(|last| last.set(token));
+            token
         }
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
+            if let Some(handoff) = FREE_HANDOFF.with(|slot| slot.borrow_mut().take()) {
+                handoff(data);
+                return;
+            }
             let value = unsafe { Box::from_raw(data.cast::<MockAllocation>()) };
             DEVICE_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if value[0] == SCRATCH_MARKER {
@@ -2099,6 +2255,7 @@ mod tests {
             raw.cast()
         }
         unsafe extern "C" fn flush(raw: *mut ort::OrtSyncStreamImpl) -> ort::OrtStatusPtr {
+            run_reentry_hook();
             FLUSHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if FAIL_FLUSH.load(std::sync::atomic::Ordering::Relaxed) {
                 return status_error("fake flush could not prove completion");
@@ -2288,6 +2445,7 @@ mod tests {
             state: *mut c_void,
             ctx: *mut ort::OrtKernelContext,
         ) -> ort::OrtStatusPtr {
+            run_reentry_hook();
             let api = unsafe { &*host::ort_api() };
             let (mut input, mut output, mut src, mut dst, mut stream) = (
                 ptr::null(),
@@ -2334,6 +2492,7 @@ mod tests {
                     return status;
                 }
                 let mut scratch = ptr::null_mut();
+                (*stream.cast::<Stream>()).rejected_before_scratch = false;
                 let status = api.KernelContext_GetScratchBuffer.unwrap()(
                     ctx,
                     descriptor,
@@ -2341,6 +2500,7 @@ mod tests {
                     &mut scratch,
                 );
                 if !status.is_null() {
+                    (*stream.cast::<Stream>()).rejected_before_scratch = true;
                     return status;
                 }
                 if scratch.is_null() || scratch == dst {
@@ -2348,6 +2508,21 @@ mod tests {
                 }
                 *scratch.cast::<u32>() = SCRATCH_MARKER;
                 (*stream.cast::<Stream>()).scratch = scratch.cast();
+                if info.addr() == 5 {
+                    // This fixture intentionally ignores the failure after
+                    // the first successful workspace allocation.
+                    for bytes in [5, 4] {
+                        let status = api.KernelContext_GetScratchBuffer.unwrap()(
+                            ctx,
+                            descriptor,
+                            bytes,
+                            &mut scratch,
+                        );
+                        if !status.is_null() {
+                            api.ReleaseStatus.unwrap()(status);
+                        }
+                    }
+                }
                 let mut count = 0;
                 let status = api.KernelContext_GetOutputCount.unwrap()(ctx, &mut count);
                 if !status.is_null() {
@@ -2750,12 +2925,7 @@ mod tests {
                 device: None,
             }
         }
-        let boundary = || {
-            Some(DeviceBoundary {
-                info: memory,
-                transaction: Mutex::new(DeviceTransaction::Idle),
-            })
-        };
+        let boundary = || Some(DeviceBoundary::new(memory));
         let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
         let kernel = super::super::PluginCompiledKernel {
             shared: shared(owner.clone(), 0),
@@ -2823,6 +2993,181 @@ mod tests {
             SYNCHRONOUS_COPIES.load(std::sync::atomic::Ordering::Relaxed),
             2
         );
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let stream = Rc::new(invocation.open_device_stream().unwrap());
+            let second_stream = invocation.open_device_stream().unwrap();
+            let loan = stream.allocate(4).unwrap();
+            let frees = DEVICE_FREES.load(Relaxed);
+            DUPLICATE_NEXT.with(|flag| flag.set(true));
+            let error = second_stream.allocate(4).err().unwrap().to_string();
+            assert!(error.contains("same live token twice"), "{error}");
+            assert_eq!(
+                DEVICE_FREES.load(Relaxed),
+                frees,
+                "a duplicate token is not a second owner"
+            );
+            drop(loan);
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees + 1);
+            let HostOrtValueStorage::Resident(prior) = &first.0.storage else {
+                panic!("expected resident input from the legacy invocation");
+            };
+            LAST_ALLOCATION.with(|last| last.set(prior.token));
+            DUPLICATE_NEXT.with(|flag| flag.set(true));
+            let error = second_stream.allocate(4).err().unwrap().to_string();
+            assert!(error.contains("same live token twice"), "{error}");
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees + 1);
+            let reusable = stream.allocate(4).unwrap();
+            let replacement = Rc::new(RefCell::new(None));
+            let issued = replacement.clone();
+            FREE_HANDOFF.with(|slot| {
+                slot.replace(Some(Box::new(move |released| {
+                    LAST_ALLOCATION.with(|last| last.set(released));
+                    DUPLICATE_NEXT.with(|flag| flag.set(true));
+                    *issued.borrow_mut() = Some(second_stream.allocate(4).unwrap());
+                })));
+            });
+            drop(reusable);
+            drop(
+                replacement
+                    .borrow_mut()
+                    .take()
+                    .expect("allocator reused its released token"),
+            );
+            let prepare = |scratch_bytes| {
+                invocation
+                    .prepare_bound_dispatch(
+                        &stream,
+                        &[&first],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(scratch_bytes).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            };
+            let mut output = vec![stream.allocate(4).unwrap()];
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let error = invocation
+                .prepare_bound_warmup(&stream, &[&first], &mut output, 3, None)
+                .unwrap()
+                .run()
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("3-byte budget"), "{error}");
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            let mut output = vec![stream.allocate(4).unwrap()];
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let mut warm = invocation
+                .prepare_bound_warmup(&stream, &[&first], &mut output, 4, None)
+                .unwrap()
+                .run()
+                .unwrap();
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations + 1);
+            assert_eq!(warm.outputs.len(), 1);
+            assert_eq!(warm.scratch.len(), 1);
+            assert_eq!(warm.scratch[0].byte_len(), 4);
+            let mut first_call = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut vec![stream.allocate(4).unwrap()],
+                    &mut warm.scratch,
+                    None,
+                )
+                .unwrap();
+            assert!(warm.scratch.is_empty());
+            let mut blocked_call = prepare(3);
+            let mut held_outputs = vec![stream.allocate(4).unwrap()];
+            let mut held_scratch = vec![stream.allocate(4).unwrap()];
+            let check_reentry = || {
+                let stream = stream.clone();
+                let runtime = owner.clone();
+                BOUND_REENTRY.with(|slot| {
+                    slot.replace(Some(Box::new(move || {
+                        let boundary = runtime.device.as_ref().unwrap();
+                        assert_eq!(
+                            *boundary.transaction.try_lock().unwrap(),
+                            DeviceTransaction::PendingDispatch
+                        );
+                        let error = stream.allocate(4).err().unwrap().to_string();
+                        assert!(error.contains("PendingDispatch"), "{error}");
+                    })))
+                });
+            };
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            check_reentry();
+            let pending = first_call.enqueue().unwrap();
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let error = stream.readback(&first).unwrap_err().to_string();
+            assert!(error.contains("PendingDispatch"), "{error}");
+            let frees = DEVICE_FREES.load(Relaxed);
+            let error = blocked_call.enqueue().err().unwrap().to_string();
+            assert!(error.contains("PendingDispatch"), "{error}");
+            assert_eq!(
+                DEVICE_FREES.load(Relaxed),
+                frees,
+                "busy enqueue keeps the prepared loans"
+            );
+            let error = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut held_outputs,
+                    &mut held_scratch,
+                    None,
+                )
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("PendingDispatch"), "{error}");
+            assert_eq!(held_outputs.len(), 1);
+            assert_eq!(held_scratch.len(), 1);
+            assert_eq!(
+                DEVICE_FREES.load(Relaxed),
+                frees,
+                "busy prepare leaves caller loans untouched"
+            );
+            check_reentry();
+            let result = pending.finish_with_scratch().unwrap();
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let HostOrtValueStorage::Resident(buffer) = &result.outputs[0].0.storage else {
+                panic!("expected a completed resident output");
+            };
+            assert_eq!(unsafe { *buffer.token.cast::<u32>() }, 44);
+            assert_eq!(result.scratch.len(), 1);
+            assert_eq!(result.scratch[0].byte_len(), 4);
+            let error = blocked_call
+                .enqueue()
+                .unwrap()
+                .finish()
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("needs 4 bytes but has 3"), "{error}");
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
+            assert_eq!(
+                DEVICE_ALLOCS.load(Relaxed),
+                allocations,
+                "scratch shortage must not allocate"
+            );
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Idle
+            );
+            BOUND_REENTRY.with(|slot| {
+                slot.replace(Some(Box::new(move || {
+                    let error = stream.allocate(4).err().unwrap().to_string();
+                    assert!(error.contains("inside another callback"), "{error}");
+                })));
+            });
+            run_single(PluginDeviceInput::Resident(&first)).unwrap();
+        }
         let other = super::super::PluginCompiledKernel {
             shared: shared(Arc::new(runtime(&mut factory, &mut ep, boundary())), 0),
         };
@@ -3794,6 +4139,112 @@ mod tests {
             released
         );
 
+        for abandon in [false, true] {
+            use std::sync::atomic::Ordering::Relaxed;
+            let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+            let compiled = super::super::PluginCompiledKernel {
+                shared: shared(owner.clone(), 0),
+            };
+            let invocation = compiled
+                .prepare_device_invocation(&[PluginOutputDisposition::Resident])
+                .unwrap();
+            let input = invocation
+                .upload_input(0, &42_u32.to_ne_bytes(), None)
+                .unwrap();
+            let stream = invocation.open_device_stream().unwrap();
+            let pending = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&input],
+                    &mut vec![stream.allocate(4).unwrap()],
+                    &mut vec![stream.allocate(4).unwrap()],
+                    None,
+                )
+                .unwrap()
+                .enqueue()
+                .unwrap();
+            let flushes = FLUSHES.load(Relaxed);
+            let frees = DEVICE_FREES.load(Relaxed);
+            let states = STATE_RELEASES.load(Relaxed);
+            drop((input, stream));
+            if abandon {
+                drop(pending);
+            } else {
+                FAIL_FLUSH.store(true, Relaxed);
+                let error = pending.finish().err().unwrap().to_string();
+                FAIL_FLUSH.store(false, Relaxed);
+                assert!(
+                    error.contains("fake flush could not prove completion"),
+                    "{error}"
+                );
+            }
+            assert_eq!(FLUSHES.load(Relaxed), flushes + usize::from(!abandon));
+            assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+            assert_eq!(STATE_RELEASES.load(Relaxed), states);
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                DeviceTransaction::Quarantined
+            );
+        }
+
+        for fail_fence in [false, true] {
+            use std::sync::atomic::Ordering::Relaxed;
+            let owner = Arc::new(runtime(&mut factory, &mut ep, boundary()));
+            let compiled = super::super::PluginCompiledKernel {
+                shared: shared(owner.clone(), 5),
+            };
+            let invocation = compiled
+                .prepare_device_invocation(&[PluginOutputDisposition::Resident; 2])
+                .unwrap();
+            let input = invocation
+                .upload_input(0, &42_u32.to_ne_bytes(), None)
+                .unwrap();
+            let stream = invocation.open_device_stream().unwrap();
+            let mut warm = invocation
+                .prepare_bound_warmup(
+                    &stream,
+                    &[&input],
+                    &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
+                    8,
+                    None,
+                )
+                .unwrap();
+            let (allocs, frees, states) = (
+                DEVICE_ALLOCS.load(Relaxed),
+                DEVICE_FREES.load(Relaxed),
+                STATE_RELEASES.load(Relaxed),
+            );
+            FAIL_FLUSH.store(fail_fence, Relaxed);
+            let error = warm.run().err().unwrap().to_string();
+            FAIL_FLUSH.store(false, Relaxed);
+            assert!(
+                error.contains("request for 5 bytes exceeds the remaining 4 bytes"),
+                "{error}"
+            );
+            assert_eq!(error.contains("quarantined"), fail_fence, "{error}");
+            assert_eq!(
+                DEVICE_ALLOCS.load(Relaxed),
+                allocs + 1,
+                "retry after refusal must not allocate"
+            );
+            assert_eq!(
+                DEVICE_FREES.load(Relaxed),
+                frees + if fail_fence { 0 } else { 3 }
+            );
+            assert_eq!(
+                STATE_RELEASES.load(Relaxed),
+                states + usize::from(!fail_fence)
+            );
+            assert_eq!(
+                *owner.device.as_ref().unwrap().transaction.lock().unwrap(),
+                if fail_fence {
+                    DeviceTransaction::Quarantined
+                } else {
+                    DeviceTransaction::Idle
+                }
+            );
+        }
+
         unsafe { memory_info::release(memory) };
     }
 
@@ -3987,11 +4438,11 @@ mod tests {
                 ))
                 .unwrap();
             let mut context = HostKernelContext::device(vec![], vec![output]);
-            context.stream = Some(InvocationStream {
+            context.stream = Some(ComputeStream::Owned(InvocationStream {
                 raw: raw.cast(),
                 release,
                 runtime: runtime.clone(),
-            });
+            }));
             let stream = context.stream.as_ref().unwrap();
             assert!(
                 stream
@@ -4111,10 +4562,7 @@ mod tests {
                 release_factory: None,
                 compute_infos: vec![],
                 registered_device: None,
-                device: Some(DeviceBoundary {
-                    info,
-                    transaction: Mutex::new(DeviceTransaction::Idle),
-                }),
+                device: Some(DeviceBoundary::new(info)),
             })
         };
         let owner = runtime();

@@ -233,7 +233,7 @@ fn fused_swiglu_m1_rows8_matches_scalar_silu_product_bit_for_bit() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn avx2_q8_0_rows8_does_not_saturate_at_signed_byte_extremes() {
-    if !simd::has_avx2_f16c() {
+    if !crate::isa::avx2_f16c() {
         return;
     }
     let k = 32;
@@ -273,8 +273,8 @@ fn avx2_q8_0_rows8_does_not_saturate_at_signed_byte_extremes() {
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn avx_vnni_q8_0_q5_0_q4_0_rows8_and_gemm4_match_scalar_bit_for_bit() {
-    let run_vex = simd::has_avx_vnni_f16c();
-    let run_evex = simd::has_avx512_vnni_f16c();
+    let run_vex = crate::isa::avx_vnni_f16c();
+    let run_evex = crate::isa::avx512_vnni_f16c();
     if !run_vex && !run_evex {
         return;
     }

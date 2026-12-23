@@ -1355,11 +1355,30 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
         graph
             .model_functions
             .insert(ModelFunctionKey::from_function(&f), function);
+        let provider = Arc::new(PluginExecutionProvider::new(spec.clone(), cpu.clone())?);
+        if !gather && !tamper && !extra && !short {
+            let store = nxrt_loader::WeightStore::new();
+            let resolver = nxrt_executor::WeightStoreInitializerResolver(&store);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+            let offers =
+                nxrt_ep_api::SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None)?;
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].input_values, [x, weight]);
+            assert_eq!(offers[0].output_values, [y]);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+        }
         let builder = InferenceSession::builder()
-            .execution_provider(Arc::new(PluginExecutionProvider::new(
-                spec.clone(),
-                cpu.clone(),
-            )?))
+            .execution_provider(provider)
             .option("optimization", "none");
         if tamper {
             // Isolate executable IR tampering without altering the canonical declaration.
@@ -1618,6 +1637,128 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_selected_regions_share_one_device_runtime()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{PluginDeviceTensor, PluginOutputDisposition, PreparedDeviceInvocation};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+    use nxrt_session::plugin_interop::StrictDeviceRegionOffer;
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let [expanded, a, root, difference, y] = ["expanded", "a", "root", "difference", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([1, 2])));
+    let scale = source.create_named_value("scale", DataType::Float32, static_shape([2]));
+    source.set_initializer(
+        scale,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Float32,
+            vec![2],
+            [3_f32, 2.].into_iter().flat_map(f32::to_le_bytes).collect(),
+        ))),
+    );
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    let first = source.insert_node(unsqueeze);
+    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![a]));
+    let retained = [source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(a)], vec![root]))];
+    let second = source.insert_node(Node::new(
+        NodeId(0),
+        "Sub",
+        vec![Some(a), Some(root)],
+        vec![difference],
+    ));
+    source.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(difference), Some(scale)],
+        vec![y],
+    ));
+
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
+    let weights = nxrt_loader::WeightStore::new();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(&weights);
+    let offers = provider.strict_device_region_offers(&source, &resolver, None, &[&retained])?;
+    assert_eq!(offers.len(), 2);
+    assert!(offers[0].claim().node_ids.contains(&first));
+    assert_eq!(offers[0].runtime_inputs(), [x]);
+    assert_eq!(offers[0].claim().output_values, [a]);
+    assert!(offers[1].claim().node_ids.contains(&second));
+    assert_eq!(offers[1].runtime_inputs(), [a, root]);
+    assert!(offers[1].claim().input_values.contains(&scale));
+    assert_eq!(offers[1].claim().output_values, [y]);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    // SAFETY: this test loads the first-party CUDA cdylib built from this
+    // checkout; each compile on one factory owns distinct ComputeInfo and weights.
+    let kernels = unsafe { StrictDeviceRegionOffer::compile_together(offers) }?;
+    let [first, second]: [_; 2] = kernels
+        .try_into()
+        .unwrap_or_else(|_| panic!("expected two compiled kernels"));
+    let first = first.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let second = second.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let stream = first.open_device_stream()?;
+    let run = |invocation: &PreparedDeviceInvocation, inputs: &[&PluginDeviceTensor]| {
+        let mut output = vec![stream.allocate(8)?];
+        let mut warmed = invocation
+            .prepare_bound_warmup(&stream, inputs, &mut output, 64 << 10, None)?
+            .run()?;
+        assert!(
+            !warmed.scratch.is_empty(),
+            "the routed intermediates need Device workspace"
+        );
+        let cold = stream.readback(&warmed.outputs[0])?;
+        let sizes: Vec<_> = warmed.scratch.iter().map(|loan| loan.byte_len()).collect();
+        for _ in 0..2 {
+            warmed = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    inputs,
+                    &mut vec![stream.allocate(8)?],
+                    &mut warmed.scratch,
+                    None,
+                )?
+                .enqueue()?
+                .finish_with_scratch()?;
+            assert_eq!(
+                warmed
+                    .scratch
+                    .iter()
+                    .map(|loan| loan.byte_len())
+                    .collect::<Vec<_>>(),
+                sizes
+            );
+        }
+        assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
+        Ok::<_, nxrt_ep_api::EpError>(warmed.outputs.pop().expect("one completed output"))
+    };
+    let before = first.upload_input(
+        0,
+        &[-4_f32, 4.]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect::<Vec<_>>(),
+        None,
+    )?;
+    let device_a = run(&first, &[&before])?;
+    let host_a = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_a)?)?;
+    assert_eq!(host_a.to_vec_f32(), [0., 4.]);
+    let mut cpu = InferenceSession::from_graph(source.isolate_region(&retained, &[a], &[root])?)?;
+    let host_root = cpu.run(&[("a", &host_a)])?;
+    let device_root = second.upload_input(1, host_root[0].as_bytes(), None)?;
+    let device_y = run(&second, &[&device_a, &device_root])?;
+    let actual = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_y)?)?;
+    assert_eq!(actual.to_vec_f32(), [0., 4.]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
     check_governed_cuda_legacy_region(false, false)
 }
@@ -1760,6 +1901,18 @@ fn governed_legacy_session(
     ledger: Arc<nxrt_memory_governor::LeaseLedger>,
     geometry: PluginDeviceGeometry,
 ) -> SessionResult {
+    Ok(InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(governed_legacy_provider(ledger, geometry)?)
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?)
+}
+
+fn governed_legacy_provider(
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+    geometry: PluginDeviceGeometry,
+) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_governor::LedgerGovernor;
 
@@ -1778,12 +1931,7 @@ fn governed_legacy_session(
             geometry,
         )
     }?;
-    Ok(InferenceSession::builder()
-        .model_graph(source, Default::default())
-        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
-        .build()?)
+    Ok(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
 }
 
 fn check_governed_cuda_legacy_region(
@@ -1853,8 +2001,7 @@ fn check_governed_cuda_legacy_region(
     ));
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
-    let session = governed_legacy_session(
-        source,
+    let provider = governed_legacy_provider(
         ledger.clone(),
         if symbolic {
             PluginDeviceGeometry::Symbolic
@@ -1862,30 +2009,58 @@ fn check_governed_cuda_legacy_region(
             PluginDeviceGeometry::Static
         },
     )?;
-    assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().opset_import(""), Some(11));
-    assert_eq!(session.graph().inputs(), [x]);
-    if !with_weights {
-        assert!(session.graph().initializers().is_empty());
-    }
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("one CUDA artifact must cover the complete source region");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    let mut mixed = source.clone();
+    let terminal = mixed.create_named_value(
+        "terminal",
+        DataType::Float32,
+        mixed.value(y).shape().to_vec(),
+    );
+    let retained = [mixed.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![terminal]))];
+    mixed.set_outputs(vec![terminal]);
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = provider.strict_device_region_offers(&mixed, &resolver, None, &[&retained])?;
+    let Ok([offer]) = <[_; 1]>::try_from(offers) else {
+        panic!("the remaining region must be offered as one closed CUDA claim");
+    };
+    let claim = offer.claim();
+    assert_eq!(claim.node_ids.len(), source.num_nodes());
+    assert!(
+        claim
+            .node_ids
+            .iter()
+            .all(|id| source.try_node(*id).is_some())
+    );
+    assert_eq!(offer.runtime_inputs(), [x]);
+    assert_eq!(claim.input_values[0], x);
+    assert_eq!(claim.input_values.len(), 1 + source.initializers().len());
+    assert!(
+        source
+            .initializers()
+            .keys()
+            .all(|id| claim.input_values.contains(id))
+    );
+    assert_eq!(claim.output_values, [y]);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "discovery must not upload private literals or weights"
+    );
+    let kernel = offer.compile()?;
+    assert_eq!(mixed.opset_import(""), Some(11));
+    assert_eq!(kernel.registered_device_ordinal(), Some(0));
+    drop(mixed);
+    drop(source);
+    drop(weights);
+    drop(provider);
     assert!(
         ledger.used(Tier::Device) > 0,
         "converted axes are funded on device"
     );
 
-    let invocation = artifact
-        .kernel()
-        .prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let invocation = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let bound = kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let stream = bound.open_device_stream()?;
     let cases: [(&[f32], &[f32]); 2] = if symbolic {
         [
             (&[-3., 2.], &[1., 5.]),
@@ -1921,9 +2096,42 @@ fn check_governed_cuda_legacy_region(
                 .flat_map(f32::to_ne_bytes)
                 .collect::<Vec<_>>()
         );
+        if with_weights {
+            let mut undersized = bound.prepare_bound_dispatch(
+                &stream,
+                &[&resident],
+                &mut vec![stream.allocate(bytes.len())?],
+                &mut vec![stream.allocate(1)?],
+                extents.as_ref(),
+            )?;
+            let Err(error) = undersized.enqueue()?.finish() else {
+                panic!("an undersized caller scratch loan must not fall back to allocation");
+            };
+            assert!(
+                error.to_string().contains("1 bytes of caller backing"),
+                "{error}"
+            );
+        }
+        let output = stream.allocate(bytes.len())?;
+        let mut scratch = (0..4)
+            .map(|_| stream.allocate(256))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pending = bound
+            .prepare_bound_dispatch(
+                &stream,
+                &[&resident],
+                &mut vec![output],
+                &mut scratch,
+                extents.as_ref(),
+            )?
+            .enqueue()?;
+        let outputs = pending.finish()?;
+        assert_eq!(&stream.readback(&outputs[0])?, bytes);
     }
+    drop(stream);
+    drop(bound);
     drop(invocation);
-    drop(session);
+    drop(kernel);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));

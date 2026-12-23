@@ -959,12 +959,14 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
     let neg = split.create_named_value("neg", DataType::Float32, vec![n.into()]);
     split.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![neg]));
     split.add_output(neg);
+    let mut forwarding = graph.clone();
+    forwarding.add_output(x);
 
     let short = Tensor::from_f32(&[2], &[0., 1.]).unwrap();
     let long = Tensor::from_f32(&[3], &[4., 5., 6.]).unwrap();
     let override_weight = Tensor::from_f32(&[3], &[1., 10., 100.]).unwrap();
     let cpu_builder = || crate::InferenceSession::builder().device(crate::DevicePreference::Cpu);
-    for (graph, adopts_root) in [(graph, true), (split, false)] {
+    for (graph, adopts_root) in [(graph, true), (split, true), (forwarding, false)] {
         let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
         let weights = Arc::new(nxrt_loader::WeightStore::new());
         let bound = cpu_builder()
@@ -1058,7 +1060,7 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     let extra = graph.create_named_value("extra", DataType::Float32, static_shape([2]));
     let abs = graph.create_named_value("abs", DataType::Float32, static_shape([2]));
     graph.add_input(extra);
-    graph.add_output(abs);
+    graph.set_outputs(vec![abs, y]);
     graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(extra)], vec![abs]));
     nxrt_loader::write_model(&nxrt_loader::Model::new(&graph), &split).unwrap();
     let mut labels = Graph::new();
@@ -1183,10 +1185,6 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
             .build()
             .unwrap(),
         crate::InferenceSession::builder()
-            .model(&split)
-            .build()
-            .unwrap(),
-        crate::InferenceSession::builder()
             .model(&whole)
             .option("ep.context_enable", "1")
             .build()
@@ -1194,6 +1192,15 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     ] {
         assert!(!session.exec.core().adopted_native_host_program());
     }
+    let mut split = crate::InferenceSession::builder()
+        .model(&split)
+        .build()
+        .unwrap();
+    assert!(split.exec.core().adopted_native_host_program());
+    let extra = Tensor::from_f32(&[2], &[-5., 6.]).unwrap();
+    let outputs = split.run(&[("extra", &extra), ("x", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [5., 6.]);
+    assert_eq!(outputs[1].to_vec_f32(), [1., 0., 3., 0.]);
     let mut managed = crate::InferenceSession::builder()
         .model(managed)
         .build()
@@ -1232,12 +1239,12 @@ fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     let short = Tensor::from_f32(&[2], &[0., 1.]).unwrap();
     let long = Tensor::from_f32(&[3], &[4., 5., 6.]).unwrap();
     let replacement = Tensor::from_f32(&[3], &[1., 10., 100.]).unwrap();
-    for (model, adopted) in [(dynamic, true), (dynamic_split, false)] {
+    for model in [dynamic, dynamic_split] {
         let mut dynamic = crate::InferenceSession::builder()
             .model(model)
             .build()
             .unwrap();
-        assert_eq!(dynamic.exec.core().adopted_native_host_program(), adopted);
+        assert!(dynamic.exec.core().adopted_native_host_program());
         assert_eq!(dynamic.graph().overridable_initializer_inputs().count(), 1);
         let retained = dynamic.run(&[("x", &short)]).unwrap();
         assert_eq!(retained[0].to_vec_f32(), [2., 4.]);

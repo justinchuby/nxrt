@@ -694,7 +694,7 @@ mod softmax_avx2 {
     /// exponent build) and FMA (the polynomial's fused multiply-adds).
     #[inline]
     pub fn available() -> bool {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        crate::isa::avx2_fma()
     }
 
     /// At and below this argument, f32 `exp` has underflowed to the (sub)normals

@@ -28,7 +28,7 @@ pub(super) struct PluginRuntime {
     pub(super) ep: *mut ort::OrtEp,
     pub(super) release_factory:
         Option<unsafe extern "C" fn(*mut ort::OrtEpFactory) -> *mut ort::OrtStatus>,
-    pub(super) compute_infos: Vec<*mut ort::OrtNodeComputeInfo>,
+    pub(super) compute_infos: Vec<Vec<*mut ort::OrtNodeComputeInfo>>,
     pub(super) registered_device: Option<super::device::RegisteredDevice>,
     pub(super) device: Option<super::device::DeviceBoundary>,
 }
@@ -40,6 +40,21 @@ impl PluginRuntime {
     pub(super) fn load_from_library(
         library: &super::PluginLibrary,
         registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(library, registration_name, false)
+    }
+
+    pub(super) fn load_for_device_batch(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+    ) -> Result<Self> {
+        Self::load(library, registration_name, true)
+    }
+
+    fn load(
+        library: &super::PluginLibrary,
+        registration_name: Option<&CStr>,
+        require_compile_rollback: bool,
     ) -> Result<Self> {
         let library_path = &library.path;
         let mut runtime = Self::create_factory(library, registration_name)?;
@@ -138,15 +153,17 @@ impl PluginRuntime {
             });
         }
         runtime.ep = ep;
+        if require_compile_rollback && unsafe { (*ep).ReleaseNodeComputeInfos }.is_none() {
+            return Err(runtime.load_error(
+                "selected Device regions require ReleaseNodeComputeInfos for rollback; use a plugin that releases compiled groups",
+            ));
+        }
         if let Some(registration) = &runtime.registered_device {
             let explicit = runtime.default_memory_device()?;
             let info = registration.resolve(explicit).ok_or_else(|| runtime.load_error(
                 &format!("default memory {explicit:?} does not match a registered device allocator (including alignment); use a plugin that registers its device default with EpDevice_AddAllocatorInfo"),
             ))?;
-            runtime.device = Some(super::device::DeviceBoundary {
-                info,
-                transaction: Mutex::new(super::device::DeviceTransaction::Idle),
-            });
+            runtime.device = Some(super::device::DeviceBoundary::new(info));
         } else {
             runtime.require_host_memory_boundary()?;
         }
@@ -414,11 +431,9 @@ impl Drop for PluginRuntime {
                 && !self.compute_infos.is_empty()
                 && let Some(release_infos) = (*self.ep).ReleaseNodeComputeInfos
             {
-                release_infos(
-                    self.ep,
-                    self.compute_infos.as_mut_ptr(),
-                    self.compute_infos.len(),
-                );
+                for batch in self.compute_infos.iter_mut().rev() {
+                    release_infos(self.ep, batch.as_mut_ptr(), batch.len());
+                }
             }
             if !self.ep.is_null()
                 && let Some(release_ep) = (*self.factory).ReleaseEp
@@ -525,6 +540,78 @@ pub struct PreparedDeviceInvocation {
 }
 
 impl PreparedDeviceInvocation {
+    /// Open an explicit submission stream for this exact strict Device runtime.
+    pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
+        super::device::PluginDeviceStream::new(&self.kernel.shared)
+    }
+
+    /// Bind one invocation with completed resident inputs and the caller's
+    /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
+    /// outside graph capture. Validation or busy rejection leaves the loans
+    /// with the caller. The dispatch requires an explicit completion fence.
+    pub fn prepare_bound_dispatch(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs,
+            outputs,
+            super::device::DispatchWorkspace::Loans(scratch),
+            extents,
+        )
+    }
+
+    /// Prepare a cold trial on the exact caller stream. Its explicit `run` may
+    /// allocate Device scratch up to `scratch_byte_limit` in requested bytes,
+    /// subject to the allocator's physical budget. It returns real outputs
+    /// and the scratch loans observed for this invocation after fencing.
+    pub fn prepare_bound_warmup(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch_byte_limit: usize,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceWarmup> {
+        self.prepare_dispatch_with_workspace(
+            stream,
+            inputs,
+            outputs,
+            super::device::DispatchWorkspace::Warmup {
+                byte_limit: scratch_byte_limit,
+            },
+            extents,
+        )
+        .map(super::PreparedDeviceWarmup::new)
+    }
+
+    fn prepare_dispatch_with_workspace(
+        &self,
+        stream: &super::PluginDeviceStream,
+        inputs: &[&super::PluginDeviceTensor],
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        workspace: super::device::DispatchWorkspace<'_>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PreparedDeviceDispatch> {
+        if !self.host_slots.is_empty() {
+            return Err(super::device::kernel_error(
+                "bound dispatch requires resident output dispositions; request explicit readback after finishing the dispatch",
+            ));
+        }
+        let shared = &self.kernel.shared;
+        let contract = shared
+            .device_contract
+            .as_ref()
+            .expect("prepared Device invocation");
+        let partition = contract.invocation_partition(extents)?;
+        super::device::prepare_dispatch(shared, &partition, stream, inputs, outputs, workspace)
+    }
+
     /// Prepare an explicitly certified one-entry paired recurrent recorder.
     #[doc(hidden)]
     pub fn prepare_paired_recurrent_for_turns(

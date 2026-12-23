@@ -196,6 +196,38 @@ For a complete strict Device claim, the Native host verifies that the node
 membership and full source boundary match exactly, with no duplicates. The
 Compile projection and invocation then use the model's declared port order,
 not the order in which the claimed nodes encounter their inputs and outputs.
+Source-region discovery uses the same geometry, ownership, and boundary proof
+without calling Compile. Given already retained source regions, the provider
+can offer complete strict Device claims for the remaining closed components
+in the original graph's IDs. `strict_device_region_offers` binds each offer to
+that provider, its verified graph projection, and the original initializer
+resolver. Compiling a selected offer validates that same complete region
+again and never substitutes another offer or provider. The resulting kernel
+supports the existing resident invocation path. Its prebound dispatch path
+also accepts an explicit stream, completed resident inputs, and exclusive
+output and scratch allocations from the same registered Device runtime.
+Scratch loans are whole allocations supplied in callback request order,
+preserving their device allocator's alignment without suballocating them.
+A caller can run an explicit, byte-budgeted warmup outside capture to learn
+the actual scratch requests and keep the resulting loans. After fencing each
+subsequent dispatch, it can reuse those same loans without guessing scratch
+sizes from source operators. The observed workspace is not guaranteed for
+different geometry or value-dependent requests.
+Enqueue does not allocate Device backing, stage tensors, or flush the stream
+in the Native bridge; the caller explicitly finishes the submission before
+using any output. An undersized workspace fails rather than falling back to
+allocation. An abandoned submission or unproven fence quarantines the
+runtime and retains all in-flight owners. This is not capture admission or
+ordinary mixed-session scheduling.
+
+An explicitly trusted plugin that supports successive independent `Compile`
+calls on the same EP can compile selected disjoint regions into one Device
+runtime. Each call still receives one complete region and owns its original
+initializer backing. The host publishes no kernels if any selected region
+fails, and releases previously staged ComputeInfo batches separately.
+Published regions can share a caller-opened stream and forward a completed
+resident tensor without copying it between runtimes. This is an opt-in
+contract; strict Device registration alone does not certify repeated Compile.
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
