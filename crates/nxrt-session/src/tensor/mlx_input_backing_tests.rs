@@ -1500,7 +1500,13 @@ struct MixedFixture {
     books: Arc<LedgerGovernor>,
 }
 
-fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
+enum MixedGraph {
+    Square,
+    Product,
+    RepeatedSquare,
+}
+
+fn mixed_fixture(graph: MixedGraph, scoped: bool) -> MixedFixture {
     use nxrt_ir::{Attribute, static_shape};
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let manager = ProcessMemoryManager::new().unwrap();
@@ -1544,14 +1550,14 @@ fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
     let square = g.create_named_value("square", DataType::Float32, static_shape(shape));
     let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
     g.add_input(x);
-    let factor = if with_factor {
+    let factor = if matches!(graph, MixedGraph::Product) {
         let z = g.create_named_value("z", DataType::Float32, static_shape(shape));
         g.add_input(z);
         z
     } else {
         f
     };
-    g.add_output(y);
+
     let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![f]);
     cast.attributes.insert(
         "to".into(),
@@ -1565,6 +1571,37 @@ fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
         vec![square],
     ));
     g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(square)], vec![y]));
+    let repeat = matches!(graph, MixedGraph::RepeatedSquare);
+    if repeat {
+        let low = g.create_named_value("low", DataType::Float8E4M3FN, static_shape(shape));
+        let again = g.create_named_value("again", DataType::Float32, static_shape(shape));
+        let squared = g.create_named_value("squared", DataType::Float32, static_shape(shape));
+        let result = g.create_named_value("result", DataType::Float32, static_shape(shape));
+        for (input, output, dtype) in [
+            (y, low, DataType::Float8E4M3FN),
+            (low, again, DataType::Float32),
+        ] {
+            let mut cast = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+            cast.attributes
+                .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+            g.insert_node(cast);
+        }
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(again), Some(again)],
+            vec![squared],
+        ));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(squared)],
+            vec![result],
+        ));
+        g.add_output(result);
+    } else {
+        g.add_output(y);
+    }
     let mut builder = crate::InferenceSession::builder()
         .model_graph(g, Arc::new(WeightStore::new()))
         .execution_provider(plugin);
@@ -1573,15 +1610,17 @@ fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
     }
     let session = builder.build().unwrap();
     let report = session.heterogeneous_placement_report().unwrap();
+    let (regions, mlx_nodes, cpu_nodes) = if repeat { (4, 4, 3) } else { (2, 2, 1) };
     assert!(
-        report.contains("2 partition(s)")
+        report.contains(&format!("{regions} partition(s)"))
             && report.contains("borrowing shared Host boundaries")
-            && report.contains("2 node(s) on mlx")
-            && report.contains("1 node(s) on cpu_ep"),
+            && report.contains(&format!("{mlx_nodes} node(s) on mlx"))
+            && report.contains(&format!("{cpu_nodes} node(s) on cpu_ep"))
+            && report.contains("0 cross-provider transfer(s)"),
         "{report}"
     );
     if let Some(resources) = &resources {
-        assert_eq!(session.exec.native_regions().count(), 2);
+        assert_eq!(session.exec.native_regions().count(), regions);
         for region in session.exec.native_regions() {
             assert!(Arc::ptr_eq(
                 region.execution_resources().unwrap(),
@@ -1600,6 +1639,48 @@ fn mixed_fixture(with_factor: bool, scoped: bool) -> MixedFixture {
 
 #[test]
 #[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
+fn mlx_recycles_completed_cpu_boundaries() {
+    let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
+    let MixedFixture {
+        mut session,
+        shape,
+        memory,
+        manager,
+        books,
+    } = mixed_fixture(MixedGraph::RepeatedSquare, true);
+    let before = manager.process_used(Tier::Host);
+    session.warmup(&[]).unwrap();
+    let reserved = manager.process_used(Tier::Host) - before;
+    let page = (shape[0] * 4) as u64;
+    eprintln!("CPU boundary warmup {reserved} bytes for two {page}-byte values");
+    for (byte, expected) in [(0x38, -1.), (0x40, -16.), (0x44, -81.), (0x38, -1.)] {
+        let x = Tensor::from_raw(
+            DataType::Float8E4M3FN,
+            shape.to_vec(),
+            &vec![byte; shape[0]],
+        )
+        .unwrap();
+        let outputs = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), vec![expected; shape[0]]);
+    }
+    drop(session);
+    memory.trim_idle(u64::MAX).unwrap();
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    assert_eq!(books.used(Tier::Host), 0);
+    let events: Vec<serde_json::Value> =
+        serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
+    let summary = events
+        .iter()
+        .rev()
+        .find(|e| e["name"] == "mlx.session_summary")
+        .unwrap();
+    assert_eq!(summary["args"]["managed_copied_bytes"], 0);
+    assert_eq!(summary["args"]["full_copyout_bytes"], 8 * page);
+    assert_eq!(reserved, page);
+}
+
+#[test]
+#[ignore = "requires NXRT_MLX_PLUGIN_PATH, fresh trace and actual Metal"]
 fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
     let trace = std::env::var_os("ONNXRUNTIME_EP_MLX_TRACE").unwrap();
     let MixedFixture {
@@ -1608,7 +1689,7 @@ fn mlx_routed_verify_interleaves_scoped_host_boundaries() {
         memory,
         manager,
         books,
-    } = mixed_fixture(false, true);
+    } = mixed_fixture(MixedGraph::Square, true);
     session.warmup(&[]).unwrap();
     session.enable_verify_sibling().unwrap();
     let verify = session.verify_exec.as_deref().unwrap();
@@ -1700,7 +1781,7 @@ fn check_mixed_imports(scoped: bool) {
         memory,
         manager,
         books,
-    } = mixed_fixture(true, scoped);
+    } = mixed_fixture(MixedGraph::Product, scoped);
     // z is a direct graph input of the second region. Its registered owner
     // must survive routing alongside f, the warmed CPU-produced boundary.
     let cpu = CpuExecutionProvider::initialized_with_resources(
@@ -1763,6 +1844,16 @@ fn check_mixed_imports(scoped: bool) {
 #[test]
 #[ignore = "requires the completion-test-probe plugin in a fresh process and actual Metal"]
 fn mlx_mixed_failed_join_blocks_cpu_overwrite() {
+    check_mixed_failed_join(MixedGraph::Square);
+}
+
+#[test]
+#[ignore = "requires the completion-test-probe plugin in a fresh process and actual Metal"]
+fn mlx_recycled_boundary_blocks_overwrite_after_failed_join() {
+    check_mixed_failed_join(MixedGraph::RepeatedSquare);
+}
+
+fn check_mixed_failed_join(graph: MixedGraph) {
     use std::{
         sync::mpsc,
         time::{Duration, Instant},
@@ -1774,7 +1865,7 @@ fn mlx_mixed_failed_join_blocks_cpu_overwrite() {
     let worker = std::thread::spawn(move || {
         let MixedFixture {
             mut session, shape, ..
-        } = mixed_fixture(false, false);
+        } = mixed_fixture(graph, false);
         session.warmup(&[]).unwrap();
         let mut run = |byte| {
             let x = Tensor::from_raw(

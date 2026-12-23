@@ -4090,6 +4090,8 @@ impl InferenceSession {
     /// cache, so this repopulates it for the plan; `shapes` are validated to
     /// name real inputs. Mixed Host plans also prepare eligible private
     /// boundaries for reuse within the session's admitted Host budget.
+    /// Boundaries with identical geometry and provider pairs can share one
+    /// allocation after the earlier value's last synchronous reader.
     /// A routed verification context gets its own backing, including when
     /// verification is enabled after this call.
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
