@@ -1,6 +1,8 @@
 //! Direct invocation of a workflow's opaque graph components. The caller
 //! selects the component and supplies tensor arguments. This API does not
-//! interpret workflow steps or authorize package entrypoints.
+//! interpret workflow steps or authorize package entrypoints. Use
+//! [ManagedWorkflow] to run an authored program with these same bindings.
+mod workflow;
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
@@ -16,9 +18,21 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
+pub use workflow::{ManagedWorkflow, ManagedWorkflowState};
 
 struct BundlePolicy {
     blocked_branch: Option<String>,
+}
+
+impl BundlePolicy {
+    fn require_branch(&self) -> Result<()> {
+        if let Some(group) = &self.blocked_branch {
+            anyhow::bail!(
+                "slot_groups.{group}.recovery.branch_access denies branching this bundle"
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Immutable binding plan and its exclusively owned graph executors.
@@ -76,11 +90,7 @@ impl ManagedSnapshot {
     }
 
     pub fn fork(&self) -> Result<ManagedState> {
-        if let Some(group) = &self.policy.blocked_branch {
-            anyhow::bail!(
-                "slot_groups.{group}.recovery.branch_access denies branching this bundle"
-            );
-        }
+        self.policy.require_branch()?;
         Ok(ManagedState {
             policy: self.policy.clone(),
             head: self.pin.fork(),
@@ -130,23 +140,41 @@ impl ManagedComponents {
     /// cannot authorize cross-session sharing.
     pub fn bind(
         view: WorkflowView<'_>,
-        mut sessions: BTreeMap<String, InvocationSession>,
+        sessions: BTreeMap<String, InvocationSession>,
     ) -> Result<Self> {
         let compiled =
             nxrt_metadata::lowering::compile_workflow(view).map_err(anyhow::Error::msg)?;
-        let bindings = compiled.state_plan().opaque_slots();
-        ensure!(
-            !bindings.groups().is_empty(),
-            "declare slot_groups before binding managed components"
-        );
         ensure!(
             view.program.state.is_empty()
                 && view.program.effects.is_empty()
                 && compiled.state_plan().tensor_groups().next().is_none(),
             "direct opaque execution cannot coordinate workflow tensor state or external effects"
         );
+        Self::bind_plan(view, &compiled, sessions)
+    }
+
+    fn bind_plan(
+        view: WorkflowView<'_>,
+        compiled: &nxrt_metadata::lowering::CompiledWorkflow,
+        mut sessions: BTreeMap<String, InvocationSession>,
+    ) -> Result<Self> {
+        let bindings = compiled.state_plan().opaque_slots();
+        ensure!(
+            !bindings.groups().is_empty(),
+            "declare slot_groups before binding managed components"
+        );
         let mut slots = BTreeMap::new();
         let mut blocked_branch = None;
+        for (group, g) in compiled.state_plan().tensor_groups() {
+            ensure!(
+                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
+                "tensor group {group} needs a retention, checkpoint or extension service"
+            );
+            if g.recovery.branch_access == BranchAccess::Denied {
+                blocked_branch.get_or_insert_with(|| group.to_owned());
+            }
+        }
+
         for (group, g) in bindings.groups() {
             ensure!(
                 g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
@@ -233,6 +261,13 @@ impl ManagedComponents {
     /// Supply precisely the declared required values. Nothing is published
     /// if even one initializer fails.
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedState> {
+        Ok(ManagedState {
+            policy: self.policy.clone(),
+            head: StateHandle::new(self.initial_slots(initial)?),
+        })
+    }
+
+    fn initial_slots(&self, initial: &[(&str, StateValue)]) -> Result<StateSlots> {
         let mut supplied = BTreeMap::new();
         for (id, value) in initial {
             ensure!(
@@ -263,10 +298,7 @@ impl ManagedComponents {
             };
             values.push((id.as_str(), value));
         }
-        Ok(ManagedState {
-            policy: self.policy.clone(),
-            head: StateSlots::start(&values)?,
-        })
+        Ok(StateSlots::new(&values)?)
     }
 
     /// Begin an optional bounded trajectory. Dropping it selects the

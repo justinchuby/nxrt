@@ -489,6 +489,18 @@ impl<'a> WorkflowExecutionPlan<'a> {
         Self::new_hosted(engine, request, &[])
     }
 
+    pub(super) fn new_managed(
+        engine: &'a WorkflowRuntime,
+        request: PipelineGenerateRequest,
+    ) -> anyhow::Result<Self> {
+        let plan = Self::new(engine, request)?;
+        anyhow::ensure!(
+            plan.request_count == 1,
+            "each managed state owns one logical request, use separate states for independent requests"
+        );
+        Ok(plan)
+    }
+
     pub(super) fn new_candidate_tree_driver(
         engine: &'a WorkflowRuntime,
         mut request: PipelineGenerateRequest,
@@ -665,7 +677,11 @@ impl<'a> WorkflowExecutionPlan<'a> {
         } else {
             super::generation::host_supplied_inputs(workflow, hosted)
         };
-        let runtime_managed_seeds = super::generation::runtime_managed_seeds(workflow, hosted);
+        let runtime_managed_seeds = super::generation::runtime_managed_seeds(
+            workflow,
+            engine.plan.compiled_workflow.state_plan(),
+            hosted,
+        );
         let serving_controls = super::generation::serving_control_seeds(workflow);
         let (mut values, from_literal) = engine.bind_workflow_inputs(
             workflow,
@@ -1060,7 +1076,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         // declares; refusing here would make declaring a conversation cost a
         // package the ability to answer one question.
         let state_plan = engine.plan.compiled_workflow.state_plan();
-        let session_state = nxrt_metadata::classify_session_state(workflow);
+        let session_state = engine.plan.compiled_workflow.session_state();
         // Every named turn owns executable component/effect/output facts,
         // even when the package declares no required authored session cells.
         let _session_lease = self
@@ -1528,6 +1544,9 @@ impl<'a> WorkflowExecutionPlan<'a> {
                 &mut session_outputs,
                 advisory_updates,
             )?;
+            if let Some(host) = host.as_deref_mut() {
+                host.commit_participants();
+            }
             if let Some(turn) = component_turn.as_mut() {
                 turn.commit();
             }
@@ -1768,6 +1787,10 @@ pub(crate) trait WorkflowNodeHost {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Infallible publication of already validated private participants.
+    /// Runs under the turn lease alongside component state, before delivery.
+    fn commit_participants(&mut self) {}
 
     fn turn_committed(&mut self, _outcome: TurnTransactionOutcome) {}
 
