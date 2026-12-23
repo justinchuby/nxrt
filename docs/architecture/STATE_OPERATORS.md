@@ -372,11 +372,12 @@ profiles:
     kind: chat
     version: "1"
     generation_affecting: true
-    chat: {template: chat.jinja, token_input: token}
+    chat: {template: chat.jinja, token_input: token, streaming: true}
     outputs: {logits: scores}
 ```
 
 ```rust,ignore
+let limits = ChatLimits { template: template_limits, reply_bytes: 8192.try_into()? };
 let mut chat = ManagedChat::open_package(root, Some("text"), options, limits)?;
 let reply = chat.complete(&[ChatMessage::user("hello")], 8.try_into()?, &control)?;
 ```
@@ -395,7 +396,26 @@ and the requested reply. The engine advances a fresh worker for each ID,
 including the last generated ID at the length limit. EOS terminates before
 feedback. Cancellation or failure drops the private worker. Success returns
 text, IDs, the stop reason and the resulting state together. V1 supports
-whole-response greedy text. It rejects generation settings and tool protocols.
+greedy text and rejects generation settings and tool protocols.
+
+Set `chat.streaming` to true to also offer incremental delivery. It defaults
+to false. Both calls use the same request-scoped decoder and reply byte limit.
+A decoder can buffer partial UTF-8 or defer context-dependent text until EOS.
+Each nonempty delta has one commit receipt. The sink can apply backpressure
+by blocking, or terminate the request by returning an error.
+
+```rust,ignore
+let stream = StreamingGenerationControl::new();
+let (terminal, reply) = chat.stream(&messages, max_tokens, &stream, |receipt, delta| {
+    send_text(receipt.id().get(), delta)
+})?;
+```
+
+Use a fresh authority per stream. Cancellation preserves previously delivered
+text and prevents later commits. The terminal receipt and the final state
+are available only on success. An immediate EOS produces zero text receipts
+and one terminal receipt. A retry begins with fresh history.
+
 Use the [relocatable fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/chat.rs)
 to compare both storage formats against explicit state transitions.
 

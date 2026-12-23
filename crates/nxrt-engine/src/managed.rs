@@ -5,7 +5,7 @@
 mod chat;
 mod workflow;
 use anyhow::{Context, Result, ensure};
-pub use chat::{ChatReply, ManagedChat};
+pub use chat::{ChatLimits, ChatReply, ManagedChat};
 use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
     Tensor,
