@@ -2602,8 +2602,10 @@ impl NativeDecodeSession {
             .collect();
         // SAFETY: the caller guarantees affinity and synchronous completion.
         let (tensors, stats) = unsafe {
-            self.session
-                .run_with_external_tensor_bindings(&step_inputs, kv)
+            self.session.run_with_external_tensor_bindings(
+                nxrt_session::RegionInputs::Tensors(&step_inputs),
+                kv,
+            )
         }
         .context("run native decoder with external KV bindings")?;
         let logit_index = self
@@ -2790,8 +2792,12 @@ impl NativeDecodeSession {
             // SAFETY: the allocator supplies Host-accessible memory to synchronous
             // CPU kernels or the owning plugin. Scratch is exclusively writable
             // until the session returns and the allocator retains the plugin.
-            let (outputs, _) =
-                unsafe { session.run_with_external_tensor_bindings(bindings, &mut external) }?;
+            let (outputs, _) = unsafe {
+                session.run_with_external_tensor_bindings(
+                    nxrt_session::RegionInputs::Tensors(bindings),
+                    &mut external,
+                )
+            }?;
             drop(external);
             outputs
         };
@@ -3222,8 +3228,10 @@ impl NativeDecodeSession {
                             // SAFETY: all aliased state loans are exclusive and the
                             // plugin executes synchronously on these Host allocations.
                             let (outputs, _) = unsafe {
-                                self.session
-                                    .run_with_external_tensor_bindings(&bindings, &mut external)
+                                self.session.run_with_external_tensor_bindings(
+                                    nxrt_session::RegionInputs::Tensors(&bindings),
+                                    &mut external,
+                                )
                             }?;
                             return Ok(outputs);
                         }

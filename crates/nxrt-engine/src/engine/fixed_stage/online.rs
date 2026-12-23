@@ -260,7 +260,13 @@ impl OnlinePipeline {
                             *name == "input_ids"
                         }
                 })
-                .collect();
+                .map(|(name, tensor)| {
+                    let view = tensor
+                        .borrow_host()
+                        .with_context(|| format!("borrow online stage input '{name}'"))?;
+                    Ok((name, view))
+                })
+                .collect::<Result<_>>()?;
             let mut aliases: Vec<_> = states
                 .iter_mut()
                 .filter(|(past, present, _)| {

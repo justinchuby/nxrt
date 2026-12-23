@@ -1813,12 +1813,24 @@ impl Executor {
         self.run_device_bindings(inputs, bindings, RunBindingLifetime::Persistent)
     }
 
+    /// Temporary bindings and any borrowed inputs share a single completion
+    /// boundary, including when validation or submission fails.
     pub fn run_with_scoped_device_bindings(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: RegionInputs<'_>,
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Scoped)
+        match inputs {
+            RegionInputs::Tensors(values) => {
+                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
+            }
+            RegionInputs::Host(values) => {
+                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
+            }
+            RegionInputs::ScopedHost(values) => {
+                self.run_scoped_host_inputs_with_device_bindings(values, bindings)
+            }
+        }
     }
 
     /// Bind the current region's external ports for this invocation only.

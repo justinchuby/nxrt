@@ -121,6 +121,32 @@ pub(crate) fn value_to_native_tensor(
     host_value_to_tensor(component, port, value, allocator)
 }
 
+/// Keep the converted shape with its source. A borrowed view cannot outlive
+/// either the workflow value or this invocation's shape storage.
+struct HostFeed<'a> {
+    port: &'a str,
+    value: &'a Value,
+    shape: Vec<usize>,
+}
+
+impl<'a> HostFeed<'a> {
+    fn new(component: &str, port: &'a str, value: &'a Value) -> anyhow::Result<Self> {
+        ensure_host_input(component, port, value)?;
+        let shape = native_shape(component, port, value.shape())?;
+        Ok(Self { port, value, shape })
+    }
+
+    fn view(&self, component: &str) -> anyhow::Result<(&str, nxrt_session::HostTensorRef<'_>)> {
+        let port = self.port;
+        let bytes = self.value.as_raw_bytes().with_context(|| {
+            format!("native workflow component '{component}' could not read input '{port}' bytes")
+        })?;
+        let view = nxrt_session::HostTensorRef::new(self.value.dtype(), &self.shape, bytes)
+            .with_context(|| format!("native workflow component '{component}' could not borrow input '{port}'; supply contiguous fixed-width Host tensor bytes matching its shape"))?;
+        Ok((port, view))
+    }
+}
+
 fn ensure_host_input(component: &str, port: &str, value: &Value) -> anyhow::Result<()> {
     if !value.is_host_resident().with_context(|| {
         format!(
@@ -921,29 +947,17 @@ fn run_native_component_host(
     let input_span = trace
         .as_ref()
         .map(|trace| trace.span("native.input_bridge", "workflow"));
-    let shapes = if borrow_inputs {
+    let feeds = if borrow_inputs {
         resolved
             .iter()
-            .map(|(port, value)| native_shape(component, port, value.shape()))
+            .map(|&(port, value)| HostFeed::new(component, port, value))
             .collect::<anyhow::Result<Vec<_>>>()?
     } else {
         Vec::new()
     };
-    let borrowed = resolved
+    let borrowed = feeds
         .iter()
-        .zip(&shapes)
-        .map(|((port, value), shape)| {
-            ensure_host_input(component, port, value)?;
-            let bytes = value.as_raw_bytes().with_context(|| {
-                format!("native workflow component '{component}' could not read input '{port}' bytes")
-            })?;
-            Ok((
-                *port,
-                nxrt_session::HostTensorRef::new(value.dtype(), shape, bytes).with_context(
-                    || format!("native workflow component '{component}' could not borrow input '{port}'; supply contiguous fixed-width Host tensor bytes matching its shape"),
-                )?,
-            ))
-        })
+        .map(|feed| feed.view(component))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let allocator = &native.host_allocator;
     let inputs = if borrow_inputs {
@@ -1660,7 +1674,7 @@ fn discover_in_place_kv_pairs(
     pairs
 }
 
-/// Zero-copy single-copy in-place KV execution via `ExternalTensorBinding::alias_host`
+/// Borrow ordinary workflow inputs alongside exclusive KV state via `ExternalTensorBinding::alias_host`
 /// (using `PluginSharedTensorAllocator` for compiled plugin partitions and
 /// `HostTensorAllocator` for direct Native CPU `TensorScatter` nodes).
 fn try_run_native_component_host_in_place_kv(
@@ -1749,19 +1763,28 @@ fn try_run_native_component_host_in_place_kv(
         let start = bytes.as_ptr() as usize;
         kv_ranges.push((start, start.saturating_add(bytes.len())));
     }
-    for (port, value) in resolved {
-        if aliased_past_ports.contains(*port) || value.dtype() == nxrt_ir::DataType::String {
-            continue;
+    // Validate every read-only feed before mutating the cache. Never create a
+    // read loan for a past port that will be bound as an exclusive alias.
+    let feeds = resolved
+        .iter()
+        .filter(|(port, _)| !aliased_past_ports.contains(*port))
+        .map(|&(port, value)| HostFeed::new(component, port, value))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut non_kv_refs = Vec::with_capacity(feeds.len());
+    for feed in &feeds {
+        if feed.value.dtype() == nxrt_ir::DataType::String {
+            return Ok(None);
         }
-        if let Ok(bytes) = value.as_raw_bytes()
-            && !bytes.is_empty()
-        {
+        let (port, view) = feed.view(component)?;
+        let bytes = view.try_as_bytes()?;
+        if !bytes.is_empty() {
             let start = bytes.as_ptr() as usize;
             let end = start.saturating_add(bytes.len());
             if kv_ranges.iter().any(|&(ks, ke)| start < ke && ks < end) {
                 return Ok(None);
             }
         }
+        non_kv_refs.push((port, view));
     }
 
     let mut kv_arcs: Vec<Arc<std::sync::Mutex<Tensor>>> =
@@ -1892,20 +1915,6 @@ fn try_run_native_component_host_in_place_kv(
         kv_arcs.push(arc);
     }
 
-    let non_kv_inputs: Vec<(String, Tensor)> = resolved
-        .iter()
-        .filter(|(port, _)| !aliased_past_ports.contains(*port))
-        .map(|(port, value)| {
-            Ok((
-                (*port).to_owned(),
-                value_to_native_tensor(component, port, value, &native.host_allocator)?,
-            ))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    let non_kv_refs: Vec<(&str, &Tensor)> = non_kv_inputs
-        .iter()
-        .map(|(port, tensor)| (port.as_str(), tensor))
-        .collect();
     drop(input_span);
 
     let session_span = trace
@@ -1932,13 +1941,13 @@ fn try_run_native_component_host_in_place_kv(
                 nxrt_session::ExternalTensorBinding::alias_host(&pair.past, &pair.present, guard)
             })
             .collect();
-        // SAFETY: every aliased KV buffer is exclusively locked for the full
-        // synchronous plugin execution and backed by a plugin-allocated
-        // page-aligned shared buffer.
+        // SAFETY: each approved writer has an exclusive locked buffer for this
+        // synchronous call. Read-only views are disjoint and live through return.
         unsafe {
-            native
-                .session
-                .run_with_external_tensor_bindings(&non_kv_refs, &mut external)
+            native.session.run_with_external_tensor_bindings(
+                nxrt_session::RegionInputs::ScopedHost(&non_kv_refs),
+                &mut external,
+            )
         }
         .with_context(|| {
             format!("native workflow component '{component}' failed in-place KV execution")
@@ -3656,6 +3665,27 @@ mod kv_policy_tests {
         let seed = Value::from_slice_f32(&[0.0; 16], &[1, 1, 8, 2])?;
         let u0 = Value::from_slice_f32(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2])?;
         let i0 = Value::from_slice_i64(&[0], &[1])?;
+        // A read view covering the writable cache must decline before any
+        // storage is acquired or an update is published.
+        assert!(
+            try_run_native_component_host_in_place_kv(
+                "cpu_kv",
+                &mut native,
+                &[("past_k", &seed), ("upd_k", &seed), ("write_idx", &i0)],
+                None,
+                None,
+            )?
+            .is_none()
+        );
+        assert!(native.shared_kv_buffers.is_empty());
+        for (name, value) in [("upd_k", &u0), ("write_idx", &i0)] {
+            let feed = HostFeed::new("cpu_kv", name, value)?;
+            let (_, view) = feed.view("cpu_kv")?;
+            assert_eq!(
+                view.try_as_bytes()?.as_ptr(),
+                value.as_raw_bytes()?.as_ptr()
+            );
+        }
         let out0 = run_native_component_host(
             "cpu_kv",
             &mut native,

@@ -328,7 +328,7 @@ fn mlx_eager_session_registered_input_retains_original_funding_and_reads_mutatio
 }
 
 #[test]
-#[ignore = "requires NXRT_MLX_PLUGIN_PATH, forced eager, fresh trace and actual Metal"]
+#[ignore = "requires an MLX plugin with nxrt_query_host_alias_v1 for ScatterElements, forced eager, fresh trace and Metal"]
 fn mlx_fixed_scatter_copies_only_one_aliased_row() {
     use nxrt_ir::{Attribute, TensorData, WeightRef, static_shape};
 
@@ -420,9 +420,12 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         .values()
         .find(|node| crate::plugin_interop::plugin_shape_graph(node).is_some())
         .expect("fixture must execute through the compiled MLX partition");
-    assert!(crate::plugin_interop::plugin_supports_host_alias(
-        partition, "data", "present", "slot", 2, 1
-    ));
+    assert!(
+        crate::plugin_interop::plugin_supports_host_alias(
+            partition, "data", "present", "slot", 2, 1
+        ),
+        "this test needs an MLX plugin certifying a single ScatterElements row via nxrt_query_host_alias_v1. Use the linear TensorScatter test for a plugin without that contract"
+    );
     assert!(!crate::plugin_interop::plugin_supports_host_alias(
         partition, "data", "present", "slot", 2, 2
     ));
@@ -447,7 +450,10 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         // SAFETY: the fixture uses owned Host tensors and synchronous MLX publication.
         unsafe {
             session.run_with_external_tensor_bindings(
-                &[("slot", slot), ("updates", updates)],
+                crate::RegionInputs::ScopedHost(&[
+                    ("slot", slot.borrow_host().unwrap()),
+                    ("updates", updates.borrow_host().unwrap()),
+                ]),
                 std::slice::from_mut(&mut binding),
             )
         }
@@ -503,7 +509,7 @@ fn mlx_fixed_scatter_copies_only_one_aliased_row() {
         // A failed Metal read join quarantines the registered original owner.
         unsafe {
             session.run_with_external_tensor_bindings(
-                &[("slot", &slot), ("updates", &updates)],
+                crate::RegionInputs::Tensors(&[("slot", &slot), ("updates", &updates)]),
                 std::slice::from_mut(&mut alias),
             )
         }
@@ -626,7 +632,10 @@ fn mlx_linear_tensor_scatter_publishes_only_the_aliased_interval() {
         // synchronous execution, and TensorScatter permits an aliased output.
         unsafe {
             session.run_with_external_tensor_bindings(
-                &[("updates", &updates), ("start", &start)],
+                crate::RegionInputs::ScopedHost(&[
+                    ("updates", updates.borrow_host().unwrap()),
+                    ("start", start.borrow_host().unwrap()),
+                ]),
                 std::slice::from_mut(&mut binding),
             )
         }
@@ -1370,7 +1379,10 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
             // publication. The entire exclusive allocation may be replaced.
             let (outputs, stats) = unsafe {
                 session.run_with_external_tensor_bindings(
-                    &[("raw", &raw), ("start", &start)],
+                    crate::RegionInputs::ScopedHost(&[
+                        ("raw", raw.borrow_host().unwrap()),
+                        ("start", start.borrow_host().unwrap()),
+                    ]),
                     std::slice::from_mut(&mut binding),
                 )
             }?;
@@ -1421,7 +1433,7 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
         // SAFETY: distinct exclusive destination on a synchronous Host plan.
         unsafe {
             session.run_with_external_tensor_bindings(
-                &[("data", &state), ("raw", &raw), ("start", &start)],
+                crate::RegionInputs::Tensors(&[("data", &state), ("raw", &raw), ("start", &start)]),
                 &mut [binding],
             )
         }

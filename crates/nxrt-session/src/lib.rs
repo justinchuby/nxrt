@@ -84,6 +84,7 @@ mod cpu_workers;
 mod load_limit_tests;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
+pub use nxrt_executor::selected::RegionInputs;
 pub use nxrt_executor::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
 };
