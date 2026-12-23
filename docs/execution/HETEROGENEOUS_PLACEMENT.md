@@ -59,8 +59,12 @@ placement summaries price the physical copies that were actually selected.
 `HostRegionOffers::query` binds discovery to a source snapshot, its model
 path and initializer store, and the configured provider instances.
 `HostRegionOffers::plan` compares complete covers of those offers after
-the caller applies placement and resource policy. It neither rediscovers
-nor compiles the offers. A calibrated alternative must be strictly faster
+the caller admits their memory and residency. Its `PlacementControl` applies
+pins, exclusions, and exclusive placement, including the active phase's hard
+overrides. An incompatible cover is skipped, never split or reassigned.
+The comparison rejects memory ceilings and soft preferences rather than
+pretending to price memory it does not know. It neither rediscovers nor
+compiles the offers. A calibrated alternative must be strictly faster
 to displace a priced priority cover; missing work, lower bounds, and ties
 preserve priority. Automatic discovery does not enumerate competing covers.
 

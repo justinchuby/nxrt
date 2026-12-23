@@ -2,6 +2,7 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use nxrt_ep_api::DeviceGraphExecutable;
 use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
@@ -87,6 +88,113 @@ fn cuda_factory_sealed_executable_replays_exact_segments() -> Result<(), Box<dyn
     assert_eq!(actual, input);
     assert!(factory.reset_owned_device_graph(replacement)?);
     factory.retire_owned_device_graphs(owner)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+fn cuda_factory_replays_independent_graph_owners_in_host_order()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{DeviceGraphOwner, DeviceGraphSlot, DeviceGraphToken};
+    use nxrt_session::plugin_interop::cuda::{
+        CudaPluginBuffer, CudaPluginFactoryHandle, CudaPluginGraphExecutable,
+    };
+
+    fn capture_copy(
+        factory: &CudaPluginFactoryHandle,
+        owner: DeviceGraphOwner,
+        source: &CudaPluginBuffer,
+        output: &mut CudaPluginBuffer,
+    ) -> nxrt_ep_api::Result<(DeviceGraphToken, Arc<CudaPluginGraphExecutable>)> {
+        let token =
+            factory.begin_owned_device_graph_capture(owner, DeviceGraphSlot::Primary, None)?;
+        factory.copy_device_to_device(source, 0, output, 0, 8)?;
+        factory.end_owned_device_graph_capture(token)?;
+        Ok((
+            token,
+            factory
+                .retain_owned_device_graph_executable(token)?
+                .expect("CUDA executable tail"),
+        ))
+    }
+
+    let factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let producer = DeviceGraphOwner::new();
+    let consumer = DeviceGraphOwner::new();
+    let input = [2, 4, 6, 8, 10, 12, 14, 16];
+    let sentinel = [0x5a; 8];
+    let mut source = factory.allocate(8, 16)?;
+    let mut edge = factory.allocate(8, 16)?;
+    let mut output = factory.allocate(8, 16)?;
+    factory.copy_from_host(&input, &mut source)?;
+    let (producer_token, first) = capture_copy(&factory, producer, &source, &mut edge)?;
+    let (consumer_token, second) = capture_copy(&factory, consumer, &edge, &mut output)?;
+
+    let foreign_factory = CudaPluginFactoryHandle::open(0, None, None)?;
+    let mut foreign_source = foreign_factory.allocate(8, 16)?;
+    let mut foreign_output = foreign_factory.allocate(8, 16)?;
+    foreign_factory.copy_from_host(&input, &mut foreign_source)?;
+    let foreign_owner = DeviceGraphOwner::new();
+    let (foreign_token, foreign) = capture_copy(
+        &foreign_factory,
+        foreign_owner,
+        &foreign_source,
+        &mut foreign_output,
+    )?;
+
+    let mut actual = [0; 8];
+    for (invalid, message) in [
+        ((second.as_ref(), 1), "selects segment 1"),
+        ((foreign.as_ref(), 0), "belongs to another factory"),
+    ] {
+        factory.copy_from_host(&sentinel, &mut edge)?;
+        let error = factory
+            .replay_graph_sequence(&[(first.as_ref(), 0), invalid])
+            .unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        factory.copy_to_host(&edge, &mut actual)?;
+        assert_eq!(
+            actual, sentinel,
+            "preflight must not launch the valid prefix"
+        );
+    }
+
+    factory.replay_graph_sequence(&[(second.as_ref(), 0), (first.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(
+        actual, sentinel,
+        "the host's order controls the data dependency"
+    );
+    factory.copy_from_host(&sentinel, &mut edge)?;
+    factory
+        .clone()
+        .replay_graph_sequence(&[(first.as_ref(), 0), (second.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+
+    assert!(factory.reset_owned_device_graph(producer_token)?);
+    factory.retire_owned_device_graphs(producer)?;
+    assert!(!first.is_live());
+    assert!(second.is_live());
+    factory.copy_from_host(&sentinel, &mut output)?;
+    let error = factory
+        .replay_graph_sequence(&[(second.as_ref(), 0), (first.as_ref(), 0)])
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("no longer has a live installation"),
+        "{error}"
+    );
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, sentinel);
+    factory.replay_graph_sequence(&[(second.as_ref(), 0)])?;
+    factory.copy_to_host(&output, &mut actual)?;
+    assert_eq!(actual, input);
+    assert!(factory.reset_owned_device_graph(consumer_token)?);
+    factory.retire_owned_device_graphs(consumer)?;
+    assert!(foreign_factory.reset_owned_device_graph(foreign_token)?);
+    foreign_factory.retire_owned_device_graphs(foreign_owner)?;
     Ok(())
 }
 

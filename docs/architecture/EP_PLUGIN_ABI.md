@@ -88,12 +88,23 @@ The handle belongs to the factory and exact capture generation that sealed
 it. Resetting that token revokes all its handles; a revoked handle reports
 zero segments and cannot replay a later capture in the same slot. Releasing
 the handle does not reset the installation. Keep the factory and loaded
-plugin alive until the release callback returns.
+plugin alive until the release callback returns. Reset all live installations
+for an owner before retiring that owner.
 
 For the synchronous CUDA plugin profile, the owning executable also retains
 its replay validation authority. Replay reports device validation flags
 before returning. If another validation submission is pending, replay
 refuses to launch rather than borrowing that submission's latch.
+
+The CUDA factory host can schedule independently retained executable segments
+with `replay_graph_sequence`. Each CUDA factory binds its captures to one
+immutable compute stream. Every handle must belong to that same factory;
+matching the device ordinal alone is insufficient. The host checks all
+handles and segment indices before launching and specifies their order. The
+backend still checks liveness at launch; the sequence is not transactional if a
+graph is retired concurrently or a launch fails. Callers serialize other work
+that touches the same bindings. Capture and resource ownership remain
+independent per graph owner.
 
 ### Runtime Discovery for First-Party CUDA Plugin (`NXRT_CUDA_EP_LIB`)
 
