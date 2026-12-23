@@ -22,6 +22,9 @@ use nxrt_cost_model::{
 use nxrt_ir::ModelFunctionKey;
 use prost::Message;
 
+use nxrt_ep_api::executor_artifacts::{
+    ExecutorArtifactGeneration, ExecutorArtifactProviderId, ExecutorInstanceId, ExecutorKernelScope,
+};
 use nxrt_ep_api::{
     Cost, DeviceBuffer, DeviceId, DeviceType, EpConfig, EpId, ExecutionProvider, Fence, Kernel,
     KernelMatch, KernelSizedOutputPolicy, Result as EpResult, TensorMut, TensorView,
@@ -36,6 +39,13 @@ use nxrt_loader::proto::onnx;
 
 use super::*;
 
+#[derive(Default)]
+struct RegionAudit {
+    compiled: Mutex<Vec<(ExecutorInstanceId, ExecutorArtifactGeneration)>>,
+    drained: Mutex<Vec<(ExecutorInstanceId, ExecutorArtifactGeneration)>>,
+    allocations: AtomicUsize,
+}
+
 type ProbeLog = Arc<Mutex<Vec<(DeviceId, NodeId)>>>;
 type ModelPathLog = Arc<Mutex<Vec<Option<PathBuf>>>>;
 
@@ -44,6 +54,7 @@ type ModelPathLog = Arc<Mutex<Vec<Option<PathBuf>>>>;
 /// a graph must be split across it and the CPU EP.
 struct AcceleratorEp {
     inner: CpuExecutionProvider,
+    audit: Option<Arc<RegionAudit>>,
     frees: AtomicUsize,
     allowed: Vec<&'static str>,
     must_not_probe: Vec<&'static str>,
@@ -65,6 +76,7 @@ impl AcceleratorEp {
         inner.initialize(&EpConfig::default()).unwrap();
         Self {
             inner,
+            audit: None,
             frees: AtomicUsize::new(0),
             allowed,
             must_not_probe: Vec::new(),
@@ -188,6 +200,7 @@ impl ExecutionProvider for AcceleratorEp {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> EpResult<Box<dyn Kernel>> {
+        assert!(self.audit.is_none(), "unscoped region kernel construction");
         if self.unavailable_kernel {
             return Err(nxrt_ep_api::EpError::NotInitialized);
         }
@@ -196,7 +209,49 @@ impl ExecutionProvider for AcceleratorEp {
         }
         self.inner.get_kernel(op, shapes, opset)
     }
+    fn executor_kernel_scope(&self, _: &Node) -> ExecutorKernelScope {
+        if self.audit.is_some() {
+            ExecutorKernelScope::Required
+        } else {
+            ExecutorKernelScope::Unscoped
+        }
+    }
+
+    fn get_kernel_for_executor(
+        &self,
+        _: ExecutorArtifactProviderId,
+        executor: ExecutorInstanceId,
+        generation: ExecutorArtifactGeneration,
+        op: &Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> EpResult<Box<dyn Kernel>> {
+        let Some(audit) = &self.audit else {
+            return self.get_kernel(op, shapes, opset);
+        };
+        audit.compiled.lock().unwrap().push((executor, generation));
+        if self.device_sized.contains(&op.op_type.as_str()) {
+            return Ok(Box::new(DeviceSizedKernel));
+        }
+        self.inner.get_kernel(op, shapes, opset)
+    }
+
+    fn drain_executor_artifacts(
+        &self,
+        _: ExecutorArtifactProviderId,
+        executor: ExecutorInstanceId,
+        generation: ExecutorArtifactGeneration,
+    ) -> EpResult<()> {
+        if let Some(audit) = &self.audit {
+            audit.drained.lock().unwrap().push((executor, generation));
+        }
+        Ok(())
+    }
+
     fn allocate(&self, size: usize, alignment: usize) -> EpResult<DeviceBuffer> {
+        if let Some(audit) = &self.audit {
+            audit.allocations.fetch_add(1, Ordering::Relaxed);
+        }
         self.inner.allocate(size, alignment)
     }
     fn deallocate(&self, buffer: DeviceBuffer) -> EpResult<()> {
@@ -6096,6 +6151,123 @@ fn control_flow_and_sequence_fail_during_planning() {
         .to_string();
     assert!(error.contains("structural container operator"), "{error}");
     assert!(error.contains("SequenceEmpty"), "{error}");
+}
+
+#[test]
+fn mixed_region_uses_one_live_generation_and_rolls_back_only_the_rejected_build() {
+    let audit = Arc::new(RegionAudit::default());
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device_sized.push("Abs");
+    provider.audit = Some(audit.clone());
+    let providers = vec![
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(provider),
+        },
+        cpu_slot(1),
+    ];
+    let limits = OnnxLoadLimits::default();
+    let build = |op| {
+        let graph = build_chain(&[op, "Neg"]);
+        let plan = plan(&graph, &providers, &limits).unwrap();
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits)
+    };
+    let mut live = build("Relu").unwrap();
+    let original = audit.compiled.lock().unwrap()[0];
+    assert_ne!(original.0, ExecutorInstanceId::UNSCOPED);
+    assert_ne!(original.1.get(), 0);
+    assert_eq!(
+        original.0,
+        live.native_regions().next().unwrap().instance_id()
+    );
+    // The only ports of this one-node region are supplied at invocation.
+    assert_eq!(audit.allocations.load(Ordering::Relaxed), 0);
+    let error = build("Abs")
+        .err()
+        .expect("scoped kernel chooses a dynamic output");
+    assert!(matches!(
+        error,
+        SessionError::HeterogeneousExecutionUnsupported { .. }
+    ));
+    assert!(error.to_string().contains("DeviceWorkspace"), "{error}");
+    let rejected = audit.compiled.lock().unwrap()[1];
+    assert_ne!(rejected.0, original.0);
+    assert_ne!(rejected.1, original.1);
+    assert_eq!(*audit.drained.lock().unwrap(), [rejected]);
+    for values in [[-1., 2., -3., 4.], [1., -3., 2., 5.]] {
+        let x = Tensor::from_f32(&[4], &values).unwrap();
+        let outputs = live.run(&[("x", &x)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), values.map(|x| -x.max(0.)));
+    }
+    assert_eq!(*audit.compiled.lock().unwrap(), [original, rejected]);
+    drop(live);
+    assert_eq!(*audit.drained.lock().unwrap(), [rejected, original]);
+}
+
+#[test]
+fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
+    let audit = Arc::new(RegionAudit::default());
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device = DeviceId::new(DeviceType::Cuda, 0);
+    provider.audit = Some(audit.clone());
+    let providers = vec![
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(provider),
+        },
+        cpu_slot(1),
+    ];
+    let limits = OnnxLoadLimits::default();
+    let graph = build_chain(&["Relu", "Neg"]);
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    let executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let compiled = audit.compiled.lock().unwrap().clone();
+    assert_eq!(compiled.len(), 1);
+    assert_eq!(
+        compiled[0].0,
+        executor.native_regions().next().unwrap().instance_id()
+    );
+    drop(executor);
+    assert_eq!(*audit.drained.lock().unwrap(), compiled);
+}
+
+#[test]
+fn a_private_view_uses_the_region_executor_without_escaping_its_binding() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let transposed =
+        graph.create_named_value("transposed", DataType::Float32, static_shape([3, 2]));
+    let negated = graph.create_named_value("negated", DataType::Float32, static_shape([3, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([3, 2]));
+    graph.add_input(x);
+    graph.add_output(y);
+    for (op, input, output) in [
+        ("Transpose", x, transposed),
+        ("Neg", transposed, negated),
+        ("Relu", negated, y),
+    ] {
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+    }
+    let providers = [accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.partitions[0].outputs, [negated]);
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    for values in [[-1., 2., 3., -4., 5., -6.], [7., -8., -9., 10., -11., 12.]] {
+        let input = Tensor::from_f32(&[2, 3], &values).unwrap();
+        let feeds = [("x", &input)];
+        assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
+    }
+    graph.add_output(transposed);
+    let plan = super::plan(&graph, &providers, &limits).unwrap();
+    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits)
+        .err()
+        .expect("an escaping view requires a materializing kernel");
+    assert!(error.to_string().contains("aliased/view output"), "{error}");
 }
 
 #[test]
