@@ -44,8 +44,8 @@ pub mod semantic_state;
 mod session_options;
 pub use governed::{ForeignDeviceGovernor, GovernedDeviceMemory, GovernedDeviceV1};
 pub use native_spec::{
-    HostPluginPlacement, NativePluginProfile, NativePluginSpec, PluginDeviceEnumeration,
-    PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+    NativePluginSpec, PluginContract, PluginDeviceEnumeration, PluginDeviceFactory,
+    PluginDeviceGeometry, PluginPlacement, StrictDevicePluginSpec,
 };
 pub use session_options::PluginSessionOptions;
 pub use session_options::{
@@ -514,16 +514,7 @@ pub struct PluginLibrary {
     path: std::path::PathBuf,
     image: Arc<code::NativeCodeImage>,
     session_options: PluginSessionOptions,
-    execution: PluginExecution,
-    device_candidate: Option<PluginHardwareDevice>,
-    governed_device: Option<GovernedDeviceMemory>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PluginExecution {
-    Host,
-    StrictDevice,
-    StagedDevice,
+    contract: PluginContract,
 }
 
 impl PluginLibrary {
@@ -578,9 +569,7 @@ impl PluginLibrary {
             path: path.to_path_buf(),
             image: code::NativeCodeImage::with_extensions(library, extensions),
             session_options: PluginSessionOptions::default(),
-            execution: PluginExecution::Host,
-            device_candidate: None,
-            governed_device: None,
+            contract: PluginContract::host(PluginPlacement::AllowCpuFallback),
         })
     }
 
@@ -633,9 +622,10 @@ impl PluginLibrary {
         self
     }
 
-    /// Opt in to opaque device I/O for a complete, stateless partition.
+    /// Opt in to opaque device I/O for stateless regions with a standard factory.
     /// Ordinary compilation requires static shapes.
-    /// Host I/O is staged synchronously; there is no CPU fallback or device aliasing.
+    /// AllowCpuFallback stages each selected region through Host memory. Exclusive
+    /// requires complete coverage and permits resident bindings.
     /// Immutable dense initializers are available in Compile, not Compute.
     ///
     /// # Safety
@@ -651,38 +641,21 @@ impl PluginLibrary {
     /// must not retain or use boundary allocations or Compute state in any
     /// detached work that can outlive that readback. Readback is not a general
     /// device or stream fence.
-    pub unsafe fn with_device_execution(mut self) -> Self {
-        self.execution = PluginExecution::StrictDevice;
-        self
-    }
-
-    /// Enable independently compiled Device partitions with Host-staged I/O only.
-    ///
-    /// # Safety
-    /// The trust and completion requirements of `with_device_execution` apply.
-    pub unsafe fn with_staged_device_partitions(mut self) -> Self {
-        self.execution = PluginExecution::StagedDevice;
-        self
-    }
-
-    /// In the Device profile, let the plugin register hardware from an empty
-    /// candidate list using ORT's hardware creation callbacks. This is the default.
-    pub fn with_empty_device_enumeration(mut self) -> Self {
-        self.device_candidate = None;
-        self
-    }
-
-    /// Supply an explicitly selected hardware candidate for Device execution.
-    /// Governed factories instead enumerate the device bound to their authority.
-    pub fn with_device_candidate(mut self, candidate: PluginHardwareDevice) -> Self {
-        self.device_candidate = Some(candidate);
-        self
-    }
-
-    /// Require the Native-only governed factory for this plugin-local ordinal.
-    /// This never falls back to the ORT factory and requires the Device profile.
-    pub fn require_governed_factory(mut self, memory: GovernedDeviceMemory) -> Self {
-        self.governed_device = Some(memory);
+    pub unsafe fn with_device_execution(
+        mut self,
+        enumeration: PluginDeviceEnumeration,
+        placement: PluginPlacement,
+    ) -> Self {
+        self.contract = PluginContract::device(
+            placement,
+            PluginDeviceFactory::Standard(enumeration),
+            match placement {
+                PluginPlacement::Exclusive => {
+                    native_spec::DeviceIo::Resident(PluginDeviceGeometry::Static)
+                }
+                PluginPlacement::AllowCpuFallback => native_spec::DeviceIo::Staged,
+            },
+        );
         self
     }
 
@@ -740,7 +713,7 @@ impl PluginLibrary {
         &self,
         registration: Option<&CStr>,
     ) -> Result<Option<Arc<shared_tensor::PluginSharedTensorAllocator>>> {
-        if self.governed_device.is_some() {
+        if self.contract.governed_memory().is_some() {
             return Err(EpError::EpLoadFailed {
                 path: self.path.clone(),
                 reason: "legacy shared allocation cannot honor Native governed Device memory; use the governed factory's Device allocator".into(),
@@ -752,20 +725,17 @@ impl PluginLibrary {
     /// Ask the plugin's `OrtEpFactory::ValidateCompiledModelCompatibilityInfo`
     /// whether a previously cached `EPContext` compatibility string is valid on
     /// this device/driver/SDK, passing the exact hardware descriptor used by
-    /// `CreateEp` for `profile`. Returns [`PluginModelCompatibility::Unavailable`]
+    /// `CreateEp` for this library. Returns [`PluginModelCompatibility::Unavailable`]
     /// when the factory does not implement the hook or when the profile's
     /// hardware descriptor is not statically known.
     pub fn validate_compiled_model_compatibility(
         &self,
         registration: Option<&CStr>,
         device_type: nxrt_ir::DeviceType,
-        profile: &NativePluginProfile,
         compatibility_info: &str,
     ) -> Result<PluginModelCompatibility> {
-        let hw_device = match (profile, device_type) {
-            (NativePluginProfile::Host(_), nxrt_ir::DeviceType::Cpu) => {
-                device::cpu_hardware_device()
-            }
+        let hw_device = match (self.contract.host_accessible(), device_type) {
+            (true, nxrt_ir::DeviceType::Cpu) => device::cpu_hardware_device(),
             // Non-CPU Host-profile plugins (e.g. QNN HTP selected via
             // `backend_path`) do not have a platform-enumerated accelerator
             // OrtHardwareDevice here; passing a synthetic CPU descriptor would
@@ -1023,7 +993,7 @@ impl StrictDeviceProbe {
     }
 
     fn validate_profile(library: &PluginLibrary) -> Result<()> {
-        if library.execution != PluginExecution::StrictDevice {
+        if library.contract.resident_binding().is_none() {
             return Err(device::kernel_error(
                 "strict Device discovery requires a strict Device plugin registration; select that profile before requesting a closed Device offer",
             ));
@@ -1164,7 +1134,7 @@ impl PluginExecutionPlan {
         model_path: Option<&Path>,
     ) -> Result<Vec<PluginCompiledKernel>> {
         Self::validate_host_provider(host_provider.as_ref())?;
-        if library.execution != PluginExecution::StrictDevice {
+        if library.contract.resident_binding().is_none() {
             return Err(device::kernel_error(
                 "selected Device regions need a strict Device plugin registration; staged and Host profiles cannot share this runtime",
             ));
@@ -1190,7 +1160,7 @@ impl PluginExecutionPlan {
                 &mut runtime,
                 graph.borrow(),
                 initializer_resolver,
-                PluginExecution::StrictDevice,
+                &library.contract,
                 host_provider.as_ref(),
                 PluginClaimRequirement::AtLeastOneNode,
                 geometry == PluginDeviceGeometry::Symbolic,
@@ -1340,7 +1310,7 @@ impl PluginExecutionPlan {
         model_path: Option<&Path>,
         select: &mut HostClaimSelector<'_>,
     ) -> Result<PluginGraphCompilation<'graph>> {
-        if library.execution != PluginExecution::Host
+        if !library.contract.host_accessible()
             || requirement == PluginClaimRequirement::CompleteTensorBody
         {
             return Err(EpError::KernelFailed(
@@ -1503,7 +1473,7 @@ impl PluginExecutionPlan {
         select_host_claims: Option<&mut HostClaimSelector<'_>>,
     ) -> Result<(Vec<SubgraphClaim>, Self)> {
         Self::validate_host_provider(host_provider.as_ref())?;
-        if explicit_extents && library.execution != PluginExecution::StrictDevice {
+        if explicit_extents && library.contract.resident_binding().is_none() {
             return Err(device::kernel_error(
                 "explicit extents require strict Device execution; opt in with with_device_execution, not staged Device execution",
             ));
@@ -1513,7 +1483,7 @@ impl PluginExecutionPlan {
             &mut runtime,
             graph,
             initializer_resolver,
-            library.execution,
+            &library.contract,
             host_provider.as_ref(),
             requirement,
             explicit_extents,
@@ -1545,7 +1515,7 @@ impl PluginExecutionPlan {
         runtime: &mut PluginRuntime,
         graph: &Graph,
         initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
-        execution: PluginExecution,
+        contract: &PluginContract,
         host_provider: &dyn ExecutionProvider,
         requirement: PluginClaimRequirement,
         explicit_extents: bool,
@@ -1554,7 +1524,7 @@ impl PluginExecutionPlan {
         first_index: usize,
     ) -> Result<PendingPluginCompilation> {
         let library_path = &runtime.path;
-        let device_contract = if execution == PluginExecution::StrictDevice {
+        let device_contract = if contract.resident_binding().is_some() {
             let geometry = if explicit_extents {
                 PluginDeviceGeometry::Symbolic
             } else {
@@ -1579,7 +1549,7 @@ impl PluginExecutionPlan {
         support.exclude_runtime_artifacts(graph)?;
         let (mut claims, staged_contracts) = if device_contract.is_some() {
             (vec![strict_device_claim(graph, support)?], Vec::new())
-        } else if execution == PluginExecution::StagedDevice {
+        } else if contract.stages_device_io() {
             let reported = support.into_claims_with_ownership(graph, EpId(0));
             let mut claims = Vec::with_capacity(reported.len());
             let mut contracts = Vec::with_capacity(reported.len());
@@ -1669,9 +1639,7 @@ impl PluginExecutionPlan {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        if execution == PluginExecution::StagedDevice
-            && output_allocations.iter().any(Option::is_some)
-        {
+        if contract.stages_device_io() && output_allocations.iter().any(Option::is_some) {
             return Err(device::kernel_error(
                 "staged Device claims require caller-sized outputs; leave kernel-sized outputs to a Host provider",
             ));
@@ -1700,7 +1668,7 @@ impl PluginExecutionPlan {
                 path: library_path.to_path_buf(),
                 reason,
             })?;
-            let bindings = if execution == PluginExecution::Host {
+            let bindings = if contract.host_accessible() {
                 if requirement == PluginClaimRequirement::CompleteTensorBody {
                     let (compiled, bindings) = subgraph.bind_complete_claim(graph, claim)?;
                     compile_claim = compiled;

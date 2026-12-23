@@ -2132,7 +2132,7 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dyn std::error::Error>>
 {
-    use nxrt_ep_api::abi::{DeviceDispatchInput, PluginOutputDisposition};
+    use nxrt_ep_api::abi::{DeviceDispatchInput, FixedDeviceSequence, PluginOutputDisposition};
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::LeaseLedger;
 
@@ -2162,43 +2162,88 @@ fn governed_cuda_certifies_only_the_exact_ordered_compute() -> Result<(), Box<dy
     assert!(invocation.supports_ordered_dispatch_on(&stream));
     assert!(!foreign.supports_ordered_dispatch_on(&stream));
     let values = [-1_f32, 1.];
-    let input = invocation.upload_input(0, &values.map(f32::to_ne_bytes).concat(), None)?;
-    let mut calls = [
-        invocation.prepare_bound_dispatch(
-            &stream,
-            &[&input],
-            &mut vec![stream.allocate(8)?],
-            &mut vec![],
-            None,
-        )?,
-        invocation.prepare_sequence_dispatch(
-            &stream,
-            &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
-            &mut vec![stream.allocate(8)?],
-            &mut vec![],
-            None,
-        )?,
-    ];
-    let mut fixed = stream.prepare_fixed_sequence(&mut calls)?;
-    assert!(fixed.readback(0, 0).is_err());
-    assert!(fixed.refill_input(0, 0, &[0; 8]).is_err());
-    drop(input);
-    let sigmoid = |x: f32| 1. / (1. + (-x).exp());
-    for (run, values) in [values, [2., -2.]].into_iter().enumerate() {
-        if run != 0 {
-            fixed.refill_input(0, 0, &values.map(f32::to_ne_bytes).concat())?;
-            assert!(fixed.readback(0, 0).is_err());
-        }
+    let prepare = |values: [f32; 2]| -> nxrt_ep_api::Result<_> {
+        let input = invocation.upload_input(0, &values.map(f32::to_ne_bytes).concat(), None)?;
+        let mut calls = [
+            invocation.prepare_bound_dispatch(
+                &stream,
+                &[&input],
+                &mut vec![stream.allocate(8)?],
+                &mut vec![],
+                None,
+            )?,
+            invocation.prepare_sequence_dispatch(
+                &stream,
+                &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                &mut vec![stream.allocate(8)?],
+                &mut vec![],
+                None,
+            )?,
+        ];
+        Ok((stream.prepare_fixed_sequence(&mut calls)?, input))
+    };
+    let run = |fixed: &mut FixedDeviceSequence,
+               values: [f32; 2]|
+     -> Result<(), Box<dyn std::error::Error>> {
         fixed.run()?;
         let mut expected = values;
         for call in 0..2 {
-            expected = expected.map(sigmoid);
+            expected = expected.map(|x| 1. / (1. + (-x).exp()));
             let actual = Tensor::from_raw(DataType::Float32, vec![2], &fixed.readback(call, 0)?)?;
             for (actual, expected) in actual.to_vec_f32().into_iter().zip(expected) {
                 assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
             }
         }
-    }
+        Ok(())
+    };
+    let refill = |fixed: &mut FixedDeviceSequence,
+                  values: [f32; 2]|
+     -> Result<(), Box<dyn std::error::Error>> {
+        fixed.refill_input(0, 0, &values.map(f32::to_ne_bytes).concat())?;
+        assert!(fixed.readback(0, 0).is_err());
+        run(fixed, values)
+    };
+    let (mut fixed, input) = prepare(values)?;
+    assert!(fixed.readback(0, 0).is_err());
+    assert!(
+        fixed.capture().is_err(),
+        "capture requires a successful warm run"
+    );
+    assert!(fixed.refill_input(0, 0, &[0; 8]).is_err());
+    drop(input);
+    run(&mut fixed, values)?;
+    assert!(
+        fixed.capture()?,
+        "warmed CUDA Sigmoid should record an actual graph"
+    );
+    assert!(
+        fixed.readback(0, 0).is_err(),
+        "recording must not publish replay outputs"
+    );
+
+    let (mut sibling, input) = prepare([4., 0.])?;
+    drop(input);
+    run(&mut sibling, [4., 0.])?;
+    assert!(sibling.capture()?);
+    refill(&mut fixed, [2., -2.])?;
+    refill(&mut sibling, [-4., 0.5])?;
+    refill(&mut fixed, [0., 4.])?;
+    refill(&mut sibling, [3., -1.])?;
+
+    assert!(fixed.retire_capture()?);
+    assert!(!fixed.retire_capture()?);
+    assert!(fixed.readback(0, 0).is_err());
+    assert!(
+        fixed.capture().is_err(),
+        "recapture requires an ordinary warm run"
+    );
+    refill(&mut sibling, [-0.5, 2.])?;
+    refill(&mut fixed, [1., -3.])?;
+    assert!(fixed.capture()?);
+    refill(&mut sibling, [2., 3.])?;
+    drop(fixed);
+    refill(&mut sibling, [0.25, 2.])?;
+    refill(&mut sibling, [-3., -2.])?;
     Ok(())
 }
 
@@ -2814,8 +2859,12 @@ fn trusted_cuda_plugin_reuses_resident_input() -> Result<(), Box<dyn std::error:
     )?);
     // SAFETY: the runner supplies a trusted image whose CUDA work completes
     // on the invocation stream before Flush returns.
-    let library = unsafe { PluginLibrary::open(&path)?.with_device_execution() }
-        .with_empty_device_enumeration();
+    let library = unsafe {
+        PluginLibrary::open(&path)?.with_device_execution(
+            nxrt_ep_api::abi::PluginDeviceEnumeration::Plugin,
+            nxrt_ep_api::abi::PluginPlacement::Exclusive,
+        )
+    };
     let (_, kernel) = PluginExecutionPlan::compile_tensor_body(
         &relu_graph(4),
         None,

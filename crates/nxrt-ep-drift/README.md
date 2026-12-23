@@ -40,7 +40,7 @@ export NXRT_EP="plugin:$PWD/drift-artifacts/libnxrt_ep_drift.dylib|name=ml_drift
 export NXRT_ORT_SESSION_OPTIONS='session.disable_cpu_ep_fallback=1'
 ```
 
-Use `HostPluginPlacement::Exclusive` in `NativePluginSpec::host` for the same strict
+Use `PluginPlacement::Exclusive` in `NativePluginSpec::host` for the same strict
 placement policy in Rust.
 
 Drift's whole-graph compiler can fuse a retained, verified dequantization

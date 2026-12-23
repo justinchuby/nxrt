@@ -115,8 +115,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
             "/plugins/nxrt_drift_browser_backend.wasm",
         );
     }
-    let ports =
-        nxrt_loader::declared_graph_ports(&std::fs::read(MODEL)?, &Default::default())?;
+    let ports = nxrt_loader::declared_graph_ports(&std::fs::read(MODEL)?, &Default::default())?;
     let compare_cpu = std::fs::exists("/compare-decoder-cpu")?;
     let mut cpu = compare_cpu
         .then(|| {
@@ -141,7 +140,7 @@ pub(super) fn run() -> Result<(), Box<dyn Error>> {
                 "webgpu",
                 "webgpu",
                 Default::default(),
-                nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+                nxrt_session::plugin_interop::PluginPlacement::Exclusive,
             )?,
             Arc::new(CpuExecutionProvider::new()?),
         )?;

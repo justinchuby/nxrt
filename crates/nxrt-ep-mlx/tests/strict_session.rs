@@ -6,7 +6,7 @@ use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, static_shape};
 use nxrt_session::{
     InferenceSession, PluginExecutionProvider, Tensor,
-    plugin_interop::{HostPluginPlacement, NativePluginSpec},
+    plugin_interop::{NativePluginSpec, PluginPlacement},
 };
 use std::sync::Arc;
 
@@ -19,7 +19,7 @@ fn session(graph: Graph) -> anyhow::Result<InferenceSession> {
         "mlx",
         "mlx",
         Default::default(),
-        HostPluginPlacement::Exclusive,
+        PluginPlacement::Exclusive,
     )?;
     let provider = PluginExecutionProvider::new(spec, Arc::new(CpuExecutionProvider::new()?))?;
     let session = InferenceSession::builder()

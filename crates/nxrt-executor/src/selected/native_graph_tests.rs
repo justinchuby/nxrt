@@ -2037,7 +2037,7 @@ fn mlx_tensor_body_executes_runtime_experts_without_cpu_fallback() {
             "mlx_test",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+            crate::plugin_interop::PluginPlacement::AllowCpuFallback,
         )
         .unwrap(),
         host.clone(),
@@ -2307,9 +2307,9 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
                 "mlx",
                 options.clone(),
                 if strict {
-                    crate::plugin_interop::HostPluginPlacement::Exclusive
+                    crate::plugin_interop::PluginPlacement::Exclusive
                 } else {
-                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback
                 },
             )
             .unwrap(),
@@ -2336,7 +2336,7 @@ fn mlx_plugin_rejects_invalid_cold_configuration() {
             "mlx",
             "mlx",
             Default::default(),
-            crate::plugin_interop::HostPluginPlacement::Exclusive,
+            crate::plugin_interop::PluginPlacement::Exclusive,
         )
         .unwrap(),
         cpu,
@@ -2492,7 +2492,7 @@ fn check_whole_packed_moe(
                 "mlx_whole_moe",
                 "mlx",
                 session_options,
-                crate::plugin_interop::HostPluginPlacement::Exclusive,
+                crate::plugin_interop::PluginPlacement::Exclusive,
             )
             .unwrap(),
             host,

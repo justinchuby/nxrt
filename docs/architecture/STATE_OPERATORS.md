@@ -352,9 +352,44 @@ latency, memory and transfer counters. Repeated unmasked invocations may reuse
 the most recent successful shape, dtype and port-order check. No tensor bytes
 are retained. Mask values are always checked again.
 
+## Selecting a state program
+
+A kernel that can compute Attention on tensors may have no way to read
+an existing page store. A provider opts into an exact, typed contract
+through the [Rust region API](../../crates/nxrt-ep-api/src/state_region.rs).
+A profile defines all source nodes, allowed accesses, guards, ordered outputs
+and completion checks. The [session selector](../../crates/nxrt-session/src/state/region.rs)
+takes providers in caller order. A compiler can decline or accept the
+entire region. The first compiler to accept receives the same immutable
+proof during compilation. There is no private graph rewrite, partial
+claim, implicit transfer or cross-EP split in this path.
+
+```text
+source graph ── IR proof ── probe providers (no store access)
+                               │
+                 all decline ──┤── accept whole region
+                      │                  │
+            guarded tensors          compile once
+                                         │
+              private candidate ── checked dispatch
+                                         │
+                               validate completion
+                                  /            \
+                           discard             caller decides
+```
+
+A missing compiler is a normal decline. Keep the original graph until
+selection is resolved. On a miss the caller may build the guarded tensor
+session. An accepted compilation failure or a failed dispatch ends that
+attempt. Never retry on another provider after a possible append.
+A binding must refer to the exact selected proof. Local node IDs can
+repeat across programs. A synchronous kernel must finish all accesses
+before returning on success or failure. Asynchronous devices require
+a separate completion contract. Legacy plugin ABI support remains unchanged.
+
 ## Opt-in CPU page execution
 
-The Engine's `native_decode::PagedKvStep::probe` borrows the source graph.
+`nxrt_ir::state::KvRowRegion::probe` borrows the source graph.
 Pass `None` for an experimental graph or a declared `KvFeedback` for the
 standard graph. A declined region leaves the tensor path available. The
 probe grants no access to a cache. It accepts only a closed single-layer
@@ -371,10 +406,30 @@ committed parent ── fork ── append one row ── read Q1, Q2, ...
       └─ still readable    release fork   return new sequence ID
 ```
 
+```rust
+let region = KvRowRegion::probe(&graph, feedback)
+    .map_err(anyhow::Error::msg)?.expect("closed KV step");
+let selection = StateProgram::select(region, &[&provider])?;
+// Inspect selection.declines before choosing a tensor fallback on a miss.
+if let Some(program) = selection.program {
+    let step = PagedKvStep::new(program);
+    let staged = step.stage(&mut cache, parent, &feeds)?;
+    consume(staged.contexts())?;
+    let successor = staged.commit();
+    // Keep parent alive until its readers finish.
+}
+```
+
+The standalone CPU provider reads through an invocation-scoped row view.
+Only the bound append pair can be staged, once. An incomplete output list
+or a second append fails completion validation. `bytes_read()` counts the
+logical size of every borrowed key and value row, including repeated
+reads. It excludes COW, storage traffic and explicit export.
+
 At dispatch the caller supplies a compatible sequence, FP32 page store and
 named contiguous rows. Batch, step and query length must be one, K/V widths
 equal, scaling default and visibility unrestricted. Under these conditions
-the causal GQA kernel at the final position sees exactly the full state.
+the CPU SDPA kernel at the final position sees exactly the full state.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
@@ -390,6 +445,46 @@ The Engine tests `mobius_assembly_package` and `state_kv_pages` exercise shared
 external mappings, two readers, cancelled candidates, exhausted allocation
 budgets, retained old versions and branches at lengths 0, 3, 4, 5 and 15
 with four rows per page.
+
+### Sharing a paged history between programs
+
+The [versioned store](../../crates/nxrt-engine/src/native_decode/paged_state/versions.rs)
+takes ownership of one empty FP32 cache and its existing allocation grant.
+Use one store per compatible model and isolation scope. Bind each selected
+program explicitly. Equal geometry does not authorize cross-store writes.
+The low-level integer IDs stay inside the store.
+
+```rust
+let store = PagedKvStore::new(cache)?;
+let a = store.bind(first_program);
+let b = store.bind(second_program);
+let head = store.start()?;
+let prefix = a.stage(head.reserve(&head.version()?)?, &first_rows)?.publish()?;
+drop(a);
+let branch = prefix.state.fork();
+let pending = b.stage(head.reserve(prefix.state.version())?, &next_rows)?;
+let other = b.stage(branch.reserve(&branch.version()?)?, &alternate_rows)?;
+drop(other); // discard only the alternate candidate
+let next = pending.publish()?;
+let rows = next.state.get().rows(); // no tensor export
+```
+
+A pin or a full fork shares the same immutable sequence until a write.
+Use `pin.get().fork_at(rows)` to start an independent shorter branch or
+`PagedHistory::rewind(ticket, rows)` to publish a shorter prefix at a fresh
+epoch. Both preserve the old snapshot and its original tail. Staging
+forks the page table and copies only a shared partial tail on append. The
+store lends its cache exclusively during synchronous execution or export
+and returns it before the caller's decision. Overlapping operations on the
+same pool receive `PagedStoreBusy`. Retry with a fresh ticket. Independent
+stores can run concurrently. The store holds no mutex across EP execution.
+
+Cancellation can release a reservation while a kernel is reading. The
+ticket keeps the original version alive, and the candidate remains private
+until execution returns. Retirements that arrive during a loan are drained
+when the cache returns. The last pin may outlive every executor and still
+export its exact K and V with `history.export()`. This materializes the full
+sequence. The governor grant follows the pool until its final owner drops.
 
 ## Accepting only part of a candidate
 

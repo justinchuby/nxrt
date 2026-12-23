@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
             "ml_drift",
             "metal",
             Default::default(),
-            nxrt_session::plugin_interop::HostPluginPlacement::Exclusive,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);

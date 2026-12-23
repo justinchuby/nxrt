@@ -15033,7 +15033,7 @@ fn direct_weight_layout([batch, height, width, channels]: [i32; 4]) -> bool {
 
 impl GraphKernel {
     // Only the active profile may own staging or imported mappings. An
-    // append bucket keeps its bounded scratch, overwritten from the supplied
+    // append bucket keeps its bounded scratch, validated against the supplied
     // past (including clearing the masked tail) on every invocation.
     fn release_staging(&mut self) -> Result<()> {
         let exec = self

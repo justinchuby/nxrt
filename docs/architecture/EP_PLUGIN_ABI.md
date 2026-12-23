@@ -259,8 +259,22 @@ addresses. A submitted failure invalidates the plan; a missing completion
 fence quarantines the retained owners. The caller can refill resident inputs
 at the same address only after outside owners and prepared readers release
 them. A refill updates every in-sequence reader of that input and invalidates
-the prior outputs. A forwarded input is not refillable. Replacing bindings
-and graph capture are not part of this interface.
+the prior outputs. A forwarded input is not refillable.
+
+An application can explicitly `capture()` a warmed fixed sequence if the
+pinned image advertises `CAP_BOUND_DEVICE_GRAPH_V1` and accepts every compiled
+call on that native stream. The CUDA pilot accepts the warmed direct unary
+path and returns a retained executable without installing a shared graph slot.
+The host owns the executable and all captured bindings together, fences each
+replay before publishing Host snapshots, and can refill inputs in place.
+Recording does not execute or publish outputs. A decline leaves ordinary runs
+available; an unproven failure quarantines the owners. This is not default
+mixed-session capture.
+
+`retire_capture` releases only that fixed sequence's fenced executable while
+retaining its bindings. The sequence then runs ordinarily and can be warmed
+again before recapture. Another sequence on the same stream keeps its
+independently owned executable.
 
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device

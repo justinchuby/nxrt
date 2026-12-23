@@ -1940,6 +1940,14 @@ impl WorkspaceUpgradeAttempts {
 
 /// The core EP interface. Every backend crate implements this.
 pub trait ExecutionProvider: Send + Sync {
+    /// Optional whole-region compiler for a synchronous FP32 KV row step.
+    /// Tensor kernels and legacy plugin capabilities imply no such support.
+    fn kv_row_compiler(
+        &self,
+    ) -> Option<&dyn crate::state_region::StateCompiler<nxrt_ir::state::KvRowRegion>> {
+        None
+    }
+
     /// Rewrite this private native candidate before kernel selection. The
     /// default preserves the source. The host always calls this with the
     /// provider's own private graph, even when optional optimization is

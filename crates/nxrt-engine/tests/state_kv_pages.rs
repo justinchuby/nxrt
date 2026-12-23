@@ -1,13 +1,15 @@
 //! The existing causal paged GQA is equivalent to a full read only for the
 //! single new row, no window, equal key/value widths and default scale.
 use nxrt_engine::native_decode::{PagedKvStep, gqa_present_allocations};
-use nxrt_ir::DataType;
+use nxrt_ep_cpu::CpuExecutionProvider;
+use nxrt_ir::{DataType, state::KvRowRegion};
 use nxrt_kv::{KvCacheOps, KvDType, LayerKv, PageTensorConfig, PagedKvCache};
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits},
     state::{KvSpec, StateEncoding},
 };
-use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use nxrt_session::state::StateProgram;
+use nxrt_session::{InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
 fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
@@ -50,20 +52,75 @@ fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
 }
 
 #[test]
+fn closed_proof_never_skips_an_export_or_assumes_port_order() -> anyhow::Result<()> {
+    let mut g = fixture(StateEncoding::ExperimentalV1)?;
+    let mut outputs = g.outputs().to_vec();
+    outputs.swap(2, 3);
+    g.set_outputs(outputs.clone());
+    assert!(
+        KvRowRegion::probe(&g, None)
+            .map_err(anyhow::Error::msg)?
+            .is_none()
+    );
+    outputs.swap(2, 3);
+    g.set_outputs(outputs);
+    assert!(
+        KvRowRegion::probe(&g, None)
+            .map_err(anyhow::Error::msg)?
+            .is_some()
+    );
+    g.add_output(g.inputs()[2]);
+    assert!(
+        KvRowRegion::probe(&g, None)
+            .map_err(anyhow::Error::msg)?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::Result<()> {
     let g = fixture(StateEncoding::ExperimentalV1)?;
-    let direct = PagedKvStep::probe(&g, None)?.unwrap();
+    let cpu = CpuExecutionProvider::new()?;
+    let tensor_only = CpuExecutionProvider::for_ort_plugin()?;
+    let region = KvRowRegion::probe(&g, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    assert_eq!(region.nodes().len(), g.num_nodes());
+    let selection = StateProgram::select(region, &[&tensor_only, &cpu])?;
+    assert_eq!(selection.declines.len(), 1);
+    let program = selection.program.unwrap();
+    assert_eq!(program.device(), nxrt_ir::DeviceId::cpu());
+    let direct = PagedKvStep::new(program);
+    // A tensor-only provider can still execute the original guarded graph
+    // after it declines state placement. No weakening of the graph contract.
+    let fallback = KvRowRegion::probe(&g, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    assert!(
+        StateProgram::select(fallback, &[&tensor_only])?
+            .program
+            .is_none()
+    );
     let mut oracle = InferenceSession::builder()
-        .device(DevicePreference::Cpu)
+        .execution_provider(Arc::new(tensor_only))
         .build_state_graph(g, Arc::new(nxrt_loader::WeightStore::new()))?;
     let g = fixture(StateEncoding::Portable)?;
-    assert!(PagedKvStep::probe(&g, None)?.is_none());
+    assert!(
+        KvRowRegion::probe(&g, None)
+            .map_err(anyhow::Error::msg)?
+            .is_none()
+    );
     let feedback = nxrt_ir::state::KvFeedback {
         past: g.inputs()[..2].try_into().unwrap(),
         present: g.outputs()[2..].try_into().unwrap(),
         capacity: NonZeroUsize::new(16).unwrap(),
     };
-    let recognized = PagedKvStep::probe(&g, Some(feedback))?.unwrap();
+    let region = KvRowRegion::probe(&g, Some(feedback))
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let recognized = PagedKvStep::new(StateProgram::select(region, &[&cpu])?.program.unwrap());
+    drop(cpu);
     drop(g);
     let q2 = [0.125, 0., -0.75, 1.];
     let second = Tensor::from_f32(&[1, 2, 1, 2], &q2)?;
@@ -117,6 +174,8 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
             drop(cancelled);
             assert_eq!(cache.page_table.sequences.len(), before);
             let staged = plan.stage(&mut cache, root, &feeds)?;
+            // Two readers x two query heads x (K + V), two FP32 lanes.
+            assert_eq!(staged.bytes_read(), 2 * 2 * 2 * (p + 1) * 2 * 4);
             for (out, want) in staged.contexts().iter().zip(&expected) {
                 for (actual, want) in out.iter().zip(want.to_vec_f32()) {
                     assert!((actual - want).abs() < 2e-5, "P={p}: {actual} vs {want}");
@@ -131,6 +190,31 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
             if p == 15 {
                 assert!(plan.stage(&mut cache, branch, &feeds).is_err());
                 assert_eq!(cache.len(branch)?, 16);
+            } else {
+                // Continue the actual returned state, not an independently
+                // rebuilt prefix. Check the next invocation and both exports.
+                let again = oracle.run(&[
+                    ("past_key_values.0.key", &expected[2]),
+                    ("past_key_values.0.value", &expected[3]),
+                    ("q", &query),
+                    ("q2", &second),
+                    ("k", &dk),
+                    ("v", &dv),
+                ])?;
+                let staged = plan.stage(&mut cache, branch, &feeds)?;
+                for (out, want) in staged.contexts().iter().zip(&again[..2]) {
+                    for (actual, want) in out.iter().zip(want.to_vec_f32()) {
+                        assert!(
+                            (actual - want).abs() < 2e-5,
+                            "next P={p}: {actual} vs {want}"
+                        );
+                    }
+                }
+                let child = staged.commit();
+                let result = cache.materialize_sequence(child)?;
+                assert_eq!(result.layers[0].key, again[2].to_vec_f32());
+                assert_eq!(result.layers[0].value, again[3].to_vec_f32());
+                cache.remove(child)?;
             }
             let ids = cache.page_table.get_sequence(branch).unwrap();
             assert_eq!(&ids[..p / 4], &pages[..p / 4]);
@@ -149,7 +233,7 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
         assert_eq!(parent.layers[0].value, saved.layers[0].value);
         if p == 5 {
             // A full read cannot use a sequence with an evicted prefix.
-            // The GQA cut check fails after the private fork has been made.
+            // The store checks the cut before granting a writer.
             cache.apply_sliding_window(root, 1)?;
             assert_eq!(cache.retained_range(root)?, 4..5);
             let live = cache.page_table.live_page_counts();
@@ -186,7 +270,14 @@ fn staged_page_forks_match_typed_kv_before_at_and_after_a_boundary() -> anyhow::
 #[test]
 fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::Result<()> {
     let g = fixture(StateEncoding::ExperimentalV1)?;
-    let plan = PagedKvStep::probe(&g, None)?.unwrap();
+    let region = KvRowRegion::probe(&g, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let plan = PagedKvStep::new(
+        StateProgram::select(region, &[&CpuExecutionProvider::new()?])?
+            .program
+            .unwrap(),
+    );
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
@@ -245,3 +336,9 @@ fn rejection_and_page_exhaustion_do_not_publish_or_leak_candidates() -> anyhow::
     }
     Ok(())
 }
+
+#[path = "state_kv_pages/negotiation.rs"]
+mod negotiation;
+
+#[path = "state_kv_pages/versions.rs"]
+mod versions;

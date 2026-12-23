@@ -149,6 +149,39 @@ def _drop_unused(graph, value):
         _drop_unused(graph, operand)
 
 
+def keep_native_state_precision(graph: ir.Graph, state_pairs) -> None:
+    """Drop a lossless widening round trip across declared private feedback edges.
+
+    Call before deriving package contracts. Only the state initializer and the
+    corresponding next-state output may supply these ports across invocations.
+    """
+    outputs = {v.name: v for v in graph.outputs}
+    for past, name in state_pairs:
+        present = outputs[name]
+        if (past not in graph.inputs or past.is_initializer() or past.is_graph_output() or len(past.uses()) != 1
+                or present.uses() or past.dtype != ir.DataType.FLOAT or present.dtype != ir.DataType.FLOAT):
+            continue
+        (narrow, _), = past.uses()
+        widen = _standard(present, "Cast")
+        if (widen is None or widen.graph is not graph or narrow.graph is not graph
+                or narrow.domain or narrow.overload or narrow.op_type != "Cast"):
+            continue
+        raw = widen.inputs[0]
+        selected = narrow.outputs[0]
+        if (raw.dtype not in (ir.DataType.FLOAT16, ir.DataType.BFLOAT16)
+                or raw.producer() is None or raw.producer().graph is not graph
+                or raw is selected or len(raw.uses()) != 1
+                or raw.is_graph_output() or selected.is_graph_output()
+                or narrow.attributes["to"].as_int() != int(raw.dtype)
+                or widen.attributes["to"].as_int() != int(ir.DataType.FLOAT)):
+            continue
+        past.dtype = raw.dtype
+        selected.replace_all_uses_with(past)
+        present.replace_all_uses_with(raw, replace_graph_outputs=True)
+        graph.remove([narrow, widen], safe=True)
+        raw.name = name
+
+
 def use_optional_state_inputs(graph: ir.Graph) -> None:
     """Omit generated zero defaults and unobserved Attention cache pairs."""
     if graph.opset_imports.get("") != OPSET:

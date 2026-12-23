@@ -1,6 +1,160 @@
 //! One run's canonical host inputs, reusing storage sized by supplied inputs.
 use super::*;
 
+pub(super) fn index_inputs(graph: &Graph) -> (HashMap<String, ValueId>, Vec<ValueId>) {
+    let mut input_index = HashMap::new();
+    let mut required_inputs = Vec::new();
+    for &vid in graph.inputs() {
+        if graph.is_constant_initializer(vid) {
+            continue;
+        }
+        if !graph.is_initializer(vid) {
+            required_inputs.push(vid);
+        }
+        if let Some(name) = &graph.value(vid).name {
+            input_index.insert(name.clone(), vid);
+        }
+    }
+
+    (input_index, required_inputs)
+}
+
+pub(super) fn require_contiguous(name: &str, tensor: &impl RunInput) -> Result<()> {
+    // Ordinary host uploads borrow/copy a contiguous byte prefix. A
+    // custom strided Tensor must never be silently reinterpreted as
+    // dense storage; explicit fixed-stride bindings carry that layout.
+    if !tensor.is_contiguous() {
+        return Err(RuntimeError::Internal(format!(
+            "host input '{name}' has non-contiguous strides {:?} for {:?} shape {:?}; ordinary host input uploads require contiguous storage: materialize a contiguous host tensor or use allocate_device_binding_fixed_strides to preserve a physical layout",
+            tensor.strides(),
+            tensor.dtype(),
+            tensor.shape()
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn bind_dimensions(
+    graph: &Graph,
+    name: &str,
+    decl: &[Dim],
+    shape: &[usize],
+    bindings: &mut HashMap<SymbolId, usize>,
+) -> Result<()> {
+    if decl.len() != shape.len() {
+        return Err(RuntimeError::RankMismatch {
+            name: name.to_string(),
+            expected: decl.len(),
+            got: shape.len(),
+        });
+    }
+    for (dim, &actual) in decl.iter().zip(shape) {
+        match dim {
+            Dim::Static(n) if *n != actual => {
+                return Err(RuntimeError::ShapeMismatch {
+                    name: name.to_string(),
+                    expected: as_static_shape(decl).unwrap_or_default(),
+                    got: shape.to_vec(),
+                });
+            }
+            Dim::Static(_) => {}
+            Dim::Symbolic(s) => {
+                if let Some(&prev) = bindings.get(s) {
+                    if prev != actual {
+                        let sym = graph
+                            .symbol_constraints
+                            .get(s)
+                            .and_then(|c| c.name.clone())
+                            .unwrap_or_else(|| format!("symbol#{}", s.0));
+                        return Err(RuntimeError::SymbolConflict {
+                            symbol: sym,
+                            first: prev,
+                            second: actual,
+                        });
+                    }
+                } else {
+                    bindings.insert(*s, actual);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Input ports of a tensor-only region plan. A bind retains only positions,
+/// never a tensor or pointer. The caller passes the same argument slice to
+/// each region and binds again before dispatching a new invocation.
+pub struct TensorInputPlan {
+    graph: Arc<Graph>,
+    index: HashMap<String, ValueId>,
+    required: Vec<ValueId>,
+    supplied: SuppliedHostInputs,
+}
+
+impl TensorInputPlan {
+    pub fn new(graph: &Arc<Graph>) -> Self {
+        let (index, required) = index_inputs(graph);
+        let supplied = SuppliedHostInputs::with_capacity(index.len());
+        Self {
+            graph: Arc::clone(graph),
+            index,
+            required,
+            supplied,
+        }
+    }
+
+    /// Validate the entire boundary before the first region may execute.
+    pub fn bind(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
+        self.supplied.clear();
+        let result = self.bind_inputs(inputs);
+        if result.is_err() {
+            self.supplied.clear();
+        }
+        result
+    }
+
+    fn bind_inputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
+        let graph = &self.graph;
+        let mut symbols = HashMap::new();
+        for (argument, &(name, tensor)) in inputs.iter().enumerate() {
+            let &id = self
+                .index
+                .get(name)
+                .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
+            let port = graph.value(id);
+            require_contiguous(name, &tensor)?;
+            if tensor.dtype != port.dtype() {
+                return Err(RuntimeError::DtypeMismatch {
+                    name: name.into(),
+                    expected: format!("{:?}", port.dtype()),
+                    got: format!("{:?}", tensor.dtype),
+                });
+            }
+            if let Some(shape) = port.tensor_shape() {
+                bind_dimensions(graph, name, shape, &tensor.shape, &mut symbols)?;
+            }
+            self.supplied.record(id, argument);
+        }
+        self.supplied.finish();
+        self.supplied.validate(inputs, |_| false)?;
+        for &value in &self.required {
+            if !self.supplied.contains(value) {
+                let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
+                return Err(RuntimeError::Internal(format!(
+                    "missing required graph input '{name}' (value #{}); supply one matching tensor for this invocation",
+                    value.0
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Argument position in the most recent successful bind, empty after failure.
+    pub fn argument(&self, value: ValueId) -> Option<usize> {
+        self.supplied.argument(value)
+    }
+}
+
 /// Entries are sorted and unique after validation, or empty after rejection.
 /// Original argument positions preserve error precedence without reordering the
 /// caller's inputs. Clearing this Copy-only Vec does not scan historical capacity.
@@ -64,15 +218,49 @@ impl SuppliedHostInputs {
     }
 
     pub(super) fn contains(&self, value: ValueId) -> bool {
+        self.argument(value).is_some()
+    }
+
+    fn argument(&self, value: ValueId) -> Option<usize> {
         self.entries
             .binary_search_by_key(&value, |&(value, _)| value)
-            .is_ok()
+            .ok()
+            .map(|i| self.entries[i].1)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tensor_plan_validates_aliases_and_reuses_only_argument_storage() {
+        let mut graph = Graph::new();
+        let dim = Dim::Symbolic(graph.intern_symbol("length"));
+        let a = graph.create_named_value("a", DataType::Float32, vec![dim]);
+        let b = graph.create_named_value("b", DataType::Float32, vec![dim]);
+        graph.set_inputs(vec![a, b]);
+        let mut plan = TensorInputPlan::new(&Arc::new(graph));
+        let storage = plan.supplied.entries.as_ptr();
+        let x = Tensor::from_f32(&[2], &[1., 2.]).unwrap();
+        let y = Tensor::from_f32(&[1], &[3.]).unwrap();
+        plan.bind(&[("b", &x), ("a", &x)]).unwrap();
+        assert_eq!(plan.argument(a), Some(1));
+        assert_eq!(plan.argument(b), Some(0));
+        for feeds in [
+            [("a", &x), ("b", &y)],
+            [("b", &y), ("b", &y)],
+            [("a", &x), ("typo", &x)],
+        ] {
+            assert!(plan.bind(&feeds).is_err());
+            assert_eq!(plan.argument(a), None);
+            assert_eq!(plan.argument(b), None);
+        }
+        plan.bind(&[("a", &y), ("b", &y)]).unwrap();
+        assert_eq!(plan.argument(a), Some(0));
+        assert_eq!(plan.argument(b), Some(1));
+        assert_eq!(plan.supplied.entries.as_ptr(), storage);
+    }
+
     fn index() -> HashMap<String, ValueId> {
         [("a", 9), ("alias_a", 9), ("b", 1), ("c", 50)]
             .into_iter()

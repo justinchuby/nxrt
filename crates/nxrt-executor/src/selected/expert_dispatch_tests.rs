@@ -128,7 +128,7 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
                     "mlx_affine",
                     "mlx",
                     Default::default(),
-                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
                 )
                 .unwrap(),
                 host.clone(),

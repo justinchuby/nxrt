@@ -7,7 +7,7 @@ use nxrt_ir::{
 };
 use nxrt_session::{
     InferenceSession, PluginExecutionProvider, Tensor,
-    plugin_interop::{HostPluginPlacement, NativePluginSpec, is_plugin_fused_node},
+    plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node},
 };
 use std::{sync::Arc, time::Instant};
 
@@ -96,7 +96,7 @@ fn strict_opset_upgrade_executes_activations_on_ane() -> Result<(), Box<dyn std:
             "ane",
             "ane",
             Default::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )?,
         cpu,
     )?);
@@ -149,7 +149,7 @@ fn strict_group_normalization_upgrade_executes_on_ane() -> Result<(), Box<dyn st
             "ane",
             "ane",
             Default::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -214,7 +214,7 @@ fn strict_ml_forest_preserves_fp16_root_order_and_sparse_targets_on_ane()
             "ane",
             "ane",
             Default::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -310,7 +310,7 @@ fn strict_ml_tree_ensemble_executes_on_ane() -> Result<(), Box<dyn std::error::E
             "ane",
             "ane",
             Default::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )?,
         Arc::new(CpuExecutionProvider::new()?),
     )?);
@@ -419,7 +419,7 @@ fn compare<const M: usize, const D: usize>() -> Result<(), Box<dyn std::error::E
             "ane",
             "ane",
             Default::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )?,
         cpu.clone(),
     )?);

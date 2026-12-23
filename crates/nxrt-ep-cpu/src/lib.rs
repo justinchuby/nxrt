@@ -64,6 +64,7 @@ pub(crate) mod persistent_pool_width;
 pub mod provider;
 mod resources;
 mod scoped_scratch;
+mod state_region;
 pub mod storage_attention_fusion;
 pub mod strided;
 pub mod task_runtime;

@@ -703,7 +703,7 @@ fn hardware_session(
                 &name,
                 &device,
                 Default::default(),
-                crate::plugin_interop::HostPluginPlacement::Exclusive,
+                crate::plugin_interop::PluginPlacement::Exclusive,
             )
             .unwrap(),
             host.clone(),

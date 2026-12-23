@@ -1,0 +1,384 @@
+//! Inject failures on both sides of the private append. Ordinary provider
+//! entry points delegate to the CPU and confer no state access.
+use super::*;
+use nxrt_ep_api::{
+    DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence, Kernel, KernelMatch,
+    Result as EpResult,
+    state_region::{KvRowDispatch, StateCompiler, StateKernel, StateRegion, StateSupport},
+};
+use nxrt_ir::{DeviceId, DeviceType, Node, NodeId, Shape, TensorLayout};
+use nxrt_session::state::StateHandle;
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    Decline,
+    Compile,
+    AfterAppend,
+    MissingReader,
+    MissingAppend,
+    Duplicate,
+}
+
+struct Mock {
+    inner: CpuExecutionProvider,
+    fault: Fault,
+    pause: Option<Pause>,
+}
+
+impl ExecutionProvider for Mock {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn kv_row_compiler(&self) -> Option<&dyn StateCompiler<KvRowRegion>> {
+        Some(self)
+    }
+    fn name(&self) -> &str {
+        "test_state_ep"
+    }
+    fn device_type(&self) -> DeviceType {
+        self.inner.device_type()
+    }
+    fn device_id(&self) -> DeviceId {
+        self.inner.device_id()
+    }
+    fn initialize(&mut self, config: &EpConfig) -> EpResult<()> {
+        self.inner.initialize(config)
+    }
+    fn shutdown(&mut self) -> EpResult<()> {
+        self.inner.shutdown()
+    }
+    fn supports_op(
+        &self,
+        op: &Node,
+        opset: u64,
+        shapes: &[Shape],
+        input_dtypes: &[DataType],
+        layouts: &[TensorLayout],
+    ) -> KernelMatch {
+        self.inner
+            .supports_op(op, opset, shapes, input_dtypes, layouts)
+    }
+    fn get_kernel(
+        &self,
+        op: &Node,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> EpResult<Box<dyn Kernel>> {
+        self.inner.get_kernel(op, shapes, opset)
+    }
+    fn allocate(&self, size: usize, alignment: usize) -> EpResult<DeviceBuffer> {
+        self.inner.allocate(size, alignment)
+    }
+    fn deallocate(&self, buffer: DeviceBuffer) -> EpResult<()> {
+        self.inner.deallocate(buffer)
+    }
+    fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> EpResult<()> {
+        self.inner.copy(src, dst, size)
+    }
+    fn copy_async(
+        &self,
+        src: &DeviceBuffer,
+        dst: &mut DeviceBuffer,
+        size: usize,
+    ) -> EpResult<Fence> {
+        self.inner.copy_async(src, dst, size)
+    }
+    fn sync(&self) -> EpResult<()> {
+        self.inner.sync()
+    }
+}
+
+impl StateCompiler<KvRowRegion> for Mock {
+    fn probe(&self, _: &KvRowRegion) -> StateSupport {
+        if matches!(self.fault, Fault::Decline) {
+            StateSupport::Decline("unavailable row profile")
+        } else {
+            StateSupport::Whole
+        }
+    }
+    fn compile(&self, _: &KvRowRegion) -> EpResult<Box<dyn StateKernel<KvRowRegion>>> {
+        if let Some(pause) = &self.pause {
+            return Ok(Box::new(pause.clone()));
+        }
+        match self.fault {
+            Fault::Decline => panic!("declined profile reached compile"),
+            Fault::Compile => Err(EpError::KernelFailed("injected compile failure".into())),
+            f => Ok(Box::new(f)),
+        }
+    }
+}
+
+impl StateKernel<KvRowRegion> for Fault {
+    fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
+        let outputs = vec![vec![0.; 4]; 2];
+        if matches!(self, Self::MissingAppend) {
+            return Ok(outputs);
+        }
+        let reader = call.append()?;
+        assert_eq!(reader.key(0, 1)?, [1., 2.]);
+        match self {
+            Self::AfterAppend => Err(EpError::KernelFailed("injected dispatch failure".into())),
+            Self::MissingReader => Ok(vec![vec![0.; 4]]),
+            Self::Duplicate => {
+                assert!(call.append().is_err());
+                // A faulty provider may try to suppress the second error.
+                Ok(outputs)
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn only_a_decline_allows_fallback_and_every_failed_stage_retains_its_parent() -> anyhow::Result<()>
+{
+    let g = fixture(StateEncoding::ExperimentalV1)?;
+    let proof = || KvRowRegion::probe(&g, None).unwrap().unwrap();
+    let cpu = CpuExecutionProvider::new()?;
+    let mut ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Decline,
+        pause: None,
+    };
+    let declined = StateProgram::select(proof(), &[&ep])?;
+    assert!(declined.program.is_none());
+    assert_eq!(declined.declines[0].reason, "unavailable row profile");
+    let selected = StateProgram::select(proof(), &[&ep, &cpu])?;
+    assert_eq!(selected.program.as_ref().unwrap().provider(), cpu.name());
+    ep.fault = Fault::Compile;
+    let err = StateProgram::select(proof(), &[&ep, &cpu])
+        .err()
+        .expect("compile fault hidden");
+    assert!(err.to_string().contains("injected compile failure"));
+    let mut cache = PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 4,
+            dtype: KvDType::F32,
+        },
+        4,
+    );
+    let root = cache.create_sequence();
+    cache.append_token_kv(
+        root,
+        &[LayerKv {
+            key: &[4., 5.],
+            value: &[6., 7.],
+        }],
+    )?;
+    let pages = cache.page_table.get_sequence(root).unwrap().to_vec();
+    let live = cache.page_table.live_page_counts();
+    let q = &[1., 0., 0., 1.][..];
+    let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4.])];
+    for fault in [
+        Fault::AfterAppend,
+        Fault::MissingReader,
+        Fault::MissingAppend,
+        Fault::Duplicate,
+    ] {
+        ep.fault = fault;
+        let plan = PagedKvStep::new(
+            StateProgram::select(proof(), &[&ep, &cpu])?
+                .program
+                .unwrap(),
+        );
+        let error = plan
+            .stage(&mut cache, root, &feeds)
+            .err()
+            .expect("faulty candidate published");
+        let reason = if matches!(fault, Fault::AfterAppend) {
+            "injected dispatch failure"
+        } else {
+            "one successful append"
+        };
+        assert!(error.to_string().contains(reason), "{fault:?}: {error:#}");
+        assert_eq!(cache.page_table.get_sequence(root).unwrap(), pages);
+        assert_eq!(cache.page_table.live_page_counts(), live);
+        assert_eq!(cache.page_table.sequences.len(), 1);
+        assert_eq!(cache.page_table.pages[&pages[0]].ref_count, 1);
+        assert_eq!(cache.materialize_sequence(root)?.layers[0].value, [6., 7.]);
+    }
+    let retry = PagedKvStep::new(selected.program.unwrap());
+    let child = retry.stage(&mut cache, root, &feeds)?.commit();
+    assert_eq!(
+        cache.materialize_sequence(child)?.layers[0].value,
+        [6., 7., 3., 4.]
+    );
+    Ok(())
+}
+
+// A third-party profile with opaque state. No KV ports, generic tensor
+// wrapper or additional dispatch variant in the runtime.
+struct Counter([NodeId; 1]);
+struct Advance<'a> {
+    source: &'a Counter,
+    base: &'a u64,
+}
+impl StateRegion for Counter {
+    const PROFILE: &'static str = "test.counter/v1";
+    type Invocation<'a> = Advance<'a>;
+    type Completion = u64;
+    fn nodes(&self) -> &[NodeId] {
+        &self.0
+    }
+    fn compiler(ep: &dyn ExecutionProvider) -> Option<&dyn StateCompiler<Self>> {
+        Some(ep.as_any()?.downcast_ref::<Mock>()?)
+    }
+    fn source<'a>(call: &'a Advance<'_>) -> &'a Self {
+        call.source
+    }
+    fn validate_completion(call: &Advance<'_>, result: &u64) -> EpResult<()> {
+        if *result <= *call.base {
+            return Err(EpError::KernelFailed("counter did not advance".into()));
+        }
+        Ok(())
+    }
+}
+impl StateCompiler<Counter> for Mock {
+    fn probe(&self, _: &Counter) -> StateSupport {
+        StateSupport::Whole
+    }
+    fn compile(&self, _: &Counter) -> EpResult<Box<dyn StateKernel<Counter>>> {
+        Ok(Box::new(Increment))
+    }
+}
+struct Increment;
+impl StateKernel<Counter> for Increment {
+    fn run(&self, call: &mut Advance<'_>) -> EpResult<u64> {
+        call.base
+            .checked_add(1)
+            .ok_or_else(|| EpError::KernelFailed("counter exhausted".into()))
+    }
+}
+
+#[test]
+fn opaque_program_rejects_equal_foreign_ids_and_never_publishes_itself() -> anyhow::Result<()> {
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::Decline,
+        pause: None,
+    };
+    let select = || {
+        StateProgram::select(Counter([NodeId(4)]), &[&ep])
+            .unwrap()
+            .program
+            .unwrap()
+    };
+    let a = select();
+    let b = select();
+    assert_eq!(a.region().nodes(), b.region().nodes());
+    let handle = StateHandle::new(9u64);
+    let ticket = handle.reserve(&handle.version()?)?;
+    let base = ticket.base().get();
+    assert!(
+        a.dispatch(Advance {
+            source: b.region(),
+            base
+        })
+        .is_err()
+    );
+    let candidate = a.dispatch(Advance {
+        source: a.region(),
+        base,
+    })?;
+    assert_eq!(candidate, 10);
+    assert_eq!(*handle.pin()?.get(), 9);
+    ticket.cancellation().cancel();
+    assert!(ticket.publish(candidate).is_err());
+    assert_eq!(*handle.pin()?.get(), 9);
+    let ticket = handle.reserve(&handle.version()?)?;
+    let next = b.dispatch(Advance {
+        source: b.region(),
+        base: ticket.base().get(),
+    })?;
+    ticket.publish(next)?;
+    assert_eq!(*handle.pin()?.get(), 10);
+    Ok(())
+}
+
+#[derive(Clone)]
+struct Pause {
+    started: std::sync::mpsc::Sender<()>,
+    released: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+impl StateKernel<KvRowRegion> for Pause {
+    fn run(&self, call: &mut KvRowDispatch<'_>) -> EpResult<Vec<Vec<f32>>> {
+        let view = call.append()?;
+        self.started.send(()).unwrap();
+        self.released
+            .lock()
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(view.value(0, 0)?, [3., 4.]);
+        Ok(vec![vec![3., 4., 3., 4.]; 2])
+    }
+}
+
+#[test]
+fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> anyhow::Result<()> {
+    use nxrt_engine::native_decode::{PagedKvStore, PagedStoreBusy};
+    use nxrt_session::state::{StateConflict, WriteOutcome};
+    let g = fixture(StateEncoding::ExperimentalV1)?;
+    let proof = || KvRowRegion::probe(&g, None).unwrap().unwrap();
+    let cpu = CpuExecutionProvider::new()?;
+    let (started, rx) = std::sync::mpsc::channel();
+    let (tx, released) = std::sync::mpsc::channel();
+    let ep = Mock {
+        inner: CpuExecutionProvider::new()?,
+        fault: Fault::AfterAppend,
+        pause: Some(Pause {
+            started,
+            released: Arc::new(std::sync::Mutex::new(released)),
+        }),
+    };
+    let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 4,
+            dtype: KvDType::F32,
+        },
+        3,
+    ))?;
+    let slow = store.bind(StateProgram::select(proof(), &[&ep])?.program.unwrap());
+    let fast = store.bind(StateProgram::select(proof(), &[&cpu])?.program.unwrap());
+    let q = &[0.; 4][..];
+    let feeds = [("q", q), ("q2", q), ("k", &[1., 2.]), ("v", &[3., 4.])];
+    let other = store.start()?;
+    fast.stage(other.reserve(&other.version()?)?, &feeds)?
+        .publish()?;
+    let head = store.start()?;
+    let before = head.pin()?;
+    let ticket = head.reserve(before.version())?;
+    let cancel = ticket.cancellation();
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let active = scope.spawn(move || slow.stage(ticket, &feeds));
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+        // Drop an unrelated live sequence while provider code owns the cache.
+        drop(other);
+        assert!(before.get().export().unwrap_err().is::<PagedStoreBusy>());
+        let overlapping = fast
+            .stage(head.reserve(before.version())?, &feeds)
+            .err()
+            .unwrap();
+        assert!(overlapping.is::<PagedStoreBusy>());
+        tx.send(())?;
+        let err = active.join().unwrap().err().unwrap();
+        assert_eq!(
+            err.downcast_ref::<StateConflict>(),
+            Some(&StateConflict::Cancelled)
+        );
+        Ok(())
+    })?;
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    assert_eq!(before.version(), &head.version()?);
+    fast.stage(head.reserve(before.version())?, &feeds)?
+        .publish()?;
+    assert_eq!(head.pin()?.get().rows(), 1);
+    Ok(())
+}

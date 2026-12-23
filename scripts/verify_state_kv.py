@@ -119,6 +119,7 @@ def verify(directory: Path, vectors: Path | None) -> None:
         if vectors:
             target = vectors / f"test_kv_{variant}"
             target.mkdir(parents=True, exist_ok=True)
+            # export-precision: synthetic KV conformance graphs for backend comparison
             onnx.save(model, target / "model.onnx")
         rng = np.random.default_rng(2026)
         k = np.empty((1, 1, 0, 2), dtype=np.float32)

@@ -3209,7 +3209,10 @@ mod tests {
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(FLUSHES.load(Relaxed), flushes);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
-            let error = stream.readback(&first).unwrap_err().to_string();
+            let error = stream
+                .with_readback(&first, |_| panic!("pending bytes escaped"))
+                .unwrap_err()
+                .to_string();
             assert!(error.contains("PendingDispatch"), "{error}");
             let frees = DEVICE_FREES.load(Relaxed);
             let error = blocked_call.enqueue().err().unwrap().to_string();
@@ -3453,6 +3456,14 @@ mod tests {
                 .unwrap();
             let result = result.pop().unwrap();
             assert_eq!(token_of(&result), output_token);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            let word = stream
+                .with_readback(&result, |bytes| {
+                    u32::from_ne_bytes(bytes.try_into().unwrap())
+                })
+                .unwrap();
+            assert_eq!(word, 12);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies + 1);
             assert_eq!(stream.readback(&result).unwrap(), 12_u32.to_ne_bytes());
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             let prepare = |stream: &PluginDeviceStream, input, scratch_bytes| {
@@ -3681,7 +3692,11 @@ mod tests {
                 .unwrap();
             assert!(rejected.to_string().contains("no scratch loans"));
             let mut fixed = stream.prepare_fixed_sequence(&mut calls).unwrap();
-            assert!(fixed.readback(1, 0).is_err());
+            assert!(
+                fixed
+                    .with_readback(1, 0, |_| panic!("unpublished output"))
+                    .is_err()
+            );
             let computes = COMPUTES.load(Relaxed);
             let flushes = FLUSHES.load(Relaxed);
             let allocations = DEVICE_ALLOCS.load(Relaxed);
@@ -3689,12 +3704,17 @@ mod tests {
             for _ in 0..2 {
                 fixed.run().unwrap();
                 assert_eq!(fixed.readback(0, 0).unwrap(), 8_u32.to_ne_bytes());
-                assert_eq!(fixed.readback(1, 0).unwrap(), 9_u32.to_ne_bytes());
+                let word = fixed
+                    .with_readback(1, 0, |bytes| u32::from_ne_bytes(bytes.try_into().unwrap()))
+                    .unwrap();
+                assert_eq!(word, 9);
             }
             assert_eq!(COMPUTES.load(Relaxed), computes + 6);
             assert_eq!(FLUSHES.load(Relaxed), flushes + 2);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(STATE_RELEASES.load(Relaxed), releases);
+            assert!(!fixed.capture().unwrap());
+            assert_eq!(fixed.readback(2, 0).unwrap(), 8_u32.to_ne_bytes());
             let pending = scratch_bound[0].enqueue().unwrap();
             let busy = fixed.run().unwrap_err();
             assert!(busy.to_string().contains("PendingDispatch"));
