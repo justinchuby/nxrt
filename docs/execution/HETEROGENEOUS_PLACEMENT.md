@@ -704,6 +704,9 @@ the copy path. Caller inputs and initializers retain their original owners.
   ports preserves the fixed Device sequence. Only private Device addresses
   enter its capture. A fixed append owns separate Device ports and ends
   automatic reuse on that lane.
+  The `built_in_cuda_batches_only_liveness_safe_device_sequences` fixture
+  checks default recording and replay on real CUDA, and verifies that a plan
+  split into multiple Device batches stays eager.
 - `enable_fixed_sequence_reuse` cancels a pending default recording and
   keeps fixed eager execution, including eligible cuts that cross an earlier
   eager release. It does not retire already captured graphs.
