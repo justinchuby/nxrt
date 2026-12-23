@@ -2444,6 +2444,10 @@ mod tests {
             static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
             static LAST_STREAM: Cell<usize> = const { Cell::new(0) };
             static CERTIFIED_STREAM: Cell<usize> = const { Cell::new(0) };
+            static OTHER_QUEUE: Cell<usize> = const { Cell::new(0) };
+            static QUEUE_FAULT: Cell<QueueFault> = const { Cell::new(QueueFault::None) };
+            static NOTIFICATIONS: Cell<usize> = const { Cell::new(0) };
+            static WAITS: Cell<usize> = const { Cell::new(0) };
             static REFILL_SOURCE: Cell<usize> = const { Cell::new(0) };
             static TRANSFERS_CREATED: Cell<usize> = const { Cell::new(0) };
             static EXTRA_SCRATCH: Cell<Option<usize>> = const {Cell::new(None)};
@@ -2457,7 +2461,7 @@ mod tests {
             u8::from(
                 info.addr() == 6
                     && stream != 0
-                    && CERTIFIED_STREAM.with(|expected| expected.get() == stream),
+                    && (CERTIFIED_STREAM.get() == stream || OTHER_QUEUE.get() == stream),
             )
         }
         fn run_reentry_hook() {
@@ -2561,6 +2565,7 @@ mod tests {
             api: ort::OrtSyncStreamImpl,
             work: MockSubmission,
             queued: Vec<MockSubmission>,
+            forwarded: bool,
             producer: *mut u32,
         }
         #[derive(Default)]
@@ -2590,6 +2595,10 @@ mod tests {
             }
             // SAFETY: this mock callback owns exclusive access to its stream.
             let stream = unsafe { &mut *raw.cast::<Stream>() };
+            if stream.forwarded && stream.work.pending[0].is_null() && stream.queued.is_empty() {
+                stream.forwarded = false;
+                return ptr::null_mut();
+            }
             let producer = stream.producer;
             if !producer.is_null() {
                 if unsafe { *producer } != 42 {
@@ -2630,6 +2639,95 @@ mod tests {
             }
             ptr::null_mut()
         }
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum QueueFault {
+            None,
+            Decline,
+            Incomplete,
+            Activate,
+            Wait,
+            Fence,
+        }
+
+        #[repr(C)]
+        struct Notification {
+            table: ort::OrtSyncNotificationImpl,
+            source: *mut Stream,
+            active: bool,
+        }
+        unsafe extern "C" fn certify_edge(
+            from: *const ort::OrtNodeComputeInfo,
+            src: usize,
+            to: *const ort::OrtNodeComputeInfo,
+            dst: usize,
+        ) -> u8 {
+            u8::from(
+                QUEUE_FAULT.get() != QueueFault::Decline
+                    && from.addr() == 6
+                    && to.addr() == 6
+                    && ((src, dst) == (CERTIFIED_STREAM.get(), OTHER_QUEUE.get())
+                        || (src, dst) == (OTHER_QUEUE.get(), CERTIFIED_STREAM.get())),
+            )
+        }
+        unsafe extern "C" fn create_notification(
+            stream: *mut ort::OrtSyncStreamImpl,
+            out: *mut *mut ort::OrtSyncNotificationImpl,
+        ) -> ort::OrtStatusPtr {
+            let notification = Box::new(Notification {
+                table: ort::OrtSyncNotificationImpl {
+                    ort_version_supported: ort::ORT_API_VERSION,
+                    Release: Some(release_notification),
+                    Activate: Some(activate),
+                    WaitOnDevice: if QUEUE_FAULT.get() == QueueFault::Incomplete {
+                        None
+                    } else {
+                        Some(wait)
+                    },
+                    WaitOnHost: None,
+                },
+                source: stream.cast(),
+                active: false,
+            });
+            NOTIFICATIONS.set(NOTIFICATIONS.get() + 1);
+            unsafe { *out = Box::into_raw(notification).cast() };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn release_notification(raw: *mut ort::OrtSyncNotificationImpl) {
+            NOTIFICATIONS.set(NOTIFICATIONS.get() - 1);
+            drop(unsafe { Box::from_raw(raw.cast::<Notification>()) });
+        }
+        unsafe extern "C" fn activate(raw: *mut ort::OrtSyncNotificationImpl) -> ort::OrtStatusPtr {
+            if QUEUE_FAULT.get() == QueueFault::Activate {
+                return status_error("failed producer notification");
+            }
+            unsafe { (*raw.cast::<Notification>()).active = true };
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn wait(
+            raw: *mut ort::OrtSyncNotificationImpl,
+            target: *mut ort::OrtSyncStream,
+        ) -> ort::OrtStatusPtr {
+            let event = unsafe { &mut *raw.cast::<Notification>() };
+            if !event.active || target.is_null() || target.cast() == event.source {
+                return status_error("expected activated producer and distinct consumer");
+            }
+            // Move deferred work into the waiting queue. No value becomes
+            // readable until Flush, including on a return to the first queue.
+            let src = unsafe { &mut *event.source };
+            let dst = unsafe { &mut *target.cast::<Stream>() };
+            if src.work.pending[0].is_null() || !dst.work.pending[0].is_null() {
+                return status_error("unexpected queue handoff order");
+            }
+            dst.queued.append(&mut src.queued);
+            dst.work = std::mem::take(&mut src.work);
+            src.forwarded = true;
+            WAITS.set(WAITS.get() + 1);
+            if QUEUE_FAULT.get() == QueueFault::Wait {
+                return status_error("failed after enqueueing wait");
+            }
+            ptr::null_mut()
+        }
+
         unsafe extern "C" fn release_stream(raw: *mut ort::OrtSyncStreamImpl) {
             drop(unsafe { Box::from_raw(raw.cast::<Stream>()) });
         }
@@ -2645,10 +2743,12 @@ mod tests {
                     GetHandle: Some(handle),
                     Flush: Some(flush),
                     Release: Some(release_stream),
+                    CreateNotification: Some(create_notification),
                     ..Default::default()
                 },
                 work: MockSubmission::default(),
                 queued: Vec::new(),
+                forwarded: false,
                 producer: ptr::null_mut(),
             }))
             .cast::<ort::OrtSyncStreamImpl>();
@@ -4036,8 +4136,10 @@ mod tests {
             use std::sync::atomic::Ordering::Relaxed;
             let image = super::super::code::NativeCodeImage::current_process_with_extensions(
                 super::super::extensions::ResolvedPluginExtensions {
-                    capabilities: super::super::extensions::CAP_ORDERED_DEVICE_COMPUTE_V1,
+                    capabilities: super::super::extensions::CAP_ORDERED_DEVICE_COMPUTE_V1
+                        | super::super::extensions::CAP_DEVICE_QUEUE_EDGE_V1,
                     ordered_device_compute: Some(certify_mock_compute),
+                    device_queue_edge: Some(certify_edge),
                     ..Default::default()
                 },
             );
@@ -4324,6 +4426,97 @@ mod tests {
             );
             assert_eq!(STATE_RELEASES.load(Relaxed), releases);
             assert_eq!(DEVICE_FREES.load(Relaxed), frees);
+            // Every queue transition must be authorized, even when returning
+            // to the original queue. Check failure before and after enqueue.
+            for fault in [
+                QueueFault::Decline,
+                QueueFault::Incomplete,
+                QueueFault::Activate,
+                QueueFault::Wait,
+                QueueFault::None,
+                QueueFault::Fence,
+            ] {
+                let invocation = new_invocation(&mut factory, &mut ep);
+                let a = invocation.open_device_stream().unwrap();
+                CERTIFIED_STREAM.set(LAST_STREAM.get());
+                let b = invocation.open_device_stream().unwrap();
+                OTHER_QUEUE.set(LAST_STREAM.get());
+                let seed = invocation
+                    .upload_input(0, &7u32.to_ne_bytes(), None)
+                    .unwrap();
+                let prepare = |stream: &PluginDeviceStream, input| {
+                    invocation
+                        .prepare_sequence_dispatch(
+                            stream,
+                            &[input],
+                            &mut vec![stream.allocate(4).unwrap()],
+                            &mut vec![],
+                            None,
+                        )
+                        .unwrap()
+                };
+                let mut sequence = [
+                    prepare(&a, DeviceDispatchInput::Resident(&seed)),
+                    prepare(
+                        &b,
+                        DeviceDispatchInput::EarlierOutput { call: 0, output: 0 },
+                    ),
+                    prepare(
+                        &a,
+                        DeviceDispatchInput::EarlierOutput { call: 1, output: 0 },
+                    ),
+                ];
+                assert!(a.prepare_fixed_sequence(&mut sequence).is_err());
+                let computes = COMPUTES.load(Relaxed);
+                let flushes = FLUSHES.load(Relaxed);
+                let allocations = DEVICE_ALLOCS.load(Relaxed);
+                let released = STATE_RELEASES.load(Relaxed);
+                QUEUE_FAULT.set(fault);
+                WAITS.set(0);
+                FAIL_FLUSH.store(fault == QueueFault::Fence, Relaxed);
+                let mut ran = false;
+                let result = a.run_certified_dispatches_during(&mut sequence, || {
+                    ran = true;
+                    assert_eq!(NOTIFICATIONS.get(), 2);
+                    assert_eq!(WAITS.get(), 2);
+                    assert_eq!(FLUSHES.load(Relaxed), flushes);
+                    assert_eq!(STATE_RELEASES.load(Relaxed), released);
+                });
+                FAIL_FLUSH.store(false, Relaxed);
+                QUEUE_FAULT.set(QueueFault::None);
+                assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+                assert_eq!(ran, matches!(fault, QueueFault::None | QueueFault::Fence));
+                let (issued, fenced, expected) = match fault {
+                    QueueFault::Decline => (0, 0, "certified queue transition"),
+                    QueueFault::Incomplete => (0, 0, "WaitOnDevice"),
+                    QueueFault::Activate => (1, 1, "failed producer notification"),
+                    QueueFault::Wait => (1, 2, "failed after enqueueing wait"),
+                    QueueFault::None => (3, 2, ""),
+                    QueueFault::Fence => (3, 2, "quarantined"),
+                };
+                assert_eq!(COMPUTES.load(Relaxed), computes + issued);
+                assert_eq!(FLUSHES.load(Relaxed), flushes + fenced);
+                assert_eq!(
+                    NOTIFICATIONS.get(),
+                    if fault == QueueFault::Fence { 2 } else { 0 }
+                );
+                if fault == QueueFault::None {
+                    for (call, value) in result.unwrap().iter().zip([8u32, 9, 10]) {
+                        assert_eq!(a.readback(&call.outputs[0]).unwrap(), value.to_ne_bytes());
+                    }
+                } else {
+                    let msg = result.err().unwrap().to_string();
+                    assert!(msg.contains(expected), "{msg}");
+                }
+                if issued == 0 {
+                    assert!(sequence[0].enqueue().unwrap().finish().is_ok());
+                }
+                assert_eq!(a.ensure_idle().is_err(), fault == QueueFault::Fence);
+                if fault == QueueFault::Fence {
+                    assert_eq!(STATE_RELEASES.load(Relaxed), released);
+                }
+            }
+            OTHER_QUEUE.set(0);
             CERTIFIED_STREAM.with(|expected| expected.set(0));
         }
         let failed_runtime = Arc::new(runtime(&mut factory, &mut ep, boundary()));

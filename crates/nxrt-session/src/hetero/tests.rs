@@ -9275,6 +9275,98 @@ fn deferred_device_graph() -> (Graph, NodeId) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() {
+    use nxrt_ep_api::abi::{DeviceDispatchInput, PluginOutputDisposition};
+    use nxrt_memory_api::Tier;
+
+    for profile in ["ordered", "queues"] {
+        let label = format!("queue-edge-{profile}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (provider, ledger, stats) = deferred_region_provider(path, profile);
+        let (graph, _) = deferred_device_graph();
+        let session = crate::InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider)
+            .build()
+            .unwrap();
+        let invocation = session
+            .prepare_resident_invocation(&[PluginOutputDisposition::Resident])
+            .unwrap();
+        let producer = invocation.open_device_stream().unwrap();
+        let consumer = invocation.open_device_stream().unwrap();
+        for (x, cancel) in [(3f32, false), (4., true), (-7., false)] {
+            if cancel && profile != "queues" {
+                continue;
+            }
+            let seed = invocation.upload_input(0, &x.to_ne_bytes(), None).unwrap();
+            let mut calls = [
+                invocation
+                    .prepare_bound_dispatch(
+                        &producer,
+                        &[&seed],
+                        &mut vec![producer.allocate(4).unwrap()],
+                        &mut vec![],
+                        None,
+                    )
+                    .unwrap(),
+                invocation
+                    .prepare_sequence_dispatch(
+                        &consumer,
+                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        &mut vec![consumer.allocate(4).unwrap()],
+                        &mut vec![],
+                        None,
+                    )
+                    .unwrap(),
+            ];
+            let before = stats();
+            if cancel {
+                let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = producer.run_certified_dispatches_during(&mut calls, || {
+                        panic!("independent Host work cancelled");
+                    });
+                }));
+                assert!(unwind.is_err());
+                producer.ensure_idle().unwrap();
+                assert_eq!(stats(), before);
+                assert_eq!(ledger.used(Tier::Device), 4, "only the seed remains");
+                continue;
+            }
+            let results = producer.run_certified_dispatches(&mut calls);
+            assert_eq!(
+                stats(),
+                before,
+                "the edge allocates and copies no tensor payloads"
+            );
+            if profile == "ordered" {
+                let error = results.err().unwrap().to_string();
+                assert!(error.contains("certified queue transition"), "{error}");
+                let result = calls[0].enqueue().unwrap().finish().unwrap();
+                assert_eq!(
+                    producer.readback(&result[0]).unwrap(),
+                    (x + 1.).to_ne_bytes()
+                );
+            } else {
+                let results = results.unwrap();
+                assert_eq!(
+                    consumer.readback(&results[1].outputs[0]).unwrap(),
+                    (x + 2.).to_ne_bytes()
+                );
+                assert_eq!(
+                    producer.readback(&results[0].outputs[0]).unwrap(),
+                    (x + 1.).to_ne_bytes()
+                );
+            }
+        }
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
     use crate::plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
