@@ -3589,8 +3589,12 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
     add.host_model_paths = Some(ModelPathLog::default());
     add.return_host_artifact = true;
     let add = Arc::new(add);
-    let order = crate::ExecutionProviderOrder::new(add.clone())
-        .then(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()));
+    let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+    assert!(
+        cpu.host_region_compiler().is_none(),
+        "test provider starts without a compiler"
+    );
+    let order = crate::ExecutionProviderOrder::new(add.clone()).then(cpu);
     let prepared = crate::PreparedSessionModel {
         graph,
         weights,
@@ -3684,6 +3688,31 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
 }
 
 #[test]
+fn host_offer_discovery_rejects_a_fork_that_weakens_provider_policy() {
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device = DeviceId::cpu();
+    provider.host_compiler_forks = Some(forks.clone());
+    provider.exclusive_host = true;
+    let Err(error) = HostRegionOffers::query(
+        &build_chain(&["Relu"]),
+        weights(),
+        None,
+        vec![EpCandidate::from_provider(EpId(0), Arc::new(provider))],
+        &Default::default(),
+    ) else {
+        panic!("a compiling fork must preserve exclusive graph ownership");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("the fork changed graph exclusivity"),
+        "{error}"
+    );
+    assert_eq!(forks.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
     use nxrt_cost_model::{ExecutionPhase, PhaseKind};
 
@@ -3753,26 +3782,35 @@ fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
         );
     }
 
-    let exclusive = PlacementControl::new().require_exclusive(EpId(2));
-    let no_compiler = crate::session_build::auto_detect_cpu_ep().unwrap();
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut no_compiler = AcceleratorEp::new(vec!["Relu"]);
+    no_compiler.device = DeviceId::cpu();
+    no_compiler.host_compiler_forks = Some(forks.clone());
+    let no_compiler = Arc::new(no_compiler);
     assert!(no_compiler.host_region_compiler().is_none());
-    let snapshot = HostRegionOffers::query_with_control(
-        &graph,
-        weights,
-        None,
-        vec![
-            EpCandidate::from_provider(EpId(0), no_compiler),
-            candidates[2].clone(),
-        ],
-        &limits,
-        exclusive.clone(),
-    )
-    .unwrap();
-    let selected = snapshot
-        .search(PlacementCostModel::new(), exclusive, |_| Ok(true))
+    for control in [
+        PlacementControl::new().exclude_ep(EpId(0)),
+        PlacementControl::new().require_exclusive(EpId(2)),
+    ] {
+        let snapshot = HostRegionOffers::query_with_control(
+            &graph,
+            weights.clone(),
+            None,
+            vec![
+                EpCandidate::from_provider(EpId(0), no_compiler.clone()),
+                candidates[2].clone(),
+            ],
+            &limits,
+            control.clone(),
+        )
         .unwrap();
-    assert_eq!(selected.plan().partitions.len(), 1);
-    assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+        let selected = snapshot
+            .search(PlacementCostModel::new(), control, |_| Ok(true))
+            .unwrap();
+        assert_eq!(selected.plan().partitions.len(), 1);
+        assert_eq!(selected.plan().partitions[0].ep, EpId(2));
+    }
+    assert_eq!(forks.load(Ordering::Relaxed), 0);
 }
 
 #[test]

@@ -500,14 +500,9 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
         let mut foreign = AcceleratorEp::new(vec!["Relu"]);
         let paths = ModelPathLog::default();
         foreign.host_model_paths = Some(paths.clone());
-        let cpu_owner: Arc<dyn ExecutionProvider> = cpu.clone();
-        let compiled_cpu =
-            crate::session_build::compiled_host_fallback(&cpu_owner, &store, &limits)
-                .unwrap()
-                .unwrap();
         let order = crate::ExecutionProviderOrder::new(primary.clone())
             .then(Arc::new(foreign))
-            .then(compiled_cpu);
+            .then(cpu.clone());
         let (resources, identity) = envelope(&domain);
         let builder = || {
             crate::InferenceSession::builder()

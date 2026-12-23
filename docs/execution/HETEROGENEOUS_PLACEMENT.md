@@ -135,8 +135,10 @@ Host allocations, including byte-backed forwarded and repeated outputs.
 This explicit search does not change ordinary session placement.
 
 `SessionBuilder::compiled_host_placement(admit_resources)` opts into this search for a
-normally loaded model. Configure an explicit Host compiler order and set
+normally loaded model. Configure an explicit Host provider order and set
 `optimization=none` so ranking reflects the required rewrites that compile.
+An eligible linked CPU provider can supply its compiling fork on the original
+allocation context; callers do not need to install a graph compiler on it.
 The builder uses `placement_control` and `placement_cost_model`, retains the
 model's metadata, and exposes the result through `heterogeneous_plan()` and
 `lowered_cover_cost()` rather than the legacy `placement_plan()`. It checks

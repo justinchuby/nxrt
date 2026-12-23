@@ -26,10 +26,20 @@ pub(crate) fn compiled_host_fallback(
         (None, None) => true,
         _ => false,
     };
-    if fork.host_region_compiler().is_none() || fork.device_id() != host.device_id() || !same_domain
-    {
+    let mismatch = if fork.host_region_compiler().is_none() {
+        Some("the fork has no Host region compiler")
+    } else if fork.device_id() != host.device_id() {
+        Some("the fork changed the device")
+    } else if !same_domain {
+        Some("the fork changed the resource domain")
+    } else if fork.requires_exclusive_graph_claim() != host.requires_exclusive_graph_claim() {
+        Some("the fork changed graph exclusivity")
+    } else {
+        None
+    };
+    if let Some(reason) = mismatch {
         return Err(SessionError::Internal(format!(
-            "provider '{}' on {:?} returned an incompatible Host compiler '{}' on {:?}; preserve the source device and resource domain and install a Host region compiler",
+            "provider '{}' on {:?} returned an incompatible Host compiler '{}' on {:?}: {reason}; return a compiling fork with the original execution context and admission policy",
             host.name(),
             host.device_id(),
             fork.name(),
