@@ -1689,18 +1689,27 @@ impl NativeDecodeSession {
             }
         }
         let mut outputs = Vec::with_capacity(plans.len());
-        for (_, present, heads, _, width, dtype) in &plans {
-            let shape = vec![1, *heads, rows, *width];
-            let output = self
-                .session
-                .allocate_device_output_binding(
-                    present.clone(),
-                    *dtype,
-                    shape.clone(),
-                    shape,
-                )
-                .context("allocate draft-sized Native KV outputs; reduce speculative width or disable speculation")?;
-            outputs.push(output);
+        for (past, present, heads, capacity, width, dtype) in &plans {
+            let output =
+                if output_policy == Some(state_bindings::VerifyOutputPolicy::CallerSizedRetained) {
+                    self.session.allocate_retained_kv_tail(
+                        past,
+                        present,
+                        owned_position_name,
+                        *dtype,
+                        [1, *heads, *capacity, *width],
+                        rows,
+                    )
+                } else {
+                    let shape = vec![1, *heads, rows, *width];
+                    self.session.allocate_device_output_binding(
+                        present.clone(),
+                        *dtype,
+                        shape.clone(),
+                        shape,
+                    )
+                };
+            outputs.push(output.context("allocate draft-sized Native KV outputs; reduce speculative width or disable speculation")?);
         }
         let forward = crate::execution_metrics::ForwardObservation::new(
             crate::execution_metrics::ExecutedTokens(rows),
