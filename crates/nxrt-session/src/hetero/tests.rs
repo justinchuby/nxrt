@@ -2146,6 +2146,42 @@ fn unpinned_host_placement_keeps_required_provider_preparation_for_ineligible_ca
 }
 
 #[test]
+fn unpinned_host_placement_rejects_malformed_source_before_offer_discovery() {
+    let mut graph = build_chain(&["Relu"]);
+    let id = graph.nodes().keys().next().unwrap();
+    graph.node_mut(id).set_domain("missing.import");
+    let mut provider = AcceleratorEp::new(vec!["Relu"]);
+    provider.device = DeviceId::cpu();
+    provider.host_model_paths = Some(ModelPathLog::default());
+    let provider = Arc::new(provider);
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(provider.clone()).then(provider.clone()),
+        )
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new())
+        .placement_cost_model(PlacementCostModel::new())
+        .build();
+    let error = result.err().expect("a node must declare its domain import");
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            error.to_string().contains("no corresponding opset_import"),
+            "{error}"
+        );
+    }
+    assert!(
+        provider
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn exclusive_host_placement_preserves_export_and_reports_selected_compile_failure() {
     let graph = build_chain(&["Relu"]);
     for handles_ep_context in [true, false] {

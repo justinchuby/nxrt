@@ -1009,6 +1009,7 @@ impl PlacementPlanner {
                 return Ok(None);
             }
         }
+        nxrt_loader::validate_native_source(&source)?;
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
         if pinned.iter().any(|(node, (ep, _))| {
             hardware_rejection(&analyses[node], &candidates[ep].hardware_profile).is_some()
