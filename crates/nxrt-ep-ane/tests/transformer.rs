@@ -535,6 +535,12 @@ fn fp32_ports_require_session_opt_in() -> Result<(), Box<dyn std::error::Error>>
             .build()?)
     };
     let mut session = build(Some("1"))?;
+    let mut hidden_states = 0;
+    session.visit_initial_node_execution_states(|_, _| {
+        hidden_states += 1;
+        Ok(())
+    })?;
+    assert_eq!(hidden_states, 0);
     assert!(build(None).is_err());
     assert!(build(Some("0")).is_err());
     assert!(build(Some("true")).is_err());

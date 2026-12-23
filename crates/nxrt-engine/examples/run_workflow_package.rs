@@ -1,6 +1,25 @@
 //! Run a workflow package with caller-supplied tensors and dump its outputs.
 //!
-//! Usage: run_workflow_package [--variant NAME] [--mapped-plugin PROVIDER LIBRARY] <package_dir> <spec.json> [more specs...]
+//! Usage: run_workflow_package [--variant NAME] [--mapped-plugin PROVIDER LIBRARY | --component-plugins ROUTES.json] <package_dir> <spec.json> [more specs...]
+//!
+//! Use `--component-plugins routes.json` with a trusted deployment file.
+//! Library paths resolve relative to that file. Named routes take precedence
+//! over the optional default. Unlisted components otherwise use CPU.
+//! Every plugin must claim its full component. Bind fixed axes only for
+//! components that receive that shape on every invocation.
+//!
+//! ```json
+//! {
+//!   "default": {"provider":"ml_drift:metal","library":"libnxrt_ep_drift.dylib"},
+//!   "components": {
+//!     "audio_decoder": {
+//!       "provider":"ane", "registration":"ane", "library":"libnxrt_ep_ane.dylib",
+//!       "options":{"ep.ane.allow_fp16_compute":"1"},
+//!       "dimensions":[["latent",0,1],["latent",1,48]]
+//!     }
+//!   }
+//! }
+//! ```
 //!
 //! Set `program` in a spec to run a named additional workflow. Use `-` as
 //! the spec argument to read one JSON-encoded spec path per stdin line. The
@@ -163,7 +182,19 @@ fn arguments(
             "--variant" if config.package_variant.is_none() => {
                 config.package_variant = Some(value("a package variant name from manifest.json")?);
             }
-            "--mapped-plugin" if config.native_device.is_none() => {
+            "--component-plugins"
+                if config.native_device.is_none() && config.host_placement.is_none() =>
+            {
+                let path = value("a deployment JSON path")?;
+                config.native_device = Some(NativeDecodeDevice::Cpu);
+                config.host_placement = Some(std::sync::Arc::new(
+                    nxrt_engine::native_decode::WorkflowPlugins::from_file(Path::new(&path))
+                        .with_context(|| format!("read workflow plugin routes from {path}"))?,
+                ));
+            }
+            "--mapped-plugin"
+                if config.native_device.is_none() && config.host_placement.is_none() =>
+            {
                 config.native_device = Some(NativeDecodeDevice::Plugin {
                     provider_name: value("a provider name and plugin library path")?,
                     library: value("a plugin library path")?.into(),
@@ -175,7 +206,7 @@ fn arguments(
                 });
             }
             _ => anyhow::bail!(
-                "unexpected or repeated {option}. Use --variant NAME and --mapped-plugin PROVIDER LIBRARY at most once each"
+                "unexpected or repeated {option}. Use --variant NAME once and choose either --mapped-plugin PROVIDER LIBRARY or --component-plugins ROUTES.json"
             ),
         }
     }
@@ -225,6 +256,36 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn component_routes_are_explicit_and_exclusive() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("routes.json");
+        std::fs::write(
+            &path,
+            r#"{"components":{"stage":{"provider":"test","library":"fixture.so","dimensions":[["x",0,3]]}}}"#,
+        )?;
+        let parse = |extra: &[&str]| {
+            arguments(
+                ["--component-plugins", path.to_str().unwrap()]
+                    .into_iter()
+                    .chain(extra.iter().copied())
+                    .chain(["pkg", "spec"])
+                    .map(String::from),
+            )
+        };
+        let (config, _, _) = parse(&[])?;
+        let policy = config.host_placement.unwrap();
+        let scope = nxrt_engine::ProcessorAllocationScope::standalone(4096);
+        assert!(policy.for_component("other", &scope)?.is_none());
+        let owner = policy.for_component("stage", &scope)?.unwrap();
+        assert_eq!(owner.component_dimensions(), &[("x".to_owned(), 0, 3)]);
+        assert!(parse(&["--mapped-plugin", "test", "fixture.so"]).is_err());
+        assert!(parse(&["--component-plugins", "other.json"]).is_err());
+        std::fs::write(&path, r#"{"components":{}}"#)?;
+        assert!(parse(&[]).is_err());
+        Ok(())
+    }
 
     #[test]
     fn stdin_acknowledges_only_completed_specs() {

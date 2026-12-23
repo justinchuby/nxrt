@@ -3,16 +3,9 @@ use crate::NativePluginHostArenaCapacities;
 use std::collections::BTreeSet;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()>
-{
-    use nxrt_session::{
-        plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
-        plugin_interop::PluginDeviceGeometry,
-    };
+fn fixture_plugin(root: &Path) -> anyhow::Result<PathBuf> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let root = tempfile::tempdir()?;
-    let library = root.path().join("fixture.so");
+    let library = root.join("fixture.so");
     anyhow::ensure!(
         std::process::Command::new("cc")
             .args(["-shared", "-fPIC", "-I"])
@@ -22,8 +15,118 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
             .arg(&library)
             .status()?
             .success(),
-        "compile the synchronous fake Device plugin"
+        "compile the synchronous test plugin"
     );
+    Ok(library)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn named_host_plugin_preserves_compiled_identity_across_siblings() -> anyhow::Result<()> {
+    use crate::native_decode::{HostPlacement, WorkflowPlugin, WorkflowPlugins};
+    use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node};
+    let root = tempfile::tempdir()?;
+    let plugin = WorkflowPlugin::new(
+        NativePluginSpec::host(
+            fixture_plugin(root.path())?,
+            Some("host-add".into()),
+            "fixture",
+            "cpu",
+            Default::default(),
+            PluginPlacement::Exclusive,
+        )?,
+        vec![("x".into(), 0, 2)],
+    )?;
+    let policy = WorkflowPlugins {
+        default: None,
+        components: BTreeMap::from([("selected".into(), plugin.clone())]),
+    };
+    assert!(policy.validate_components(&["other"]).is_err());
+    let governor = crate::engine::EngineResourceGovernor::new(
+        crate::ResourceLimits {
+            host_ram_limit: crate::ResourceLimit::Bytes(16 << 20),
+            vram_limit: crate::ResourceLimit::Bytes(1024),
+            ..Default::default()
+        },
+        false,
+        nxrt_scheduler::ModelKvConfig::known(1, 1),
+        0,
+    )?;
+    let scope = crate::ProcessorAllocationScope::external_host(
+        Arc::new(governor.memory().clone()),
+        &governor.process_memory_manager(),
+    )?;
+    let fallback = WorkflowPlugins {
+        default: Some(plugin),
+        components: Default::default(),
+    };
+    assert!(fallback.for_component("other", &scope)?.is_some());
+    let mut g = nxrt_ir::Graph::new();
+    g.set_opset_import("", 29);
+    let dim = nxrt_ir::Dim::Symbolic(g.intern_symbol("batch"));
+    let [x, y, z] =
+        ["x", "y", "z"].map(|n| g.create_named_value(n, IrDataType::Float32, vec![dim]));
+    g.set_inputs(vec![x, y]);
+    g.set_outputs(vec![z]);
+    g.insert_node(nxrt_ir::Node::new(
+        nxrt_ir::NodeId(0),
+        "Add",
+        vec![Some(x), Some(y)],
+        vec![z],
+    ));
+    let models = ["selected", "other"]
+        .into_iter()
+        .map(|name| {
+            (
+                name.to_owned(),
+                NativeComponentGraph {
+                    graph: g.clone(),
+                    weights: vec![],
+                },
+            )
+        })
+        .collect();
+    let mut set = NativeComponentSet::load(
+        NativeComponentSources::KeyedGraphs(&models, Some((&policy, &scope))),
+        &NativeDecodeDevice::Cpu,
+        governor.managed_cpu_memory_resources(Default::default())?,
+        Some(governor.mapping_admission()),
+        &Default::default(),
+    )?;
+    set.bind_semantic_payload_scope(scope)?;
+    assert_eq!(set.device_label(), "native-cpu [selected=fixture]");
+    assert!(
+        !set.components["other"]
+            .session
+            .graph()
+            .nodes()
+            .values()
+            .any(is_plugin_fused_node)
+    );
+    let run = |set: &mut NativeComponentSet| -> anyhow::Result<()> {
+        let session = &mut set.components.get_mut("selected").unwrap().session;
+        assert!(session.graph().nodes().values().any(is_plugin_fused_node));
+        let x = Tensor::from_f32(&[2], &[1., 2.])?;
+        let out = session.run(&[("x", &x), ("y", &x)])?;
+        assert_eq!(out[0].to_vec_f32(), [2., 4.]);
+        Ok(())
+    };
+    run(&mut set)?;
+    let sources = set.prepare_program_sources(&BTreeSet::from(["selected".to_owned()]))?;
+    drop(set);
+    run(&mut sources.build()?)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() -> anyhow::Result<()>
+{
+    use nxrt_session::{
+        plugin_interop::PluginDeviceEnumeration, plugin_interop::PluginDeviceFactory,
+        plugin_interop::PluginDeviceGeometry,
+    };
+    let root = tempfile::tempdir()?;
+    let library = fixture_plugin(root.path())?;
     let path = root.path().join("component.onnx.textproto");
     std::fs::write(
         &path,
@@ -136,7 +239,9 @@ fn trusted_device_plugin_runs_static_engine_component_without_host_fallback() ->
     drop(components);
 
     std::fs::copy(
-        crates.join("../tests/fixtures/onnx_genai_workflows/transcription_features/tokenizer.json"),
+        Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../tests/fixtures/onnx_genai_workflows/transcription_features/tokenizer.json",
+        ),
         root.path().join("tokenizer.json"),
     )?;
     std::fs::write(

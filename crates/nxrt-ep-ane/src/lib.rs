@@ -13,6 +13,48 @@ mod specialize;
 
 nxrt_ep_plugin::export_ep_factories!(|| Box::<AneExecutionProvider>::default());
 
+/// Report the actual compiled kernels' state inventory. ANE programs keep
+/// staging surfaces but expose model state through explicit graph ports.
+///
+/// # Safety
+/// Output pointers must satisfy `nxrt_semantic_state.h`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_get_semantic_state_api(
+    version: u32,
+    out_api: *mut *const nxrt_ep_plugin::semantic_state::SemanticStateApi,
+    error: *mut std::ffi::c_char,
+    capacity: usize,
+) -> i32 {
+    use nxrt_ep_plugin::semantic_state::{SemanticStateApi, query_plan};
+    unsafe extern "C" fn query(
+        info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
+        kind: *mut u32,
+        error: *mut std::ffi::c_char,
+        capacity: usize,
+    ) -> i32 {
+        // SAFETY: the ABI supplies live compute info from this image and
+        // writable output slots. Only the known partition type is certified.
+        unsafe {
+            query_plan(info, kind, error, capacity, |plan| {
+                if !plan.entries.is_empty()
+                    && plan
+                        .entries
+                        .iter()
+                        .all(|e| e.kernel.as_ref().as_any().is::<Partition>())
+                {
+                    Ok(())
+                } else {
+                    Err(
+                        "ANE cannot certify an unknown kernel. Use a compiled ANE partition with explicit state ports",
+                    )
+                }
+            })
+        }
+    }
+    static API: SemanticStateApi = SemanticStateApi::new(query);
+    unsafe { API.publish(version, out_api, error, capacity) }
+}
+
 /// The host owns the boundary tensors. Each compiled partition exclusively
 /// owns its ANE program, request bindings and staging surfaces.
 #[derive(Default)]
