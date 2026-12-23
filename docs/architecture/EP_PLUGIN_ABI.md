@@ -252,6 +252,13 @@ individual fences. A certified call needs no host-provided Device scratch.
 The certificate does not promise that backend initialization never synchronizes.
 It is independent of Compile-batch ownership and capture support.
 
+`prepare_fixed_sequence` retains the same certified compiled states and Device
+bindings across fenced runs. The sequence exposes only owned Host snapshots
+of its outputs, so a later run can overwrite its private buffers at unchanged
+addresses. A submitted failure invalidates the plan; a missing completion
+fence quarantines the retained owners. Input rebinding and graph capture are
+not part of this interface.
+
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device
 runtime. Each call still receives one complete region and owns its original

@@ -5,7 +5,7 @@ use super::{
 use crate::Roles;
 use anyhow::{Result, ensure};
 use nxrt_mobius::models::encoder::{
-    ClassificationHead, ClassificationTask, ClassifierActivation, EncoderHead,
+    ClassificationHead, ClassificationTask, EncoderActivation, EncoderHead,
     SequenceClassificationHead,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,7 +90,7 @@ pub(super) fn span_prediction(
 pub(super) struct ClassifierRoles {
     pub transform: &'static str,
     pub output: &'static str,
-    pub activation: ClassifierActivation,
+    pub activation: EncoderActivation,
 }
 
 pub(super) fn token_classifier(

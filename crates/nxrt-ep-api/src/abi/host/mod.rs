@@ -864,6 +864,13 @@ impl<'a> HostKernelContext<'a> {
             .filter(|value| matches!(value.storage, HostOrtValueStorage::BoundDeviceOutput(_)))
     }
 
+    pub(super) fn reset_bound_device_outputs(&mut self) {
+        self.acquired_bound_outputs
+            .as_mut()
+            .expect("device output tracking")
+            .fill(false);
+    }
+
     pub(super) fn matches_sealed_index(&self, slot: usize, address: usize) -> bool {
         self.inputs.get(slot).and_then(Option::as_ref).is_some_and(|value| {
             matches!(&value.storage, HostOrtValueStorage::Replay { buffer, len, writable: false }

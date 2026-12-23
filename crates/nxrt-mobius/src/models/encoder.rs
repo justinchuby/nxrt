@@ -1,8 +1,10 @@
 //! Shared non-causal bidirectional encoder, T5 encoder-decoder, and masked
 //! diffusion Transformer builders. All weights and geometry arrive as explicit
 //! typed definitions; container frontends supply already interpreted roles.
+mod convolution;
 mod disentangled;
 
+pub use convolution::FirstLayerConvolution;
 pub use disentangled::{DisentangledPosition, RelativeProjection};
 
 use crate::{
@@ -269,15 +271,24 @@ pub struct ClassificationHead {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum ClassifierActivation {
+pub enum EncoderActivation {
     Tanh,
     Elementwise(Activation),
+}
+
+impl EncoderActivation {
+    fn forward(self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        match self {
+            Self::Tanh => op.unary("Tanh", &x),
+            Self::Elementwise(activation) => activation.forward(op, x),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct SequenceClassificationHead {
     pub transform: LinearWeights,
-    pub activation: ClassifierActivation,
+    pub activation: EncoderActivation,
     pub output: LinearWeights,
     pub labels: usize,
 }
@@ -327,6 +338,19 @@ pub struct T5DecoderDefinition {
 }
 
 #[derive(Clone, Debug)]
+pub struct EncoderEmbeddingProjection {
+    pub input_width: usize,
+    pub weights: LinearWeights,
+    pub order: EmbeddingProjectionOrder,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbeddingProjectionOrder {
+    NormalizeThenProject,
+    ProjectThenNormalize,
+}
+
+#[derive(Clone, Debug)]
 pub struct EncoderDefinition {
     pub arch: String,
     pub hidden: usize,
@@ -334,8 +358,8 @@ pub struct EncoderDefinition {
     pub input_vocab: usize,
     pub embedding: String,
     pub embedding_scale: f32,
-    /// Optional small-width embedding view and post-embedding linear projection.
-    pub token_embd_proj: Option<(usize, LinearWeights)>,
+    /// Optional small-width embedding view and its ordered linear projection.
+    pub token_embd_proj: Option<EncoderEmbeddingProjection>,
     pub token_types: Option<String>,
     pub position_embedding: Option<String>,
     pub embedding_norm: Option<NormSpec>,
@@ -344,6 +368,7 @@ pub struct EncoderDefinition {
     pub norm_placement: EncoderNormPlacement,
     pub per_layer_input: Option<PerLayerEmbedInput>,
     pub layers: Vec<EncoderLayer>,
+    pub first_layer_convolution: Option<FirstLayerConvolution>,
     pub final_norm: Option<NormSpec>,
     pub head: EncoderHead,
     pub pooling: EncoderPooling,
@@ -546,10 +571,7 @@ impl NonCausalEncoder {
     ) -> Result<Value> {
         let first = first_token(op, x)?;
         let x = self.make_linear(&head.transform)?.forward(op, first)?;
-        let x = match head.activation {
-            ClassifierActivation::Elementwise(activation) => activation.forward(op, x)?,
-            ClassifierActivation::Tanh => op.unary("Tanh", &x)?,
-        };
+        let x = head.activation.forward(op, x)?;
         let output = self.make_linear(&head.output)?;
         if output.output_width() != head.labels {
             return Err(bad(format!(
@@ -821,15 +843,15 @@ impl NonCausalEncoder {
                 } else {
                     emb
                 };
-                if let Some((tok_w, _)) = &self.def.token_embd_proj
-                    && table.binding().logical_shape.last().copied() != Some(*tok_w)
+                if let Some(projection) = &self.def.token_embd_proj
+                    && table.binding().logical_shape.last().copied() != Some(projection.input_width)
                 {
                     emb = scope.onnx(
                         "Slice",
                         &[
                             (&emb).into(),
                             Input::Ints(&[0]),
-                            Input::Ints(&[*tok_w as i64]),
+                            Input::Ints(&[projection.input_width as i64]),
                             Input::Ints(&[2]),
                         ],
                         &[],
@@ -879,11 +901,18 @@ impl NonCausalEncoder {
                         read_parameter_rows(scope, &pos_param, &indices, DataType::Float32)?;
                     emb = scope.add(&emb, &pos_emb)?;
                 }
+                if let Some(projection) = &self.def.token_embd_proj
+                    && projection.order == EmbeddingProjectionOrder::ProjectThenNormalize
+                {
+                    emb = self.make_linear(&projection.weights)?.forward(scope, emb)?;
+                }
                 if let Some(norm) = &self.def.embedding_norm {
                     emb = self.apply_norm(scope, norm, emb)?;
                 }
-                if let Some((_, proj_w)) = &self.def.token_embd_proj {
-                    emb = self.make_linear(proj_w)?.forward(scope, emb)?;
+                if let Some(projection) = &self.def.token_embd_proj
+                    && projection.order == EmbeddingProjectionOrder::NormalizeThenProject
+                {
+                    emb = self.make_linear(&projection.weights)?.forward(scope, emb)?;
                 }
                 Ok(emb)
             })?
@@ -921,6 +950,12 @@ impl NonCausalEncoder {
         } else {
             None
         };
+
+        let convolution = self
+            .def
+            .first_layer_convolution
+            .as_ref()
+            .map(|conv| (conv, x.clone()));
 
         // Cache RoPE cos/sin phases by unique (base, scale, rotary_width, factor_key, yarn)
         let mut rotary_cache: BTreeMap<String, (Rotary, Value, Value)> = BTreeMap::new();
@@ -1352,6 +1387,15 @@ impl NonCausalEncoder {
 
                 Ok(layer_out)
             })?;
+            if i == 0
+                && let Some((conv, embeddings)) = &convolution
+            {
+                x = graph
+                    .ops()
+                    .with_scope("encoder/first_layer_convolution", |op| {
+                        self.convolve_first_layer(op, conv, embeddings, &x, attention_mask.as_ref())
+                    })?;
+            }
         }
 
         // Final normalization + output head

@@ -483,7 +483,6 @@ pub(crate) struct EncoderProfile {
     model_type: &'static str,
     pub prepare: EncoderPrepare,
     pub attention_mask: bool,
-    pub token_type_ids: bool,
 }
 
 static ENCODERS: &[EncoderProfile] = &[
@@ -491,103 +490,86 @@ static ENCODERS: &[EncoderProfile] = &[
         model_type: "albert",
         prepare: albert::prepare,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "modernbert",
         prepare: modernbert::prepare,
         attention_mask: true,
-        token_type_ids: false,
     },
     EncoderProfile {
         model_type: "mpnet",
         prepare: mpnet::prepare,
         attention_mask: true,
-        token_type_ids: false,
     },
     EncoderProfile {
         model_type: "bert",
         prepare: bert::prepare,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "rembert",
         prepare: bert::prepare_rembert,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "megatron-bert",
         prepare: bert::prepare_megatron,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "distilbert",
         prepare: distilbert::prepare,
         attention_mask: true,
-        token_type_ids: false,
     },
     EncoderProfile {
         model_type: "electra",
         prepare: electra::prepare,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "deberta-v2",
         prepare: deberta_v2::prepare,
         attention_mask: true,
-        token_type_ids: false,
     },
     EncoderProfile {
         model_type: "fnet",
         prepare: fnet::prepare,
         attention_mask: false,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "roformer",
         prepare: roformer::prepare,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "roberta",
         prepare: roberta::prepare,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "data2vec-text",
         prepare: roberta::prepare_data2vec_text,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "roberta-prelayernorm",
         prepare: roberta::prepare_prelayernorm,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "camembert",
         prepare: roberta::prepare_camembert,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "xlm-roberta",
         prepare: roberta::prepare_xlm,
         attention_mask: true,
-        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "xlm-roberta-xl",
         prepare: roberta::prepare_xlm_xl,
         attention_mask: true,
-        token_type_ids: true,
     },
 ];
 

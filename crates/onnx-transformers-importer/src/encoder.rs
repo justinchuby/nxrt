@@ -245,13 +245,14 @@ fn import_encoder_task(
         "encoder checkpoint exceeds the 16384-tensor limit; select a supported encoder"
     );
     let (definition, positions) = resolve(&source)?;
+    let token_type_ids = definition.token_types.is_some();
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius encoder; verify source weights and graph limits")?;
     let mut model = module
         .build_with_token_ports(
             EncoderRequestPorts {
                 attention_mask: profile.attention_mask,
-                token_type_ids: profile.token_type_ids,
+                token_type_ids,
                 positions,
             },
             options.context_limit,

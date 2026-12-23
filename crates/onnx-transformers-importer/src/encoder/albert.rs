@@ -14,8 +14,7 @@ use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
     models::encoder::{
-        ClassifierActivation, EncoderHead, EncoderPositions, EncoderPretrainingHead,
-        SentenceObjective,
+        EncoderActivation, EncoderHead, EncoderPositions, EncoderPretrainingHead, SentenceObjective,
     },
     nn::Activation,
 };
@@ -94,7 +93,7 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "pooler",
     output: "classifier",
-    activation: ClassifierActivation::Tanh,
+    activation: EncoderActivation::Tanh,
 };
 const SOP: ClassifierRoles = ClassifierRoles {
     output: "sop_classifier.classifier",

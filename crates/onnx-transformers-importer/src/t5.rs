@@ -479,6 +479,7 @@ fn definition(
             token_types: None,
             position_embedding: None,
             mask_embeddings: false,
+            first_layer_convolution: None,
             embedding_norm: None,
             norm_placement: EncoderNormPlacement::PreNorm,
             per_layer_input: None,
