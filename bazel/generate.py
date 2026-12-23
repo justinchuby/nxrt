@@ -454,11 +454,18 @@ if result.keys() != edges.keys():
     raise ValueError(
         "Cargo metadata and cargo tree disagree on workspace membership. Check the workspace manifests."
     )
+def bin_target(binary):
+    """Mirror bazel/rust.bzl bin_label: suffix a binary named after a library target."""
+    spec = result.get(binary, {})
+    types = spec.get("types", [])
+    library = "lib" in spec and ("lib" in types or "rlib" in types or types == ["cdylib"])
+    return binary + "-bin" if library and binary not in ["nxrt", "nxrt-router"] else binary
+
+
 labels = set()
 for name, entry in result.items():
     labels.update([name, name + "-lib", name + "-shared", name + "-static", name + "-test", name + "-tests", name + "-cdylib"])
-    # bazel/rust.bzl suffixes a binary named after a workspace package with -bin.
-    labels.update(b + "-bin" if b in result else b for b in entry.get("bins", {}))
+    labels.update(bin_target(b) for b in entry.get("bins", {}))
 for name, entry in result.items():
     test = entry.get("test", {})
     for label in [f"{name}-test-{t}" for t in test.get("tests", {})] + [

@@ -51,9 +51,14 @@ def label(name, config = None):
         return ":{}.{}-tests".format(name, config)
     return ":" + (name + "-lib" if name in ["nxrt", "nxrt-router"] else name)
 
+def _library_target(name):
+    spec = PACKAGES.get(name, {})
+    types = spec.get("types", [])
+    return "lib" in spec and ("lib" in types or "rlib" in types or types == ["cdylib"])
+
 def bin_label(_package, binary):
-    """Return the label of a Cargo binary, suffixed when a library has its name."""
-    return ":{}-bin".format(binary) if binary in PACKAGES and label(binary) == ":" + binary else ":" + binary
+    """Return the label of a Cargo binary, suffixed when a library target has its name."""
+    return ":{}-bin".format(binary) if _library_target(binary) and label(binary) == ":" + binary else ":" + binary
 
 def _by_platform(edges, convert = lambda d: d):
     deps = [convert(d) for d in edges.get("common", [])]
