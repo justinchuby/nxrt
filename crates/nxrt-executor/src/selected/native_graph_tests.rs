@@ -192,7 +192,8 @@ fn whole_host_compilation_preserves_private_leaf_and_default_boundaries() {
     let facade = CpuExecutionProvider::initialized_with_resources(Default::default())
         .unwrap()
         .with_host_region_compiler(compiler.clone());
-    let Err(error) = facade.compile_whole_host_program(&graph, compiler.as_ref(), &context) else {
+    let Err(error) = facade.compile_whole_host_program(&graph, compiler.as_ref(), &context, None)
+    else {
         panic!("a compile-only provider must not lend its leaf to a caller-supplied compiler");
     };
     assert!(
@@ -278,7 +279,7 @@ fn whole_host_offer_checks_source_tensor_metadata_and_output_owners() {
         (graph, true),
     ] {
         let compiled = cpu
-            .compile_whole_host_program(&source, &compiler, &context)
+            .compile_whole_host_program(&source, &compiler, &context, None)
             .unwrap();
         assert_eq!(compiled.is_some(), accepted);
         let direct = compiler

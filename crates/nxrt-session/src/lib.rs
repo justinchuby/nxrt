@@ -1599,7 +1599,6 @@ impl SessionBuilder {
             && !self.runtime_policy.require_cuda
             && !self.runtime_policy.log_growing_symbols
             && self.cpu_fallback_provider.is_none()
-            && self.execution_resources.is_none()
             && self.sibling_storage.is_none()
             && self.dimension_overrides.is_empty()
             && self.varying_boundary_extents.is_empty()

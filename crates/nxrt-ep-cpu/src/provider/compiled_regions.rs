@@ -102,6 +102,7 @@ impl CpuExecutionProvider {
         graph: &Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
         context: &PassContext,
+        execution_resources: Option<&Arc<ExecutionResources>>,
     ) -> nxrt_ep_api::HostRootBuildResult {
         let leaf = self.fork_for_native_execution()?;
         let storage = TensorBodyOutputStorage::KernelOwned;
@@ -137,7 +138,7 @@ impl CpuExecutionProvider {
         compiler.compile_root_host_program(
             TensorBodyRequest {
                 initializer_resolver: context.initializer_resolver(),
-                execution_resources: None,
+                execution_resources,
                 output_storage: storage,
                 scope,
                 graph,
