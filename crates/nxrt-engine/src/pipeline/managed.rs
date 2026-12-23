@@ -5,6 +5,7 @@ use super::*;
 pub(crate) struct ManagedPlan {
     plan: Arc<runtime_state::WorkflowPlan>,
     scope: crate::ProcessorAllocationScope,
+    assets: Arc<nxrt_model_io::PipelineAssets>,
 }
 
 impl ManagedPlan {
@@ -12,9 +13,13 @@ impl ManagedPlan {
         workflow: WorkflowSpec,
         compiled: nxrt_metadata::lowering::CompiledWorkflow,
         scope: crate::ProcessorAllocationScope,
+        assets: Option<nxrt_model_io::PipelineAssets>,
     ) -> Self {
         let plan = WorkflowRuntime::hosted_plan(
-            Default::default(),
+            assets
+                .as_ref()
+                .map(|a| a.directory.root.clone())
+                .unwrap_or_default(),
             workflow,
             compiled,
             EngineDecodeBackend::Native,
@@ -22,32 +27,34 @@ impl ManagedPlan {
             None,
             WorkflowExecutionAdmission::Admitted,
         );
-        Self { plan, scope }
+        let assets = assets.unwrap_or_else(|| {
+            let directory = PipelineModelDirectory {
+                root: Default::default(),
+                metadata_path: None,
+                spec: nxrt_metadata::PipelineSpec {
+                    workflow: plan.workflow.clone(),
+                    additional_workflows: Default::default(),
+                },
+                adapters: None,
+                metadata: None,
+                preprocessing: None,
+                model_paths: Default::default(),
+                tokenizer_assets: nxrt_model_io::PipelineTokenizerAssets {
+                    shared: None,
+                    per_component: Default::default(),
+                },
+            };
+            nxrt_model_io::PipelineAssets::hosted(directory, Default::default(), None)
+        });
+        Self {
+            plan,
+            scope,
+            assets: Arc::new(assets),
+        }
     }
 
     pub(crate) fn worker(&self) -> WorkflowRuntime {
-        // No path is resolved here. Every executable graph is bound in memory.
-        let directory = PipelineModelDirectory {
-            root: Default::default(),
-            metadata_path: None,
-            spec: nxrt_metadata::PipelineSpec {
-                workflow: self.plan.workflow.clone(),
-                additional_workflows: Default::default(),
-            },
-            adapters: None,
-            metadata: None,
-            preprocessing: None,
-            model_paths: Default::default(),
-            tokenizer_assets: nxrt_model_io::PipelineTokenizerAssets {
-                shared: None,
-                per_component: Default::default(),
-            },
-        };
-        let models = WorkflowModels::hosted(
-            directory,
-            crate::engine::session_options_with_load_limits(Default::default()),
-            None,
-        );
+        let models = WorkflowModels::from_assets(self.assets.clone());
         WorkflowRuntime {
             plan: self.plan.clone(),
             worker: runtime_state::WorkerRuntimeState::new(self.scope.clone()),

@@ -320,29 +320,7 @@ impl InvocationSession {
 
     /// Explicit dense Host import, including nonzero and empty histories.
     pub fn initial(&self, name: &str, pair: [Tensor; 2]) -> Result<StateValue> {
-        let (_, r, owner) = self.state_input(name)?;
-        let ([batch, heads, length, key_width], [_, _, _, value_width]) =
-            (pair[0].shape.as_slice(), pair[1].shape.as_slice())
-        else {
-            return Err(rejected(format!(
-                "KVCache {name:?} requires rank-four key and value tensors, got {:?} and {:?}",
-                pair[0].shape, pair[1].shape
-            )));
-        };
-        let history = KvHistory {
-            batch: *batch,
-            heads: *heads,
-            length: *length,
-            key_width: *key_width,
-            value_width: *value_width,
-        };
-        if !r.accepts(history) || history.length > owner.capacity().get() {
-            return Err(rejected(format!(
-                "KVCache {name:?} got {history:?}, supply {r:?} within capacity {}",
-                owner.capacity()
-            )));
-        }
-        owner.create(history, pair)
+        self.shared_state_input(name)?.initial(name, pair)
     }
 
     /// No implicit feedback. The application owns every returned version.

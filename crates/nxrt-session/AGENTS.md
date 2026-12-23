@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.
 - Support caller-owned private slot frames. Check all graph successors before replacing any slot and leave workflow publication to the caller.
 - Retain exact post-invocation slot bundles on request under one writer. Never infer intermediate recoverability from tensor shape.
 - Intersect shared input constraints and verify owner identity before initialization. Enforce each graph's read preconditions at invocation.

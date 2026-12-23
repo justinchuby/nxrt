@@ -1,6 +1,7 @@
 //! Host an authored workflow with explicitly supplied graph executors.
 //! The existing interpreter owns control flow, tensor carries and publication.
 use super::*;
+mod package;
 use crate::pipeline::{
     self, ManagedPlan, PipelineGenerateRequest, PipelineOutputs, WorkflowNodeHost,
     WorkflowNodeRequest, WorkflowRuntime,
@@ -10,6 +11,7 @@ use nxrt_metadata::{
     WorkflowPublicationMode, WorkflowStep,
 };
 use nxrt_session::{HostTensorAllocator, InferenceSession};
+pub use package::ManagedLoadOptions;
 use std::collections::BTreeSet;
 
 // Each private worker owns exactly one session. This key never crosses
@@ -33,6 +35,12 @@ pub struct ManagedWorkflowState {
 }
 
 impl ManagedWorkflowState {
+    /// Export independent Host copies of one committed KV pair. No writable alias
+    /// or branch authority escapes from the workflow.
+    pub fn export_kv(&self, slot: &str) -> Result<[Tensor; 2]> {
+        Ok(self.slots.get(slot)?.export()?)
+    }
+
     /// Counts committed workflow turns, including read-only turns.
     pub fn turn(&self) -> u64 {
         self.runtime.session_turn_version(SESSION)
@@ -49,6 +57,16 @@ impl ManagedWorkflow {
         allocator: HostTensorAllocator,
         scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
+        let (w, compiled) = Self::prepare(view)?;
+        Self::finish(w, compiled, sessions, tensors, allocator, scope, None)
+    }
+
+    fn prepare(
+        view: WorkflowView<'_>,
+    ) -> Result<(
+        nxrt_metadata::WorkflowSpec,
+        nxrt_metadata::lowering::CompiledWorkflow,
+    )> {
         let mut spec = PipelineSpec {
             workflow: view.resolved_program(),
             additional_workflows: Default::default(),
@@ -86,21 +104,41 @@ impl ManagedWorkflow {
         }
         let compiled =
             nxrt_metadata::lowering::compile_workflow(w.view()).map_err(anyhow::Error::msg)?;
+        Ok((w, compiled))
+    }
+
+    fn finish(
+        w: nxrt_metadata::WorkflowSpec,
+        compiled: nxrt_metadata::lowering::CompiledWorkflow,
+        sessions: BTreeMap<String, InvocationSession>,
+        tensors: BTreeMap<String, InferenceSession>,
+        allocator: HostTensorAllocator,
+        scope: crate::ProcessorAllocationScope,
+        assets: Option<nxrt_model_io::PipelineAssets>,
+    ) -> Result<Self> {
         let graphs = ManagedComponents::bind_plan(w.view(), &compiled, sessions)?;
         let mut signatures = BTreeMap::new();
         for (id, bound) in &graphs.components {
-            let names = |ports: &[nxrt_session::state::InvocationPort]| {
-                ports
-                    .iter()
-                    .filter(|p| matches!(p.kind, InvocationType::Tensor { .. }))
-                    .map(|p| p.name.clone())
-                    .collect::<BTreeSet<_>>()
-            };
+            let names =
+                |ports: &[nxrt_session::state::InvocationPort],
+                 contracts: &BTreeMap<String, nxrt_metadata::TensorContract>| {
+                    tensor_ports(
+                        id,
+                        contracts,
+                        ports.iter().filter_map(|port| match &port.kind {
+                            InvocationType::Tensor { dtype, shape } => {
+                                Some((port.name.as_str(), *dtype, shape.as_deref()))
+                            }
+                            InvocationType::State { .. } => None,
+                        }),
+                    )
+                };
+            let ports = &w.components[id].ports;
             signatures.insert(
                 id,
                 (
-                    names(bound.session().inputs()),
-                    names(bound.session().outputs()),
+                    names(bound.session().inputs(), &ports.inputs)?,
+                    names(bound.session().outputs(), &ports.outputs)?,
                 ),
             );
         }
@@ -122,13 +160,31 @@ impl ManagedWorkflow {
                 !stateful,
                 "tensor component {id} has private node state, use explicit state inputs"
             );
-            let names = |ports: &[nxrt_session::IoMeta]| {
-                ports
-                    .iter()
-                    .map(|p| p.name.clone())
-                    .collect::<BTreeSet<_>>()
-            };
-            signatures.insert(id, (names(session.inputs()), names(session.outputs())));
+            let names =
+                |ports: &[nxrt_session::IoMeta],
+                 contracts: &BTreeMap<String, nxrt_metadata::TensorContract>| {
+                    tensor_ports(
+                        id,
+                        contracts,
+                        ports.iter().map(|port| {
+                            (port.name.as_str(), port.dtype, Some(port.shape.as_slice()))
+                        }),
+                    )
+                };
+            let ports = &w
+                .components
+                .get(id)
+                .with_context(|| {
+                    format!("undeclared tensor component {id}, bind only invoked graphs")
+                })?
+                .ports;
+            signatures.insert(
+                id,
+                (
+                    names(session.inputs(), &ports.inputs)?,
+                    names(session.outputs(), &ports.outputs)?,
+                ),
+            );
         }
         let mut used = BTreeSet::new();
         for step in pipeline::generation::walk_steps(&w.steps) {
@@ -176,11 +232,26 @@ impl ManagedWorkflow {
         }
         drop(signatures);
         Ok(Self {
-            plan: ManagedPlan::new(w, compiled, scope),
+            plan: ManagedPlan::new(w, compiled, scope, assets),
             graphs,
             tensors,
             allocator,
         })
+    }
+
+    /// Import a caller-provided history under the shared requirements of
+    /// all graphs using this slot. No execution or publication occurs.
+    pub fn initial_kv(&self, slot: &str, pair: [Tensor; 2]) -> Result<StateValue> {
+        let (init, shared) = self.graphs.slots.get(slot).with_context(|| {
+            format!("unknown KV slot {slot:?}, choose a declared required slot")
+        })?;
+        ensure!(
+            *init == SlotInitializer::Required,
+            "slot {slot:?} starts empty, omit the supplied value"
+        );
+        shared
+            .initial(slot, pair)
+            .with_context(|| format!("import initial KV for slot {slot:?}"))
     }
 
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {
@@ -247,6 +318,51 @@ impl ManagedWorkflow {
             .runtime
             .execute_managed(request.with_session_id(SESSION), &mut host)
     }
+}
+
+// Only compare facts known on both sides. The interpreter still checks
+// symbolic bindings and recurrence geometry on each actual invocation.
+fn tensor_ports<'a>(
+    component: &str,
+    contracts: &BTreeMap<String, nxrt_metadata::TensorContract>,
+    ports: impl Iterator<Item = (&'a str, nxrt_ir::DataType, Option<&'a [nxrt_ir::Dim]>)>,
+) -> Result<BTreeSet<String>> {
+    let mut names = BTreeSet::new();
+    for (name, dtype, shape) in ports {
+        names.insert(name.to_owned());
+        let Some(contract) = contracts.get(name) else {
+            continue;
+        };
+        let expected = pipeline::workflow_value_dtype(name, &contract.dtype)?;
+        ensure!(
+            dtype == expected,
+            "component {component} port {name} declares {expected:?}, graph uses {dtype:?}, correct the tensor contract"
+        );
+        let Some(shape) = shape else { continue };
+        ensure!(
+            contract.shape.len() == shape.len(),
+            "component {component} port {name} declares rank {}, graph uses rank {}, correct the tensor contract",
+            contract.shape.len(),
+            shape.len()
+        );
+        for (axis, (declared, actual)) in contract.shape.iter().zip(shape).enumerate() {
+            if let (nxrt_metadata::TensorDimension::Fixed(n), Some(dim)) =
+                (declared, actual.as_static())
+            {
+                ensure!(
+                    usize::try_from(*n) == Ok(dim),
+                    "component {component} port {name} axis {axis} declares {n}, graph uses {dim}, correct the tensor contract"
+                );
+            }
+        }
+    }
+    for name in contracts.keys() {
+        ensure!(
+            names.contains(name),
+            "component {component} declares tensor port {name} missing from its graph, choose from {names:?}"
+        );
+    }
+    Ok(names)
 }
 
 struct Host<'a> {
