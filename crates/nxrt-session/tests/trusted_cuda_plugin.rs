@@ -2034,7 +2034,7 @@ fn check_mixed_capture_host_consumer(
     }
     graph.set_outputs(outputs);
 
-    let mut cover = build_mixed_capture_fixture(&graph, &device_regions, consumer)?;
+    let mut cover = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
     let plan = cover.heterogeneous_plan().expect("mixed Device placement");
     let transfers = &plan.transfers;
     assert_eq!(transfers.len(), 1 + usize::from(later_device_consumer));
@@ -2136,6 +2136,7 @@ fn build_mixed_capture_fixture(
     graph: &Graph,
     device_regions: &[[NodeId; 1]],
     consumer: NodeId,
+    exact_device_regions: Option<&[&[NodeId]]>,
 ) -> Result<InferenceSession, Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::PluginDeviceGeometry;
     use nxrt_memory_api::DeviceKey;
@@ -2174,10 +2175,123 @@ fn build_mixed_capture_fixture(
             host,
             host_offers,
             provider,
+            exact_device_regions,
             64 << 10,
             &limits,
         )
     }?)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn selected_mixed_cuda_cuts_keep_connected_device_regions_separate()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, sigmoid, tanh, relu, shifted] = ["x", "sigmoid", "tanh", "relu", "shifted"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![sigmoid, tanh, relu, shifted]);
+    let device_regions = [
+        ("Sigmoid", x, sigmoid),
+        ("Tanh", sigmoid, tanh),
+        ("Relu", x, relu),
+    ]
+    .map(|(op, input, output)| {
+        [graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]))]
+    });
+    let consumer = graph.insert_node(Node::new(
+        NodeId(0),
+        "Softplus",
+        vec![Some(tanh)],
+        vec![shifted],
+    ));
+    let cuts: Vec<_> = device_regions.iter().map(|one| one.as_slice()).collect();
+    for (invalid, reason) in [
+        (&cuts[..2], "does not cover source node"),
+        (&[cuts[0], cuts[0], cuts[2]][..], "appears more than once"),
+    ] {
+        let error = build_mixed_capture_fixture(&graph, &device_regions, consumer, Some(invalid))
+            .err()
+            .expect("reject an incomplete or overlapping Device selection");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+
+    let default = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
+    assert!(
+        default
+            .heterogeneous_plan()
+            .unwrap()
+            .partitions
+            .iter()
+            .any(|part| part.nodes == [device_regions[0][0], device_regions[1][0]])
+    );
+    drop(default);
+    let mut session = build_mixed_capture_fixture(&graph, &device_regions, consumer, Some(&cuts))?;
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| part.nodes.as_slice())
+            .collect::<Vec<_>>(),
+        [
+            &device_regions[0][..],
+            &device_regions[1],
+            &device_regions[2],
+            &[consumer]
+        ]
+    );
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let _span = trace.span("test.exact_device_cuts", "test");
+    let input = [-1_f32, 2.];
+    let x = Tensor::from_f32(&[2], &input)?;
+    let outputs = session.run(&[("x", &x)])?;
+    let sig = input.map(|x| 1. / (1. + (-x).exp()));
+    let t = sig.map(f32::tanh);
+    assert_eq!(outputs.len(), 4);
+    for (tensor, expected) in
+        outputs
+            .iter()
+            .zip([sig, t, input.map(|x| x.max(0.)), t.map(|x| x.exp().ln_1p())])
+    {
+        for (actual, expected) in tensor.to_vec_f32().into_iter().zip(expected) {
+            assert!((actual - expected).abs() <= 2e-6);
+        }
+    }
+    assert_eq!(
+        events
+            .events()
+            .iter()
+            .filter(|event| event.name == "session.device_sequence")
+            .map(|event| event.args.as_ref().unwrap()["calls"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [3]
+    );
+    drop(session);
+
+    let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
+    let root = graph.create_named_value("wide_root", DataType::Float64, static_shape([2]));
+    graph.add_input(wide);
+    graph.add_output(root);
+    let unsupported = graph.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(wide)], vec![root]));
+    let regions = [
+        device_regions[0],
+        device_regions[1],
+        device_regions[2],
+        [unsupported],
+    ];
+    let cuts: Vec<_> = regions.iter().map(|one| one.as_slice()).collect();
+    let error = build_mixed_capture_fixture(&graph, &regions, consumer, Some(&cuts))
+        .err()
+        .expect("CUDA must not silently reassign the required FP64 Device cut");
+    assert!(
+        error.to_string().contains(&format!(
+            "declined proposed Device region #3 with source nodes [{unsupported:?}]"
+        )),
+        "{error}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -2206,7 +2320,7 @@ fn selected_mixed_cuda_lane_retires_and_recaptures_one_sequence()
         vec![Some(relu_x)],
         vec![shifted],
     ));
-    let mut session = build_mixed_capture_fixture(&graph, &device_regions, consumer)?;
+    let mut session = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
     let plan = session
         .heterogeneous_plan()
         .expect("mixed Device placement");
