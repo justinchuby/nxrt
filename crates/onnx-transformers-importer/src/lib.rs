@@ -49,7 +49,8 @@ use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 pub use encoder::{
     ImportedEncoderCheckpoint, import_encoder_checkpoint, import_masked_lm_checkpoint,
-    import_sequence_classification_checkpoint, import_token_classification_checkpoint,
+    import_replaced_token_detection_checkpoint, import_sequence_classification_checkpoint,
+    import_token_classification_checkpoint,
 };
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};

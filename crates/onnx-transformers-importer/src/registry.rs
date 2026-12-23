@@ -3,7 +3,7 @@ use crate::config::{
     QkNorm, ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
 use crate::encoder::{
-    EncoderTask, PreparedEncoder, albert, bert, distilbert, modernbert, mpnet, roberta,
+    EncoderTask, PreparedEncoder, albert, bert, distilbert, electra, modernbert, mpnet, roberta,
 };
 use crate::{
     bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
@@ -514,6 +514,12 @@ static ENCODERS: &[EncoderProfile] = &[
         prepare: distilbert::prepare,
         attention_mask: true,
         token_type_ids: false,
+    },
+    EncoderProfile {
+        model_type: "electra",
+        prepare: electra::prepare,
+        attention_mask: true,
+        token_type_ids: true,
     },
     EncoderProfile {
         model_type: "roberta",

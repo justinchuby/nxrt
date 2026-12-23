@@ -109,7 +109,7 @@ fn reference_inputs(weights: &Weights, ids: &[i64], types: &[i64]) -> Vec<Vec<f3
         .collect()
 }
 
-fn check_native(
+pub(super) fn check_native(
     imported: &ImportedEncoderCheckpoint,
     ids: &[i64],
     types: &[i64],
@@ -145,7 +145,7 @@ fn check_native(
             ])
             .unwrap();
         let [output] = outputs.as_slice() else {
-            panic!("expected a single ALBERT output")
+            panic!("expected a single encoder output")
         };
         assert_eq!(output.shape, output_shape);
         let actual = output.to_vec_f32();
