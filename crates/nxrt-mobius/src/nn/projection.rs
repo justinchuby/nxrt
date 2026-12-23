@@ -20,6 +20,8 @@ enum ProjectionKind {
         projection: GroupedProjection,
         input_width: usize,
         output_widths: [usize; 3],
+        output_biases: [Option<Parameter>; 3],
+        dtype: DataType,
     },
 }
 #[derive(Clone)]
@@ -41,16 +43,59 @@ impl std::fmt::Debug for Projection3 {
 }
 impl Projection3 {
     /// One original affine with Q/K/V rows repeated within each head group.
-    pub fn grouped(projection: Linear, groups: usize, widths: [usize; 3]) -> Result<Self> {
+    pub fn grouped(
+        projection: Linear,
+        groups: usize,
+        widths: [usize; 3],
+        output_biases: [Option<Parameter>; 3],
+    ) -> Result<Self> {
+        if projection.bias.is_some() && output_biases.iter().any(Option::is_some) {
+            return Err(invalid(
+                "grouped affine bias and separate output biases cannot both be declared",
+            ));
+        }
         let input_width = projection.input_width();
+        let dtype = projection.dtype;
         let projection = GroupedProjection::new(projection, groups, widths.to_vec())?;
+        let output_widths = widths.map(|width| width * groups);
+        for (bias, width) in output_biases.iter().zip(output_widths) {
+            if let Some(bias) = bias {
+                Self::validate_output_bias(bias, width)?;
+            }
+        }
         Ok(Self {
             kind: ProjectionKind::Grouped {
                 projection,
                 input_width,
-                output_widths: widths.map(|width| width * groups),
+                output_widths,
+                output_biases,
+                dtype,
             },
         })
+    }
+
+    fn validate_output_bias(bias: &Parameter, width: usize) -> Result<()> {
+        bias.validate_geometry()?;
+        if bias.binding().logical_shape != [width] {
+            return Err(invalid(
+                "each separate bias must match its actual output slice width",
+            ));
+        }
+        Ok(())
+    }
+
+    fn add_output_bias(
+        op: &mut OpBuilder<'_>,
+        output: Value,
+        bias: Option<&Parameter>,
+        dtype: DataType,
+    ) -> Result<Value> {
+        if let Some(bias) = bias {
+            let bias = read_parameter(op, bias, dtype)?;
+            op.add(&output, &bias)
+        } else {
+            Ok(output)
+        }
     }
 
     pub fn separate(query: Linear, key: Linear, value: Linear) -> Result<Self> {
@@ -84,12 +129,7 @@ impl Projection3 {
         }
         if let Some(biases) = &output_biases {
             for (bias, width) in biases.iter().zip(widths) {
-                bias.validate_geometry()?;
-                if bias.binding().logical_shape != [width] {
-                    return Err(invalid(
-                        "each separate bias must match its actual output slice width",
-                    ));
-                }
+                Self::validate_output_bias(bias, width)?;
             }
         }
         Ok(Self {
@@ -138,24 +178,29 @@ impl Module for Projection3 {
                         invalid("three declared widths must produce exactly three activation views")
                     })?;
                 if let Some(biases) = output_biases {
-                    let mut biased = |value: Value, bias: &Parameter| -> Result<Value> {
-                        let bias = read_parameter(op, bias, projection.dtype)?;
-                        op.add(&value, &bias)
-                    };
-                    query = biased(query, &biases[0])?;
-                    key = biased(key, &biases[1])?;
-                    value = biased(value, &biases[2])?;
+                    query = Self::add_output_bias(op, query, Some(&biases[0]), projection.dtype)?;
+                    key = Self::add_output_bias(op, key, Some(&biases[1]), projection.dtype)?;
+                    value = Self::add_output_bias(op, value, Some(&biases[2]), projection.dtype)?;
                 }
                 Ok(ProjectionValues { query, key, value })
             }
-            ProjectionKind::Grouped { projection, .. } => {
+            ProjectionKind::Grouped {
+                projection,
+                output_biases,
+                dtype,
+                ..
+            } => {
                 let [query, key, value] =
                     projection.forward(op, input)?.try_into().map_err(|_| {
                         invalid(
                             "grouped QKV projection must produce exactly three activation views",
                         )
                     })?;
-                Ok(ProjectionValues { query, key, value })
+                Ok(ProjectionValues {
+                    query: Self::add_output_bias(op, query, output_biases[0].as_ref(), *dtype)?,
+                    key: Self::add_output_bias(op, key, output_biases[1].as_ref(), *dtype)?,
+                    value: Self::add_output_bias(op, value, output_biases[2].as_ref(), *dtype)?,
+                })
             }
         }
     }

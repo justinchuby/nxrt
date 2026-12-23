@@ -326,6 +326,11 @@ output. Projected embeddings apply the original bias-free projection before
 normalization; a token-type input is present only when the checkpoint has the
 corresponding table.
 
+Original DeBERTa supports the corresponding feature and task profiles with
+head-interleaved Q/K/V rows, separate Q and V biases, and query-side attention
+scaling. The original Q/K/V matrix remains mapped without repacking.
+Talking-head projections are not supported.
+
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
 also preserves its original embedding LayerNorm.

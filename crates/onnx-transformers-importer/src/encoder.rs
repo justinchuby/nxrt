@@ -2,7 +2,7 @@ mod absolute;
 pub(crate) mod albert;
 pub(crate) mod bert;
 mod classification;
-pub(crate) mod deberta_v2;
+pub(crate) mod deberta;
 pub(crate) mod distilbert;
 pub(crate) mod electra;
 pub(crate) mod fnet;
