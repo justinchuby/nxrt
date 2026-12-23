@@ -870,18 +870,7 @@ impl PagedKvCache {
                 return Ok(page_id);
             }
 
-            let (new_page_id, mut checkpoint) =
-                self.page_table.allocate_for_copy(Device::Gpu(0))?;
-            if let Err(copy_error) = self.page_table.copy_page_for_write(page_id, new_page_id) {
-                self.page_table
-                    .rollback_allocation(&mut checkpoint, new_page_id)?;
-                return Err(copy_error);
-            }
-            if let Err(commit_error) = self.page_table.commit_allocation(&mut checkpoint) {
-                self.page_table
-                    .rollback_allocation(&mut checkpoint, new_page_id)?;
-                return Err(commit_error);
-            }
+            let new_page_id = self.page_table.copy_for_write(page_id, Device::Gpu(0))?;
             self.page_table.replace_page(seq, page_index, new_page_id);
             self.page_table.free(page_id);
             return Ok(new_page_id);
@@ -2597,7 +2586,7 @@ mod tests {
     }
 
     #[test]
-    fn full_budget_with_free_page_refuses_cow_before_snapshot_clone() {
+    fn full_budget_with_free_host_page_splits_without_rollback_storage() {
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
 
@@ -2632,20 +2621,37 @@ mod tests {
         let free_before = cache.page_table.free_count(Device::Gpu(0));
         let stats_before = cache.page_table.stats();
         let resident_before = cache.resident_bytes();
-
-        assert!(matches!(
-            cache.append_token_kv(
+        let meter = Arc::new(crate::KvTelemetry::default());
+        cache.page_table.attach_telemetry(meter.clone());
+        cache
+            .append_token_kv(
                 forked,
                 &borrowed_layers(&small_layers([5.0, 6.0, 7.0, 8.0])),
-            ),
-            Err(KvError::MigrationPressure(_))
-        ));
+            )
+            .unwrap();
+        let traffic = meter.page_traffic();
+        assert_eq!(traffic.cow_pages, 1);
+        assert_eq!(traffic.cow_bytes, pool_bytes / 2);
+        assert_eq!(traffic.snapshot_pages, 0);
+        assert_eq!(traffic.peak_store_bytes, pool_bytes);
         assert_eq!(ledger.used(Tier::Host), pool_bytes);
-        assert_eq!(cache.page_table.free_count(Device::Gpu(0)), free_before);
-        assert_eq!(cache.page_table.stats(), stats_before);
-        assert_eq!(cache.resident_bytes(), resident_before);
-        assert_eq!(cache.page_table.pages[&shared].ref_count, 2);
-        assert_eq!(cache.len(forked).unwrap(), 1);
+        assert_eq!(cache.page_table.free_count(Device::Gpu(0)), free_before - 1);
+        assert_eq!(
+            cache.page_table.stats().allocations,
+            stats_before.allocations + 1
+        );
+        assert_eq!(cache.resident_bytes(), resident_before + pool_bytes / 2);
+        assert_eq!(cache.page_table.pages[&shared].ref_count, 1);
+        assert_eq!(
+            cache.materialize_sequence(source).unwrap().layers[0].key,
+            [1., 2., 3., 4.]
+        );
+        assert_eq!(
+            cache.materialize_sequence(forked).unwrap().layers[0].value,
+            [11., 12., 13., 14., 15., 16., 17., 18.]
+        );
+        drop(cache);
+        assert_eq!(ledger.used(Tier::Host), 0);
     }
 
     fn governed_tracked_cow(

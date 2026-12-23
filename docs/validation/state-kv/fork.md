@@ -40,16 +40,16 @@ metering. [Raw samples](fork.csv) retain all repetitions.
 
 |Path|Prefix|Setup ms|First µs|Warm p50 µs [range]|Warm p95 µs|Peak RSS MiB|
 |---|---:|---:|---:|---:|---:|---:|
-|CPU dense|16|6.07|66.27|4.79 [3.79–4.88]|4.96|17.61|
-|CPU dense|19|6.08|65.40|4.94 [3.83–5.00]|5.10|17.62|
-|CPU paged|16|0.45|20.58|17.42 [17.12–17.67]|18.13|10.79|
-|CPU paged|19|0.44|27.33|22.12 [17.21–24.58]|23.77|10.81|
-|Metal dense|16|74.40|5789.62|264.46 [251.75–271.33]|1031.54|151.97|
-|Metal dense|19|74.13|5801.52|266.56 [258.38–268.58]|1007.29|152.16|
-|Metal paged|16|73.89|6625.98|509.42 [506.88–516.46]|1614.81|153.17|
-|Metal paged|19|75.98|6616.50|510.92 [501.54–518.71]|1205.15|153.08|
-|Metal split|16|40.60|45485.38|2102.37 [2092.38–2130.38]|2324.94|154.15|
-|Metal split|19|40.68|44904.10|2096.81 [2092.67–2142.38]|2329.90|154.05|
+|CPU dense|16|5.55|67.04|4.04 [3.75–4.46]|4.81|17.78|
+|CPU dense|19|5.55|67.54|4.17 [4.12–4.67]|4.96|17.79|
+|CPU paged|16|0.42|18.54|15.46 [14.75–17.08]|16.96|10.84|
+|CPU paged|19|0.42|23.98|19.88 [18.33–21.42]|22.08|10.85|
+|Metal dense|16|75.13|6117.75|275.65 [263.46–293.04]|1008.65|152.35|
+|Metal dense|19|75.99|6137.08|271.19 [256.50–288.08]|988.40|152.46|
+|Metal paged|16|75.97|6732.44|502.04 [481.25–523.42]|1247.96|153.86|
+|Metal paged|19|74.91|6951.31|505.35 [497.62–512.08]|1225.83|153.66|
+|Metal split|16|42.95|45438.15|2174.00 [2110.08–2210.88]|2393.00|154.76|
+|Metal split|19|43.04|44628.60|2179.77 [2040.25–2339.00]|2386.04|154.45|
 
 Setup includes graph or program construction and provider loading where
 applicable. The first call can include lazy compilation. System caches
@@ -63,12 +63,18 @@ fixture measures neither long-context throughput nor full-model speed.
 |Committed rows|Store peak B|COW B/fork|Rollback snapshot B/fork|First replica KV B|Later replica KV B|
 |---:|---:|---:|---:|---:|---:|
 |16|1,920|0|0|680|40|
-|19|2,560|640|640|800|160|
+|19|1,920|640|0|800|160|
 
 Three 640-byte pages are provisioned. At 19 rows each child copies the
-partly occupied tail into an available page, then saves a separate page
-for rollback. The counters in the CSV cover all 137 calls, including
-87,680 bytes each of COW and snapshots at that cut. No pages migrated.
+partly occupied tail into an available page. The Host stores validate
+every component before the first write and claim the slot after success.
+Across 137 calls that is 87,680 COW bytes and zero rollback bytes. No pages
+migrated. The [earlier run](https://github.com/justinchuby/nxrt/blob/ddfd2a0d7fcee219d8d4b9cb352334f771ea54af/docs/validation/state-kv/fork.md)
+measured 87,680 bytes of rollback clones and a 2,560-byte store peak at
+the same cut. Both paths still need space for the private page. The
+difference concerns store payload only. The builds also differ in session
+and provider code, so the timings cannot isolate the copy change.
+
 The peak tracks page payload and rollback scratch. Replica storage is
 separate. Both Metal replica paths also write 16 index bytes initially
 and zero thereafter, with no clears. Full paged exports occur only for
@@ -91,13 +97,16 @@ is a candidate for a separate experiment.
 
 ## Reproduce
 
-Apple M5 Ultra, macOS 27.2.1, Rust 1.100.1 release on `a5ef8ce7c` plus
-this test. The [driver](fork_probe.py) holds the shared Darwin host lock,
+Apple M5 Ultra, macOS 27.2.1, Rust 1.100.1 release on `c3b6305b2` plus
+the atomic page reuse change. The [driver](fork_probe.py) holds the shared Darwin host lock,
 checks artifact digests before every process and waits for GPU utilization
 at or below 10% and no observed compiler or linker. It alternates prefix
 and CPU order and exercises every permutation of the three Metal paths.
 The trace runs use separate processes. Each exact selector must run once
-and report 137 checks. ORT is unavailable.
+and report 137 checks. ORT is unavailable. Every untraced run sampled
+0% GPU usage before launch. The one-minute system load average ranged
+from 13.27 to 14.17 at the sweep and round boundaries. The shared lock
+does not exclude unrelated host activity.
 
 ```sh
 cargo build --release --locked -p nxrt-ep-drift --no-default-features
@@ -111,6 +120,6 @@ python3 docs/validation/state-kv/fork_probe.py "$TEST_BINARY" /tmp/fork-results
 
 |Artifact|SHA-256|
 |---|---|
-|state_kv_pages-d4e89b8f3a86df14|0f273d6a33bc54b8338178cd20fceeef2dd9e9ed2a6272dfc12be9dde79cf0c4|
-|libnxrt_ep_drift.dylib|2f40787cc26d9d4acd75af71faeac581e744418321704123660f4a1f6e6cf7e9|
+|state_kv_pages-d4e89b8f3a86df14|d3c06345e715f20aa5f88c311b0a41d32c9a6551d460038e90611f0cfe605494|
+|libnxrt_ep_drift.dylib|aa6ce55850a1b682d269d80f375a7dc5162e6eb6bff2a10ea0385f5923df00c7|
 |libnxrt_drift_metal.dylib|a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d|
