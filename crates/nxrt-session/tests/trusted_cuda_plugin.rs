@@ -2322,6 +2322,197 @@ fn build_mixed_capture_fixture(
 }
 
 #[test]
+#[ignore = "timing probe: requires a dedicated NVIDIA GPU and NXRT_CUDA_PLUGIN_PATH"]
+fn mixed_cuda_capture_cost_probe() -> Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        hint::black_box,
+        time::{Duration, Instant},
+    };
+
+    use nxrt_memory_api::Tier;
+    use nxrt_session::SessionExecutionLane;
+
+    const CALLS: usize = 384;
+    const REPS: usize = 8;
+    const ARMS: [&str; 4] = ["eager", "fixed_eager", "replay", "eager_null"];
+    // Balance both position and immediate predecessor across all four modes.
+    const ORDER: [[usize; 4]; 4] = [[0, 1, 3, 2], [1, 2, 0, 3], [2, 3, 1, 0], [3, 0, 2, 1]];
+    for width in [256, 16_384] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, a, b, y, shifted] = ["x", "a", "b", "y", "shifted"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([width])));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y, shifted]);
+        let cuts =
+            [("Sigmoid", x, a), ("Tanh", a, b), ("Sigmoid", b, y)].map(|(op, input, output)| {
+                [graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]))]
+            });
+        let cpu = graph.insert_node(Node::new(
+            NodeId(0),
+            "Softplus",
+            vec![Some(y)],
+            vec![shifted],
+        ));
+        let members = cuts.each_ref().map(|one| one.as_slice());
+        let build = || build_mixed_capture_fixture(&graph, &cuts, cpu, Some(&members));
+        let (mut eager, eager_ledger) = build()?;
+        let (mut fixed, fixed_ledger) = build()?;
+        let (mut captured, captured_ledger) = build()?;
+        let (mut eager_null, null_ledger) = build()?;
+        let ledgers = [eager_ledger, fixed_ledger, captured_ledger, null_ledger];
+        let before = ledgers.each_ref().map(|ledger| ledger.used(Tier::Device));
+        let mut lanes = [
+            eager.execution_lane(),
+            fixed.execution_lane(),
+            captured.execution_lane(),
+            eager_null.execution_lane(),
+        ];
+        let values = [-0.25_f32, 0.25].map(|bias| {
+            (0..width)
+                .map(|i| (i % 17) as f32 * 0.125 - 1.0 + bias)
+                .collect::<Vec<_>>()
+        });
+        let inputs = [
+            Tensor::from_f32(&[width], &values[0])?,
+            Tensor::from_f32(&[width], &values[1])?,
+        ];
+        let elapsed =
+            |lane: &mut SessionExecutionLane<'_>| -> Result<u128, Box<dyn std::error::Error>> {
+                // End-to-end synchronous runs: input staging/refill, submission,
+                // fences, Host readback/Softplus, output publication and drop.
+                let start = Instant::now();
+                for i in 0..CALLS {
+                    drop(black_box(lane.run(&[("x", &inputs[i % 2])])?));
+                }
+                Ok(start.elapsed().as_nanos() / CALLS as u128)
+            };
+        for lane in &mut lanes {
+            lane.run(&[("x", &inputs[0])])?;
+        }
+        for lane in &mut lanes[1..3] {
+            lane.enable_fixed_sequence_capture()?;
+            lane.run(&[("x", &inputs[0])])?;
+            assert_eq!(lane.captured_device_sequence_count(), 1);
+        }
+        assert!(lanes[1].retire_fixed_sequence_capture(0)?);
+
+        let check_outputs = |result: &[Tensor], input: usize| {
+            assert_eq!(result.len(), 2);
+            let sigmoid = |x: f32| 1.0 / (1.0 + (-x).exp());
+            for (position, output) in result.iter().enumerate() {
+                let expected = values[input].iter().map(|&x| {
+                    let y = sigmoid(sigmoid(x).tanh());
+                    if position == 0 { y } else { y.exp().ln_1p() }
+                });
+                assert_eq!(output.shape, [width]);
+                for (got, want) in output.to_vec_f32().into_iter().zip(expected) {
+                    assert!((got - want).abs() <= 2e-6);
+                }
+            }
+        };
+        let ramp = Instant::now();
+        while ramp.elapsed() < Duration::from_secs(8) {
+            for lane in &mut lanes {
+                elapsed(lane)?;
+            }
+        }
+        for (index, lane) in lanes.iter_mut().enumerate() {
+            let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+            trace.set_enabled(true);
+            let _span = trace.span("probe.mixed_capture", "test");
+            for input in [0, 1, 0] {
+                check_outputs(&lane.run(&[("x", &inputs[input])])?, input);
+            }
+            let (event, expected): (_, &[u64]) = match index {
+                0 | 3 => ("session.device_sequence", &[1, 1, 1]),
+                1 => ("session.fixed_device_sequence_run", &[3]),
+                _ => ("session.device_sequence_replay", &[3]),
+            };
+            let events = events.events();
+            let calls = events
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.name.as_str(),
+                        "session.device_sequence"
+                            | "session.fixed_device_sequence_run"
+                            | "session.device_sequence_replay"
+                            | "session.fixed_device_sequence_prepare"
+                    )
+                })
+                .map(|entry| {
+                    (
+                        entry.name.as_str(),
+                        entry.args.as_ref().unwrap()["calls"].as_u64().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let expected_trace: Vec<_> = (0..3)
+                .flat_map(|_| expected.iter().map(|&calls| (event, calls)))
+                .collect();
+            assert_eq!(calls, expected_trace, "{event}");
+            println!(
+                "mixed_capture_path width={width} arm={} event={event} region_calls={expected:?}",
+                ARMS[index]
+            );
+        }
+
+        let live = ledgers.each_ref().map(|ledger| ledger.used(Tier::Device));
+        for (arm, bytes) in ARMS.iter().zip(live) {
+            println!("mixed_capture_backing width={width} arm={arm} governed_device_bytes={bytes}");
+        }
+        for rep in 0..REPS {
+            for arm in ORDER[rep % ORDER.len()] {
+                let ns = elapsed(&mut lanes[arm])?;
+                println!(
+                    "mixed_capture_sample width={width} rep={rep} arm={} ns_per_run={ns}",
+                    ARMS[arm]
+                );
+            }
+        }
+        for arm in ORDER[0] {
+            let ns = elapsed(&mut lanes[arm])?;
+            println!(
+                "mixed_capture_drift width={width} arm={} ns_per_run={ns}",
+                ARMS[arm]
+            );
+        }
+        for rep in 0..REPS {
+            assert!(lanes[2].retire_fixed_sequence_capture(0)?);
+            let input = rep % 2;
+            let start = Instant::now();
+            let output = lanes[2].run(&[("x", &inputs[input])])?;
+            let no_record = start.elapsed().as_nanos();
+            check_outputs(&output, input);
+            drop(output);
+            assert!(lanes[2].request_fixed_sequence_recapture(0)?);
+            let start = Instant::now();
+            let output = lanes[2].run(&[("x", &inputs[input])])?;
+            let recapture = start.elapsed().as_nanos();
+            assert_eq!(lanes[2].captured_device_sequence_count(), 1);
+            check_outputs(&output, input);
+            drop(output);
+            for changed in [1 - input, input] {
+                check_outputs(&lanes[2].run(&[("x", &inputs[changed])])?, changed);
+            }
+            println!(
+                "mixed_capture_sample width={width} rep={rep} arm=warm_no_record_run ns_per_run={no_record}"
+            );
+            println!(
+                "mixed_capture_sample width={width} rep={rep} arm=warm_recapture_run ns_per_run={recapture}"
+            );
+        }
+        drop(lanes);
+        assert_eq!(
+            ledgers.each_ref().map(|ledger| ledger.used(Tier::Device)),
+            before
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn selected_mixed_cuda_cuts_keep_connected_device_regions_separate()
 -> Result<(), Box<dyn std::error::Error>> {
