@@ -4,12 +4,15 @@
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
 mod conv;
+mod effects;
 mod fixed_prefix;
 mod plan;
 mod projection;
 mod recognize;
 mod rows;
 pub use conv::{ConvChainPlan, ConvChainRegion, ConvRegion, ConvSource};
+use effects::KvEffects;
+pub use effects::StateValueId;
 pub use fixed_prefix::lower_fixed_attention_prefix;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};
@@ -51,22 +54,22 @@ pub enum KvWrite {
     Indexed { start: ValueId, mode: IndexedMode },
 }
 
-/// Author-provided provenance, or a proven match on an external tensor graph.
-/// The two members of each pair are always key, then value.
-#[derive(Clone, Copy, Debug)]
-pub enum KvOp {
+/// KV edges use the source representation during proof and plan-local
+/// StateValueId after resolution. Ordinary operands always reference the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvOp<S> {
     Import {
-        pair: Pair,
+        state: S,
         capacity: usize,
     },
     Update {
         write: KvWrite,
-        past: Pair,
+        past: S,
         step: Pair,
-        next: Pair,
+        next: S,
     },
     Attention {
-        state: Pair,
+        state: S,
         query: ValueId,
         mask: Option<ValueId>,
         output: ValueId,
@@ -142,7 +145,7 @@ fn producer(g: &Graph, value: ValueId, op: &str) -> Result<NodeId, String> {
 
 /// Replace only the nodes recorded by the author. A stale record is an error.
 /// Retain tensor exports so unconverted readers and public ports keep their IDs.
-pub fn encode_kv(mut g: Graph, ops: &[KvOp]) -> Result<Graph, String> {
+pub fn encode_kv(mut g: Graph, ops: &[KvOp<Pair>]) -> Result<Graph, String> {
     require_scope(&g)?;
     if g.opset_import(DOMAIN).is_some()
         || g.nodes().values().any(|n| n.domain() == DOMAIN)
@@ -154,7 +157,7 @@ pub fn encode_kv(mut g: Graph, ops: &[KvOp]) -> Result<Graph, String> {
     }
     // Check source IDs before creating any new arena entries.
     for op in ops {
-        if let KvOp::Import { pair, .. } = op
+        if let KvOp::Import { state: pair, .. } = op
             && pair
                 .iter()
                 .any(|&id| !g.try_value(id).is_some_and(|v| v.is_graph_input()))
@@ -173,7 +176,10 @@ pub fn encode_kv(mut g: Graph, ops: &[KvOp]) -> Result<Graph, String> {
                 .ok_or_else(|| error(format!("unbound KV version {pair:?}")))
         };
         match *op {
-            KvOp::Import { pair, capacity } => {
+            KvOp::Import {
+                state: pair,
+                capacity,
+            } => {
                 let s = version(&mut g);
                 if versions.insert(pair, s).is_some() {
                     return Err(error(format!("duplicate import for {pair:?}")));
@@ -324,7 +330,7 @@ fn decode(g: &Graph) -> Result<(KvPlan, Vec<Action>), String> {
                     })?;
                 versions.insert(*s, [*k, *v]);
                 ops.push(KvOp::Import {
-                    pair: [*k, *v],
+                    state: [*k, *v],
                     capacity,
                 });
                 actions.push(Action::Import(id, *s));
@@ -418,7 +424,7 @@ pub fn inspect_kv(graph: &Graph) -> Result<KvPlan, String> {
 pub fn expand_kv(mut g: Graph) -> Result<(Graph, KvPlan), String> {
     let (plan, actions) = decode(&g)?;
     let mut dead = Vec::new();
-    for (&op, action) in plan.ops.iter().zip(actions) {
+    for (op, action) in plan.tensor_operations().zip(actions) {
         match (op, action) {
             (KvOp::Import { .. }, Action::Import(id, s)) => {
                 g.remove_node(id);
