@@ -49,7 +49,9 @@ use nxrt_ep_api::abi::{
     PluginOutputDisposition,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
-use nxrt_ep_api::{DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider, SourceRegionClaim};
+use nxrt_ep_api::{
+    DeviceBuffer, DeviceId, DeviceType, EpError, EpId, ExecutionProvider, SourceRegionClaim,
+};
 pub use nxrt_executor::ProviderPlacement;
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
@@ -1086,7 +1088,10 @@ impl crate::InferenceSession {
                 &host,
                 device_id,
                 partitions,
-                DeviceSelection::Batch(offers),
+                DeviceSelection::Batch {
+                    offers,
+                    no_stream_decline: None,
+                },
                 scratch_bytes_per_region,
                 &DeviceBuild::explicit(limits),
             )?
@@ -1225,6 +1230,7 @@ impl<'a> DeviceBuild<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum DeviceCoverPolicy {
     WholeDevice(EpId),
+    DeviceOnly(EpId),
     SuppliedHostCompiler,
     AllowHostCompilerFork,
 }
@@ -1232,7 +1238,7 @@ pub(crate) enum DeviceCoverPolicy {
 impl DeviceCoverPolicy {
     pub(crate) fn device_slot(self) -> EpId {
         match self {
-            Self::WholeDevice(slot) => slot,
+            Self::WholeDevice(slot) | Self::DeviceOnly(slot) => slot,
             Self::SuppliedHostCompiler | Self::AllowHostCompilerFork => EpId(1),
         }
     }
@@ -1240,7 +1246,10 @@ impl DeviceCoverPolicy {
 
 enum DeviceSelection<'a> {
     Complete(SourceRegionClaim, nxrt_ep_api::abi::PluginCompiledKernel),
-    Batch(Vec<crate::plugin_interop::StrictDeviceRegionOffer<'a>>),
+    Batch {
+        offers: Vec<crate::plugin_interop::StrictDeviceRegionOffer<'a>>,
+        no_stream_decline: Option<EpError>,
+    },
 }
 
 impl SessionPlan {
@@ -1290,6 +1299,7 @@ impl SessionPlan {
             DeviceOffers::Cuts {
                 offers,
                 whole_decline,
+                stream_aware,
             } => {
                 let Some(partitions) = Self::complete_device_cuts(
                     graph,
@@ -1304,16 +1314,30 @@ impl SessionPlan {
                     if matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler) {
                         return Ok(None);
                     }
+                    let recovery = if matches!(policy, DeviceCoverPolicy::DeviceOnly(_)) {
+                        "This candidate cannot use Host completion; select a provider or profile that covers the graph on Device"
+                    } else {
+                        "Select a provider that covers the graph or configure a compatible Host compiler"
+                    };
                     return Err(SessionError::Optimize(
                         nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
                             provider: plugin.name().to_owned(),
                             reason: format!(
-                                "{whole_decline}. No permitted region cover was found. Select a provider that covers the graph or configure a compatible Host compiler"
+                                "{whole_decline}. No permitted region cover was found. {recovery}"
                             ),
                         },
                     ));
                 };
-                (DeviceSelection::Batch(offers), partitions)
+                let no_stream_decline = (matches!(policy, DeviceCoverPolicy::DeviceOnly(_))
+                    && !stream_aware)
+                    .then_some(whole_decline);
+                (
+                    DeviceSelection::Batch {
+                        offers,
+                        no_stream_decline,
+                    },
+                    partitions,
+                )
             }
         };
         // SAFETY: only a split uses repeated Compile, certified by the caller.
@@ -1355,7 +1379,9 @@ impl SessionPlan {
             return Ok(Some(Vec::new()));
         }
         match policy {
-            DeviceCoverPolicy::WholeDevice(_) => return Ok(None),
+            DeviceCoverPolicy::WholeDevice(_) | DeviceCoverPolicy::DeviceOnly(_) => {
+                return Ok(None);
+            }
             DeviceCoverPolicy::SuppliedHostCompiler => {}
             DeviceCoverPolicy::AllowHostCompilerFork => {
                 let Some(compiler) = crate::session_build::compiled_host_fallback(
@@ -1440,7 +1466,7 @@ impl SessionPlan {
                     "complete Device program has no registered hardware. Check the plugin's device enumeration".into(),
                 ))?,
             ),
-            (None, DeviceSelection::Batch(_)) => return Err(SessionError::Internal(
+            (None, DeviceSelection::Batch { .. }) => return Err(SessionError::Internal(
                 "a split Device cover requires an assigned ordinal. Select a governed factory".into(),
             )),
         };
@@ -1454,7 +1480,7 @@ impl SessionPlan {
         };
         match &selection {
             DeviceSelection::Complete(claim, _) => bind(claim, graph.inputs()),
-            DeviceSelection::Batch(offers) => {
+            DeviceSelection::Batch { offers, .. } => {
                 for offer in offers {
                     bind(offer.claim(), offer.runtime_inputs());
                 }
@@ -1465,7 +1491,19 @@ impl SessionPlan {
         let kernels = match selection {
             DeviceSelection::Complete(_, kernel) => vec![kernel],
             // SAFETY: the caller certifies repeated Compile on this exact provider.
-            DeviceSelection::Batch(offers) => {
+            DeviceSelection::Batch {
+                offers,
+                no_stream_decline,
+            } => {
+                if let Some(whole_decline) = no_stream_decline {
+                    validate_synchronous_device_cut_inputs(
+                        &plan,
+                        graph,
+                        &bindings,
+                        providers[1].provider.name(),
+                        whole_decline,
+                    )?;
+                }
                 unsafe { crate::plugin_interop::StrictDeviceRegionOffer::compile_together(offers) }?
             }
         };
@@ -3546,6 +3584,49 @@ impl RegionInput {
             source,
         })
     }
+}
+
+fn validate_synchronous_device_cut_inputs(
+    plan: &HeterogeneousPlan,
+    graph: &Graph,
+    bindings: &[(NodeId, Vec<ValueId>)],
+    provider: &str,
+    whole_decline: EpError,
+) -> Result<()> {
+    let inputs_by_region: HashMap<_, _> =
+        bindings.iter().map(|(id, inputs)| (*id, inputs)).collect();
+    let mut copies = HashSet::new();
+    for partition in &plan.partitions {
+        let inputs = inputs_by_region.get(&partition.nodes[0]).ok_or_else(|| {
+            SessionError::Internal(format!(
+                "Device region starting at node #{} has no input bindings; rebuild the selected cover",
+                partition.nodes[0].0,
+            ))
+        })?;
+        for &value in *inputs {
+            let input = RegionInput::plan(
+                graph,
+                plan,
+                &mut copies,
+                partition,
+                value,
+                subgraph_value_name(value),
+            )?;
+            if matches!(input.source, InputSource::Resident) {
+                let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
+                return Err(SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                        provider: provider.to_owned(),
+                        reason: format!(
+                            "{whole_decline}; the Device-only cover needs resident value #{} ('{name}'). Select a stream-aware registration",
+                            value.0,
+                        ),
+                    },
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 struct PartitionExecutor {

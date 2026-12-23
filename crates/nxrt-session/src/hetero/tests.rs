@@ -11494,6 +11494,125 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn governed_device_cuts_cover_a_graph_without_host_placement() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-device-only-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, _, stats) = deferred_region_provider(path, "dynamic");
+    let mut graph = build_chain(&["Deferred", "Deferred"]);
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("fixture", 1);
+    let values: Vec<_> = graph.values().keys().collect();
+    for value in values {
+        graph.value_mut(value).set_shape(static_shape([1]));
+    }
+    let nodes = graph.topological_order().unwrap();
+    for &id in &nodes {
+        graph.node_mut(id).set_domain("fixture");
+    }
+    let build = |graph, order| {
+        crate::session_build::build_ordered_with_mode(
+            graph,
+            weights(),
+            order,
+            false,
+            false,
+            None,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+    };
+    let compile_count = stats()[3];
+    let decline = build(
+        graph.clone(),
+        crate::ExecutionProviderOrder::new(provider.clone()),
+    )
+    .err()
+    .expect("without a scratch budget, Device cuts must not be compiled");
+    assert!(matches!(
+        decline,
+        SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. })
+    ));
+    assert_eq!(stats()[3], compile_count);
+
+    let provider = Arc::new(provider.with_mixed_device_placement(8).unwrap());
+    let mut incomplete = graph.clone();
+    incomplete.node_mut(nodes[1]).set_op_type("Relu");
+    incomplete.node_mut(nodes[1]).set_domain("");
+    let decline = build(
+        incomplete,
+        crate::ExecutionProviderOrder::new(provider.clone()),
+    )
+    .err()
+    .expect("an incomplete Device-only cover must decline");
+    assert!(matches!(
+        decline,
+        SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. })
+    ));
+    assert_eq!(stats()[3], compile_count);
+
+    let (_sync_dir, sync_path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "non-streaming-device-only-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (sync, _, sync_stats) = deferred_region_provider(sync_path, "synchronous");
+    let sync = Arc::new(sync.with_mixed_device_placement(8).unwrap());
+    for ordered in [false, true] {
+        let order = if ordered {
+            crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+                .then(sync.clone())
+                .then(provider.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(provider.clone())
+        };
+        let before = stats();
+        let mut plan = build(graph.clone(), order).unwrap();
+        let routes = plan.routing().expect("retain the declared Device cuts");
+        assert!(routes.plan.transfers.is_empty());
+        assert_eq!(routes.plan.partitions.len(), 2);
+        for (region, node) in routes.plan.partitions.iter().zip(&nodes) {
+            assert_eq!(region.ep, EpId(1 + u32::from(ordered)));
+            assert_eq!(region.nodes, [*node]);
+            assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+        }
+        assert_eq!(stats()[3] - before[3], 2);
+        let x = Tensor::from_f32(&[1], &[5.]).unwrap();
+        assert_eq!(plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [7.]);
+    }
+    assert_eq!(
+        sync_stats()[3],
+        0,
+        "an unusable resident edge must decline before Compile"
+    );
+    let mut fanout = graph.clone();
+    fanout.set_node_inputs(nodes[1], vec![Some(graph.inputs()[0])]);
+    fanout.add_output(graph.node(nodes[0]).output_values().next().unwrap());
+    let order = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+        .then(sync)
+        .then(provider);
+    let mut plan = build(fanout, order).unwrap();
+    assert!(
+        plan.routing()
+            .unwrap()
+            .plan
+            .partitions
+            .iter()
+            .all(|region| region.ep == EpId(2))
+    );
+    assert_eq!(
+        sync_stats()[3],
+        0,
+        "a reused upload also requires residency"
+    );
+    let x = Tensor::from_f32(&[1], &[5.]).unwrap();
+    let outputs = plan.run(&[("x", &x)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [6.]);
+    assert_eq!(outputs[1].to_vec_f32(), [6.]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(

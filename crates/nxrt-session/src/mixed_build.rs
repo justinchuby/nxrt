@@ -406,21 +406,31 @@ fn certified_device_settings<'a>(
         return Ok(None);
     };
     let cpu = plugin.host_context();
-    let policy = if let Selection::Ordered(slot) | Selection::Assigned(slot) = mode.selection {
+    // Shared-weight registration and verified function catalogs still need
+    // the original whole-program boundary. A governed factory otherwise has
+    // the scratch budget and independent Compile guarantee for Device cuts.
+    let preserve_whole_program =
+        selected.shared_weights.is_some() || nxrt_executor::contains_model_function_calls(graph);
+    let single_device = |slot| {
+        if matches!(memory, DevicePlacement::Governed(_)) && !preserve_whole_program {
+            DeviceCoverPolicy::DeviceOnly(slot)
+        } else {
+            DeviceCoverPolicy::WholeDevice(slot)
+        }
+    };
+    let policy = if let Selection::Assigned(slot) = mode.selection {
         DeviceCoverPolicy::WholeDevice(slot)
+    } else if let Selection::Ordered(slot) = mode.selection {
+        single_device(slot)
     } else if matches!(memory, DevicePlacement::Whole)
         // The plugin's allocator still owns its complete program. A different
         // caller fallback must never authorize a fork of this Host compiler.
         || selected.fallback_ep.as_ref().is_some_and(|configured| !Arc::ptr_eq(configured, cpu))
         || mode.require_cuda
         || !mode.hetero_enabled
-        // A shared weight group cannot acquire unregistered Host children.
-        || selected.shared_weights.is_some()
-        // Preserve the exclusive program's verified function catalog. A
-        // partial claim cannot authorize expansion or a different compiler.
-        || nxrt_executor::contains_model_function_calls(graph)
+        || preserve_whole_program
     {
-        DeviceCoverPolicy::WholeDevice(EpId(1))
+        single_device(EpId(1))
     } else {
         DeviceCoverPolicy::AllowHostCompilerFork
     };
