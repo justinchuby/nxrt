@@ -2002,7 +2002,7 @@ fn selected_linked_cpu_splits_private_optional_work_from_control_flow() {
 }
 
 #[test]
-fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
+fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
     let weights = weights();
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -2046,18 +2046,22 @@ fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
         let index = Tensor::from_i64(&[], &[index]).unwrap();
         session.run(&[("a", &a), ("b", &b), ("index", &index)])
     };
-    let retained = run(&mut selected, 0, [1., 2.], [3., 4., 5.]).unwrap();
-    assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
-    assert!(
-        run(&mut selected, 2, [-1., -2.], [-3., -4., -5.])
-            .unwrap_err()
-            .to_string()
-            .contains("SequenceAt")
-    );
-    let next = run(&mut selected, 1, [6., 7.], [8., 9., 10.]).unwrap();
-    assert_eq!(next[0].shape, [3]);
-    assert_eq!(next[0].to_vec_f32(), [8., 9., 10.]);
-    assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+    let mut automatic = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    assert!(automatic.exec.adopted_native_host_program());
+    for session in [&mut automatic, &mut selected] {
+        let retained = run(session, 0, [1., 2.], [3., 4., 5.]).unwrap();
+        assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+        assert!(
+            run(session, 2, [-1., -2.], [-3., -4., -5.])
+                .unwrap_err()
+                .to_string()
+                .contains("SequenceAt")
+        );
+        let next = run(session, 1, [6., 7.], [8., 9., 10.]).unwrap();
+        assert_eq!(next[0].shape, [3]);
+        assert_eq!(next[0].to_vec_f32(), [8., 9., 10.]);
+        assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
+    }
 
     let mut shared_dimension = graph.clone();
     shared_dimension.value_mut(a).set_shape(vec![extent.into()]);
@@ -2073,10 +2077,49 @@ fn selected_linked_cpu_keeps_tensor_sequences_and_optionals_private() {
     assert_eq!(valid[0].shape, [2]);
 
     graph.add_output(unwrapped);
+    let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+    let declines_root = |graph: &Graph| {
+        crate::session_build::try_compile_cpu_program(
+            graph,
+            &weights,
+            &crate::ExecutionProviderOrder::new(cpu.clone()),
+            crate::PreparationOptions::default(),
+            &OnnxLoadLimits::default(),
+            None,
+        )
+        .unwrap()
+        .is_none()
+    };
+    assert!(
+        declines_root(&graph),
+        "a managed output cannot escape through a whole Host offer"
+    );
     let Err(error) = build(graph) else {
         panic!("managed output cannot escape through a tensor-only compiled region");
     };
     assert!(error.to_string().contains("is not covered"), "{error}");
+
+    let mut strings = Graph::new();
+    strings.set_opset_import("", 29);
+    let sequence = strings.create_named_value("strings", DataType::Undefined, vec![]);
+    let len = strings.create_named_value("len", DataType::Int64, static_shape([]));
+    strings.add_output(len);
+    let mut empty = Node::new(NodeId(0), "SequenceEmpty", vec![], vec![sequence]);
+    empty.attributes.insert(
+        "dtype".into(),
+        nxrt_ir::Attribute::Int(i64::from(DataType::String.to_onnx())),
+    );
+    strings.insert_node(empty);
+    strings.insert_node(Node::new(
+        NodeId(0),
+        "SequenceLength",
+        vec![Some(sequence)],
+        vec![len],
+    ));
+    assert!(
+        declines_root(&strings),
+        "whole Host offers do not admit string-element sequences"
+    );
 }
 
 #[test]
