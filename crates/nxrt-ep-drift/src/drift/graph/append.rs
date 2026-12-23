@@ -1234,7 +1234,7 @@ fn metal_half_append_causal_cache() -> anyhow::Result<()> {
         for width in [1, 3, 33] {
             let g = half_append_graph(f, width);
             let kernel = prepare(backend.primitive_api.clone(), &g)?;
-            for t in [0, 2, 7, 1, 1024] {
+            for t in [0, 2, 7, 1, 1024, 4096] {
                 let one = [1, width, 8];
                 let prev = [1, 2, t, 4];
                 let next = [1, 2, t + width, 4];
