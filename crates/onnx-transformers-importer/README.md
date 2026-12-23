@@ -596,6 +596,17 @@ kernel-count prefix and sample standard deviation. Supply at least
 visible samples per row when using right padding. The training objective is
 not part of the graph.
 
+## Audio codecs
+
+`import_encodec_decoder_checkpoint` imports the weight-normalized causal
+EnCodec decoder from Float32 SafeTensors. Select a nonzero prefix of the
+checkpoint's codebooks and pass `audio_codes` as Int64 `[batch, codebooks,
+frames]`. The graph returns per-chunk Float32 `audio_values` with shape
+`[batch, channels, frames * hop_length]`, starting each invocation with
+fresh recurrent state. The caller handles encoding, chunk overlap-add and
+final trimming. Noncausal, time-group-normalized and scaled decoder
+profiles are outside this route.
+
 ## Vocoding
 
 `import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer

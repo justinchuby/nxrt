@@ -5,6 +5,7 @@ mod alibi;
 mod bloom;
 mod clip;
 mod config;
+mod encodec;
 mod encoder;
 mod falcon;
 mod family_registry;
@@ -58,6 +59,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
 pub use clip::{ImportedClip, import_clip_checkpoint};
+pub use encodec::{ImportedEncodecDecoder, import_encodec_decoder_checkpoint};
 pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
 pub use encoder::siglip_text::{ImportedSiglipText, import_siglip_text_checkpoint};
