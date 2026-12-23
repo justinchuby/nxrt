@@ -1565,6 +1565,26 @@ fn mlx_mixed_tensor_scatter_reuses_bound_state() {
             report.contains("1 node(s) on mlx") && report.contains("1 node(s) on cpu_ep"),
             "{report}"
         );
+        let writer = session
+            .host_alias_writer("data", "present", "start")
+            .unwrap();
+        let query = |n| {
+            crate::plugin_interop::plugin_supports_host_alias(
+                writer, "data", "present", "start", 2, n,
+            )
+        };
+        assert!(query(rows as u32));
+        assert!(!query(3 - rows as u32));
+        assert!(
+            session
+                .host_alias_writer("data", "present", "raw")
+                .is_none()
+        );
+        assert!(
+            session
+                .host_alias_writer("raw", "present", "start")
+                .is_none()
+        );
         let original: Vec<_> = (0..64).map(|i| 100. + i as f32).collect();
         let mut expected = original.clone();
         let mut state = Tensor::from_f32(&shape, &original).unwrap();
