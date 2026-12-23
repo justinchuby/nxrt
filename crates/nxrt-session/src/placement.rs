@@ -337,6 +337,8 @@ pub enum PlacementRationale {
     PinnedByCaller { selector: String },
     /// Forced by `PlacementControl::require_exclusive`.
     ExclusiveRequirement,
+    /// Assigned as part of a complete declared Host cover.
+    DeclaredHostCover,
     /// Selected by calibrated cost model (compute + transfer + dispatch).
     BestCostModel {
         estimated_time_us: f64,
@@ -374,6 +376,7 @@ impl fmt::Display for PlacementRationale {
         match self {
             Self::PinnedByCaller { selector } => write!(f, "pinned by caller ({selector})"),
             Self::ExclusiveRequirement => write!(f, "exclusive EP requirement"),
+            Self::DeclaredHostCover => write!(f, "complete declared Host cover"),
             Self::BestCostModel {
                 estimated_time_us,
                 regime,
@@ -936,7 +939,7 @@ impl PlacementPlanner {
         Ok(HostCoverConstraints { hard, pinned_nodes })
     }
 
-    fn try_plan_fully_pinned_host_cover(
+    fn try_plan_pinned_host_cover(
         &self,
         graph: &Graph,
         limits: &OnnxLoadLimits,
@@ -945,8 +948,7 @@ impl PlacementPlanner {
         providers: &[ProviderPlacement],
         context: DeclaredHostPlanning<'_>,
     ) -> Result<Option<PricedPinnedHostCover>> {
-        let pin_targets: BTreeSet<_> = hard.pins.iter().map(|(_, ep)| *ep).collect();
-        if pin_targets.len() < 2 || !crate::session_build::hetero_placement_env_enabled(true) {
+        if !crate::session_build::hetero_placement_env_enabled(true) {
             return Ok(None);
         }
         if let Err(error) = self.validate_host_cover_control() {
@@ -967,11 +969,22 @@ impl PlacementPlanner {
             .normalize_validate_source(&mut source, false)?;
         let analyses = analyze_graph(&source, self.control.phase).nodes;
         let pinned = hard.resolve_pins(&source, &analyses)?;
-        if pinned.len() != source.num_nodes() {
+        if pinned.is_empty() {
             return Ok(None);
         }
-        let owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
-        if owners.len() < 2 {
+        let fully_pinned = pinned.len() == source.num_nodes();
+        let owners: BTreeSet<_> = if fully_pinned {
+            pinned.values().map(|(ep, _)| *ep).collect()
+        } else {
+            // Any non-excluded provider can own unpinned work. Do not silently
+            // drop candidates that still need the legacy placement contract.
+            self.candidates
+                .iter()
+                .map(|candidate| candidate.ep)
+                .filter(|ep| !hard.excluded.contains(ep))
+                .collect()
+        };
+        if fully_pinned && owners.len() < 2 {
             return Ok(None);
         }
         let candidates: HashMap<_, _> = self
@@ -1006,10 +1019,43 @@ impl PlacementPlanner {
             limits,
             self.control.clone(),
             context.preparation,
-            |ep, nodes| owners.contains(&ep) && constraints.region_violation(ep, nodes).is_none(),
-        )
-        .and_then(|offers| offers.search_with_constraints(self, &constraints, true, |_| Ok(true)));
-        match result {
+            |ep, nodes| {
+                owners.contains(&ep)
+                    && constraints.region_violation(ep, nodes).is_none()
+                    && nodes.iter().all(|node| {
+                        hardware_rejection(&analyses[node], &candidates[&ep].hardware_profile)
+                            .is_none()
+                    })
+            },
+        );
+        let mut offers = match result {
+            Ok(offers) => offers,
+            Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                tracing::trace!(%error, "declining pinned Host offer discovery");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+        if !fully_pinned && owners.len() > 1 {
+            // Prove the region search can represent the existing independent
+            // assignments without asking providers about standalone kernels.
+            let independent = offers.independent_node_offers();
+            for (&node, analysis) in &analyses {
+                if owners.iter().any(|&ep| {
+                    constraints.region_violation(ep, &[node]).is_none()
+                        && hardware_rejection(analysis, &candidates[&ep].hardware_profile).is_none()
+                        && !independent.contains(&(ep, node))
+                }) {
+                    tracing::trace!(
+                        node = node.0,
+                        "keeping legacy placement for incomplete independent Host offers"
+                    );
+                    return Ok(None);
+                }
+            }
+        }
+        offers.populate_required_work()?;
+        match offers.search_with_constraints(self, &constraints, true, |_| Ok(true)) {
             Ok(selected) => {
                 let (plan, cost) = selected.into_costed_plan();
                 Ok(Some(PricedPinnedHostCover {
@@ -1019,7 +1065,7 @@ impl PlacementPlanner {
                 }))
             }
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
-                tracing::trace!(%error, "declining fully pinned Host cover");
+                tracing::trace!(%error, "declining pinned Host cover");
                 Ok(None)
             }
             Err(error) => Err(error),
@@ -1157,7 +1203,7 @@ impl PlacementPlanner {
             .collect();
 
         let (declared_cover, priced_analysis) = if let Some(context) = declared_host
-            && (hard.exclusive.is_some() || hard.pins.len() >= 2)
+            && (hard.exclusive.is_some() || !hard.pins.is_empty())
             && self.control.shared_weight_group.is_none()
             && nxrt_loader::ep_context_nodes(graph).next().is_none()
             && !graph
@@ -1204,7 +1250,7 @@ impl PlacementPlanner {
                 } else {
                     (None, None)
                 }
-            } else if let Some(cover) = self.try_plan_fully_pinned_host_cover(
+            } else if let Some(cover) = self.try_plan_pinned_host_cover(
                 graph,
                 limits,
                 &hard,
@@ -1386,10 +1432,16 @@ impl PlacementPlanner {
                         score: 0.0,
                         compute_cost: None,
                         regime: RooflineRegime::Unknown,
-                        rationale: pinned_target
-                            .map_or(PlacementRationale::ExclusiveRequirement, |(_, selector)| {
-                                PlacementRationale::PinnedByCaller { selector }
-                            }),
+                        rationale: pinned_target.map_or_else(
+                            || {
+                                if hard.exclusive.is_some() {
+                                    PlacementRationale::ExclusiveRequirement
+                                } else {
+                                    PlacementRationale::DeclaredHostCover
+                                }
+                            },
+                            |(_, selector)| PlacementRationale::PinnedByCaller { selector },
+                        ),
                         ranked_alternatives: vec![(ep, 0.0, None, RooflineRegime::Unknown)],
                     },
                 );
@@ -1991,7 +2043,10 @@ impl PlacementPlanner {
                     || (declared
                         && matches!(
                             partition_rationale,
-                            Some(PlacementRationale::ExclusiveRequirement)
+                            Some(
+                                PlacementRationale::ExclusiveRequirement
+                                    | PlacementRationale::DeclaredHostCover,
+                            )
                         )
                         && matches!(dec.rationale, PlacementRationale::PinnedByCaller { .. }))
                 {
