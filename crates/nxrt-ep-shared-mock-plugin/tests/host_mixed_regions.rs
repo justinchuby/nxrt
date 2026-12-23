@@ -376,12 +376,13 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
 
     let weights = Arc::new(Default::default());
     let plugin = &providers[0];
+    let selected_ep = EpId(17);
     let offers = HostRegionOffers::query(
         &comparison_graph,
         Arc::clone(&weights),
         None,
         vec![EpCandidate::from_provider(
-            plugin.ep,
+            selected_ep,
             plugin.provider.clone(),
         )],
         &limits,
@@ -392,23 +393,35 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
             .iter()
             .all(|offer| offer.claim().lowered_work.is_none())
     );
-    let plan = offers.search(
+    let cover = offers.search(
         Default::default(),
-        nxrt_session::PlacementControl::new().require_exclusive(plugin.ep),
+        nxrt_session::PlacementControl::new().require_exclusive(selected_ep),
         |_| Ok(true),
     )?;
     assert_eq!(unsafe { compiled() } - before, 20);
-    let outputs = execute(
-        &plan,
-        &comparison_graph,
-        &weights,
-        std::slice::from_ref(plugin),
-        &inputs,
-        &limits,
-    )?;
+    drop(offers);
+    drop(weights);
+    drop(comparison_graph);
+    let mut session = cover.into_session()?;
+    assert_eq!(unsafe { compiled() } - before, 23);
+    assert_eq!(
+        session
+            .outputs()
+            .iter()
+            .map(|output| output.name.as_str())
+            .collect::<Vec<_>>(),
+        ["product", "extra"],
+    );
+    let outputs = session.run(&inputs)?;
     assert_eq!(unsafe { compiled() } - before, 23);
     assert_eq!(outputs[0].to_vec_f32(), [10., 21.]);
     assert_eq!(outputs[1].to_vec_f32(), [3., 5.]);
+    let a = Tensor::from_f32(&[2], &[3., -2.])?;
+    let b = Tensor::from_f32(&[2], &[2., 3.])?;
+    let outputs = session.run(&[("a", &a), ("b", &b)])?;
+    assert_eq!(outputs[0].to_vec_f32(), [14., 9.]);
+    assert_eq!(outputs[1].to_vec_f32(), [5., 1.]);
+    assert_eq!(unsafe { compiled() } - before, 23);
     Ok(())
 }
 

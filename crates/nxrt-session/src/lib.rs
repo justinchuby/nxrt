@@ -2889,20 +2889,43 @@ impl InferenceSession {
             exec
         };
         Ok(Self {
-            inputs,
-            outputs,
-            model_metadata,
             // A mixed result uses a Host scaffold, not a CUDA-only executor.
             runtime_policy: runtime_policy
                 .with_require_cuda(runtime_policy.require_cuda && !exec.is_mixed()),
-            exec,
-            decode_inline_exec: None,
             sibling_storage,
-            verify_exec: None,
             ep_context_config,
             shared_weights,
             placement_plan,
+            ..Self::with_plan(exec, inputs, outputs, model_metadata)
         })
+    }
+
+    pub(crate) fn from_selected_host_cover(exec: session_plan::SessionPlan) -> Self {
+        let graph = exec.graph();
+        let inputs = io_meta(graph, graph.inputs());
+        let outputs = io_meta(graph, graph.outputs());
+        Self::with_plan(exec, inputs, outputs, ModelMetadata::default())
+    }
+
+    fn with_plan(
+        exec: session_plan::SessionPlan,
+        inputs: Vec<IoMeta>,
+        outputs: Vec<IoMeta>,
+        model_metadata: ModelMetadata,
+    ) -> Self {
+        Self {
+            inputs,
+            outputs,
+            model_metadata,
+            exec,
+            runtime_policy: SessionRuntimePolicy::default(),
+            decode_inline_exec: None,
+            sibling_storage: None,
+            verify_exec: None,
+            ep_context_config: EpContextDumpConfig::default(),
+            shared_weights: None,
+            placement_plan: None,
+        }
     }
 
     /// Return the [`SharedWeightGroup`] this session participates in, if any.

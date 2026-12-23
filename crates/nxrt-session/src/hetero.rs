@@ -946,9 +946,59 @@ pub struct HostRegionOffers {
     model_path: Option<PathBuf>,
     candidates: Vec<EpCandidate>,
     offers: Vec<HostRegionOffer>,
+    limits: OnnxLoadLimits,
 }
 
 type RankedHostCover = (Option<std::time::Duration>, HeterogeneousPlan);
+
+/// An admitted Host cover and the exact source, weights and providers that
+/// issued its offers. Its execution plan is inspectable but not mutable.
+pub struct SelectedHostCover {
+    plan: HeterogeneousPlan,
+    weights: Arc<WeightStore>,
+    providers: Vec<ProviderPlacement>,
+    limits: OnnxLoadLimits,
+}
+
+impl std::fmt::Debug for SelectedHostCover {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SelectedHostCover")
+            .field("partitions", &self.plan.partitions.len())
+            .field("transfers", &self.plan.transfers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SelectedHostCover {
+    pub fn plan(&self) -> &HeterogeneousPlan {
+        &self.plan
+    }
+
+    /// Compile the selected offers once into a reusable Native session.
+    /// The caller has already admitted the cover's resources. The compiled
+    /// regions keep their original source ports and use required rewrites only.
+    /// The session uses the graph's I/O metadata and default runtime settings;
+    /// model-container metadata is not part of an offer snapshot.
+    /// Use owned tensors with `InferenceSession::run`; persistent bindings and
+    /// capture remain unavailable on this path.
+    pub fn into_session(self) -> Result<crate::InferenceSession> {
+        let source = self.plan.legalized_graph.as_ref().cloned().ok_or_else(|| {
+            SessionError::Internal(
+                "selected Host cover has no source snapshot; discover and select the offers again"
+                    .into(),
+            )
+        })?;
+        let execution = crate::session_build::build_selected_host_cover(
+            self.plan,
+            &source,
+            &self.weights,
+            &self.providers,
+            &self.limits,
+        )?;
+        Ok(crate::InferenceSession::from_selected_host_cover(execution))
+    }
+}
 
 impl HostRegionOffers {
     /// Discover every candidate's offers once, without compiling. An optional
@@ -996,6 +1046,7 @@ impl HostRegionOffers {
             model_path: model_path.map(Path::to_path_buf),
             candidates,
             offers,
+            limits: *limits,
         })
     }
 
@@ -1008,7 +1059,7 @@ impl HostRegionOffers {
     /// exclusivity to whole covers, without splitting any offers. The caller
     /// must first admit memory and residency for each alternative. Partial,
     /// overlapping, or unschedulable covers are errors, never filled with leaves.
-    /// Execute the result with the providers and initializer store used for discovery.
+    /// The result retains the providers and initializer store used for discovery.
     ///
     /// An alternative displaces the current winner only when both estimates
     /// are complete and it is strictly faster. Keep priority when estimates
@@ -1018,7 +1069,7 @@ impl HostRegionOffers {
         covers: impl IntoIterator<Item = Vec<&'a HostRegionOffer>>,
         model: PlacementCostModel,
         control: PlacementControl,
-    ) -> Result<HeterogeneousPlan> {
+    ) -> Result<SelectedHostCover> {
         let issued: HashSet<_> = self.offers.iter().map(std::ptr::from_ref).collect();
         let planner = PlacementPlanner::new(self.candidates.clone())
             .with_cost_model(model)
@@ -1084,7 +1135,7 @@ impl HostRegionOffers {
         model: PlacementCostModel,
         control: PlacementControl,
         mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
-    ) -> Result<HeterogeneousPlan> {
+    ) -> Result<SelectedHostCover> {
         let planner = PlacementPlanner::new(self.candidates.clone())
             .with_cost_model(model)
             .with_control(control);
@@ -1184,10 +1235,28 @@ impl HostRegionOffers {
         Ok(())
     }
 
-    fn bind_plan(&self, mut plan: HeterogeneousPlan) -> HeterogeneousPlan {
+    fn bind_plan(&self, mut plan: HeterogeneousPlan) -> SelectedHostCover {
         plan.host_model_path = self.model_path.clone();
         plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
-        plan
+        let selected_eps: HashSet<_> = plan
+            .partitions
+            .iter()
+            .map(|partition| partition.ep)
+            .collect();
+        SelectedHostCover {
+            plan,
+            weights: self.weights.clone(),
+            providers: self
+                .candidates
+                .iter()
+                .filter(|candidate| selected_eps.contains(&candidate.ep))
+                .map(|candidate| ProviderPlacement {
+                    ep: candidate.ep,
+                    provider: candidate.provider.clone(),
+                })
+                .collect(),
+            limits: self.limits,
+        }
     }
 }
 
@@ -2167,6 +2236,7 @@ pub(crate) struct HeterogeneousExecutor {
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     plan: HeterogeneousPlan,
+    primary_device: DeviceId,
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     partitions: Vec<PartitionExecutor>,
     placement_report: String,
@@ -2513,6 +2583,9 @@ impl HeterogeneousExecutor {
             graph,
             weights: Arc::clone(weights),
             plan,
+            primary_device: providers
+                .first()
+                .map_or_else(DeviceId::cpu, |slot| slot.provider.device_id()),
             providers: provider_by_ep,
             partitions: partition_executors,
             last_transfer_count: 0,
@@ -2558,9 +2631,7 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn primary_device(&self) -> DeviceId {
-        self.providers
-            .get(&EpId(0))
-            .map_or_else(DeviceId::cpu, |provider| provider.device_id())
+        self.primary_device
     }
 
     pub(crate) fn set_trace_context(&mut self, trace: TraceContext) {

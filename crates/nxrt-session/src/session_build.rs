@@ -63,6 +63,28 @@ pub(crate) fn auto_detect_cpu_ep() -> Result<Arc<dyn ExecutionProvider>> {
     Ok(new_cpu_provider()?)
 }
 
+pub(crate) fn build_selected_host_cover(
+    plan: crate::hetero::HeterogeneousPlan,
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    providers: &[crate::hetero::ProviderPlacement],
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> Result<SessionPlan> {
+    let cpu = new_cpu_provider()?;
+    mixed::build(
+        plan,
+        graph,
+        weights,
+        providers,
+        &cpu,
+        None,
+        false,
+        crate::PreparationOptions::DISABLED,
+        limits,
+        None,
+    )
+}
+
 pub(crate) fn try_compile_cpu_program(
     graph: &Graph,
     weights: &Arc<WeightStore>,

@@ -2634,6 +2634,8 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
         offers
             .plan(alternatives.clone(), model, PlacementControl::default())
             .unwrap()
+            .plan()
+            .clone()
     };
 
     let mut profile = DeviceProfile::new("cpu-test");
@@ -2661,7 +2663,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
                     PlacementControl::default(),
                 )
                 .unwrap();
-            assert_eq!(plan.partitions[0].ep, EpId(1));
+            assert_eq!(plan.plan().partitions[0].ep, EpId(1));
         }
     }
     let no_baseline_price = offers
@@ -2671,7 +2673,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             PlacementControl::default(),
         )
         .unwrap();
-    assert_eq!(no_baseline_price.partitions[0].ep, EpId(3));
+    assert_eq!(no_baseline_price.plan().partitions[0].ep, EpId(3));
     let incomplete = offers
         .plan(
             [vec![offer(3)], vec![offer(1)]],
@@ -2703,8 +2705,11 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
                 ),
         )
         .unwrap();
-    assert_eq!(forced_whole.partitions.len(), 1);
-    assert_eq!(forced_whole.partitions[0].nodes, offer(0).claim().node_ids);
+    assert_eq!(forced_whole.plan().partitions.len(), 1);
+    assert_eq!(
+        forced_whole.plan().partitions[0].nodes,
+        offer(0).claim().node_ids
+    );
 
     let forced_split = offers
         .plan(
@@ -2713,8 +2718,8 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             PlacementControl::new().exclude_ep(EpId(0)),
         )
         .unwrap();
-    assert_eq!(forced_split.partitions.len(), 2);
-    assert_eq!(forced_split.node_placement[&add_node], EpId(1));
+    assert_eq!(forced_split.plan().partitions.len(), 2);
+    assert_eq!(forced_split.plan().node_placement[&add_node], EpId(1));
     let impossible = offers
         .plan(
             alternatives.clone(),
@@ -2749,7 +2754,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             Ok(true)
         })
         .unwrap();
-    assert_eq!(automatic.node_placement[&add_node], EpId(1));
+    assert_eq!(automatic.plan().node_placement[&add_node], EpId(1));
     assert_eq!(
         visited,
         [vec![EpId(0)], vec![EpId(1), EpId(2)], vec![EpId(3)]]
@@ -2765,7 +2770,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             },
         )
         .unwrap();
-    assert_eq!(unknown_choice.partitions[0].ep, EpId(0));
+    assert_eq!(unknown_choice.plan().partitions[0].ep, EpId(0));
     assert_eq!(visited, 1, "an unpriced winner cannot be displaced");
     let admitted_split = offers
         .search(
@@ -2774,7 +2779,7 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             |cover| Ok(cover.partitions.len() == 2),
         )
         .unwrap();
-    assert_eq!(admitted_split.node_placement[&add_node], EpId(1));
+    assert_eq!(admitted_split.plan().node_placement[&add_node], EpId(1));
     let pinned = offers
         .search(
             model.clone(),
@@ -2783,8 +2788,8 @@ fn admitted_host_cover_comparison_accounts_for_the_boundary_and_keeps_priority()
             |_| Ok(true),
         )
         .unwrap();
-    assert_eq!(pinned.partitions.len(), 1);
-    assert_eq!(pinned.partitions[0].nodes, offer(0).claim().node_ids);
+    assert_eq!(pinned.plan().partitions.len(), 1);
+    assert_eq!(pinned.plan().partitions[0].nodes, offer(0).claim().node_ids);
     let mut revision = graph.clone();
     revision.set_opset_import("", 29);
     let other = HostRegionOffers::query(
@@ -2941,6 +2946,7 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
         model_path: None,
         candidates,
         offers,
+        limits: OnnxLoadLimits::default(),
     };
     let mut admitted = 0;
     let plan = snapshot
@@ -2955,8 +2961,8 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
         )
         .unwrap();
     assert_eq!(admitted, 1);
-    assert_eq!(plan.partitions.len(), 1);
-    assert_eq!(plan.partitions[0].nodes, [a, b, c, d]);
+    assert_eq!(plan.plan().partitions.len(), 1);
+    assert_eq!(plan.plan().partitions[0].nodes, [a, b, c, d]);
 }
 
 #[test]
@@ -4819,21 +4825,17 @@ fn classified_heterogeneous_plan_still_executes_byte_identically() {
     // standalone host-staged executor, is byte-identical to the single-EP
     // reference.
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
-    let providers = vec![accel_slot(0, vec!["Relu", "Neg"]), cpu_slot(1)];
-    let plan = match classify_placement(&graph, &providers, &OnnxLoadLimits::default()).unwrap() {
+    let providers = vec![accel_slot(17, vec!["Relu", "Neg"]), cpu_slot(9)];
+    let limits = OnnxLoadLimits::default();
+    let plan = match classify_placement(&graph, &providers, &limits).unwrap() {
         PlacementDecision::Heterogeneous(plan) => *plan,
         other => panic!("expected Heterogeneous, got {other:?}"),
     };
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let hetero = execute(
-        &plan,
-        &graph,
-        &weights(),
-        &providers,
-        &[("x", &x)],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    assert_eq!(executor.primary_device(), providers[0].provider.device_id());
+    let hetero = executor.run(&[("x", &x)]).unwrap();
     assert_byte_identical(&hetero, &reference(&graph, &[("x", &x)]));
 }
 
