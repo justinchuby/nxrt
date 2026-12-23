@@ -26,10 +26,12 @@ the configured provider's compiler or asks it for a compiling fork of the
 same execution context. The fork must retain the device and resource domain;
 a configured fallback is never replaced with an independently funded CPU.
 Host covers can use compiled fallback regions alongside legacy extracted
-regions. Legacy regions still require static geometry. Host cover planning
-and ordered legacy placement reject an extracted region if its selected
-provider claims a member as a graph-backed kernel; claims for nodes
-assigned elsewhere do not block it.
+regions. Legacy regions still require static geometry. Host cover planning,
+ordered legacy placement, and cost-based split assignments reject an
+extracted region if its selected provider claims a member as a graph-backed
+kernel; claims for nodes assigned elsewhere do not block it. An incompatible
+cost-based split fails rather than silently reassigning the node. An
+assignment to just one provider still runs the whole graph on that provider.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.
@@ -233,6 +235,14 @@ next region can consume that output. Only persistent bindings can defer
 validation to a later read on providers that support it.
 
 ### Caller-owned Host state
+
+Whole and mixed plans take the same `RegionInputs` alongside external state.
+`Tensors` accepts ordinary inputs including strings. `Host` accepts contiguous
+views with ordinary upload and borrowing rules. `ScopedHost` lends eligible read-only views to synchronous Host regions
+for the duration of the call, including when the writer receives bound outputs.
+An unaligned view is staged. A forwarded output must own its storage when the
+loan ends. Bind each graph input exactly once, either as a feed or through an
+external binding. Only the argument positions can be reused between calls.
 
 On an all-Host schedule, `run_with_external_tensor_bindings` can lend an
 exclusive, contiguous tensor to the region producing a terminal graph output.

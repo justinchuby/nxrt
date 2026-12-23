@@ -1,5 +1,6 @@
+use crate::RegionInputs;
 use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
-use crate::hetero::{DeviceLane, HeterogeneousExecutor, RegionInputs};
+use crate::hetero::{DeviceLane, HeterogeneousExecutor};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
     HostTensorRef, Result, SessionError, SessionOutput, Tensor,

@@ -1005,7 +1005,7 @@ mod dispatch;
 pub mod host_strings;
 mod initializer_defaults;
 mod input_presence;
-pub use input_presence::{RegionFeed, TensorInputPlan};
+pub use input_presence::{RegionFeed, RegionInputs, TensorInputPlan};
 mod ml_maps;
 mod optional_ops;
 mod platform;
