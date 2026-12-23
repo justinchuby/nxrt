@@ -123,8 +123,11 @@ entire graph without a legacy whole-graph or standalone kernel. When no
 higher-priority region has been selected, a valid whole offer takes
 precedence over that provider's overlapping partial offers. With mixed
 placement enabled, the cover can also span configured EPs and the CPU
-fallback. Managed-string splits for a CUDA primary still use the existing
-CUDA/host placement path. Control-flow
+fallback. If an ordered list includes a discrete device and legacy discovery
+finds only the implicit completion CPU, the Host providers can still offer a
+complete cover in their original slots. This does not replace a whole
+fallback or a caller resource scope. Managed-string splits for a CUDA primary
+still use the existing CUDA/host placement path. Control-flow
 and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
 or an explicitly configured CPU fallback for other primaries. Only a
 capability decline advances provider selection; other provider build errors
