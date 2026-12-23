@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 mod absolute_seq2seq;
 #[path = "support/albert_native.rs"]
 mod albert;
+#[path = "support/ast_native.rs"]
+mod ast;
 #[path = "support/audio_reference.rs"]
 mod audio_reference;
 #[path = "support/beit_native.rs"]
