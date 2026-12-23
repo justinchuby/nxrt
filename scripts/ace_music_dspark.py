@@ -76,6 +76,11 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None,
     angles = np.outer(np.arange(max_pos, dtype=np.float32),
                       theta ** (-np.arange(0, dim, 2, dtype=np.float32) / dim))
 
+    # Evaluate the trigonometry in FP32, then store generated literals in the
+    # consumer dtype once for all graphs. Checkpoint views stay untouched.
+    tables = tuple(ir.tensor(fn(angles).astype(dtype.numpy(), copy=False)) for fn in (np.cos, np.sin))
+    unit = ir.tensor(np.asarray(1.0, dtype=dtype.numpy()))
+
     def build(name):
         graph = ir.Graph([], [], nodes=[], opset_imports={"": OPSET}, name=name)
         gb = GraphBuilder(graph)
@@ -127,11 +132,8 @@ def export_graphs(out, config, taps, music_ids, max_pos, tensor, *, sample=None,
                 positions = op.Unsqueeze(op.Min(offsets, [max_pos - 1]) if propose else offsets, [0])
             else:
                 positions = gb.input("positions", dtype=ir.DataType.INT64, shape=["batch", length])
-            cos, sin = (
-                op.Cast(op.Constant(value=ir.tensor(fn(angles))), to=dtype)
-                for fn in (np.cos, np.sin)
-            )
-            one = op.Cast(op.Constant(value_float=1.0), to=dtype)
+            cos, sin = (op.Constant(value=table) for table in tables)
+            one = op.Constant(value=unit)
 
             def norm(x, key, size=width):
                 scale = op.Add(weight(key + ".weight", (size,)), one)
