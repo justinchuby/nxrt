@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
     models::{
         dense::RotaryLayout,
-        encoder::{ClassifierActivation, EncoderPositions},
+        encoder::{EncoderActivation, EncoderPositions},
     },
     nn::Activation,
 };
@@ -141,7 +141,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
     let classifier = ClassifierRoles {
         transform: "classifier.dense",
         output: "classifier.out_proj",
-        activation: ClassifierActivation::Elementwise(activation),
+        activation: EncoderActivation::Elementwise(activation),
     };
     Ok(Box::new(move |source| {
         let definition = encoder.definition(

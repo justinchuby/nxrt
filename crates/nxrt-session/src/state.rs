@@ -1,5 +1,14 @@
 //! Explicit admission and guarded tensor execution of functional state graphs.
-//! The caller owns all histories, including which successful outputs to publish.
+//! The caller owns all histories and chooses which results to publish.
+//! [StateHandle] optionally coordinates publication across executors.
+//! Use immutable bundles that own their backing and allocation credits.
+//! Providers must retain each in-flight use until completion, even on abort.
+mod publication;
+pub use publication::{
+    StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteOutcome,
+    WriteTicket,
+};
+
 use crate::{InferenceSession, Result, SessionBuilder, SessionError, Tensor};
 use nxrt_ir::{
     DataType, Graph,

@@ -14,9 +14,10 @@ use crate::Result;
 use crate::component::{LinearWeights, TensorBinding};
 use crate::models::dense::{NormalizationKind, QkvWeights, RotaryFactors, RotaryLayout};
 use crate::models::encoder::{
-    EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayerDefinition, EncoderNormPlacement,
-    EncoderPooling, EncoderPosEncoding, EncoderQkNorm, NonCausalEncoder, NormSpec,
-    PerLayerEmbedInput, PerLayerEmbedLayer, T5CrossDecoderLayer, T5DecoderDefinition,
+    EmbeddingProjectionOrder, EncoderDefinition, EncoderEmbeddingProjection, EncoderFfn,
+    EncoderHead, EncoderLayerDefinition, EncoderNormPlacement, EncoderPooling, EncoderPosEncoding,
+    EncoderQkNorm, NonCausalEncoder, NormSpec, PerLayerEmbedInput, PerLayerEmbedLayer,
+    T5CrossDecoderLayer, T5DecoderDefinition,
 };
 use crate::nn::Activation;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
@@ -232,7 +233,11 @@ pub(crate) fn resolve(
                 format!("expected rank-2 projection weight, got {shape:?}"),
             ));
         }
-        Some((shape[1], proj))
+        Some(EncoderEmbeddingProjection {
+            input_width: shape[1],
+            weights: proj,
+            order: EmbeddingProjectionOrder::NormalizeThenProject,
+        })
     } else {
         None
     };
@@ -957,6 +962,7 @@ pub(crate) fn resolve(
             position_embedding,
             embedding_norm,
             mask_embeddings: false,
+            first_layer_convolution: None,
             norm_placement,
             per_layer_input,
             layers,
