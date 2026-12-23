@@ -3,11 +3,13 @@
 //! This module owns the schema and exact tensor decomposition, never storage.
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
+mod conv;
 mod fixed_prefix;
 mod plan;
 mod projection;
 mod recognize;
 mod rows;
+pub use conv::ConvRegion;
 pub use fixed_prefix::lower_fixed_attention_prefix;
 pub use plan::{Binding, KvPlan};
 pub use recognize::{KvFeedback, recognize_kv};

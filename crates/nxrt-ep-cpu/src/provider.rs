@@ -737,6 +737,13 @@ impl ExecutionProvider for CpuExecutionProvider {
         self.standalone.then_some(self)
     }
 
+    /// Synchronous FP32 causal convolution over borrowed raw history.
+    fn conv_chunk_compiler(
+        &self,
+    ) -> Option<&dyn nxrt_ep_api::state_region::StateCompiler<nxrt_ir::state::ConvRegion>> {
+        self.standalone.then_some(self)
+    }
+
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
