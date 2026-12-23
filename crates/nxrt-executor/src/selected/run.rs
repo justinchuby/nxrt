@@ -1596,11 +1596,12 @@ impl Executor {
             if let Some(first) = self.output_positions.repeated_from(output_index, vid) {
                 // The original slot may already own the producer's allocation
                 // or a completed readback. Never consume the producer twice.
-                results.repeat_with(first, |copy| {
+                results.repeat_with(first, |tensor| {
+                    let copy = tensor.try_clone()?;
                     if copy.dtype != DataType::String {
                         host_output_bytes += copy.as_bytes().len();
                     }
-                    self.mark_private_tensor(copy)
+                    Ok(self.mark_private_tensor(copy))
                 })?;
                 continue;
             }

@@ -78,20 +78,29 @@ pub(crate) fn build_selected_host_cover(
     weights: &Arc<WeightStore>,
     providers: &[crate::hetero::ProviderPlacement],
     limits: &nxrt_loader::OnnxLoadLimits,
+    resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
 ) -> Result<SessionPlan> {
-    let cpu = new_cpu_provider()?;
-    mixed::build(
-        plan,
-        graph,
-        weights,
-        providers,
-        &cpu,
-        None,
-        false,
-        crate::PreparationOptions::DISABLED,
-        limits,
-        None,
-    )
+    let owner = if resources.is_some() {
+        let provider = providers.first().ok_or_else(|| {
+            SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "a scoped Host cover needs a selected allocation provider; select a nonempty cover or build the forwarding-only graph without execution resources".into(),
+            }
+        })?;
+        Arc::clone(&provider.provider)
+    } else {
+        new_cpu_provider()?
+    };
+    let allocator = resources
+        .as_ref()
+        .map(|_| crate::HostTensorAllocator::new(Arc::clone(&owner)))
+        .transpose()?;
+    let mut execution = crate::hetero::HeterogeneousExecutor::build(
+        plan, graph, weights, providers, resources, limits,
+    )?;
+    if let Some(allocator) = allocator {
+        execution.set_host_output_allocator(allocator);
+    }
+    SessionPlan::mixed(execution, &owner)
 }
 
 pub(super) fn try_compile_host_root(

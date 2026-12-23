@@ -3746,6 +3746,55 @@ fn host_cover_search_skips_mixed_offers_from_an_exclusive_provider() {
 }
 
 #[test]
+fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
+    use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
+    use nxrt_memory_governor::ProcessMemoryManager;
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(x);
+    graph.add_output(x);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![EpCandidate::from_provider(
+            EpId(0),
+            linked_compile_only_cpu(&weights, limits),
+        )],
+        &limits,
+    )
+    .unwrap();
+    let select = || {
+        snapshot
+            .search(
+                PlacementCostModel::new(),
+                PlacementControl::default(),
+                |_| Ok(true),
+            )
+            .unwrap()
+    };
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(
+        select().into_session().unwrap().run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [3.],
+    );
+    let manager = ProcessMemoryManager::new().unwrap();
+    let resources =
+        Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
+    let Err(error) = select().into_session_with_resources(resources) else {
+        panic!("a scoped cover needs a selected allocation provider");
+    };
+    assert!(
+        error.to_string().contains("select a nonempty cover"),
+        "{error}"
+    );
+}
+
+#[test]
 fn host_cover_search_limits_resource_admission_trials() {
     let graph = primitive_add_relu_graph();
     let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);

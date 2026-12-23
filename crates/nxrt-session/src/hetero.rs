@@ -1466,6 +1466,25 @@ impl SelectedHostCover {
     /// Use `InferenceSession::run` or `run_host_inputs`. Persistent bindings and
     /// capture remain unavailable on this path.
     pub fn into_session(self) -> Result<crate::InferenceSession> {
+        self.build_session(None)
+    }
+
+    /// Compile the selected cover using an already prepared resource envelope.
+    /// Every chosen provider must belong to its domain. The first chosen
+    /// provider in candidate order also owns session-level Host allocations,
+    /// including byte-backed copies for forwarded and repeated outputs.
+    /// An empty cover has no selected allocation owner and cannot use a scope.
+    pub fn into_session_with_resources(
+        self,
+        resources: Arc<nxrt_ep_api::resources::ExecutionResources>,
+    ) -> Result<crate::InferenceSession> {
+        self.build_session(Some(resources))
+    }
+
+    fn build_session(
+        self,
+        resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    ) -> Result<crate::InferenceSession> {
         let source = self.plan.legalized_graph.as_ref().cloned().ok_or_else(|| {
             SessionError::Internal(
                 "selected Host cover has no source snapshot; discover and select the offers again"
@@ -1478,6 +1497,7 @@ impl SelectedHostCover {
             &self.weights,
             &self.providers,
             &self.limits,
+            resources,
         )?;
         Ok(crate::InferenceSession::from_region_plan(execution))
     }
@@ -3615,6 +3635,7 @@ pub(crate) struct HeterogeneousExecutor {
     inputs: TensorInputPlan,
     boundary_ports: std::sync::OnceLock<BoundaryPorts>,
     outputs: Box<[OutputSlot]>,
+    host_output_allocator: Option<crate::HostTensorAllocator>,
     first_device: Option<usize>,
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
@@ -3997,6 +4018,7 @@ impl HeterogeneousExecutor {
             inputs: TensorInputPlan::new(&graph),
             boundary_ports: Default::default(),
             outputs,
+            host_output_allocator: None,
             first_device: partition_executors
                 .iter()
                 .position(|p| matches!(p.runner, PartitionRunner::Device(_))),
@@ -4072,6 +4094,10 @@ impl HeterogeneousExecutor {
     // Device slot is zero or all regions are compiled for the accelerator.
     fn readback_owner(&self) -> &Arc<dyn ExecutionProvider> {
         &self.providers[&self.primary.expect("Device cover has a Host allocator")]
+    }
+
+    pub(super) fn set_host_output_allocator(&mut self, allocator: crate::HostTensorAllocator) {
+        self.host_output_allocator = Some(allocator);
     }
 
     pub(crate) fn native_regions(&self) -> impl Iterator<Item = &Executor> {
@@ -5046,11 +5072,29 @@ impl HeterogeneousExecutor {
                 metadata.name.as_deref().unwrap_or("<unnamed>")
             ))
         })?;
-        // Ordinary `run` returns owned host tensors even when a producing
-        // partition ran on a device (`copy_from_device_buffer` above). Use the
-        // same governed CPU output policy here; do not invent a hetero resident
-        // for immutable initializer storage.
-        Tensor::from_raw(metadata.dtype(), shape, bytes).map_err(Into::into)
+        self.copy_host_output_bytes(metadata.dtype(), shape, bytes)
+    }
+
+    fn copy_host_output_bytes(
+        &self,
+        dtype: DataType,
+        shape: Vec<usize>,
+        bytes: &[u8],
+    ) -> Result<Tensor> {
+        Ok(match &self.host_output_allocator {
+            Some(allocator) => allocator.from_raw(dtype, shape, bytes)?,
+            None => Tensor::from_raw(dtype, shape, bytes)?,
+        })
+    }
+
+    fn copy_host_output(&self, tensor: &Tensor) -> nxrt_executor::RuntimeResult<Tensor> {
+        if let Some(allocator) = &self.host_output_allocator
+            && tensor.dtype != DataType::String
+        {
+            Ok(allocator.copy_tensor(tensor)?)
+        } else {
+            Ok(tensor.try_clone()?)
+        }
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
@@ -5226,18 +5270,19 @@ impl HeterogeneousExecutor {
         for &slot in &self.outputs {
             let tensor = match slot {
                 OutputSlot::Repeat(index) => {
-                    publication.outputs.repeat(index)?;
+                    publication
+                        .outputs
+                        .repeat_with(index, |tensor| self.copy_host_output(tensor))?;
                     continue;
                 }
                 OutputSlot::Forward(value) => {
                     match Self::producerless_source(&self.graph, value, &self.inputs, inputs)? {
-                        ProducerlessSource::ExternalInput(RegionFeed::Host(view)) => {
-                            Tensor::from_raw(
+                        ProducerlessSource::ExternalInput(RegionFeed::Host(view)) => self
+                            .copy_host_output_bytes(
                                 view.dtype(),
                                 view.shape().to_vec(),
                                 view.try_as_bytes()?,
-                            )?
-                        }
+                            )?,
                         ProducerlessSource::ExternalInput(RegionFeed::Tensor(tensor)) => {
                             let metadata = self.graph.value(value);
                             if metadata.dtype() == DataType::String
@@ -5254,7 +5299,7 @@ impl HeterogeneousExecutor {
                                     tensor.shape,
                                 )));
                             }
-                            tensor.try_clone()?
+                            self.copy_host_output(tensor)?
                         }
                         ProducerlessSource::Initializer(weight) => {
                             self.initializer_output(value, weight)?

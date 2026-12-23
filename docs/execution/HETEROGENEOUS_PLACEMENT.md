@@ -121,8 +121,12 @@ estimate includes planned copy traffic, not residency or measured latency.
 The cover keeps the exact source, weights,
 and provider instances alive. `into_session()` compiles only its chosen offers
 and reuses those executables across calls to `run`; it does not rerun placement
-or require that the discovery snapshot stay alive. This explicit search does
-not change ordinary session placement.
+or require that the discovery snapshot stay alive. Use
+`into_session_with_resources()` to pass the same prepared resource envelope
+to every selected Host region. Domain mismatches fail before any region
+compiles; the first selected provider in candidate order owns session-level
+Host allocations, including byte-backed forwarded and repeated outputs.
+This explicit search does not change ordinary session placement.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
