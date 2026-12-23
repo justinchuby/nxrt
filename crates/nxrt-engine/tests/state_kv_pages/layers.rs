@@ -374,3 +374,6 @@ fn late_pool_exhaustion_releases_the_whole_chunk() -> anyhow::Result<()> {
 
 #[path = "layers/sampling.rs"]
 mod sampling;
+
+#[path = "layers/receipts.rs"]
+mod receipts;

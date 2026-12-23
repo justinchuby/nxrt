@@ -883,7 +883,8 @@ static OrtStatus *create_transfer(OrtEpFactory *factory, OrtDataTransferImpl **o
 
 OrtStatus *nxrt_ep_validate_external_device_range_v1(
     OrtSyncStreamImpl *stream, uintptr_t address, size_t bytes) {
-    if (!stream || stream->GetHandle != stream_handle || !address || bytes != 2 * sizeof(float))
+    const size_t elements = mode == 20 ? 1 : 2;
+    if (!stream || stream->GetHandle != stream_handle || !address || bytes != elements * sizeof(float))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong stream or external range");
     return NULL;
 }

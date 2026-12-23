@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Expose passive in-process write receipts without retaining model state or granting cancellation. Keep operation IDs, request digests and response storage outside the coordinator.
 - Plan growth across static Device profiles under the original write ticket. Bound the explicit Host bridge and new Device inputs, retain destination bindings through completion and publish only the first successful successor.
 - Validate explicit Host feedback growth against the shared spec and target ports. Copy live prefixes using the destination initializer, borrow unchanged inputs and leave the first successor private for the outer writer. Keep capacity choice and logical length policy with the caller.
 - Plan explicit, lossless handoffs of completed resident feedback. Check the exact spec, shape and physical source before changing a representation without advancing its version.

@@ -8352,14 +8352,7 @@ fn deferred_region_session(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[test]
-fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
-    use crate::InferenceSession;
-    use nxrt_memory_api::Tier;
-    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "whole-regions",
-        "plugin_ordered_regions.c",
-    );
+fn deferred_device_graph() -> (Graph, NodeId) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import("fixture", 1);
@@ -8371,6 +8364,142 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
     node.set_domain("fixture");
     let writer = graph.insert_node(node);
 
+    (graph, writer)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn resident_ports_reuse_the_whole_device_region_after_session_drop() {
+    use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "resident-ports",
+        "plugin_device_profile.c",
+    );
+    let (graph, _) = deferred_device_graph();
+    let (provider, ledger, stats) = deferred_region_provider(path, "ordered");
+    let host = provider.host_context().clone();
+    let foreign =
+        crate::PluginExecutionProvider::new(provider.spec().clone(), host.clone()).unwrap();
+    // SAFETY: the fixture preserves every returned ComputeInfo and fences on Flush.
+    let session = unsafe {
+        crate::InferenceSession::try_from_device_regions(
+            &graph,
+            &weights(),
+            host,
+            provider.clone(),
+            0,
+            &OnnxLoadLimits::default(),
+        )
+    }
+    .unwrap()
+    .unwrap();
+    let before = stats();
+    let policy = [PluginOutputDisposition::Resident];
+    assert!(
+        foreign
+            .prepare_resident_invocation(&session, &policy)
+            .is_err()
+    );
+    assert!(
+        foreign
+            .prepare_external_device_invocation(&session, "x")
+            .is_err()
+    );
+    assert!(
+        provider
+            .prepare_external_device_invocation(&session, "missing")
+            .is_err()
+    );
+    assert!(provider.prepare_resident_invocation(&session, &[]).is_err());
+    let resident = provider
+        .prepare_resident_invocation(&session, &policy)
+        .unwrap();
+    let external = provider
+        .prepare_external_device_invocation(&session, "x")
+        .unwrap();
+    assert_eq!(before, stats());
+    drop(session);
+    drop(provider);
+
+    let payload = Box::new([5.0_f32]);
+    // SAFETY: the fixture reads one aligned float synchronously. The producer
+    // owns that range until retirement and never aliases an output.
+    let first = unsafe {
+        external.run(move |stream| {
+            assert_ne!(stream, 0);
+            Ok(payload.as_ptr() as usize)
+        })
+    }
+    .unwrap();
+    let results = resident
+        .run(vec![PluginDeviceInput::Resident(&first)], None)
+        .unwrap();
+    let [PluginDeviceOutput::Resident(second)] = results.as_slice() else {
+        panic!("expected a resident output");
+    };
+    let after = stats();
+    assert_eq!(&after[1..3], &before[1..3]);
+    let stream = resident.open_device_stream().unwrap();
+    assert_eq!(stream.readback(second).unwrap(), 7.0_f32.to_ne_bytes());
+    drop((stream, results, first, resident, external));
+    assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn resident_ports_reject_a_forwarded_output_outside_the_only_device_region() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "resident-forwarded",
+        "plugin_device_profile.c",
+    );
+    let (mut graph, writer) = deferred_device_graph();
+    graph.set_outputs(vec![graph.outputs()[0], graph.inputs()[0]]);
+    let (provider, _, _) = deferred_region_provider(path, "ordered");
+    // SAFETY: the single Deferred region has one input and one output.
+    // The session forwards the second output outside that region.
+    let mut session = unsafe {
+        crate::InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights(),
+            provider.host_context().clone(),
+            vec![],
+            provider.clone(),
+            Some(&[&[writer]]),
+            0,
+            &OnnxLoadLimits::default(),
+        )
+    }
+    .unwrap();
+    assert!(
+        provider
+            .prepare_external_device_invocation(&session, "x")
+            .is_err()
+    );
+    assert!(
+        provider
+            .prepare_resident_invocation(
+                &session,
+                &[nxrt_ep_api::abi::PluginOutputDisposition::Resident],
+            )
+            .is_err()
+    );
+    let x = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let outputs = session.execution_lane().run(&[("x", &x)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [5.]);
+    assert_eq!(outputs[1].to_vec_f32(), [4.]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
+    use crate::InferenceSession;
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "whole-regions",
+        "plugin_ordered_regions.c",
+    );
+    let (graph, writer) = deferred_device_graph();
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     for automatic in [true, false] {
@@ -8381,7 +8510,12 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         let mut session = unsafe {
             if automatic {
                 InferenceSession::try_from_device_regions(
-                    &graph, &weights, host, provider, 0, &limits,
+                    &graph,
+                    &weights,
+                    host,
+                    provider.clone(),
+                    0,
+                    &limits,
                 )
                 .unwrap()
                 .expect("complete Device offer")
@@ -8391,7 +8525,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
                     &weights,
                     host,
                     vec![],
-                    provider,
+                    provider.clone(),
                     Some(&[&[writer]]),
                     0,
                     &limits,
@@ -8399,6 +8533,18 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
                 .unwrap()
             }
         };
+        // The versioned table deliberately omits external validation. The
+        // legacy symbol in the same image must not override that table.
+        let error = provider
+            .prepare_external_device_invocation(&session, "x")
+            .err()
+            .expect("missing range validator");
+        assert!(
+            error
+                .to_string()
+                .contains("external device range validation"),
+            "{error}"
+        );
         let plan = session.heterogeneous_plan().unwrap();
         assert_eq!(plan.partitions.len(), 1);
         assert_eq!(
@@ -8492,6 +8638,19 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
     assert_eq!(stats(), before);
 
     let mut session = build(&[&[second], &[first]]).unwrap();
+    assert!(
+        provider
+            .prepare_resident_invocation(
+                &session,
+                &[nxrt_ep_api::abi::PluginOutputDisposition::Resident],
+            )
+            .is_err()
+    );
+    assert!(
+        provider
+            .prepare_external_device_invocation(&session, "x")
+            .is_err()
+    );
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].nodes, [first]);

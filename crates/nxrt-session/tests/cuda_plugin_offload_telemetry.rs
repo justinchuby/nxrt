@@ -19,8 +19,9 @@ fn observing_telemetry_never_loads_a_plugin() {
 
     // Give the process-wide plugin cache and discovery environment a fresh lifetime.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let dir = root
-        .join("target")
+    let dir = std::env::var_os("TEST_TMPDIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| root.join("target"))
         .join(format!("offload-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let library = dir.join(cuda_plugin_filename());
