@@ -611,8 +611,23 @@ To build playback buffer before grouping, combine `--stream-first-frames 80`,
 decoder with 32 frames of overlap, DiT reads through codes 96, 192, 288,
 384, 576, 768 and so on, capped at the song length. The codec publishes
 64 frames first and advances by 96 frames throughout. Startup defaults to
-zero and requires grouped denoising when enabled. This schedule is fixed
-by the package and does not measure client playback.
+zero. By default, startup hops only delay grouped denoising.
+
+To keep both the codec and DiT on their smaller initial shapes while building
+the playback buffer, add these converter options to the same export.
+
+```sh
+--stream-first-frames 64 --stream-startup-hops 5 --stream-reuse-first-window --stream-denoise-hops 2
+```
+
+With 32 frames of overlap the first DiT window uses 80 codes and the first
+codec window uses 64 frames. This releases 48 frames (1.92 seconds of PCM).
+Both stages then advance by 32 frames five times, reusing those shapes.
+DiT next advances by 192 codes and the codec by 96 frames per call. The last
+window is trimmed to the requested length. Window reuse requires a first
+window smaller than the regular chunk and at least one startup hop. It also
+works with one denoising hop. The package fixes the transition in advance
+and does not measure client playback.
 
 Buffered generation keeps its own schedule. To reuse the learned graphs, pass `--only metadata` to the
 [converter](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py)

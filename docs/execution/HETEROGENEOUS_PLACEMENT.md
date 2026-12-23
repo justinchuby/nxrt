@@ -301,9 +301,13 @@ the copy path. Caller inputs and initializers retain their original owners.
   the sequence, including non-adjacent producers. Admission checks all links
   before enqueue. Certified single calls follow the same path. Other calls
   retain per-call scratch budgets and fences. The `session.device_sequence`
-  trace records the number of certified calls in `calls`. Ordinary sessions
-  do not capture graphs.
-- An explicit `SelectedDeviceRun` lane can opt into fixed-pair capture.
+  trace records the number of certified calls in `calls`. Ordinary `run` stays eager.
+- Call `InferenceSession::heterogeneous_plan` to inspect mixed placement.
+  Explicit and automatic placement share `InferenceSession::execution_lane`.
+  A lane borrows the session exclusively and retains the Device stream across
+  runs on the same thread. Host-only plans never open a stream. Scoped input
+  loans still require synchronous Host access throughout the plan.
+- A mixed Device lane can opt into `enable_fixed_pair_capture`.
   This slice keeps ingress private to the pair and requires its outputs to
   be graph outputs. Later Host consumers use their planned Device-to-Host
   copies, which also serve public output publication. Pairs with Device

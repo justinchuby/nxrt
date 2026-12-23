@@ -121,6 +121,7 @@ use nxrt_executor::selected as executor;
 mod external_tensor_binding;
 mod fp16_decode;
 pub mod hetero;
+pub use hetero::SessionExecutionLane;
 pub mod placement;
 mod plugin_provider;
 pub mod state;
@@ -2910,7 +2911,7 @@ impl InferenceSession {
         })
     }
 
-    pub(crate) fn from_selected_host_cover(exec: session_plan::SessionPlan) -> Self {
+    pub(crate) fn from_region_plan(exec: session_plan::SessionPlan) -> Self {
         let graph = exec.graph();
         let inputs = io_meta(graph, graph.inputs());
         let outputs = io_meta(graph, graph.outputs());
