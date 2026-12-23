@@ -137,7 +137,8 @@ impl Submission<'_, '_> {
         &mut self,
         ports: &TensorInputPlan<impl std::ops::Deref<Target = Graph>>,
         inputs: RegionInputs<'_>,
-    ) -> Result<(ValueId, Vec<u8>)> {
+        owner: &Arc<dyn ExecutionProvider>,
+    ) -> Result<(ValueId, nxrt_ep_api::HostOutputBytes)> {
         let mut payloads = [None; 6];
         for (&value, payload) in self.route.inputs.iter().zip(&mut payloads) {
             if !self.route.past.contains(&value) {
@@ -149,7 +150,7 @@ impl Submission<'_, '_> {
                 );
             }
         }
-        let mut outputs = self.turn.run(&payloads, self.extents)?;
+        let mut outputs = self.turn.run_in(&payloads, self.extents, owner)?;
         Ok((
             self.route.output,
             outputs[self.route.slot].take().ok_or_else(unsupported)?,
@@ -325,6 +326,7 @@ mod tests {
     #[test]
     fn fixed_append_publication() {
         let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("fixed-append");
+        let address = crate::plugin_provider::domain_tests::readback_address(&path);
         // SAFETY: this test built the library above. Its synchronous stats
         // callback fills exactly four size_t entries on this thread.
         let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
@@ -380,7 +382,9 @@ mod tests {
                 let offset = usize::from(mixed);
                 assert_eq!(out.len(), offset + 3);
                 assert!(out[offset].is_none() && out[offset + 1].is_none());
-                let y = out[offset + 2].as_ref().unwrap().to_vec_f32();
+                let output = out[offset + 2].as_ref().unwrap();
+                assert_eq!(output.device_ptr().addr(), address(0));
+                let y = output.to_vec_f32();
                 if mixed {
                     assert_eq!(out[0].as_ref().unwrap().to_vec_f32(), y);
                 }
@@ -404,6 +408,7 @@ mod tests {
                 assert!(prefill(&mut lane, 3).is_err());
                 let outputs = prefill(&mut lane, 2).unwrap();
                 let y = outputs[2].as_ref().unwrap();
+                assert_eq!(y.device_ptr().addr(), address(0));
                 assert_eq!(y.shape, [1, 1, 2, 1]);
                 assert_eq!(y.to_vec_f32(), [3., 6.]);
                 assert_eq!(step(&mut lane, 2, 3, 0).unwrap(), 40.);

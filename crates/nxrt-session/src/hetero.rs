@@ -3234,7 +3234,7 @@ enum RegionValue {
     Opaque(nxrt_ep_api::abi::PluginDeviceTensor),
     // Synchronous execution and retained replay return a completed
     // download that can serve multiple consumers.
-    Readback(Vec<u8>),
+    Readback(nxrt_ep_api::HostOutputBytes),
     Strings(Tensor),
     FixedOutput {
         sequence_start: usize,
@@ -3439,7 +3439,7 @@ pub(crate) struct HeterogeneousExecutor {
     graph: Arc<Graph>,
     weights: Arc<WeightStore>,
     plan: HeterogeneousPlan,
-    primary_device: DeviceId,
+    primary: Option<EpId>,
     providers: HashMap<EpId, Arc<dyn ExecutionProvider>>,
     partitions: Vec<PartitionExecutor>,
     shared: SharedBoundaries,
@@ -3815,9 +3815,7 @@ impl HeterogeneousExecutor {
             plan,
             // The session-facing allocator stays on Host. Device regions
             // advertise their execution ordinal on the individual partitions.
-            primary_device: providers
-                .first()
-                .map_or_else(DeviceId::cpu, |slot| slot.provider.device_id()),
+            primary: providers.first().map(|slot| slot.ep),
             providers: provider_by_ep,
             partitions: partition_executors,
             last_transfer_count: 0,
@@ -3875,7 +3873,14 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn primary_device(&self) -> DeviceId {
-        self.primary_device
+        self.primary
+            .map_or_else(DeviceId::cpu, |ep| self.providers[&ep].device_id())
+    }
+
+    // device_cover_providers puts the Host allocator first even when the
+    // Device slot is zero or all regions are compiled for the accelerator.
+    fn readback_owner(&self) -> &Arc<dyn ExecutionProvider> {
+        &self.providers[&self.primary.expect("Device cover has a Host allocator")]
     }
 
     pub(crate) fn native_regions(&self) -> impl Iterator<Item = &Executor> {
@@ -3909,20 +3914,27 @@ impl HeterogeneousExecutor {
             .unwrap_or(0)
     }
 
-    fn with_device_readback<T>(
-        source: &RegionValue,
+    /// Transfer directly into the unique destination allocation. The plan
+    /// schedules one download per Host mirror and publishes that mirror if
+    /// a consumer also needs a graph result.
+    fn device_readback(
+        source: &mut RegionValue,
         lane: &DeviceLane,
-        consume: impl FnOnce(&[u8]) -> Result<T>,
-    ) -> Result<T> {
-        match source {
-            RegionValue::Readback(bytes) => consume(bytes),
+        owner: &Arc<dyn ExecutionProvider>,
+        dtype: DataType,
+        shape: Vec<usize>,
+    ) -> Result<ResidentValue> {
+        let mut fresh;
+        let bytes = match source {
+            RegionValue::Readback(bytes) => bytes,
             RegionValue::Opaque(device) => {
                 let Some(DeviceSubmission::Stream(stream)) = &lane.submission else {
                     return Err(SessionError::Internal(
                         "resident output lost its Device stream. Rebuild the execution lane".into(),
                     ));
                 };
-                stream.with_readback(device, consume)?
+                fresh = stream.readback_in(device, owner)?;
+                &mut fresh
             }
             RegionValue::FixedOutput {
                 sequence_start,
@@ -3950,10 +3962,30 @@ impl HeterogeneousExecutor {
                             "session",
                         )
                     });
-                sequence.with_readback(*call, *output, consume)?
+                fresh = sequence.readback_in(*call, *output, owner)?;
+                &mut fresh
             }
-            _ => unreachable!("Device readback requires an opaque or fixed value"),
+            _ => unreachable!("Device readback requires a completed Device result"),
+        };
+        if nxrt_ir::checked_expected_bytes(dtype, &shape) != Some(bytes.len()) {
+            return Err(SessionError::Internal(format!(
+                "Device readback returned {} bytes for {dtype:?} {shape:?}. Check the compiled output geometry",
+                bytes.len()
+            )));
         }
+        if let Some(buffer) = bytes.take_allocation(owner) {
+            return Ok(ResidentValue {
+                dtype,
+                shape,
+                owner: owner.clone(),
+                buffer: Some(buffer),
+                shared: None,
+            });
+        }
+        // A different allocation domain must own its own realization.
+        let mut destination = ResidentValue::allocate(dtype, shape, owner.clone())?;
+        owner.copy_from_host(bytes, destination.buffer_mut())?;
+        Ok(destination)
     }
 
     fn materialize_on(
@@ -3965,12 +3997,14 @@ impl HeterogeneousExecutor {
     ) -> Result<()> {
         let Transfer { value, to_ep, .. } = transfer;
         let residents = &mut *batch.residents;
-        let source = residents.get(&(value, transfer.from_ep)).ok_or_else(|| {
-            SessionError::Internal(format!(
-                "authoritative value {} on EpId({}) is not resident",
-                value.0, transfer.from_ep.0
-            ))
-        })?;
+        let source = residents
+            .get_mut(&(value, transfer.from_ep))
+            .ok_or_else(|| {
+                SessionError::Internal(format!(
+                    "authoritative value {} on EpId({}) is not resident",
+                    value.0, transfer.from_ep.0
+                ))
+            })?;
         let source = match source {
             RegionValue::Buffer(source) => source,
             RegionValue::Readback(_) | RegionValue::Opaque(_) | RegionValue::FixedOutput { .. } => {
@@ -3982,12 +4016,8 @@ impl HeterogeneousExecutor {
                 }
                 let metadata = graph.value(value);
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let mut destination =
-                    ResidentValue::allocate(metadata.dtype(), shape, owner.clone())?;
-                Self::with_device_readback(source, lane, |bytes| {
-                    owner.copy_from_host(bytes, destination.buffer_mut())?;
-                    Ok(())
-                })?;
+                let destination =
+                    Self::device_readback(source, lane, owner, metadata.dtype(), shape)?;
                 residents.insert((value, to_ep), RegionValue::Buffer(destination));
                 return Ok(());
             }
@@ -4357,8 +4387,11 @@ impl HeterogeneousExecutor {
                     })
                     .collect::<Result<Vec<_>>>()?;
                 let invocation = &call.invocation;
-                let outputs =
-                    invocation.run(inputs, invocation.requires_extents().then_some(run.extents))?;
+                let outputs = invocation.run_in(
+                    inputs,
+                    invocation.requires_extents().then_some(run.extents),
+                    self.readback_owner(),
+                )?;
                 if outputs.len() != part.output_values.len() {
                     return Err(SessionError::Internal(format!(
                         "synchronous Device region {index} returned {} of {} outputs. Check the compiled port list",
@@ -4935,7 +4968,8 @@ impl HeterogeneousExecutor {
             let start = next;
             let (submitted, advanced) = match (&self.partitions[start].runner, append.as_mut()) {
                 (PartitionRunner::Device(_), Some(binding)) => {
-                    let (value, bytes) = binding.run(&self.inputs, inputs)?;
+                    let (value, bytes) =
+                        binding.run(&self.inputs, inputs, self.readback_owner())?;
                     let owner = self.partitions[start].partition.ep;
                     residents.insert((value, owner), RegionValue::Readback(bytes));
                     (1, 0)
@@ -5048,7 +5082,7 @@ impl HeterogeneousExecutor {
                         *self.last_release_counts.entry((value, ep)).or_default() += 1;
                     }
                     match resident {
-                        source @ (RegionValue::Readback(_)
+                        mut source @ (RegionValue::Readback(_)
                         | RegionValue::Opaque(_)
                         | RegionValue::FixedOutput { .. }) => {
                             let metadata = self.graph.value(value);
@@ -5058,11 +5092,17 @@ impl HeterogeneousExecutor {
                                     "Device output #{} requires an unbound extent {s:?}. Supply all output dimensions through prepare_resident_invocation", value.0
                                 ))),
                             }).collect::<Result<Vec<_>>>()?;
-                            let output = Self::with_device_readback(&source, lane, |bytes| {
-                                Ok(Tensor::from_raw(metadata.dtype(), shape, bytes)?)
-                            })?;
+                            let output = Self::device_readback(
+                                &mut source,
+                                lane,
+                                self.readback_owner(),
+                                metadata.dtype(),
+                                shape,
+                            )?;
                             source.release(lane.workspace.as_deref_mut())?;
-                            output
+                            // SAFETY: readback completed into this private, checked
+                            // Host allocation. No plugin or consumer retains it.
+                            unsafe { output.publish()? }
                         }
                         RegionValue::Strings(tensor) => tensor,
                         // SAFETY: all regions completed and dropped their scoped

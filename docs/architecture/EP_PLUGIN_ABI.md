@@ -336,6 +336,17 @@ can serve publication. The Device allocation is then eligible for reuse
 after its final transfer or Device consumer. A graph output without such
 a mirror keeps its Device backing through readback.
 
+Native requests a private allocation from the receiving Host provider for
+each download, including synchronous regions, streams, captured sequences
+and fixed append replay. Once the transfer completes, a unique allocation
+of the expected byte length can move directly into a Host mirror or a
+published tensor in the same allocation domain. A shared allocation or a
+different owner requires a copy. The Host charge follows the payload even
+if the caller retains it after the lane and session have been dropped.
+This removes intermediate Host copies while preserving the Device transfer
+and completion boundary. An unresolved submission keeps its destination
+quarantined along with the other live bindings.
+
 The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.
 The Native governed plugin can report partial proposals on a query-only
@@ -448,8 +459,8 @@ The runtime records the factory's `IsStreamAware` capability during Device
 registration. Ordinary `run` opens a submission lane after input validation
 and before the first region executes. For a synchronous Device plugin
 without a stream, the plan stages external inputs and completed Host
-transfers in compiled port order. Every output must return to private Host
-staging before any downstream consumer or graph result sees it. The same
+transfers in compiled port order. Every output must finish downloading
+into private Host storage before any consumer or graph result sees it. The same
 rule applies to a whole graph and a region between Host producers and
 consumers. Preparation rejects resident Device edges when the factory lacks
 stream support. Failure to open an advertised stream propagates.
