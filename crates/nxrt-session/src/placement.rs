@@ -1005,7 +1005,6 @@ impl PlacementPlanner {
         let declared_cover = if let (Some(context), Some(ep)) = (declared_host, hard.exclusive)
             && effective_budgets[&ep].is_none()
             && self.control.shared_weight_group.is_none()
-            && hard.pins.is_empty()
             && !graph
                 .nodes()
                 .values()
@@ -1027,6 +1026,9 @@ impl PlacementPlanner {
             context
                 .preparation
                 .normalize_validate_source(&mut source, false)?;
+            // hard_constraints already requires every pin to target the
+            // exclusive EP. A complete cover by that EP satisfies them all.
+            hard.validate_source(&source)?;
             let mut candidates = [slot.clone()];
             match crate::hetero::plan_ordered_host_cover(
                 crate::hetero::HostCoverSource::Retained(Arc::new(source)),
@@ -1062,9 +1064,9 @@ impl PlacementPlanner {
         } else {
             let (planned, legalized) =
                 legalize_for_placement(graph, &provider_slots, limits, executor_owns_node)?;
+            hard.validate_source(&planned)?;
             (std::borrow::Cow::Owned(planned), legalized)
         };
-        hard.validate_source(&planned_graph)?;
         let topo_order = planned_graph.topological_order()?;
 
         // Precompute whole-graph structural workload analysis ONCE via shared
@@ -1223,6 +1225,29 @@ impl PlacementPlanner {
                 ));
             }
 
+            if let Some(plan) = &declared_cover {
+                let ep = plan.node_placement[&nid];
+                for out in node.output_values() {
+                    value_producer_ep.insert(out, ep);
+                }
+                decisions.insert(
+                    nid,
+                    NodeDecision {
+                        ep,
+                        pinned: true,
+                        score: 0.0,
+                        compute_cost: None,
+                        regime: RooflineRegime::Unknown,
+                        rationale: pinned_target
+                            .map_or(PlacementRationale::ExclusiveRequirement, |(_, selector)| {
+                                PlacementRationale::PinnedByCaller { selector }
+                            }),
+                        ranked_alternatives: vec![(ep, 0.0, None, RooflineRegime::Unknown)],
+                    },
+                );
+                continue;
+            }
+
             // Enforce hard pin_region.
             if let Some((pin_ep, selector_desc)) = pinned_target {
                 let Some((cand, _)) = eligible.iter().find(|(c, _)| c.ep == pin_ep).copied() else {
@@ -1258,26 +1283,6 @@ impl PlacementPlanner {
                     value_producer_ep.insert(out, pin_ep);
                 }
                 decisions.insert(nid, decision);
-                continue;
-            }
-
-            if let Some(plan) = &declared_cover {
-                let ep = plan.node_placement[&nid];
-                for out in node.output_values() {
-                    value_producer_ep.insert(out, ep);
-                }
-                decisions.insert(
-                    nid,
-                    NodeDecision {
-                        ep,
-                        pinned: true,
-                        score: 0.0,
-                        compute_cost: None,
-                        regime: RooflineRegime::Unknown,
-                        rationale: PlacementRationale::ExclusiveRequirement,
-                        ranked_alternatives: vec![(ep, 0.0, None, RooflineRegime::Unknown)],
-                    },
-                );
                 continue;
             }
 
@@ -1828,7 +1833,14 @@ impl PlacementPlanner {
                 if spilled_nodes.contains_key(&nid) {
                     has_spilled = true;
                     partition_rationale = Some(dec.rationale.clone());
-                } else if partition_rationale.is_none() {
+                } else if partition_rationale.is_none()
+                    || (declared
+                        && matches!(
+                            partition_rationale,
+                            Some(PlacementRationale::ExclusiveRequirement)
+                        )
+                        && matches!(dec.rationale, PlacementRationale::PinnedByCaller { .. }))
+                {
                     partition_rationale = Some(dec.rationale.clone());
                 }
             }
