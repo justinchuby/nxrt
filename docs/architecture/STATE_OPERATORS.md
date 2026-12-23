@@ -125,6 +125,32 @@ storage and materialize the entire present cache. It gives no guarantee of
 bounded device scratch or page reuse. See the [Native CPU examples](../../crates/nxrt-session/src/state/feedback/tests.rs)
 for cancellation, flush, branch isolation and cross-session attention.
 
+### Share scratch between synchronous Host phases
+
+A pending publication can outlive its kernel workspace. For example, a
+solver may let another session run while deciding whether to accept a
+candidate. Attach a clone of the same governed `HostWorkspacePool` to both
+providers via `CpuMemoryResources::with_workspace_pool` inside one trust
+scope. A shared weight group or common budget alone does not share scratch.
+
+```text
+A   reserve → compute → return scratch ───── decide → abort
+                              ↓              ↑
+B                          borrow → compute → publish
+```
+
+The Native CPU provider automatically returns completed `StepScoped`
+workspace to this pool. Reuse preserves its allocation identity and charge.
+One larger loan can cover the next smaller phase if role and alignment
+agree. Independent active reservations need independent backing. A narrow
+budget can require the scheduler to run the two phases serially. Releasing
+a lane pin allows return at the next completion boundary.
+
+Keep outputs and committed feedback independently owned. Do not pool a
+captured address or assume an asynchronous provider has fenced. The
+[real Session matrix](../validation/state-kv/scratch.md) checks these Host
+lifetimes, overlap, funding failure and retry.
+
 ### Grow a Host prefix during a sibling step
 
 Consider a stereo recorder whose next graph has space for five frames.
