@@ -26,6 +26,11 @@ CASES = {
     "state_verify": 2,
     "state_select": 29,
     "state_step": 26,
+    "rnn": 5,
+    "gru": 5,
+    "lstm": 5,
+    "window_drop": 11,
+    "window_pad": 11,
 }
 # State copies, discrete results and Philox uniforms are exact.
 TOLERANCE = {
@@ -34,13 +39,16 @@ TOLERANCE = {
     "readout": 2e-5,
     "next_matrix": 2e-5,
     "trace": 2e-5,
+    "sequence": 2e-5,
+    "next_h": 2e-5,
+    "next_c": 2e-5,
 }
 
 
 def generate(output: Path) -> Path:
     vectors = output / "backend"
     output.mkdir(parents=True, exist_ok=True)
-    for example in ("state_kv", "state_rng", "state_recovery"):
+    for example in ("state_kv", "state_rng", "state_recovery", "state_stream"):
         destination = output / "rng.onnx" if example == "state_rng" else output
         models = [destination]
         if example == "state_rng":
@@ -88,7 +96,7 @@ def datasets(directory, count):
     return paths
 
 
-def check_outputs(dataset, ports, outputs):
+def check_outputs(dataset, ports, outputs, feeds):
     for port, got, want in zip(
         ports, outputs, arrays(dataset, ports, "output"), strict=True
     ):
@@ -98,6 +106,13 @@ def check_outputs(dataset, ports, outputs):
             np.testing.assert_allclose(
                 got, want, rtol=tol, atol=tol, strict=True, err_msg=label
             )
+            if port.name in ("next_h", "next_c"):
+                inactive = feeds["lens"] == 0
+                prior = feeds[port.name.removeprefix("next_")]
+                assert got[:, inactive].tobytes() == prior[:, inactive].tobytes(), label
+            if port.name == "sequence":
+                for lane, length in enumerate(feeds["lens"]):
+                    assert not got[length:, :, lane].any(), label
         else:
             np.testing.assert_array_equal(got, want, strict=True, err_msg=label)
 
@@ -113,7 +128,9 @@ def replay(runner: Path, directory: Path, count: int):
         # Each invocation starts empty so missing outputs cannot pass via stale files.
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
-            for i, value in enumerate(arrays(dataset, graph.input, "input")):
+            names = (p.name for p in graph.input)
+            feeds = dict(zip(names, arrays(dataset, graph.input, "input"), strict=True))
+            for i, value in enumerate(feeds.values()):
                 write_tensor(work / f"input_{i}.nxrt", value)
             if explicit and index == 0:
                 refusal = subprocess.run(
@@ -136,7 +153,7 @@ def replay(runner: Path, directory: Path, count: int):
             outputs = (
                 read_tensor(work / f"output_{i}.nxrt") for i in range(len(graph.output))
             )
-            check_outputs(dataset, graph.output, outputs)
+            check_outputs(dataset, graph.output, outputs, feeds)
     print(f"{directory.name} passed {count} serialized datasets")
 
 
