@@ -637,6 +637,68 @@ fn window_replays_chunk_partitions_and_flush_is_distinct_from_empty_push() {
         assert_eq!(flush[4].to_vec_i64(), [9]);
         assert_eq!(flush[5].to_vec_i64(), [9]);
         assert_eq!(flush[6].as_bytes(), [1]);
+        // Every subset of the eight inter-sample boundaries, including
+        // one-sample chunks. The final chunk carries EOS in this arm.
+        for cuts in 0..(1 << (audio.len() - 1)) {
+            let mut start = 0;
+            let mut current: Option<Vec<Tensor>> = None;
+            let mut frames = Vec::new();
+            let mut origins = Vec::new();
+            for end in 1..=audio.len() {
+                let last = end == audio.len();
+                if !last && cuts & (1 << (end - 1)) == 0 {
+                    continue;
+                }
+                let prior = current.as_deref().map_or(seed.as_slice(), |out| &out[3..]);
+                let out = run(&mut session, &audio[start..end], last, prior);
+                assert_eq!(out[2].as_bytes(), [1]);
+                frames.extend(out[0].to_vec_f32());
+                origins.extend(out[1].to_vec_i64());
+                let origin = if last {
+                    end
+                } else {
+                    end.saturating_sub(2) / 2 * 2
+                };
+                assert_eq!(out[4].to_vec_i64(), [end as i64]);
+                assert_eq!(out[5].to_vec_i64(), [origin as i64]);
+                let mut overlap = [0.; 3];
+                overlap[..end - origin].copy_from_slice(&audio[origin..end]);
+                assert_eq!(out[3].to_vec_f32(), overlap);
+                current = Some(out);
+                start = end;
+            }
+            assert_eq!(frames, expected, "cuts {cuts:b}");
+            assert_eq!(
+                origins,
+                (0..expected.len() as i64 / 4)
+                    .map(|i| 2 * i)
+                    .collect::<Vec<_>>()
+            );
+        }
+        // Even an aligned origin cannot advance until a previous frame
+        // was complete. A failed restore must not consume the new chunk.
+        for (cursor, origin) in [
+            (2, 2),
+            (3, 2),
+            (4, 1),
+            (5, 0),
+            (0, -1),
+            (i64::MAX, i64::MAX - 3),
+        ] {
+            let bad = [
+                float(&[3], &[7., 8., 9.]),
+                int(&[], &[cursor]),
+                int(&[], &[origin]),
+                boolean(false),
+            ];
+            let out = run(&mut session, &[10.], true, &bad);
+            assert_eq!(out[2].as_bytes(), [0], "cursor {cursor}, origin {origin}");
+            assert!(out[0].to_vec_f32().is_empty());
+            assert!(out[1].to_vec_i64().is_empty());
+            for (old, new) in bad.iter().zip(&out[3..]) {
+                assert_eq!(old.as_bytes(), new.as_bytes());
+            }
+        }
         let repeated = run(&mut session, &[], true, &flush[3..]);
         let closed = run(&mut session, &[10.], false, &flush[3..]);
         assert!(repeated[0].to_vec_f32().is_empty());

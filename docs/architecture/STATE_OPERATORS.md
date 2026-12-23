@@ -147,6 +147,23 @@ uses two batches, multiple query heads and different K/V widths. The page
 adapter only claims closed regions with direct row inputs. An enclosing
 model must execute its projections.
 
+## Stream checkpoints
+
+A streaming window starts at sample zero. The four feedback values are
+overlap storage, cursor (number of samples received), next frame origin and
+the end flag. With width W and hop H ≤ W, a live checkpoint has an origin
+on the hop grid and retains exactly cursor − origin samples in [0,W).
+After the first frame, at least W − H must remain. Otherwise the previous
+frame would have ended beyond the cursor. For example, with W=4 and H=2,
+a cursor and origin both equal to two would silently skip the first frame.
+
+`window_push` reports a rejected checkpoint through `accepted=false`, returns
+all four original inputs unchanged and emits no frames. A zero-length chunk
+can flush with the end flag. Drop emits only complete windows. ZeroPad emits
+at most one additional partial frame. After flushing, origin equals cursor,
+including off-grid counts. Empty repeated flushes succeed with no output.
+A new stream starts with a fresh checkpoint.
+
 ## Stochastic workloads
 
 A diffusion denoiser can stage a new latent and a new RNG tensor together.
