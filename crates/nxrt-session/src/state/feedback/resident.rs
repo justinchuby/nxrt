@@ -24,7 +24,7 @@ struct Layout {
     inputs: Vec<Option<usize>>,
     outputs: Vec<Option<usize>>,
     // Compiled input and shape in schema order, for explicit transfers.
-    slots: Vec<(usize, Vec<usize>)>,
+    slots: Vec<(super::PortPair, Vec<usize>)>,
 }
 
 /// Completed immutable residents. Compatible forks share this whole bundle.
@@ -107,7 +107,7 @@ impl PluginExecutionProvider {
                 )));
             }
             by_input[pair.input] = Some(slot);
-            slots.push((pair.input, shape(source)?));
+            slots.push((pair, shape(source)?));
         }
         let plan = self.prepare_resident_invocation(
             session,
@@ -159,10 +159,10 @@ impl ResidentFeedbackSession {
             }
         }
         let mut values = Vec::with_capacity(source.values.len());
-        for ((input, _), tensor) in self.layout.slots.iter().zip(&source.values) {
+        for ((pair, _), tensor) in self.layout.slots.iter().zip(&source.values) {
             values.push(
                 self.plan
-                    .upload_input(*input, tensor.try_as_host_bytes()?, None)?,
+                    .upload_input(pair.input, tensor.try_as_host_bytes()?, None)?,
             );
         }
         Ok(ResidentState {
@@ -180,11 +180,9 @@ impl ResidentFeedbackSession {
 
     fn inputs<'a>(
         &self,
-        ticket: &'a WriteTicket<ResidentState>,
+        base: &'a ResidentState,
         feeds: &[&'a PluginDeviceTensor],
     ) -> Result<smallvec::SmallVec<[&'a PluginDeviceTensor; 8]>> {
-        ticket.ensure_active()?;
-        let base = ticket.base().get();
         self.check(base)?;
         let expected = self.layout.inputs.len() - base.values.len();
         if feeds.len() != expected {
@@ -205,6 +203,43 @@ impl ResidentFeedbackSession {
             .collect())
     }
 
+    /// Bind two alternating banks for a static, ordered call with no scratch.
+    /// The initial bundle becomes a destination only after every reader is
+    /// gone. Ordinary outputs use the same storage in both directions.
+    /// Once bound, the cycle owns all supplied output allocations.
+    pub fn prepare_cycle(
+        &self,
+        seed: &ResidentState,
+        feeds: &[&PluginDeviceTensor],
+        outputs: &mut Vec<PluginDeviceAllocation>,
+        try_capture: bool,
+    ) -> Result<ResidentFeedbackCycle> {
+        let inputs = self.inputs(seed, feeds)?;
+        if !self.plan.supports_ordered_dispatch_on(&self.layout.stream) {
+            return Err(rejected("fixed feedback requires a certified ordered static Device call without scratch. Use enqueue with separate output loans".into()));
+        }
+        let dispatch = self.plan.prepare_bound_dispatch(
+            &self.layout.stream,
+            &inputs,
+            outputs,
+            &mut Vec::new(),
+            None,
+        )?;
+        let pairs: Vec<_> = self
+            .layout
+            .slots
+            .iter()
+            .map(|(p, _)| (p.input, p.output))
+            .collect();
+        Ok(ResidentFeedbackCycle {
+            layout: self.layout.clone(),
+            cycle: self
+                .layout
+                .stream
+                .prepare_fixed_feedback(dispatch, &pairs, try_capture)?,
+        })
+    }
+
     /// Run and fence a real first step with a scratch budget. Publish or
     /// discard it like any other step. The returned scratch describes only
     /// this invocation. A later request exceeding its loans fails closed.
@@ -215,9 +250,10 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch_byte_limit: usize,
     ) -> Result<ReadyResidentStep> {
+        ticket.ensure_active()?;
         let mut bound = self.plan.prepare_bound_warmup(
             &self.layout.stream,
-            &self.inputs(&ticket, feeds)?,
+            &self.inputs(ticket.base().get(), feeds)?,
             outputs,
             scratch_byte_limit,
             None,
@@ -236,9 +272,10 @@ impl ResidentFeedbackSession {
         outputs: &mut Vec<PluginDeviceAllocation>,
         scratch: &mut Vec<PluginDeviceAllocation>,
     ) -> Result<PendingResidentStep> {
+        ticket.ensure_active()?;
         let mut bound = self.plan.prepare_bound_dispatch(
             &self.layout.stream,
-            &self.inputs(&ticket, feeds)?,
+            &self.inputs(ticket.base().get(), feeds)?,
             outputs,
             scratch,
             None,
@@ -248,6 +285,46 @@ impl ResidentFeedbackSession {
         Ok(PendingResidentStep {
             submitted: Some((ticket, dispatch)),
         })
+    }
+}
+
+/// Fixed bindings for a single stream. Direction follows the ticket's base,
+/// so discarding a completed step never advances the cycle. A fork or an
+/// outstanding reader can prevent reuse. Keep the ordinary plan for overflow.
+pub struct ResidentFeedbackCycle {
+    layout: Rc<Layout>,
+    cycle: nxrt_ep_api::abi::FixedDeviceFeedback,
+}
+
+impl ResidentFeedbackCycle {
+    /// Each direction may independently accept or decline graph capture.
+    pub fn captured_count(&self) -> usize {
+        self.cycle.captured_count()
+    }
+
+    /// Release the executable(s) and disable future recording. Current
+    /// snapshots and the fixed addresses stay live for ordinary dispatch.
+    pub fn retire_captures(&mut self) -> Result<usize> {
+        Ok(self.cycle.retire_captures()?)
+    }
+
+    /// Refill an ordinary compiled input by graph index. First release
+    /// the uploaded tensor and all other readers. Feedback is never writable here.
+    pub fn refill_input(&mut self, input: usize, bytes: &[u8]) -> Result<()> {
+        Ok(self.cycle.refill_input(input, bytes)?)
+    }
+
+    /// Run and fence synchronously, leaving publication to the caller.
+    pub fn run(&mut self, ticket: WriteTicket<ResidentState>) -> Result<ReadyResidentStep> {
+        ticket.ensure_active()?;
+        let base = ticket.base().get();
+        if !Rc::ptr_eq(&self.layout, &base.layout) {
+            return Err(rejected(
+                "foreign resident state. Prepare a cycle on its originating plan".into(),
+            ));
+        }
+        let completed = self.cycle.run(&base.values)?;
+        ReadyResidentStep::new(ticket, completed)
     }
 }
 

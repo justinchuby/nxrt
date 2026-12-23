@@ -256,6 +256,15 @@ before dispatch and translates graph port names to the writer's local names.
 Bound positions return `None`, including repeated outputs. Unbound positions
 keep graph order and transfer statistics keep caller binding order.
 
+For a fixed KV append, call `InferenceSession::host_alias_writer` with the
+original input, output and position names. A mixed plan uses the binding
+route to find the writer. A region compiled from a source offer retains the
+original names in its plugin artifact even when its executor uses local names.
+Pass the original names to `plugin_supports_host_alias` and require a positive
+answer for the exact axis and row count. A static two-row approval grants
+nothing for a one-row step. Keep independent buffers if the position input
+comes through another region or the compiled writer cannot be identified.
+
 Only the port map survives the invocation. The caller owns the address and
 must establish alias legality on the actual compiled path. A failed execution
 can leave writes in the supplied storage. For atomic replacement, bind a
@@ -355,13 +364,17 @@ the copy path. Caller inputs and initializers retain their original owners.
   sequence with one fence. Only successful captures count toward
   `captured_device_sequence_count`. A failed submission, recording or replay
   fails that run and disables the sequence in that lane.
-  The `session.fixed_device_sequence_prepare` span includes the first run and
-  records `captured`. Subsequent calls use `session.device_sequence_replay`
+  The `session.fixed_device_sequence_prepare` span includes the warm-and-record
+  attempt and records `recapture` and `captured`. Subsequent calls use
+  `session.device_sequence_replay`
   or `session.fixed_device_sequence_run` according to the retained execution
   mode. Each trace records the number of submitted regions in `calls`.
   `retire_fixed_sequence_capture` takes the sequence's first region index
   from the mixed plan. It releases that executable only; its bindings stay
   available for ordinary certified dispatch and other captures keep replaying.
+  `request_fixed_sequence_recapture` schedules one warm-and-record attempt
+  when the prepared sequence next runs. It does not recreate its bindings or
+  retry a recording decline automatically.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.

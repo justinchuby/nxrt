@@ -238,7 +238,7 @@ impl NativeDecodeSession {
         }
         self.state_bindings.get(name).is_some_and(|b| {
             b.single_slot_alias
-                || b.multi_slot_alias_producer.is_some()
+                || b.multi_slot_alias.is_some()
                 || (matches!(b.update, nxrt_metadata::StateUpdate::Append)
                     && b.sequence_axis == Some(2))
         })
@@ -255,7 +255,7 @@ impl NativeDecodeSession {
             .filter(|name| {
                 self.state_bindings
                     .get(name)
-                    .is_none_or(|b| !(b.single_slot_alias || b.multi_slot_alias_producer.is_some()))
+                    .is_none_or(|b| !(b.single_slot_alias || b.multi_slot_alias.is_some()))
             })
             .chain(self.compressed_state.state_past_names())
             .cloned()

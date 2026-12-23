@@ -374,7 +374,10 @@ fn resident_bindings_check_authority_before_consuming_loans() {
 
 // Graph inputs, outputs and slot bindings deliberately use different orders.
 // Compare the same recurrence on the delayed C fixture and optional CUDA EP.
-fn paired_feedback(plugin: StrictDevicePluginSpec) {
+fn paired_plan(
+    plugin: StrictDevicePluginSpec,
+    feed: bool,
+) -> (ResidentFeedbackSession, StateHandle<ResidentState>) {
     let provider = Arc::new(
         PluginExecutionProvider::new(
             plugin,
@@ -395,12 +398,14 @@ fn paired_feedback(plugin: StrictDevicePluginSpec) {
     let spec = TensorStateSpec::new(
         &group,
         ["x", "v"]
+            .into_iter()
+            .take(if feed { 1 } else { 2 })
             .map(|name| TensorSlot {
                 name: name.into(),
                 dtype: DataType::Float32,
                 shape: vec![StateExtent::Fixed(1)],
             })
-            .into(),
+            .collect(),
     )
     .unwrap();
     let session = InferenceSession::builder()
@@ -425,16 +430,19 @@ fn paired_feedback(plugin: StrictDevicePluginSpec) {
                     input: "x",
                     output: "x1",
                 },
-            ],
+            ][usize::from(feed)..],
         )
         .unwrap();
-    let seed = spec
-        .initial(vec![
-            ("v", Tensor::from_f32(&[1], &[2.]).unwrap()),
-            ("x", Tensor::from_f32(&[1], &[1.]).unwrap()),
-        ])
-        .unwrap();
-    let head = StateHandle::new(plan.upload(&seed).unwrap());
+    let mut seed = vec![("x", Tensor::from_f32(&[1], &[1.]).unwrap())];
+    if !feed {
+        seed.insert(0, ("v", Tensor::from_f32(&[1], &[2.]).unwrap()));
+    }
+    let head = StateHandle::new(plan.upload(&spec.initial(seed).unwrap()).unwrap());
+    (plan, head)
+}
+
+fn paired_feedback(plugin: StrictDevicePluginSpec) {
+    let (plan, head) = paired_plan(plugin, false);
     let mut x = 1.;
     let mut v = 2.;
     let mut warm = plan
@@ -476,14 +484,16 @@ fn paired_feedback(plugin: StrictDevicePluginSpec) {
     assert_eq!(host.get("v").unwrap().to_vec_f32(), [v]);
 }
 
-#[test]
-fn paired_history_uses_one_ticket_across_reversed_ports() {
-    let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("pair");
+fn pair_fixture(label: &str, name: &str) -> (impl Drop, StrictDevicePluginSpec) {
+    let (dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        label,
+        "plugin_fixed_feedback.c",
+    );
     // SAFETY: local C callback implements this exact two-scalar Device profile.
     let plugin = unsafe {
         StrictDevicePluginSpec::new(
             path,
-            Some("feedback-pair".into()),
+            Some(name.into()),
             "fixture",
             DeviceType::Custom(42),
             Default::default(),
@@ -492,15 +502,19 @@ fn paired_history_uses_one_ticket_across_reversed_ports() {
         )
     }
     .unwrap();
-    paired_feedback(plugin);
+    (dir, plugin)
 }
 
 #[test]
-#[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
-fn cuda_paired_history_reuses_fenced_outputs() {
+fn paired_history_uses_one_ticket_across_reversed_ports() {
+    let (_dir, plugin) = pair_fixture("pair", "feedback-pair");
+    paired_feedback(plugin);
+}
+
+fn cuda_plugin() -> StrictDevicePluginSpec {
     let path = std::env::var_os("NXRT_CUDA_PLUGIN_PATH").expect("set NXRT_CUDA_PLUGIN_PATH");
     // SAFETY: the hardware runner supplies the matching first-party CUDA image.
-    let plugin = unsafe {
+    unsafe {
         StrictDevicePluginSpec::new(
             std::fs::canonicalize(path).unwrap(),
             None,
@@ -511,6 +525,236 @@ fn cuda_paired_history_reuses_fenced_outputs() {
             PluginDeviceGeometry::Static,
         )
     }
-    .unwrap();
-    paired_feedback(plugin);
+    .unwrap()
+}
+
+#[test]
+#[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH"]
+fn cuda_paired_history_reuses_fenced_outputs() {
+    paired_feedback(cuda_plugin());
+}
+
+fn cycle_history(plugin: StrictDevicePluginSpec, capture: bool, expected: usize) {
+    let (plan, head) = paired_plan(plugin, false);
+    let seed = head.pin().unwrap();
+    let fork = seed.fork();
+    let mut cycle = plan
+        .prepare_cycle(seed.get(), &[], &mut loans(&plan), capture)
+        .unwrap();
+    // A prepared reader also holds the original destination, even after
+    // the fork drops and no version pin is left.
+    let reader = plan
+        .plan
+        .prepare_bound_dispatch(
+            plan.stream(),
+            &[seed.get().get("x").unwrap(), seed.get().get("v").unwrap()],
+            &mut loans(&plan),
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
+    drop(seed);
+    let ticket = reserve(&head);
+    let cancel = ticket.cancellation();
+    let first = cycle.run(ticket).unwrap();
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    assert!(
+        cycle
+            .run(reserve(&head))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("still pinned")
+    );
+    assert!(matches!(
+        first.publish(),
+        Err(SessionError::StateConflict(StateConflict::Cancelled))
+    ));
+    // Retry A -> B. Direction must not have advanced on the aborted call.
+    cycle.run(reserve(&head)).unwrap().publish().unwrap();
+    assert_eq!(head.version().unwrap().epoch(), 1);
+    assert!(cycle.run(reserve(&head)).is_err());
+    drop(fork);
+    assert!(
+        cycle
+            .run(reserve(&head))
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("still pinned")
+    );
+    drop(reader);
+    let (mut x, mut v) = (4., 3.);
+    for _ in 1..8 {
+        cycle.run(reserve(&head)).unwrap().publish().unwrap();
+        v += x;
+        x += v;
+    }
+    assert_eq!(cycle.captured_count(), expected);
+    let pin = head.pin().unwrap();
+    assert_eq!(pin.version().epoch(), 8);
+    drop((cycle, head, plan));
+    let host = pin
+        .get()
+        .download(&HostTensorAllocator::standalone())
+        .unwrap();
+    assert_eq!(host.get("x").unwrap().to_vec_f32(), [x]);
+    assert_eq!(host.get("v").unwrap().to_vec_f32(), [v]);
+}
+
+#[test]
+fn cycle_rejects_uncertified_calls_incomplete_mappings_and_unrelated_banks() {
+    let (_dir, plan, head) = fixture("uncertified");
+    let mut outputs = loans(&plan);
+    let input = plan.upload_input(0, &7_i64.to_ne_bytes()).unwrap();
+    let error = plan
+        .prepare_cycle(head.pin().unwrap().get(), &[&input], &mut outputs, true)
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("certified ordered"));
+    assert_eq!(outputs.len(), 2);
+    check(&head.pin().unwrap(), 7.);
+
+    let (_dir, plugin) = pair_fixture("pair-admission", "feedback-feed");
+    let (plan, head) = paired_plan(plugin, false);
+    let seed = head.pin().unwrap();
+    for pairs in [
+        &[][..],
+        &[(0, 1), (0, 0)],
+        &[(0, 1), (1, 1)],
+        &[(2, 0)],
+        &[(0, 2)],
+    ] {
+        let dispatch = plan
+            .plan
+            .prepare_bound_dispatch(
+                plan.stream(),
+                &[seed.get().get("x").unwrap(), seed.get().get("v").unwrap()],
+                &mut loans(&plan),
+                &mut Vec::new(),
+                None,
+            )
+            .unwrap();
+        assert!(
+            plan.stream()
+                .prepare_fixed_feedback(dispatch, pairs, true)
+                .is_err()
+        );
+    }
+    let mut cycle = plan
+        .prepare_cycle(seed.get(), &[], &mut loans(&plan), true)
+        .unwrap();
+    // A normal dispatch on this same plan and version lineage uses fresh
+    // storage. A capture must never silently reuse either stale bank.
+    plan.enqueue(reserve(&head), &[], &mut loans(&plan), &mut Vec::new())
+        .unwrap()
+        .finish()
+        .unwrap()
+        .publish()
+        .unwrap();
+    let error = cycle.run(reserve(&head)).err().unwrap();
+    assert!(error.to_string().contains("complete input bank"));
+    assert_eq!(cycle.captured_count(), 0);
+    assert_eq!(head.version().unwrap().epoch(), 1);
+}
+
+#[test]
+fn captured_banks_follow_actual_base_and_wait_for_readers() {
+    let (_dir, plugin) = pair_fixture("capture", "feedback-pair");
+    cycle_history(plugin, true, 2);
+}
+
+#[test]
+fn retirement_preserves_snapshots_and_does_not_recapture() {
+    for steps in 1..=2 {
+        let (_dir, plugin) = pair_fixture("retire", "feedback-pair");
+        let (plan, head) = paired_plan(plugin, false);
+        let mut cycle = plan
+            .prepare_cycle(head.pin().unwrap().get(), &[], &mut loans(&plan), true)
+            .unwrap();
+        for _ in 0..steps {
+            cycle.run(reserve(&head)).unwrap().publish().unwrap();
+        }
+        let pin = head.pin().unwrap();
+        assert_eq!(cycle.retire_captures().unwrap(), steps);
+        assert_eq!(cycle.retire_captures().unwrap(), 0);
+        cycle.run(reserve(&head)).unwrap().publish().unwrap();
+        assert_eq!(cycle.captured_count(), 0);
+        let host = HostTensorAllocator::standalone();
+        for (state, expected) in [
+            (pin, if steps == 1 { 4. } else { 11. }),
+            (head.pin().unwrap(), if steps == 1 { 11. } else { 29. }),
+        ] {
+            let snapshot = state.get().download(&host).unwrap();
+            assert_eq!(snapshot.get("x").unwrap().to_vec_f32(), [expected]);
+        }
+    }
+}
+
+#[test]
+fn declined_and_disabled_capture_keep_fixed_feedback() {
+    for (label, mode, capture) in [
+        ("decline", "feedback-decline", true),
+        ("disabled", "feedback-pair", false),
+    ] {
+        let (_dir, plugin) = pair_fixture(label, mode);
+        cycle_history(plugin, capture, 0);
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA hardware and a matching trusted NXRT_CUDA_PLUGIN_PATH with graph capture"]
+fn cuda_fixed_feedback_captures_both_directions() {
+    cycle_history(cuda_plugin(), true, 2);
+}
+
+#[test]
+fn fixed_feedback_refill_and_submission_failure_preserve_the_head() {
+    for (label, control) in [("replay-error", -1f32), ("replay-flush", -2f32)] {
+        let (_dir, plugin) = pair_fixture(label, "feedback-feed");
+        let (plan, head) = paired_plan(plugin, true);
+        let feed = plan.upload_input(1, &2f32.to_ne_bytes()).unwrap();
+        let mut cycle = plan
+            .prepare_cycle(head.pin().unwrap().get(), &[&feed], &mut loans(&plan), true)
+            .unwrap();
+        assert!(cycle.refill_input(0, &5f32.to_ne_bytes()).is_err());
+        assert!(cycle.refill_input(1, &5f32.to_ne_bytes()).is_err());
+        drop(feed);
+        let first = cycle.run(reserve(&head)).unwrap().publish().unwrap();
+        assert_eq!(
+            plan.stream().readback(&first.outputs[0]).unwrap(),
+            3f32.to_ne_bytes()
+        );
+        // The ordinary output is common to both directions.
+        assert!(cycle.run(reserve(&head)).is_err());
+        drop(first);
+        cycle.refill_input(1, &5f32.to_ne_bytes()).unwrap();
+        let second = cycle.run(reserve(&head)).unwrap().publish().unwrap();
+        assert_eq!(
+            plan.stream().readback(&second.outputs[0]).unwrap(),
+            9f32.to_ne_bytes()
+        );
+        drop(second);
+        assert_eq!(cycle.captured_count(), 2);
+        let previous = head.version().unwrap();
+        cycle.refill_input(1, &control.to_ne_bytes()).unwrap();
+        let error = cycle.run(reserve(&head)).err().unwrap().to_string();
+        assert!(error.contains("fixture replay error"), "{error}");
+        assert_eq!(
+            error.contains("fixture replay fence failed"),
+            control == -2.,
+            "{error}"
+        );
+        assert_eq!(head.version().unwrap(), previous);
+        assert!(cycle.run(reserve(&head)).is_err());
+        if control == -2. {
+            assert!(plan.stream().allocate(4).is_err());
+        } else {
+            let pin = head.pin().unwrap();
+            assert_eq!(
+                plan.stream().readback(pin.get().get("x").unwrap()).unwrap(),
+                13f32.to_ne_bytes()
+            );
+        }
+    }
 }

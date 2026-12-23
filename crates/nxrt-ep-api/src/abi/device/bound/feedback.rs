@@ -1,0 +1,227 @@
+//! Two fixed calls over the same set of allocations. Swap only paired ports.
+//! Keep both sequences private: neither may run without the output loan check.
+use super::*;
+
+/// A single ordered, static, scratch-free invocation and its inverse binding.
+/// Each direction records independently on first use if capture was requested.
+/// A returned tensor pins its backing, including through prepared readers.
+pub struct FixedDeviceFeedback {
+    directions: [FixedDeviceSequence; 2],
+    record: [bool; 2],
+    inputs: Vec<usize>,
+}
+
+fn partition(call: &BoundCall) -> &Partition {
+    let Some(DeviceContract::Static(partition)) = &call.state.shared.device_contract else {
+        unreachable!("fixed admission requires a static contract")
+    };
+    partition
+}
+
+fn input(call: &BoundCall, index: usize) -> &Rc<DeviceBuffer> {
+    let value = call.context.device_inputs()[index]
+        .as_ref()
+        .expect("resident input");
+    let HostOrtValueStorage::Resident(buffer) = &value.storage else {
+        unreachable!("fixed resident input")
+    };
+    buffer
+}
+
+fn output(call: &BoundCall, index: usize) -> &Rc<DeviceBuffer> {
+    let value = call
+        .context
+        .bound_device_output(index)
+        .expect("bound output");
+    let HostOrtValueStorage::BoundDeviceOutput(buffer) = &value.storage else {
+        unreachable!("fixed bound output")
+    };
+    buffer
+}
+
+impl PluginDeviceStream {
+    /// Consume a prebound call. Each (input, output) pair must have the
+    /// same compiled type and shape. Unpaired inputs are common feeds and
+    /// unpaired outputs share one destination across directions. Preparation
+    /// never writes the initial inputs. No extra Device storage is allocated
+    /// by the host for the reverse call.
+    pub fn prepare_fixed_feedback(
+        &self,
+        dispatch: PreparedDeviceDispatch,
+        pairs: &[(usize, usize)],
+        try_capture: bool,
+    ) -> Result<FixedDeviceFeedback> {
+        let (calls, _reservation) =
+            self.admit_dispatches(&mut [dispatch], SequenceAdmission::Fixed)?;
+        let forward = &calls[0];
+        let shared = &forward.state.shared;
+        let partition = partition(forward);
+        if pairs.is_empty() {
+            return Err(kernel_error(
+                "fixed Device feedback needs at least one (input, output) pair; use a fixed sequence for stateless calls",
+            ));
+        }
+        let mut reads: Vec<_> = (0..partition.inputs.len())
+            .map(|i| input(forward, i))
+            .collect();
+        let mut writes: Vec<_> = (0..partition.outputs.len())
+            .map(|i| output(forward, i))
+            .collect();
+        let mut used_inputs = HashSet::new();
+        let mut used_outputs = HashSet::new();
+        for &(i, o) in pairs {
+            let invalid = || {
+                kernel_error(format!(
+                    "invalid fixed Device feedback input {i} and output {o}; bind distinct existing ports of identical type and shape"
+                ))
+            };
+            let a = partition.inputs.get(i).ok_or_else(invalid)?;
+            let b = partition.outputs.get(o).ok_or_else(invalid)?;
+            if !used_inputs.insert(i)
+                || !used_outputs.insert(o)
+                || a.dtype != b.dtype
+                || a.shape != b.shape
+            {
+                return Err(invalid());
+            }
+            std::mem::swap(&mut reads[i], &mut writes[o]);
+        }
+        // Binding already checked runtime, geometry and distinct live tokens.
+        // This permutation preserves the complete live set in each call.
+        let inputs = partition
+            .inputs
+            .iter()
+            .zip(reads)
+            .map(|(spec, buffer)| {
+                spec.value(HostOrtValueStorage::Resident(buffer.clone()))
+                    .map(Some)
+            })
+            .collect::<Result<_>>()?;
+        let outputs = partition
+            .outputs
+            .iter()
+            .zip(writes)
+            .map(|(spec, buffer)| {
+                spec.value(HostOrtValueStorage::BoundDeviceOutput(buffer.clone()))
+            })
+            .collect::<Result<_>>()?;
+        let live = forward
+            .context
+            .device_scratch
+            .as_ref()
+            .expect("bound scratch")
+            .borrow()
+            .live
+            .clone();
+        let reverse = bind_call(
+            State::create(shared)?,
+            self,
+            inputs,
+            outputs,
+            live,
+            DispatchWorkspace::Loans(&mut Vec::new()),
+            vec![],
+        );
+        Ok(FixedDeviceFeedback {
+            directions: [
+                self.fixed_sequence(calls),
+                self.fixed_sequence(vec![reverse]),
+            ],
+            inputs: pairs.iter().map(|&(i, _)| i).collect(),
+            record: [try_capture; 2],
+        })
+    }
+}
+
+impl FixedDeviceFeedback {
+    /// Number of directions with a live backend executable.
+    pub fn captured_count(&self) -> usize {
+        self.directions.iter().filter(|d| d.is_captured()).count()
+    }
+
+    /// Release recorded executables while preserving both bindings. Disable
+    /// future capture attempts, including for a direction that has not run.
+    pub fn retire_captures(&mut self) -> Result<usize> {
+        let mut retired = 0;
+        for direction in &mut self.directions {
+            retired += usize::from(direction.retire_capture()?);
+        }
+        self.record = [false; 2];
+        Ok(retired)
+    }
+
+    /// Update one ordinary feed after dropping its original owner and other
+    /// readers. The same input address is stable across both executables.
+    pub fn refill_input(&mut self, index: usize, bytes: &[u8]) -> Result<()> {
+        if self.inputs.contains(&index) {
+            return Err(kernel_error(format!(
+                "fixed Device input {index} is feedback; refill only unpaired inputs or prepare another cycle for new history"
+            )));
+        }
+        let [first, other] = &mut self.directions;
+        first.refill(
+            0,
+            index,
+            bytes,
+            other.calls.as_deref().ok_or_else(invalidated)?,
+        )
+    }
+
+    /// Select the direction by the complete ordered input bank, never by
+    /// call count. The caller may abort after completion and retry the same
+    /// base. Previous outputs and all readers of the destination must have
+    /// retired. The returned tensors are ordered by compiled output port.
+    pub fn run(&mut self, base: &[PluginDeviceTensor]) -> Result<CompletedDeviceDispatch> {
+        let mut selected = None;
+        for (index, direction) in self.directions.iter().enumerate() {
+            let calls = direction.calls.as_ref().ok_or_else(invalidated)?;
+            if base.len() == self.inputs.len() && self.inputs.iter().zip(base).all(|(&i, tensor)| {
+                matches!(&tensor.0.storage, HostOrtValueStorage::Resident(buffer) if Rc::ptr_eq(input(&calls[0], i), buffer))
+            }) {
+                selected = Some(index);
+            }
+        }
+        let index = selected.ok_or_else(|| kernel_error(
+            "fixed Device feedback requires one complete input bank in pair order; prepare another cycle for a different history"
+        ))?;
+        let direction = &mut self.directions[index];
+        let call = &direction.calls.as_ref().expect("live calls")[0];
+        // Exactly one Rc per call: a paired destination is read by the
+        // opposite direction, ordinary destinations are shared writes.
+        // Nothing can acquire a new loan during this exclusive thread-local
+        // call. Never release those two internal owners to the caller.
+        for i in 0..partition(call).outputs.len() {
+            if Rc::strong_count(output(call, i)) != 2 {
+                return Err(kernel_error(format!(
+                    "fixed Device feedback output {i} is still pinned; release snapshots, outputs and readers or use separate dispatch storage"
+                )));
+            }
+        }
+        if self.record[index] {
+            direction.run_with_capture_attempt()?;
+            self.record[index] = false;
+        } else {
+            direction.run()?;
+        }
+        let call = &direction.calls.as_ref().expect("completed calls")[0];
+        let outputs = partition(call)
+            .outputs
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| {
+                spec.value(HostOrtValueStorage::Resident(output(call, i).clone()))
+                    .map(PluginDeviceTensor)
+            })
+            .collect::<Result<_>>()?;
+        Ok(CompletedDeviceDispatch {
+            outputs,
+            scratch: vec![],
+        })
+    }
+}
+
+fn invalidated() -> EpError {
+    kernel_error(
+        "fixed Device feedback lost a direction after submission failure; prepare a new cycle from the committed state on a healthy runtime",
+    )
+}

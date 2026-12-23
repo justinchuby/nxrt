@@ -8024,6 +8024,7 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
         .map(|region| region.cache_stats().misses)
         .collect::<Vec<_>>();
     let mut state = Tensor::from_f32(&[4], &[3.; 4]).unwrap();
+    assert!(regions.host_alias_writer("x", "t1", "x").is_none());
     let binding = crate::ExternalTensorBinding::alias_host("x", "t1", &mut state);
     // SAFETY: exclusive synchronous Host state. The requested writer is
     // distinct from the reader and must be rejected during admission.
