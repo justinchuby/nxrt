@@ -25,7 +25,6 @@ def _declare(name, spec):
             deps += select({":" + platform: [_label(d) for d in edges[platform]], "//conditions:default": []})
     scripts = {
         "nxrt-ir": [":onnx-proto"],
-        "nxrt-cpuinfo": [":cpuinfo-build"],
         "nxrt-server": [":server-assets"],
         "nxrt-ep-mlx": [":mlx-build"],
         "nxrt-mlx-sys": [":mlx-sys-build"],

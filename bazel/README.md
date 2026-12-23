@@ -1,12 +1,11 @@
 # Bazel for nxrt
 
 Install [Bazelisk](https://github.com/bazelbuild/bazelisk), the pinned Rust
-toolchain, a host C/C++ toolchain, CMake and libclang. Run from the repository
+toolchain and a host C/C++ toolchain. Run from the repository
 root. Bazelisk reads `.bazelversion` and rules_rust reads `rust-toolchain.toml`.
 The first build needs network access for toolchains and dependencies.
 
 ```sh
-git submodule update --init --recursive
 bazelisk build //:nxrt //:nxrt-server-bin //:nxrt-router
 bazelisk run //:nxrt -- --help
 bazelisk test //:nxrt-cli-prompt //:nxrt-engine-speculative
@@ -45,7 +44,7 @@ Metal build scripts. Check the linked plugin with
 should be 14.0 even when the build uses a newer SDK.
 
 Bazel tracks the SDK prefix, headers and dylibs. Keep the SDK installed at
-that prefix for runtime loading. The IR, server assets, CPUInfo and MLX use
+that prefix for runtime loading. The IR, server assets and MLX use
 the same code generators as Cargo. Use Cargo for all feature combinations,
 the full test matrix, doctests, wheel and release packaging, including
 vendored notice staging. Bazel builds Python extension libraries against the
@@ -64,13 +63,11 @@ bazelisk test //:onnx-gguf-importer-modern-architectures --test_arg=--exact --te
 Use a short checkout path such as `C:\src\nxrt`. Enable Developer Mode for
 runfiles symlinks. Install Visual Studio 2022 Build Tools with Desktop
 development with C++ and the Windows SDK, Rustup with the x64 MSVC host,
-Bazelisk, Git for Windows, LLVM with libclang, CMake, and Python 3.10+.
+Bazelisk, Git for Windows, and Python 3.10+.
 Use PowerShell. For [Windows path limits](https://bazel.build/configure/windows),
 choose a short user-private output root and use it for every invocation.
 
 ```powershell
-git submodule update --init --recursive
-$env:LIBCLANG_PATH = Join-Path $env:ProgramFiles 'LLVM\bin'
 $root = "--output_user_root=C:/bz/$env:USERNAME"
 bazelisk $root build //:nxrt
 .\bazel-bin\nxrt.exe version
@@ -81,8 +78,7 @@ The Windows CI job exercises the x64 MSVC host. OS-specific providers
 still require their supported hosts. The Rust test launcher copies the CLI
 and model fixtures into each test directory without invoking a shell.
 The [rules_rust patch](rules_rust_msvc_ldflags.patch) preserves MSVC library
-paths with spaces when passing `LDFLAGS` to build scripts such as cpuinfo's
-CMake build. Remove it once the pinned rules_rust release handles that quoting.
+paths with spaces when passing `LDFLAGS` to C build scripts. Remove it once the pinned rules_rust release handles that quoting.
 
 ## Disk use across worktrees
 

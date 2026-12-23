@@ -41,38 +41,6 @@ MLX_BUILD_ENV = {
 }
 
 cargo_build_script(
-    name = "cpuinfo-build",
-    srcs = [
-        "crates/nxrt-cpuinfo/build.rs",
-        "crates/nxrt-cpuinfo/build_support.rs",
-    ],
-    build_script_env = select({
-        ":macos": {
-            "CARGO_MANIFEST_DIR": "crates/nxrt-cpuinfo",
-            "MACOSX_DEPLOYMENT_TARGET": MACOS_DEPLOYMENT_TARGET,
-        },
-        "//conditions:default": {"CARGO_MANIFEST_DIR": "crates/nxrt-cpuinfo"},
-    }),
-    build_script_env_files = ["@cmake_tool//:cmake.env"],
-    crate_root = "crates/nxrt-cpuinfo/build.rs",
-    data = ["@cmake_tool//:tool"] + glob(
-        ["crates/nxrt-cpuinfo/vendor/cpuinfo/**"],
-        allow_empty = True,  # build.rs diagnoses an uninitialized submodule.
-        exclude = [
-            "**/.git",
-            "**/test/**",
-            "**/bench/**",
-        ],
-    ),
-    edition = "2024",
-    use_default_shell_env = True,
-    deps = all_crate_deps(
-        package_name = "crates/nxrt-cpuinfo",
-        build = True,
-    ),
-)
-
-cargo_build_script(
     name = "mlx-sys-build",
     srcs = [
         "crates/nxrt-mlx-sys/build.rs",
@@ -257,12 +225,6 @@ rust_test(
     name = "nxrt-ep-ops-test",
     size = "small",
     crate = ":nxrt-ep-ops",
-)
-
-rust_test(
-    name = "nxrt-cpuinfo-test",
-    size = "small",
-    crate = ":nxrt-cpuinfo",
 )
 
 rust_test(
