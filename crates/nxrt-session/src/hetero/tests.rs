@@ -10007,6 +10007,108 @@ fn priority_host_covers_skip_unusable_overlapping_offers() {
 }
 
 #[test]
+fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
+    let graph = Arc::new(build_chain(&["Neg", "Relu", "Tanh"]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let order = graph.topological_order().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |members: &[NodeId]| {
+        let indices: Vec<_> = members
+            .iter()
+            .map(|&id| view.node_index(id).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &indices, |index| indices.contains(&index))
+    };
+    for (ordered, alternate, exclusive) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (false, false, false),
+        (true, true, true),
+        (false, true, true),
+    ] {
+        let mut primary = AcceleratorEp::new(vec![]);
+        let primary_queries = ModelPathLog::default();
+        primary.host_model_paths = Some(primary_queries.clone());
+        let mut first = vec![offer(&order[..2])];
+        if alternate {
+            first.push(offer(&order[..1]));
+        }
+        primary.host_offers = Some(first);
+
+        let mut terminal = AcceleratorEp::new(vec![]);
+        terminal.device = DeviceId::cpu();
+        let terminal_queries = ModelPathLog::default();
+        terminal.host_model_paths = Some(terminal_queries.clone());
+        // These are already issued in source coordinates even though they
+        // overlap the greedy prefix. No fresh offer query is needed.
+        terminal.host_retained_offers =
+            Some(vec![offer(&order[1..]), offer(&order), offer(&order[..1])]);
+        terminal.exclusive_host = exclusive;
+        let terminal = Arc::new(terminal);
+        let calls = std::cell::Cell::new(0);
+        let prepare = || -> Result<Option<Arc<dyn ExecutionProvider>>> {
+            calls.set(calls.get() + 1);
+            Ok(Some(terminal.clone()))
+        };
+        let mut providers = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: Arc::new(primary),
+            },
+            ProviderPlacement {
+                ep: EpId(1),
+                provider: terminal.clone(),
+            },
+        ];
+        let result = if ordered {
+            plan_ordered_host_cover(
+                &graph,
+                &mut providers,
+                &weights,
+                &limits,
+                None,
+                Default::default(),
+                Some(&prepare),
+            )
+        } else {
+            plan_automatic_host_split(
+                &graph,
+                &mut providers,
+                &weights,
+                &limits,
+                None,
+                Default::default(),
+                Some(&prepare),
+            )
+            .map(AutomaticHostCover::into_split)
+        };
+        if alternate && !exclusive {
+            let plan = result
+                .unwrap()
+                .expect("the issued offers form a mixed cover");
+            let [head, tail] = plan.partitions.as_slice() else {
+                panic!("recovery must preserve the earliest provider's contribution");
+            };
+            assert_eq!(head.ep, EpId(0));
+            assert_eq!(head.nodes, order[..1]);
+            assert_eq!(tail.ep, EpId(1));
+            assert_eq!(tail.nodes, order[1..]);
+            assert!(plan.is_compiled_host_cover());
+            assert!(Arc::ptr_eq(plan.legalized_graph.as_ref().unwrap(), &graph));
+        } else {
+            assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+        }
+        assert_eq!(calls.get(), 1);
+        assert_eq!(primary_queries.lock().unwrap().len(), 1);
+        assert_eq!(terminal_queries.lock().unwrap().len(), 1);
+        assert!(terminal.compiled_host_claims.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn later_whole_provider_wins_without_discovering_earlier_partial_offers() {
     let graph = build_chain(&["Neg", "Relu"]);
     let id = graph.nodes().keys().next().unwrap();
