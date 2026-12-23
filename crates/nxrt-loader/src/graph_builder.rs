@@ -375,6 +375,19 @@ fn build_graph_proto(
         graph.set_sparse_initializer(vid, init.clone());
     }
 
+    // Dense top-level weight references are attached after graph construction.
+    // At this point the name map covers exactly the dense and sparse defaults.
+    for vi in gp.value_info.iter().chain(&gp.output) {
+        if let Some(ty) = vi.r#type.as_ref().and_then(TypeProto::opaque_type)
+            && names.contains_key(&vi.name)
+        {
+            return Err(LoaderError::GraphBuild(format!(
+                "initializer {:?} cannot supply opaque({:?}, {:?}). Use a tensor declaration or provide the opaque value as a graph input.",
+                vi.name, ty.domain, ty.name
+            )));
+        }
+    }
+
     // 2. Graph inputs, including overridable initializer defaults. Both the top-level graph and
     //    control-flow subgraph bodies record their formal input signature in
     //    `graph.inputs`, in declared order: a subgraph body's formal parameters
@@ -416,9 +429,14 @@ fn build_graph_proto(
         graph.add_input(vid);
     }
 
-    // 3. Declared value_info type hints for interior values.
-    for vi in &gp.value_info {
-        if vi.name.is_empty() || names.contains_key(&vi.name) {
+    // A value may be described by both an interior hint and a public port.
+    // Preserve source ordering and check nominal identities before merging.
+    for vi in gp.value_info.iter().chain(&gp.output) {
+        if vi.name.is_empty() {
+            continue;
+        }
+        if let Some(&vid) = names.get(&vi.name) {
+            merge_value_declaration(graph, vid, vi)?;
             continue;
         }
         let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
@@ -426,20 +444,6 @@ fn build_graph_proto(
         graph.value_mut(vid).set_declared_type(vi.r#type.clone());
         mark_unknown_type_info(graph, vid, type_known, shape_known);
         names.insert(vi.name.clone(), vid);
-    }
-
-    // 4. Graph outputs: typed values that a node will later produce by name.
-    for vi in &gp.output {
-        if vi.name.is_empty() {
-            continue;
-        }
-        if !names.contains_key(&vi.name) {
-            let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
-            let vid = graph.create_named_value(vi.name.clone(), dtype, shape);
-            graph.value_mut(vid).set_declared_type(vi.r#type.clone());
-            mark_unknown_type_info(graph, vid, type_known, shape_known);
-            names.insert(vi.name.clone(), vid);
-        }
     }
 
     for vi in gp.input.iter().chain(&gp.value_info).chain(&gp.output) {
@@ -576,6 +580,48 @@ fn decode_dtype(raw: i32, context: impl FnOnce() -> String) -> Result<DataType, 
         raw,
         context: context(),
     })
+}
+
+/// A qualified opaque identity cannot be refined into a tensor or another
+/// opaque type. Missing hints convey no evidence in either direction.
+fn merge_value_declaration(
+    graph: &mut Graph,
+    id: ValueId,
+    vi: &onnx::ValueInfoProto,
+) -> Result<(), LoaderError> {
+    let Some(incoming) = vi.r#type.as_ref().filter(|tp| tp.value.is_some()) else {
+        return Ok(());
+    };
+    let prior = graph
+        .value(id)
+        .declared_type
+        .as_ref()
+        .filter(|tp| tp.value.is_some());
+    if prior.is_none() && !graph.is_initializer(id) && !graph.value_type_is_known(id) {
+        // Record the first concrete declaration even when two hints precede
+        // a public output. An untyped hint must not hide a later conflict.
+        let (dtype, shape, type_known, shape_known) = value_info_type(graph, vi)?;
+        let mut value = graph.value_mut(id);
+        value.set_declared_type(Some(incoming.clone()));
+        value.set_tensor_facts(dtype, shape);
+        mark_unknown_type_info(graph, id, type_known, shape_known);
+        return Ok(());
+    }
+    let old = prior.and_then(TypeProto::opaque_type);
+    let new = incoming.opaque_type();
+    if old == new {
+        return Ok(());
+    }
+    let label = |ty: Option<&type_proto::Opaque>| match ty {
+        Some(ty) => format!("opaque({:?}, {:?})", ty.domain, ty.name),
+        None => "non-opaque value".to_owned(),
+    };
+    Err(LoaderError::GraphBuild(format!(
+        "conflicting types for value {:?}: {} and {}. Use one qualified type across input, value_info and output declarations.",
+        vi.name,
+        label(old),
+        label(new)
+    )))
 }
 
 /// Extract `(dtype, shape, type_known, shape_known)` from a `ValueInfoProto`,
