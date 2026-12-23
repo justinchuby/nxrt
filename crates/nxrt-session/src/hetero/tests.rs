@@ -3078,10 +3078,16 @@ fn host_cover_search_backtracks_without_splitting_an_unschedulable_offer() {
 fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     use crate::placement::{EpCandidate, PlacementPlanner};
 
-    fn slot(id: u32, op: &'static str, work_bytes: Option<u64>) -> ProviderPlacement {
+    fn slot(
+        id: u32,
+        op: &'static str,
+        work_bytes: Option<u64>,
+        shared_with: Option<Arc<dyn ExecutionProvider>>,
+    ) -> ProviderPlacement {
         let mut provider = AcceleratorEp::new(vec![op]);
         provider.device = DeviceId::cpu();
         provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_buffer_fallback = shared_with;
         provider.host_lowered_work = work_bytes.map(|bytes| {
             Arc::from([KernelStructure::from_bytes(bytes)
                 .with_flops(0)
@@ -3094,8 +3100,8 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
     }
 
     let graph = primitive_add_relu_graph();
-    let add = slot(0, "Add", Some(100));
-    let relu = slot(1, "Relu", Some(50));
+    let add = slot(0, "Add", Some(100), None);
+    let relu = slot(1, "Relu", Some(50), None);
     // Discover the consumer first, then order the cover for execution.
     let providers = [relu, add.clone()];
     let plan = plan_with_host_region_discovery(&graph, &providers, &weights(), &Default::default())
@@ -3144,7 +3150,36 @@ fn selected_host_offers_keep_their_lowered_work_after_topological_ordering() {
         Some(PlacementCost::estimate(Duration::from_micros(135), 166)),
     );
 
-    let unknown = [slot(1, "Relu", None), add];
+    let sharing = [
+        slot(1, "Relu", Some(50), Some(add.provider.clone())),
+        add.clone(),
+    ];
+    let candidates_with_sharing = candidates(&sharing);
+    let offers = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        candidates_with_sharing.clone(),
+        &Default::default(),
+    )
+    .unwrap();
+    let selected = offers
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |plan| Ok(plan.transfers.is_empty()),
+        )
+        .unwrap();
+    let shared = selected.plan();
+    assert!(shared.transfers.is_empty());
+    assert_eq!(
+        PlacementPlanner::new(candidates_with_sharing)
+            .estimate_lowered_cover(&graph, shared)
+            .unwrap(),
+        Some(PlacementCost::estimate(Duration::from_micros(116), 150)),
+    );
+
+    let unknown = [slot(1, "Relu", None, None), add];
     let replaced = PlacementPlanner::new(candidates(&unknown)).with_cost_model(model.clone());
     let error = replaced.estimate_lowered_cover(&graph, &plan).unwrap_err();
     assert!(error.to_string().contains("offering provider"));

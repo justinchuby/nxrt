@@ -125,10 +125,11 @@ tries the normal whole-provider candidates first. If they decline, eligible
 static graphs can use a complete compiled Host cover in the caller's provider
 order before the legacy leaf planner is considered. This explicit order does
 not use the automatic Host-offer cost cutoff. Compile failures are not retried.
-When the Host compiler certifies that it shares its allocator with the exact
-CPU fallback, partition inputs borrow the producer's immutable buffer. Other
-provider pairs still copy across the boundary, even if they report the same
-device ID.
+In both automatic and explicit Host covers, a crossing borrows the producer's
+immutable buffer when either Host compiler certifies sharing with the exact
+peer. The planner excludes those edges from transfer cost and rechecks the
+allocator proof before compiling. Other provider pairs still copy across the
+boundary, even if they report the same device ID.
 
 ### Supported graph subset
 
