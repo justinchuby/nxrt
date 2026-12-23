@@ -106,7 +106,7 @@ fn same_portable_graph_matches_tensor_history_and_logits_across_page_cuts() -> a
         )?)
     };
     let (graph, weights) = load("model")?;
-    assert!(graph.opset_import(nxrt_ir::state::DOMAIN).is_none());
+    assert!(graph.nodes().values().all(|n| n.is_default_domain()));
     // The caller explicitly declares the portable graph's feedback ABI.
     // No page size, layout, device or compiled plan in the package.
     let port = |ports: &[nxrt_ir::ValueId], name: &str| {
@@ -120,9 +120,7 @@ fn same_portable_graph_matches_tensor_history_and_logits_across_page_cuts() -> a
         present: ["present.0.key", "present.0.value"].map(|s| port(graph.outputs(), s)),
         capacity: ROWS.try_into()?,
     };
-    let proof = KvRowRegion::probe(&graph, Some(feedback))
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let proof = KvRowRegion::probe(&graph, feedback).unwrap();
     let cpu = CpuExecutionProvider::new()?;
     let plan = StateProgram::select(proof, &[&cpu])?.program.unwrap();
     let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(

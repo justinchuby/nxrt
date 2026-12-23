@@ -8,6 +8,13 @@ including the noisy GPU runs.
 
 ## What ran
 
+The benchmark tables below record historical measurements. “Explicit”
+refers to the retired tensor-boundary prototype. Current commands compare
+plain and guarded execution of one portable graph. No timing here measures
+the native opaque ABI. See the [native tests](../../../crates/nxrt-engine/tests/state_kv_pages/native.rs)
+and [two-call page comparison](../../../crates/nxrt-engine/tests/state_kv_pages.rs)
+for current correctness checks.
+
 Apple M5 Ultra, macOS 27.2.1, release build, ORT unavailable. The installed
 first-party Drift artifacts were identified by SHA-256.
 
@@ -57,7 +64,7 @@ cargo build --locked --release -p nxrt-mobius --example state_kv --example state
 target/release/examples/state_kv target/state-kv
 export NXRT_DRIFT_COMPILE_PARTITION=1
 export NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT/libnxrt_drift_metal.dylib"
-/usr/bin/time -l target/release/examples/state_kv_probe target/state-kv/explicit.onnx 100 \
+/usr/bin/time -l target/release/examples/state_kv_probe target/state-kv/portable.onnx 100 --guarded \
     "$DRIFT/libnxrt_ep_drift_plugin.dylib"
 ```
 
@@ -112,7 +119,7 @@ for the CPU control. Use the two transfer diagnostics above only for tracing.
 ```sh
 cargo build --locked -p nxrt-mobius --example state_kv --example state_kv_probe
 target/debug/examples/state_kv target/state-kv
-target/debug/examples/state_kv_probe target/state-kv/explicit.onnx --handoff \
+target/debug/examples/state_kv_probe target/state-kv/portable.onnx --handoff \
     "$DRIFT/libnxrt_ep_drift_plugin.dylib"
 ```
 
@@ -202,16 +209,15 @@ done
 
 The [ONNX feedback discussion draft](onnx-feedback.md) gives a terminal-state
 counterexample, an opset-29 recovery graph and a reproducible comparison
-of 21 models and 158 Native CPU datasets. The draft identifies limitations
+of 15 models and 128 Native CPU datasets. The draft identifies limitations
 of the ONNX reference evaluator for empty scans and padded recurrent inputs.
 The [RNG example](onnx-rng.md) isolates the effects of changing draw boundaries.
 
 For KV specifically, run the [example and vector generator](../../architecture/STATE_OPERATORS.md#reproduce-the-checks).
 Each KV directory contains a model and five datasets ordered by graph input
-and output. The four growing-cache models use the same inputs. Expected outputs come from
-a separate FP64 softmax reference rounded to FP32. The three explicit models
-require the supplied Python operators or an implementing runtime. All seven
-standard models, including [linear and circular replacement](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots),
+and output. Both growing-cache models use the same inputs. Expected outputs
+come from a separate FP64 softmax reference rounded to FP32. All four models,
+including [linear and circular replacement](../../architecture/STATE_OPERATORS.md#linear-and-circular-kv-snapshots),
 run with the stock ONNX reference evaluator. Shape checks
 on standard models cannot enforce a caller's maximum history length.
 
@@ -274,8 +280,8 @@ python3 .github/scripts/verify_hotpath_invariants.py
   include dynamic masks, a changed transpose, an overridable split vector,
   distinct group capacities and a stale feedback declaration. Additional tests
   exercise consecutive appends with and without a reader and 256 partitions
-  of nine samples for each of two window tail policies. Only the KV subset
-  described in the wire contract has experimental serialization.
+  of nine samples for each of two window tail policies. The native schema
+  currently covers bounded append and attention.
 - The [page tests](../../../crates/nxrt-engine/tests/state_kv_pages.rs)
   check unchanged full-page identities and a distinct partial tail, two
   readers per append, a zero delta in the flat GQA present allocation
@@ -401,7 +407,7 @@ their order, extends the shorter branch and restores it. The four binds
 write 800, 0, 80 and 40 live KV bytes respectively. The 1,964-byte replica
 holds three physical pages with two KV heads, key width two and value
 width three, plus indices. The reference is a CPU state program built
-from Mobius experimental v1. Both Native CPU and exclusive Drift Metal
+from proven Mobius tensor feedback. Both Native CPU and exclusive Drift Metal
 read the same logical histories through standard ONNX 29 and check every
 context component within 0.00003 of that reference.
 
@@ -449,7 +455,7 @@ tentative replica. One reader has a different visibility mask for each
 lineage. The other reads every live row. The caller cancels one ticket,
 publishes the other, then reverses the order for the next step. Compare
 all contexts with direct CPU row dispatch to absolute tolerance 0.00003
-for both standard ONNX with feedback and explicit v1. Check exported tail
+for standard ONNX with feedback. Check exported tail
 rows per head after all sessions and handles have gone away.
 
 On the M5 Ultra setup above there were eight reads per setting across

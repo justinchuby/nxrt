@@ -21,17 +21,12 @@ fn setup() -> anyhow::Result<(PagedKvStore, PagedKvSession)> {
         },
         12,
     );
-    bind(
-        cache,
-        fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?,
-    )
+    bind(cache, fixture_with_geometry(64, 2)?)
 }
 
 fn bind(cache: PagedKvCache, graph: Graph) -> anyhow::Result<(PagedKvStore, PagedKvSession)> {
     let store = PagedKvStore::new(cache)?;
-    let proof = KvRowRegion::probe(&graph, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     let program = StateProgram::select(proof, &[&CpuExecutionProvider::new()?])?
         .program
         .unwrap();
@@ -457,7 +452,7 @@ fn hybrid_replica_projects_each_layer_and_ragged_suffix() -> anyhow::Result<()> 
         ],
         6,
     ))?;
-    let stack = super::layers::stack_with_capacity(&store, StateEncoding::Portable, 64)?;
+    let stack = super::layers::stack_with_capacity(&store, 64)?;
     let head = stack.start(0u32)?;
     let values: Vec<_> = (1..=19).map(|x| x as f32).collect();
     let pin = stack
@@ -516,7 +511,7 @@ fn completed_replica_outlives_the_source_without_holding_its_grant() -> anyhow::
         Tier::Host,
         HolderId::new(1),
     )?)?;
-    let program = store.bind(super::versions::program(StateEncoding::Portable)?);
+    let program = store.bind(super::versions::program()?);
     let head = store.start()?;
     let saved = append(&program, &head, 73.)?;
     let layout = ReplicaLayout {
@@ -600,14 +595,7 @@ fn grouped(query_heads: usize, plugin: Option<Arc<PluginExecutionProvider>>) -> 
     );
     let (store, cpu) = bind(
         cache,
-        fixture_with_heads(
-            StateEncoding::ExperimentalV1,
-            64,
-            3,
-            [None, None],
-            2,
-            query_heads,
-        )?,
+        fixture_with_heads(64, 3, [None, None], 2, query_heads)?,
     )?;
     let builder = InferenceSession::builder();
     let builder = match &plugin {

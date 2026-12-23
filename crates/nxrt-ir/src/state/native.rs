@@ -1,0 +1,307 @@
+//! Schema validation for the first native FP32 KV profile. A domain import
+//! selects semantics. A caller bound supplies a limit, never a transition.
+use super::*;
+use std::num::NonZeroUsize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NativeKvInput {
+    pub input: ValueId,
+    pub capacity: NonZeroUsize,
+}
+
+/// Concrete geometry supplied by the owner of an immutable state version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvHistory {
+    pub batch: usize,
+    pub heads: usize,
+    pub length: usize,
+    pub key_width: usize,
+    pub value_width: usize,
+}
+
+fn cache(graph: &Graph, id: ValueId) -> Result<KvSource, String> {
+    let value = graph.value(id);
+    if !value
+        .declared_type
+        .as_ref()
+        .and_then(TypeProto::opaque_type)
+        .is_some_and(|t| t.domain == DOMAIN && t.name == "KVCache")
+        || graph.is_initializer(id)
+    {
+        return Err(error(format!(
+            "value {id:?} ({:?}) requires opaque({DOMAIN}, KVCache) without an initializer",
+            value.name
+        )));
+    }
+    Ok(KvSource::Native(id))
+}
+
+/// Inspect this scope even when an author omitted a required domain import.
+pub fn uses_state_domain(g: &Graph) -> bool {
+    g.opset_import(DOMAIN).is_some()
+        || g.nodes().values().any(|n| n.domain() == DOMAIN)
+        || g.values().values().any(|v| {
+            v.declared_type
+                .as_ref()
+                .and_then(TypeProto::opaque_type)
+                .is_some_and(|t| t.domain == DOMAIN)
+        })
+}
+
+/// Check an author's graph before a request or capacity policy exists.
+/// Only the ONNX dimension range applies here. No executable plan escapes.
+pub fn validate_kv_schema(graph: &Graph) -> Result<(), String> {
+    let inputs = graph
+        .inputs()
+        .iter()
+        .filter_map(|&input| {
+            graph
+                .try_value(input)?
+                .declared_type
+                .as_ref()?
+                .opaque_type()?;
+            Some(NativeKvInput {
+                input,
+                capacity: NonZeroUsize::new(i64::MAX as usize).unwrap(),
+            })
+        })
+        .collect::<Vec<_>>();
+    inspect_kv(graph, &inputs).map(drop)
+}
+
+/// Resolve the native graph without rewriting any operators or ports.
+/// Check all state uses, including retained intermediates and extra outputs.
+/// A validated graph can still be declined by a particular EP.
+pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, String> {
+    admit(graph, inputs).map(|(plan, _)| plan)
+}
+
+// A lineage changes length only. Sibling appends and readers of an old
+// version constrain the same B, Hkv, Dk and Dv even without a concrete owner.
+type Geometry = HashMap<ValueId, [Option<usize>; 4]>;
+
+pub(super) fn admit(graph: &Graph, inputs: &[NativeKvInput]) -> Result<(KvPlan, Geometry), String> {
+    if graph.opset_import(DOMAIN) != Some(VERSION) || graph.ir_version.is_none_or(|v| v < 14) {
+        return Err(format!(
+            "expected {DOMAIN} opset {VERSION} and IR >= 14, got {:?} and {:?}. Rebuild the model with native opaque KVCache inputs and outputs.",
+            graph.opset_import(DOMAIN),
+            graph.ir_version
+        ));
+    }
+    require_scope(graph)?;
+    let mut bounds = HashMap::new();
+    for input in inputs {
+        if input.capacity.get() > i64::MAX as usize {
+            return Err(error(format!(
+                "KVCache input {:?} capacity {} exceeds the ONNX dimension range",
+                input.input, input.capacity
+            )));
+        }
+        if !graph
+            .try_value(input.input)
+            .is_some_and(|v| v.is_graph_input())
+            || bounds.insert(input.input, input.capacity.get()).is_some()
+        {
+            return Err(error(format!(
+                "bind each live KVCache graph input once, invalid or duplicate input {:?}",
+                input.input
+            )));
+        }
+        cache(graph, input.input)?;
+    }
+    let mut ops = Vec::new();
+    let mut versions = HashSet::new();
+    for &id in graph.inputs() {
+        if graph
+            .value(id)
+            .declared_type
+            .as_ref()
+            .and_then(TypeProto::opaque_type)
+            .is_none()
+        {
+            continue;
+        }
+        let state = cache(graph, id)?;
+        let capacity = bounds.get(&id).copied().ok_or_else(|| {
+            error(format!(
+                "missing capacity for KVCache input {id:?} ({:?}), bind its logical limit",
+                graph.value(id).name
+            ))
+        })?;
+        versions.insert(id);
+        ops.push(KvOp::Import { state, capacity });
+    }
+    if versions.is_empty() {
+        return Err(error("no KVCache input, declare the opaque graph boundary"));
+    }
+    let mut output_names = HashSet::new();
+    for &id in graph.outputs() {
+        let name = graph.value(id).name.as_deref().unwrap_or_default();
+        if name.is_empty() || !output_names.insert(name) {
+            return Err(error(format!(
+                "give output {id:?} a unique nonempty name, got {name:?}"
+            )));
+        }
+    }
+    for id in graph
+        .topological_order()
+        .map_err(|e| error(format!("invalid state dependencies: {e:?}")))?
+    {
+        let n = graph.node(id);
+        if n.domain() != DOMAIN {
+            if n.input_values().any(|v| versions.contains(&v)) {
+                return Err(error(format!(
+                    "{id:?} {} consumes opaque state outside {DOMAIN}, use a typed reader",
+                    n.op_type
+                )));
+            }
+            continue;
+        }
+        let malformed = || {
+            error(format!(
+                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use KVAppend(state,K,V) or KVAttention(Q,state,mask?) with one output and no attributes",
+                n.op_type
+            ))
+        };
+        if !n.overload.is_empty()
+            || n.has_runtime_artifact()
+            || n.version.is_some_and(|version| version != VERSION as i64)
+            || !n.attributes.is_empty()
+        {
+            return Err(malformed());
+        }
+        let [Some(output)] = n.outputs() else {
+            return Err(malformed());
+        };
+        let output = *output;
+        let read = |value: ValueId| {
+            if !versions.contains(&value) {
+                return Err(error(format!(
+                    "{id:?} {} requires an earlier KVCache definition for port {value:?}",
+                    n.op_type
+                )));
+            }
+            Ok(KvSource::Native(value))
+        };
+        let op = match (n.op_type.as_str(), n.inputs()) {
+            ("KVAppend", [Some(parent), Some(k), Some(v)]) => {
+                let past = read(*parent)?;
+                let next = cache(graph, output)?;
+                versions.insert(output);
+                KvOp::Update {
+                    past,
+                    next,
+                    step: [*k, *v],
+                    write: KvWrite::Append,
+                }
+            }
+            ("KVAttention", [Some(q), Some(state), tail @ ..]) if tail.len() <= 1 => {
+                KvOp::Attention {
+                    state: read(*state)?,
+                    query: *q,
+                    mask: tail.first().copied().flatten(),
+                    output,
+                }
+            }
+            _ => return Err(malformed()),
+        };
+        ops.push(op);
+    }
+    for (id, value) in graph.values().iter() {
+        if value
+            .declared_type
+            .as_ref()
+            .and_then(TypeProto::opaque_type)
+            .is_some()
+            && !versions.contains(&id)
+        {
+            return Err(error(format!(
+                "unresolved opaque value {id:?} ({:?}), supply a KVCache port or a KVAppend successor",
+                value.name
+            )));
+        }
+    }
+    let plan = KvPlan::new(graph, ops)?;
+    let mut roots = HashMap::new();
+    let mut geometry = Geometry::new();
+    let dims = |id| {
+        graph
+            .value(id)
+            .tensor_shape()
+            .expect("validated rank-four operand")
+    };
+    for op in plan.source_operations() {
+        let (state, constraints) = match op {
+            KvOp::Import {
+                state: KvSource::Native(id),
+                ..
+            } => {
+                roots.insert(id, id);
+                geometry.insert(id, [None; 4]);
+                continue;
+            }
+            KvOp::Update {
+                past: KvSource::Native(past),
+                next: KvSource::Native(next),
+                step: [k, v],
+                ..
+            } => {
+                roots.insert(next, roots[&past]);
+                let (k, v) = (dims(k), dims(v));
+                (
+                    past,
+                    [
+                        k[0].as_static().or(v[0].as_static()),
+                        k[1].as_static().or(v[1].as_static()),
+                        k[3].as_static(),
+                        v[3].as_static(),
+                    ],
+                )
+            }
+            KvOp::Attention {
+                state: KvSource::Native(id),
+                query,
+                output,
+                ..
+            } => {
+                let (q, y) = (dims(query), dims(output));
+                (
+                    id,
+                    [
+                        q[0].as_static().or(y[0].as_static()),
+                        None,
+                        q[3].as_static(),
+                        y[3].as_static(),
+                    ],
+                )
+            }
+            _ => unreachable!("native schema has no tensor state sources"),
+        };
+        let root = roots[&state];
+        let shape = geometry.get_mut(&root).unwrap();
+        for (i, (known, dim)) in shape.iter_mut().zip(constraints).enumerate() {
+            if matches!((*known,dim),(Some(a),Some(b)) if a!=b) || dim == Some(0) {
+                return Err(error(format!(
+                    "incompatible KVCache geometry for input {root:?} at version {state:?}: {} {known:?} vs {dim:?}",
+                    ["batch", "heads", "key width", "value width"][i]
+                )));
+            }
+            *known = known.or(dim);
+        }
+    }
+    for op in plan.source_operations() {
+        if let KvOp::Attention {
+            state: KvSource::Native(id),
+            query,
+            ..
+        } = op
+            && let (Some(hq), Some(hk)) = (dims(query)[1].as_static(), geometry[&roots[&id]][1])
+            && hq % hk != 0
+        {
+            return Err(error(format!(
+                "KVAttention {query:?} requires query heads {hq} divisible by KV heads {hk}"
+            )));
+        }
+    }
+    Ok((plan, geometry))
+}

@@ -127,8 +127,8 @@ fn consume(
 #[test]
 fn cancelled_sample_after_two_of_four_matches_uninterrupted_generation() -> anyhow::Result<()> {
     let pool = store(16, 2)?;
-    let ordinary = stack(&pool, StateEncoding::Portable)?;
-    let verify = stack(&pool, StateEncoding::ExperimentalV1)?;
+    let ordinary = stack(&pool)?;
+    let verify = stack(&pool)?;
     let group = SharedWeightGroup::new("sampling");
     let spec = TensorStateSpec::new(
         &group,
@@ -256,7 +256,7 @@ fn cancelled_sample_after_two_of_four_matches_uninterrupted_generation() -> anyh
 #[test]
 fn first_mismatch_can_commit_a_correction_without_materializing_any_draft() -> anyhow::Result<()> {
     let pool = store(10, 2)?;
-    let stack = stack(&pool, StateEncoding::Portable)?;
+    let stack = stack(&pool)?;
     let run = |step: &mut PagedLayerStep<'_>, _: &(Vec<f32>, Option<u32>), &x: &f32| {
         read(step, 0, &[x, -x])?;
         let row = read(step, 1, &[x, -x, 1.])?;
@@ -326,7 +326,7 @@ fn first_mismatch_can_commit_a_correction_without_materializing_any_draft() -> a
 fn late_finalizer_cannot_displace_a_replacement_writer() -> anyhow::Result<()> {
     use std::rc::Rc;
     let pool = store(10, 2)?;
-    let stack = stack(&pool, StateEncoding::Portable)?;
+    let stack = stack(&pool)?;
     let head = stack.start(0usize)?;
     let base = head.version()?;
     let ticket = head.reserve(&base)?;

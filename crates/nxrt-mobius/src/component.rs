@@ -348,6 +348,9 @@ impl ComponentArtifact {
                     .join("; ")
             ))
         })?;
+        if nxrt_ir::state::uses_state_domain(graph) {
+            nxrt_ir::state::validate_kv_schema(graph).map_err(invalid)?;
+        }
         let mut groups = BTreeSet::new();
         let mut inputs = BTreeSet::new();
         let mut outputs = BTreeSet::new();
@@ -385,10 +388,6 @@ impl ComponentArtifact {
                     )));
                 }
             }
-        }
-        if graph.opset_import(nxrt_ir::state::DOMAIN).is_some() {
-            let plan = nxrt_ir::state::inspect_kv(graph).map_err(invalid)?;
-            kv::check(graph, state_groups, &plan)?;
         }
         Ok(())
     }

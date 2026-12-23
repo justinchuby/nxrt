@@ -44,32 +44,17 @@ fn cache(
     )?)
 }
 
-fn bind(
-    store: &PagedKvStore,
-    encoding: StateEncoding,
-    value_width: usize,
-) -> anyhow::Result<PagedKvSession> {
-    bind_visibility(store, encoding, value_width, [None, None])
+fn bind(store: &PagedKvStore, value_width: usize) -> anyhow::Result<PagedKvSession> {
+    bind_visibility(store, value_width, [None, None])
 }
 
 fn bind_visibility(
     store: &PagedKvStore,
-    encoding: StateEncoding,
     value_width: usize,
     masks: [Option<&str>; 2],
 ) -> anyhow::Result<PagedKvSession> {
-    let graph = fixture_with_masks(encoding, 64, value_width, masks)?;
-    let feedback = graph
-        .opset_import(nxrt_ir::state::DOMAIN)
-        .is_none()
-        .then(|| nxrt_ir::state::KvFeedback {
-            past: graph.inputs()[..2].try_into().unwrap(),
-            present: graph.outputs()[2..].try_into().unwrap(),
-            capacity: 64.try_into().unwrap(),
-        });
-    let proof = KvRowRegion::probe(&graph, feedback)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let graph = fixture_with_masks(64, value_width, masks)?;
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     assert_eq!(
         proof.mask_inputs(),
         masks
@@ -113,7 +98,7 @@ fn fork_estimates_match_private_pages_through_full_staging_and_abort() -> anyhow
     cache.page_table.attach_telemetry(traffic.clone());
     let pool = PagedKvStore::new(cache)?;
     traffic.set_applicable();
-    let session = bind(&pool, StateEncoding::ExperimentalV1, 3)?;
+    let session = bind(&pool, 3)?;
     let source = pool.start()?;
     let input = feeds(&[1., 2., 3.]);
     let steps = [KvRowInputs::unmasked(&input); 19];
@@ -205,15 +190,14 @@ fn compare_ragged(dv: usize, masked: bool) -> anyhow::Result<()> {
         [None, None]
     };
     let store = store(16, 8, 2, dv)?;
-    let seed = bind(&store, StateEncoding::Portable, dv)?;
-    let first = bind_visibility(&store, StateEncoding::Portable, dv, masks)?;
-    let next = bind_visibility(&store, StateEncoding::ExperimentalV1, dv, masks)?;
+    let seed = bind(&store, dv)?;
+    let first = bind_visibility(&store, dv, masks)?;
+    let next = bind_visibility(&store, dv, masks)?;
+    let graph = fixture_with_masks(64, dv, masks)?;
+    let binding = fixture_binding(&graph, 64);
     let mut oracle = InferenceSession::builder()
         .execution_provider(Arc::new(CpuExecutionProvider::for_ort_plugin()?))
-        .build_state_graph(
-            fixture_with_masks(StateEncoding::ExperimentalV1, 64, dv, masks)?,
-            Arc::new(nxrt_loader::WeightStore::new()),
-        )?;
+        .build_kv_graph(graph, Arc::new(nxrt_loader::WeightStore::new()), &[binding])?;
     let a = store.start()?;
     let b = store.start()?;
     for (head, count, sign) in [(&a, 15, 1.), (&b, 32, -1.)] {
@@ -372,7 +356,7 @@ fn compare_ragged(dv: usize, masked: bool) -> anyhow::Result<()> {
 #[test]
 fn invalid_late_binding_or_alias_aborts_all_reservations_before_staging() -> anyhow::Result<()> {
     let pool = store(4, 4, 0, 2)?;
-    let session = bind(&pool, StateEncoding::Portable, 2)?;
+    let session = bind(&pool, 2)?;
     let a = pool.start()?;
     let b = pool.start()?;
     let foreign = store(4, 1, 0, 2)?.start()?;
@@ -416,7 +400,7 @@ fn invalid_late_binding_or_alias_aborts_all_reservations_before_staging() -> any
 fn failed_late_append_frees_pages_for_sibling_and_cancelled_retry_cannot_publish()
 -> anyhow::Result<()> {
     let pool = store(2, 1, 0, 2)?;
-    let session = bind(&pool, StateEncoding::ExperimentalV1, 2)?;
+    let session = bind(&pool, 2)?;
     let a = pool.start()?;
     let b = a.pin()?.fork();
     let (av, bv) = (a.version()?, b.version()?);
@@ -469,8 +453,8 @@ fn value_width_mismatch_rejects_before_fork_and_returns_the_writer() -> anyhow::
     let pool = store(4, 2, 0, 3)?;
     let head = pool.start()?;
     let base = head.version()?;
-    let narrow = bind(&pool, StateEncoding::Portable, 2)?;
-    let wide = bind(&pool, StateEncoding::ExperimentalV1, 3)?;
+    let narrow = bind(&pool, 2)?;
+    let wide = bind(&pool, 3)?;
     let correct = feeds(&[1., 2., 3.]);
     let wrong = feeds(&[1., 2.]);
     assert!(
@@ -506,8 +490,8 @@ fn shared_and_optional_masks_hide_reads_without_truncating_history() -> anyhow::
     let pool = store(2, 5, 2, 2)?;
     let head = pool.start()?;
     let mask = Some("visible");
-    let shared = bind_visibility(&pool, StateEncoding::Portable, 2, [mask, mask])?;
-    let mixed = bind_visibility(&pool, StateEncoding::ExperimentalV1, 2, [None, mask])?;
+    let shared = bind_visibility(&pool, 2, [mask, mask])?;
+    let mixed = bind_visibility(&pool, 2, [None, mask])?;
     let first = shared
         .stage(
             head.reserve(&head.version()?)?,
@@ -559,12 +543,7 @@ fn shared_and_optional_masks_hide_reads_without_truncating_history() -> anyhow::
 #[test]
 fn invalid_late_masks_release_all_writers_before_dispatch() -> anyhow::Result<()> {
     let pool = store(2, 4, 1, 2)?;
-    let session = bind_visibility(
-        &pool,
-        StateEncoding::ExperimentalV1,
-        2,
-        [Some("a"), Some("b")],
-    )?;
+    let session = bind_visibility(&pool, 2, [Some("a"), Some("b")])?;
     let left = pool.start()?;
     let right = pool.start()?;
     let (lv, rv) = (left.version()?, right.version()?);

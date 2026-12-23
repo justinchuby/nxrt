@@ -526,8 +526,8 @@ fn rejected_assemblies_release_provisional_owners() {
 }
 
 #[test]
-fn kv_component_emits_portable_and_explicit_variants() -> Result<(), Box<dyn Error>> {
-    use nxrt_mobius::state::{KvSpec, StateEncoding};
+fn kv_component_emits_portable_feedback() -> Result<(), Box<dyn Error>> {
+    use nxrt_mobius::state::KvSpec;
     use std::num::NonZeroUsize;
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
@@ -554,18 +554,13 @@ fn kv_component_emits_portable_and_explicit_variants() -> Result<(), Box<dyn Err
     let y = g.ops().kv_attention(&q, &next, None)?;
     g.output("result", &y)?;
     g.kv_output(&past, &next)?;
-    let component = g.finish_component_with_encoding(StateEncoding::ExperimentalV1)?;
-    assert_eq!(component.graph().opset_import("pkg.nxrt.state"), Some(1));
-    fs::write(
-        artifact("feedback-state.onnx"),
-        encode_model(&Model::new(component.graph()))?,
-    )?;
-    let (portable, plan) = component.expand_kv()?;
+    let portable = g.finish_component()?;
+    let plan = portable.kv_plan()?.unwrap();
     assert_eq!(plan.operations().len(), 3);
     assert_eq!(portable.kv_feedback()?.len(), 1);
     let graph = portable.graph();
     assert_eq!(graph.opset_import(""), Some(29));
-    assert_eq!(graph.opset_import("pkg.nxrt.state"), None);
+    assert!(graph.nodes().values().all(|n| n.is_default_domain()));
     fs::write(artifact("feedback.onnx"), encode_model(&Model::new(graph))?)?;
     Ok(())
 }
