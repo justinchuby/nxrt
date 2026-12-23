@@ -13,3 +13,18 @@ filegroup(name = "sdk", srcs = glob(["include/**", "lib/*.dylib"]), visibility =
 """)
 
 mlx_sdk = repository_rule(implementation = _mlx_impl, local = True, configure = True)
+
+def _manifest_dirs_impl(ctx):
+    # Cargo bakes the absolute package directory into tests through
+    # `env!("CARGO_MANIFEST_DIR")`, both for `include!` and for runtime fixture
+    # paths. The file content also keys the action cache per checkout.
+    root = str(ctx.workspace_root).replace("\\", "/")
+    inventory = ctx.read(Label("//bazel:packages.bzl"))
+    paths = []
+    for chunk in inventory.split('"path": "')[1:]:
+        paths.append(chunk.split('"', 1)[0])
+    for path in paths:
+        ctx.file(path + ".env", "CARGO_MANIFEST_DIR={}/{}\nCARGO_TARGET_TMPDIR=.\n".format(root, path))
+    ctx.file("BUILD.bazel", "exports_files(glob([\"**/*.env\"]))\n")
+
+manifest_dirs = repository_rule(implementation = _manifest_dirs_impl, local = True)

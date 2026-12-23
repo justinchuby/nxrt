@@ -105,50 +105,6 @@ config_setting(
 )
 
 rust_test(
-    name = "nxrt-mobius-model-assembly",
-    size = "small",
-    srcs = [
-        "crates/nxrt-mobius/tests/model_assembly.rs",
-        "crates/nxrt-mobius/tests/support/stateless_linear.rs",
-    ],
-    crate_root = "crates/nxrt-mobius/tests/model_assembly.rs",
-    edition = "2024",
-    deps = [
-        ":nxrt-ir",
-        ":nxrt-loader",
-        ":nxrt-metadata",
-        ":nxrt-mobius",
-        ":nxrt-session",
-        "@crates//:serde_json",
-        "@crates//:tempfile",
-    ],
-)
-
-rust_test(
-    name = "nxrt-engine-mobius-assembly-package",
-    size = "small",
-    srcs = [
-        "crates/nxrt-engine/tests/mobius_assembly_package.rs",
-        "crates/nxrt-mobius/tests/support/stateless_linear.rs",
-    ],
-    crate_root = "crates/nxrt-engine/tests/mobius_assembly_package.rs",
-    edition = "2024",
-    deps = [
-        ":nxrt-engine",
-        ":nxrt-ir",
-        ":nxrt-loader",
-        ":nxrt-metadata",
-        ":nxrt-mobius",
-        ":nxrt-model-io",
-        ":nxrt-session",
-        ":onnx-model-package",
-        "@crates//:anyhow",
-        "@crates//:serde_json",
-        "@crates//:tempfile",
-    ],
-)
-
-rust_test(
     name = "nxrt-cli-prompt-harness",
     size = "small",
     srcs = ["crates/nxrt-cli/tests/prompt_e2e.rs"],
@@ -167,50 +123,6 @@ rust_test(
 )
 
 rust_test(
-    name = "onnx-torch-importer-integration",
-    size = "small",
-    srcs = [
-        "crates/onnx-torch-importer/tests/common/mod.rs",
-        "crates/onnx-torch-importer/tests/integration.rs",
-    ],
-    crate_root = "crates/onnx-torch-importer/tests/integration.rs",
-    edition = "2024",
-    deps = [
-        ":nxrt-ir",
-        ":nxrt-loader",
-        ":nxrt-metadata",
-        ":nxrt-mobius",
-        ":nxrt-session",
-        ":onnx-torch-importer",
-        "@crates//:half",
-        "@crates//:serde_json",
-        "@crates//:zip",
-    ],
-)
-
-rust_test(
-    name = "onnx-gguf-importer-modern-architectures",
-    size = "small",
-    srcs = [
-        "crates/onnx-gguf-importer/tests/modern_gguf_architectures.rs",
-        "crates/onnx-gguf-importer/tests/support/build_gguf_lora.rs",
-    ],
-    crate_root = "crates/onnx-gguf-importer/tests/modern_gguf_architectures.rs",
-    edition = "2024",
-    tags = ["manual"],
-    deps = [
-        ":nxrt-ir",
-        ":nxrt-loader",
-        ":nxrt-memory-api",
-        ":nxrt-metadata",
-        ":nxrt-mobius",
-        ":nxrt-session",
-        ":onnx-gguf-importer",
-        "@crates//:tempfile",
-    ],
-)
-
-rust_test(
     name = "nxrt-engine-speculative-harness",
     size = "small",
     srcs = ["crates/nxrt-engine/tests/native_speculative_driver.rs"],
@@ -221,12 +133,6 @@ rust_test(
         ":nxrt-engine",
         "@crates//:anyhow",
     ],
-)
-
-rust_test(
-    name = "nxrt-ep-ops-test",
-    size = "small",
-    crate = ":nxrt-ep-ops",
 )
 
 rust_test(
