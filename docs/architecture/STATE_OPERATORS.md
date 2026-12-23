@@ -781,6 +781,11 @@ at most one additional partial frame. After flushing, origin equals cursor,
 including off-grid counts. Empty repeated flushes succeed with no output.
 A new stream starts with a fresh checkpoint.
 
+The [portable stream example](../../crates/nxrt-mobius/examples/state_stream.rs)
+exports both tail policies and forward RNN, GRU and LSTM graphs. The
+[cross-runtime checks](../validation/state-kv/onnx-feedback.md#stream-checkpoints-across-calls)
+cover lane permutation, per-lane reset and rejected window checkpoints.
+
 ## Stochastic workloads
 
 A diffusion denoiser can stage a new latent and a new RNG tensor together.

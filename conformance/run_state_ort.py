@@ -143,7 +143,7 @@ def replay(directory: Path, count: int):
     for case in datasets(directory, count):
         names = (p.name for p in graph.input)
         feeds = dict(zip(names, arrays(case, graph.input, "input"), strict=True))
-        check_outputs(case, graph.output, session.run(None, feeds))
+        check_outputs(case, graph.output, session.run(None, feeds), feeds)
     print(f"{directory.name} passed {count} datasets")
 
 

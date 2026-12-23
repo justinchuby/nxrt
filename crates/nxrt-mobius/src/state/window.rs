@@ -144,7 +144,12 @@ impl OpBuilder<'_> {
             on_phase
         };
         let drained = self.onnx("Equal", &[(&retained).into(), Input::I64(0)], &[])?;
-        let correct_phase = select(self, ended, (&drained).into(), (&on_phase).into())?;
+        // Some CPU backends implement Where only for numeric results.
+        // A closed stream must be drained, an open one must be on phase.
+        let open = self.unary("Not", ended)?;
+        let closed_ok = self.onnx("And", &[ended.into(), (&drained).into()], &[])?;
+        let open_ok = self.onnx("And", &[(&open).into(), (&on_phase).into()], &[])?;
+        let correct_phase = self.onnx("Or", &[(&closed_ok).into(), (&open_ok).into()], &[])?;
         let valid = self.onnx("And", &[(&ordered).into(), (&bounded).into()], &[])?;
         let valid = self.onnx("And", &[(&valid).into(), (&correct_phase).into()], &[])?;
         let remaining = self.onnx(
@@ -153,7 +158,6 @@ impl OpBuilder<'_> {
             &[],
         )?;
         let fits = self.onnx("LessOrEqual", &[(&count).into(), (&remaining).into()], &[])?;
-        let open = self.unary("Not", ended)?;
         let empty = self.onnx("Equal", &[(&count).into(), Input::I64(0)], &[])?;
         let can_consume = self.onnx("And", &[(&open).into(), (&fits).into()], &[])?;
         let allowed = self.onnx("Or", &[(&can_consume).into(), (&empty).into()], &[])?;
