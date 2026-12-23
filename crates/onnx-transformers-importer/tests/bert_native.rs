@@ -35,6 +35,8 @@ mod deberta_v2;
 mod dinov2;
 #[path = "support/dinov3_vit_native.rs"]
 mod dinov3_vit;
+#[path = "support/dpr_native.rs"]
+mod dpr_native;
 #[path = "support/efficientnet_native.rs"]
 mod efficientnet;
 #[path = "support/electra_native.rs"]

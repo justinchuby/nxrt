@@ -19,6 +19,7 @@ use nxrt_metadata::decoder_workflow::{CONTINUOUS_BATCH_CONTRACT, IterationPolicy
 use nxrt_model_io::DataType;
 use nxrt_model_io::Tokenizer;
 use nxrt_model_io::Value;
+use nxrt_scheduler::prefill::{DecodeRepayPacer, PrefillChunk};
 use nxrt_scheduler::{PreemptionPolicy, Priority, PriorityPolicy, Scheduler};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
@@ -287,56 +288,6 @@ pub struct ContinuousBatchManager<'a> {
     /// Adaptive chunked-prefill + decode-repay pacer active when the underlying
     /// batched session supports multi-token chunked prefill.
     prefill_pacer: DecodeRepayPacer,
-}
-
-/// Adaptive chunked-prefill pacer that protects active decode latency (ITL)
-/// when new prompts arrive mid-batch.
-///
-/// Mirrors the decode-repay pacing discipline:
-/// - Chunk size shrinks smoothly as concurrent decode rows rise (`512` with 0
-///   active decoders, `256` with 1-2 active decoders, `128` with 3+ active
-///   decoders).
-/// - Each prefill chunk charges its wall time (ms) as `prefill_debt_ms`
-///   (capped at `MAX_PREFILL_DEBT_MS` to guarantee forward progress).
-/// - Each subsequent decode round repays its wall time from `prefill_debt_ms`;
-///   another prefill chunk is admitted once `active_decode_rows == 0` or
-///   `prefill_debt_ms <= 0.0`.
-#[derive(Debug, Clone, Copy, Default)]
-struct DecodeRepayPacer {
-    prefill_debt_ms: f64,
-}
-
-impl DecodeRepayPacer {
-    const CHUNK_NO_DECODERS: usize = 512;
-    const CHUNK_LIGHT_DECODE: usize = 256;
-    const CHUNK_HEAVY_DECODE: usize = 128;
-    const DEBT_RATIO: f64 = 0.25;
-    const MAX_PREFILL_DEBT_MS: f64 = 80.0;
-
-    fn chunk_size(&self, active_decode_rows: usize) -> usize {
-        match active_decode_rows {
-            0 => Self::CHUNK_NO_DECODERS,
-            1..=2 => Self::CHUNK_LIGHT_DECODE,
-            _ => Self::CHUNK_HEAVY_DECODE,
-        }
-    }
-
-    fn can_prefill(&self, active_decode_rows: usize) -> bool {
-        active_decode_rows == 0 || self.prefill_debt_ms <= 0.0
-    }
-
-    fn charge_prefill(&mut self, elapsed_ms: f64) {
-        if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
-            self.prefill_debt_ms = (self.prefill_debt_ms + elapsed_ms * Self::DEBT_RATIO)
-                .min(Self::MAX_PREFILL_DEBT_MS);
-        }
-    }
-
-    fn repay_decode(&mut self, elapsed_ms: f64) {
-        if elapsed_ms.is_finite() && elapsed_ms > 0.0 {
-            self.prefill_debt_ms = (self.prefill_debt_ms - elapsed_ms).max(0.0);
-        }
-    }
 }
 
 /// How many sequences actually shared each batched forward pass.
@@ -1582,7 +1533,7 @@ impl<'a> ContinuousBatchManager<'a> {
     /// Chunked-prefill + decode-repay interleaved step for backends that
     /// support multi-token per-row prefill (`supports_chunked_prefill() == true`).
     ///
-    /// Partitioning advancing rows into `prefill_rows` (>= 2 prompt tokens left)
+    /// Partitioning advancing rows into prefill candidates (>= 2 prompt tokens left)
     /// and `decode_rows` (1 token left to produce logits) lets active decoders
     /// emit tokens every step while new arrivals prefill in bounded chunks
     /// governed by [`DecodeRepayPacer`].
@@ -1590,68 +1541,57 @@ impl<'a> ContinuousBatchManager<'a> {
         &mut self,
         advancing_rows: Vec<usize>,
     ) -> anyhow::Result<()> {
-        let mut prefill_rows = Vec::new();
+        let mut prefill = self.prefill_pacer.round();
         let mut decode_rows = Vec::new();
         for row_index in advancing_rows {
             let mut row_len = self
                 .decode
                 .row_len(row_index)
                 .map_err(|e| anyhow::anyhow!("Failed to read continuous row length: {e}"))?;
-            let (context_len, allow_prefix_restore) = {
-                let row = self.rows[row_index]
-                    .as_ref()
-                    .context("advancing continuous row is not assigned")?;
-                (row.context_tokens.len(), !row.options.cold_start)
-            };
-            if row_len == 0 && allow_prefix_restore && context_len > 1 {
-                let restored = {
-                    let row = self.rows[row_index]
-                        .as_ref()
-                        .context("advancing continuous row is not assigned")?;
-                    self.decode
-                        .try_restore_prefix_for_row(row_index, &row.context_tokens)
-                        .map_err(|e| {
-                            anyhow::anyhow!(
-                                "Failed to restore tiered prefix for continuous row {row_index}: {e}"
-                            )
-                        })?
-                };
+            let row = self.rows[row_index]
+                .as_mut()
+                .context("advancing continuous row is not assigned")?;
+            let context_len = row.context_tokens.len();
+            if row_len == 0 && !row.options.cold_start && context_len > 1 {
+                let restored = self
+                    .decode
+                    .try_restore_prefix_for_row(row_index, &row.context_tokens)
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "Failed to restore tiered prefix for continuous row {row_index}: {e}"
+                        )
+                    })?;
                 if restored > 0 {
                     row_len = self.decode.row_len(row_index).map_err(|e| {
                         anyhow::anyhow!("Failed to read continuous row length: {e}")
                     })?;
-                    if let Some(row) = &mut self.rows[row_index] {
-                        row.state.prefix_cache_hit_len = restored;
-                    }
+                    row.state.prefix_cache_hit_len = restored;
                 }
             }
             if row_len + 1 < context_len {
-                prefill_rows.push((row_index, row_len, context_len));
+                prefill.offer(
+                    row_index,
+                    row_len..context_len,
+                    row.state.prefix_cache_hit_len,
+                );
             } else {
                 decode_rows.push((row_index, row_len));
             }
         }
 
-        // Admit at most one prefill chunk when no decode rows are waiting or
-        // previous prefill debt has been repaid by decode rounds. Prefer the
-        // row with the shortest remaining prefill so short prompts enter
-        // active decode immediately without head-of-line blocking behind a
-        // long-context prompt.
-        let next_prefill = prefill_rows
-            .iter()
-            .copied()
-            .min_by_key(|&(_, row_len, context_len)| context_len.saturating_sub(row_len));
-        if let Some((row_index, row_len, context_len)) = next_prefill
-            && self.prefill_pacer.can_prefill(decode_rows.len())
+        if let Some(PrefillChunk {
+            row: row_index,
+            tokens,
+            want_logits,
+        }) = prefill.admit(decode_rows.len())
         {
-            let chunk_cap = self.prefill_pacer.chunk_size(decode_rows.len());
-            let end = (row_len + chunk_cap).min(context_len);
-            let want_logits = end == context_len;
+            let row_len = tokens.start;
+            let end = tokens.end;
             let token_ids: Vec<i64> = {
                 let row = self.rows[row_index]
                     .as_ref()
                     .context("prefill continuous row is not assigned")?;
-                row.context_tokens[row_len..end]
+                row.context_tokens[tokens]
                     .iter()
                     .map(|&t| i64::from(t))
                     .collect()
@@ -4390,38 +4330,8 @@ mod tests {
         assert_eq!(occupancy.max_batch, 1);
     }
 
-    #[test]
-    fn decode_repay_pacer_shrinks_chunks_and_repays_debt() {
-        let mut pacer = DecodeRepayPacer::default();
-        assert_eq!(pacer.chunk_size(0), 512);
-        assert_eq!(pacer.chunk_size(1), 256);
-        assert_eq!(pacer.chunk_size(2), 256);
-        assert_eq!(pacer.chunk_size(3), 128);
-        assert_eq!(pacer.chunk_size(8), 128);
-
-        assert!(pacer.can_prefill(0));
-        assert!(pacer.can_prefill(2));
-
-        pacer.charge_prefill(120.0); // 120 * 0.25 = 30.0 ms debt
-        assert!(
-            pacer.can_prefill(0),
-            "must still allow prefill when zero decode rows are active"
-        );
-        assert!(
-            !pacer.can_prefill(1),
-            "active decoders must repay prefill debt before admitting another chunk"
-        );
-
-        pacer.repay_decode(12.0);
-        assert!(!pacer.can_prefill(1));
-        pacer.repay_decode(18.0);
-        assert!(pacer.can_prefill(1));
-
-        pacer.charge_prefill(50_000.0);
-        assert_eq!(pacer.prefill_debt_ms, DecodeRepayPacer::MAX_PREFILL_DEBT_MS);
-    }
-
     struct ScriptedChunkedDecode {
+        chunked: bool,
         batch: usize,
         vocab: usize,
         row_len: Vec<usize>,
@@ -4439,6 +4349,7 @@ mod tests {
         fn new(row_logits: Vec<Vec<f32>>, vocab: usize, prefix_restore_len: usize) -> Self {
             let batch = row_logits.len();
             Self {
+                chunked: true,
                 batch,
                 vocab,
                 row_len: vec![0; batch],
@@ -4558,7 +4469,7 @@ mod tests {
         }
 
         fn supports_chunked_prefill(&self) -> bool {
-            true
+            self.chunked
         }
 
         fn try_restore_prefix_for_row(
@@ -4598,6 +4509,95 @@ mod tests {
             let _ = self.vocab;
             Ok(want_logits.then(|| self.row_logits[row].clone()))
         }
+    }
+
+    // One greedy token isolates time to first publication in manager steps.
+    // Count actual forwards separately because one step can run multiple rows.
+    fn prefill_trace(
+        width: usize,
+        prompts: &[usize],
+        restore: usize,
+        chunked: bool,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let tokenizer = test_tokenizer();
+        let mut logits = vec![0.0; 8];
+        logits[2] = 5.0;
+        let mut backend = ScriptedChunkedDecode::new(vec![logits; width], 8, restore);
+        backend.chunked = chunked;
+        let chunks = backend.prefill_chunks.clone();
+        let steps = backend.decode_steps.clone();
+        let mut manager = ContinuousBatchManager::new(
+            Box::new(backend),
+            &tokenizer,
+            crate::engine::EndTokenPolicy::new(Vec::new(), None).unwrap(),
+            None,
+            Some(8),
+            width,
+            batch_runtime(),
+            crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+        )
+        .unwrap();
+        let mut indices = HashMap::new();
+        for (index, &len) in prompts.iter().enumerate() {
+            let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![1; len]));
+            request.options.greedy = true;
+            request.options.max_new_tokens = 1;
+            indices.insert(manager.submit(request).unwrap(), index);
+        }
+        let mut finished = vec![0; prompts.len()];
+        let mut turn = 0;
+        while manager.has_pending_work() {
+            turn += 1;
+            assert!(turn <= prompts.iter().sum::<usize>() + prompts.len());
+            manager.step().unwrap();
+            for event in manager.poll() {
+                match event {
+                    ContinuousBatchEvent::Finished { handle, result } => {
+                        assert_eq!(result.token_ids, [2]);
+                        assert_eq!(result.prefix_cache_hit_len, restore);
+                        finished[indices.remove(&handle).unwrap()] = turn;
+                    }
+                    ContinuousBatchEvent::Aborted { error, .. } => panic!("{error}"),
+                    ContinuousBatchEvent::Token { .. } => {}
+                }
+            }
+        }
+        manager.drain().unwrap();
+        assert!(indices.is_empty());
+        let chunks = chunks.borrow();
+        let work = chunks.iter().map(|&(_, len, _)| len).sum::<usize>()
+            + steps.borrow().iter().map(Vec::len).sum::<usize>();
+        assert_eq!(work, prompts.iter().map(|len| len - restore).sum::<usize>());
+        eprintln!(
+            "width={width} chunked={chunked} turns={turn} forwards={} work={work} finished={finished:?}",
+            chunks.len() + steps.borrow().len()
+        );
+        (finished, chunks.iter().map(|&(row, _, _)| row).collect())
+    }
+
+    #[test]
+    fn prefill_trace_long_log_progresses_during_short_backfill() {
+        let mut prompts = [16; 33];
+        prompts[0] = 1536;
+        let (baseline, _) = prefill_trace(3, &prompts, 0, false);
+        let (finished, rows) = prefill_trace(3, &prompts, 0, true);
+        assert!(baseline[0] > *baseline[1..].iter().max().unwrap());
+        assert_eq!(rows[0], 1, "a short prompt should still finish first");
+        assert!(rows[..6].contains(&0), "long log starved: {rows:?}");
+        assert!(
+            finished[0] < finished[12],
+            "long log must progress before the queue drains"
+        );
+    }
+
+    #[test]
+    fn prefill_trace_four_resumes_share_each_round() {
+        let (finished, rows) = prefill_trace(4, &[1792; 4], 256, true);
+        assert_eq!(rows, [0, 1, 2, 3].repeat(3));
+        assert_eq!(
+            finished.iter().max().unwrap() - finished.iter().min().unwrap(),
+            3
+        );
     }
 
     #[test]
