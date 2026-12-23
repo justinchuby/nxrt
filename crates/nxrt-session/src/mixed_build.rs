@@ -1,7 +1,7 @@
 use super::*;
 use crate::hetero::{
-    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, PlacementDecision,
-    PrepareHostFallback, ProviderPlacement,
+    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, Partition,
+    PlacementDecision, PrepareHostFallback, ProviderPlacement, bind_discovered_host_cover,
 };
 use crate::plugin_provider::DevicePlacement;
 
@@ -160,9 +160,9 @@ pub(super) fn try_build_homogeneous_host_cover(
             mode.preparation,
             None,
         ) {
-            Ok(AutomaticHostCover::Whole(Some(plan))) => {
+            Ok(AutomaticHostCover::Whole(Some(offer))) => {
                 return build_whole_host_with_offer(
-                    plan,
+                    offer,
                     graph,
                     weights,
                     &providers[0],
@@ -195,15 +195,17 @@ pub(super) fn try_build_homogeneous_host_cover(
 }
 
 fn build_whole_host_with_offer(
-    plan: HeterogeneousPlan,
-    graph: &Graph,
+    offer: Partition,
+    graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     provider: &ProviderPlacement,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> Result<SessionPlan> {
-    let ordinary = build_selected_for_session(
-        graph.clone(),
+    // Let ordinary preparation mutate a private copy without changing the
+    // source coordinates of the reserved offer.
+    let ordinary = build_selected_for_session_with_failure_phase(
+        graph.as_ref().clone(),
         Arc::clone(weights),
         Arc::clone(&provider.provider),
         mode,
@@ -218,18 +220,41 @@ fn build_whole_host_with_offer(
     );
     match ordinary {
         Ok(executor) => Ok(SessionPlan::direct(executor)),
-        Err(
-            decline @ (SessionError::UnsupportedOp { .. }
-            | SessionError::Optimize(
-                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
-            )),
-        ) if provider.provider.device_type() != DeviceType::Cuda => {
+        Err(SelectedBuildFailure::ProviderPreparation(error)) => {
+            let decline = SessionError::from(error);
+            if provider.provider.device_type() == DeviceType::Cuda
+                || !matches!(
+                    &decline,
+                    SessionError::UnsupportedOp { .. }
+                        | SessionError::Optimize(
+                            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                        )
+                )
+            {
+                return Err(decline);
+            }
             tracing::trace!(%decline, "trying the complete Host offer after ordinary whole-provider admission declined");
+            let providers = std::slice::from_ref(provider);
+            let plan = match bind_discovered_host_cover(
+                graph,
+                vec![offer],
+                providers,
+                weights,
+                selected.model_path.as_deref(),
+                mode.preparation,
+            ) {
+                Ok(plan) => plan,
+                Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                    tracing::trace!(%error, "the reserved whole Host offer cannot be bound");
+                    return Err(decline);
+                }
+                Err(error) => return Err(error),
+            };
             build_host_candidate(
                 plan,
                 graph,
                 weights,
-                std::slice::from_ref(provider),
+                providers,
                 None,
                 mode.log_growing_symbols,
                 mode.preparation,
@@ -237,7 +262,7 @@ fn build_whole_host_with_offer(
             )?
             .ok_or(decline)
         }
-        Err(error) => Err(error),
+        Err(failure) => Err(failure.into_error().into()),
     }
 }
 
@@ -804,9 +829,9 @@ fn try_build(
                 environment.placement_mode.unclaimed_host_discovery = true;
                 Ok(None)
             }
-            Ok(AutomaticHostCover::Whole(Some(plan))) => {
+            Ok(AutomaticHostCover::Whole(Some(offer))) => {
                 return build_whole_host_with_offer(
-                    plan,
+                    offer,
                     graph,
                     weights,
                     &providers[0],

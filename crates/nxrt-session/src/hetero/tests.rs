@@ -104,6 +104,7 @@ struct AcceleratorEp {
     reported_device_type: Option<DeviceType>,
     legacy_default_domain: Option<&'static str>,
     legacy_optimizer_decline: Option<&'static str>,
+    host_rollback_failure: bool,
 }
 
 impl AcceleratorEp {
@@ -157,6 +158,7 @@ impl AcceleratorEp {
             reported_device_type: None,
             legacy_default_domain: None,
             legacy_optimizer_decline: None,
+            host_rollback_failure: false,
         }
     }
 
@@ -432,6 +434,11 @@ impl ExecutionProvider for AcceleratorEp {
         executor: ExecutorInstanceId,
         generation: ExecutorArtifactGeneration,
     ) -> EpResult<()> {
+        if self.host_rollback_failure {
+            return Err(nxrt_ep_api::EpError::KernelFailed(
+                "injected whole Host rollback failure".into(),
+            ));
+        }
         if let Some(audit) = &self.audit {
             audit.drained.lock().unwrap().push((executor, generation));
         }
@@ -10310,6 +10317,15 @@ fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
 
 #[test]
 fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
+    enum Attempt {
+        CoverageDecline,
+        PreparationDecline,
+        OrdinarySuccess,
+        KernelError(&'static str),
+        OfferCompileError,
+        RollbackError,
+    }
+
     let graph = build_chain(&["Neg"]);
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -10322,27 +10338,45 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
     };
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     for hetero_enabled in [true, false] {
-        for (legacy_support, preparation_decline, kernel_failure, offer_compile_failure) in [
-            (false, false, false, false),
-            (true, true, false, false),
-            (true, false, false, false),
-            (true, false, true, false),
-            (false, false, false, true),
+        for attempt in [
+            Attempt::CoverageDecline,
+            Attempt::PreparationDecline,
+            Attempt::OrdinarySuccess,
+            Attempt::KernelError("not initialized"),
+            Attempt::KernelError("no handler"),
+            Attempt::OfferCompileError,
+            Attempt::RollbackError,
         ] {
             let forks = Arc::new(AtomicUsize::new(0));
             let mut fallback = AcceleratorEp::new(vec!["Neg"]);
             fallback.device = DeviceId::cpu();
             fallback.host_compiler_forks = Some(forks.clone());
 
-            let mut provider =
-                AcceleratorEp::new(if legacy_support { vec!["Neg"] } else { vec![] });
+            let mut provider = AcceleratorEp::new(
+                if matches!(
+                    attempt,
+                    Attempt::OrdinarySuccess
+                        | Attempt::PreparationDecline
+                        | Attempt::KernelError(_)
+                ) {
+                    vec!["Neg"]
+                } else {
+                    vec![]
+                },
+            );
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.host_source_addresses = Some(Mutex::default());
             provider.host_offers = Some(vec![offer.clone()]);
-            provider.return_host_artifact = !offer_compile_failure;
-            provider.unavailable_kernel = kernel_failure;
-            provider.legacy_optimizer_decline =
-                preparation_decline.then_some("provider cannot prepare the whole source");
+            provider.return_host_artifact = !matches!(attempt, Attempt::OfferCompileError);
+            provider.unavailable_kernel =
+                matches!(attempt, Attempt::KernelError("not initialized"));
+            provider.missing_leaf_handler = matches!(attempt, Attempt::KernelError("no handler"));
+            provider.legacy_optimizer_decline = matches!(
+                attempt,
+                Attempt::PreparationDecline | Attempt::RollbackError
+            )
+            .then_some("provider cannot prepare the whole source");
+            provider.host_rollback_failure = matches!(attempt, Attempt::RollbackError);
             provider.automatic_host_fallback = Some(Arc::new(fallback));
             let provider = Arc::new(provider);
             let result = crate::session_build::build_ordered_with_mode(
@@ -10356,7 +10390,10 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
                 &limits,
             );
             assert_eq!(forks.load(Ordering::Relaxed), 0);
-            let use_offer = !legacy_support || preparation_decline;
+            let use_offer = matches!(
+                attempt,
+                Attempt::CoverageDecline | Attempt::PreparationDecline | Attempt::OfferCompileError
+            );
             assert_eq!(
                 provider
                     .host_model_paths
@@ -10371,19 +10408,40 @@ fn automatic_whole_host_offer_is_kept_for_a_clean_whole_provider_decline() {
                 provider.compiled_host_claims.lock().unwrap().len(),
                 usize::from(use_offer),
             );
-            if kernel_failure || offer_compile_failure {
+            if matches!(attempt, Attempt::RollbackError) {
+                let Err(SessionError::ExecutionProviderArtifactRollbackFailed { build, rollback }) =
+                    result
+                else {
+                    panic!("a failed rollback must not authorize the reserved Host offer");
+                };
+                assert!(matches!(
+                    *build,
+                    SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                    )
+                ));
+                assert!(
+                    rollback
+                        .to_string()
+                        .contains("injected whole Host rollback failure")
+                );
+                continue;
+            }
+            let expected_error = match attempt {
+                Attempt::KernelError(reason) => Some(reason),
+                Attempt::OfferCompileError => Some("recorded model source path"),
+                _ => None,
+            };
+            if let Some(reason) = expected_error {
                 let error = result
                     .err()
                     .expect("a failed accepted compilation is terminal");
-                let reason = if kernel_failure {
-                    "not initialized"
-                } else {
-                    "recorded model source path"
-                };
                 assert!(error.to_string().contains(reason), "{error}");
                 continue;
             }
             let mut plan = result.unwrap();
+            let owner: Arc<dyn ExecutionProvider> = provider.clone();
+            assert!(Arc::ptr_eq(plan.allocation_provider(), &owner));
             if !use_offer {
                 assert!(
                     plan.single().is_some(),

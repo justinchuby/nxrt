@@ -13,7 +13,8 @@ use nxrt_shape_inference::{InferenceRegistry, MergePolicy};
 use crate::executor::NodeStateScope;
 use crate::executor::{
     BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FallbackRequest,
-    SelectedBuildOptions, host_strings, prepare_execution, validate_cpu_fallback,
+    SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
+    validate_cpu_fallback,
 };
 use crate::hetero::ProviderPlacement;
 use crate::session_plan::SessionPlan;
@@ -865,15 +866,26 @@ fn build_selected_for_session(
     placement: BuildPlacement,
     environment: BuildEnvironment,
 ) -> Result<Executor> {
+    build_selected_for_session_with_failure_phase(graph, weights, ep, placement, environment)
+        .map_err(|failure| failure.into_error().into())
+}
+
+fn build_selected_for_session_with_failure_phase(
+    graph: Graph,
+    weights: Arc<WeightStore>,
+    ep: Arc<dyn ExecutionProvider>,
+    placement: BuildPlacement,
+    environment: BuildEnvironment,
+) -> std::result::Result<Executor, SelectedBuildFailure> {
     let options = selected_options(placement, &weights, &environment, false);
-    Ok(Executor::build_selected(
+    Executor::build_selected_with_failure_phase(
         graph,
         weights,
         ep,
         environment,
         options,
         Some(&|request| mixed::authorize_cuda_fallback(request, placement).map_err(policy_error)),
-    )?)
+    )
 }
 
 /// A finalized placement owns its provider. Do not enter placement again or

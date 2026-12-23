@@ -322,8 +322,10 @@ Absent offers and offers below the configured cost cutoff go to CPU. The
 cutoff uses the source offers before isolated preparation, and the session
 keeps its existing whole-provider path if the plugin wins none of the nodes.
 For one complete compiled Host offer, ordinary whole-provider execution still
-takes precedence. A clean coverage or provider admission decline can use the
-retained offer without rediscovery; a compilation error is not retried.
+takes precedence. The ordinary attempt uses a private graph copy and shares
+the original weights. A clean coverage or provider admission decline can then
+use the retained offer without rediscovery; kernel build and rollback errors
+are not retried.
 Eligible linked CPU fallback regions are compiled through a facade over
 the same CPU allocation context. If discovery cannot form a complete compiled
 cover, the prior leaf-based split can still be selected before any Compile.
