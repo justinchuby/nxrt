@@ -4,9 +4,10 @@ use crate::config::{
 };
 use crate::encoder::{
     EncoderTask, PreparedEncoder, albert, bert, distilbert, electra, modernbert, mpnet, roberta,
+    roformer,
 };
 use crate::{
-    bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
+    bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt,
     resolver::PreparedDecoder,
     t5::{self, PreparedEncoderDecoder},
     vision::{PreparedVision, VisionKind, convnext, dinov2, mobilenet, poolformer, resnet, vit},
@@ -436,6 +437,7 @@ type CausalPrepare = fn(&[u8], Option<NonZeroUsize>) -> Result<PreparedDecoder>;
 
 const CAUSAL_PREPARERS: &[(&str, CausalPrepare)] = &[
     ("bloom", bloom::prepare),
+    ("openai-gpt", |bytes, _| openai_gpt::prepare(bytes)),
     ("gpt2", |bytes, _| gpt::prepare_gpt2(bytes)),
     ("gpt_neo", |bytes, _| gpt_neo::prepare(bytes)),
     ("gptj", |bytes, _| gpt::prepare_gptj(bytes)),
@@ -530,6 +532,12 @@ static ENCODERS: &[EncoderProfile] = &[
     EncoderProfile {
         model_type: "electra",
         prepare: electra::prepare,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "roformer",
+        prepare: roformer::prepare,
         attention_mask: true,
         token_type_ids: true,
     },

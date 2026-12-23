@@ -1,4 +1,4 @@
-use crate::{DecoderDefinition, HEAD, Roles};
+use crate::{DecoderDefinition, HEAD, Roles, resolver::PreparedDecoder};
 use anyhow::{Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
@@ -7,16 +7,27 @@ use nxrt_mobius::{
     models::dense::{
         AttentionDefinition, CausalAttentionDefinition, CausalMaskPolicy, DenseDefinition,
         DenseLayerDefinition, DenseWeights, FeedForwardWeights, FinishDefinition,
-        NormalizationKind, PositionEncoding, QkvWeights, QueryKeyNorm, ResidualKind, RotaryFactors,
-        RotaryLayout,
+        LayerAttentionExtensions, NormalizationKind, NormalizationWeights, PositionEncoding,
+        QkvWeights, QueryKeyNorm, ResidualKind, RotaryFactors, RotaryLayout,
     },
     nn::Activation,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const GPT_TOKEN_EMBEDDING: &str = "wte.weight";
 
 pub(super) enum Position {
-    Learned,
+    Learned { weight: &'static str },
     AdjacentRotary { width: usize },
+}
+
+pub(super) const GPT_LEARNED_POSITION: Position = Position::Learned {
+    weight: "wpe.weight",
+};
+
+pub(super) enum NormPlacement {
+    PreResidual,
+    PostResidual,
 }
 
 pub(super) struct GptDecoder {
@@ -32,7 +43,9 @@ pub(super) struct GptDecoder {
     pub activation: Activation,
     pub tied: bool,
     pub head_bias: bool,
+    pub token_embedding: &'static str,
     pub position: Position,
+    pub norm_placement: NormPlacement,
     pub residual: ResidualKind,
     pub attention_scale: Option<f32>,
 }
@@ -46,6 +59,48 @@ pub(super) struct Projections {
 }
 
 impl GptDecoder {
+    pub(super) fn prepare_conv1d(self, dtype: Option<DataType>) -> Result<PreparedDecoder> {
+        let hidden = self.hidden;
+        let qkv = hidden
+            .checked_mul(3)
+            .filter(|&n| i64::try_from(n).is_ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{} 3*n_embd exceeds ONNX Int64; restore the original QKV dimensions",
+                    self.family
+                )
+            })?;
+        Ok(Box::new(move |source| {
+            let mut input_major_projections = BTreeSet::new();
+            let mut conv1d =
+                |roles: &mut Roles<'_>, stem: &str, input, output| -> Result<LinearWeights> {
+                    let weight = roles.take(&format!("{stem}.weight"), &[input, output])?;
+                    input_major_projections.insert(weight.clone());
+                    Ok(LinearWeights {
+                        weight,
+                        bias: Some(roles.take(&format!("{stem}.bias"), &[output])?),
+                        scale: None,
+                    })
+                };
+            let mut definition = self.bind(dtype, source, |roles, stem, _| {
+                omit_legacy_attention_buffers(roles, &format!("{stem}.attn"), self.positions)?;
+                Ok(Projections {
+                    qkv: QkvWeights::Fused {
+                        projection: conv1d(roles, &format!("{stem}.attn.c_attn"), hidden, qkv)?,
+                        widths: [hidden; 3],
+                        output_biases: None,
+                    },
+                    output: conv1d(roles, &format!("{stem}.attn.c_proj"), hidden, hidden)?,
+                    up: conv1d(roles, &format!("{stem}.mlp.c_fc"), hidden, self.inner)?,
+                    down: conv1d(roles, &format!("{stem}.mlp.c_proj"), self.inner, hidden)?,
+                    window: None,
+                })
+            })?;
+            definition.model_extensions.input_major_projections = input_major_projections;
+            Ok(definition)
+        }))
+    }
+
     pub(super) fn bind(
         &self,
         dtype: Option<DataType>,
@@ -57,10 +112,10 @@ impl GptDecoder {
             source.tensors().count() <= 16_384,
             "{family} checkpoint exceeds the 16384-tensor limit; select a supported model"
         );
-        let prefixed = "transformer.wte.weight";
-        let bare = "wte.weight";
+        let bare = self.token_embedding;
+        let prefixed = format!("transformer.{bare}");
         let prefix = match (
-            source.tensor_bytes(prefixed).is_some(),
+            source.tensor_bytes(&prefixed).is_some(),
             source.tensor_bytes(bare).is_some(),
         ) {
             (true, false) => "transformer.",
@@ -71,14 +126,14 @@ impl GptDecoder {
         };
         let hidden = self.hidden;
         let vocab = self.vocab;
-        let embedding_key = format!("{prefix}wte.weight");
+        let embedding_key = format!("{prefix}{bare}");
         let mut roles = Roles::new(source, &embedding_key, dtype)?;
         let embedding = roles.take(&embedding_key, &[vocab, hidden])?;
         let (position, rotary_width) = match self.position {
-            Position::Learned => (
+            Position::Learned { weight } => (
                 PositionEncoding::LearnedAbsolute {
                     embedding: roles
-                        .take(&format!("{prefix}wpe.weight"), &[self.positions, hidden])?,
+                        .take(&format!("{prefix}{weight}"), &[self.positions, hidden])?,
                     index_offset: 0,
                 },
                 None,
@@ -112,6 +167,12 @@ impl GptDecoder {
             .then(|| roles.take("lm_head.bias", &[vocab]))
             .transpose()?;
         let head_width = hidden / self.heads;
+        let pre_norm = matches!(self.norm_placement, NormPlacement::PreResidual);
+        ensure!(
+            pre_norm || self.residual == ResidualKind::Sequential,
+            "{family} post-residual normalization requires sequential attention and feed-forward residuals"
+        );
+        let mut attention_extensions = BTreeMap::new();
         let mut layers = Vec::with_capacity(self.layers);
         for i in 0..self.layers {
             let stem = format!("{prefix}h.{i}");
@@ -122,11 +183,28 @@ impl GptDecoder {
                 down,
                 window,
             } = projections(&mut roles, &stem, i)?;
+            let ln_1 = roles.affine_layer_norm(&format!("{stem}.ln_1"), hidden)?;
+            let ln_2 = (self.residual != ResidualKind::ParallelSharedNorm)
+                .then(|| roles.affine_layer_norm(&format!("{stem}.ln_2"), hidden))
+                .transpose()?;
+            let (attention_norm, ffn_norm) = if pre_norm {
+                (Some(ln_1), ln_2)
+            } else {
+                attention_extensions.insert(
+                    i,
+                    LayerAttentionExtensions {
+                        attention_residual_norm: Some(ln_1),
+                        loop_post_norm: ln_2,
+                        ..Default::default()
+                    },
+                );
+                (None, None)
+            };
             layers.push(DenseLayerDefinition {
                 residual: self.residual,
                 attention: AttentionDefinition::Causal(Box::new(CausalAttentionDefinition {
                     qkv_clip: None,
-                    norm: Some(roles.affine_layer_norm(&format!("{stem}.ln_1"), hidden)?),
+                    norm: attention_norm,
                     post_norm: None,
                     qkv,
                     output,
@@ -140,15 +218,17 @@ impl GptDecoder {
                 })),
                 finish: FinishDefinition::FeedForward {
                     weights: Box::new(FeedForwardWeights::Plain { up, down }),
-                    norm: (self.residual != ResidualKind::ParallelSharedNorm)
-                        .then(|| roles.affine_layer_norm(&format!("{stem}.ln_2"), hidden))
-                        .transpose()?,
+                    norm: ffn_norm,
                     post_norm: None,
                     declared_width: Some(self.inner),
                 },
             });
         }
-        let output_norm = roles.affine_layer_norm(&format!("{prefix}ln_f"), hidden)?;
+        let output_norm = if pre_norm {
+            roles.affine_layer_norm(&format!("{prefix}ln_f"), hidden)?
+        } else {
+            NormalizationWeights::Identity
+        };
         if let Some(name) = roles.source.keys().next() {
             anyhow::bail!(
                 "unexpected {family} tensor {name:?}; restore the original causal decoder layout"
@@ -181,7 +261,7 @@ impl GptDecoder {
                 layers,
                 tensors: roles.bindings,
             },
-            attention_extensions: BTreeMap::new(),
+            attention_extensions,
             model_extensions: Default::default(),
         })
     }

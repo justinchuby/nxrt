@@ -4,7 +4,7 @@ use super::{
         AbsoluteEncoder, LayerRoles, SharedLayerGroups, hidden_states_head, omit, qualified,
     },
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -96,10 +96,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         .context("read ALBERT config.json; supply the original data-only ALBERT config")?;
     let head = checkpoint_head(c.architectures.as_deref(), "Albert")?;
     task.validate_checkpoint(head, "ALBERT")?;
-    let labels = head
-        .uses_label_mapping()
-        .then(|| label_count(c.num_labels, c.id2label.as_ref(), c.label2id.as_ref()))
-        .transpose()?;
+    let labels = task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
     ensure!(
         c.position_embedding_type
             .as_deref()
@@ -182,7 +179,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         positions: c.max_position_embeddings,
         context: c.max_position_embeddings,
         token_types: Some(c.type_vocab_size),
-        relative_bias: None,
+        position_encoding: Default::default(),
         normalization: Default::default(),
         epsilon,
         activation,
@@ -211,6 +208,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                         labels.context("resolve the ALBERT token label count")?,
                         task,
                     ),
+                    CheckpointHead::QuestionAnswering => span_prediction(roles, hidden, task),
                     CheckpointHead::Base => Ok(hidden_states_head(hidden)),
                     CheckpointHead::SequenceClassification => {
                         let labels = labels.context("resolve the ALBERT sequence label count")?;

@@ -2,6 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{hidden_states_head, qualified},
     checkpoint_head,
+    classification::task_labels,
     masked_lm::{MaskedLmGeometry, MaskedLmRoles},
 };
 use crate::{Roles, config::declared_dtype};
@@ -12,14 +13,15 @@ use nxrt_mobius::{
     models::{
         dense::{NormalizationKind, QkvWeights, RotaryFactors, RotaryLayout},
         encoder::{
-            EncoderDefinition, EncoderFfn, EncoderLayerDefinition, EncoderNormPlacement,
-            EncoderPooling, EncoderPosEncoding, EncoderPositions, EncoderQkNorm, NormSpec,
+            ClassificationHead, ClassificationTask, EncoderDefinition, EncoderFfn, EncoderHead,
+            EncoderLayerDefinition, EncoderNormPlacement, EncoderPooling, EncoderPosEncoding,
+            EncoderPositions, EncoderQkNorm, NormSpec,
         },
     },
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
-use std::num::NonZeroUsize;
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +58,7 @@ struct Config {
     max_position_embeddings: usize,
     hidden_activation: Option<String>,
     classifier_activation: Option<String>,
+    classifier_pooling: Option<String>,
     layer_norm_eps: Option<f32>,
     norm_eps: Option<f32>,
     norm_bias: Option<bool>,
@@ -74,14 +77,17 @@ struct Config {
     rope_scaling: Option<IgnoredAny>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    num_labels: Option<usize>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
     #[serde(rename = "_name_or_path")]
     _name_or_path: Option<IgnoredAny>,
     #[serde(rename = "attention_dropout")]
     _attention_dropout: Option<IgnoredAny>,
     #[serde(rename = "classifier_dropout")]
     _classifier_dropout: Option<IgnoredAny>,
-    #[serde(rename = "classifier_pooling")]
-    _classifier_pooling: Option<IgnoredAny>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
     #[serde(rename = "embedding_dropout")]
     _embedding_dropout: Option<IgnoredAny>,
     #[serde(rename = "mlp_dropout")]
@@ -90,6 +96,10 @@ struct Config {
     _deterministic_flash_attn: Option<IgnoredAny>,
     #[serde(rename = "gradient_checkpointing")]
     _gradient_checkpointing: Option<IgnoredAny>,
+    #[serde(rename = "reference_compile")]
+    _reference_compile: Option<IgnoredAny>,
+    #[serde(rename = "unpad_no_grad")]
+    _unpad_no_grad: Option<IgnoredAny>,
     #[serde(rename = "initializer_range")]
     _initializer_range: Option<IgnoredAny>,
     #[serde(rename = "initializer_cutoff_factor")]
@@ -123,6 +133,7 @@ struct Geometry {
     local_base: f64,
     local_width: usize,
     attention: Vec<AttentionKind>,
+    classification: Option<(ClassificationTask, usize)>,
 }
 
 fn activation(value: Option<&str>, field: &str) -> Result<Activation> {
@@ -164,12 +175,29 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
     let mut c: Config = serde_json::from_slice(bytes)
         .context("read ModernBERT config.json; supply the original data-only ModernBERT config")?;
     let head = checkpoint_head(c.architectures.as_deref(), "ModernBert")?;
-    ensure!(
-        matches!(head, CheckpointHead::Base | CheckpointHead::MaskedLanguage)
-            && matches!(task, EncoderTask::Features | EncoderTask::MaskedLanguage),
-        "ModernBERT supports feature extraction and masked-language logits; use ModernBertModel or ModernBertForMaskedLM with a matching task"
-    );
     task.validate_checkpoint(head, "ModernBERT")?;
+    let labels = task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
+    let classification = match head {
+        CheckpointHead::SequenceClassification => {
+            let pooling = match c.classifier_pooling.as_deref().unwrap_or("cls") {
+                "cls" => ClassificationTask::SequenceCls,
+                "mean" => ClassificationTask::SequenceMean,
+                value => anyhow::bail!(
+                    "ModernBERT classifier_pooling={value:?} is unsupported; restore the checkpoint's original cls or mean pooling"
+                ),
+            };
+            Some((
+                pooling,
+                labels.context("resolve ModernBERT sequence label count")?,
+            ))
+        }
+        CheckpointHead::TokenClassification => Some((
+            ClassificationTask::Token,
+            labels.context("resolve ModernBERT token label count")?,
+        )),
+        CheckpointHead::QuestionAnswering => Some((ClassificationTask::Span, 2)),
+        CheckpointHead::Base | CheckpointHead::MaskedLanguage => None,
+    };
     for (field, n) in [
         ("hidden_size", c.hidden_size),
         ("intermediate_size", c.intermediate_size),
@@ -272,6 +300,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         )?,
         local_width,
         attention,
+        classification,
     };
     let dtype = declared_dtype(c.dtype.as_deref(), c.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
@@ -382,6 +411,23 @@ fn definition(
             c.tie_word_embeddings.unwrap_or(true),
             g.head_activation,
         )?
+    } else if let Some((kind, labels)) = g.classification {
+        if task == EncoderTask::Features {
+            HEAD.omit_transform(&mut roles, head_geometry)?;
+            roles.omit("classifier.weight", &[labels, hidden])?;
+            roles.omit("classifier.bias", &[labels])?;
+            hidden_states_head(hidden)
+        } else {
+            EncoderHead::Classification(Box::new(ClassificationHead {
+                task: kind,
+                transform: Some(HEAD.bind_transform(
+                    &mut roles,
+                    head_geometry,
+                    g.head_activation,
+                )?),
+                output: roles.linear("classifier", labels, hidden, true)?,
+            }))
+        }
     } else {
         if head == CheckpointHead::MaskedLanguage {
             HEAD.omit(&mut roles, head_geometry)?;
@@ -390,7 +436,7 @@ fn definition(
     };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
-            "unexpected ModernBERT tensor {name:?}; restore the original encoder and declared mask head"
+            "unexpected ModernBERT tensor {name:?}; restore the original encoder and declared task head"
         );
     }
     Ok(EncoderDefinition {

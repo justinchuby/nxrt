@@ -2,7 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -86,7 +86,7 @@ const GENERATOR: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "classifier.dense",
     output: "classifier.out_proj",
-    activation: ClassifierActivation::GeluErf,
+    activation: ClassifierActivation::Elementwise(Activation::GeluErf),
 };
 
 const DISC_TRANSFORM: &str = "discriminator_predictions.dense";
@@ -112,14 +112,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             Head::Encoder(head)
         }
     };
-    let labels = if matches!(head, Head::Encoder(h) if h.uses_label_mapping()) {
-        Some(label_count(
-            c.num_labels,
-            c.id2label.as_ref(),
-            c.label2id.as_ref(),
-        )?)
-    } else {
-        None
+    let labels = match head {
+        Head::Encoder(h) => task_labels(h, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?,
+        Head::Discriminator => None,
     };
     ensure!(
         !c.is_decoder.unwrap_or(false) && !c.add_cross_attention.unwrap_or(false),
@@ -184,7 +179,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         positions: c.max_position_embeddings,
         context: c.max_position_embeddings,
         token_types: Some(c.type_vocab_size),
-        relative_bias: None,
+        position_encoding: Default::default(),
         normalization: Default::default(),
         epsilon: c.layer_norm_eps,
         activation,
@@ -221,6 +216,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                             labels.context("resolve the ELECTRA token label count")?,
                             task,
                         );
+                    }
+                    Head::Encoder(CheckpointHead::QuestionAnswering) => {
+                        return span_prediction(roles, hidden, task);
                     }
                     Head::Discriminator => {
                         if task == EncoderTask::ReplacedTokenDetection {
