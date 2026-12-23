@@ -1937,6 +1937,8 @@ fn check_governed_cuda_legacy_region(
     );
 
     let invocation = kernel.prepare_device_invocation(&[PluginOutputDisposition::Host])?;
+    let bound = kernel.prepare_device_invocation(&[PluginOutputDisposition::Resident])?;
+    let stream = bound.open_device_stream()?;
     let cases: [(&[f32], &[f32]); 2] = if symbolic {
         [
             (&[-3., 2.], &[1., 5.]),
@@ -1972,7 +1974,40 @@ fn check_governed_cuda_legacy_region(
                 .flat_map(f32::to_ne_bytes)
                 .collect::<Vec<_>>()
         );
+        if with_weights {
+            let mut undersized = bound.prepare_bound_dispatch(
+                &stream,
+                &[&resident],
+                vec![stream.allocate(bytes.len())?],
+                vec![stream.allocate(1)?],
+                extents.as_ref(),
+            )?;
+            let Err(error) = undersized.enqueue()?.finish() else {
+                panic!("an undersized caller scratch loan must not fall back to allocation");
+            };
+            assert!(
+                error.to_string().contains("1 bytes of caller backing"),
+                "{error}"
+            );
+        }
+        let output = stream.allocate(bytes.len())?;
+        let scratch = (0..4)
+            .map(|_| stream.allocate(256))
+            .collect::<Result<Vec<_>, _>>()?;
+        let pending = bound
+            .prepare_bound_dispatch(
+                &stream,
+                &[&resident],
+                vec![output],
+                scratch,
+                extents.as_ref(),
+            )?
+            .enqueue()?;
+        let outputs = pending.finish()?;
+        assert_eq!(&stream.readback(&outputs[0])?, bytes);
     }
+    drop(stream);
+    drop(bound);
     drop(invocation);
     drop(kernel);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
