@@ -3357,6 +3357,41 @@ pub(crate) struct HeterogeneousExecutor {
 }
 
 impl HeterogeneousExecutor {
+    /// A single compiled region may still omit unused inputs or forward
+    /// outputs outside Compute. Independent invocations cannot route those.
+    pub(crate) fn whole_device_kernel(
+        &self,
+    ) -> Option<(
+        &crate::PluginExecutionProvider,
+        &nxrt_ep_api::abi::PluginCompiledKernel,
+    )> {
+        let [part] = self.partitions.as_slice() else {
+            return None;
+        };
+        let PartitionRunner::Device(call) = &part.runner else {
+            return None;
+        };
+        if !part
+            .input_feeds
+            .iter()
+            .all(|f| matches!(f.source, InputSource::External))
+            || !part
+                .input_feeds
+                .iter()
+                .map(|f| f.value)
+                .eq(self.graph.inputs().iter().copied())
+            || part.output_values.as_slice() != self.graph.outputs()
+        {
+            return None;
+        }
+        let owner = self
+            .providers
+            .get(&part.partition.ep)?
+            .as_any()?
+            .downcast_ref()?;
+        Some((owner, call.invocation.kernel()))
+    }
+
     pub(crate) fn build(
         plan: HeterogeneousPlan,
         graph: &Graph,

@@ -348,6 +348,17 @@ A complete Device offer becomes one region, with no Host discovery. A
 complete set of disjoint Device regions uses the same planner and preserves
 resident edges. Without a complete cover containing at least one Device
 region this entry point returns no plan.
+
+A single Device region whose runtime ports exactly match the session boundary
+also supports independent resident and external input invocations. Both bind
+the existing compiled kernel through its original provider instance. A plan
+with additional regions, reordered ports or forwarded outputs requires the
+session lane to perform routing and cannot expose an independent invocation.
+External producers require a negotiated range validator before preparation
+succeeds. The callback checks the actual address and length on the invocation
+stream after acquisition. Versioned feedback still requires a shared weight
+group and a complete semantic state inventory.
+
 Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
