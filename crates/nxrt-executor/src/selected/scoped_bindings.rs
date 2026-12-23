@@ -3,7 +3,7 @@
 use super::*;
 
 pub fn scoped_host_graph_error() -> RuntimeError {
-    RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires one host-accessible provider; do not reinterpret temporary host backing as persistent device storage".into() }
+    RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires synchronous Host access in every region; use run_host_inputs for plans with Device submissions or private storage".into() }
 }
 
 pub fn scoped_device_binding_error() -> RuntimeError {
@@ -554,7 +554,7 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(inputs, bindings, Default::default())
+        self.run_scoped_bound_outputs(inputs, &[], bindings, Default::default())
     }
 
     pub fn run_with_caller_sized_kv_tails(
@@ -574,12 +574,13 @@ impl Executor {
             positions,
             require_retained,
         )?;
-        self.run_scoped_bound_outputs(inputs, bindings, full_shapes)
+        self.run_scoped_bound_outputs(inputs, &[], bindings, full_shapes)
     }
 
-    fn run_scoped_bound_outputs(
+    pub(super) fn run_scoped_bound_outputs(
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
+        feeds: &[(&str, RegionFeed<'_>)],
         bindings: &mut [DeviceIoBinding],
         compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
     ) -> Result<crate::DeviceBindingOutputs> {
@@ -595,23 +596,22 @@ impl Executor {
         let preserved = external.inputs.keys().copied().collect();
         let mut scope = ScopedBindings::with_external(self, external, inputs);
         let copied = scope.bind_host_inputs(inputs, preserved)?;
-        let result = scope.executor.run_scoped_mode(
-            &copied,
-            &HashMap::new(),
-            &scope.bindings,
-            RunMode::Eager,
-            Some(submission),
-            None,
+        if feeds.is_empty() {
+            return scope
+                .executor
+                .execute_bound_region(&copied, &scope.bindings, submission);
+        }
+        // An earlier region can also supply managed strings. Keep those
+        // as tensors and stage only the Host views that could not be lent.
+        let mut staged = SmallVec::<[(&str, RegionFeed<'_>); 8]>::from_slice(feeds);
+        staged.extend(
+            copied
+                .iter()
+                .map(|(name, view)| (*name, RegionFeed::Host(view))),
         );
-        scope.executor.release_workspaces()?;
-        let ScopedRunResult::Executed(outputs) = result? else {
-            unreachable!("scoped Host execution is eager")
-        };
-        outputs.into_iter().map(|output| match output {
-            None => Ok(None),
-            Some(SessionOutput::Tensor(tensor)) => Ok(Some(tensor)),
-            Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_)) => Err(RuntimeError::SequenceOp { op:"<graph output>".into(),reason:"scoped Host/device binding execution requires tensor graph outputs; use run_outputs for container graph outputs".into() }),
-        }).collect()
+        scope
+            .executor
+            .execute_bound_region(&staged, &scope.bindings, submission)
     }
 
     pub(super) fn run_with_capture_scope(

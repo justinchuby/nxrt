@@ -71,13 +71,14 @@ use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 enum CoverInputs<'a> {
     Tensors(&'a [(&'a str, &'a Tensor)]),
     Host(&'a [(&'a str, crate::HostTensorRef<'a>)]),
+    ScopedHost(&'a [(&'a str, crate::HostTensorRef<'a>)]),
 }
 
 impl<'a> CoverInputs<'a> {
     fn get(self, index: usize) -> RegionFeed<'a> {
         match self {
             Self::Tensors(inputs) => RegionFeed::Tensor(inputs[index].1),
-            Self::Host(inputs) => RegionFeed::Host(&inputs[index].1),
+            Self::Host(inputs) | Self::ScopedHost(inputs) => RegionFeed::Host(&inputs[index].1),
         }
     }
 }
@@ -3328,6 +3329,7 @@ impl HeterogeneousExecutor {
         let input_feeds = &part.input_feeds;
         let output_values = &part.output_values;
         let mut normal_inputs = Vec::new();
+        let mut loans = smallvec::SmallVec::<[(&str, crate::HostTensorRef<'_>); 4]>::new();
         for RegionInput {
             value,
             name,
@@ -3337,6 +3339,11 @@ impl HeterogeneousExecutor {
         {
             if matches!(source, InputSource::External) {
                 match Self::producerless_source(&self.graph, *value, &self.inputs, inputs)? {
+                    ProducerlessSource::ExternalInput(RegionFeed::Host(view))
+                        if matches!(inputs, CoverInputs::ScopedHost(_)) =>
+                    {
+                        loans.push((name.as_str(), *view));
+                    }
                     ProducerlessSource::ExternalInput(tensor) => {
                         normal_inputs.push((name.as_str(), tensor));
                     }
@@ -3443,7 +3450,7 @@ impl HeterogeneousExecutor {
             bindings.push(unsafe { child.device_binding_from_external_memory(spec)? });
         }
 
-        let returned = child.run_region(&normal_inputs, &mut bindings)?;
+        let returned = child.run_region(&normal_inputs, &loans, &mut bindings)?;
         drop(bindings);
         if returned.len() != output_values.len() {
             return Err(SessionError::Internal(
@@ -3866,6 +3873,24 @@ impl HeterogeneousExecutor {
         self.run_with_device_lane(CoverInputs::Host(inputs), &mut DeviceCoverLane::default())
     }
 
+    pub(crate) fn run_scoped_host_inputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+    ) -> Result<Vec<Tensor>> {
+        // Check the entire schedule before a prefix can observe a caller loan.
+        if self.first_device.is_some()
+            || self
+                .native_regions()
+                .any(|region| !region.device_id().is_host_accessible())
+        {
+            return Err(crate::executor::scoped_host_graph_error().into());
+        }
+        self.run_with_device_lane(
+            CoverInputs::ScopedHost(inputs),
+            &mut DeviceCoverLane::default(),
+        )
+    }
+
     fn run_with_device_lane(
         &mut self,
         inputs: CoverInputs<'_>,
@@ -3873,7 +3898,9 @@ impl HeterogeneousExecutor {
     ) -> Result<Vec<Tensor>> {
         match inputs {
             CoverInputs::Tensors(values) => self.inputs.bind(values)?,
-            CoverInputs::Host(values) => self.inputs.bind_host(values)?,
+            CoverInputs::Host(values) | CoverInputs::ScopedHost(values) => {
+                self.inputs.bind_host(values)?
+            }
         }
         if self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = Some(self.open_cover_stream()?);

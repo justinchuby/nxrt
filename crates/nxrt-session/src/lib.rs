@@ -2993,7 +2993,7 @@ impl InferenceSession {
     /// staging. Inputs also published as graph outputs retain the existing
     /// owned-staging fallback. Every loan ends on return, error or unwind;
     /// scoped addresses cannot enter capture/replay or pinned workspace lanes.
-    /// Requires one Host provider and tensor graph outputs.
+    /// Requires synchronous Host access in every region and tensor graph outputs.
     pub fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],

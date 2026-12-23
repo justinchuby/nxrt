@@ -210,8 +210,12 @@ current tensors again, including any input returned directly as an output.
 the first region executes. Mixed regions borrow the current call's fixed-width
 Host views and retain only argument indices between invocations. Padding stays
 outside the logical span. A forwarded view becomes an owned graph output.
-Ordinary executor staging and planned Device uploads still apply. The separate
-`run_scoped_host_inputs` API and graph capture keep their existing restrictions.
+Ordinary executor staging and planned Device uploads still apply.
+`run_scoped_host_inputs` checks the whole schedule for synchronous Host access
+before dispatch. Each consuming region borrows eligible aligned views through
+the same binding scope as a whole graph, including the original backing proof.
+Ineligible views use owned staging. Device submissions require the ordinary
+input API. Scoped addresses never authorize capture or replay.
 
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the

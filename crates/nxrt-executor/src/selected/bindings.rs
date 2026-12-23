@@ -1834,8 +1834,12 @@ impl Executor {
     pub fn run_region(
         &mut self,
         inputs: &[(&str, RegionFeed<'_>)],
+        loans: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
+        if !loans.is_empty() {
+            return self.run_scoped_bound_outputs(loans, inputs, bindings, HashMap::new());
+        }
         self.run_device_bindings(inputs, bindings, RunBindingLifetime::Scoped)
     }
 
@@ -1849,15 +1853,25 @@ impl Executor {
             self.begin_device_validation_submission_for_bindings(bindings)?;
         let mut external = self.prepare_external_bindings(bindings)?;
         external.lifetime = lifetime;
+        let result = self.execute_bound_region(inputs, &external, validation_submission);
+        self.scratch_external_bindings = external.into_scratch();
+        result
+    }
+
+    pub(super) fn execute_bound_region<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        external: &ExternalBindings<'_>,
+        submission: DeviceValidationSubmission,
+    ) -> Result<crate::DeviceBindingOutputs> {
         let result = self.run_scoped_mode(
             inputs,
             &HashMap::new(),
-            &external,
+            external,
             RunMode::Eager,
-            Some(validation_submission),
+            Some(submission),
             None,
         );
-        self.scratch_external_bindings = external.into_scratch();
         self.release_workspaces()?;
         let outputs = match result? {
             ScopedRunResult::Executed(outputs) => outputs,

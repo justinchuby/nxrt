@@ -133,10 +133,13 @@ mod paged_state;
 pub use paged_state::{
     BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
     PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedStepResult, PagedStoreBusy,
-    PendingPagedChunk, PendingPagedLayers, PendingPagedStep, StagedKvStep,
+    PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix, SparsePagedLayers,
+    StagedKvStep,
 };
 mod parameter_bindings;
 mod prefix_window;
+mod recovery;
+pub use recovery::{RecoveryCuts, RecoveryPlan};
 mod request_bindings;
 pub(crate) mod resident;
 pub(crate) mod sequence_state;

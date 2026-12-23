@@ -1074,7 +1074,7 @@ struct MixedFixture {
     books: Arc<LedgerGovernor>,
 }
 
-fn mixed_fixture() -> MixedFixture {
+fn mixed_fixture(with_factor: bool) -> MixedFixture {
     use nxrt_ir::{Attribute, static_shape};
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
     let manager = ProcessMemoryManager::new().unwrap();
@@ -1117,6 +1117,13 @@ fn mixed_fixture() -> MixedFixture {
     let square = g.create_named_value("square", DataType::Float32, static_shape(shape));
     let y = g.create_named_value("y", DataType::Float32, static_shape(shape));
     g.add_input(x);
+    let factor = if with_factor {
+        let z = g.create_named_value("z", DataType::Float32, static_shape(shape));
+        g.add_input(z);
+        z
+    } else {
+        f
+    };
     g.add_output(y);
     let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![f]);
     cast.attributes.insert(
@@ -1127,7 +1134,7 @@ fn mixed_fixture() -> MixedFixture {
     g.insert_node(Node::new(
         NodeId(0),
         "Mul",
-        vec![Some(f), Some(f)],
+        vec![Some(f), Some(factor)],
         vec![square],
     ));
     g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(square)], vec![y]));
@@ -1163,8 +1170,24 @@ fn mlx_mixed_session_imports_warmed_cpu_boundary() {
         memory,
         manager,
         books,
-    } = mixed_fixture();
-    for (i, (byte, expected)) in [(0x38, -1.0f32), (0x40, -4.), (0x44, -9.)]
+    } = mixed_fixture(true);
+    // z is a direct graph input of the second region. Its registered owner
+    // must survive routing alongside f, the warmed CPU-produced boundary.
+    let cpu = CpuExecutionProvider::initialized_with_resources(
+        CpuMemoryResources::default()
+            .with_buffer_memory(memory.clone())
+            .unwrap(),
+    )
+    .unwrap();
+    let factor = HostTensorAllocator::new(Arc::new(cpu))
+        .unwrap()
+        .prepare_retained_host_cache(
+            Tensor::from_f32(&shape, &vec![5.; shape[0]]).unwrap(),
+            shape[0] * 4,
+        )
+        .unwrap();
+    assert!(factor.retained_host_owner().is_some());
+    for (i, (byte, expected)) in [(0x38, -5.0f32), (0x40, -10.), (0x44, -15.)]
         .into_iter()
         .enumerate()
     {
@@ -1178,22 +1201,29 @@ fn mlx_mixed_session_imports_warmed_cpu_boundary() {
         )
         .unwrap();
         let y = session
-            .run_host_inputs(&[("x", x.borrow_host().unwrap())])
+            .run_scoped_host_inputs(&[
+                ("z", factor.borrow_host().unwrap()),
+                ("x", x.borrow_host().unwrap()),
+            ])
             .unwrap();
         assert_eq!(y[0].to_vec_f32(), vec![expected; shape[0]]);
     }
+    drop(factor);
     drop(session);
     memory.trim_idle(u64::MAX).unwrap();
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert_eq!(books.used(Tier::Host), 0);
     let events: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(trace).unwrap()).unwrap();
-    let modes = events
-        .iter()
-        .filter(|e| e["cat"] == "ep.input_wrap")
-        .map(|e| e["args"]["mode"].as_str().unwrap())
-        .collect::<Vec<_>>();
-    assert_eq!(modes, ["scoped", "created", "reused"]);
+    let modes = |port: u64| {
+        events
+            .iter()
+            .filter(|e| e["cat"] == "ep.input_wrap" && e["args"]["input"] == port)
+            .map(|e| e["args"]["mode"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(modes(0), ["scoped", "created", "reused"]);
+    assert_eq!(modes(1), ["created", "reused", "reused"]);
     assert!(events.iter().any(|e| e["cat"] == "ep.path"
         && e["args"]["path"] == "general"
         && e["args"]["cache"] == "HIT"));
@@ -1213,7 +1243,7 @@ fn mlx_mixed_failed_join_blocks_cpu_overwrite() {
     let worker = std::thread::spawn(move || {
         let MixedFixture {
             mut session, shape, ..
-        } = mixed_fixture();
+        } = mixed_fixture(false);
         session.warmup(&[]).unwrap();
         let mut run = |byte| {
             let x = Tensor::from_raw(
