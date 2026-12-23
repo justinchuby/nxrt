@@ -24,10 +24,7 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("clip")
-    .with_vision(prepare)
-    .with_explicit_component("import_clip_text_checkpoint");
-pub(crate) const TOWER: FamilyRegistration = FamilyRegistration::new("clip_vision_model")
+pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("clip_vision_model")
     .with_explicit_component("import_clip_vision_checkpoint");
 
 const MODEL: &str = "CLIPForImageClassification";
@@ -100,14 +97,14 @@ struct PairedConfig {
     _name_or_path: Option<IgnoredAny>,
 }
 
-struct TowerProfile {
+pub(crate) struct TowerProfile {
     geometry: Geometry,
     projected_width: Option<usize>,
     paired: bool,
 }
 
 impl TowerProfile {
-    fn read(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self> {
         let identity = checkpoint_identity(bytes)?;
         let (geometry, projected_width, paired) = match identity.model_type.as_str() {
             "clip" => {
@@ -157,7 +154,11 @@ impl TowerProfile {
         })
     }
 
-    fn bind(&self, source: &AdmittedSafeTensors) -> Result<PooledVisionTower> {
+    pub(crate) fn image_size(&self) -> usize {
+        self.geometry.image
+    }
+
+    pub(crate) fn bind(&self, source: &AdmittedSafeTensors) -> Result<PooledVisionTower> {
         let prefixed = format!("vision_model.{PATCH}");
         let prefix = match (
             source.tensor_bytes(PATCH).is_some(),
@@ -324,7 +325,7 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
     ensure!(
         c.model_type == "clip"
             && matches!(c.architectures.as_deref(), Some([name]) if name == MODEL),
-        "CLIP vision classification requires model_type \"clip\" and architectures [\"{MODEL}\"]; got {:?} and {:?}. Joint CLIPModel is not supported",
+        "CLIP vision classification requires model_type \"clip\" and architectures [\"{MODEL}\"]; got {:?} and {:?}. Use import_clip_checkpoint for paired CLIPModel scoring",
         c.model_type,
         c.architectures
     );

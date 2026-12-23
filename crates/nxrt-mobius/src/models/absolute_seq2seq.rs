@@ -183,7 +183,27 @@ impl AbsoluteSequence {
     ) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("absolute_pooled_text");
-        let (ids, hidden) = self.encode_tokens(&mut graph, encoder, true)?;
+        let projection = projection.map(|weight| self.linear(weight)).transpose()?;
+        let (hidden, pooled) =
+            self.encode_pooled_text(&mut graph, encoder, pool, projection.as_ref())?;
+        if projection.is_some() {
+            graph.output("text_embeds", &pooled)?;
+            graph.output("last_hidden_state", &hidden)?;
+        } else {
+            graph.output("last_hidden_state", &hidden)?;
+            graph.output("pooler_output", &pooled)?;
+        }
+        graph.finish()
+    }
+
+    pub(crate) fn encode_pooled_text(
+        &self,
+        graph: &mut GraphBuilder,
+        encoder: &EncoderStack,
+        pool: TokenPool,
+        projection: Option<&Linear>,
+    ) -> Result<(Value, Value)> {
+        let (ids, hidden) = self.encode_tokens(graph, encoder, true)?;
         let mut op = graph.ops();
         let candidates = match pool {
             TokenPool::GreatestTokenId => ids,
@@ -206,15 +226,12 @@ impl AbsoluteSequence {
             &[(&hidden).into(), (&index).into()],
             &[("batch_dims", Attribute::Int(1))],
         )?;
-        if let Some(weight) = projection {
-            let projected = self.linear(weight)?.forward(&mut op, pooled)?;
-            graph.output("text_embeds", &projected)?;
-            graph.output("last_hidden_state", &hidden)?;
+        let pooled = if let Some(projection) = projection {
+            projection.forward(&mut op, pooled)?
         } else {
-            graph.output("last_hidden_state", &hidden)?;
-            graph.output("pooler_output", &pooled)?;
-        }
-        graph.finish()
+            pooled
+        };
+        Ok((hidden, pooled))
     }
 
     fn encode_tokens(
@@ -406,7 +423,7 @@ impl AbsoluteSequence {
             })
     }
 
-    fn linear(&self, weights: &LinearWeights) -> Result<Linear> {
+    pub(crate) fn linear(&self, weights: &LinearWeights) -> Result<Linear> {
         if weights.scale.is_some() {
             return Err(invalid(format!(
                 "projection {:?} does not accept a separate weight scale",

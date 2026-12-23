@@ -63,6 +63,22 @@ impl PooledVisionTower {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("pooled_vision");
+        let outputs = self.encode_images(&mut graph)?;
+        if self.projection.is_some() {
+            graph.output("image_embeds", &outputs.pooled)?;
+            graph.output("last_hidden_state", &outputs.hidden)?;
+        } else {
+            graph.output("last_hidden_state", &outputs.hidden)?;
+            graph.output("pooler_output", &outputs.pooled)?;
+        }
+        graph.finish()
+    }
+
+    pub(super) fn projection_width(&self) -> Option<usize> {
+        self.projection.as_ref().map(Linear::output_width)
+    }
+
+    pub(super) fn encode_images(&self, graph: &mut GraphBuilder) -> Result<PooledVisionFeatures> {
         let batch = graph.symbol("images")?;
         let pixel = graph.input(
             "pixel_values",
@@ -74,14 +90,6 @@ impl PooledVisionTower {
                 (self.backbone.encoder.grid.width * self.backbone.patch_size).into(),
             ],
         )?;
-        let outputs = self.encode(&mut graph.ops(), pixel)?;
-        if self.projection.is_some() {
-            graph.output("image_embeds", &outputs.pooled)?;
-            graph.output("last_hidden_state", &outputs.hidden)?;
-        } else {
-            graph.output("last_hidden_state", &outputs.hidden)?;
-            graph.output("pooler_output", &outputs.pooled)?;
-        }
-        graph.finish()
+        self.encode(&mut graph.ops(), pixel)
     }
 }
