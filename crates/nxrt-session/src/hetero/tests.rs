@@ -331,7 +331,7 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
 
     fn compile_selected_host_region(
         &self,
-        _: &Graph,
+        graph: &Graph,
         claim: &SourceRegionClaim,
         context: &nxrt_ir::graph_rewrite::PassContext,
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
@@ -350,6 +350,15 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
             .lock()
             .unwrap()
             .push(context.model_path().map(Path::to_path_buf));
+        if let [member] = claim.node_ids.as_slice()
+            && self
+                .device_sized
+                .contains(&graph.node(*member).op_type.as_str())
+        {
+            let mut node = graph.node(*member).clone();
+            node.set_runtime_artifact(Arc::new(()));
+            return Ok(node);
+        }
         Err(nxrt_ep_api::EpError::KernelFailed(
             "recorded model source path".into(),
         ))
@@ -2568,6 +2577,7 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
         },
         &limits,
         None,
+        None,
     )
     .unwrap();
     let input = Tensor::from_i64(&[2], &[15, -20]).unwrap();
@@ -3693,6 +3703,7 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
             ..Default::default()
         },
         &limits,
+        None,
         None,
     ) else {
         panic!("the path probe must stop during compilation");
@@ -5818,6 +5829,63 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
 }
 
 #[test]
+fn ordered_extracted_host_region_does_not_hide_compiled_boundary_failure() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let mut invalid_host = AcceleratorEp::device_sized(vec!["Relu"]);
+    invalid_host.allowed = vec!["Relu"];
+    invalid_host.host_model_paths = Some(Arc::new(Mutex::new(Vec::new())));
+    let order = crate::ExecutionProviderOrder::new(accel_slot(0, vec!["Neg"]).provider)
+        .then(Arc::new(invalid_host));
+    let error = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights(),
+        order,
+        false,
+        true,
+        Some(cpu_slot(2).provider),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .err()
+    .expect("an accepted Host artifact with an incompatible boundary must fail");
+    assert!(
+        matches!(
+            error,
+            SessionError::HeterogeneousExecutionUnsupported { .. }
+        ) && error.to_string().contains("DeviceWorkspace"),
+        "{error}"
+    );
+}
+
+#[test]
+fn ordered_extracted_boundary_decline_precedes_compiled_host_work() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let mut host = AcceleratorEp::new(vec!["Neg"]);
+    host.host_model_paths = Some(Arc::new(Mutex::new(Vec::new())));
+    let host = Arc::new(host);
+    let order = crate::ExecutionProviderOrder::new(host.clone())
+        .then(Arc::new(AcceleratorEp::device_sized(vec!["Relu"])));
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights(),
+        order,
+        false,
+        true,
+        Some(cpu_slot(2).provider),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert!(session.heterogeneous_placement_report().is_none());
+    assert!(host.compiled_host_claims.lock().unwrap().is_empty());
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled() {
     use crate::ExecutionProviderOrder;
 
@@ -5846,11 +5914,47 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
     assert!(report.contains("1 node(s) on async_accel_ep"));
     assert!(report.contains("1 node(s) on cpu_ep"));
     assert!(report.contains("2 cross-provider transfer(s)"));
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &mixed else {
+        panic!("ordered providers and CPU fallback should form a mixed plan");
+    };
+    let [first, second, fallback] = execution.plan.partitions.as_slice() else {
+        panic!("expected two legacy regions and one compiled CPU fallback region");
+    };
+    assert!(matches!(first.execution, PartitionExecution::Extracted));
+    assert!(matches!(second.execution, PartitionExecution::Extracted));
+    assert_eq!(fallback.ep, EpId(2));
+    assert!(matches!(
+        fallback.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
     assert_eq!(
         mixed.run(&inputs).unwrap()[0].as_bytes(),
         expected[0].as_bytes()
     );
     assert_eq!(waits.load(Ordering::Relaxed), 1);
+
+    let mut legacy_fallback = crate::session_build::build_ordered_with_mode(
+        graph.clone(),
+        weights(),
+        order(),
+        false,
+        true,
+        Some(Arc::new(CpuExecutionProvider::new().unwrap())),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &legacy_fallback else {
+        panic!("a fallback without a compiled context should retain ordinary mixed placement");
+    };
+    let fallback = execution
+        .plan
+        .partitions
+        .iter()
+        .find(|part| part.ep == EpId(2))
+        .expect("an ordinary CPU fallback region");
+    assert!(matches!(fallback.execution, PartitionExecution::Extracted));
+    assert_byte_identical(&legacy_fallback.run(&inputs).unwrap(), &expected);
 
     let mut single = crate::session_build::build_ordered_with_mode(
         graph,
@@ -7064,6 +7168,7 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
                 ..Default::default()
             },
             &limits,
+            None,
             None,
         )
         .unwrap();

@@ -555,7 +555,14 @@ pub fn plan_with_host_region_discovery(
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
 ) -> Result<HeterogeneousPlan> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, None, false)?;
+    let regions = discover_host_region_cover(
+        graph,
+        providers,
+        weights,
+        limits,
+        None,
+        HostDiscoveryMode::Explicit,
+    )?;
     plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))
 }
 
@@ -566,7 +573,14 @@ pub(crate) fn plan_automatic_host_split(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, true)?;
+    let regions = discover_host_region_cover(
+        graph,
+        providers,
+        weights,
+        limits,
+        model_path,
+        HostDiscoveryMode::Automatic,
+    )?;
     let primary = providers[0].ep;
     if !regions.iter().any(|region| {
         region.ep == primary && matches!(region.execution, PartitionExecution::CompiledHost(_))
@@ -586,10 +600,17 @@ pub(crate) fn plan_ordered_host_split(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, false)?;
-    if regions
+    let regions = discover_host_region_cover(
+        graph,
+        providers,
+        weights,
+        limits,
+        model_path,
+        HostDiscoveryMode::Ordered,
+    )?;
+    if !regions
         .iter()
-        .any(|region| !matches!(region.execution, PartitionExecution::CompiledHost(_)))
+        .any(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
         || regions
             .first()
             .is_none_or(|first| regions.iter().all(|region| region.ep == first.ep))
@@ -601,21 +622,36 @@ pub(crate) fn plan_ordered_host_split(
     Ok(Some(plan))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostDiscoveryMode {
+    Explicit,
+    Automatic,
+    Ordered,
+}
+
 fn discover_host_region_cover(
     graph: &Graph,
     providers: &[ProviderPlacement],
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
-    automatic: bool,
+    mode: HostDiscoveryMode,
 ) -> Result<Vec<Partition>> {
     validate_source_for_host_regions(graph, providers, limits)?;
+    if mode == HostDiscoveryMode::Ordered {
+        validate_ordered_legacy_claims(
+            graph,
+            providers
+                .iter()
+                .filter(|slot| slot.provider.host_region_compiler().is_none()),
+        )?;
+    }
     let cache = source_view_cache(graph)?;
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights);
     let discovery = HostOfferDiscovery {
         initializers: &resolver,
         model_path,
-        automatic,
+        automatic: mode == HostDiscoveryMode::Automatic,
     };
     Ok(
         select_priority_regions(graph, &cache, providers, Vec::new(), Some(discovery))?
@@ -1030,6 +1066,7 @@ impl HeterogeneousExecutor {
             log_growing_symbols,
             preparation,
             limits,
+            None,
             None,
             compiled,
             scratch_bytes_per_region,
@@ -2098,6 +2135,14 @@ pub(crate) fn classify_ordered_mixed_placement(
     limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
     validate_execution_subset(graph)?;
+    validate_ordered_legacy_claims(graph, providers)?;
+    classify_placement(graph, providers, limits)
+}
+
+fn validate_ordered_legacy_claims<'a>(
+    graph: &Graph,
+    providers: impl IntoIterator<Item = &'a ProviderPlacement>,
+) -> Result<()> {
     for slot in providers {
         let claims = nxrt_ep_api::GraphKernelClaims::query(slot.provider.as_ref(), graph)?;
         if graph.nodes().iter().any(|(id, _)| claims.contains(id)) {
@@ -2109,7 +2154,7 @@ pub(crate) fn classify_ordered_mixed_placement(
             });
         }
     }
-    classify_placement(graph, providers, limits)
+    Ok(())
 }
 
 /// Human-readable, per-op placement summary for diagnostics and fail-closed
@@ -2897,6 +2942,7 @@ impl HeterogeneousExecutor {
             crate::PreparationOptions::DISABLED,
             limits,
             None,
+            None,
         )
     }
 
@@ -2914,6 +2960,7 @@ impl HeterogeneousExecutor {
         preparation: crate::PreparationOptions,
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+        ordered_extracted_fallback: Option<&Arc<dyn ExecutionProvider>>,
     ) -> Result<Self> {
         Self::build_with_device_regions(
             plan,
@@ -2925,6 +2972,7 @@ impl HeterogeneousExecutor {
             preparation,
             limits,
             shared_weights,
+            ordered_extracted_fallback,
             HashMap::new(),
             0,
         )
@@ -2944,6 +2992,7 @@ impl HeterogeneousExecutor {
         preparation: crate::PreparationOptions,
         limits: &OnnxLoadLimits,
         shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
+        ordered_extracted_fallback: Option<&Arc<dyn ExecutionProvider>>,
         mut device_kernels: HashMap<NodeId, (Vec<ValueId>, nxrt_ep_api::abi::PluginCompiledKernel)>,
         device_scratch_bytes: usize,
     ) -> Result<Self> {
@@ -3009,11 +3058,93 @@ impl HeterogeneousExecutor {
             .partitions
             .iter()
             .any(|part| part.execution != PartitionExecution::Extracted);
+        let mut host_preparation = None;
+        let mut build_native = |partition: &Partition,
+                                provider: &Arc<dyn ExecutionProvider>,
+                                offer: Option<&SourceRegionClaim>|
+         -> Result<_> {
+            let extraction = match offer {
+                None => extract_subgraph(&graph, partition),
+                Some(offer) => extract_compiled_host_region(
+                    &graph,
+                    partition,
+                    offer,
+                    provider.as_ref(),
+                    host_preparation.get_or_insert_with(|| {
+                        let context = preparation.pass_context(weights, false);
+                        if let Some(path) = plan.host_model_path.as_deref() {
+                            context.with_model_path(path)
+                        } else {
+                            context
+                        }
+                    }),
+                    execution_resources.as_ref(),
+                )?,
+            };
+            let ordered_fallback = ordered_extracted_fallback
+                .filter(|_| partition.execution == PartitionExecution::Extracted);
+            // A compiling facade cannot supply a legacy region's leaf kernels.
+            let fallback_ep = ordered_fallback
+                .filter(|provider| provider.host_region_compiler().is_none())
+                .cloned()
+                .or_else(|| {
+                    providers
+                        .iter()
+                        .find(|entry| {
+                            entry.provider.device_type() == DeviceType::Cpu
+                                && (!has_compiled_regions
+                                    || entry.provider.host_region_compiler().is_none())
+                        })
+                        .map(|entry| Arc::clone(&entry.provider))
+                });
+            let executor = crate::session_build::build_region(
+                extraction.graph,
+                Arc::clone(weights),
+                Arc::clone(provider),
+                preparation,
+                log_growing_symbols,
+                crate::executor::BuildEnvironment {
+                    load_limits: *limits,
+                    fallback_ep,
+                    execution_resources: execution_resources.clone(),
+                    node_state_scope: None,
+                    shared_weights: shared_weights.clone(),
+                    model_path: plan.host_model_path.clone(),
+                },
+            )
+            .map_err(|error| {
+                match partition.build_error(&graph, provider.name(), error) {
+                    SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                        if ordered_fallback.is_some() =>
+                    {
+                        SessionError::OrderedProviderDeclined {
+                            reason: placement_summary,
+                        }
+                    }
+                    error => error,
+                }
+            })?;
+            Ok((executor, extraction.input_feeds, extraction.output_values))
+        };
+        // Check the legacy boundaries before compiling any accepted Host offer.
+        // Input materialization below still follows the original execution order.
+        let mut extracted = HashMap::new();
+        if ordered_extracted_fallback.is_some() {
+            for (index, (partition, (provider, offer))) in
+                plan.partitions.iter().zip(&bound_partitions).enumerate()
+            {
+                if partition.execution == PartitionExecution::Extracted {
+                    extracted.insert(index, build_native(partition, provider, *offer)?);
+                }
+            }
+        }
+
         let mut copies = HashSet::new();
         let mut partition_executors = Vec::with_capacity(plan.partitions.len());
         let mut device_ports = HashMap::new();
-        let mut host_preparation = None;
-        for (partition, (provider, offer)) in plan.partitions.iter().zip(bound_partitions) {
+        for (index, (partition, (provider, offer))) in
+            plan.partitions.iter().zip(bound_partitions).enumerate()
+        {
             if partition.execution == PartitionExecution::CompiledDevice {
                 let (inputs, kernel) = device_kernels
                     .remove(&partition.nodes[0])
@@ -3024,7 +3155,7 @@ impl HeterogeneousExecutor {
                 ];
                 let ports = DevicePorts::plan(
                     &graph,
-                    partition_executors.len(),
+                    index,
                     partition.ep,
                     &inputs,
                     &partition.outputs,
@@ -3055,57 +3186,19 @@ impl HeterogeneousExecutor {
                 });
                 continue;
             }
-            let extraction = match offer {
-                None => extract_subgraph(&graph, partition),
-                Some(offer) => extract_compiled_host_region(
-                    &graph,
-                    partition,
-                    offer,
-                    provider.as_ref(),
-                    host_preparation.get_or_insert_with(|| {
-                        let context = preparation.pass_context(weights, false);
-                        if let Some(path) = plan.host_model_path.as_deref() {
-                            context.with_model_path(path)
-                        } else {
-                            context
-                        }
-                    }),
-                    execution_resources.as_ref(),
-                )?,
+            let (executor, input_feeds, output_values) = match extracted.remove(&index) {
+                Some(region) => region,
+                None => build_native(partition, provider, offer)?,
             };
-            let executor = crate::session_build::build_region(
-                extraction.graph,
-                Arc::clone(weights),
-                Arc::clone(provider),
-                preparation,
-                log_growing_symbols,
-                crate::executor::BuildEnvironment {
-                    load_limits: *limits,
-                    fallback_ep: providers
-                        .iter()
-                        .find(|entry| {
-                            entry.provider.device_type() == DeviceType::Cpu
-                                && (!has_compiled_regions
-                                    || entry.provider.host_region_compiler().is_none())
-                        })
-                        .map(|entry| Arc::clone(&entry.provider)),
-                    execution_resources: execution_resources.clone(),
-                    node_state_scope: None,
-                    shared_weights: shared_weights.clone(),
-                    model_path: plan.host_model_path.clone(),
-                },
-            )
-            .map_err(|error| partition.build_error(&graph, provider.name(), error))?;
             partition_executors.push(PartitionExecutor {
                 partition: partition.clone(),
-                input_feeds: extraction
-                    .input_feeds
+                input_feeds: input_feeds
                     .into_iter()
                     .map(|(value, name)| {
                         RegionInput::plan(&graph, &plan, &mut copies, partition, value, name)
                     })
                     .collect::<Result<_>>()?,
-                output_values: extraction.output_values,
+                output_values,
                 runner: PartitionRunner::Native(executor),
                 release_after: Vec::new(),
             });
