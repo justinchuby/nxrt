@@ -699,13 +699,27 @@ impl UnaryKernel {
     }
 }
 
+impl nxrt_ep_api::kernel::OrderedDeviceKernel for UnaryKernel {
+    fn orders_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        native_stream.get() == self.runtime.stream_ptr() as usize
+    }
+
+    unsafe fn enqueue(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        self.run(inputs, outputs)
+    }
+}
+
 impl Kernel for UnaryKernel {
     fn uses_workspace(&self) -> bool {
         false
     }
 
-    fn orders_device_dispatch_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
-        native_stream.get() == self.runtime.stream_ptr() as usize
+    fn ordered_device_dispatch(&self) -> Option<&dyn nxrt_ep_api::kernel::OrderedDeviceKernel> {
+        Some(self)
     }
 
     fn supports_fixed_device_graph(&self) -> bool {

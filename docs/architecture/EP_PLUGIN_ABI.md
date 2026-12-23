@@ -265,6 +265,15 @@ again after the producer finishes. A certified call needs no host-provided Devic
 The certificate does not promise that backend initialization never synchronizes.
 It is independent of Compile-batch ownership and capture support.
 
+The Rust adapter shares this admission check across CUDA unary and ordinary
+HIP pointwise calls. During Compute it also verifies the live
+`nxrt.device_submission` stream before allowing a kernel to defer its wait.
+Only direct resident bindings qualify. Mapped inputs, staging, routed
+intermediates and workspace require the regular execution path. HIP keeps its
+per-launch wait for ordinary ORT calls. Native owns the module and bindings
+through completion or quarantine, including after a failed enqueue. Retained
+Add recording uses its separate graph contract.
+
 An explicitly prepared sequence can change queues inside one runtime.
 The first call uses the issuing stream. Each change also requires
 `CAP_DEVICE_QUEUE_EDGE_V1` for the adjacent compiled calls and their distinct

@@ -556,7 +556,32 @@ impl Pointwise {
     }
 }
 
+enum Dispatch<'a> {
+    Synchronous,
+    Ordered,
+    Record(&'a mut InvocationGraph),
+}
+
+impl nxrt_ep_api::kernel::OrderedDeviceKernel for Pointwise {
+    fn orders_on(&self, native_stream: std::num::NonZeroUsize) -> bool {
+        self.retained.is_none() && self.kernel.stream().addr() == native_stream.get()
+    }
+
+    unsafe fn enqueue(
+        &self,
+        inputs: &[TensorView<'_>],
+        outputs: &mut [TensorMut<'_>],
+    ) -> Result<()> {
+        // SAFETY: The caller retains all bindings and this module through completion.
+        unsafe { self.execute_bound(inputs, outputs, Dispatch::Ordered) }
+    }
+}
+
 impl Kernel for Pointwise {
+    fn ordered_device_dispatch(&self) -> Option<&dyn nxrt_ep_api::kernel::OrderedDeviceKernel> {
+        self.retained.is_none().then_some(self)
+    }
+
     fn supports_metadata_output_shapes(&self) -> bool {
         true
     }
@@ -615,7 +640,8 @@ impl Kernel for Pointwise {
                 "use the retained Native replay path for Add; direct execution is disabled",
             ));
         }
-        self.execute_bound(inputs, outputs, None)
+        // SAFETY: Synchronous launch fences before returning.
+        unsafe { self.execute_bound(inputs, outputs, Dispatch::Synchronous) }
     }
 }
 
@@ -644,16 +670,19 @@ impl DeviceRecordingKernel for Pointwise {
             ));
         }
         spec.check_shapes(left.shape, right.shape, y.shape)?;
-        self.execute_bound(inputs, outputs, Some(recording))
+        // SAFETY: The recording caller retains the certified Add bindings.
+        unsafe { self.execute_bound(inputs, outputs, Dispatch::Record(recording)) }
     }
 }
 
 impl Pointwise {
-    fn execute_bound(
+    /// Ordered and recorded calls require the caller to retain the module
+    /// and all device allocations until the owning submission completes.
+    unsafe fn execute_bound(
         &self,
         inputs: &[TensorView<'_>],
         outputs: &mut [TensorMut<'_>],
-        recording: Option<&mut InvocationGraph>,
+        dispatch: Dispatch<'_>,
     ) -> Result<()> {
         let ([y], [left, ..]) = (outputs, inputs) else {
             return Err(invalid("bind input operands and one output"));
@@ -724,7 +753,7 @@ impl Pointwise {
             }
         }
         if count == 0 {
-            if recording.is_some() {
+            if matches!(dispatch, Dispatch::Record(_)) {
                 return Err(invalid("retained Add requires nonempty logical rows"));
             }
             return Ok(());
@@ -742,17 +771,22 @@ impl Pointwise {
             ptr_arg(&mut kind),
             ptr_arg(&mut layout),
         ];
-        if let Some(recording) = recording {
-            // SAFETY: The ordinary pointwise ABI is unchanged. The retained
-            // host owns the validated operands and output through its fence.
-            return unsafe {
-                self.kernel
-                    .record_graph_node(recording, "retained Add", blocks, THREADS, &mut args)
-            };
+        // SAFETY: The common path validated element sizes, dense extents,
+        // strides and disjoint buffers. HIP copies the launch arguments, and
+        // execute_bound's caller pins all pointed-to storage through completion.
+        unsafe {
+            match dispatch {
+                Dispatch::Synchronous => self.kernel.launch(blocks, THREADS, &mut args),
+                Dispatch::Ordered => self.kernel.enqueue(blocks, THREADS, &mut args),
+                Dispatch::Record(recording) => self.kernel.record_graph_node(
+                    recording,
+                    "retained Add",
+                    blocks,
+                    THREADS,
+                    &mut args,
+                ),
+            }
         }
-        // SAFETY: element sizes, dense extents, broadcast strides and disjoint
-        // device buffers were validated; launch borrows all storage until completion.
-        unsafe { self.kernel.launch(blocks, THREADS, &mut args) }
     }
 }
 
