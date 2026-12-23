@@ -4939,6 +4939,11 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
             .collect::<Vec<_>>();
         let error = executor.run_host_inputs(&views).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
+        let error = executor
+            .run_scoped_host_inputs(&views)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{error}");
         assert!(
             executor
                 .native_regions()
@@ -4952,12 +4957,12 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
             let mut padded = feeds[1].1.as_bytes().to_vec();
             padded.extend_from_slice(&[0xab; 16]);
             let view = crate::HostTensorRef::new(DataType::Float32, &[4], &padded).unwrap();
-            let outputs = executor
-                .run_host_inputs(&[
-                    (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
-                    (feeds[1].0, view),
-                ])
-                .unwrap();
+            let views = [
+                (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
+                (feeds[1].0, view),
+            ];
+            assert_byte_identical(&executor.run_host_inputs(&views).unwrap(), &expected);
+            let outputs = executor.run_scoped_host_inputs(&views).unwrap();
             padded.fill(0);
             outputs
         };
@@ -6544,8 +6549,28 @@ fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
     let limits = OnnxLoadLimits::default();
     let graph = build_chain(&["Relu", "Neg"]);
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let executor =
+    let mut executor =
         HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let initial = executor
+        .native_regions()
+        .map(|e| e.cache_stats().misses)
+        .collect::<Vec<_>>();
+    let x = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
+    let error = executor
+        .run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("synchronous Host access in every region"),
+        "{error}"
+    );
+    assert!(error.contains("run_host_inputs"), "{error}");
+    assert!(
+        executor
+            .native_regions()
+            .map(|e| e.cache_stats().misses)
+            .eq(initial)
+    );
     let compiled = audit.compiled.lock().unwrap().clone();
     assert_eq!(compiled.len(), 1);
     assert_eq!(
@@ -6854,11 +6879,12 @@ fn mixed_host_views_rebind_without_enabling_capture() {
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
     let first = executor.run_host_inputs(&[("x", view)]).unwrap();
-    assert!(executor.run_scoped_host_inputs(&[("x", view)]).is_err());
+    let scoped = executor.run_scoped_host_inputs(&[("x", view)]).unwrap();
+    assert_byte_identical(&scoped, &first);
     let next = {
         let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
         executor
-            .run_host_inputs(&[("x", changed.borrow_host().unwrap())])
+            .run_scoped_host_inputs(&[("x", changed.borrow_host().unwrap())])
             .unwrap()
     };
     assert_eq!(first[0].to_vec_f32(), [-0., -2., -0., -4.]);
