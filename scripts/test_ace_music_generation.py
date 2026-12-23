@@ -480,6 +480,54 @@ class CodePolicyTest(FloatWorkflowTest):
                     expected[shift] = penalty ** min(count, window)
                     np.testing.assert_array_equal(factors, expected)
 
+    def test_bounded_proposals_preserve_live_draws_history_and_distributions(self):
+        import ace_music_audio_workflow as audio
+        from ace_music_generation import REPETITION_WINDOW, TOP_K, proposal_sampler
+        from onnx_verify import proposal_window
+
+        width = 4
+        size = REPETITION_WINDOW + width
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            def compact(op, codes, index, draws):
+                return proposal_window(op, codes, index, draws, history=REPETITION_WINDOW, width=width)
+
+            common = {"codes": audio.IDS, "index": audio.COUNT, "draws": (audio.F, ["frames"])}
+            audio._save_helper(root, "compact", compact, common, {
+                "tokens": (audio.I, [size]), "cursor": audio.COUNT, "uniforms": (audio.F, [size]),
+            })
+            audio._save_helper(root, "step", proposal_sampler(17, CODE_COUNT), {
+                "logits": (audio.F, [1, 1, CODE_COUNT]), **common,
+            }, {
+                "token": (audio.I, [1, 1]), "updated": audio.IDS,
+                "ids": (audio.I, [TOP_K]), "probabilities": (audio.F, [TOP_K]),
+            })
+            window = ReferenceEvaluator(str(root / "compact.onnx"))
+            step = ReferenceEvaluator(str(root / "step.onnx"))
+            rng = np.random.default_rng(93)
+            logits = rng.normal(size=(1, 1, CODE_COUNT)).astype("f")
+            logits[..., :7] += 5
+            for frames, cursor in [(2, 1), (80, 0), (80, 49), (80, 50), (80, 51),
+                                   (15000, 12000), (15000, 14998)]:
+                codes = rng.integers(0, 7, frames, dtype=np.int64)
+                draws = rng.random(frames, dtype=np.float32)
+                index = np.array([cursor], np.int64)
+                local, offset, uniforms = window.run(None, dict(codes=codes, index=index, draws=draws))
+                self.assertEqual(local.shape, (size,))
+                self.assertEqual(uniforms.shape, (size,))
+                for i in range(min(width, frames - cursor)):
+                    def sample(values, pos, stream):
+                        return step.run(None, dict(logits=logits, codes=values, index=pos + i, draws=stream))
+
+                    token, codes, ids, probs = sample(codes, index, draws)
+                    proposed, local, support, mass = sample(local, offset, uniforms)
+                    np.testing.assert_array_equal(token, proposed)
+                    np.testing.assert_array_equal(ids, support)
+                    np.testing.assert_array_equal(probs, mass)
+            for history, width in [(-1, 2), (2, 0), (None, 4)]:
+                with self.assertRaisesRegex(ValueError, "history"):
+                    proposal_window(None, None, None, None, history=history, width=width)
+
     def test_draft_reports_the_penalized_truncated_distribution_it_samples(self):
         import ace_music_audio_workflow as audio
         from ace_music_generation import TOP_K, proposal_sampler
@@ -1553,7 +1601,7 @@ class DraftGraphTest(FloatWorkflowTest):
                 q = op.Expand([1.0], [1])
                 return op.Unsqueeze(op.Add(local, [4]), [0]), op.ScatterElements(codes, index, local), local, q
 
-            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy)
+            draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy, sample_history=0)
 
             def run(name, **inputs):
                 return ReferenceEvaluator(str(Path(directory) / f"draft_{name}.onnx")).run(None, inputs)
@@ -1619,7 +1667,7 @@ class DraftGraphTest(FloatWorkflowTest):
 
             for width in (1, 2):
                 draft.export_graphs(
-                    directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy,
+                    directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy, sample_history=0,
                     draft_width=width,
                 )
                 short, = run("block", anchor=ids[:, :1], positions=positions[:, :width],
@@ -1638,7 +1686,7 @@ class DraftGraphTest(FloatWorkflowTest):
                 def low_precision(name, rows, dtype=dtype):
                     return ir.tensor(tensor(name, rows).numpy().astype(dtype.numpy()))
 
-                draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, low_precision, sample=greedy)
+                draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, low_precision, sample=greedy, sample_history=0)
                 for stage in ("append", "block", "extend", "propose"):
                     graph = ir.load(Path(directory) / f"draft_{stage}.onnx").graph
                     rotations = [n for n in graph if n.op_type == "RotaryEmbedding"]
@@ -1665,6 +1713,8 @@ class DraftGraphTest(FloatWorkflowTest):
             for invalid in (0, -1, 4, True):
                 with self.assertRaisesRegex(ValueError, "draft width"):
                     draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, draft_width=invalid)
+            with self.assertRaisesRegex(ValueError, "sample_history"):
+                draft.export_graphs(directory, cfg, taps, slice(4, 9), 16, tensor, sample=greedy)
 
 
 class PrefixCommitTest(FloatWorkflowTest):
