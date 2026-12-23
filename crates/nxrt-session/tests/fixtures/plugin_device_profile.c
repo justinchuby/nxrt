@@ -37,6 +37,12 @@ struct PairCall {
     struct ResidentStream *stream;
 };
 
+struct DeferredCall {
+    const float *x;
+    float *y;
+    struct ResidentStream *stream;
+};
+
 static bool pair_decline, pair_feed;
 static size_t fail_copy_at;
 struct ResidentStream {
@@ -45,6 +51,7 @@ struct ResidentStream {
     float *scratch;
     float increment;
     struct PairCall *recording;
+    struct DeferredCall *deferred;
     bool recorded, fail_flush;
 };
 
@@ -203,6 +210,10 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         CHECK(api->GetTensorMutableData(output, &y));
         if (!stream) return api->CreateStatus(ORT_FAIL, "missing ordered stream");
         struct ResidentStream *queue = stream;
+        if (queue->deferred) {
+            *queue->deferred = (struct DeferredCall){x, y, queue};
+            return NULL;
+        }
         *(float *)y = *(const float *)x;
         queue->pending = y; // The increment only happens during Flush.
         if (dynamic_scratch && *(const float *)x != 0) {

@@ -371,9 +371,11 @@ the copy path. Caller inputs and initializers retain their original owners.
   allocations after the last consumer or readback and recheck dynamic scratch
   requests on every call. Host-only plans never open a stream. Scoped input
   loans still require synchronous Host access throughout the plan.
-- A mixed Device lane can opt into `enable_fixed_sequence_capture`.
-  Capture uses a prefix of at least two calls from a liveness-safe ordered
-  sequence. Its calls may read the first region's private graph inputs and
+- A Device lane can opt into `enable_fixed_sequence_capture`.
+  Capture uses a nonempty prefix of a liveness-safe ordered sequence.
+  A single compiled call can represent the entire graph. It must pass the
+  same stream, scratch and lifetime checks as a longer sequence.
+  Calls may read the first region's private graph inputs and
   forward outputs of earlier calls in the same capture. No Device reader of
   these bindings may be outside the sequence. Capture may cross the eager
   release of refillable private ingress or a private output produced and
