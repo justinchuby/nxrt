@@ -601,7 +601,7 @@ class PackageTest(FloatWorkflowTest):
 
     def test_partial_reexport_rejects_inconsistent_position_tables(self):
         import onnx
-        from ace_music_generation import _lm_capacity
+        from ace_music_generation import _bind_lm_contracts
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -620,21 +620,21 @@ class PackageTest(FloatWorkflowTest):
             stage("lm_recurrent_block", 8192)
             stage("lm_coda", 2048)
             with self.assertRaisesRegex(ValueError, "incompatible lengths"):
-                _lm_capacity(path)
+                _bind_lm_contracts(path, {})
             stage("lm_coda", 8192)
-            self.assertEqual(_lm_capacity(path), 8192)
+            self.assertEqual(_bind_lm_contracts(path, {}), 8192)
             with self.assertRaisesRegex(ValueError, "Missing text_coda"):
-                _lm_capacity(path, planning=True)
+                _bind_lm_contracts(path, {}, planning=True)
             stage("text_coda", 2048)
             with self.assertRaisesRegex(ValueError, "incompatible lengths"):
-                _lm_capacity(path, planning=True)
+                _bind_lm_contracts(path, {}, planning=True)
             stage("text_coda", 8192)
-            self.assertEqual(_lm_capacity(path, planning=True), 8192)
+            self.assertEqual(_bind_lm_contracts(path, {}, planning=True), 8192)
             stage("lm_prelude", 4096)
             stage("lm_recurrent_block", 4096)
             stage("lm_coda", 4096)
             with self.assertRaisesRegex(ValueError, "incompatible lengths"):
-                _lm_capacity(path)
+                _bind_lm_contracts(path, {})
 
     def test_long_conditions_are_request_sized_and_preserve_short_prefix(self):
         import ace_music_audio_workflow as audio
@@ -1479,6 +1479,31 @@ class DraftGraphTest(FloatWorkflowTest):
 
 
 class PrefixCommitTest(FloatWorkflowTest):
+    def test_recurrent_templates_follow_both_state_ports_per_layer(self):
+        import onnx
+        from ace_music_generation import _bind_state_precision
+
+        types = onnx.TensorProto
+
+        def port(name, dtype):
+            return onnx.helper.make_tensor_value_info(name, dtype, [1, 2, 3])
+
+        dtypes = [types.BFLOAT16, types.FLOAT16, types.BFLOAT16, types.FLOAT]
+        graph = onnx.helper.make_graph([], "states",
+            [port(f"past.{i}", dt) for i, dt in enumerate(dtypes)],
+            [port(f"next.{i}", dt) for i, dt in enumerate(dtypes)])
+        template = {"input": "past.{layer}", "output": "next.{layer}",
+                    "layers": {"kind": "explicit", "indices": list(range(4))},
+                    "contract": {"dtype": "float32", "shape": [1, 2, 3]}}
+        ports = {"model": [template]}
+        groups = {"memory": {"kind": "recurrent", "port_templates": ports}}
+        _bind_state_precision(groups, "model", graph)
+        self.assertEqual([(p["contract"]["dtype"], p["layers"]["indices"]) for p in ports["model"]],
+                         [("bfloat16", [0, 2]), ("float16", [1]), ("float32", [3])])
+        graph.output[0].type.tensor_type.elem_type = types.FLOAT
+        with self.assertRaisesRegex(ValueError, r"model.*past\.0.*next\.0"):
+            _bind_state_precision(groups, "model", graph)
+
     def test_batched_rejection_and_next_step_match_sequential_state(self):
         import onnx
         import onnx_ir as ir

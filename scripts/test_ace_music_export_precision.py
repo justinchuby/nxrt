@@ -388,7 +388,13 @@ class CheckpointPrecisionTest(unittest.TestCase):
                     self.assertEqual(outputs["trace.ssm_out.0"][1].dim_param, "sequence")
                     traces = {v.name: v.type.tensor_type.elem_type for v in checked.output}
                     self.assertEqual(traces["trace.conv_out.0"], ace.tensor_adapters.from_torch_dtype(dtype))
+                    for model in (graph, checked):
+                        ports = {v.name: v.type.tensor_type.elem_type for v in [*model.input, *model.output]}
+                        self.assertEqual(ports["conv_in.0"], traces["trace.conv_out.0"])
+                        self.assertEqual(ports["conv_out.0"], ports["conv_in.0"])
+                        self.assertEqual(ports["ssm_in.0"], onnx.TensorProto.FLOAT)
                     commit = onnx.load(base / f"commit_{stage}.onnx").graph
+                    self.assertFalse(any(node.op_type == "Cast" for node in commit.node))
                     self.assertTrue(all(not t.external_data and t.data_type == onnx.TensorProto.INT64
                                         for t in commit.initializer))
                     self.assertEqual({v.name for v in commit.output}, {
