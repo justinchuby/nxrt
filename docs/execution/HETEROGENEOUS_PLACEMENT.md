@@ -217,6 +217,13 @@ the same binding scope as a whole graph, including the original backing proof.
 Ineligible views use owned staging. Device submissions require the ordinary
 input API. Scoped addresses never authorize capture or replay.
 
+Whole graphs and mixed native regions use the same eager completion boundary.
+An independent region owns validation even inside another executor's kernel.
+Lexical control-flow bodies share the parent's submission. A temporary binding
+may disappear before a caller reads it, so validation must succeed before the
+next region can consume that output. Only persistent bindings can defer
+validation to a later read on providers that support it.
+
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
