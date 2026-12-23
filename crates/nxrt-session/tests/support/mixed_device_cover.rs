@@ -3,12 +3,12 @@ use std::sync::Arc;
 use nxrt_ep_api::SourceRegionClaim;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{
-    Attribute, DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
+    Attribute, DataType, DeviceType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape,
 };
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::LeaseLedger;
 use nxrt_session::{
-    ExecutionProviderOrder, InferenceSession, PluginExecutionProvider, Tensor,
+    ExecutionProviderOrder, InferenceSession, PluginExecutionProvider, SessionError, Tensor,
     hetero::SelectedDeviceCover,
 };
 
@@ -82,6 +82,52 @@ pub unsafe fn check(
                 limits,
             ))),
     );
+    let mut symbolic = source.clone();
+    let extent = symbolic.intern_symbol("expanded_width");
+    symbolic
+        .value_mut(expanded)
+        .set_shape(vec![Dim::Static(1), Dim::Symbolic(extent)]);
+    if automatic {
+        // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
+        assert!(
+            unsafe {
+                SelectedDeviceCover::build_automatic(
+                    &symbolic,
+                    &weights,
+                    host.clone(),
+                    provider.clone(),
+                    64 << 10,
+                    &limits,
+                )
+            }?
+            .is_none()
+        );
+    } else {
+        let host_offers = SourceRegionClaim::query_with_retained_regions(
+            host.as_ref(),
+            &symbolic,
+            &resolver,
+            None,
+            &[&first, &second],
+        )?;
+        // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
+        assert!(matches!(
+            unsafe {
+                SelectedDeviceCover::build(
+                    &symbolic,
+                    &weights,
+                    host.clone(),
+                    host_offers,
+                    provider.clone(),
+                    64 << 10,
+                    &limits,
+                )
+            },
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                if placement_summary.contains("(expanded)")
+        ));
+    }
+
     let mut cover = if automatic {
         let library = provider.library()?;
         let proposals = nxrt_ep_api::abi::StrictDeviceProbe::source_candidates(
