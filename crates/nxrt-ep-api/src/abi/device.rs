@@ -512,8 +512,8 @@ pub(super) struct DeviceBuffer {
 mod bound;
 mod replay;
 pub use bound::{
-    CompletedDeviceDispatch, PendingDeviceDispatch, PluginDeviceAllocation, PluginDeviceStream,
-    PreparedDeviceDispatch, PreparedDeviceWarmup,
+    CompletedDeviceDispatch, DeviceDispatchInput, PendingDeviceDispatch, PluginDeviceAllocation,
+    PluginDeviceStream, PreparedDeviceDispatch, PreparedDeviceWarmup,
 };
 pub(super) use bound::{DispatchWorkspace, prepare_dispatch};
 pub use replay::{
@@ -1871,15 +1871,7 @@ fn check_resident_input<'a>(
     let HostOrtValueStorage::Resident(buffer) = &value.storage else {
         unreachable!("resident tensor owns a Device allocation");
     };
-    let expected =
-        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
-    if !Arc::ptr_eq(&buffer.allocator.runtime, runtime)
-        || buffer.info != info
-        || buffer.len != spec.len
-        || value.tensor.dtype != expected.dtype
-        || value.tensor.dims != expected.dims
-        || !live.insert(buffer.token)
-    {
+    if !matches_device_input(runtime, info, spec, value, buffer)? || !live.insert(buffer.token) {
         return Err(kernel_error(format!(
             "resident input must be a distinct completed {:?} {:?} tensor from this exact runtime",
             spec.dtype, spec.shape
@@ -1888,13 +1880,31 @@ fn check_resident_input<'a>(
     Ok(buffer)
 }
 
+fn matches_device_input(
+    runtime: &Arc<PluginRuntime>,
+    info: *const ort::OrtMemoryInfo,
+    spec: &TensorSpec,
+    value: &HostOrtValue,
+    buffer: &DeviceBuffer,
+) -> Result<bool> {
+    let expected =
+        HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
+    Ok(Arc::ptr_eq(&buffer.allocator.runtime, runtime)
+        && buffer.info == info
+        && buffer.len == spec.len
+        && value.tensor.dtype == expected.dtype
+        && value.tensor.dims == expected.dims)
+}
+
 fn resident_output(value: HostOrtValue) -> PluginDeviceTensor {
-    let HostOrtValueStorage::Device(buffer) = value.storage else {
-        unreachable!("completed resident output owns a Device allocation");
+    let buffer = match value.storage {
+        HostOrtValueStorage::Device(buffer) => Rc::new(buffer),
+        HostOrtValueStorage::BoundDeviceOutput(buffer) => buffer,
+        _ => unreachable!("completed resident output owns a Device allocation"),
     };
     PluginDeviceTensor(HostOrtValue {
         tensor: value.tensor,
-        storage: HostOrtValueStorage::Resident(Rc::new(buffer)),
+        storage: HostOrtValueStorage::Resident(buffer),
     })
 }
 
@@ -2289,6 +2299,7 @@ mod tests {
         }
         #[derive(Default)]
         struct MockSubmission {
+            source: *const u32,
             pending: [*mut u32; 2],
             scratch: *mut u32,
             recording: *const u32,
@@ -2340,8 +2351,15 @@ mod tests {
                         "fake submitted graph state was not retained through flush",
                     );
                 }
-                for value in work.pending.into_iter().filter(|value| !value.is_null()) {
-                    unsafe { *value += 1 };
+                for (index, value) in work.pending.into_iter().enumerate() {
+                    if !value.is_null() {
+                        unsafe {
+                            if !work.source.is_null() {
+                                *value = *work.source + index as u32 * 10;
+                            }
+                            *value += 1;
+                        };
+                    }
                 }
             }
             ptr::null_mut()
@@ -2542,7 +2560,7 @@ mod tests {
                     }
                     api.ReleaseStatus.unwrap()(status);
                 }
-                *dst.cast::<u32>() = *src.cast::<u32>();
+                (*stream.cast::<Stream>()).work.source = src.cast();
                 (*stream.cast::<Stream>()).work.pending[0] = dst.cast();
                 let mut descriptor = ptr::null();
                 let status = api.GetTensorMemoryInfo.unwrap()(output, &mut descriptor);
@@ -2609,7 +2627,6 @@ mod tests {
                     if second_data == dst {
                         return status_error("fake outputs alias");
                     }
-                    *second_data.cast::<u32>() = *src.cast::<u32>() + 10;
                     (*stream.cast::<Stream>()).work.pending[1] = second_data.cast();
                 }
             }
@@ -3454,6 +3471,99 @@ mod tests {
             assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+
+            let prepare_consumer = |invocation: &super::super::PreparedDeviceInvocation| {
+                invocation
+                    .prepare_sequence_dispatch(
+                        &stream,
+                        &[DeviceDispatchInput::EarlierOutput { call: 0, output: 0 }],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        None,
+                    )
+                    .unwrap()
+            };
+            let mut consumer = prepare_consumer(&invocation);
+            let error = consumer.enqueue().err().unwrap();
+            assert!(error.to_string().contains("submit it with its producer"));
+            let mut linked = [consumer, prepare(&stream, &first, 4)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock defers reading inputs and writing outputs until
+            // Flush, where it executes the queued work in submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .contains("select a strictly earlier producer")
+            );
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+
+            linked.swap(0, 1);
+            let allocations = DEVICE_ALLOCS.load(Relaxed);
+            let copies = SYNCHRONOUS_COPIES.load(Relaxed);
+            // SAFETY: the mock executes all queued reads and writes in order
+            // at Flush, including the consumer's read of the producer output.
+            let mut results = unsafe { stream.run_dispatches(&mut linked) }.unwrap();
+            assert_eq!(results.len(), 2);
+            for (result, expected) in results.iter().zip([44_u32, 45]) {
+                // SAFETY: the mock token owns one initialized Host u32 after Flush.
+                assert_eq!(
+                    unsafe { *token_of(&result.outputs[0]).cast::<u32>() },
+                    expected
+                );
+            }
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
+            assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
+            assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let producer = results[0].outputs.pop().unwrap();
+            let token = token_of(&producer);
+            let reclaimed = producer
+                .try_into_allocation()
+                .unwrap_or_else(|_| panic!("the fence released the consumer's read-only loan"));
+            assert_eq!(reclaimed.0.token, token);
+
+            let mut different = shared(owner.clone(), 0);
+            let Some(DeviceContract::Static(partition)) =
+                &mut Arc::get_mut(&mut different).unwrap().device_contract
+            else {
+                panic!("expected a static mock partition");
+            };
+            partition.inputs[0].dtype = DataType::Int32;
+            let different = super::super::PluginCompiledKernel { shared: different }
+                .prepare_device_invocation(&resident_only[..1])
+                .unwrap();
+            let mut linked = [prepare(&stream, &first, 4), prepare_consumer(&different)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock executes deferred work in stream submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(error.to_string().contains("call 1 input 0 expects Int32"));
+            assert_eq!(COMPUTES.load(Relaxed), computes);
+            assert_eq!(FLUSHES.load(Relaxed), flushes);
+
+            let incomplete = super::super::PluginCompiledKernel {
+                shared: shared(owner.clone(), 2),
+            }
+            .prepare_device_invocation(&resident_only)
+            .unwrap()
+            .prepare_bound_dispatch(
+                &stream,
+                &[&first],
+                &mut vec![stream.allocate(4).unwrap(), stream.allocate(4).unwrap()],
+                &mut vec![stream.allocate(4).unwrap()],
+                None,
+            )
+            .unwrap();
+            let mut linked = [incomplete, prepare_consumer(&invocation)];
+            let computes = COMPUTES.load(Relaxed);
+            let flushes = FLUSHES.load(Relaxed);
+            // SAFETY: the mock executes deferred work in stream submission order.
+            let error = unsafe { stream.run_dispatches(&mut linked) }.err().unwrap();
+            assert!(error.to_string().contains("did not acquire output 1"));
+            assert_eq!(COMPUTES.load(Relaxed), computes + 1);
+            assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
 
             let mut calls = [
                 prepare(&stream, &first, 4),
