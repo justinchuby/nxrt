@@ -1580,6 +1580,123 @@ fn explicit_cuda_device_preferences_use_the_configured_plugin()
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires device 0 and the configured CUDA cdylib discoverable by ordinary Session selection"]
+fn built_in_cuda_selects_a_complete_mixed_region_cover() -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
+    let magnitudes =
+        graph.create_named_value("magnitudes", DataType::Float32, static_shape([1, 2]));
+    let wide = graph.create_named_value("wide", DataType::Float64, static_shape([1, 2]));
+    let wide_root = graph.create_named_value("wide_root", DataType::Float64, static_shape([1, 2]));
+    let root = graph.create_named_value("root", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, root]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), nxrt_ir::Attribute::Ints(vec![0]));
+    graph.insert_node(unsqueeze);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(expanded)],
+        vec![magnitudes],
+    ));
+    let cast = |input, output, dtype: DataType| {
+        let mut node = Node::new(NodeId(0), "Cast", vec![Some(input)], vec![output]);
+        node.attributes.insert(
+            "to".into(),
+            nxrt_ir::Attribute::Int(i64::from(dtype.to_onnx())),
+        );
+        node
+    };
+    graph.insert_node(cast(magnitudes, wide, DataType::Float64));
+    // Float64 Sqrt is supported by CPU, not the strict CUDA plugin.
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sqrt",
+        vec![Some(wide)],
+        vec![wide_root],
+    ));
+    graph.insert_node(cast(wide_root, root, DataType::Float32));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Sub",
+        vec![Some(magnitudes), Some(root)],
+        vec![y],
+    ));
+
+    let builder = || {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), Default::default())
+            .device(explicit_cuda_preference())
+    };
+    let assert_strict_decline = |result| {
+        assert!(matches!(
+            result,
+            Err(nxrt_session::SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }
+            )) if reason.contains("strict Device requires one complete claim")
+        ));
+    };
+    assert_strict_decline(
+        builder()
+            .runtime_policy(nxrt_session::SessionRuntimePolicy::default().with_require_cuda(true))
+            .build(),
+    );
+    let session = builder().build();
+    if std::env::var_os("NXRT_HETERO").is_some_and(|value| {
+        !value.to_str().is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            )
+        })
+    }) {
+        assert_strict_decline(session);
+        return Ok(());
+    }
+
+    let mut session = session?;
+    let report = session
+        .heterogeneous_placement_report()
+        .expect("built-in CUDA should select the mixed cover without a plugin-specific setting");
+    assert!(report.contains("2 cross-provider transfer(s)"), "{report}");
+    assert!(report.contains("Sqrt"), "{report}");
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    assert!(matches!(
+        session.enable_verify_sibling(),
+        Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    assert!(matches!(
+        session.allocate_device_binding_fixed_strides(
+            "",
+            "y",
+            DataType::Float32,
+            vec![1, 2],
+            vec![1, 2],
+        ),
+        Err(nxrt_session::SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    for (input, expected, root) in [
+        ([-1., 4.], [0., 2.], [1., 2.]),
+        ([9., -1.], [6., 0.], [3., 1.]),
+    ] {
+        let x = Tensor::from_f32(&[2], &input)?;
+        let output = session.run(&[("x", &x)])?;
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0].shape, [1, 2]);
+        assert_eq!(output[0].to_vec_f32(), expected);
+        assert_eq!(output[1].to_vec_f32(), root);
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std::error::Error>> {

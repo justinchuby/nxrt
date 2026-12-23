@@ -1107,7 +1107,8 @@ impl SessionBuilder {
     }
 
     /// Auto-select a built-in provider for `pref`, replacing any previously
-    /// configured explicit execution provider list.
+    /// configured explicit execution provider list. Governed CUDA prefers the
+    /// whole graph, then certified mixed placement when eligible.
     pub fn device(mut self, pref: DevicePreference) -> Self {
         self.execution_policy = ExecutionPolicy::Auto(pref);
         self
@@ -1859,8 +1860,7 @@ fn select_execution_provider(
     preference: &DevicePreference,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     match preference {
-        // Keep the zero-config/default behavior CPU-only. CUDA is an explicit
-        // opt-in until heterogeneous placement and fallback exist.
+        // The zero-configuration default does not probe or select a GPU.
         DevicePreference::Auto | DevicePreference::Cpu => session_build::auto_detect_cpu_ep(),
         DevicePreference::Explicit {
             device_type: DeviceType::Cpu,
@@ -2009,10 +2009,12 @@ fn cuda_execution_provider(
     // SAFETY: discovery selects the trusted first-party CUDA plugin image.
     let spec =
         unsafe { cuda::configured_device_spec(library, memory, PluginDeviceGeometry::Static) }?;
-    Ok(Arc::new(PluginExecutionProvider::new(
-        spec,
-        session_build::auto_detect_cpu_ep()?,
-    )?))
+    let provider = PluginExecutionProvider::new(spec, session_build::auto_detect_cpu_ep()?)?;
+    // The existing Device envelope is also the upper limit on one region's
+    // scratch. Every live allocation still goes through that same governor.
+    Ok(Arc::new(
+        provider.prefer_mixed_device_placement(info.free_bytes),
+    ))
 }
 
 #[cfg(not(feature = "cuda"))]
@@ -3203,6 +3205,7 @@ impl InferenceSession {
     /// session itself reads no env and takes no user knob — the graph property
     /// (an inlineable single-trip recurrent `Scan`) is the only gate.
     pub fn enable_decode_inline(&mut self) -> Result<bool> {
+        self.exec.require_persistent("decode-inline sibling")?;
         if self.decode_inline_exec.is_none() {
             self.decode_inline_exec = session_build::build_decode_inline_sibling(
                 &self.exec,
@@ -3345,6 +3348,7 @@ impl InferenceSession {
     /// admits the attention nodes, mirroring the main executor. The main/prefill
     /// executor is left byte-identical.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
+        self.exec.require_persistent("verify sibling")?;
         if self.verify_exec.is_none() {
             let mut sibling = session_build::build_verify_sibling(
                 &self.exec,
@@ -3464,6 +3468,8 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
+        self.exec
+            .require_persistent("fixed-stride persistent device-binding allocation")?;
         Ok(self.exec.core().allocate_device_binding_fixed_strides(
             input_name.into(),
             output_name.into(),
@@ -3732,8 +3738,9 @@ impl InferenceSession {
         self.exec.device_id()
     }
 
-    /// Report why an explicitly requested accelerator session was assigned to
-    /// CPU instead. `None` means the requested EP serves the whole graph.
+    /// Report why an explicitly requested accelerator session was assigned
+    /// entirely to CPU. For mixed placement, use
+    /// [`Self::heterogeneous_placement_report`] instead.
     pub fn execution_provider_fallback_report(&self) -> Option<&ExecutionProviderFallbackReport> {
         self.exec.core().execution_provider_fallback_report()
     }
