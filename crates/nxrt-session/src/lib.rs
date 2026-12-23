@@ -1779,7 +1779,24 @@ impl SessionBuilder {
             if let Some(cost_model) = self.placement_cost_model.take() {
                 planner = planner.with_cost_model(cost_model);
             }
-            Some(planner.plan(&graph, Some(weights.as_ref()), &self.load_limits)?)
+            let declared_host = (prefer_compiled_host_root
+                && self.execution_resources.is_none()
+                && self.varying_boundary_extents.is_empty()
+                && self.ep_context_cache_dir.is_none())
+            .then_some(placement::DeclaredHostPlanning {
+                model_path: model_path.as_deref(),
+                weights: &weights,
+                preparation: PreparationOptions {
+                    level,
+                    conversion: opset_conversion,
+                },
+            });
+            Some(planner.plan_for_session(
+                &graph,
+                Some(weights.as_ref()),
+                &self.load_limits,
+                declared_host,
+            )?)
         } else {
             None
         };
@@ -2354,6 +2371,20 @@ impl PreparationOptions {
         level: OptimizationLevel::None,
         conversion: OpsetConversionPolicy::None,
     };
+
+    fn normalize_validate_source(self, graph: &mut nxrt_ir::Graph, export: bool) -> Result<()> {
+        graph.normalize_domains();
+        if self.level == OptimizationLevel::All
+            && self.conversion == OpsetConversionPolicy::Auto
+            && !export
+        {
+            nxrt_loader::validate_native_source(graph)?;
+        } else {
+            nxrt_loader::validate_model_for_native_execution(graph)?;
+        }
+        Ok(())
+    }
+
     fn pass_context(
         self,
         weights: &std::sync::Arc<nxrt_loader::WeightStore>,
@@ -2981,16 +3012,7 @@ impl InferenceSession {
         executor::prepare_execution(&mut graph)?;
         {
             let mut span = trace_span("session.normalize_validate", "session");
-            graph.normalize_domains();
-
-            if preparation.level == OptimizationLevel::All
-                && preparation.conversion == OpsetConversionPolicy::Auto
-                && !ep_context_config.enable
-            {
-                nxrt_loader::validate_native_source(&graph)?;
-            } else {
-                nxrt_loader::validate_model_for_native_execution(&graph)?;
-            }
+            preparation.normalize_validate_source(&mut graph, ep_context_config.enable)?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()

@@ -260,6 +260,37 @@ pub struct HeterogeneousPlan {
     shared_host_boundaries: Box<[(EpId, EpId)]>,
 }
 
+impl HeterogeneousPlan {
+    pub(crate) fn is_compiled_host_cover(&self) -> bool {
+        !self.partitions.is_empty()
+            && self
+                .partitions
+                .iter()
+                .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
+    }
+
+    pub(crate) fn retain_host_discovery_context(
+        &mut self,
+        weights: &Arc<WeightStore>,
+        preparation: crate::PreparationOptions,
+    ) -> Result<()> {
+        let source = self.legalized_graph.as_ref().ok_or_else(|| {
+            SessionError::Internal(
+                "compiled Host cover has no discovery source; requery the offers before planning"
+                    .into(),
+            )
+        })?;
+        for region in &mut self.partitions {
+            if let PartitionExecution::CompiledHost(offer) = &mut region.execution {
+                offer.source = Some(Arc::downgrade(source));
+            }
+        }
+        self.host_offer_weights = Some(Arc::downgrade(weights));
+        self.host_preparation = Some(preparation);
+        Ok(())
+    }
+}
+
 fn shares_host_boundary(
     from: &Arc<dyn ExecutionProvider>,
     to: &Arc<dyn ExecutionProvider>,
@@ -604,8 +635,13 @@ pub(crate) fn plan_automatic_host_split(
 pub(crate) type PrepareHostFallback<'a> =
     dyn Fn() -> Result<Option<Arc<dyn ExecutionProvider>>> + 'a;
 
+pub(crate) enum HostCoverSource<'a> {
+    Borrowed(&'a Graph),
+    Retained(Arc<Graph>),
+}
+
 pub(crate) fn plan_ordered_host_cover(
-    graph: &Graph,
+    source: HostCoverSource<'_>,
     providers: &mut [ProviderPlacement],
     weights: &WeightStore,
     limits: &OnnxLoadLimits,
@@ -627,6 +663,10 @@ pub(crate) fn plan_ordered_host_cover(
             provider,
         }))
     };
+    let graph = match &source {
+        HostCoverSource::Borrowed(graph) => graph,
+        HostCoverSource::Retained(graph) => graph.as_ref(),
+    };
     let regions = discover_host_region_cover(
         graph,
         providers,
@@ -645,7 +685,11 @@ pub(crate) fn plan_ordered_host_cover(
     {
         return Ok(None);
     }
-    let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
+    let graph = match source {
+        HostCoverSource::Borrowed(graph) => Arc::new(graph.clone()),
+        HostCoverSource::Retained(graph) => graph,
+    };
+    let mut plan = plan_host_cover(graph, regions, |ep| host_provider(providers, ep))?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
     Ok(Some(plan))
 }
@@ -4278,7 +4322,8 @@ impl NativeRegionBuild {
                     }
                 }),
                 self.execution_resources.as_ref(),
-            )?,
+            )
+            .map_err(|error| partition.build_error(graph, provider.name(), error))?,
         };
         let extracted_fallback = self
             .legacy_host_fallback

@@ -1084,17 +1084,22 @@ impl PluginExecutionProvider {
         )
     }
 
-    pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
-        if self.spec().contract().resident_binding().is_none()
-            || self.ep_context_override.is_some()
+    pub(crate) fn has_ep_context_configuration(&self) -> bool {
+        self.ep_context_override.is_some()
             || self
                 .spec()
                 .options()
                 .get("ep.context_enable")
                 .is_some_and(|value| value != "0")
+    }
+
+    pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
+        if self.spec().contract().resident_binding().is_none()
+            || self.has_ep_context_configuration()
         {
             return Ok(None);
         }
+
         if self.spec().contract().uses_symbolic_geometry() {
             return Ok(Some(DevicePlacement::Whole));
         }

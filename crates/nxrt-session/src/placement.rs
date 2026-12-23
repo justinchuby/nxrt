@@ -619,6 +619,12 @@ pub struct PlacementPlanner {
     control: PlacementControl,
 }
 
+pub(crate) struct DeclaredHostPlanning<'a> {
+    pub(crate) model_path: Option<&'a std::path::Path>,
+    pub(crate) preparation: crate::PreparationOptions,
+    pub(crate) weights: &'a Arc<WeightStore>,
+}
+
 #[derive(Clone, Debug)]
 struct NodeDecision {
     ep: EpId,
@@ -940,6 +946,16 @@ impl PlacementPlanner {
         weights: Option<&WeightStore>,
         limits: &OnnxLoadLimits,
     ) -> Result<PlacementPlan> {
+        self.plan_for_session(graph, weights, limits, None)
+    }
+
+    pub(crate) fn plan_for_session(
+        &self,
+        graph: &Graph,
+        weights: Option<&WeightStore>,
+        limits: &OnnxLoadLimits,
+        declared_host: Option<DeclaredHostPlanning<'_>>,
+    ) -> Result<PlacementPlan> {
         if self.candidates.is_empty() {
             return Err(SessionError::Internal(
                 "PlacementPlanner requires at least one EpCandidate; supply one or more execution providers".into(),
@@ -986,9 +1002,68 @@ impl PlacementPlanner {
             })
             .collect();
 
-        // Legalize model-local function fallbacks via the shared hetero path.
-        let (planned_graph, legalized) =
-            legalize_for_placement(graph, &provider_slots, limits, executor_owns_node)?;
+        let declared_cover = if let (Some(context), Some(ep)) = (declared_host, hard.exclusive)
+            && effective_budgets[&ep].is_none()
+            && self.control.shared_weight_group.is_none()
+            && hard.pins.is_empty()
+            && !graph
+                .nodes()
+                .values()
+                .any(|node| node.has_runtime_artifact())
+            && let Some(slot) = provider_slots.iter().find(|slot| {
+                slot.ep == ep
+                    && slot.provider.device_id().is_host_accessible()
+                    && slot.provider.host_region_compiler().is_some()
+                    && slot
+                        .provider
+                        .as_any()
+                        .and_then(|any| any.downcast_ref::<crate::PluginExecutionProvider>())
+                        .map_or_else(
+                            || !slot.provider.handles_ep_context_in_custom_passes(),
+                            |plugin| !plugin.has_ep_context_configuration(),
+                        )
+            }) {
+            let mut source = graph.clone();
+            context
+                .preparation
+                .normalize_validate_source(&mut source, false)?;
+            let mut candidates = [slot.clone()];
+            match crate::hetero::plan_ordered_host_cover(
+                crate::hetero::HostCoverSource::Retained(Arc::new(source)),
+                &mut candidates,
+                context.weights,
+                limits,
+                context.model_path,
+                None,
+            ) {
+                Ok(Some(mut plan)) if plan.is_compiled_host_cover() => {
+                    plan.retain_host_discovery_context(context.weights, context.preparation)?;
+                    Some(plan)
+                }
+                Ok(_) => None,
+                Err(
+                    SessionError::UnsupportedOp { .. }
+                    | SessionError::HeterogeneousExecutionUnsupported { .. },
+                ) => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        // A declared cover owns the untouched source. Only legacy placement
+        // legalizes model-local fallbacks before asking about individual nodes.
+        let (planned_graph, legalized) = if let Some(cover) = &declared_cover {
+            let source = cover.legalized_graph.as_deref().ok_or_else(|| {
+                SessionError::Internal(
+                    "declared Host cover lost its discovery graph; query new source offers".into(),
+                )
+            })?;
+            (std::borrow::Cow::Borrowed(source), false)
+        } else {
+            let (planned, legalized) =
+                legalize_for_placement(graph, &provider_slots, limits, executor_owns_node)?;
+            (std::borrow::Cow::Owned(planned), legalized)
+        };
         hard.validate_source(&planned_graph)?;
         let topo_order = planned_graph.topological_order()?;
 
@@ -1079,17 +1154,19 @@ impl PlacementPlanner {
                     eligible.push((cand, cand_idx));
                     continue;
                 }
-                let cap = node_capability(&planned_graph, node, cand.provider.as_ref());
-                if !cap.is_supported() {
-                    rejections.push((
-                        cand.ep,
-                        format!(
-                            "{}: {}",
-                            cand.provider.name(),
-                            cap.reason().unwrap_or("operator unsupported")
-                        ),
-                    ));
-                    continue;
+                if declared_cover.is_none() {
+                    let cap = node_capability(&planned_graph, node, cand.provider.as_ref());
+                    if !cap.is_supported() {
+                        rejections.push((
+                            cand.ep,
+                            format!(
+                                "{}: {}",
+                                cand.provider.name(),
+                                cap.reason().unwrap_or("operator unsupported")
+                            ),
+                        ));
+                        continue;
+                    }
                 }
                 if analysis.has_dynamic_shapes && !cand.hardware_profile.supports_dynamic_shapes() {
                     rejections.push((
@@ -1181,6 +1258,26 @@ impl PlacementPlanner {
                     value_producer_ep.insert(out, pin_ep);
                 }
                 decisions.insert(nid, decision);
+                continue;
+            }
+
+            if let Some(plan) = &declared_cover {
+                let ep = plan.node_placement[&nid];
+                for out in node.output_values() {
+                    value_producer_ep.insert(out, ep);
+                }
+                decisions.insert(
+                    nid,
+                    NodeDecision {
+                        ep,
+                        pinned: true,
+                        score: 0.0,
+                        compute_cost: None,
+                        regime: RooflineRegime::Unknown,
+                        rationale: PlacementRationale::ExclusiveRequirement,
+                        ranked_alternatives: vec![(ep, 0.0, None, RooflineRegime::Unknown)],
+                    },
+                );
                 continue;
             }
 
@@ -1645,8 +1742,16 @@ impl PlacementPlanner {
         // via `hetero::plan_assigned` (single partitioning mechanism).
         let node_placement: HashMap<NodeId, EpId> =
             decisions.iter().map(|(&nid, dec)| (nid, dec.ep)).collect();
-        let heterogeneous =
-            plan_assigned(planned_graph, legalized, &provider_slots, node_placement)?;
+        let declared = declared_cover.is_some();
+        let heterogeneous = match declared_cover {
+            Some(cover) => cover,
+            None => plan_assigned(
+                planned_graph.into_owned(),
+                legalized,
+                &provider_slots,
+                node_placement,
+            )?,
+        };
         let final_graph = heterogeneous.legalized_graph.as_deref().unwrap_or(graph);
 
         // Pass 4: build rich per-partition and per-EP summaries.
@@ -1797,8 +1902,8 @@ impl PlacementPlanner {
                 None
             };
 
-            let arithmetic_intensity =
-                (has_flops && part_traffic > 0).then_some(part_flops as f64 / part_traffic as f64);
+            let arithmetic_intensity = (!declared && has_flops && part_traffic > 0)
+                .then_some(part_flops as f64 / part_traffic as f64);
 
             *ep_partition_counts.entry(part.ep).or_default() += 1;
             *ep_node_counts.entry(part.ep).or_default() += part.nodes.len();
