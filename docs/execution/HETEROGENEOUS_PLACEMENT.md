@@ -187,6 +187,11 @@ Graph outputs and their Host mirrors stay live through publication.
 - Compiled Device ports use opaque plugin tensors. A Host consumer needs a
   completed readback. Publication can reuse this Host copy.
 - Managed strings stay in Host tensors and never use raw byte transfers.
+- Adjacent Device regions may run as a pair with one bridge fence if both
+  compiled calls certify the exact stream. The second call must not need
+  early staging, and no Device input of the first may need to be reclaimed
+  before the second. Other regions keep their individual fences. This does
+  not enable graph capture.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.

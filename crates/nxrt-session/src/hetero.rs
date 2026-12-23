@@ -2365,6 +2365,19 @@ enum InputSource {
 }
 
 impl RegionInput {
+    fn device_tensor<'a>(
+        &self,
+        residents: &'a RegionValues,
+    ) -> Result<&'a nxrt_ep_api::abi::PluginDeviceTensor> {
+        match residents.get(&(self.value, self.owner)) {
+            Some(RegionValue::Opaque(tensor)) => Ok(tensor),
+            _ => Err(SessionError::Internal(format!(
+                "Device input '{}' has no resident tensor on planned EpId({})",
+                self.name, self.owner.0
+            ))),
+        }
+    }
+
     /// Schedule one copy on the first consumer per destination. Subsequent
     /// consumers borrow the realization until its planned release.
     fn plan(
@@ -2480,6 +2493,15 @@ impl RegionValue {
         }
         Ok(())
     }
+}
+
+/// Keep the separately fenced Device peak. The next region must not
+/// stage an input early or delay the retirement of a Device allocation.
+fn can_share_fence(ep: EpId, release_after: &[(ValueId, EpId)], next: &[RegionInput]) -> bool {
+    !release_after.iter().any(|&(_, owner)| owner == ep)
+        && next
+            .iter()
+            .all(|input| input.owner == ep && matches!(input.source, InputSource::Resident))
 }
 
 /// Compile last uses once from the final ordered port bindings. Each copy
@@ -3203,18 +3225,16 @@ impl HeterogeneousExecutor {
         Ok(())
     }
 
-    fn run_device_partition(
+    fn upload_device_inputs(
         &mut self,
         index: usize,
         input_by_value: &HashMap<ValueId, &Tensor>,
         residents: &mut RegionValues,
-        lane: &mut DeviceCoverLane,
     ) -> Result<()> {
         let part = &self.partitions[index];
         let PartitionRunner::Device(invocation) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
-        let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
         for (slot, input) in part.input_feeds.iter().enumerate() {
             let RegionInput {
                 value,
@@ -3275,28 +3295,54 @@ impl HeterogeneousExecutor {
             );
             self.last_transfer_count += usize::from(transfer);
         }
-        let inputs = part
-            .input_feeds
-            .iter()
-            .map(|input| match residents.get(&(input.value, input.owner)) {
-                Some(RegionValue::Opaque(tensor)) => Ok(tensor),
-                _ => Err(SessionError::Internal(format!(
-                    "Device input '{}' has no resident tensor on planned EpId({})",
-                    input.name, input.owner.0
-                ))),
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut outputs = part
-            .output_values
+        Ok(())
+    }
+
+    fn allocate_device_outputs(
+        &self,
+        part: &PartitionExecutor,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<Vec<nxrt_ep_api::abi::PluginDeviceAllocation>> {
+        part.output_values
             .iter()
             .map(|&value| {
                 let metadata = self.graph.value(value);
                 let shape = as_static_shape(metadata.shape()).expect("validated static shape");
                 let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
                     .expect("validated Device port");
-                stream.allocate(bytes)
+                stream.allocate(bytes).map_err(Into::into)
             })
-            .collect::<nxrt_ep_api::Result<Vec<_>>>()?;
+            .collect()
+    }
+
+    fn run_device_regions(
+        &mut self,
+        index: usize,
+        input_by_value: &HashMap<ValueId, &Tensor>,
+        residents: &mut RegionValues,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<usize> {
+        self.upload_device_inputs(index, input_by_value, residents)?;
+        let part = &self.partitions[index];
+        let PartitionRunner::Device(invocation) = &part.runner else {
+            unreachable!("selected Device partition runner");
+        };
+        if let Some(next) = self.partitions.get(index + 1)
+            && let PartitionRunner::Device(second) = &next.runner
+            && part.partition.ep == next.partition.ep
+            && can_share_fence(part.partition.ep, &part.release_after, &next.input_feeds)
+            && invocation.supports_ordered_dispatch_on(stream)
+            && second.supports_ordered_dispatch_on(stream)
+        {
+            self.run_device_pair(index, residents, stream)?;
+            return Ok(2);
+        }
+        let inputs = part
+            .input_feeds
+            .iter()
+            .map(|input| input.device_tensor(residents))
+            .collect::<Result<Vec<_>>>()?;
+        let mut outputs = self.allocate_device_outputs(part, stream)?;
         // A static boundary does not promise stable scratch requests.
         // Budget each execution until the plugin can certify a reusable layout.
         let completed = invocation
@@ -3308,12 +3354,74 @@ impl HeterogeneousExecutor {
                 None,
             )?
             .run()?;
-        if completed.outputs.len() != part.output_values.len() {
+        Self::publish_device_outputs(part, completed.outputs, residents)?;
+        Ok(1)
+    }
+
+    fn run_device_pair(
+        &mut self,
+        first: usize,
+        residents: &mut RegionValues,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<()> {
+        use nxrt_ep_api::abi::DeviceDispatchInput;
+
+        let parts = &self.partitions[first..first + 2];
+        let mut dispatches = Vec::with_capacity(parts.len());
+        for (index, part) in parts.iter().enumerate() {
+            let PartitionRunner::Device(invocation) = &part.runner else {
+                unreachable!("admitted Device pair");
+            };
+            let inputs = part
+                .input_feeds
+                .iter()
+                .map(|input| {
+                    if index == 1
+                        && let Some(output) = parts[0]
+                            .output_values
+                            .iter()
+                            .position(|&id| id == input.value)
+                    {
+                        return Ok(DeviceDispatchInput::EarlierOutput { call: 0, output });
+                    }
+                    input
+                        .device_tensor(residents)
+                        .map(DeviceDispatchInput::Resident)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut outputs = self.allocate_device_outputs(part, stream)?;
+            dispatches.push(invocation.prepare_sequence_dispatch(
+                stream,
+                &inputs,
+                &mut outputs,
+                &mut Vec::new(),
+                None,
+            )?);
+        }
+        let _span = nxrt_tracer::current_context()
+            .or_else(nxrt_tracer::global_context)
+            .map(|trace| trace.span("session.device_pair", "session"));
+        for (offset, completed) in stream
+            .run_certified_dispatches(&mut dispatches)?
+            .into_iter()
+            .enumerate()
+        {
+            Self::publish_device_outputs(&parts[offset], completed.outputs, residents)?;
+        }
+        Ok(())
+    }
+
+    fn publish_device_outputs(
+        part: &PartitionExecutor,
+        outputs: Vec<nxrt_ep_api::abi::PluginDeviceTensor>,
+        residents: &mut RegionValues,
+    ) -> Result<()> {
+        if outputs.len() != part.output_values.len() {
             return Err(SessionError::Internal(
                 "selected Device region did not produce its full output boundary".into(),
             ));
         }
-        for (&value, output) in part.output_values.iter().zip(completed.outputs) {
+        for (&value, output) in part.output_values.iter().zip(outputs) {
             residents.insert((value, part.partition.ep), RegionValue::Opaque(output));
         }
         Ok(())
@@ -3432,27 +3540,35 @@ impl HeterogeneousExecutor {
         self.last_transfer_count = 0;
         #[cfg(test)]
         self.last_release_counts.clear();
-        for index in 0..self.partitions.len() {
-            match self.partitions[index].runner {
-                PartitionRunner::Device(_) => {
-                    self.run_device_partition(index, &input_by_value, &mut residents, lane)?
-                }
+        let mut next = 0;
+        while next < self.partitions.len() {
+            let start = next;
+            next += match self.partitions[start].runner {
+                PartitionRunner::Device(_) => self.run_device_regions(
+                    start,
+                    &input_by_value,
+                    &mut residents,
+                    lane.stream.as_ref().expect("prepared mixed Device stream"),
+                )?,
                 PartitionRunner::Native(_) => {
-                    self.run_native_partition(index, &input_by_value, &mut residents, lane)?
+                    self.run_native_partition(start, &input_by_value, &mut residents, lane)?;
+                    1
                 }
-            }
-            // Both runners have completed and released their input borrows.
-            for &key @ (value, owner) in &self.partitions[index].release_after {
-                let resident = residents.remove(&key).ok_or_else(|| {
-                    SessionError::Internal(format!(
-                        "region {index} completed without planned value #{} on EpId({})",
-                        value.0, owner.0
-                    ))
-                })?;
-                resident.release()?;
-                #[cfg(test)]
-                {
-                    *self.last_release_counts.entry(key).or_default() += 1;
+            };
+            // Retire only after the entire submission has completed.
+            for index in start..next {
+                for &key @ (value, owner) in &self.partitions[index].release_after {
+                    let resident = residents.remove(&key).ok_or_else(|| {
+                        SessionError::Internal(format!(
+                            "region {index} completed without planned value #{} on EpId({})",
+                            value.0, owner.0
+                        ))
+                    })?;
+                    resident.release()?;
+                    #[cfg(test)]
+                    {
+                        *self.last_release_counts.entry(key).or_default() += 1;
+                    }
                 }
             }
         }

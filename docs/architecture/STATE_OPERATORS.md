@@ -23,6 +23,60 @@ A model never obtains a writable pointer, a session identity or a page table.
 Each edge is immutable. Dropping A cannot change B or the old read. A projection
 can stay internal when its tensors are only needed for decomposition.
 
+## Publishing a bundle between calls
+
+The optional [session coordinator](../../crates/nxrt-session/src/state/publication.rs)
+is independent of the ONNX domain. The application decides which values
+must move together. For a stochastic solver, new latent samples without
+the corresponding random stream and solver position would be unusable.
+Put all three in one immutable bundle. A classifier needs no handle.
+
+```rust
+let state = StateHandle::new(initial_bundle);
+let peer = state.clone();
+let expected = peer.version()?;            // cheap token during an external wait
+let saved = state.pin()?;                  // optional repeatable read
+let ticket = peer.reserve(&expected)?;     // stale or busy fails before execution
+let candidate = run_step(ticket.base().get())?;
+let committed = ticket.publish(candidate)?;
+let branch = saved.fork();                 // independent head sharing old bytes
+let restored = state.reserve(&committed)?.restore(&saved)?;
+assert!(restored.epoch() > committed.epoch());
+```
+
+```text
+                 handle + clone
+                       |
+                  committed A ─────── pin ─────── fork, new lineage
+                       |
+               reserve for A
+                       |
+            stage privately, no lock
+              /                 \
+       cancel or drop        publish B
+       A stays visible       B becomes visible
+              |                 |
+        release backing only after last use
+```
+
+A version token carries an in-process lineage identity and an epoch.
+Reusing the same application slot for another handle creates a fresh
+identity. A write ticket reserves one attempt. Its cancellation observer
+can only abort that attempt, and returns its original result if publication
+won the race. An aborted write releases its reservation immediately.
+An exact replica install checks the logical version and the precise
+source backing again after comparison. Existing pins keep their original
+allocation. Restore and reset advance the epoch even for identical data.
+
+The payload must own its storage and credits and remain immutable through
+shared references. The caller validates the candidate. The coordinator
+provides no device wait, durable receipt or cross-process identity.
+An asynchronous queue must keep submitted work, its input pins and its
+private outputs alive until all consumers finish. Publish only on successful
+completion. The [tests](../../crates/nxrt-session/src/state/publication/tests.rs)
+model this boundary with delayed callbacks, slot reuse and an independent
+reader. They also compare 4,096 operations against a deep-copy oracle.
+
 ## Which state belongs in the model?
 
 Each transition consumes an explicit input and produces a candidate. A

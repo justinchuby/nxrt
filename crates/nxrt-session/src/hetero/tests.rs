@@ -4512,6 +4512,28 @@ fn fan_out_boundary_transfer_is_deduplicated() {
 }
 
 #[test]
+fn paired_dispatch_needs_resident_inputs_and_no_early_device_release() {
+    let device = EpId(1);
+    let mut input = RegionInput {
+        name: "x".into(),
+        owner: device,
+        value: ValueId(0),
+        source: InputSource::Resident,
+    };
+    let check = |input: &RegionInput, releases: &[(ValueId, EpId)]| {
+        can_share_fence(device, releases, std::slice::from_ref(input))
+    };
+    assert!(check(&input, &[]));
+    assert!(check(&input, &[(ValueId(1), EpId(0))]));
+    assert!(!check(&input, &[(ValueId(1), device)]));
+    input.source = InputSource::External;
+    assert!(!check(&input, &[]));
+    input.source = InputSource::Resident;
+    input.owner = EpId(0);
+    assert!(!check(&input, &[]));
+}
+
+#[test]
 fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
     let mut graph = build_chain(&["Relu", "Abs"]);
     let y = graph
