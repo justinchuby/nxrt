@@ -351,6 +351,13 @@ an image tokenizer.
 The LeViT and DINOv3 ViT feature profiles return final token rows. DINOv3
 preserves register tokens and applies rotary positions to patch tokens only.
 
+DINOv3 ConvNeXt imports original Float32 weights and accepts batch-one
+NCHW images with symbolic spatial dimensions. `import_image_feature_checkpoint`
+returns normalized `hidden_states` with the pooled row followed by the
+spatial tokens, plus `pooler_output`. The explicit
+`import_dinov3_convnext_backbone_checkpoint` route exports the configured
+NCHW feature levels; `feature_map_stem` is the input image when selected.
+
 `import_image_classification_checkpoint` imports `ViTForImageClassification`
 and `ViTMSNForImageClassification`.
 Supply Float32 `pixel_values` in `[1, 3, height, width]` order, already resized

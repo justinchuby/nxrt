@@ -9,6 +9,9 @@ use crate::{
 use nxrt_ir::{DataType, Graph};
 use std::collections::BTreeMap;
 
+mod readout;
+pub use readout::FeatureReadout;
+
 pub struct ChannelNorm {
     pub scale: String,
     pub bias: String,
@@ -170,7 +173,12 @@ impl ConvNext {
         op.add(residual, &y)
     }
 
-    pub fn build(&self, limits: Limits) -> Result<(Graph, usize)> {
+    fn encode(
+        &self,
+        op: &mut OpBuilder<'_>,
+        input: &Value,
+        mut stage_output: impl FnMut(usize, &Value),
+    ) -> Result<(Value, usize)> {
         if self.channels == 0
             || self.stages.is_empty()
             || self.stages.iter().any(|s| s.blocks.is_empty())
@@ -179,6 +187,28 @@ impl ConvNext {
                 "positive pixel channels and nonempty convolutional stages are required",
             ));
         }
+        stage_output(0, input);
+        let (mut x, mut channels) = self.conv(op, input, self.channels, &self.stem)?;
+        x = self.norm_nchw(op, &x, channels, &self.stem_norm)?;
+        for (index, stage) in self.stages.iter().enumerate() {
+            (x, channels) = op.with_scope(format!("stages/{index}"), |op| {
+                if let Some((norm, conv)) = &stage.downsample {
+                    x = self.norm_nchw(op, &x, channels, norm)?;
+                    (x, channels) = self.conv(op, &x, channels, conv)?;
+                }
+                for (n, block) in stage.blocks.iter().enumerate() {
+                    x = op.with_scope(format!("blocks/{n}"), |op| {
+                        self.block(op, &x, channels, block)
+                    })?;
+                }
+                Ok((x, channels))
+            })?;
+            stage_output(index + 1, &x);
+        }
+        Ok((x, channels))
+    }
+
+    pub fn build(&self, limits: Limits) -> Result<(Graph, usize)> {
         let mut graph = GraphBuilder::new(limits);
         let h = graph.symbol("image_height")?;
         let w = graph.symbol("image_width")?;
@@ -188,20 +218,7 @@ impl ConvNext {
             vec![1usize.into(), self.channels.into(), h, w],
         )?;
         let (output, width) = graph.ops().with_scope("convnext", |op| {
-            let (mut x, mut channels) = self.conv(op, &input, self.channels, &self.stem)?;
-            x = self.norm_nchw(op, &x, channels, &self.stem_norm)?;
-            for (index, stage) in self.stages.iter().enumerate() {
-                (x, channels) = op.with_scope(format!("stages/{index}"), |op| {
-                    if let Some((norm, conv)) = &stage.downsample {
-                        x = self.norm_nchw(op, &x, channels, norm)?;
-                        (x, channels) = self.conv(op, &x, channels, conv)?;
-                    }
-                    for (n, block) in stage.blocks.iter().enumerate() {
-                        x = op.with_scope(format!("blocks/{n}"), |op| self.block(op, &x, channels, block))?;
-                    }
-                    Ok((x, channels))
-                })?;
-            }
+            let (x, channels) = self.encode(op, &input, |_, _| {})?;
             let Some(head) = &self.head else {
                 return Ok((x, channels));
             };

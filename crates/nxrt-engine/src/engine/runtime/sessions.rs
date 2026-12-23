@@ -12,7 +12,7 @@ impl Engine {
     ) -> anyhow::Result<NativeSessionVersion> {
         anyhow::ensure!(
             self.holds_decode_core() && self.native_default_session != Some(session),
-            "Native token deltas require a named decoder session. Open a conversation with create_session on a Native decoder"
+            "Versioned Native turns require a named decoder session. Open a conversation with create_session on a Native decoder"
         );
         let state = self.native_sessions.get(&session).with_context(|| format!(
             "Native session {session} was closed, evicted or never opened. Open a new conversation and provide its complete prompt"
@@ -25,18 +25,19 @@ impl Engine {
         ))
     }
 
-    /// Append already-tokenized input only if the observed conversation is
-    /// still current. The version selects the owner. A stale result cannot
-    /// target a peer with the same local id or a later reset generation.
+    /// Run a buffered turn only against the observed conversation. The version
+    /// selects the owner. A [NativeSessionConflict] precedes tokenization,
+    /// admission and model work, including for complete prompt replacements.
     ///
-    /// Callers must establish that rendering, tokenization, special tokens
-    /// and conditioning preserve the exact committed prefix. When uncertain,
-    /// use [Self::generate_in_session] with [SessionPromptMode::Full].
-    /// A [NativeDeltaConflict] precedes admission and all model work.
-    pub fn generate_native_delta(
+    /// Use [SessionPromptMode::Append] only for token IDs known to extend
+    /// the exact committed history under the same rendering, special tokens
+    /// and conditioning. Use [SessionPromptMode::Full] with the complete text
+    /// or ID sequence after edits or when a boundary might change.
+    pub fn generate_native_at_version(
         &mut self,
         expected: NativeSessionVersion,
         request: GenerateRequest,
+        control: Option<crate::GenerationControl>,
     ) -> anyhow::Result<GenerateResult> {
         let session = expected.session_id();
         let current = self
@@ -44,15 +45,25 @@ impl Engine {
             .get(&session)
             .map(|state| NativeSessionVersion::capture(self.session_fork_origin, session, state));
         if current != Some(expected) {
-            return Err(NativeDeltaConflict { session }.into());
+            return Err(NativeSessionConflict { session }.into());
         }
         anyhow::ensure!(
-            request.options.session_prompt_mode == SessionPromptMode::Append
-                && matches!(request.prompt, GeneratePrompt::TokenIds(_)),
-            "Native token delta requires TokenIds in Append mode. For text, edits or ambiguous boundaries send the complete prompt in Full mode via generate_in_session"
+            matches!(
+                (&request.prompt, request.options.session_prompt_mode),
+                (GeneratePrompt::TokenIds(_), _)
+                    | (GeneratePrompt::Text(_), SessionPromptMode::Full)
+            ),
+            "Versioned Native generation needs exact token IDs for Append mode or the complete text or token IDs for Full mode. Use a workflow for multi-row inputs"
         );
         // This exclusive borrow spans validation, admission and publication.
-        self.generate_in_session(session, request)
+        self.generate_in_session_with_tool_policy_callbacks(
+            session,
+            request,
+            ToolCallPolicy::Disabled,
+            control,
+            None,
+            None,
+        )
     }
 
     /// Create a new generation session.

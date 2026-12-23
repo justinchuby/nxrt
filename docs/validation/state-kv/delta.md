@@ -54,6 +54,32 @@ bazelisk test //:nxrt-engine-test \
   --test_arg=engine::runtime::tests::native_delta --test_arg=--nocapture
 ```
 
-Use the [Native session API](../../NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
+Use [versioned Append](../../NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
 only after proving the token boundary. A changed template or an ambiguous
-token merge requires reconciliation against the complete prompt.
+token merge requires the complete prompt in versioned Full mode.
+
+## Editing the middle of a 32K prompt
+
+The same command runs a second graph. Each K row holds the token ID and
+each V row holds the sum of IDs through that position. The graph adds
+the sum of past K to the cumulative sum of the new chunk. It samples
+token 1 when the final sum exceeds 1.5, otherwise token 0.
+
+Start with one 1 and 32,767 zeros. Change the zero at offset 16,384 to
+1. Every later input ID is unchanged, but every V from the edit onward
+must change from 1 to 2. The new greedy sample must also change to 1.
+
+|Native CPU call|Prompt rows evaluated|Rows reused|Materialized after call|Logical after sampling|
+|---|---:|---:|---:|---:|
+|Fresh edited prompt|32,768|0|32,768|32,769|
+|Full edit at the observed version|16,384|16,384|32,768|32,769|
+|Append one ID after that edit|2|32,768|32,770|32,771|
+|Fresh continuation including the pending sample|32,770|0|32,770|32,771|
+
+The test checks both physical tensors row by row, the logical history and
+the sample against independent expectations. It cancels one edit just
+before commit, checks the original rows and retries at the same version.
+Once that retry commits, a repeat at the old version fails before admission.
+The edit still supplies 32,768 IDs. Evaluated rows exclude the graph's
+read of past K and construction of dense present tensors. No claim about
+elapsed time or transfer savings follows from these row counts.

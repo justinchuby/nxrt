@@ -3,8 +3,8 @@ use super::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
-    import_image_feature_checkpoint,
+    ImageFeatureLayout, ImportOptions, import_dinov3_convnext_backbone_checkpoint,
+    import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -201,6 +201,17 @@ fn norm_grid(weights: &Weights, role: &str, x: &mut Grid) {
 }
 
 fn reference(weights: &Weights, variant: Variant, pixels: &[f32], h: usize, w: usize) -> Grid {
+    reference_with_stride(weights, variant, pixels, h, w, 2)
+}
+
+fn reference_with_stride(
+    weights: &Weights,
+    variant: Variant,
+    pixels: &[f32],
+    h: usize,
+    w: usize,
+    stride: usize,
+) -> Grid {
     let input = Grid {
         h,
         w,
@@ -212,7 +223,7 @@ fn reference(weights: &Weights, variant: Variant, pixels: &[f32], h: usize, w: u
         weights,
         &variant.key("embeddings.patch_embeddings"),
         &input,
-        2,
+        stride,
         0,
         1,
     );
@@ -273,6 +284,142 @@ fn classify(weights: &Weights, variant: Variant, x: &Grid) -> Vec<f32> {
         "classifier",
         &norm(weights, &variant.key("layernorm"), &mean, EPSILON),
     )
+}
+
+#[test]
+fn dinov3_convnext_preserves_tokens_pooling_and_backbone_stage_selection() {
+    let variant = Variant::V1Scaled;
+    let mut weights = fixture(variant);
+    let stem = weights
+        .get_mut("convnext.embeddings.patch_embeddings.weight")
+        .unwrap();
+    stem.shape[2..].copy_from_slice(&[4, 4]);
+    while stem.values.len() < stem.shape.iter().product() {
+        stem.values.extend_from_within(..);
+    }
+    let (h, w) = (11, 17);
+    let pixels: Vec<_> = (0..CHANNELS * h * w)
+        .map(|i| (i as f32 * 0.37).sin() - 0.14)
+        .collect();
+    let reference = reference_with_stride(&weights, variant, &pixels, h, w, 4);
+    let input = Tensor::from_f32(&[1, CHANNELS, h, w], &pixels).unwrap();
+    let final_name = "convnext.layernorm";
+    let width = WIDTHS[1];
+    let mean: Vec<_> = (0..width)
+        .map(|c| reference.rows.iter().map(|row| row[c]).sum::<f32>() / reference.rows.len() as f32)
+        .collect();
+    let pooled = norm(&weights, final_name, &mean, STAGE_EPSILON);
+    let tokens: Vec<_> = pooled
+        .iter()
+        .copied()
+        .chain(
+            reference
+                .rows
+                .iter()
+                .flat_map(|row| norm(&weights, final_name, row, STAGE_EPSILON)),
+        )
+        .collect();
+    let final_grid: Vec<_> = (0..width)
+        .flat_map(|c| reference.rows.iter().map(move |row| row[c]))
+        .collect();
+    let close = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        for (&a, &b) in a.iter().zip(b) {
+            assert!((a - b).abs() < 5e-5, "{a} != {b}");
+        }
+    };
+    for backbone in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let architecture = if backbone {
+            "DINOv3ConvNextBackbone"
+        } else {
+            "DINOv3ConvNextModel"
+        };
+        let config = json!({
+            "model_type":"dinov3_convnext", "architectures":[architecture], "dtype":"float32",
+            "num_channels":CHANNELS, "hidden_sizes":WIDTHS, "depths":[1,1],
+            "out_features":["stem","stage2"], "out_indices":[0,-1],
+        });
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &config,
+            |key| {
+                let key = key.strip_prefix("convnext.")?;
+                if let Some(suffix) = key.strip_prefix("layernorm.") {
+                    return (!backbone).then(|| format!("layer_norm.{suffix}"));
+                }
+                let key = if let Some(suffix) = key.strip_prefix("embeddings.patch_embeddings.") {
+                    format!("stages.0.downsample_layers.0.{suffix}")
+                } else if let Some(suffix) = key.strip_prefix("embeddings.layernorm.") {
+                    format!("stages.0.downsample_layers.1.{suffix}")
+                } else {
+                    key.strip_prefix("encoder.")?
+                        .replace(".downsampling_layer.", ".downsample_layers.")
+                        .replace(".dwconv.", ".depthwise_conv.")
+                        .replace(".layernorm.", ".layer_norm.")
+                        .replace(".pwconv1.", ".pointwise_conv1.")
+                        .replace(".pwconv2.", ".pointwise_conv2.")
+                        .replace(".layer_scale_parameter", ".gamma")
+                };
+                Some(if backbone {
+                    format!("model.{key}")
+                } else {
+                    key
+                })
+            },
+            &[],
+        );
+        let admission = Arc::new(Admission);
+        let (graph, weights) = if backbone {
+            let model = import_dinov3_convnext_backbone_checkpoint(
+                root.path(),
+                admission,
+                ImportOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(model.stages, [0, 2]);
+            (model.graph, model.weights)
+        } else {
+            let model =
+                import_image_feature_checkpoint(root.path(), admission, ImportOptions::default())
+                    .unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(
+                model.layout,
+                ImageFeatureLayout::DynamicTokens { hidden_size: width }
+            );
+            (model.graph, model.weights)
+        };
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.nodes().values().all(|node| node.is_default_domain()));
+        let key = if backbone {
+            "model.stages.0.layers.0.gamma"
+        } else {
+            "stages.0.layers.0.gamma"
+        };
+        let gamma = weights.named_initializer(key).unwrap();
+        assert!(weights.external_mmap_provenance(gamma.weight()).is_some());
+        let mut session = InferenceSession::builder()
+            .model_graph(graph, weights)
+            .device(DevicePreference::Cpu)
+            .build()
+            .unwrap();
+        let outputs = session.run(&[("pixel_values", &input)]).unwrap();
+        let names: Vec<_> = session.outputs().iter().map(|o| o.name.as_str()).collect();
+        if backbone {
+            assert_eq!(names, ["feature_map_stem", "feature_map_stage2"]);
+            assert_eq!(outputs[0].shape, [1, CHANNELS, h, w]);
+            assert_eq!(outputs[1].shape, [1, width, reference.h, reference.w]);
+            close(&outputs[0].to_vec_f32(), &pixels);
+            close(&outputs[1].to_vec_f32(), &final_grid);
+        } else {
+            assert_eq!(names, ["hidden_states", "pooler_output"]);
+            assert_eq!(outputs[0].shape, [1, 1 + reference.h * reference.w, width]);
+            assert_eq!(outputs[1].shape, [1, width]);
+            close(&outputs[0].to_vec_f32(), &tokens);
+            close(&outputs[1].to_vec_f32(), &pooled);
+        }
+    }
 }
 
 #[test]
