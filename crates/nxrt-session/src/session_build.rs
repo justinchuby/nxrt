@@ -428,6 +428,20 @@ fn build_ordered_with_policy(
         model_path,
         shared_weights,
     };
+    let probe_host_root = |graph: &Graph, provider: &dyn ExecutionProvider| {
+        if !try_host_root || require_cuda || preserve_single_opset {
+            return Ok(None);
+        }
+        try_compile_host_root(
+            graph,
+            &weights,
+            provider,
+            preparation,
+            limits,
+            selected.model_path.as_deref(),
+            selected.execution_resources.as_ref(),
+        )
+    };
     // Honor an explicit PlacementPlanner assignment directly so hard
     // caller controls (require_exclusive, exclude_ep, pin_region, budget
     // spills) govern actual execution rather than being ignored.
@@ -443,7 +457,8 @@ fn build_ordered_with_policy(
         let distinct: std::collections::BTreeSet<EpId> =
             plan.node_placement.values().copied().collect();
         if distinct.len() <= 1 {
-            let target_ep = distinct.into_iter().next().unwrap_or(EpId(0));
+            let assigned = distinct.into_iter().next();
+            let target_ep = assigned.unwrap_or(EpId(0));
             let chosen = slots
                 .iter()
                 .find(|s| s.ep == target_ep)
@@ -454,8 +469,14 @@ fn build_ordered_with_policy(
                         target_ep.0
                     ))
                 })?;
-            let effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
-            return mixed::build_with_placement(
+            let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
+            mixed::prepare_for_placement(&mut effective_graph, selected.fallback_ep.as_ref())?;
+            if assigned.is_some()
+                && let Some(exec) = probe_host_root(&effective_graph, chosen.as_ref())?
+            {
+                return Ok(SessionPlan::direct(exec));
+            }
+            return mixed::build_whole_candidate(
                 effective_graph,
                 weights,
                 chosen,
@@ -500,20 +521,6 @@ fn build_ordered_with_policy(
             primary.name()
         )));
     }
-    let probe_host_root = |graph: &Graph, provider: &dyn ExecutionProvider| {
-        if !try_host_root || require_cuda || preserve_single_opset {
-            return Ok(None);
-        }
-        try_compile_host_root(
-            graph,
-            &weights,
-            provider,
-            preparation,
-            limits,
-            selected.model_path.as_deref(),
-            selected.execution_resources.as_ref(),
-        )
-    };
     if additional.is_empty() || require_cuda {
         if let Some(exec) = probe_host_root(&graph, primary.as_ref())? {
             return Ok(SessionPlan::direct(exec));

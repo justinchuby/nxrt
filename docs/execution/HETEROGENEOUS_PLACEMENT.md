@@ -94,8 +94,9 @@ program declines. All Device covers that need resident inputs require a
 stream-aware factory, including mixed covers and those that reuse an upload.
 Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
-probe. A whole-graph assignment from
-the planner is binding, so even a capability decline ends that build.
+probe. A whole-graph assignment from the planner is binding. Only the assigned
+provider may offer a private Host root or use the existing whole-provider path;
+failure to cover the graph does not authorize another provider.
 Compiled EPContext artifacts are restored on the primary and do not participate
 in ordered selection. The loader still uses the primary EP to decide which
 model-local calls to retain for fusion; secondary-only function retention is
