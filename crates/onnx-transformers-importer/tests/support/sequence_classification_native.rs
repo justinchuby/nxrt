@@ -38,6 +38,12 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
             "classifier",
         ),
         (
+            Family::MegatronBert,
+            "MegatronBertForSequenceClassification",
+            "bert.pooler.dense",
+            "classifier",
+        ),
+        (
             Family::DistilBert,
             "DistilBertForSequenceClassification",
             "pre_classifier",
@@ -46,6 +52,12 @@ fn classifiers_use_first_token_original_projection_and_source_activation() {
         (
             Family::Roberta,
             "RobertaForSequenceClassification",
+            "classifier.dense",
+            "classifier.out_proj",
+        ),
+        (
+            Family::Data2VecText,
+            "Data2VecTextForSequenceClassification",
             "classifier.dense",
             "classifier.out_proj",
         ),
@@ -213,8 +225,10 @@ fn token_classifiers_project_all_rows_without_pooling_or_activation() {
 
     for (family, class) in [
         (Family::Bert, "BertForTokenClassification"),
+        (Family::MegatronBert, "MegatronBertForTokenClassification"),
         (Family::DistilBert, "DistilBertForTokenClassification"),
         (Family::Roberta, "RobertaForTokenClassification"),
+        (Family::Data2VecText, "Data2VecTextForTokenClassification"),
         (Family::XlmRoberta, "XLMRobertaForTokenClassification"),
         (Family::XlmRobertaXl, "XLMRobertaXLForTokenClassification"),
         (
