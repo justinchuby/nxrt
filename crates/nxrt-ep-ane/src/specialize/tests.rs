@@ -1055,7 +1055,13 @@ fn cached_replicas_preserve_order_across_waves() {
             .map(|(inputs, outputs)| Invocation { inputs, outputs })
             .collect::<Vec<_>>();
         if spacing == 0 {
-            program.execute(&mut jobs).unwrap();
+            // The first pair shares one view. The second pair needs private
+            // surfaces and the final singleton must still use lane zero.
+            assert_eq!(program.input_surface_count(), 1);
+            program.execute(&mut jobs[..2]).unwrap();
+            assert_eq!(program.input_surface_count(), 1);
+            program.execute(&mut jobs[2..]).unwrap();
+            assert_eq!(program.input_surface_count(), slots);
         } else {
             program
                 .execute_staggered(&mut jobs, std::time::Duration::from_micros(spacing))
