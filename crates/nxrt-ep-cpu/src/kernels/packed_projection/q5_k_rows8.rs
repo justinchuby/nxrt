@@ -17,7 +17,7 @@ use super::q8_k::{
     ActivationBlock, QK_K, ROWS8, activation_blocks, activation_scale, activation_sum,
 };
 #[cfg(target_arch = "x86_64")]
-use super::rows8_common::{self, GEMM_ROWS4, GEMM_ROWS8};
+use super::rows8_common::{GEMM_ROWS4, GEMM_ROWS8};
 use super::rows8_common::{
     Rows8Kernels, f16_le, f32_le, parallel_repack_groups, strip_q8_k_rows8, u32_le,
 };
@@ -823,7 +823,7 @@ fn q5_k_rows8_avx2_dispatch(group: &[u8], activations: &[u8]) -> [f32; ROWS8] {
 fn select_kernels() -> Rows8Kernels {
     #[cfg(target_arch = "x86_64")]
     {
-        if rows8_common::has_avx512_vnni() {
+        if crate::isa::avx512_vnni() {
             return Rows8Kernels {
                 rows8: q5_k_rows8_avx512_dispatch,
                 rows16: Some(q5_k_rows16_avx512_dispatch),
@@ -833,7 +833,7 @@ fn select_kernels() -> Rows8Kernels {
                 amx: Some(super::amx_k::KTile::Q5K),
             };
         }
-        if rows8_common::has_avx_vnni() {
+        if crate::isa::avx_vnni() {
             return Rows8Kernels {
                 rows8: q5_k_rows8_avx_vnni_dispatch,
                 rows16: None,
@@ -843,7 +843,7 @@ fn select_kernels() -> Rows8Kernels {
                 amx: None,
             };
         }
-        if rows8_common::has_avx2() {
+        if crate::isa::avx2() {
             return Rows8Kernels {
                 rows8: q5_k_rows8_avx2_dispatch,
                 rows16: None,
@@ -1010,14 +1010,14 @@ mod tests {
                     }
                 }
             };
-            if rows8_common::has_avx_vnni() {
+            if crate::isa::avx_vnni() {
                 check(
                     unsafe { simd::q5_k_rows8_avx_vnni(g0, a_refs[0]) },
                     unsafe { simd::q5_k_rows8_gemm_avx_vnni::<GEMM_ROWS4>(g0, a_refs) },
                     "avx_vnni",
                 );
             }
-            if rows8_common::has_avx512_vnni() {
+            if crate::isa::avx512_vnni() {
                 check(
                     unsafe { simd::q5_k_rows8_evex256_test(g0, a_refs[0]) },
                     unsafe { simd::q5_k_rows8_gemm_evex256_test::<GEMM_ROWS4>(g0, a_refs) },

@@ -11,7 +11,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use crate::{
     DecoderDefinition,
     config::Config,
-    registry::{built_in, causal_prepare, encoder, encoder_decoder},
+    registry::{built_in, causal_prepare, encoder, encoder_decoder, vision_prepare},
 };
 
 type ResolveDense = dyn Fn(&[u8], CheckpointTensors<'_>) -> Result<DenseDefinition> + Send + Sync;
@@ -57,6 +57,7 @@ impl ArchitectureResolvers {
                 && causal_prepare(model_type).is_none()
                 && encoder(model_type).is_none()
                 && encoder_decoder(model_type).is_none()
+                && vision_prepare(model_type).is_none()
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -138,6 +139,11 @@ pub(super) fn select<'a>(
     ensure!(
         encoder_decoder(&identity.model_type).is_none(),
         "model_type {:?} requires encoder and decoder graphs; use import_encoder_decoder_checkpoint",
+        identity.model_type
+    );
+    ensure!(
+        vision_prepare(&identity.model_type).is_none(),
+        "model_type {:?} is a vision model, not a causal decoder; use the supported image-classification or image-feature importer",
         identity.model_type
     );
     let handlers = resolvers

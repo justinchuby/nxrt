@@ -215,25 +215,104 @@ schema, register its preparation function in `CAUSAL_PREPARERS` instead.
 Keep tensor roles in the importer and graph lowering in Mobius. The same
 registry reserves all built-in keys from custom registration.
 
+## Image classification and features
+
+`import_image_classification_checkpoint` imports `ViTForImageClassification`
+and `ViTMSNForImageClassification`.
+Supply Float32 `pixel_values` in `[1, 3, height, width]` order, already resized
+and normalized using the checkpoint's image processor. The first profile uses
+the original square image and patch sizes without position interpolation. The
+opset-29 graph preserves the patch convolution, class token and position table,
+and returns raw `[1, num_labels]` logits from the final class token. Float32
+checkpoints require an explicit `dtype` or `torch_dtype` declaration.
+`import_image_feature_checkpoint` returns the full `[1, 1 + patches, hidden]`
+sequence for `ViTModel` and `ViTMSNModel` or their classifier backbones,
+without retaining unused pooler or mask parameters.
+
+The same fixed-image path supports `Dinov2ForImageClassification` with the
+original LayerScale tensors and a classifier over CLS concatenated with
+mean-pooled patches. `import_image_feature_checkpoint` returns the full
+`[1, 1 + patches, hidden]` sequence for `Dinov2Model` or its classifier
+backbone. Resize pixels to the model's declared image size for this profile:
+position interpolation, mask tokens and SwiGLU FFNs are not used.
+`Dinov2WithRegistersModel` and `Dinov2WithRegistersForImageClassification`
+add the original register rows after CLS without adding position embeddings
+to them. Feature output includes those rows; classification excludes them
+from the patch mean.
+
+`ResNetForImageClassification` accepts symbolic image height and width.
+It preserves the original convolutions and inference BatchNorm statistics
+for basic and bottleneck stages, then globally averages the final feature
+map before returning raw classifier logits.
+
+`MobileNetV2ForImageClassification` uses the checkpoint's inverted residual
+blocks with ReLU6 and inference BatchNorm. Its TensorFlow padding mode uses
+standard ONNX `SAME_UPPER` for symbolic image sizes. `MobileNetV2Model` and
+classifier backbones can also return the unpooled NCHW feature map. The
+initial profile supports `output_stride=32` with no dilated stage overrides.
+
+`DeiTModel`, `DeiTForImageClassification`, and
+`DeiTForImageClassificationWithTeacher` use the checkpoint's fixed square
+RGB patch grid. Feature extraction includes both positioned prefix tokens
+before the raster patches. The regular classifier reads CLS; the teacher
+variant averages raw logits from the original CLS and distillation heads.
+Float32 checkpoints without a precision field must explicitly declare
+`dtype: "float32"` (or `torch_dtype: "float32"`) in their local config.
+
+`PoolFormerModel` and `PoolFormerForImageClassification` support symbolic
+image height and width. Patch convolutions, single-group normalization, and
+optional LayerScale retain their original weights. Pooling excludes padding
+from the token-mixing average. Feature extraction returns the unnormalized
+NCHW backbone map; the classifier alone applies final GroupNorm and spatial
+mean before the affine head. Input sizes must remain valid at each patch stage.
+
+`ConvNextForImageClassification` and `ConvNextV2ForImageClassification`
+also admit symbolic image height and width. They retain the original
+depthwise and pointwise weights, with LayerScale for V1 or Global Response
+Normalization for V2. Inputs must be large enough for every downsampling
+stage.
+
+The feature importer returns the unpooled `[1, channels, height, width]`
+map for `ResNetModel`, `ConvNextModel`, and `ConvNextV2Model` or their
+classifier backbones. Its `ImageFeatureLayout` distinguishes spatial
+feature maps from Transformer token sequences. The convolutional profiles
+do not retain classification or pooler parameters for feature extraction.
+
 ## Feature extraction
 
 `import_encoder_checkpoint` exports the encoder trunk from local `AlbertModel`,
 `AlbertForMaskedLM`, `BertModel`,
 `BertForMaskedLM`, `DistilBertModel`, `DistilBertForMaskedLM`, `RobertaModel`,
-`RobertaForMaskedLM`, `XLMRobertaModel`, and `XLMRobertaForMaskedLM` checkpoints,
+`RobertaForMaskedLM`, `XLMRobertaModel`, `XLMRobertaForMaskedLM`, `CamembertModel`, `CamembertForMaskedLM`,
+`XLMRobertaXLModel`, `XLMRobertaXLForMaskedLM`,
+`RobertaPreLayerNormModel`, `RobertaPreLayerNormForMaskedLM`,
+`ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
-ALBERT, BERT, and RoBERTa-family graphs additionally take `token_type_ids`; DistilBERT
-has no segment input. Positions use the original table. RoBERTa and XLM-R
+ALBERT, BERT, and RoBERTa-family graphs additionally take `token_type_ids`;
+DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R, CamemBERT, and MPNet
 count non-padding tokens from `pad_token_id + 1` independently of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
 original Float32 checkpoint requires an explicit `dtype` or `torch_dtype`
 declaration.
 
+XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
+feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
+also preserves its original embedding LayerNorm.
+
 ALBERT sums and normalizes its original narrow word, position and segment
 embeddings before the learned hidden-width projection. Its encoder reuses
 each original layer group's parameters across the declared logical depths.
 Masking and segment IDs retain the same contract as BERT.
+
+ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
+for its global and bidirectional local layers. The local mask includes both
+boundaries at distance `local_attention / 2` and combines with the padding
+mask. Both the legacy periodic schedule and resolved `layer_types` are supported.
+
+MPNet uses padding-aware absolute embedding indices and a separate shared
+relative attention bias over physical token positions. Both bare and
+`mpnet.` checkpoint namespaces are supported.
 
 `import_masked_lm_checkpoint` selects the logits task for the supported
 `ForMaskedLM` architectures. It takes the same encoder inputs and returns
@@ -249,7 +328,9 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, DistilBERT, RoBERTa, and XLM-R. It applies the original classifier
+checkpoints for ALBERT, BERT, DistilBERT, RoBERTa (including PreLayerNorm),
+XLM-R, XLM-R XL, and CamemBERT.
+It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
 `logits` in checkpoint label order. The attention mask controls key visibility;
 it does not zero the logits at masked token positions. Feature extraction

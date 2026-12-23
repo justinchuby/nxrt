@@ -45,6 +45,22 @@ pub(super) struct SharedLayerGroups {
     pub inner_role: &'static str,
 }
 
+pub(super) struct SharedRelativeBias {
+    pub table: &'static str,
+    pub buckets: usize,
+    pub max_distance: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum AbsoluteNormalization {
+    #[default]
+    PostResidual,
+    PreResidual {
+        embedding: Option<&'static str>,
+        final_norm: &'static str,
+    },
+}
+
 pub(super) struct AbsoluteEncoder {
     pub namespace: &'static str,
     pub weight_prefix: &'static str,
@@ -58,6 +74,8 @@ pub(super) struct AbsoluteEncoder {
     pub positions: usize,
     pub context: usize,
     pub token_types: Option<usize>,
+    pub relative_bias: Option<SharedRelativeBias>,
+    pub normalization: AbsoluteNormalization,
     pub epsilon: f32,
     pub activation: Activation,
 }
@@ -106,6 +124,32 @@ impl AbsoluteEncoder {
             &key("embeddings.position_embeddings.weight"),
             &[self.positions, embedding_width],
         )?;
+        let position_ids = key("embeddings.position_ids");
+        if let Some(tensor) = roles.source.remove(position_ids.as_str()) {
+            ensure!(
+                tensor.dtype == DataType::Int64 && tensor.shape == [1, self.positions],
+                "legacy position buffer {position_ids:?} must have original Int64 shape [1, {}]; restore the checkpoint's canonical buffer",
+                self.positions
+            );
+            let bytes = set.tensor_bytes(&position_ids).ok_or_else(|| {
+                anyhow::anyhow!("missing mapped bytes for {position_ids:?}; restore the checkpoint's original position buffer")
+            })?;
+            ensure!(
+                bytes
+                    .chunks_exact(8)
+                    .enumerate()
+                    .all(|(i, value)| value == (i as i64).to_le_bytes()),
+                "legacy position buffer {position_ids:?} is not the canonical sequence; restore the original positions"
+            );
+        }
+        let positional = match &self.relative_bias {
+            Some(bias) => EncoderPosEncoding::T5RelativeBias {
+                table: roles.take(&key(bias.table), &[bias.buckets, heads])?,
+                num_buckets: bias.buckets,
+                max_distance: bias.max_distance,
+            },
+            None => EncoderPosEncoding::None,
+        };
         let norm = |roles: &mut Roles<'_>, path: &str, width| -> Result<NormSpec> {
             Ok(NormSpec {
                 kind: NormalizationKind::Layer,
@@ -114,7 +158,26 @@ impl AbsoluteEncoder {
                 epsilon: self.epsilon,
             })
         };
-        let embedding_norm = norm(&mut roles, &key("embeddings.LayerNorm"), embedding_width)?;
+        let (pre_norm, embedding_role, final_role) = match self.normalization {
+            AbsoluteNormalization::PostResidual => (false, Some("embeddings.LayerNorm"), None),
+            AbsoluteNormalization::PreResidual {
+                embedding,
+                final_norm,
+            } => (true, embedding, Some(final_norm)),
+        };
+        let embedding_norm = embedding_role
+            .map(|role| norm(&mut roles, &key(role), embedding_width))
+            .transpose()?;
+        let final_norm = final_role
+            .map(|role| norm(&mut roles, &key(role), hidden))
+            .transpose()?;
+        let place = |norm| {
+            if pre_norm {
+                (Some(norm), None)
+            } else {
+                (None, Some(norm))
+            }
+        };
         let token_embd_proj = self
             .embedding_projection
             .map(|(width, name)| {
@@ -139,6 +202,9 @@ impl AbsoluteEncoder {
                 None => key(&format!("{}.{index}", layer.root)),
             };
             let path = |role: &str| format!("{stem}.{role}");
+            let (attn_norm, attn_post_norm) =
+                place(norm(&mut roles, &path(layer.attention_norm), hidden)?);
+            let (ffn_norm, ffn_post_norm) = place(norm(&mut roles, &path(layer.ffn_norm), hidden)?);
             physical_layers.push(EncoderLayerDefinition {
                 heads,
                 kv_heads: heads,
@@ -151,13 +217,13 @@ impl AbsoluteEncoder {
                 },
                 qk_norm: EncoderQkNorm::None,
                 attn_out: roles.linear(&path(layer.attention_output), hidden, hidden, true)?,
-                positional: EncoderPosEncoding::None,
+                positional: positional.clone(),
                 symmetric_window: None,
-                attn_norm: None,
-                attn_post_norm: Some(norm(&mut roles, &path(layer.attention_norm), hidden)?),
+                attn_norm,
+                attn_post_norm,
                 attn_norm_2: None,
-                ffn_norm: None,
-                ffn_post_norm: Some(norm(&mut roles, &path(layer.ffn_norm), hidden)?),
+                ffn_norm,
+                ffn_post_norm,
                 ffn_pre_dwconv: None,
                 ffn: EncoderFfn::Plain {
                     up: roles.linear(&path(layer.ffn_up), intermediate, hidden, true)?,
@@ -195,11 +261,15 @@ impl AbsoluteEncoder {
             token_embd_proj,
             token_types,
             position_embedding: Some(position),
-            embedding_norm: Some(embedding_norm),
-            norm_placement: EncoderNormPlacement::PostNorm,
+            embedding_norm,
+            norm_placement: if pre_norm {
+                EncoderNormPlacement::PreNorm
+            } else {
+                EncoderNormPlacement::PostNorm
+            },
             per_layer_input: None,
             layers,
-            final_norm: None,
+            final_norm,
             head,
             pooling: EncoderPooling::None,
             t5_decoder: None,
@@ -224,9 +294,5 @@ pub(super) fn qualified(prefix: &str, role: &str) -> String {
 }
 
 pub(super) fn omit(roles: &mut Roles<'_>, name: &str, shape: &[usize]) -> Result<()> {
-    if roles.source.contains_key(name) {
-        let name = roles.take(name, shape)?;
-        roles.bindings.remove(&name);
-    }
-    Ok(())
+    roles.omit(name, shape)
 }

@@ -136,10 +136,7 @@ fn q8_0_neon_staged_half_keeps_fused_epilogue() {
 #[test]
 #[cfg(target_arch = "aarch64")]
 fn q8_0_neon_prefill_tiles_match_single_rows_bitwise() {
-    if !std::arch::is_aarch64_feature_detected!("neon")
-        || !std::arch::is_aarch64_feature_detected!("fp16")
-        || !std::arch::is_aarch64_feature_detected!("dotprod")
-    {
+    if !crate::isa::neon_fp16_dotprod() {
         return;
     }
     rayon::ThreadPoolBuilder::new()
