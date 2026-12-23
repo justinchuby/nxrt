@@ -5,6 +5,9 @@ use crate::{
     nn::{CausalDepthwiseConv, ShortConvActivation},
 };
 use nxrt_ir::{TensorData, WeightRef};
+
+mod stream;
+
 fn assert_replacement(group: &nxrt_metadata::DecoderStateGroup) {
     assert_eq!(group.kind, nxrt_metadata::StateKind::Recurrent);
     assert_eq!(group.update, Some(nxrt_metadata::StateUpdate::Replace));
