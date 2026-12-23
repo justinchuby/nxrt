@@ -475,6 +475,7 @@ substituting a text or image-classifier graph:
 | Whisper encoder | `import_whisper_encoder_checkpoint` | Checkpoint-sized log-mel features |
 | Wav2Vec2 | `import_wav2vec2_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | HuBERT | `import_hubert_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| CLIP text | `import_clip_text_checkpoint` | Text IDs and causal key visibility mask |
 | Data2Vec Audio | `import_data2vec_audio_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | WavLM | `import_wavlm_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
@@ -482,6 +483,12 @@ substituting a text or image-classifier graph:
 These entry points expose features, not audio transcription or multimodal
 generation interfaces. Use the component's documented geometry and input
 validation before dispatch.
+
+CLIP text supports explicitly declared Float32 standalone text checkpoints or
+the text tower from a paired `CLIPModel`. Supply a binary mask (ones when
+unpadded). Pooling selects the highest token ID for legacy `eos_token_id=2`
+and the first EOS otherwise. Projected checkpoints return raw `text_embeds`,
+not normalized retrieval embeddings or joint image-text scores.
 
 `import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2, HuBERT,
 Data2Vec Audio, and WavLM CTC checkpoints. It returns raw
