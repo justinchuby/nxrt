@@ -242,7 +242,7 @@ impl NodeStateScope {
         })? = true;
         Ok(())
     }
-    pub fn ensure_inventory(&self) -> Result<()> {
+    pub(crate) fn ensure_inventory(&self, require_empty: bool) -> Result<()> {
         if *self.mixed_placement.lock().map_err(|_| {
             RuntimeError::Internal(
                 "logical mixed-provider selection is poisoned; reload this session".into(),
@@ -279,15 +279,29 @@ impl NodeStateScope {
                 source: Arc::clone(&failure.source),
             });
         }
-        drop(self.registry.states.lock().map_err(|_| RuntimeError::Internal(
-            "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?);
+        let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
+            "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?;
+        if require_empty && let Some((&node, state)) = states.first_key_value() {
+            let path = NodeExecutionStatePath {
+                graphs: Arc::clone(&self.path),
+                node,
+            };
+            return Err(RuntimeError::UnsupportedExecutionState {
+                reason: format!(
+                    "implicit node state at {path} ({}) on '{}' requires a logical state participant; supply explicit state ports or use a single executor for capture and restore",
+                    state.portable_schema(),
+                    self.provider.name()
+                ),
+            });
+        }
+        drop(states);
         for child in self.children.values() {
-            child.ensure_inventory()?;
+            child.ensure_inventory(require_empty)?;
         }
         Ok(())
     }
     pub fn visit_live(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        self.ensure_inventory()?;
+        self.ensure_inventory(false)?;
         self.visit_live_admitted(visitor)
     }
 
@@ -313,7 +327,7 @@ impl NodeStateScope {
         Ok(())
     }
     pub fn visit_initial(&self, graph: &Graph, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        self.ensure_inventory()?;
+        self.ensure_inventory(false)?;
         self.visit_initial_admitted(graph, visitor)
     }
 

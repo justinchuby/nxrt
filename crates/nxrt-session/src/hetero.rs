@@ -1208,6 +1208,7 @@ impl crate::InferenceSession {
 /// The same cold inputs and prepared resource owners apply to every
 /// candidate and every region in a Device cover.
 pub(crate) struct DeviceBuild<'a> {
+    pub(crate) shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
     pub(crate) limits: &'a OnnxLoadLimits,
     pub(crate) model_path: Option<&'a Path>,
     pub(crate) preparation: crate::PreparationOptions,
@@ -1223,6 +1224,7 @@ impl<'a> DeviceBuild<'a> {
             preparation: crate::PreparationOptions::DISABLED,
             log_growing_symbols: false,
             resources: None,
+            shared_weights: None,
         }
     }
 }
@@ -1306,8 +1308,7 @@ impl SessionPlan {
                     weights,
                     &mut providers,
                     &offers,
-                    limits,
-                    model_path,
+                    build,
                     policy,
                 )?
                 else {
@@ -1364,8 +1365,7 @@ impl SessionPlan {
         weights: &Arc<WeightStore>,
         providers: &mut [ProviderPlacement; 2],
         offers: &[crate::plugin_interop::StrictDeviceRegionOffer<'_>],
-        limits: &OnnxLoadLimits,
-        model_path: Option<&Path>,
+        build: &DeviceBuild<'_>,
         policy: DeviceCoverPolicy,
     ) -> Result<Option<Vec<Partition>>> {
         let occupied: HashSet<_> = offers
@@ -1387,11 +1387,16 @@ impl SessionPlan {
                 let Some(compiler) = crate::session_build::compiled_host_fallback(
                     &providers[0].provider,
                     weights,
-                    limits,
+                    build.limits,
                 )?
                 else {
                     return Ok(None);
                 };
+                // The builder registered the original candidates. Join the
+                // private compiler to that same group before asking for offers.
+                if let Some(guard) = &build.shared_weights {
+                    compiler.attach_shared_weight_group(guard.group())?;
+                }
                 providers[0].provider = compiler;
             }
         }
@@ -1405,7 +1410,7 @@ impl SessionPlan {
             providers[0].provider.as_ref(),
             graph,
             &resolver,
-            model_path,
+            build.model_path,
             &retained,
         )?;
         let cache = source_view_cache(graph)?;
@@ -1530,7 +1535,7 @@ impl SessionPlan {
             build.log_growing_symbols,
             build.preparation,
             build.limits,
-            None,
+            build.shared_weights.clone(),
             None,
             compiled,
             scratch_bytes_per_region,
@@ -3995,22 +4000,10 @@ fn plan_outputs(graph: &Graph, parts: &[PartitionExecutor]) -> Result<Box<[Outpu
         .collect()
 }
 
-/// Source independence alone does not let us advance a mutable stream
-/// before a Device failure is known. Query the compiled region's existing
-/// inventory once at planning time. An unknown inventory keeps its fence.
-fn has_stateless_inventory(executor: &mut Executor) -> bool {
-    let mut empty = true;
-    let inventory = executor.visit_node_execution_states(&mut |_, _| {
-        empty = false;
-        Ok(())
-    });
-    inventory.is_ok() && empty
-}
-
 /// Record every legal submission start, including suffixes needed when a
 /// stream declines a call in the middle. Never extend a Device lifetime past
 /// its scheduled release or move an upload before its original boundary.
-fn plan_device_submissions(parts: &mut [PartitionExecutor], native: &mut [Executor]) {
+fn plan_device_submissions(parts: &mut [PartitionExecutor], native: &[Executor]) {
     for next in (1..parts.len()).rev() {
         let (before, after) = parts.split_at_mut(next);
         let current = &mut before[next - 1];
@@ -4034,7 +4027,7 @@ fn plan_device_submissions(parts: &mut [PartitionExecutor], native: &mut [Execut
                         input.owner == part.partition.ep
                             && matches!(input.source, InputSource::External | InputSource::Resident)
                     })
-                    && has_stateless_inventory(&mut native[index.0])
+                    && native[index.0].require_stateless_inventory().is_ok()
             })
             .count();
         if let PartitionRunner::Device(next_call) = &following.runner
@@ -4501,7 +4494,7 @@ impl SessionPlan {
         let outputs = plan_outputs(&graph, &partition_executors)?;
         plan_releases(&outputs, &mut partition_executors);
         if device_disposition == Some(PluginOutputDisposition::Resident) {
-            plan_device_submissions(&mut partition_executors, &mut native);
+            plan_device_submissions(&mut partition_executors, &native);
         }
         let shared = SharedBoundaries::plan(&graph, &plan, &provider_by_ep)?;
         let routes = RegionRouting {

@@ -1795,10 +1795,22 @@ fn automatic_file_cpu_preserves_portable_random_state() {
         session.run(&[("x", &input)]).unwrap()
     };
     let initial = capture(&mut adopted);
-    assert!(!has_stateless_inventory(adopted.exec.single_mut().unwrap()));
-    assert!(!has_stateless_inventory(
-        ordinary.exec.single_mut().unwrap()
-    ));
+    assert!(
+        adopted
+            .exec
+            .single()
+            .unwrap()
+            .require_stateless_inventory()
+            .is_err()
+    );
+    assert!(
+        ordinary
+            .exec
+            .single()
+            .unwrap()
+            .require_stateless_inventory()
+            .is_err()
+    );
     assert_eq!(initial, capture(&mut ordinary));
     assert_byte_identical(&run(&mut adopted, 2), &run(&mut ordinary, 2));
     let advanced = capture(&mut ordinary);
@@ -2301,7 +2313,14 @@ fn selected_linked_cpu_random_streams_belong_to_one_executor() {
             .values()
             .all(Node::requires_runtime_artifact)
     );
-    assert!(!has_stateless_inventory(first.exec.single_mut().unwrap()));
+    assert!(
+        first
+            .exec
+            .single()
+            .unwrap()
+            .require_stateless_inventory()
+            .is_err()
+    );
     let error = first
         .visit_initial_node_execution_states(|_, _| {
             panic!("a freshly compiled private stream has no portable inventory")
@@ -9682,6 +9701,64 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
 }
 
 #[test]
+fn region_inventory_refuses_unknown_or_mutable_suffix_before_any_callback() {
+    for (providers, suffix, reason) in [
+        (
+            [cpu_slot(0), cpu_slot(1)],
+            "RandomUniformLike",
+            "implicit node state",
+        ),
+        (
+            [cpu_slot(0), accel_slot(1, vec!["Neg"])],
+            "Neg",
+            "no portable semantic-state inventory",
+        ),
+    ] {
+        let graph = build_chain(&["Abs", suffix]);
+        let parts = graph
+            .nodes()
+            .iter()
+            .zip(&providers)
+            .map(|((id, node), provider)| {
+                partition_from_offer(
+                    provider,
+                    SourceRegionClaim {
+                        node_ids: vec![id],
+                        input_values: node.input_values().collect(),
+                        output_values: node.output_values().collect(),
+                        lowered_work: None,
+                    },
+                )
+            })
+            .collect();
+        let plan = plan_selected_regions(graph.clone(), false, parts).unwrap();
+        let regions = SessionPlan::build(
+            plan,
+            &graph,
+            &weights(),
+            &providers,
+            &providers[0].provider,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap();
+        let mut session = crate::InferenceSession::from_region_plan(regions);
+        for error in [
+            session.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
+            session.visit_node_execution_states(|_, _| panic!("partial live inventory")),
+        ] {
+            let error = error.unwrap_err().to_string();
+            assert!(
+                error.contains("Native executor 1") && error.contains(reason),
+                "{error}"
+            );
+        }
+        let input = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
+        session.run(&[("x", &input)]).unwrap();
+    }
+}
+
+#[test]
 fn extracted_partitions_keep_port_order_and_model_metadata() {
     let mut graph = build_chain(&["Relu"]);
     let x = graph.outputs()[0];
@@ -10695,7 +10772,11 @@ fn ordinary_governed_distinct_fallback_authorizes_only_a_complete_program() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn ordinary_governed_session_compiles_only_the_uncovered_suffix_on_host() {
+fn region_inventory_compiles_only_uncovered_host_suffix_and_publishes_feedback() {
+    use crate::state::{
+        GraphStateBinding, StateDecision, StateExtent, TensorSlot, TensorStateSpec,
+    };
+    let group = crate::SharedWeightGroup::new("mixed-feedback");
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "ordinary-split",
         "plugin_ordered_regions.c",
@@ -10712,6 +10793,7 @@ fn ordinary_governed_session_compiles_only_the_uncovered_suffix_on_host() {
     graph.set_outputs(vec![z]);
     let built = crate::InferenceSession::builder()
         .model_graph(graph, Default::default())
+        .weight_sharing_group(&group)
         .execution_provider(Arc::new(provider.with_mixed_device_placement(0).unwrap()))
         .build();
     if !crate::session_build::hetero_placement_env_enabled(true) {
@@ -10742,11 +10824,12 @@ fn ordinary_governed_session_compiles_only_the_uncovered_suffix_on_host() {
         PartitionExecution::CompiledHost(_)
     ));
     assert_eq!(plan.transfers.len(), 1);
-    assert!(
-        session
-            .visit_initial_node_execution_states(|_, _| Ok(()))
-            .is_err()
-    );
+    session
+        .visit_initial_node_execution_states(|_, _| panic!("hidden initial state"))
+        .unwrap();
+    session
+        .visit_node_execution_states(|_, _| panic!("hidden live state"))
+        .unwrap();
     for (value, expected) in [(-4., 0.), (4., 5.)] {
         let input = Tensor::from_f32(&[1], &[value]).unwrap();
         assert_eq!(
@@ -10754,7 +10837,68 @@ fn ordinary_governed_session_compiles_only_the_uncovered_suffix_on_host() {
             [expected]
         );
     }
+    let spec = TensorStateSpec::new(
+        &group,
+        vec![TensorSlot {
+            name: "counter".into(),
+            dtype: DataType::Float32,
+            shape: vec![StateExtent::Fixed(1)],
+        }],
+    )
+    .unwrap();
+    let mut feedback = session
+        .bind_state(
+            &spec,
+            &[GraphStateBinding {
+                slot: "counter",
+                input: "x",
+                output: "z",
+            }],
+        )
+        .unwrap();
+    let start = |value| {
+        spec.start(vec![("counter", Tensor::from_f32(&[1], &[value]).unwrap())])
+            .unwrap()
+    };
+    let head = start(-4.);
+    let version = head.version().unwrap();
+    let aborted = feedback
+        .run_with_decision(head.reserve(&version).unwrap(), &[], |outputs| {
+            assert_eq!(outputs[0].to_vec_f32(), [0.]);
+            Ok(StateDecision::Abort)
+        })
+        .unwrap();
+    assert!(aborted.is_none());
+    assert_eq!(head.version().unwrap(), version);
+    for expected in [0., 1.] {
+        let step = feedback
+            .run(head.reserve(&head.version().unwrap()).unwrap(), &[])
+            .unwrap();
+        assert_eq!(
+            step.state.get().get("counter").unwrap().to_vec_f32(),
+            [expected]
+        );
+    }
+    // Both failures occur after enqueue. Neither can publish a candidate.
+    for (value, reason) in [
+        (-1., "failed after enqueue"),
+        (-2., "fixture replay fence failed"),
+    ] {
+        let failed = start(value);
+        let before = failed.version().unwrap();
+        let Err(error) = feedback.run(failed.reserve(&before).unwrap(), &[]) else {
+            panic!("expected {reason}");
+        };
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(failed.version().unwrap(), before);
+        let pin = failed.pin().unwrap();
+        assert_eq!(pin.get().get("counter").unwrap().to_vec_f32(), [value]);
+        assert!(failed.reserve(&before).is_ok());
+    }
     assert_eq!(stats()[3], 1);
+    assert_eq!(group.stats().active_sessions, 1);
+    drop(feedback);
+    assert_eq!(group.stats().active_sessions, 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -10808,18 +10952,27 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
     let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
     let mut forwarded = graph.clone();
     forwarded.set_outputs(vec![graph.outputs()[0], graph.inputs()[0]]);
-    let rejected = crate::InferenceSession::builder()
+    // The routed session can forward an input, but its independent Device
+    // invocation has only the computed output. Do not grant it the extra port.
+    let mut routed = crate::InferenceSession::builder()
         .model_graph(forwarded, Default::default())
         .execution_provider(device.clone())
         .weight_sharing_group(&group)
-        .build();
-    assert!(matches!(
-        rejected,
-        Err(SessionError::Optimize(
-            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-        ))
-    ));
-    assert_eq!(stats(), [0; 4]);
+        .build()
+        .unwrap();
+    assert!(provider.resident_program_source(&routed).is_err());
+    routed
+        .visit_initial_node_execution_states(|_, _| panic!("hidden state"))
+        .unwrap();
+    let input = Tensor::from_f32(&[1], &[3.]).unwrap();
+    let outputs = routed.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[0].to_vec_f32(), [4.]);
+    assert_eq!(outputs[1].to_vec_f32(), [3.]);
+    drop((outputs, routed));
+    assert_eq!(group.stats().active_sessions, 0);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    assert_eq!(stats()[3], 1);
     let mut session = crate::InferenceSession::builder()
         .model_graph(graph, Default::default())
         .execution_provider(device)

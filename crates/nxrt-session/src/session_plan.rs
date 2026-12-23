@@ -106,12 +106,21 @@ impl SessionPlan {
             .is_some_and(Executor::adopted_native_host_program)
     }
 
-    /// Independent Device invocations require a complete stateless inventory
-    /// at preparation. There can be no other participants on this boundary.
-    pub(crate) fn is_stateless_device_program(&self) -> bool {
-        self.routes
-            .as_ref()
-            .is_some_and(|r| r.whole_device_kernel().is_some())
+    /// Every opaque Device call already proved an empty inventory in
+    /// prepare_device_invocation. Check all remaining participants before
+    /// granting retry or reporting an empty logical node inventory. Region
+    /// local node IDs cannot name mutable state in the source graph.
+    pub(crate) fn require_stateless_regions(&self) -> Result<()> {
+        for (index, executor) in self.native.iter().enumerate() {
+            executor.require_stateless_inventory().map_err(|error| {
+                SessionError::UnsupportedExecutionState {
+                    reason: format!(
+                        "Native executor {index} cannot certify stateless execution: {error}"
+                    ),
+                }
+            })?;
+        }
+        Ok(())
     }
 
     pub(crate) fn has_host_partitions(&self) -> bool {
