@@ -2,11 +2,14 @@ use crate::config::{
     AffineEpsilon, AttentionBias, ClipQkv, ExpertPolicy, FeedForwardPolicy, MlpBias, Normalization,
     QkNorm, ResidualPolicy, RopeLayers, RopePolicy, ScorePolicy, WindowPolicy,
 };
-use crate::encoder::{EncoderTask, PreparedEncoder, albert, bert, distilbert, roberta};
+use crate::encoder::{
+    EncoderTask, PreparedEncoder, albert, bert, distilbert, modernbert, mpnet, roberta,
+};
 use crate::{
     bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
     resolver::PreparedDecoder,
     t5::{self, PreparedEncoderDecoder},
+    vision::{PreparedVision, VisionKind, convnext, dinov2, mobilenet, poolformer, resnet, vit},
 };
 use anyhow::Result;
 use nxrt_mobius::models::dense::RotaryLayout;
@@ -450,6 +453,27 @@ pub(crate) fn causal_prepare(model_type: &str) -> Option<CausalPrepare> {
         .map(|(_, prepare)| *prepare)
 }
 
+type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
+const VISION_PREPARERS: &[(&str, VisionPrepare)] = &[
+    ("convnext", convnext::prepare),
+    ("convnextv2", convnext::prepare_v2),
+    ("vit", vit::prepare),
+    ("vit_msn", vit::prepare_msn),
+    ("deit", vit::prepare_deit),
+    ("resnet", resnet::prepare),
+    ("mobilenet_v2", mobilenet::prepare),
+    ("poolformer", poolformer::prepare),
+    ("dinov2", dinov2::prepare),
+    ("dinov2_with_registers", dinov2::prepare_with_registers),
+];
+
+pub(crate) fn vision_prepare(model_type: &str) -> Option<VisionPrepare> {
+    VISION_PREPARERS
+        .iter()
+        .find(|(key, _)| *key == model_type)
+        .map(|(_, prepare)| *prepare)
+}
+
 type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
 
 pub(crate) struct EncoderProfile {
@@ -465,6 +489,18 @@ static ENCODERS: &[EncoderProfile] = &[
         prepare: albert::prepare,
         attention_mask: true,
         token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "modernbert",
+        prepare: modernbert::prepare,
+        attention_mask: true,
+        token_type_ids: false,
+    },
+    EncoderProfile {
+        model_type: "mpnet",
+        prepare: mpnet::prepare,
+        attention_mask: true,
+        token_type_ids: false,
     },
     EncoderProfile {
         model_type: "bert",
@@ -485,8 +521,26 @@ static ENCODERS: &[EncoderProfile] = &[
         token_type_ids: true,
     },
     EncoderProfile {
+        model_type: "roberta-prelayernorm",
+        prepare: roberta::prepare_prelayernorm,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "camembert",
+        prepare: roberta::prepare_camembert,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
         model_type: "xlm-roberta",
         prepare: roberta::prepare_xlm,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "xlm-roberta-xl",
+        prepare: roberta::prepare_xlm_xl,
         attention_mask: true,
         token_type_ids: true,
     },

@@ -13,6 +13,7 @@ mod opt;
 mod registry;
 mod resolver;
 mod t5;
+mod vision;
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -52,6 +53,10 @@ pub use encoder::{
 };
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
+pub use vision::{
+    ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
+    import_image_classification_checkpoint, import_image_feature_checkpoint,
+};
 
 const CONFIG: &str = "config.json";
 const SINGLE: &str = "model.safetensors";
@@ -285,6 +290,14 @@ impl<'a> Roles<'a> {
 }
 
 impl Roles<'_> {
+    fn omit(&mut self, key: &str, shape: &[usize]) -> Result<()> {
+        if self.source.contains_key(key) {
+            let name = self.take(key, shape)?;
+            self.bindings.remove(&name);
+        }
+        Ok(())
+    }
+
     fn take(&mut self, key: &str, shape: &[usize]) -> Result<String> {
         let Some(tensor) = self.source.remove(key) else {
             anyhow::bail!(
