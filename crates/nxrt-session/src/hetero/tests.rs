@@ -1083,6 +1083,35 @@ fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
 }
 
 #[test]
+fn automatic_cpu_root_rebinds_unknown_rank_without_changing_initializer_defaults() {
+    let mut graph = Graph::new();
+    graph.ir_version = Some(8);
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, vec![]);
+    let y = graph.create_named_value("y", DataType::Float32, vec![]);
+    graph.value_mut(x).clear_shape();
+    graph.value_mut(y).clear_shape();
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(x, inline_f32(&[2], &[2., -3.]));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+
+    let mut session = crate::InferenceSession::from_graph(graph).unwrap();
+    assert!(session.exec.adopted_native_host_program());
+    let original = session.run(&[]).unwrap();
+    assert_eq!(original[0].shape, [2]);
+    let override_input = Tensor::from_f32(&[1, 2], &[-4., 5.]).unwrap();
+    let changed = session.run(&[("x", &override_input)]).unwrap();
+    assert_eq!(changed[0].shape, [1, 2]);
+    assert_eq!(changed[0].to_vec_f32(), [4., -5.]);
+    let restored = session.run(&[]).unwrap();
+    assert_eq!(restored[0].shape, [2]);
+    assert_eq!(restored[0].to_vec_f32(), [-2., 3.]);
+    assert_eq!(original[0].to_vec_f32(), [-2., 3.]);
+    assert_eq!(changed[0].to_vec_f32(), [4., -5.]);
+}
+
+#[test]
 fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     struct Models(std::path::PathBuf);
     impl Drop for Models {
