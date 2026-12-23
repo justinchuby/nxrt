@@ -267,8 +267,30 @@ impl<T> WriteTicket<T> {
         }
     }
 
+    pub(super) fn ensure_active(&self) -> Result<(), StateConflict> {
+        // The reservation can be lost only by cancellation or revocation.
+        // Successful attempts never retain a ticket.
+        if self.attempt.get().is_none() {
+            return Ok(());
+        }
+        self.check_writer(&lock(&self.handle.0))
+    }
+
+    fn check_writer(&self, head: &Head<T>) -> Result<(), StateConflict> {
+        let current = head.current()?;
+        if !head.owns(&self.attempt) {
+            return Err(StateConflict::Cancelled);
+        }
+        self.base.version.check(&current.version)
+    }
+
     /// Publish a complete new bundle, including an explicit reset.
     pub fn publish(self, candidate: T) -> Result<StateVersion, StateConflict> {
+        self.publish_pinned(candidate).map(|pin| pin.version)
+    }
+
+    /// Return exactly this commit even if a sibling immediately advances the head.
+    pub fn publish_pinned(self, candidate: T) -> Result<VersionPin<T>, StateConflict> {
         self.commit(Arc::new(candidate))
     }
 
@@ -277,32 +299,26 @@ impl<T> WriteTicket<T> {
         if !Arc::ptr_eq(&self.base.version.lineage, &snapshot.version.lineage) {
             return Err(StateConflict::Foreign);
         }
-        self.commit(snapshot.value.clone())
+        self.commit(snapshot.value.clone()).map(|pin| pin.version)
     }
 
-    fn commit(self, value: Arc<T>) -> Result<StateVersion, StateConflict> {
+    fn commit(self, value: Arc<T>) -> Result<VersionPin<T>, StateConflict> {
         let version = StateVersion {
             lineage: self.base.version.lineage.clone(),
             epoch: self.next_epoch,
         };
+        let committed = VersionPin { version, value };
         let retired = {
             let mut head = lock(&self.handle.0);
-            let current = head.current()?;
-            if !head.owns(&self.attempt) {
-                return Err(StateConflict::Cancelled);
-            }
-            self.base.version.check(&current.version)?;
-            let previous = head.current.replace(VersionPin {
-                version: version.clone(),
-                value,
-            });
+            self.check_writer(&head)?;
+            let previous = head.current.replace(committed.clone());
             self.attempt
-                .get_or_init(|| WriteOutcome::Published(version.clone()));
+                .get_or_init(|| WriteOutcome::Published(committed.version.clone()));
             head.writer = None;
             previous
         };
         drop(retired);
-        Ok(version)
+        Ok(committed)
     }
 }
 
