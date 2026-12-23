@@ -97,7 +97,10 @@ the graphs when moving the package. All variants share them.
 To generate the plan and ABC score from the model, add `--planning`
 and `--lm-positions 24576` at export. The `plan` and `abc` variants
 share a text projection that reads the rows before the music codebook
-in the original embedding. The `planned` variant takes the completed
+in the original embedding. The ABC sampler excludes IDs starting at
+`<|endoftext|>` before applying penalties and top-k. Planning retains
+control tokens so it can emit `</think>`. Re-export planning metadata
+to regenerate the policy graphs. The `planned` variant takes the completed
 chat as prompt tokens plus two int64 application tensors `prompt_ids`
 and `lyric_ids` of shape `[1, length]` for the DiT. Its output budget
 counts music frames. All three variants use `lm_tokenizer.json` for

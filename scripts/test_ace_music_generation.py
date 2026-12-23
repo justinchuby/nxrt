@@ -52,16 +52,22 @@ class CodePolicyTest(FloatWorkflowTest):
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            for score, marker in [(False, [17]), (True, [3, 5, 7])]:
-                policy = _text_sampler(32, marker, [30, 31], score=score)
-                _policy_graph(root, "text", 32, policy)
+            for score, marker in [(False, [33]), (True, [3, 5, 7])]:
+                policy = _text_sampler(34, marker, im_end=31, end_of_text=30, score=score)
+                _policy_graph(root, "text", 34, policy)
                 model = ReferenceEvaluator(str(root / "text.onnx"))
-                for sequence in ([7, 3, 4, 7, *marker], [3, 31], [30], [4, 4, 4]):
+                sequences = [[7, 3, 4, 7, *marker], [4, 4, 4]]
+                if not score:
+                    sequences.extend([[3, 31], [30]])
+                for sequence in sequences:
                     size = len(sequence) + int(sequence[-1] != 4)
                     history = np.zeros(size, np.int64)
                     for i, target in enumerate(sequence):
-                        scores = np.full((1, 1, 32), -100, np.float32)
+                        scores = np.full((1, 1, 34), -100, np.float32)
                         scores[0, 0, target] = 100
+                        if score:
+                            # Control tokens outrank every valid ABC token.
+                            scores[0, 0, 30:] = 200
                         token, history, active, done, accepted = model.run(None, {
                             "logits": scores, "codes": history, "index": np.array([i], np.int64),
                             "draws": np.full(size, 0.5, np.float32),
@@ -72,7 +78,11 @@ class CodePolicyTest(FloatWorkflowTest):
                         self.assertEqual(active.tolist(), [i + 1 < len(sequence)])
                         self.assertEqual(accepted.tolist(), [1])
             with self.assertRaisesRegex(ValueError, "LM tokenizer"):
-                _text_sampler(32, [32], [31], score=False)
+                _text_sampler(32, [32], im_end=31, end_of_text=30, score=False)
+            with self.assertRaisesRegex(ValueError, "closing marker"):
+                _text_sampler(34, [30], im_end=31, end_of_text=30, score=True)
+            with self.assertRaisesRegex(ValueError, "LM tokenizer"):
+                _text_sampler(34, [3], im_end=31, end_of_text=None, score=True)
 
     def test_reference_cases_pin_text_order_and_seeds(self):
         import hashlib
