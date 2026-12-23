@@ -212,6 +212,11 @@ fn is_opaque_config_boundary(
     {
         return true;
     }
+    // State group names can themselves contain dots. The service field is
+    // singular and has no tag, unlike a proposal execution extension.
+    if parent_path.ends_with(".extension") && parent_path.contains(".state_service.groups.") {
+        return true;
+    }
     // Top-level `extensions.<id>.config`, `profiles.<name>.config`, or
     // `pipeline.*.components.<c>.extensions.<id>.config`.
     parent_path.starts_with("extensions.")

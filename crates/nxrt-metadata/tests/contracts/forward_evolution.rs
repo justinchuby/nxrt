@@ -359,6 +359,26 @@ speculative:
         &[("pkg.nxrt.ring-kv", "1"), ("pkg.nxrt.medusa-heads", "1")],
     )
     .expect("admitted state-group and speculative extensions validate");
+
+    let opaque = yaml.replace(
+        "{ ring_chunks: 4 }",
+        "{ vendor: { dtype: custom, rank: 1 }, capabilities: [streaming_emit] }",
+    );
+    let parsed = parse_metadata(&opaque, Some("yaml")).expect("state service owns its config");
+    let json = serde_json::to_string(&parsed).unwrap();
+    let roundtrip = parse_metadata(&json, Some("json")).unwrap();
+    let groups = &roundtrip
+        .pipeline
+        .unwrap()
+        .workflow
+        .serving
+        .unwrap()
+        .state_service
+        .groups;
+    assert_eq!(
+        groups["ring_kv"].extension.as_ref().unwrap().config["vendor"]["rank"],
+        1
+    );
 }
 
 #[test]
@@ -477,6 +497,32 @@ profiles:
     );
     let parsed = parse_metadata(&doc, Some("yaml")).expect("opaque configs must parse cleanly");
     validate_metadata(&parsed).expect("ignorable opaque configs and future generation v99 pass");
+}
+
+#[test]
+fn state_extension_config_distinguishes_empty_values_in_all_workflows() {
+    for workflow in ["workflow", "additional_workflows"] {
+        let identity = |config: &str| {
+            let mut pipeline = serde_json::json!({});
+            let body = serde_json::json!({"serving":{"state_service":{"groups":{
+                "kv.0":{"extension":{"identity":"pkg.nxrt.ring-kv","version":"1",
+                    "config":serde_json::from_str::<serde_json::Value>(config).unwrap()}}
+            }}}});
+            if workflow == "workflow" {
+                pipeline["workflow"] = body;
+            } else {
+                pipeline["additional_workflows"]["decode"] = body;
+            }
+            nxrt_metadata::semantic_identity(&serde_json::json!({"pipeline":pipeline}))
+        };
+        let ids = ["{}", r#"{"x":null}"#, r#"{"x":[]}"#, r#"{"x":{}}"#].map(identity);
+        assert_eq!(
+            ids.into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            4
+        );
+    }
 }
 
 #[test]

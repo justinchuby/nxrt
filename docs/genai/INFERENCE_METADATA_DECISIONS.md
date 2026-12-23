@@ -1138,11 +1138,9 @@ be narrower than the portable contract, but that limits only those backends.
 
 ### 12.2d Block-compressed attention records
 
-Schema v1.8 introduces the `compressed_attention` kind, its typed properties,
-and the `compressed_kv`, `compression_carry`, `index_key`, and `index_carry`
-roles. A document using any of that vocabulary **MUST** declare at least v1.8.
-Older declarations fail at the version boundary before typed parsing; unknown
-future versions fail closed. A package with no compressed state remains valid.
+The current v1 schema defines the `compressed_attention` kind, its
+`compression` contract and the `compressed_kv`, `compression_carry`,
+`index_key` and `index_carry` roles. Unknown future versions fail closed.
 
 Block-compressed attention has two distinct state disciplines. Record buffers
 append along an explicit per-layer record axis at a typed token-to-record ratio;
