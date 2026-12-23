@@ -25,11 +25,13 @@ on:
     branches:
       - main
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}-${{ github.event_name == 'workflow_dispatch' }}
-  cancel-in-progress: true
+  # A pull request keeps only its newest run. Other events keep at most one run
+  # in progress and one pending per ref, instead of one run per commit.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -862,24 +864,18 @@ jobs:
     # see #2027 and #2123, both of which reached production that way.
     timeout-minutes: 130
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && github.event.pull_request.draft != true
     strategy:
       fail-fast: false
+      # macOS arm64 runs on pushes to main and on the daily schedule, not per
+      # pull request: the hosted macOS pool is the scarcest. macOS has no
+      # thread-to-core affinity API, so placement is unanswerable there by
+      # construction and is not required.
       matrix:
-        include:
-          - name: Linux x86_64
-            os: ubuntu-latest
-            require_placement: "1"
-          - name: Windows x86_64
-            os: windows-latest
-            require_placement: "1"
-          - name: macOS arm64
-            os: macos-latest
-            # macOS has no thread-to-core affinity API, so placement is
-            # unanswerable there by construction. Requiring it could only ever
-            # produce a false failure, which is why the guard asserts the
-            # affinity backend exists before asserting anything about cores.
-            require_placement: ""
+        include: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '[{"name":"Linux x86_64","os":"ubuntu-latest","require_placement":"1"},{"name":"Windows x86_64","os":"windows-latest","require_placement":"1"}]'
+          || '[{"name":"Linux x86_64","os":"ubuntu-latest","require_placement":"1"},{"name":"Windows x86_64","os":"windows-latest","require_placement":"1"},{"name":"macOS arm64","os":"macos-latest","require_placement":""}]') }}
     runs-on: ${{ matrix.os }}
     env:
       CARGO_TERM_COLOR: always
@@ -1139,7 +1135,7 @@ jobs:
     # see #2027 and #2123, both of which reached production that way.
     timeout-minutes: 250
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
