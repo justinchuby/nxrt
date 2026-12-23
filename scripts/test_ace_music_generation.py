@@ -824,7 +824,7 @@ class PackageTest(FloatWorkflowTest):
                 _speech_processor(64, ByteTokenizer(), 104, "C major", "en", score)
 
     def publish(
-        self, root, first=None, *, chunk=None, buffered=None, hops=1, startup=0, cache_encoders=False, protect=False, text_variants=None
+        self, root, first=None, *, chunk=None, buffered=None, hops=1, startup=0, reuse_first=False, cache_encoders=False, protect=False, text_variants=None
     ):
         import yaml
         from ace_music_generation import _publish_variants
@@ -859,6 +859,7 @@ class PackageTest(FloatWorkflowTest):
             stream_chunk_frames=chunk,
             stream_denoise_hops=hops,
             stream_startup_hops=startup,
+            stream_reuse_first_window=reuse_first,
             stream_prevent_clipping=protect,
             text_variants=text_variants,
             cache_encoders=cache_encoders,
@@ -914,15 +915,26 @@ class PackageTest(FloatWorkflowTest):
             with self.assertRaisesRegex(ValueError, "stream-startup-hops"):
                 audio.stream_geometry({}, None, denoise_hops=hops, startup=startup)
 
-    def check_stream_windows(self, first, chunk, expected, hops=1, startup=0):
+    def test_stream_reuses_first_window_before_switching_both_stages(self):
+        import ace_music_audio_workflow as audio
+
+        for first, chunk, hops, startup in [(64, 128, 2, 5), (48, 96, 1, 1), (79, 128, 3, 2)]:
+            with self.subTest(first=first, chunk=chunk, hops=hops, startup=startup):
+                self.check_stream_windows(first, chunk, first, hops, startup, reuse_first=True)
+        for first, startup in [(80, 0), (128, 2)]:
+            with self.assertRaisesRegex(ValueError, "stream-reuse-first-window"):
+                audio.stream_geometry({}, first, startup=startup, reuse_first=True)
+
+    def check_stream_windows(self, first, chunk, expected, hops=1, startup=0, reuse_first=False):
         import json
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.publish(root, first, chunk=chunk, hops=hops, startup=startup)
+            self.publish(root, first, chunk=chunk, hops=hops, startup=startup, reuse_first=reuse_first)
             chunk = chunk or 128
             first = expected
             stride = chunk - 32
+            early = first - 32 if reuse_first else stride
             denoise_stride = stride * hops
             stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
                 "workflow"
@@ -952,7 +964,11 @@ class PackageTest(FloatWorkflowTest):
 
             self.assertEqual(
                 edges[0].get("startup"),
-                {"advances": startup, "stride": stride} if startup else None,
+                {"advances": startup, "stride": early} if startup else None,
+            )
+            self.assertEqual(
+                edges[1].get("startup"),
+                {"advances": startup, "stride": early} if reuse_first else None,
             )
 
             def graph(step):
@@ -975,10 +991,12 @@ class PackageTest(FloatWorkflowTest):
                 first + stride + 17,
                 first + denoise_stride + 16,
                 first + denoise_stride + 17,
-                first + startup * stride + 16,
-                first + startup * stride + 17,
-                first + startup * stride + denoise_stride + 16,
-                first + startup * stride + denoise_stride + 17,
+                first + startup * early,
+                first + startup * early + 1,
+                first + startup * early + 16,
+                first + startup * early + 17,
+                first + startup * early + denoise_stride + 16,
+                first + startup * early + denoise_stride + 17,
                 1,
                 95,
                 96,
@@ -1000,7 +1018,7 @@ class PackageTest(FloatWorkflowTest):
                     _, windows, chunks = count.run(None, {"noise": song})
                     ends = [first + 16]
                     while ends[-1] < size:
-                        ends.append(ends[-1] + (stride if len(ends) <= startup else denoise_stride))
+                        ends.append(ends[-1] + (early if len(ends) <= startup else denoise_stride))
                     self.assertEqual(windows.item(), len(ends))
                     stable = 0
                     for i in range(windows.item()):
@@ -1017,6 +1035,8 @@ class PackageTest(FloatWorkflowTest):
                         self.assertEqual(
                             rows[-1] + 1, min(size, ends[i])
                         )
+                        if reuse_first and i <= startup and ends[i] <= size:
+                            self.assertEqual(len(rows), first + 16)
                         self.assertEqual(rows[~mask[:, 0]][0], stable)
                         stable = size if rows[-1] + 1 == size else rows[-1] + 1 - 16
                     self.assertEqual(stable, size)
@@ -1026,8 +1046,12 @@ class PackageTest(FloatWorkflowTest):
                             None, {"song": song, "index": np.array([i], np.int64)}
                         )
                         self.assertEqual(
-                            latent[0, -1, 0] + 1, min(size, first + i * stride)
+                            latent[0, -1, 0] + 1,
+                            min(size, first + min(i, startup) * early + max(0, i - startup) * stride),
                         )
+                        if reuse_first:
+                            width = first if i <= startup else chunk
+                            self.assertEqual(latent.shape[1], min(size, width))
                         self.assertEqual(start.item() % 1920, 0)
                         self.assertEqual(end.item() % 1920, 0)
                         self.assertTrue(

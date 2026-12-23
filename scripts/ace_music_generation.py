@@ -691,6 +691,7 @@ def write_package(
     stream_chunk_frames=None,
     stream_denoise_hops=1,
     stream_startup_hops=0,
+    stream_reuse_first_window=False,
     stream_prevent_clipping=False,
     cache_encoders=False,
     group_denoising=False,
@@ -820,6 +821,7 @@ def write_package(
         stream_chunk_frames=stream_chunk_frames,
         stream_denoise_hops=stream_denoise_hops,
         stream_startup_hops=stream_startup_hops,
+        stream_reuse_first_window=stream_reuse_first_window,
         stream_prevent_clipping=stream_prevent_clipping,
         cache_encoders=cache_encoders,
         draft_depth=draft_depth,
@@ -977,6 +979,7 @@ def _publish_variants(
     stream_chunk_frames=None,
     stream_denoise_hops=1,
     stream_startup_hops=0,
+    stream_reuse_first_window=False,
     stream_prevent_clipping=False,
     cache_encoders=False,
     draft_depth=None,
@@ -1082,6 +1085,7 @@ def _publish_variants(
         stream, out_dir, decoder, stream_first_frames,
         stream_chunk=stream_chunk_frames, denoise_hops=stream_denoise_hops,
         startup=stream_startup_hops, buffered_chunk=buffered_chunk_frames,
+        reuse_first=stream_reuse_first_window,
     )
     learned = set(audio.audio_models()) | {
         "lm_prelude",

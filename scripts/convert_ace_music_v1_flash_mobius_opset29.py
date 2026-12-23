@@ -1606,6 +1606,8 @@ def main() -> None:
                         help="Codec hops per DiT pass after the first streaming window (default 1)")
     parser.add_argument("--stream-startup-hops", type=int, default=0,
                         help="Advance one codec hop per pass this many times before grouping hops")
+    parser.add_argument("--stream-reuse-first-window", action="store_true",
+                        help="Keep the first decoder and denoiser window sizes during startup hops")
     parser.add_argument("--stream-prevent-clipping", action="store_true",
                         help="Soft-limit streaming PCM16 peaks with one gain across channels per sample frame")
     parser.add_argument("--cache-encoders", action="store_true",
@@ -1628,6 +1630,7 @@ def main() -> None:
         "--stream-chunk-frames": args.stream_chunk_frames is not None,
         "--stream-denoise-hops": args.stream_denoise_hops != 1,
         "--stream-startup-hops": args.stream_startup_hops != 0,
+        "--stream-reuse-first-window": args.stream_reuse_first_window,
     }
     if any(schedule.values()):
         if args.only and "metadata" not in args.only:
@@ -1643,6 +1646,7 @@ def main() -> None:
                 args.stream_chunk_frames,
                 args.stream_denoise_hops,
                 args.stream_startup_hops,
+                args.stream_reuse_first_window,
             )
         except (OSError, ValueError) as exc:
             parser.error(f"Cannot plan audio windows from {config}: {exc}")
@@ -1687,6 +1691,7 @@ def main() -> None:
         stream_chunk_frames=args.stream_chunk_frames,
         stream_denoise_hops=args.stream_denoise_hops,
         stream_startup_hops=args.stream_startup_hops,
+        stream_reuse_first_window=args.stream_reuse_first_window,
         stream_prevent_clipping=args.stream_prevent_clipping,
         cache_encoders=args.cache_encoders,
         group_denoising=args.group_denoising,

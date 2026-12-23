@@ -50,28 +50,35 @@ PCM = (F, [1, CHANNELS, "samples"])
 DTYPES = {I: ir.DataType.INT64, F: ir.DataType.FLOAT, B: ir.DataType.BOOL}
 
 
-def _plan(op, noise, codec_first, codec_hop, window=WINDOW, hop=HOP, startup=0):
-    frames = op.Shape(noise, start=0, end=1)
-    # Count the initial prefix, single-hop advances, then grouped advances.
-    remaining = op.Max([0], op.Sub(frames, [window]))
-    initial = [1]
+def _window_count(op, frames, first, hop, startup, early_hop):
+    remaining = op.Max([0], op.Sub(frames, [first]))
+    count = [1]
     if startup:
-        early = op.Min(remaining, [startup * codec_hop])
-        advances = op.Div(op.Add(early, [codec_hop - 1]), [codec_hop])
-        initial = op.Add(initial, advances)
+        early = op.Min(remaining, [startup * early_hop])
+        count = op.Add(count, op.Div(op.Add(early, [early_hop - 1]), [early_hop]))
         remaining = op.Sub(remaining, early)
-    count = op.Where(
+    return op.Where(
         op.Greater(frames, [0]),
-        op.Add(initial, op.Div(op.Add(remaining, [hop - 1]), [hop])),
+        op.Add(count, op.Div(op.Add(remaining, [hop - 1]), [hop])),
         [0],
     )
-    last = op.Max([0], op.Sub(frames, [codec_first]))
-    chunks = op.Where(
-        op.Greater(frames, [0]),
-        op.Add([1], op.Div(op.Add(last, [codec_hop - 1]), [codec_hop])),
-        [0],
+
+
+def _plan(op, noise, codec_first, codec_hop, window=WINDOW, hop=HOP, startup=0, startup_codec_hop=None):
+    frames = op.Shape(noise, start=0, end=1)
+    # The denoiser always advances once per codec hop during startup.
+    # The codec only needs a second stride when its window also grows.
+    count = _window_count(op, frames, window, hop, startup, startup_codec_hop or codec_hop)
+    chunks = _window_count(
+        op, frames, codec_first, codec_hop, startup if startup_codec_hop is not None else 0, startup_codec_hop
     )
     return op.ConstantOfShape(op.Shape(noise)), count, chunks
+
+
+def _window_limit(op, index, first, hop, startup, early_hop):
+    early = op.Min(index, [startup])
+    offset = op.Add(op.Mul(early, [early_hop]), op.Mul(op.Sub(index, early), [hop]))
+    return op.Add(offset, [first])
 
 
 def _open_window(
@@ -81,9 +88,7 @@ def _open_window(
     if startup:
         # Choose the width before clipping the end so a short final pass
         # keeps the same overlap and redo suffix as a full pass.
-        early = op.Min(index, [startup])
-        offset = op.Add(op.Mul(early, [early_hop]), op.Mul(op.Sub(index, early), [hop]))
-        limit = op.Add(offset, [first])
+        limit = _window_limit(op, index, first, hop, startup, early_hop)
         width = op.Where(op.Greater(index, [startup]), [window], [window - hop + early_hop])
         start = op.Max([0], op.Sub(limit, width))
         end = op.Min(op.Shape(codes), limit)
@@ -149,10 +154,17 @@ def _commit_window(op, song, state, reference, rows, mask):
     return (op.ScatterND(song, op.Unsqueeze(rows, [1]), values),)
 
 
-def _codec_window(op, song, index, chunk, overlap, samples_per_frame, first=None):
+def _codec_window(op, song, index, chunk, overlap, samples_per_frame, first=None, startup=0):
     hop = chunk - overlap
     frames = op.Shape(song, start=0, end=1)
-    last = op.Max([0], op.Sub(frames, [chunk]))
+    if startup:
+        limit = _window_limit(op, index, first, hop, startup, first - overlap)
+        width = op.Where(op.Greater(index, [startup]), [chunk], [first])
+        # Previous publication ends one stride and half an overlap before limit.
+        trim = op.Sub(width, [overlap - overlap // 2])
+    else:
+        width, trim = [chunk], [hop + overlap // 2]
+    last = op.Max([0], op.Sub(frames, width))
     if first is None or first == chunk:
         start = op.Min(last, op.Mul(index, [hop]))
         end = op.Min(frames, op.Add(start, [chunk]))
@@ -165,12 +177,13 @@ def _codec_window(op, song, index, chunk, overlap, samples_per_frame, first=None
     else:
         # A short song can have two windows starting at zero. Only the
         # window reaching the true end may publish its right overlap.
-        limit = op.Add(op.Mul(index, [hop]), [first])
-        start = op.Min(last, op.Max([0], op.Sub(limit, [chunk])))
+        if not startup:
+            limit = op.Add(op.Mul(index, [hop]), [first])
+        start = op.Min(last, op.Max([0], op.Sub(limit, width)))
         end = op.Min(frames, limit)
         stable = op.Where(op.Equal(end, frames), end, op.Sub(end, [overlap // 2]))
         previous = op.Where(
-            op.Equal(index, [0]), [0], op.Sub(limit, [hop + overlap // 2])
+            op.Equal(index, [0]), [0], op.Sub(limit, trim)
         )
     latent = op.Unsqueeze(op.Slice(song, start, end, [0]), [0])
     pcm_start = op.Mul(op.Sub(previous, start), [samples_per_frame])
@@ -607,7 +620,7 @@ def buffered_window(decoder, requested):
     return chunk
 
 
-def stream_geometry(decoder, first_chunk, stream_chunk=None, denoise_hops=1, startup=0):
+def stream_geometry(decoder, first_chunk, stream_chunk=None, denoise_hops=1, startup=0, reuse_first=False):
     capacity = decoder.get("chunk_frames", 128)
     overlap = decoder.get("chunk_overlap", 32)
     chunk = capacity if stream_chunk is None else stream_chunk
@@ -634,26 +647,33 @@ def stream_geometry(decoder, first_chunk, stream_chunk=None, denoise_hops=1, sta
             f"--stream-denoise-hops must be in 1..{max_hops} for chunk {chunk}, "
             f"overlap {overlap} and DiT capacity {WINDOW}, got {denoise_hops}"
         )
-    if not 0 <= startup <= (2**63 - 1 - first - REDO) // (chunk - overlap):
+    startup_stride = (first if reuse_first else chunk) - overlap
+    if not 0 <= startup <= (2**63 - 1 - first - REDO) // startup_stride:
         raise ValueError(
             f"--stream-startup-hops must be nonnegative and fit INT64 frame offsets, got {startup}"
         )
-    if startup and denoise_hops == 1:
+    if reuse_first and (not startup or first == chunk):
+        raise ValueError(
+            "--stream-reuse-first-window requires positive --stream-startup-hops "
+            f"and a shorter first window, got {startup} hops, first {first}, chunk {chunk}"
+        )
+    if startup and denoise_hops == 1 and not reuse_first:
         raise ValueError("--stream-startup-hops requires --stream-denoise-hops greater than 1")
     return chunk, overlap, first, denoise_hops * (chunk - overlap)
 
 
 def pipeline_windows(
     stream, out_dir, decoder, first_chunk=None, *, stream_chunk=None, denoise_hops=1, startup=0,
-    buffered_chunk=None,
+    buffered_chunk=None, reuse_first=False,
 ):
     """Keep a short first release, then publish whole codec hops from each pass."""
     import copy
 
     chunk, overlap, first, denoise_hop = stream_geometry(
-        decoder, first_chunk, stream_chunk, denoise_hops, startup
+        decoder, first_chunk, stream_chunk, denoise_hops, startup, reuse_first
     )
     hop = chunk - overlap
+    early_hop = first - overlap if reuse_first else hop
     window = denoise_hop + overlap + REDO
     condition, source, prompt, lyrics, plan, denoise, codec = copy.deepcopy(
         stream["steps"]
@@ -663,10 +683,16 @@ def pipeline_windows(
     samples = decoder.get("samples_per_latent", 1920)
     specs = _helper_specs(chunk, overlap, samples, SOLVER_EVALUATIONS)
     helpers = [
-        (plan, lambda op, noise: _plan(op, noise, first, hop, first + REDO, denoise_hop, startup)),
+        (
+            plan,
+            lambda op, noise: _plan(
+                op, noise, first, hop, first + REDO, denoise_hop, startup,
+                startup_codec_hop=early_hop if reuse_first else None,
+            ),
+        ),
         (
             denoise["steps"][0],
-            lambda op, *args: _open_window(op, *args, window, denoise_hop, first + REDO, startup, hop),
+            lambda op, *args: _open_window(op, *args, window, denoise_hop, first + REDO, startup, early_hop),
         ),
     ]
     # Only identical schedules can reuse the buffered slicing helper.
@@ -675,7 +701,7 @@ def pipeline_windows(
             (
                 codec["steps"][0],
                 lambda op, *args: _codec_window(
-                    op, *args, chunk, overlap, samples, first
+                    op, *args, chunk, overlap, samples, first, startup if reuse_first else 0
                 ),
             )
         )
@@ -715,7 +741,7 @@ def pipeline_windows(
         ],
     }
     if startup:
-        stream["manifest"]["window_edges"][0]["startup"] = {
-            "advances": startup,
-            "stride": hop,
-        }
+        denoiser, decoder_edge = stream["manifest"]["window_edges"]
+        denoiser["startup"] = {"advances": startup, "stride": early_hop}
+        if reuse_first:
+            decoder_edge["startup"] = dict(denoiser["startup"])
