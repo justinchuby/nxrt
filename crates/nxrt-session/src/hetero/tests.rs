@@ -7259,6 +7259,102 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
 }
 
 #[test]
+fn ordered_host_cover_prefers_a_valid_whole_offer_over_its_fragments() {
+    let mut graph = build_chain(&["Neg", "Relu", "Tanh"]);
+    let nodes = graph.topological_order().unwrap();
+    let intermediate = graph.node(nodes[0]).output_values().next().unwrap();
+    let rows = graph.intern_symbol("private_rows");
+    graph.value_mut(intermediate).set_shape(vec![rows.into()]);
+    let cache = GraphViewCache::build(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |members: &[NodeId]| {
+        let indices: Vec<_> = members
+            .iter()
+            .map(|&id| view.node_index(id).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &indices, |index| indices.contains(&index))
+    };
+    let [head, tail] = [offer(&nodes[..2]), offer(&nodes[2..])];
+    let provider = |slot, offers| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        ProviderPlacement {
+            ep: EpId(slot),
+            provider: Arc::new(provider),
+        }
+    };
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    for (symbolic_port, earlier_region) in [(false, false), (true, false), (false, true)] {
+        let mut whole = offer(&nodes);
+        if symbolic_port {
+            whole.output_values.push(intermediate);
+        }
+        let mut providers = Vec::new();
+        if earlier_region {
+            providers.push(provider(0, vec![head.clone()]));
+        }
+        let offers = if symbolic_port {
+            vec![whole, head.clone(), tail.clone()]
+        } else {
+            vec![head.clone(), tail.clone(), whole]
+        };
+        providers.push(provider(1, offers));
+        let plan = plan_ordered_host_cover(&graph, &mut providers, &weights, &limits, None, None)
+            .unwrap()
+            .expect("complete Host cover");
+        let selected: Vec<_> = plan
+            .partitions
+            .iter()
+            .map(|region| (region.ep, region.nodes.as_slice()))
+            .collect();
+        let expected = if symbolic_port || earlier_region {
+            vec![
+                (EpId(u32::from(!earlier_region)), &nodes[..2]),
+                (EpId(1), &nodes[2..]),
+            ]
+        } else {
+            vec![(EpId(1), nodes.as_slice())]
+        };
+        assert_eq!(
+            selected, expected,
+            "symbolic_port={symbolic_port}, earlier_region={earlier_region}"
+        );
+    }
+}
+
+#[test]
+fn later_whole_provider_wins_without_discovering_earlier_partial_offers() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let id = graph.nodes().keys().next().unwrap();
+    let mut provider = AcceleratorEp::new(vec![]);
+    let queries = ModelPathLog::default();
+    provider.host_model_paths = Some(queries.clone());
+    provider.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![id, id],
+        input_values: Vec::new(),
+        output_values: Vec::new(),
+        lowered_work: None,
+    }]);
+    let whole = cpu_slot(1).provider;
+    let plan = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights(),
+        crate::ExecutionProviderOrder::new(Arc::new(provider)).then(whole.clone()),
+        false,
+        true,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert!(plan.single().is_some());
+    assert!(Arc::ptr_eq(plan.allocation_provider(), &whole));
+    assert!(queries.lock().unwrap().is_empty());
+}
+
+#[test]
 fn ordered_session_accepts_a_whole_host_offer_after_legacy_probes_decline() {
     let graph = build_chain(&["Neg"]);
     let (id, node) = graph.nodes().iter().next().unwrap();
