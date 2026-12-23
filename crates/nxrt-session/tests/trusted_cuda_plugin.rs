@@ -1947,8 +1947,21 @@ fn built_in_cuda_batches_only_liveness_safe_device_pairs() -> Result<(), Box<dyn
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
-fn selected_mixed_cuda_lane_replays_private_graph_output_pairs()
+fn selected_mixed_cuda_lane_replays_with_host_consumers() -> Result<(), Box<dyn std::error::Error>>
+{
+    check_mixed_capture_host_consumer(false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn selected_mixed_cuda_lane_declines_with_later_device_consumers()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_mixed_capture_host_consumer(true)
+}
+
+fn check_mixed_capture_host_consumer(
+    later_device_consumer: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::PluginDeviceGeometry;
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::LeaseLedger;
@@ -1957,19 +1970,39 @@ fn selected_mixed_cuda_lane_replays_private_graph_output_pairs()
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
-    let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
     let sigmoid = graph.create_named_value("sigmoid", DataType::Float32, static_shape([2]));
     let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
-    let root = graph.create_named_value("root", DataType::Float64, static_shape([2]));
-    graph.set_inputs(vec![x, wide]);
-    graph.set_outputs(vec![sigmoid, relu, root]);
-    for (op, input, output) in [
-        ("Sigmoid", x, sigmoid),
-        ("Relu", x, relu),
-        ("Sqrt", wide, root),
-    ] {
-        graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+    let shifted = graph.create_named_value("shifted", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    let first = [graph.insert_node(Node::new(
+        NodeId(0),
+        "Sigmoid",
+        vec![Some(x)],
+        vec![sigmoid],
+    ))];
+    let second = [graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![relu]))];
+    // Explicit placement keeps this consumer on Host. Its Relu input is
+    // also returned as a public graph output.
+    let consumer = graph.insert_node(Node::new(
+        NodeId(0),
+        "Softplus",
+        vec![Some(relu)],
+        vec![shifted],
+    ));
+    let mut device_regions = vec![first, second];
+    let mut outputs = vec![sigmoid, relu, shifted];
+    if later_device_consumer {
+        let sum = graph.create_named_value("sum", DataType::Float32, static_shape([2]));
+        // The Host dependency forces Add out of the first two Device regions.
+        device_regions.push([graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(relu), Some(shifted)],
+            vec![sum],
+        ))]);
+        outputs.push(sum);
     }
+    graph.set_outputs(outputs);
 
     let provider = governed_legacy_provider(
         LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0),
@@ -1984,12 +2017,38 @@ fn selected_mixed_cuda_lane_replays_private_graph_output_pairs()
                 limits,
             ))),
     );
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let retained: Vec<_> = device_regions.iter().map(|one| one.as_slice()).collect();
+    let host_offers = nxrt_ep_api::SourceRegionClaim::query_with_retained_regions(
+        host.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &retained,
+    )?;
+    assert_eq!(host_offers.len(), 1);
+    assert_eq!(host_offers[0].node_ids, [consumer]);
     // SAFETY: this test runs the first-party CUDA plugin with independent
     // ComputeInfo ownership for each Compile on the governed runtime.
     let mut cover = unsafe {
-        SelectedDeviceCover::build_automatic(&graph, &weights, host, provider, 64 << 10, &limits)
-    }?
-    .expect("two certified unary regions and one Host region should form a mixed cover");
+        SelectedDeviceCover::build(
+            &graph,
+            &weights,
+            host,
+            host_offers,
+            provider,
+            64 << 10,
+            &limits,
+        )
+    }?;
+    let transfers = &cover.plan().transfers;
+    assert_eq!(transfers.len(), 1 + usize::from(later_device_consumer));
+    let transfer = transfers
+        .iter()
+        .find(|transfer| transfer.value == relu)
+        .expect("one planned transfer from CUDA Relu to Host Softplus");
+    assert_eq!(transfer.from_ep, cover.plan().node_placement[&second[0]]);
+    assert_eq!(transfer.to_ep, cover.plan().node_placement[&consumer]);
     let mut lane = cover.execution_lane()?;
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
@@ -1999,15 +2058,11 @@ fn selected_mixed_cuda_lane_replays_private_graph_output_pairs()
         }
         let _span = trace.span("test.mixed_capture", "test");
         let x = Tensor::from_f32(&[2], &values)?;
-        let wide = Tensor::from_raw(
-            DataType::Float64,
-            vec![2],
-            &[((run + 1) as f64).powi(2), 9.]
-                .map(f64::to_ne_bytes)
-                .concat(),
-        )?;
-        let outputs = lane.run(&[("x", &x), ("wide", &wide)])?;
-        assert_eq!(lane.captured_device_pair_count(), usize::from(run > 0));
+        let outputs = lane.run(&[("x", &x)])?;
+        assert_eq!(
+            lane.captured_device_pair_count(),
+            usize::from(run > 0 && !later_device_consumer)
+        );
         for (actual, expected) in outputs[0]
             .to_vec_f32()
             .into_iter()
@@ -2016,10 +2071,21 @@ fn selected_mixed_cuda_lane_replays_private_graph_output_pairs()
             assert!((actual - expected).abs() <= 2e-6);
         }
         assert_eq!(outputs[1].to_vec_f32(), values.map(|x| x.max(0.)));
-        assert_eq!(
-            outputs[2].as_bytes(),
-            [(run + 1) as f64, 3.].map(f64::to_ne_bytes).concat()
-        );
+        for (actual, expected) in outputs[2]
+            .to_vec_f32()
+            .into_iter()
+            .zip(values.map(|x| x.max(0.).exp().ln_1p()))
+        {
+            assert!((actual - expected).abs() <= 2e-6);
+        }
+        if later_device_consumer {
+            for (actual, expected) in outputs[3].to_vec_f32().into_iter().zip(values.map(|x| {
+                let relu = x.max(0.);
+                relu + relu.exp().ln_1p()
+            })) {
+                assert!((actual - expected).abs() <= 2e-6);
+            }
+        }
     }
     assert_eq!(
         events
@@ -2027,7 +2093,16 @@ fn selected_mixed_cuda_lane_replays_private_graph_output_pairs()
             .iter()
             .filter(|event| event.name == "session.device_pair_replay")
             .count(),
-        2
+        if later_device_consumer { 0 } else { 2 }
+    );
+    assert_eq!(
+        events
+            .events()
+            .iter()
+            .filter(|event| event.name == "session.captured_device_readback")
+            .count(),
+        if later_device_consumer { 0 } else { 4 },
+        "one readback for Sigmoid publication and one for the Host Relu consumer on each replay"
     );
     Ok(())
 }
