@@ -616,7 +616,7 @@ extern "C" __global__ void fixed_pair_append(
     return;
   }
   const unsigned long long past = (unsigned long long)pos;
-  // Every thread validates the full immutable span before writing either bank.
+  // Every thread validates the full immutable span before any state write.
   for (unsigned long long row = 1; row < rows; ++row) {
     if (positions[row] != (long long)(past + row)) {
       if (threadIdx.x == 0) { *length = 0; atomicOr(latch, 1u); }
@@ -624,12 +624,15 @@ extern "C" __global__ void fixed_pair_append(
     }
   }
   const unsigned long long end = past + rows;
-  const unsigned long long live_words = end * width;
+  // The recorder proves that BOTH pairs coincide or all ranges are
+  // disjoint. Never even visit the old prefix on an append-only loan.
+  const unsigned long long begin = pk == nk ? past : 0;
+  const unsigned long long live_words = (end - begin) * width;
   if (threadIdx.x == 0) *length = (long long)end;
   for (unsigned long long i = threadIdx.x; i < cap * rows; i += blockDim.x)
     mask[i] = i % cap <= past + i / cap;
   for (unsigned long long i = threadIdx.x; i < heads * live_words; i += blockDim.x) {
-    const unsigned long long h = i / live_words, j = i % live_words;
+    const unsigned long long h = i / live_words, j = begin * width + i % live_words;
     const unsigned long long dst = h * cap * width + j;
     if (j < past * width) {
       nk[dst] = pk[dst];
@@ -642,6 +645,31 @@ extern "C" __global__ void fixed_pair_append(
   }
 }
 "#;
+
+// Device tokens are addresses in one CUDA context. Check full extents even
+// for disjoint starts. Only paired, identical cache intervals can coincide.
+fn valid_endpoints(ptrs: &[CUdeviceptr; 10], bytes: &[usize; 10]) -> bool {
+    let append = ptrs[0] == ptrs[INPUTS] && ptrs[1] == ptrs[INPUTS + 1];
+    let mut ends = [0; 10];
+    for (i, &addr) in ptrs.iter().enumerate() {
+        let Some(end) = addr.checked_add(bytes[i] as u64) else {
+            return false;
+        };
+        if addr == 0 || end == addr {
+            return false;
+        }
+        ends[i] = end;
+        for j in 0..i {
+            if append && j < 2 && i == INPUTS + j && end == ends[j] {
+                continue;
+            }
+            if addr < ends[j] && ptrs[j] < end {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 impl Recording {
     fn new(runtime: Arc<CudaRuntime>, stream: NonZeroUsize, _geometry: Geometry) -> Self {
@@ -698,6 +726,7 @@ impl Recording {
             (DataType::Int64, &[][..]),
         ];
         let mut endpoints = [0; 10];
+        let mut bytes = [0; 10];
         for (i, (view, (dtype, shape))) in inputs.iter().zip(expected).enumerate() {
             view.validate()?;
             if view.dtype != dtype
@@ -710,6 +739,7 @@ impl Recording {
                     "input {i} must use its exact dense compiled type, shape and CUDA device"
                 )));
             }
+            bytes[i] = view.byte_size();
             endpoints[i] = cuptr(view.data_ptr::<c_void>());
         }
         for (i, (view, (dtype, shape))) in [nk, nv, y]
@@ -728,14 +758,13 @@ impl Recording {
                     "output {i} must use its exact dense compiled type, shape and CUDA device"
                 )));
             }
+            bytes[i + INPUTS] = view.byte_size();
             endpoints[i + INPUTS] = cuptr(view.data_ptr_mut::<c_void>().cast_const());
         }
-        if endpoints
-            .iter()
-            .enumerate()
-            .any(|(i, &addr)| addr == 0 || endpoints[..i].contains(&addr))
-        {
-            return Err(refuse("retained endpoints must be present and disjoint"));
+        if !valid_endpoints(&endpoints, &bytes) {
+            return Err(refuse(
+                "retained ranges must be disjoint or bind both K/V pairs exactly in place. Check capacities, offsets and state order",
+            ));
         }
         if sibling_endpoints.is_some_and(|prior| prior != endpoints) {
             return Err(refuse(
@@ -1053,8 +1082,7 @@ unsafe extern "C" fn nxrt_cuda_test_audit_fixed_pair(
                             }
                         }
                         if live < g.capacity {
-                            // The inactive predecessor's last row is outside the
-                            // current live span; a later append may overwrite it.
+                            // Only poison an inactive row outside the current prefix.
                             runtime.htod(&poison, audit.endpoints[side] + last).ok()?;
                         }
                     }
@@ -1072,7 +1100,7 @@ pub(crate) struct FixedRoute {
     key_update: usize,
     value_update: usize,
     query: usize,
-    positions: usize,
+    pub(crate) positions: usize,
     output: usize,
 }
 
@@ -1139,6 +1167,33 @@ mod adapter_tests;
 mod tests {
     use super::*;
     use nxrt_ir::TensorData;
+
+    #[test]
+    fn retained_ranges_accept_only_complete_pair_identity_or_disjoint_storage() {
+        let separate = std::array::from_fn(|i| 100 + 16 * i as u64);
+        let bytes = [16; 10];
+        assert!(valid_endpoints(&separate, &bytes));
+        let mut endpoints = separate;
+        endpoints[7] = separate[0];
+        assert!(!valid_endpoints(&endpoints, &bytes));
+        endpoints[8] = separate[1];
+        assert!(valid_endpoints(&endpoints, &bytes));
+        let mut short = bytes;
+        short[7] -= 1;
+        assert!(!valid_endpoints(&endpoints, &short));
+        for (index, address) in [
+            (0, 0),
+            (7, 101),
+            (8, 100),
+            (3, 115),
+            (9, 118),
+            (4, u64::MAX),
+        ] {
+            let mut shifted = endpoints;
+            shifted[index] = address;
+            assert!(!valid_endpoints(&shifted, &bytes));
+        }
+    }
 
     #[test]
     fn fixed_pair_only_nominates_closed_widened_store_and_canonical_mask() {

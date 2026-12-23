@@ -1536,6 +1536,25 @@ unsafe fn native_replay_host(api_base: *const nxrt_ep_plugin::nxrt_api::OrtApiBa
 }
 
 #[cfg(feature = "cuda")]
+unsafe fn compiled_fixed_route(
+    info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
+    requested: *const nxrt_ep_api::device_recording::ReplayStatePair,
+    count: usize,
+) -> Option<crate::fixed_pair_replay::FixedRoute> {
+    if requested.is_null() || count != 2 {
+        return None;
+    }
+    std::panic::catch_unwind(|| {
+        // SAFETY: Native retains the Compile result and ordered pairs for the query.
+        let info = unsafe { nxrt_ep_plugin::compute::ExportedComputeInfo::from_callback(info) }?;
+        let requested = unsafe { std::slice::from_raw_parts(requested, count) };
+        crate::fixed_pair_replay::query_fixed_route(info, requested)
+    })
+    .ok()
+    .flatten()
+}
+
+#[cfg(feature = "cuda")]
 #[unsafe(no_mangle)]
 unsafe extern "C" fn nxrt_query_retained_fixed_pair_device_v1(
     info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
@@ -1543,25 +1562,41 @@ unsafe extern "C" fn nxrt_query_retained_fixed_pair_device_v1(
     count: usize,
     out: *mut crate::fixed_pair_replay::FixedRoute,
 ) -> u8 {
-    if requested.is_null() || out.is_null() || count != 2 {
+    if out.is_null() {
         return 0;
     }
-    std::panic::catch_unwind(|| {
-        // SAFETY: Native owns the live Compile record and the two ordered pairs.
-        let Some(info) =
-            (unsafe { nxrt_ep_plugin::compute::ExportedComputeInfo::from_callback(info) })
-        else {
-            return 0;
-        };
-        let requested = unsafe { std::slice::from_raw_parts(requested, count) };
-        let Some(route) = crate::fixed_pair_replay::query_fixed_route(info, requested) else {
-            return 0;
-        };
-        unsafe { out.write(route) };
-        1
-    })
-    .unwrap_or(0)
+    // SAFETY: the caller lends the compiled handle, ordered pairs and
+    // a writable V1 descriptor through this call only.
+    let Some(route) = (unsafe { compiled_fixed_route(info, requested, count) }) else {
+        return 0;
+    };
+    unsafe { out.write(route) };
+    1
 }
+
+// A fixed-pair offer alone only grants alternating disjoint banks. The
+// closed recorder also checks exact pair identity and confines all writes
+// to the validated suffix when both outputs are bound in place.
+#[cfg(feature = "cuda")]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn nxrt_query_device_append_v1(
+    info: *const nxrt_ep_plugin::nxrt_api::OrtNodeComputeInfo,
+    requested: *const nxrt_ep_api::device_recording::ReplayStatePair,
+    count: usize,
+    positions: usize,
+    axis: u32,
+) -> u8 {
+    if axis != 2 {
+        return 0;
+    }
+    // SAFETY: Native supplies the same live Compile result and ordered
+    // pairs used in the fixed route query.
+    let route = unsafe { compiled_fixed_route(info, requested, count) };
+    u8::from(route.is_some_and(|route| route.positions == positions))
+}
+
+#[cfg(feature = "cuda")]
+const _: nxrt_ep_api::device_recording::QueryDeviceAppendV1 = nxrt_query_device_append_v1;
 
 /// Lightweight CUDA device availability probe without creating a factory.
 /// Returns `1` if CUDA device `ordinal` is available, `0` if unavailable or
