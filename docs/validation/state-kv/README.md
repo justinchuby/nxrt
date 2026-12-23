@@ -60,3 +60,35 @@ export NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT/libnxrt_drift_metal.dylib"
 /usr/bin/time -l target/release/examples/state_kv_probe target/state-kv/explicit.onnx 100 \
     "$DRIFT/libnxrt_ep_drift_plugin.dylib"
 ```
+
+## Import baselines on the same host
+
+The paired Llama fixture uses equivalent FP32 weights and independently
+checks both importers against scalar hidden outputs, logits and feedback.
+Each probe process creates a fresh local fixture before timing. The timer
+covers opening, admission, graph building and binding. It excludes session
+creation, fixture generation and graph destruction. The process RSS includes
+all of them except session creation. Each iteration verifies stable graph
+size and mapped bytes, one admission per source file and zero live leases
+after dropping the owner. The filesystem cache may be warm.
+
+Three alternating process pairs held the same host lock. Values below are
+in process order. Each process reports the first import and 30 subsequent
+imports. Both sources yielded 38 nodes and 23 initializers. This is a current
+baseline for a tiny fixture. It cannot establish historical performance or
+extrapolate to large checkpoints.
+
+|Source|Mapped bytes|First µs|Warm p50 µs|Warm p95 µs|Peak RSS bytes|
+|---|---:|---|---|---|---|
+|GGUF|13024|4690, 674, 581|424, 251, 220|757, 321, 294|14041088, 13975552, 13991936|
+|Two SafeTensors shards|13296|1550, 757, 701|479, 386, 356|600, 453, 420|14254080, 14352384, 14286848|
+
+Build with `cargo test --release --locked -p onnx-transformers-importer --test llama_native --no-run`.
+Use the printed binary path as TEST. Run the two measurement arms separately
+with the shared host lock. Confirm one test runs per invocation.
+
+```sh
+"$TEST" --exact paired_llama_matches_scalar_prefill_decode_and_both_cache_roles
+/usr/bin/time -l "$TEST" --exact paired_import_probe::gguf --ignored --nocapture
+/usr/bin/time -l "$TEST" --exact paired_import_probe::safetensors --ignored --nocapture
+```
