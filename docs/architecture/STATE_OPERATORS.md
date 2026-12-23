@@ -96,6 +96,16 @@ and optional masks are public inputs. Indexed overwrites, quantized caches,
 recurrent tuples, windows and RNG retain their standard tensor paths.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
+### Producers without a local reader
+
+An encoder can append several chunks and return the final pair for a later
+session. Each declared output pair is a root of the recognition pass even
+when the producing graph contains no Attention. Walk K and V backwards
+together to the same declared input pair, then validate each append in
+forward order. Every intermediate length must fit the original capacity.
+A later reader reuses the same proven version. A broken inner axis or a
+pair assembled from different parents declines the entire recognition.
+
 ### Attention inside a model
 
 Q, step K and step V may each come from a public tensor or a proven internal

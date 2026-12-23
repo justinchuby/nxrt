@@ -21,8 +21,7 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
         return None;
     }
     require_scope(g).ok()?;
-    let mut ops = Vec::new();
-    let mut roots = HashSet::new();
+    let mut versions = Versions::default();
     let mut ports = HashSet::new();
     for &KvFeedback {
         past,
@@ -40,16 +39,14 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
         {
             return None;
         }
-        roots.insert(past);
-        ops.push(KvOp::Import {
+        versions.roots.insert(past, past);
+        versions.ops.push(KvOp::Import {
             pair: past,
             capacity: capacity.get(),
         });
     }
     // Two layers can have identical shapes. Validate the producer of each
     // declared output against its own parent, independent of declaration order.
-    let mut successors = HashMap::new();
-    let mut projected = HashSet::new();
     for id in g.topological_order().ok()? {
         let n = g.node(id);
         if n.op_type != "Attention" {
@@ -58,28 +55,18 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
         // Attention-25 can also append through its own past and present
         // slots. Preserve the original fused node and every output ID.
         if let [Some(query), Some(k), Some(v), mask, Some(pk), Some(pv)] = n.inputs()
-            && roots.contains(&[*pk, *pv])
+            && versions.resolve(g, [*pk, *pv])?
         {
             let past = [*pk, *pv];
             let [Some(output), Some(nk), Some(nv)] = n.outputs() else {
                 return None;
             };
             let next = [*nk, *nv];
-            if !n.overload.is_empty()
-                || n.has_runtime_artifact()
-                || !full_attention(n)
-                || !projected.insert(*nk)
-                || !projected.insert(*nv)
-            {
+            if !n.overload.is_empty() || n.has_runtime_artifact() || !full_attention(n) {
                 return None;
             }
-            successors.insert(next, past);
-            ops.push(KvOp::Append {
-                past,
-                step: [*k, *v],
-                next,
-            });
-            ops.push(KvOp::Attention {
+            versions.append(past, [*k, *v], next)?;
+            versions.ops.push(KvOp::Attention {
                 state: next,
                 query: *query,
                 mask: *mask,
@@ -91,24 +78,8 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
             continue;
         };
         let state = [*k, *v];
-        if !roots.contains(&state) && !successors.contains_key(&state) {
-            let (Ok((_, pk, sk)), Ok((_, pv, sv))) = (concat(g, *k), concat(g, *v)) else {
-                continue;
-            };
-            let past = [pk, pv];
-            if !roots.contains(&past) {
-                continue;
-            }
-            // Do not conflate two logical versions sharing one projected port.
-            if !projected.insert(*k) || !projected.insert(*v) {
-                return None;
-            }
-            ops.push(KvOp::Append {
-                past,
-                step: [sk, sv],
-                next: state,
-            });
-            successors.insert(state, past);
+        if !versions.resolve(g, state)? {
+            continue;
         }
         let [Some(output)] = n.outputs() else {
             return None;
@@ -116,20 +87,59 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
         if tail.len() > 1 || !full_attention(n) || producer(g, *output, "Attention").ok()? != id {
             return None;
         }
-        ops.push(KvOp::Attention {
+        versions.ops.push(KvOp::Attention {
             state,
             query: *query,
             mask: tail.first().copied().flatten(),
             output: *output,
         });
     }
-    if feedback
-        .iter()
-        .any(|f| successors.get(&f.present) != Some(&f.past))
-    {
-        return None;
+    // The public successor is an observable result in its own right. It
+    // need not feed Attention in this invocation (e.g. a cache producer).
+    for f in feedback {
+        if !versions.resolve(g, f.present)? || versions.roots[&f.present] != f.past {
+            return None;
+        }
     }
-    KvPlan::new(g, ops).ok()
+    KvPlan::new(g, versions.ops).ok()
+}
+
+#[derive(Default)]
+struct Versions {
+    roots: HashMap<Pair, Pair>,
+    projected: HashSet<ValueId>,
+    ops: Vec<KvOp>,
+}
+
+impl Versions {
+    fn append(&mut self, past: Pair, step: Pair, next: Pair) -> Option<()> {
+        // A single tensor projection cannot belong to two logical versions.
+        if !next.iter().all(|&id| self.projected.insert(id)) {
+            return None;
+        }
+        self.roots.insert(next, self.roots[&past]);
+        self.ops.push(KvOp::Append { past, step, next });
+        Some(())
+    }
+
+    // Follow both lanes together to a declared parent. An unrelated tensor
+    // region returns false without changing the plan. Ambiguous ownership of
+    // a recognized projection declines the whole plan. The source DAG has
+    // already been checked, so no recursion or separate cycle guard is needed.
+    fn resolve(&mut self, g: &Graph, mut pair: Pair) -> Option<bool> {
+        let mut chain = Vec::new();
+        while !self.roots.contains_key(&pair) {
+            let (Ok((_, pk, k)), Ok((_, pv, v))) = (concat(g, pair[0]), concat(g, pair[1])) else {
+                return Some(false);
+            };
+            chain.push(([pk, pv], [k, v], pair));
+            pair = [pk, pv];
+        }
+        for (past, step, next) in chain.into_iter().rev() {
+            self.append(past, step, next)?;
+        }
+        Some(true)
+    }
 }
 
 pub(super) fn concat(g: &Graph, output: ValueId) -> Result<(NodeId, ValueId, ValueId), String> {

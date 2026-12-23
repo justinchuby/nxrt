@@ -659,3 +659,71 @@ fn all_declared_groups_must_match_their_own_parent_and_capacity() -> Result<()> 
     }
     Ok(())
 }
+
+#[test]
+fn feedback_proves_every_append_even_without_an_attention_reader() -> Result<()> {
+    use nxrt_ir::state::{KvOp, recognize_kv};
+    for read in [false, true] {
+        let mut g = builder();
+        let p = g.symbol("past")?;
+        let parent = g.kv_input("kv", 0, spec(), p)?;
+        let mut row = |name| g.input(name, DataType::Float32, vec![1.into(); 4]);
+        let (k1, v1, k2, v2) = (row("k1")?, row("v1")?, row("k2")?, row("v2")?);
+        let a = g.ops().kv_append(&parent, &k1, &v1)?;
+        let b = g.ops().kv_append(&a, &k2, &v2)?;
+        if read {
+            let y = g.ops().kv_attention(&k2, &b, None)?;
+            g.output("context", &y)?;
+        }
+        g.kv_output(&parent, &b)?;
+        let explicit = g.finish_component_with_encoding(StateEncoding::ExperimentalV1)?;
+        let cpu = || InferenceSession::builder().device(DevicePreference::Cpu);
+        let weights = Arc::new(WeightStore::new());
+        let original = explicit.graph().clone();
+        let (portable, plan) = explicit.expand_kv()?;
+        let feedback = portable.kv_feedback()?;
+        let mut graph = portable.into_parts().0;
+        let recovered = recognize_kv(&graph, &feedback).unwrap();
+        assert_eq!(recovered.operations().len(), plan.operations().len());
+        assert!(matches!(recovered.operations(),
+            [KvOp::Import{..}, KvOp::Append{next,..}, KvOp::Append{past,..}, rest @ ..]
+                if next == past && rest.len() == usize::from(read)));
+        let mut sessions = [
+            cpu().build_state_graph(original, weights.clone()).unwrap(),
+            cpu()
+                .build_kv_graph(graph.clone(), weights, &feedback)
+                .unwrap(),
+        ];
+        let t = |x: &[f32]| Tensor::from_f32(&[1, 1, x.len(), 1], x).unwrap();
+        for s in &mut sessions {
+            let mut run = |p: usize| {
+                s.run(&[
+                    ("past_key_values.0.key", &t(&vec![1.; p])),
+                    ("past_key_values.0.value", &t(&vec![2.; p])),
+                    ("k1", &t(&[3.])),
+                    ("v1", &t(&[4.])),
+                    ("k2", &t(&[0.])),
+                    ("v2", &t(&[6.])),
+                ])
+            };
+            let out = run(1).unwrap();
+            if read {
+                assert!((out[0].to_vec_f32()[0] - 4.).abs() < 1e-5);
+            }
+            assert_eq!(out[out.len() - 2].to_vec_f32(), [1., 3., 0.]);
+            assert_eq!(out[out.len() - 1].to_vec_f32(), [2., 4., 6.]);
+            assert!(run(7).err().unwrap().to_string().contains("capacity"));
+            assert!(run(6).is_ok());
+        }
+        // The outer pair still looks valid when an inner append is wrong.
+        let last = graph.value(feedback[0].present[1]).producer().unwrap();
+        let mid = graph.node(last).inputs()[0].unwrap();
+        let first = graph.value(mid).producer().unwrap();
+        graph
+            .node_mut(first)
+            .attributes_mut()
+            .insert("axis".into(), nxrt_ir::Attribute::Int(1));
+        assert!(recognize_kv(&graph, &feedback).is_none());
+    }
+    Ok(())
+}
