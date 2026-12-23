@@ -749,7 +749,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         &self,
         compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
     ) -> Result<Option<std::sync::Arc<dyn ExecutionProvider>>> {
-        if self.expert_target.is_some() {
+        if !self.initialized || self.expert_target.is_some() {
             return Ok(None);
         }
         Ok(Some(std::sync::Arc::new(
