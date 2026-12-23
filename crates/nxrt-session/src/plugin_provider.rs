@@ -2056,7 +2056,7 @@ mod domain_tests {
         ))];
         mixed.set_outputs(vec![terminal]);
         let plugin =
-            PluginExecutionProvider::new(trusted_spec(Some(c"claim-only".into())), cpu.clone())
+            PluginExecutionProvider::new(trusted_spec(Some("claim-only".into())), cpu.clone())
                 .unwrap();
         let resolver =
             nxrt_executor::WeightStoreInitializerResolver(&nxrt_loader::WeightStore::new());
