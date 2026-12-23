@@ -324,9 +324,11 @@ impl PluginDeviceStream {
     /// # Safety
     /// Every compiled Compute must order its work on the supplied stream and
     /// permit a later Compute before the stream is flushed, including on an
-    /// error path. In-flight uses of private backing must remain valid until
-    /// the fence, including when calls share a compiled kernel. Ordinary
-    /// strict Device admission alone does not certify this.
+    /// error path. Reads of forwarded inputs must be ordered after the
+    /// producer's writes, not performed synchronously ahead of queued work.
+    /// In-flight uses of private backing must remain valid until the fence,
+    /// including when calls share a compiled kernel. Ordinary strict Device
+    /// admission alone does not certify this.
     pub unsafe fn run_dispatches(
         &self,
         dispatches: &mut [PreparedDeviceDispatch],

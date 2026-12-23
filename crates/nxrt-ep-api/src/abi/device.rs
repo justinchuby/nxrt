@@ -3505,7 +3505,7 @@ mod tests {
             let copies = SYNCHRONOUS_COPIES.load(Relaxed);
             // SAFETY: the mock executes all queued reads and writes in order
             // at Flush, including the consumer's read of the producer output.
-            let results = unsafe { stream.run_dispatches(&mut linked) }.unwrap();
+            let mut results = unsafe { stream.run_dispatches(&mut linked) }.unwrap();
             assert_eq!(results.len(), 2);
             for (result, expected) in results.iter().zip([44_u32, 45]) {
                 // SAFETY: the mock token owns one initialized Host u32 after Flush.
@@ -3517,6 +3517,12 @@ mod tests {
             assert_eq!(FLUSHES.load(Relaxed), flushes + 1);
             assert_eq!(DEVICE_ALLOCS.load(Relaxed), allocations);
             assert_eq!(SYNCHRONOUS_COPIES.load(Relaxed), copies);
+            let producer = results[0].outputs.pop().unwrap();
+            let token = token_of(&producer);
+            let reclaimed = producer
+                .try_into_allocation()
+                .unwrap_or_else(|_| panic!("the fence released the consumer's read-only loan"));
+            assert_eq!(reclaimed.0.token, token);
 
             let mut different = shared(owner.clone(), 0);
             let Some(DeviceContract::Static(partition)) =
