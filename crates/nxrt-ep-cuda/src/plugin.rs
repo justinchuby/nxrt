@@ -3012,8 +3012,8 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     #[cfg(feature = "cuda")]
     use nxrt_ep_api::abi::extensions::{
         CAP_CUDA_LEGACY_STREAM_FENCE_V1, CAP_DEVICE_ARGMAX_V1, CAP_DEVICE_GRAPH_V1,
-        CAP_DEVICE_RUNTIME_V1, CAP_OFFLOAD_TELEMETRY_V1, CAP_RETAIN_MODEL_FUNCTION_V1,
-        CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
+        CAP_DEVICE_RUNTIME_V1, CAP_INDEPENDENT_COMPUTE_INFOS_V1, CAP_OFFLOAD_TELEMETRY_V1,
+        CAP_RETAIN_MODEL_FUNCTION_V1, CAP_VALIDATE_EXTERNAL_DEVICE_RANGE_V1,
     };
 
     #[cfg(feature = "cuda")]
@@ -3028,6 +3028,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
             | CAP_DEVICE_GRAPH_V1
             | CAP_CREATE_CONFIGURED_FACTORY_V1
             | CAP_DEVICE_RUNTIME_V1
+            | CAP_INDEPENDENT_COMPUTE_INFOS_V1
             | CAP_RETAIN_MODEL_FUNCTION_V1,
         configure: Some(nxrt_ep_configure_v1),
         create_governed_factory: Some(nxrt_ep_create_governed_factory_v1),
@@ -3040,6 +3041,7 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
         create_configured_factory: Some(nxrt_ep_create_configured_factory_v1),
         query_device_runtime_api: Some(cuda_ext_hooks::query_device_runtime_api),
         retain_model_function: Some(retain_packed_function),
+        independent_compute_infos: Some(independent_compute_infos),
         ..NxrtEpExtensionsV1::default()
     };
     #[cfg(not(feature = "cuda"))]
@@ -3056,6 +3058,12 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     };
     // SAFETY: forwarded directly from caller contract.
     unsafe { respond_extensions_v1(out, error_buf, error_capacity, table) }
+}
+
+#[cfg(feature = "cuda")]
+extern "C" fn independent_compute_infos() -> u8 {
+    // The Native adapter allocates and releases each Compile batch separately.
+    1
 }
 
 const _: nxrt_ep_api::abi::extensions::QueryEpExtensionsV1 = nxrt_ep_query_extensions_v1;

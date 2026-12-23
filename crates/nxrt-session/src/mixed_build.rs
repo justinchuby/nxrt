@@ -252,8 +252,8 @@ fn try_build(
             );
             return Ok(None);
         };
-        // SAFETY: this exact registration has explicit repeated-Compile
-        // authorization, carried by its private scratch-budget field.
+        // SAFETY: the private scratch-budget field is set only after querying
+        // the exact provider's pinned image for independent Compile batches.
         let cover = unsafe {
             SelectedDeviceCover::build_automatic_for_session(
                 graph,
