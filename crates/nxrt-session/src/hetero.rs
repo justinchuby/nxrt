@@ -3247,6 +3247,48 @@ fn subgraph_value_name(value: ValueId) -> String {
     format!("hetero_v{}", value.0)
 }
 
+impl Partition {
+    /// Extraction inserts nodes into an empty arena in source member order.
+    /// Rewrites can recycle slots. Require the original operation and ordered
+    /// SSA results as well as the slot before assigning a portable address.
+    fn state_source(
+        &self,
+        source: &Graph,
+        local: NodeId,
+        graph: &Graph,
+    ) -> nxrt_executor::RuntimeResult<NodeId> {
+        let mapped = || {
+            if self.execution != PartitionExecution::Extracted {
+                return None;
+            }
+            let id = *self.nodes.get(local.0 as usize)?;
+            let original = source.try_node(id)?;
+            let prepared = graph.try_node(local)?;
+            (prepared.op_type == original.op_type
+                && prepared.domain() == original.domain()
+                && prepared.overload == original.overload
+                && original.output_values().next().is_some()
+                && prepared.outputs().len() == original.outputs().len()
+                && prepared
+                    .outputs()
+                    .iter()
+                    .zip(original.outputs())
+                    .all(|(result, value)| match (result, value) {
+                        (Some(result), Some(value)) => {
+                            graph.value(*result).name.as_deref()
+                                == Some(subgraph_value_name(*value).as_str())
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }))
+            .then_some(id)
+        };
+        mapped().ok_or_else(|| nxrt_executor::RuntimeError::UnsupportedExecutionState {
+            reason: format!("mutable region node #{} has no proven source operation and ordered results; preserve node provenance during lowering or use explicit state ports", local.0)
+        })
+    }
+}
+
 /// Extract one partition as a standalone runnable subgraph.
 ///
 /// The executor uses compact local IDs. The input and output mappings remain
@@ -4144,7 +4186,51 @@ pub(crate) struct RegionRouting {
     device_scratch_bytes: usize,
 }
 
+pub(crate) enum RegionStateAccess<'a> {
+    Initial(&'a Executor),
+    Live(&'a mut Executor),
+}
+
 impl RegionRouting {
+    /// Device invocation admission already proved an empty inventory.
+    /// Native regions are stored in partition order, skipping Device calls.
+    pub(crate) fn visit_region_states<'a>(
+        &self,
+        native: impl ExactSizeIterator<Item = RegionStateAccess<'a>>,
+        visitor: &mut nxrt_executor::StateVisitor<'_>,
+    ) -> Result<()> {
+        let mut states = nxrt_executor::RegionNodeStates::default();
+        let mut native = native.enumerate();
+        for part in &self.partitions {
+            let PartitionRunner::Native(index) = &part.runner else {
+                continue;
+            };
+            let Some((_, executor)) = native.next().filter(|(i, _)| *i == index.0) else {
+                return Err(SessionError::Internal(
+                    "region state inventory lost Native executor order; rebuild the session".into(),
+                ));
+            };
+            let source =
+                |local, graph: &Graph| part.partition.state_source(&self.graph, local, graph);
+            match executor {
+                RegionStateAccess::Initial(exec) => states.add_initial(exec, source),
+                RegionStateAccess::Live(exec) => states.add_live(exec, source),
+            }
+            .map_err(|error| SessionError::UnsupportedExecutionState {
+                reason: format!(
+                    "Native executor {} cannot map its semantic state: {error}",
+                    index.0
+                ),
+            })?;
+        }
+        if native.len() != 0 {
+            return Err(SessionError::Internal(
+                "region state inventory omitted Native executors; rebuild the session".into(),
+            ));
+        }
+        Ok(states.visit(visitor)?)
+    }
+
     /// A single compiled region may still omit unused inputs or forward
     /// outputs outside Compute. Independent invocations cannot route those.
     pub(crate) fn whole_device_kernel(

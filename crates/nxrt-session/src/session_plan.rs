@@ -1,7 +1,7 @@
 use crate::RegionInputs;
 use crate::executor::RegionOutputs;
 use crate::executor::{Executor, caller_sized_kv_tail_shapes};
-use crate::hetero::{DeviceLane, RegionRouting};
+use crate::hetero::{DeviceLane, RegionRouting, RegionStateAccess};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
     HostTensorRef, Result, SessionError, SessionOutput, Tensor,
@@ -108,8 +108,7 @@ impl SessionPlan {
 
     /// Every opaque Device call already proved an empty inventory in
     /// prepare_device_invocation. Check all remaining participants before
-    /// granting retry or reporting an empty logical node inventory. Region
-    /// local node IDs cannot name mutable state in the source graph.
+    /// granting retry. A portable codec alone does not grant rollback.
     pub(crate) fn require_stateless_regions(&self) -> Result<()> {
         for (index, executor) in self.native.iter().enumerate() {
             executor.require_stateless_inventory().map_err(|error| {
@@ -121,6 +120,28 @@ impl SessionPlan {
             })?;
         }
         Ok(())
+    }
+
+    pub(crate) fn visit_initial_node_execution_states(
+        &self,
+        visitor: &mut nxrt_executor::StateVisitor<'_>,
+    ) -> Result<()> {
+        match &self.routes {
+            None => Ok(self.native[0].visit_initial_node_execution_states(visitor)?),
+            Some(routes) => routes
+                .visit_region_states(self.native.iter().map(RegionStateAccess::Initial), visitor),
+        }
+    }
+
+    pub(crate) fn visit_node_execution_states(
+        &mut self,
+        visitor: &mut nxrt_executor::StateVisitor<'_>,
+    ) -> Result<()> {
+        match &self.routes {
+            None => Ok(self.native[0].visit_node_execution_states(visitor)?),
+            Some(routes) => routes
+                .visit_region_states(self.native.iter_mut().map(RegionStateAccess::Live), visitor),
+        }
     }
 
     pub(crate) fn has_host_partitions(&self) -> bool {

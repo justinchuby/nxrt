@@ -2815,10 +2815,7 @@ impl InferenceSession {
                 reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
             });
         }
-        let Some(exec) = self.exec.single() else {
-            return self.exec.require_stateless_regions();
-        };
-        Ok(exec.visit_initial_node_execution_states(&mut visitor)?)
+        self.exec.visit_initial_node_execution_states(&mut visitor)
     }
     /// Borrow every semantic node-state codec under exclusive session access.
     /// The visitor admits and supplies its own payload/undo storage; this method
@@ -2836,10 +2833,7 @@ impl InferenceSession {
                 reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
             });
         }
-        let Some(exec) = self.exec.single_mut() else {
-            return self.exec.require_stateless_regions();
-        };
-        Ok(exec.visit_node_execution_states(&mut visitor)?)
+        self.exec.visit_node_execution_states(&mut visitor)
     }
     /// Original canonical initializer owners, independent of optimized graph
     /// liveness. Sharing this store retains existing mapping grants and inline

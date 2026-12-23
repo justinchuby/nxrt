@@ -38,7 +38,7 @@ pub use kernel::{
     resolve_kernel_constant_inputs,
 };
 pub use maps::{FastMap, FastSet, FxBuildHasher};
-pub use node_state::{NodeRunStateRegistry, NodeStateScope, StateVisitor};
+pub use node_state::{NodeRunStateRegistry, NodeStateScope, RegionNodeStates, StateVisitor};
 pub use nxrt_ep_api::HostTensorRef;
 #[cfg(test)]
 use nxrt_session::{InferenceSession, PluginExecutionProvider, plugin_interop};

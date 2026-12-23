@@ -330,12 +330,19 @@ providers and ordered candidates keep their original restrictions.
 
 `InferenceSession::bind_state` can then bind a graph input to a final output
 across a Device-to-Host edge. Device invocation preparation certifies an
-empty semantic inventory. Every Native region must prove the same for all
-lexical scopes. Initial and live inventory visits reject unknown or mutable
-participants before any callback. A region-local node ID cannot identify
-mutable state in the source graph. Direct execution retains its logical
-node codecs. The same empty-inventory check guards fixed append retries
-and independent CPU work overlapping Device submissions.
+empty semantic inventory. Tensor feedback, fixed append retries and independent
+CPU work overlapping Device submissions still require stateless participants.
+A portable codec alone cannot roll back an advancing generator.
+
+For ordinary capture, reset and restore, the session checks all Native
+inventories before lending the first codec. Extracted regions use compact
+local node IDs. A live codec must match its original member slot, operation
+and ordered source results after private preparation. The session visits
+codecs in source node order even if regions execute in a different order.
+Unknown inventories, mutable private bodies, ambiguous mappings and mutable
+opaque artifacts fail before callbacks. Direct execution retains its lexical
+graph paths. Inventory visits do not serialize payloads or undo a visitor's
+own changes on failure.
 
 The feedback owner publishes the complete replacement after execution,
 readback, output validation and caller acceptance. Aborting the decision
