@@ -305,6 +305,11 @@ model's original attention, convolution, and pooling behavior. Supply the
 checkpoint's expected RGB geometry: profiles that need a fixed grid reject
 unsupported resolutions rather than resizing or changing attention.
 
+SwiftFormer accepts variable-height and variable-width batch-one Float32
+images. `import_image_feature_checkpoint` returns the unpooled NCHW trunk;
+`import_image_classification_checkpoint` averages logits from the original
+classification and distillation heads.
+
 `PvtV2ForImageClassification` supports original Float32 checkpoints with
 an affine classification head, optional QKV bias, and the configured LayerNorm
 epsilon. `linear_attention=true` uses the source's 7x7 adaptive averaging
