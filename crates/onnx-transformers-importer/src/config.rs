@@ -10,7 +10,28 @@ use nxrt_ir::DataType;
 use nxrt_mobius::models::dense::{RotaryFactors, RotaryLayout};
 use rotary::{RopeConfig, RopeParameters};
 use serde::{Deserialize, Deserializer, de::IgnoredAny};
-use std::num::NonZeroUsize;
+use std::{collections::BTreeMap, num::NonZeroUsize};
+
+pub(super) fn label_rows(
+    model: &str,
+    declared: Option<usize>,
+    id2label: Option<&BTreeMap<usize, String>>,
+    label2id: Option<&BTreeMap<String, usize>>,
+) -> Result<usize> {
+    let labels = declared
+        .or_else(|| id2label.map(BTreeMap::len))
+        .unwrap_or(2);
+    ensure!(
+        labels > 0
+            && i64::try_from(labels).is_ok()
+            && id2label.is_none_or(|map| map.keys().copied().eq(0..labels))
+            && label2id.is_none_or(|map| map.iter().all(|(name, &id)| {
+                id < labels && id2label.is_none_or(|reverse| reverse.get(&id) == Some(name))
+            })),
+        "{model} label metadata must describe {labels} positive contiguous classifier rows; restore the original label indices"
+    );
+    Ok(labels)
+}
 
 pub(crate) use attention::{
     AttentionBias, ClipQkv, QkNorm, ScoreGeometry, ScorePolicy, WindowPolicy,

@@ -79,9 +79,14 @@ pub enum FrameOutput<'a> {
         hidden: &'a str,
         extracted: Option<&'a str>,
     },
-    Projection {
+    Logits {
         name: &'a str,
-        weights: &'a LinearWeights,
+        classifier: &'a LinearWeights,
+        /// A projection per frame followed by a mean over visible frames.
+        pooled_projection: Option<&'a LinearWeights>,
+        /// Softmax weights for the first block's input and each block's output.
+        /// The last tap is before the optional final stack normalization.
+        layer_weights: Option<&'a str>,
     },
 }
 
@@ -414,7 +419,7 @@ impl WaveformTransformerEncoder {
             stride: 1,
             single_batch_min: 1,
         };
-        let (hidden, features, width) = graph.ops().with_scope("waveform_encoder", |op| {
+        let (hidden, features, width, visible) = graph.ops().with_scope("waveform_encoder", |op| {
             let mut x = op.onnx("Unsqueeze", &[(&wave).into(), Input::Ints(&[1])], &[])?;
             let mut channels = 1;
             for (i, layer) in self.stem.iter().enumerate() {
@@ -441,29 +446,45 @@ impl WaveformTransformerEncoder {
                 )));
             }
             let x = projection.forward(op, features.clone())?;
-            let (x, mask) = if let Some(mask) = mask.as_ref() {
+            let (x, visible) = if let Some(mask) = mask.as_ref() {
                 let mask = frame_mask(op, mask, &features, geometry)?;
                 let keep = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[2])], &[])?;
                 let x = op.onnx("Where", &[(&keep).into(), (&x).into(), Input::F32(0.)], &[])?;
-                let keys = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[1, 2])], &[])?;
-                (x, Some(keys))
+                (x, Some(mask))
             } else {
                 (x, None)
             };
+            let keys = visible.as_ref().map(|mask| {
+                op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[1, 2])], &[])
+            }).transpose()?;
             let position = self.position(op, &x, width)?;
             let mut x = op.add(&x, &position)?;
             if let EncoderNormalization::PostResidual { input } = &self.normalization {
                 x = self.norm(input, width)?.forward(op, x)?;
             }
+            let layer_weights = if let FrameOutput::Logits { layer_weights: Some(key), .. } = ports.output {
+                let weights = self.parameter(key, Some(&[self.layers.len() + 1]))?;
+                let logits = read_parameter(op, &weights, DTYPE)?;
+                Some(op.onnx("Softmax", &[(&logits).into()], &[("axis", Attribute::Int(0))])?)
+            } else {
+                None
+            };
+            let mut mixed = layer_weights.as_ref().map(|weights| weighted(op, &x, weights, 0)).transpose()?;
             for (i, layer) in self.layers.iter().enumerate() {
                 x = op.with_scope(format!("transformer/{i}"), |op| {
-                    self.layer(op, layer, x, mask.as_ref(), width)
+                    self.layer(op, layer, x, keys.as_ref(), width)
                 })?;
+                if let (Some(weights), Some(sum)) = (&layer_weights, &mut mixed) {
+                    let term = weighted(op, &x, weights, i + 1)?;
+                    *sum = op.add(sum, &term)?;
+                }
             }
-            if let EncoderNormalization::PreResidual { output } = &self.normalization {
+            if let Some(mixed) = mixed {
+                x = mixed;
+            } else if let EncoderNormalization::PreResidual { output } = &self.normalization {
                 x = self.norm(output, width)?.forward(op, x)?;
             }
-            Ok((x, features, width))
+            Ok((x, features, width, visible))
         })?;
         match ports.output {
             FrameOutput::Features {
@@ -475,21 +496,73 @@ impl WaveformTransformerEncoder {
                     graph.output(name, &features)?;
                 }
             }
-            FrameOutput::Projection { name, weights } => {
-                let linear = self.linear(weights)?;
-                if linear.input_width() != width || linear.output_width() == 0 {
+            FrameOutput::Logits {
+                name,
+                classifier,
+                pooled_projection,
+                ..
+            } => {
+                let head = self.linear(classifier)?;
+                let projection = pooled_projection
+                    .map(|weights| self.linear(weights))
+                    .transpose()?;
+                let head_width = if let Some(projection) = &projection {
+                    if projection.input_width() != width {
+                        return Err(invalid(format!(
+                            "pooling projection must consume {width} hidden channels"
+                        )));
+                    }
+                    projection.output_width()
+                } else {
+                    width
+                };
+                if head.input_width() != head_width || head.output_width() == 0 {
                     return Err(invalid(format!(
-                        "frame projection {:?} must consume {width} hidden channels and produce at least one logit",
-                        weights.weight
+                        "classifier {:?} must consume {head_width} channels and produce at least one logit",
+                        classifier.weight
                     )));
                 }
-                let logits = graph
-                    .ops()
-                    .with_scope("frame_projection", |op| linear.forward(op, hidden))?;
+                let logits = graph.ops().with_scope("logits", |op| {
+                    let x = if let Some(projection) = &projection {
+                        let x = projection.forward(op, hidden)?;
+                        mean_frames(op, &x, visible.as_ref())?
+                    } else {
+                        hidden
+                    };
+                    head.forward(op, x)
+                })?;
                 graph.output(name, &logits)?;
             }
         }
         Ok((graph.finish()?, geometry))
+    }
+}
+
+fn weighted(op: &mut OpBuilder<'_>, x: &Value, weights: &Value, index: usize) -> Result<Value> {
+    let weight = op.onnx("Gather", &[weights.into(), Input::I64(index as i64)], &[])?;
+    op.mul(x, &weight)
+}
+
+fn mean_frames(op: &mut OpBuilder<'_>, x: &Value, visible: Option<&Value>) -> Result<Value> {
+    let axis = Input::Ints(&[1]);
+    if let Some(mask) = visible {
+        let keep = op.onnx("Unsqueeze", &[mask.into(), Input::Ints(&[2])], &[])?;
+        let values = op.onnx("Where", &[(&keep).into(), x.into(), Input::F32(0.)], &[])?;
+        let sum = op.onnx(
+            "ReduceSum",
+            &[(&values).into(), axis],
+            &[("keepdims", Attribute::Int(0))],
+        )?;
+        let lengths = op.cast(mask, DataType::Int64)?;
+        let count = op.onnx("ReduceSum", &[(&lengths).into(), axis], &[])?;
+        let count = op.cast(&count, DTYPE)?;
+        op.div(&sum, &count)
+    } else {
+        op.onnx(
+            "ReduceMean",
+            &[x.into(), axis],
+            &[("keepdims", Attribute::Int(0))],
+        )
     }
 }
 

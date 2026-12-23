@@ -3,7 +3,7 @@ use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, WaveformMask, import_hubert_checkpoint, import_wav2vec2_checkpoint,
-    import_waveform_ctc_checkpoint,
+    import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -303,13 +303,8 @@ fn encoder(
                 &format!("{LAYER}.feed_forward.output_dense"),
                 &intermediate,
             );
-            if pre {
-                norm(
-                    w,
-                    "encoder.layer_norm",
-                    &super::add(&residual, &output),
-                    EPS,
-                )
+            let block = if pre {
+                super::add(&residual, &output)
             } else {
                 norm(
                     w,
@@ -317,6 +312,18 @@ fn encoder(
                     &super::add(&input, &output),
                     EPS,
                 )
+            };
+            if let Some(weights) = w.get("layer_weights") {
+                let [a, b] = [weights.values[0].exp(), weights.values[1].exp()];
+                frame
+                    .iter()
+                    .zip(block)
+                    .map(|(initial, last)| initial * (a / (a + b)) + last * (b / (a + b)))
+                    .collect()
+            } else if pre {
+                norm(w, "encoder.layer_norm", &block, EPS)
+            } else {
+                block
             }
         })
         .collect()
@@ -438,6 +445,234 @@ fn wav2vec2_waveform_features_and_mask_match_scalar_oracle() {
             }
         }
     }
+}
+
+#[test]
+fn waveform_classifiers_match_raw_tap_mixing_and_masked_mean() {
+    let samples = 17;
+    let wave: Vec<_> = (0..2 * samples)
+        .map(|i| (i as f32 * 0.39).sin() - (i as f32 * 0.13).cos() * 0.21)
+        .collect();
+    let valid_samples = [9, samples];
+    let keep: Vec<i64> = valid_samples
+        .iter()
+        .flat_map(|&n| (0..samples).map(move |i| i64::from(i < n)))
+        .collect();
+    for (family, class, pooled, weighted, pre) in [
+        (
+            "wav2vec2",
+            "Wav2Vec2ForSequenceClassification",
+            true,
+            false,
+            false,
+        ),
+        (
+            "hubert",
+            "HubertForSequenceClassification",
+            true,
+            true,
+            true,
+        ),
+        (
+            "wav2vec2",
+            "Wav2Vec2ForAudioFrameClassification",
+            false,
+            true,
+            false,
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(true, 4, true);
+        cfg["model_type"] = json!(family);
+        cfg["architectures"] = json!([class]);
+        cfg["do_stable_layer_norm"] = json!(pre);
+        cfg["use_weighted_layer_sum"] = json!(weighted);
+        cfg["classifier_proj_size"] = json!(FEATURES);
+        cfg["id2label"] = json!({"0":"one","1":"two","2":"three"});
+        cfg["label2id"] = json!({"one":0,"two":1,"three":2});
+        cfg["problem_type"] = json!("single_label_classification");
+        let mut w = fixture(true, 4, true, false);
+        if weighted {
+            w.insert(
+                "layer_weights".into(),
+                SourceTensor {
+                    shape: vec![2],
+                    values: vec![-0.41, 0.73],
+                },
+            );
+        }
+        let mut affine = |name: &str, output: usize, input: usize| {
+            for (suffix, shape) in [("weight", vec![output, input]), ("bias", vec![output])] {
+                w.insert(
+                    format!("{name}.{suffix}"),
+                    SourceTensor {
+                        values: (0..shape.iter().product())
+                            .map(|i| ((i * 13 + 19) % 31) as f32 * 0.047 - 0.47)
+                            .collect(),
+                        shape,
+                    },
+                );
+            }
+        };
+        if pooled {
+            affine("projector", FEATURES, HIDDEN);
+        }
+        let labels = 3;
+        affine("classifier", labels, if pooled { FEATURES } else { HIDDEN });
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            |name| {
+                Some(
+                    if name == "layer_weights"
+                        || name.starts_with("projector.")
+                        || name.starts_with("classifier.")
+                    {
+                        name.to_owned()
+                    } else {
+                        format!("{family}.{name}")
+                    },
+                )
+            },
+            &[],
+        );
+        for mode in [WaveformMask::Unmasked, WaveformMask::RightPadded] {
+            let imported = import_waveform_classification_checkpoint(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+                mode,
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(imported.num_labels, labels);
+            assert_eq!(imported.per_frame, !pooled);
+            assert_eq!(imported.graph.opset_import(""), Some(29));
+            assert!(
+                imported
+                    .graph
+                    .nodes()
+                    .values()
+                    .all(|n| n.is_default_domain())
+            );
+            let bytes = fs::read(root.path().join("model.safetensors")).unwrap();
+            let body = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+            let header: Value = serde_json::from_slice(&bytes[8..body]).unwrap();
+            for key in [
+                "layer_weights",
+                "projector.weight",
+                "classifier.weight",
+                "classifier.bias",
+            ] {
+                let bound = imported.weights.named_initializer(key);
+                let Some(tensor) = w.get(key) else {
+                    assert!(bound.is_none());
+                    continue;
+                };
+                let bound = bound.unwrap();
+                let (_, offset, len) = imported
+                    .weights
+                    .external_mmap_provenance(bound.weight())
+                    .unwrap();
+                assert_eq!(
+                    (offset, len),
+                    (
+                        body + header[key]["data_offsets"][0].as_u64().unwrap() as usize,
+                        tensor.values.len() * 4
+                    ),
+                );
+            }
+            let expected: Vec<_> = wave
+                .chunks_exact(samples)
+                .zip(valid_samples)
+                .flat_map(|(row, valid)| {
+                    let valid = if mode == WaveformMask::Unmasked {
+                        samples
+                    } else {
+                        valid
+                    };
+                    let valid = imported.geometry.frames(valid).unwrap();
+                    let x = encoder(&w, &stem(&w, row, true), valid, 4, false, pre);
+                    if pooled {
+                        let mut mean = vec![0.; FEATURES];
+                        for frame in &x[..valid] {
+                            for (a, b) in mean.iter_mut().zip(linear(&w, "projector", frame)) {
+                                *a += b;
+                            }
+                        }
+                        mean.iter_mut().for_each(|n| *n /= valid as f32);
+                        linear(&w, "classifier", &mean)
+                    } else {
+                        x.iter()
+                            .flat_map(|frame| linear(&w, "classifier", frame))
+                            .collect()
+                    }
+                })
+                .collect();
+            let frames = imported.geometry.frames(samples).unwrap();
+            let input = Tensor::from_f32(&[2, samples], &wave).unwrap();
+            let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
+            let mut feeds = vec![("input_values", &input)];
+            if mode == WaveformMask::RightPadded {
+                feeds.push(("attention_mask", &mask));
+            }
+            for opt in ["none", "all"] {
+                let mut session = InferenceSession::builder()
+                    .model_graph(imported.graph.clone(), imported.weights.clone())
+                    .device(DevicePreference::Cpu)
+                    .option("optimization", opt)
+                    .build()
+                    .unwrap();
+                let out = session.run(&feeds).unwrap();
+                assert_eq!(out.len(), 1);
+                assert_eq!(
+                    out[0].shape,
+                    if pooled {
+                        vec![2, labels]
+                    } else {
+                        vec![2, frames, labels]
+                    }
+                );
+                let actual = out[0].to_vec_f32();
+                assert_eq!(actual.len(), expected.len());
+                for (i, (a, b)) in actual.into_iter().zip(&expected).enumerate() {
+                    assert!(
+                        (a - b).abs() < 5e-4,
+                        "{class} {mode:?} {opt} logits[{i}]: Native={a} scalar={b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn weighted_waveform_classifier_requires_the_original_counted_taps() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(false, 4, false);
+    cfg["architectures"] = json!(["Wav2Vec2ForAudioFrameClassification"]);
+    cfg["use_weighted_layer_sum"] = json!(true);
+    let w = fixture(false, 4, false, false);
+    write_mapped_checkpoint(
+        root.path(),
+        &w,
+        &cfg,
+        |name| Some(format!("wav2vec2.{name}")),
+        &[
+            ("classifier.weight", &[2, HIDDEN], &[0.; 2 * HIDDEN]),
+            ("classifier.bias", &[2], &[0.; 2]),
+            ("layer_weights", &[1], &[1.]),
+        ],
+    );
+    let Err(err) = import_waveform_classification_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::Unmasked,
+    ) else {
+        panic!("must reject incomplete layer weights")
+    };
+    assert!(format!("{err:#}").contains("layer_weights"));
 }
 
 #[test]

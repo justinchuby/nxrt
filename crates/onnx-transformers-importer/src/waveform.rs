@@ -1,7 +1,8 @@
 //! Evaluation-only waveform models from Transformers
 //! 7c10499824af65dad91c0f7e0122ab6282d5994c.
 use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
+    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component,
+    config::{declared_dtype, label_rows},
     open_checkpoint_weights, read_checkpoint_metadata,
 };
 use anyhow::{Context, Result, ensure};
@@ -17,7 +18,7 @@ use nxrt_mobius::{
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
-use std::{path::Path, sync::Arc};
+use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub use nxrt_mobius::models::waveform_transformer_encoder::WaveformGeometry;
 
@@ -57,6 +58,15 @@ pub struct ImportedWaveformCtc {
     pub geometry: WaveformGeometry,
     pub vocab_size: usize,
     pub blank_token_id: usize,
+}
+
+pub struct ImportedWaveformClassifier {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub geometry: WaveformGeometry,
+    pub num_labels: usize,
+    /// True for `[batch, frames, labels]`, false for `[batch, labels]`.
+    pub per_frame: bool,
 }
 
 /// Import the original local SafeTensors for an eval-mode `Wav2Vec2Model`.
@@ -106,9 +116,11 @@ pub fn import_waveform_ctc_checkpoint(
         options.graph_limits,
         ports(
             mask,
-            FrameOutput::Projection {
+            FrameOutput::Logits {
                 name: "logits",
-                weights: &head,
+                classifier: &head,
+                pooled_projection: None,
+                layer_weights: None,
             },
         ),
     )?;
@@ -124,6 +136,52 @@ pub fn import_waveform_ctc_checkpoint(
         geometry,
         vocab_size,
         blank_token_id,
+    })
+}
+
+/// Import a Float32 waveform sequence classifier or Wav2Vec2 frame classifier.
+/// For sequence logits a right-padding mask excludes invalid frames from the
+/// mean; frame logits retain the full frame width, including padded queries.
+pub fn import_waveform_classification_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformClassifier> {
+    let (definition, source) = open_waveform(directory, &admission, options, Task::Classification)?;
+    let Output::Classification {
+        classifier,
+        projector,
+        layer_weights,
+        num_labels,
+    } = definition.output
+    else {
+        anyhow::bail!("waveform classification import must select a classifier head");
+    };
+    let (graph, geometry) = definition.encoder.build(
+        options.graph_limits,
+        ports(
+            mask,
+            FrameOutput::Logits {
+                name: "logits",
+                classifier: &classifier,
+                pooled_projection: projector.as_ref(),
+                layer_weights: layer_weights.as_deref(),
+            },
+        ),
+    )?;
+    let (artifact, weights) = bind_component(
+        "waveform_classifier",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedWaveformClassifier {
+        graph: artifact.into_parts().0,
+        weights,
+        geometry,
+        num_labels,
+        per_frame: projector.is_none(),
     })
 }
 
@@ -214,9 +272,11 @@ impl Family {
     }
 }
 
+#[derive(Clone, Copy)]
 enum Task {
     Features(Family),
     Ctc,
+    Classification,
 }
 
 enum Output {
@@ -225,6 +285,12 @@ enum Output {
         head: LinearWeights,
         vocab_size: usize,
         blank_token_id: usize,
+    },
+    Classification {
+        classifier: LinearWeights,
+        projector: Option<LinearWeights>,
+        layer_weights: Option<String>,
+        num_labels: usize,
     },
 }
 
@@ -322,10 +388,9 @@ struct Config {
     _ctc_loss_reduction: Option<IgnoredAny>,
     #[serde(rename = "ctc_zero_infinity")]
     _ctc_zero_infinity: Option<IgnoredAny>,
-    #[serde(rename = "use_weighted_layer_sum")]
-    _use_weighted_layer_sum: Option<IgnoredAny>,
-    #[serde(rename = "classifier_proj_size")]
-    _classifier_proj_size: Option<IgnoredAny>,
+    use_weighted_layer_sum: Option<bool>,
+    classifier_proj_size: Option<usize>,
+    num_labels: Option<usize>,
     #[serde(rename = "tdnn_dim")]
     _tdnn_dim: Option<IgnoredAny>,
     #[serde(rename = "tdnn_kernel")]
@@ -348,10 +413,10 @@ struct Config {
     _eos_token_id: Option<IgnoredAny>,
     #[serde(rename = "tokenizer_class")]
     _tokenizer_class: Option<IgnoredAny>,
-    #[serde(rename = "id2label")]
-    _id2label: Option<IgnoredAny>,
-    #[serde(rename = "label2id")]
-    _label2id: Option<IgnoredAny>,
+    id2label: Option<BTreeMap<usize, String>>,
+    label2id: Option<BTreeMap<String, usize>>,
+    #[serde(rename = "problem_type")]
+    _problem_type: Option<IgnoredAny>,
     #[serde(rename = "return_dict")]
     _return_dict: Option<IgnoredAny>,
     #[serde(rename = "_name_or_path")]
@@ -387,7 +452,26 @@ fn prepare(
         .context("read waveform config.json; supply the original data-only model config")?;
     let family = Family::for_type(&c.model_type)?;
     let ctc = matches!(task, Task::Ctc);
-    let class = family.architecture(ctc);
+    let (class, pooled_classification) = if matches!(task, Task::Classification) {
+        match (family, c.architectures.as_slice()) {
+            (Family::Wav2Vec2, [name]) if name == "Wav2Vec2ForSequenceClassification" => {
+                ("Wav2Vec2ForSequenceClassification", Some(true))
+            }
+            (Family::Hubert, [name]) if name == "HubertForSequenceClassification" => {
+                ("HubertForSequenceClassification", Some(true))
+            }
+            (Family::Wav2Vec2, [name]) if name == "Wav2Vec2ForAudioFrameClassification" => {
+                ("Wav2Vec2ForAudioFrameClassification", Some(false))
+            }
+            _ => anyhow::bail!(
+                "waveform classification cannot use architectures={:?} for model_type={:?}; supply an original Wav2Vec2 or HuBERT sequence classifier or Wav2Vec2 frame classifier",
+                c.architectures,
+                c.model_type
+            ),
+        }
+    } else {
+        (family.architecture(ctc), None)
+    };
     ensure!(
         !matches!(task, Task::Features(expected) if family != expected)
             && c.architectures.as_slice() == [class],
@@ -460,6 +544,17 @@ fn prepare(
     } else {
         None
     };
+    let classifier = pooled_classification
+        .map(|pooled| -> Result<_> {
+            let labels = label_rows(class, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
+            let projector = pooled.then(|| c.classifier_proj_size.unwrap_or(256));
+            ensure!(
+                projector.is_none_or(positive_i64),
+                "{class} classifier_proj_size={projector:?} must be positive and fit ONNX Int64; restore the original projection width"
+            );
+            Ok((labels, projector, c.use_weighted_layer_sum.unwrap_or(false)))
+        })
+        .transpose()?;
     ensure!(
         family == Family::Hubert || c.feat_proj_layer_norm != Some(false),
         "Wav2Vec2 requires the original feature projection LayerNorm; feat_proj_layer_norm=false is unsupported"
@@ -500,10 +595,10 @@ fn prepare(
         (0. ..=1.).contains(&mask_time) && (0. ..=1.).contains(&mask_feature),
         "{class} mask_time_prob={mask_time}, mask_feature_prob={mask_feature} must be valid probabilities"
     );
-    let prefix = match (family, ctc) {
-        (_, false) => "",
-        (Family::Wav2Vec2, true) => "wav2vec2.",
-        (Family::Hubert, true) => "hubert.",
+    let prefix = match (family, task) {
+        (_, Task::Features(_)) => "",
+        (Family::Wav2Vec2, _) => "wav2vec2.",
+        (Family::Hubert, _) => "hubert.",
     };
     let feature_layer_norm = c.feat_proj_layer_norm.unwrap_or(true);
     let pre_norm = c.do_stable_layer_norm.unwrap_or(false);
@@ -633,6 +728,23 @@ fn prepare(
                 head: roles.linear("lm_head", vocab_size, hidden, true)?,
                 vocab_size,
                 blank_token_id,
+            }
+        } else if let Some((num_labels, width, weighted)) = classifier {
+            let projector = width
+                .map(|w| roles.linear("projector", w, hidden, true))
+                .transpose()?;
+            Output::Classification {
+                classifier: roles.linear(
+                    "classifier",
+                    num_labels,
+                    width.unwrap_or(hidden),
+                    true,
+                )?,
+                projector,
+                layer_weights: weighted
+                    .then(|| roles.take("layer_weights", &[layer_count + 1]))
+                    .transpose()?,
+                num_labels,
             }
         } else {
             Output::Features
