@@ -14662,3 +14662,41 @@ fn metal_batched_snake_feeds_convolution() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_attention_simd_row_softmax_matches_scalar_rows() -> anyhow::Result<()> {
+    use crate::attention::lowering::{simd_row_softmax, softmax};
+
+    let device = metal_device()?;
+    for keys in [256, 257, 1026, 3075, 4096] {
+        let mut builder = device.builder()?;
+        let scores = builder.input(Tensor::new([1, 2, 3, keys], Scalar::F32)?)?;
+        let reference = softmax(&mut builder, scores.clone(), None, false)?;
+        let parallel = simd_row_softmax(&mut builder, scores)?;
+        let executable = builder.compile(&[reference, parallel])?;
+        let keys = keys as usize;
+        let count = keys * 6;
+        let mut data = vec![vec![0.; count]; 3];
+        for (row, scores) in data[0].chunks_exact_mut(keys).enumerate() {
+            for (i, x) in scores.iter_mut().enumerate() {
+                *x = match row {
+                    0 => ((i * 43 % 113) as f32 - 120.) * 0.25,
+                    1 => f32::NEG_INFINITY,
+                    2 if i == 1 || i + 1 == keys => f32::INFINITY,
+                    3 if i + 1 == keys => f32::NAN,
+                    4 if i + 1 < keys => f32::NEG_INFINITY,
+                    _ => -2.,
+                };
+            }
+        }
+        host_run(&executable, &mut data, &[0], &[1, 2])?;
+        for (i, (&expected, &actual)) in data[1].iter().zip(&data[2]).enumerate() {
+            assert!(
+                (expected.is_nan() && actual.is_nan()) || expected == actual,
+                "keys={keys}, index={i}, {expected} vs {actual}"
+            );
+        }
+    }
+    Ok(())
+}
