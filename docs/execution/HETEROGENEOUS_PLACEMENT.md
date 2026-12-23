@@ -89,8 +89,11 @@ when the Host compiler opts into automatic placement with a CPU fallback.
 Absent offers and offers below the configured cost cutoff go to CPU. The
 cutoff uses the source offers before isolated preparation, and the session
 keeps its existing whole-provider path if the plugin wins all or none of the
-nodes. A mixed session reports the original graph, not its private compiled
-regions. These plans have the same direct-binding and capture restrictions as
+nodes. Eligible linked CPU fallback regions are compiled through a facade over
+the same CPU allocation context. If discovery cannot form a complete compiled
+cover, the prior leaf-based split can still be selected before any Compile.
+A mixed session reports the original graph, not its private compiled regions.
+These plans have the same direct-binding and capture restrictions as
 other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
 For file-backed models, discovery and compilation use the same source model
 path and initializer store. The linked CPU compiler applies the caller's

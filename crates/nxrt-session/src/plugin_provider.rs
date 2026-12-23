@@ -1119,7 +1119,18 @@ fn compiled_partition_node(
 
 impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
     fn shares_host_buffers_with(&self, fallback: &Arc<dyn ExecutionProvider>) -> bool {
-        Arc::ptr_eq(&self.cpu, fallback)
+        if Arc::ptr_eq(&self.cpu, fallback) {
+            return true;
+        }
+        self.cpu
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+            .zip(
+                fallback.as_any().and_then(|provider| {
+                    provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>()
+                }),
+            )
+            .is_some_and(|(cpu, fallback)| cpu.shares_host_allocation_context(fallback))
     }
 
     fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
@@ -3310,6 +3321,88 @@ mod domain_tests {
         assert!(
             error.contains("did not claim the complete graph"),
             "{error}"
+        );
+
+        let fallback: Arc<dyn ExecutionProvider> = Arc::new(
+            nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap(),
+        );
+        let host = Arc::new(
+            PluginExecutionProvider::new(
+                NativePluginSpec::host(
+                    library.clone(),
+                    Some("host-add".into()),
+                    "fixture",
+                    "cpu",
+                    Default::default(),
+                    crate::plugin_interop::HostPluginPlacement::AllowCpuFallback,
+                )
+                .unwrap(),
+                fallback.clone(),
+            )
+            .unwrap(),
+        );
+        let mut source = Graph::new();
+        source.set_opset_import("", 29);
+        let [x, bias, sum, y] = ["x", "bias", "sum", "y"]
+            .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+        source.set_inputs(vec![x, bias]);
+        source.set_outputs(vec![y]);
+        source.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(bias)],
+            vec![sum],
+        ));
+        let cpu_node = source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(sum)], vec![y]));
+        let build = |source| {
+            crate::session_build::build_ordered_with_mode(
+                source,
+                Arc::new(nxrt_loader::WeightStore::new()),
+                crate::ExecutionProviderOrder::new(host.clone()),
+                false,
+                true,
+                Some(fallback.clone()),
+                None,
+                &Default::default(),
+            )
+            .unwrap()
+        };
+        let mut plan = build(source.clone());
+        let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+            panic!("the Host plugin Add and linked CPU Relu should form a complete mixed cover");
+        };
+        assert_eq!(execution.compiled_host_partition_count(), 2);
+        assert!(
+            execution
+                .placement_report()
+                .contains("0 cross-provider transfer(s)")
+        );
+        let input = crate::Tensor::from_f32(&[2], &[-5., 4.]).unwrap();
+        let bias = crate::Tensor::from_f32(&[2], &[3., 2.]).unwrap();
+        assert_eq!(
+            plan.run(&[("x", &input), ("bias", &bias)]).unwrap()[0].to_vec_f32(),
+            [0., 6.],
+        );
+        drop(plan);
+
+        // The unscoped CPU compiler cannot own RNG state. This is a
+        // discovery decline, so the existing mixed leaf path stays available.
+        source.node_mut(cpu_node).set_op_type("RandomUniformLike");
+        let mut plan = build(source);
+        let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+            panic!(
+                "a declined CPU offer must preserve the admitted Host plugin and CPU leaf split"
+            );
+        };
+        assert_eq!(execution.compiled_host_partition_count(), 1);
+        let outputs = plan.run(&[("x", &input), ("bias", &bias)]).unwrap();
+        assert_eq!(outputs[0].shape, [2]);
+        assert!(
+            outputs[0]
+                .to_vec_f32()
+                .iter()
+                .all(|value| (0.0..1.0).contains(value))
         );
     }
 
