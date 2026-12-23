@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Pure-Rust parsing, variant selection, path resolution, and validation of model-package directories and manifests.
+- Pure-Rust parsing, variant selection, path resolution, and validation of model-package directories, ZIP archives and manifests, plus deterministic ZIP writing.
 
 ## Does not own
 - Model execution, HTTP downloading, EP probing, or inference policies.
