@@ -1,6 +1,6 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
-    absolute::{AbsoluteEncoder, BERT_LAYERS, PositionEncoding, hidden_states_head},
+    absolute::{AbsoluteEncoder, BERT_LAYERS, LayerLayout, PositionEncoding, hidden_states_head},
     checkpoint_head,
     classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::BERT_HEAD,
@@ -124,7 +124,6 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         intermediate: c.intermediate_size,
         layers: c.num_hidden_layers,
         shared_groups: None,
-        heads,
         vocab: c.vocab_size,
         positions: c.max_position_embeddings,
         context: c.max_position_embeddings,
@@ -145,8 +144,14 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         activation: ClassifierActivation::Elementwise(activation),
     };
     Ok(Box::new(move |source| {
-        let definition =
-            encoder.definition(source, dtype, &BERT_LAYERS, |roles, _, embedding| {
+        let definition = encoder.definition(
+            source,
+            dtype,
+            LayerLayout::Attention {
+                roles: &BERT_LAYERS,
+                heads,
+            },
+            |roles, _, embedding| {
                 match head {
                     CheckpointHead::MaskedLanguage => {
                         if task == EncoderTask::MaskedLanguage {
@@ -176,7 +181,8 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                     CheckpointHead::Base => {}
                 }
                 Ok(hidden_states_head(hidden))
-            })?;
+            },
+        )?;
         Ok((definition, EncoderPositions::SequenceOrder))
     }))
 }

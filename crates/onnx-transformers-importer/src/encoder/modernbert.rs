@@ -355,43 +355,51 @@ fn definition(
     for (index, kind) in g.attention.into_iter().enumerate() {
         let path = |role: &str| key(&format!("layers.{index}.{role}"));
         let local = kind == AttentionKind::SlidingAttention;
-        layers.push(EncoderLayerDefinition {
-            heads: c.num_attention_heads,
-            kv_heads: c.num_attention_heads,
-            head_width: g.head_width,
-            attention_scale: (g.head_width as f32).sqrt().recip(),
-            qkv: QkvWeights::Fused {
-                projection: roles.linear(&path("attn.Wqkv"), g.qkv_rows, hidden, attention_bias)?,
-                widths: [hidden; 3],
-                output_biases: None,
-            },
-            qk_norm: EncoderQkNorm::None,
-            attn_out: roles.linear(&path("attn.Wo"), hidden, hidden, attention_bias)?,
-            positional: EncoderPosEncoding::Rotary {
-                base: if local { g.local_base } else { g.global_base },
-                scale: 1.,
-                layout: RotaryLayout::SplitHalves,
-                rotary_width: g.head_width,
-                factors: RotaryFactors::None,
-                cos_sin_scale: 1.,
-                yarn: None,
-            },
-            symmetric_window: local.then_some(g.local_width),
-            attn_norm: (index != 0)
-                .then(|| norm(&mut roles, &path("attn_norm")))
-                .transpose()?,
-            attn_post_norm: None,
-            attn_norm_2: None,
-            ffn_norm: Some(norm(&mut roles, &path("mlp_norm"))?),
-            ffn_post_norm: None,
-            ffn_pre_dwconv: None,
-            ffn: EncoderFfn::SplitGated {
-                gate_up: roles.linear(&path("mlp.Wi"), g.gate_up_rows, hidden, mlp_bias)?,
-                down: roles.linear(&path("mlp.Wo"), hidden, c.intermediate_size, mlp_bias)?,
-                activation: g.ffn_activation,
-            },
-            per_layer_embed: None,
-        });
+        layers.push(
+            EncoderLayerDefinition {
+                heads: c.num_attention_heads,
+                kv_heads: c.num_attention_heads,
+                head_width: g.head_width,
+                attention_scale: (g.head_width as f32).sqrt().recip(),
+                qkv: QkvWeights::Fused {
+                    projection: roles.linear(
+                        &path("attn.Wqkv"),
+                        g.qkv_rows,
+                        hidden,
+                        attention_bias,
+                    )?,
+                    widths: [hidden; 3],
+                    output_biases: None,
+                },
+                qk_norm: EncoderQkNorm::None,
+                attn_out: roles.linear(&path("attn.Wo"), hidden, hidden, attention_bias)?,
+                positional: EncoderPosEncoding::Rotary {
+                    base: if local { g.local_base } else { g.global_base },
+                    scale: 1.,
+                    layout: RotaryLayout::SplitHalves,
+                    rotary_width: g.head_width,
+                    factors: RotaryFactors::None,
+                    cos_sin_scale: 1.,
+                    yarn: None,
+                },
+                symmetric_window: local.then_some(g.local_width),
+                attn_norm: (index != 0)
+                    .then(|| norm(&mut roles, &path("attn_norm")))
+                    .transpose()?,
+                attn_post_norm: None,
+                attn_norm_2: None,
+                ffn_norm: Some(norm(&mut roles, &path("mlp_norm"))?),
+                ffn_post_norm: None,
+                ffn_pre_dwconv: None,
+                ffn: EncoderFfn::SplitGated {
+                    gate_up: roles.linear(&path("mlp.Wi"), g.gate_up_rows, hidden, mlp_bias)?,
+                    down: roles.linear(&path("mlp.Wo"), hidden, c.intermediate_size, mlp_bias)?,
+                    activation: g.ffn_activation,
+                },
+                per_layer_embed: None,
+            }
+            .into(),
+        );
     }
     let head_geometry = MaskedLmGeometry {
         hidden,

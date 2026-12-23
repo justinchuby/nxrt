@@ -6,8 +6,9 @@ use nxrt_mobius::{
     models::{
         dense::{NormalizationKind, QkvWeights, RotaryLayout},
         encoder::{
-            EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayerDefinition,
-            EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderQkNorm, NormSpec,
+            EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayer, EncoderLayerDefinition,
+            EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderQkNorm,
+            FourierEncoderLayer, NormSpec,
         },
     },
     nn::Activation,
@@ -37,6 +38,12 @@ pub(super) const BERT_LAYERS: LayerRoles = LayerRoles {
     ffn_down: "output.dense",
     ffn_norm: "output.LayerNorm",
 };
+
+#[derive(Clone, Copy)]
+pub(super) enum LayerLayout<'a> {
+    Attention { roles: &'a LayerRoles, heads: usize },
+    Fourier,
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct SharedLayerGroups {
@@ -106,7 +113,6 @@ pub(super) struct AbsoluteEncoder {
     pub intermediate: usize,
     pub layers: usize,
     pub shared_groups: Option<SharedLayerGroups>,
-    pub heads: usize,
     pub vocab: usize,
     pub positions: usize,
     pub context: usize,
@@ -128,7 +134,7 @@ impl AbsoluteEncoder {
         &self,
         set: &AdmittedSafeTensors,
         dtype: Option<DataType>,
-        layer: &LayerRoles,
+        layout: LayerLayout<'_>,
         bind_head: impl FnOnce(&mut Roles<'_>, &str, &str) -> Result<EncoderHead>,
     ) -> Result<EncoderDefinition> {
         const WORDS: &str = "embeddings.word_embeddings.weight";
@@ -144,8 +150,25 @@ impl AbsoluteEncoder {
         let key = |role: &str| qualified(prefix, role);
         let mut roles = Roles::new(set, &key(WORDS), dtype)?;
         let hidden = self.hidden;
-        let heads = self.heads;
-        let head_width = hidden / heads;
+        let (root, geometry) = match layout {
+            LayerLayout::Attention { roles, heads } => {
+                ensure!(
+                    heads > 0 && hidden > 0 && hidden.is_multiple_of(heads),
+                    "{} hidden width {hidden} must divide evenly into {heads} positive attention heads",
+                    self.namespace
+                );
+                (roles.root, Some((roles, heads, hidden / heads)))
+            }
+            LayerLayout::Fourier => {
+                ensure!(
+                    self.shared_groups.is_none()
+                        && matches!(self.normalization, AbsoluteNormalization::PostResidual),
+                    "{} Fourier encoder requires distinct layers and post-residual normalization",
+                    self.namespace
+                );
+                ("encoder.layer", None)
+            }
+        };
         let intermediate = self.intermediate;
         let embedding_width = self.embedding_width();
         let embedding = roles.take(&key(WORDS), &[self.vocab, embedding_width])?;
@@ -186,20 +209,36 @@ impl AbsoluteEncoder {
         }
         let positional = match &self.position_encoding {
             PositionEncoding::Learned => EncoderPosEncoding::None,
-            PositionEncoding::LearnedWithRelativeBias(bias) => EncoderPosEncoding::T5RelativeBias {
-                table: roles.take(&key(bias.table), &[bias.buckets, heads])?,
-                num_buckets: bias.buckets,
-                max_distance: bias.max_distance,
-            },
+            PositionEncoding::LearnedWithRelativeBias(bias) => {
+                let (_, heads, _) = geometry.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} relative bias requires an attention layer layout",
+                        self.namespace
+                    )
+                })?;
+                EncoderPosEncoding::T5RelativeBias {
+                    table: roles.take(&key(bias.table), &[bias.buckets, heads])?,
+                    num_buckets: bias.buckets,
+                    max_distance: bias.max_distance,
+                }
+            }
             PositionEncoding::RotaryTable {
                 table,
                 layout,
                 rotate_value,
-            } => EncoderPosEncoding::RotaryTable {
-                table: roles.take(&key(table), &[self.positions, head_width])?,
-                layout: *layout,
-                rotate_value: *rotate_value,
-            },
+            } => {
+                let (_, _, head_width) = geometry.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "{} rotary phases require an attention layer layout",
+                        self.namespace
+                    )
+                })?;
+                EncoderPosEncoding::RotaryTable {
+                    table: roles.take(&key(table), &[self.positions, head_width])?,
+                    layout: *layout,
+                    rotate_value: *rotate_value,
+                }
+            }
         };
         let norm = |roles: &mut Roles<'_>, path: &str, width| -> Result<NormSpec> {
             let [scale, bias] = self.norm_names.select(roles, path)?;
@@ -246,44 +285,57 @@ impl AbsoluteEncoder {
             let stem = match self.shared_groups {
                 Some(s) => key(&format!(
                     "{}.{}.{}.{}",
-                    layer.root,
+                    root,
                     index / s.inner,
                     s.inner_role,
                     index % s.inner
                 )),
-                None => key(&format!("{}.{index}", layer.root)),
+                None => key(&format!("{root}.{index}")),
             };
             let path = |role: &str| format!("{stem}.{role}");
+            let Some((layer, heads, head_width)) = geometry else {
+                physical_layers.push(EncoderLayer::Fourier(Box::new(FourierEncoderLayer {
+                    mix_norm: norm(&mut roles, &path("fourier.output.LayerNorm"), hidden)?,
+                    up: roles.linear(&path("intermediate.dense"), intermediate, hidden, true)?,
+                    down: roles.linear(&path("output.dense"), hidden, intermediate, true)?,
+                    activation: self.activation,
+                    output_norm: norm(&mut roles, &path("output.LayerNorm"), hidden)?,
+                })));
+                continue;
+            };
             let (attn_norm, attn_post_norm) =
                 place(norm(&mut roles, &path(layer.attention_norm), hidden)?);
             let (ffn_norm, ffn_post_norm) = place(norm(&mut roles, &path(layer.ffn_norm), hidden)?);
-            physical_layers.push(EncoderLayerDefinition {
-                heads,
-                kv_heads: heads,
-                head_width,
-                attention_scale: (head_width as f32).sqrt().recip(),
-                qkv: QkvWeights::Separate {
-                    query: roles.linear(&path(layer.query), hidden, hidden, true)?,
-                    key: roles.linear(&path(layer.key), hidden, hidden, true)?,
-                    value: roles.linear(&path(layer.value), hidden, hidden, true)?,
-                },
-                qk_norm: EncoderQkNorm::None,
-                attn_out: roles.linear(&path(layer.attention_output), hidden, hidden, true)?,
-                positional: positional.clone(),
-                symmetric_window: None,
-                attn_norm,
-                attn_post_norm,
-                attn_norm_2: None,
-                ffn_norm,
-                ffn_post_norm,
-                ffn_pre_dwconv: None,
-                ffn: EncoderFfn::Plain {
-                    up: roles.linear(&path(layer.ffn_up), intermediate, hidden, true)?,
-                    down: roles.linear(&path(layer.ffn_down), hidden, intermediate, true)?,
-                    activation: self.activation,
-                },
-                per_layer_embed: None,
-            });
+            physical_layers.push(
+                EncoderLayerDefinition {
+                    heads,
+                    kv_heads: heads,
+                    head_width,
+                    attention_scale: (head_width as f32).sqrt().recip(),
+                    qkv: QkvWeights::Separate {
+                        query: roles.linear(&path(layer.query), hidden, hidden, true)?,
+                        key: roles.linear(&path(layer.key), hidden, hidden, true)?,
+                        value: roles.linear(&path(layer.value), hidden, hidden, true)?,
+                    },
+                    qk_norm: EncoderQkNorm::None,
+                    attn_out: roles.linear(&path(layer.attention_output), hidden, hidden, true)?,
+                    positional: positional.clone(),
+                    symmetric_window: None,
+                    attn_norm,
+                    attn_post_norm,
+                    attn_norm_2: None,
+                    ffn_norm,
+                    ffn_post_norm,
+                    ffn_pre_dwconv: None,
+                    ffn: EncoderFfn::Plain {
+                        up: roles.linear(&path(layer.ffn_up), intermediate, hidden, true)?,
+                        down: roles.linear(&path(layer.ffn_down), hidden, intermediate, true)?,
+                        activation: self.activation,
+                    },
+                    per_layer_embed: None,
+                }
+                .into(),
+            );
         }
         let layers = match self.shared_groups {
             Some(s) => (0..self.layers)
