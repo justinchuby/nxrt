@@ -753,20 +753,13 @@ impl PluginExecutionProvider {
     /// Permit automatic Host/Device region placement for this governed
     /// strict-static registration when the session enables heterogeneous
     /// placement. This loads and pins the exact plugin image to check its
-    /// independent ComputeInfo guarantee. A whole Device graph remains preferred, and an incomplete
-    /// mixed cover does not authorize an all-CPU fallback.
+    /// independent ComputeInfo guarantee. A whole Device graph remains
+    /// preferred; an incomplete mixed cover does not authorize all-CPU fallback.
     pub fn with_mixed_device_placement(
         &self,
         scratch_bytes_per_region: usize,
     ) -> nxrt_ep_api::Result<Self> {
-        use nxrt_ep_api::abi::PluginDeviceFactory;
-        if !matches!(
-            self.spec().profile(),
-            NativePluginProfile::StrictDevice {
-                factory: PluginDeviceFactory::Governed(_),
-                geometry: PluginDeviceGeometry::Static,
-            },
-        ) {
+        if !self.is_governed_static_device() {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' needs a governed strict static Device registration for ordinary mixed placement; select that profile or keep the whole-provider path",
                 self.name(),
@@ -789,17 +782,48 @@ impl PluginExecutionProvider {
         })
     }
 
-    pub(crate) fn mixed_device_scratch_bytes(&self) -> Option<usize> {
-        if self.ep_context_override.is_some()
+    #[cfg(any(
+        feature = "cuda",
+        all(test, any(target_os = "linux", target_os = "macos"))
+    ))]
+    pub(crate) fn prefer_mixed_device_placement(mut self, scratch_bytes_per_region: usize) -> Self {
+        self.mixed_device_scratch_bytes = Some(scratch_bytes_per_region);
+        self
+    }
+
+    fn is_governed_static_device(&self) -> bool {
+        matches!(
+            self.spec().profile(),
+            NativePluginProfile::StrictDevice {
+                factory: nxrt_ep_api::abi::PluginDeviceFactory::Governed(_),
+                geometry: PluginDeviceGeometry::Static,
+            },
+        )
+    }
+
+    pub(crate) fn certified_mixed_device_scratch_bytes(
+        &self,
+    ) -> nxrt_ep_api::Result<Option<usize>> {
+        if self.mixed_device_scratch_bytes.is_none()
+            || !self.is_governed_static_device()
+            || self.ep_context_override.is_some()
             || self
                 .spec()
                 .options()
                 .get("ep.context_enable")
                 .is_some_and(|value| value != "0")
         {
-            return None;
+            return Ok(None);
         }
-        self.mixed_device_scratch_bytes
+        Ok(if self.library()?.supports_independent_compute_infos() {
+            self.mixed_device_scratch_bytes
+        } else {
+            tracing::trace!(
+                provider = self.name(),
+                "keeping strict Device placement without independent Compile batches"
+            );
+            None
+        })
     }
 
     pub(crate) fn host_context(&self) -> &Arc<dyn ExecutionProvider> {
@@ -1886,7 +1910,13 @@ impl OptimizationPass for PluginFusionPass {
                     ctx.model_path(),
                 )
             }
-            .map_err(|err| OptimizerError::Fusion(format!("{err}")))?;
+            .map_err(|err| match err {
+                EpError::DeviceClaimDeclined(reason) => OptimizerError::ProviderDeclined {
+                    provider: spec.provider_name().to_owned(),
+                    reason,
+                },
+                error => OptimizerError::Fusion(error.to_string()),
+            })?;
             let plan = compilation.plan();
 
             let mut groups = Vec::new();
@@ -2476,6 +2506,13 @@ mod domain_tests {
             error
                 .to_string()
                 .contains("does not certify independent Compile batches")
+        );
+        assert!(
+            uncertified
+                .prefer_mixed_device_placement(1 << 20)
+                .certified_mixed_device_scratch_bytes()
+                .unwrap()
+                .is_none()
         );
         let error = cold_load(&device);
         assert!(

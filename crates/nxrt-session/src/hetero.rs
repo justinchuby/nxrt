@@ -1608,13 +1608,23 @@ pub fn placement_summary(
     // Node ids in the plan refer to the legalized graph when function fallback
     // expanded kept ops; use it for op-name lookups so the summary is accurate.
     let graph = plan.legalized_graph.as_deref().unwrap_or(graph);
-    let primary = providers.first().map(|slot| slot.ep);
+    // The governed two-provider cover indexes Host first for assembly, but
+    // Device is the preferred provider and owns the real execution device.
+    let compiled_device = plan
+        .partitions
+        .iter()
+        .find(|part| matches!(part.execution, PartitionExecution::CompiledDevice));
+    let primary = compiled_device
+        .map(|part| part.ep)
+        .or_else(|| providers.first().map(|slot| slot.ep));
     let device_name = |ep: EpId| -> String {
         providers
             .iter()
             .find(|slot| slot.ep == ep)
             .map(|slot| {
-                let device = slot.provider.device_id();
+                let device = compiled_device
+                    .filter(|part| part.ep == ep)
+                    .map_or_else(|| slot.provider.device_id(), |part| part.device);
                 let mut report = format!(
                     "{} ({}:{})",
                     slot.provider.name(),

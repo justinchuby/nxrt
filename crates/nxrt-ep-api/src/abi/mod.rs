@@ -1121,7 +1121,7 @@ fn strict_device_claim(graph: &Graph, support: HostSupportInfo) -> Result<Subgra
     if !device::referenced_initializers(graph).is_empty()
         && !support.owns_initializers_for_complete_claim()
     {
-        return Err(device::kernel_error(
+        return Err(device::claim_declined(
             "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
         ));
     }

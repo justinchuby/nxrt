@@ -678,6 +678,10 @@ pub(super) fn kernel_error(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("Native plugin device execution: {reason}"))
 }
 
+pub(super) fn claim_declined(reason: &str) -> EpError {
+    EpError::DeviceClaimDeclined(format!("Native plugin device execution: {reason}"))
+}
+
 /// Strict Device contracts are flat; only node operands can reference an initializer.
 pub(super) fn referenced_initializers(graph: &Graph) -> HashSet<ValueId> {
     graph
@@ -695,7 +699,7 @@ pub(super) fn canonicalize_complete_claim(
     claims: &mut [SubgraphClaim],
 ) -> Result<()> {
     let node_error = || {
-        kernel_error(
+        claim_declined(
             "the plugin did not claim the complete graph; strict Device requires one complete claim covering every graph node exactly once without CPU fallback",
         )
     };
@@ -854,6 +858,12 @@ impl DeviceContract {
                 PartitionTemplate::new(graph).map(Self::Explicit)
             }
         }
+        .map_err(|error| match error {
+            // These are pre-callback checks of the requested Device boundary,
+            // which can be narrower than the source graph's legal boundary.
+            EpError::KernelFailed(reason) => EpError::DeviceClaimDeclined(reason),
+            error => error,
+        })
     }
 
     pub(super) fn static_partition(&self) -> Result<&Partition> {

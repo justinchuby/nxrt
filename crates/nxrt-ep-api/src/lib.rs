@@ -177,6 +177,10 @@ mod error {
         #[error("kernel execution failed: {0}")]
         KernelFailed(String),
 
+        /// The source or discovered claim did not meet strict Device admission, before Compile.
+        #[error("{0}")]
+        DeviceClaimDeclined(String),
+
         /// Raw plugin Compute status, without inferring capacity or replay safety.
         #[error(
             "plugin {path} failed to run fused subgraph {fusion_index} with ORT error code {code}: {message}; check the subgraph inputs and backend device diagnostics, then correct the reported cause before retrying"
