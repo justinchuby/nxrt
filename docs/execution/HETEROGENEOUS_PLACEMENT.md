@@ -312,6 +312,29 @@ may disappear before a caller reads it, so validation must succeed before the
 next region can consume that output. Only persistent bindings can defer
 validation to a later read on providers that support it.
 
+### Explicit tensor feedback across regions
+
+A session using automatic Device placement and a shared weight group can
+complete a partial Device claim with a compatible Host compiler. The compiler
+joins the same group before discovery. Native regions receive the existing
+session guard for constant preparation. Whole-only placement, assigned
+providers and ordered candidates keep their original restrictions.
+
+`InferenceSession::bind_state` can then bind a graph input to a final output
+across a Device-to-Host edge. Device invocation preparation certifies an
+empty semantic inventory. Every Native region must prove the same for all
+lexical scopes. Initial and live inventory visits reject unknown or mutable
+participants before any callback. A region-local node ID cannot identify
+mutable state in the source graph. Direct execution retains its logical
+node codecs. The same empty-inventory check guards fixed append retries
+and independent CPU work overlapping Device submissions.
+
+The feedback owner publishes the complete replacement after execution,
+readback, output validation and caller acceptance. Aborting the decision
+or failing submission or completion keeps the previous version visible.
+This gives explicit feedback the ordinary tensor transfer plan. It does
+not grant access to a private Device port or alias a committed buffer.
+
 ### Caller-owned Host state
 
 Whole and mixed plans take the same `RegionInputs` alongside external state.

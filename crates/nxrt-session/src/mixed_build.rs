@@ -406,11 +406,9 @@ fn certified_device_settings<'a>(
         return Ok(None);
     };
     let cpu = plugin.host_context();
-    // Shared-weight registration and verified function catalogs still need
-    // the original whole-program boundary. A governed factory otherwise has
-    // the scratch budget and independent Compile guarantee for Device cuts.
-    let preserve_whole_program =
-        selected.shared_weights.is_some() || nxrt_executor::contains_model_function_calls(graph);
+    // Splitting cannot change the verified function catalog. Shared weights
+    // follow the session guard through both Device cuts and Host preparation.
+    let preserve_whole_program = nxrt_executor::contains_model_function_calls(graph);
     let single_device = |slot| {
         if matches!(memory, DevicePlacement::Governed(_)) && !preserve_whole_program {
             DeviceCoverPolicy::DeviceOnly(slot)
@@ -489,6 +487,7 @@ pub(super) fn build_whole_candidate(
     let mode = environment.placement_mode;
     let selected = environment.selected;
     let build = DeviceBuild {
+        shared_weights: selected.shared_weights,
         limits: &selected.load_limits,
         model_path: selected.model_path.as_deref(),
         preparation: mode.preparation,

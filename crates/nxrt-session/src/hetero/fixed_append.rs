@@ -46,6 +46,7 @@ impl<'a> SessionExecutionLane<'a> {
         writers: &[[(&str, &str); 2]],
         maximum_rows: usize,
     ) -> Result<FixedAppendLane<'a>> {
+        self.plan.require_stateless_regions().map_err(rejected)?;
         let Some((execution, native)) = self.plan.routed_mut() else {
             return Err(rejected("this session has no Device region plan"));
         };
@@ -53,14 +54,6 @@ impl<'a> SessionExecutionLane<'a> {
             return Err(rejected(
                 "supply at least one writer and a positive maximum_rows",
             ));
-        }
-        if let Some(index) = native
-            .iter_mut()
-            .position(|child| !has_stateless_inventory(child))
-        {
-            return Err(rejected(format!(
-                "Native executor {index} cannot certify stateless execution for retry"
-            )));
         }
         let mut requested = HashMap::new();
         let ports = execution.boundary_ports();
