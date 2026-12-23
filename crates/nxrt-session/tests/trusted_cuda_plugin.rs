@@ -1929,54 +1929,66 @@ fn trusted_cuda_plugin_executes_without_cpu_fallback() -> Result<(), Box<dyn std
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+fn mixed_cuda_batch_graph(shared_input: bool) -> Graph {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let second_input = if shared_input {
+        x
+    } else {
+        graph.create_named_value("other", DataType::Float32, static_shape([2]))
+    };
+    let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
+    let sigmoid = graph.create_named_value("sigmoid", DataType::Float32, static_shape([2]));
+    let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
+    let tanh = graph.create_named_value("tanh", DataType::Float32, static_shape([2]));
+    let root = graph.create_named_value("root", DataType::Float64, static_shape([2]));
+    graph.add_input(x);
+    if !shared_input {
+        graph.add_input(second_input);
+    }
+    graph.add_input(wide);
+    graph.set_outputs(vec![sigmoid, relu, tanh, root]);
+    for (op, input, output) in [
+        ("Sigmoid", x, sigmoid),
+        ("Relu", second_input, relu),
+        ("Tanh", x, tanh),
+        ("Sqrt", wide, root),
+    ] {
+        graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+    }
+    graph
+}
+
+#[cfg(feature = "cuda")]
+fn assert_mixed_cuda_batch_outputs(
+    outputs: &[Tensor],
+    x: [f32; 2],
+    relu: [f32; 2],
+    sqrt: [f64; 2],
+) {
+    assert_eq!(outputs.len(), 4);
+    assert!(outputs.iter().all(|tensor| tensor.shape == [2]));
+    let sigmoid = x.map(|x| 1. / (1. + (-x).exp()));
+    for (actual, expected) in outputs[0].to_vec_f32().into_iter().zip(sigmoid) {
+        assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+    }
+    assert_eq!(outputs[1].to_vec_f32(), relu.map(|x| x.max(0.)));
+    for (actual, expected) in outputs[2].to_vec_f32().into_iter().zip(x.map(f32::tanh)) {
+        assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+    }
+    assert_eq!(outputs[3].as_bytes(), sqrt.map(f64::to_ne_bytes).concat());
+}
+
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
 #[cfg(feature = "cuda")]
 fn built_in_cuda_batches_only_liveness_safe_device_sequences()
 -> Result<(), Box<dyn std::error::Error>> {
-    let assert_outputs = |outputs: &[Tensor], x: [f32; 2], relu: [f32; 2], sqrt: [f64; 2]| {
-        assert_eq!(outputs.len(), 4);
-        assert!(outputs.iter().all(|tensor| tensor.shape == [2]));
-        let sigmoid = x.map(|x| 1. / (1. + (-x).exp()));
-        for (actual, expected) in outputs[0].to_vec_f32().into_iter().zip(sigmoid) {
-            assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
-        }
-        assert_eq!(outputs[1].to_vec_f32(), relu.map(|x| x.max(0.)));
-        for (actual, expected) in outputs[2].to_vec_f32().into_iter().zip(x.map(f32::tanh)) {
-            assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
-        }
-        assert_eq!(outputs[3].as_bytes(), sqrt.map(f64::to_ne_bytes).concat());
-    };
     for shared_input in [true, false] {
-        let mut graph = Graph::new();
-        graph.set_opset_import("", 29);
-        let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
-        let second_input = if shared_input {
-            x
-        } else {
-            graph.create_named_value("other", DataType::Float32, static_shape([2]))
-        };
-        let wide = graph.create_named_value("wide", DataType::Float64, static_shape([2]));
-        let sigmoid = graph.create_named_value("sigmoid", DataType::Float32, static_shape([2]));
-        let relu = graph.create_named_value("relu", DataType::Float32, static_shape([2]));
-        let tanh = graph.create_named_value("tanh", DataType::Float32, static_shape([2]));
-        let root = graph.create_named_value("root", DataType::Float64, static_shape([2]));
-        graph.add_input(x);
-        if !shared_input {
-            graph.add_input(second_input);
-        }
-        graph.add_input(wide);
-        graph.set_outputs(vec![sigmoid, relu, tanh, root]);
-        for (op, input, output) in [
-            ("Sigmoid", x, sigmoid),
-            ("Relu", second_input, relu),
-            ("Tanh", x, tanh),
-            ("Sqrt", wide, root),
-        ] {
-            graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
-        }
         let mut session = InferenceSession::builder()
-            .model_graph(graph, Default::default())
+            .model_graph(mixed_cuda_batch_graph(shared_input), Default::default())
             .device(explicit_cuda_preference())
             .build()?;
         let report = session
@@ -2009,7 +2021,7 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
             } else {
                 session.run(&inputs)?
             };
-            assert_outputs(
+            assert_mixed_cuda_batch_outputs(
                 &outputs,
                 [-1., 1.],
                 if shared_input { [-1., 1.] } else { [2., -3.] },
@@ -2091,7 +2103,12 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
             } else {
                 lane.run(&feeds)?
             };
-            assert_outputs(&outputs, x, if shared_input { x } else { other }, roots);
+            assert_mixed_cuda_batch_outputs(
+                &outputs,
+                x,
+                if shared_input { x } else { other },
+                roots,
+            );
             assert_eq!(
                 lane.captured_device_sequence_count(),
                 usize::from(shared_input && run != 0),
@@ -2112,6 +2129,136 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
             observed = events.len();
         }
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+#[cfg(feature = "cuda")]
+fn built_in_cuda_verify_retirement_keeps_primary_replaying()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut session = InferenceSession::builder()
+        .model_graph(mixed_cuda_batch_graph(true), Default::default())
+        .device(explicit_cuda_preference())
+        .build()?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("mixed CUDA and CPU cover");
+    let first = plan
+        .partitions
+        .iter()
+        .position(|part| part.device.device_type == DeviceType::Cuda)
+        .expect("recordable CUDA regions");
+    assert_eq!(plan.partitions.len(), 4);
+    assert!(
+        plan.partitions
+            .get(first..first + 3)
+            .is_some_and(|parts| parts
+                .iter()
+                .all(|part| part.device.device_type == DeviceType::Cuda)),
+        "default capture needs three adjacent CUDA regions before the Host work"
+    );
+
+    let (mut primary, mut verify) = session.execution_lanes_with_verify()?;
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let run = |lane: &mut nxrt_session::SessionExecutionLane<'_>,
+               x: [f32; 2],
+               roots: [f64; 2],
+               expected: &str|
+     -> Result<Vec<Tensor>, Box<dyn std::error::Error>> {
+        let before = events.events().len();
+        let span = trace.span("test.mixed_cuda_sibling_capture", "test");
+        let input = Tensor::from_f32(&[2], &x)?;
+        let wide = Tensor::from_raw(
+            DataType::Float64,
+            vec![2],
+            &roots.map(|x| (x * x).to_ne_bytes()).concat(),
+        )?;
+        let outputs = lane.run(&[("x", &input), ("wide", &wide)])?;
+        drop(span);
+        assert_mixed_cuda_batch_outputs(&outputs, x, x, roots);
+        let dispatches: Vec<_> = events
+            .events()
+            .into_iter()
+            .skip(before)
+            .filter(|event| {
+                matches!(
+                    event.name.as_str(),
+                    "session.device_sequence"
+                        | "session.fixed_device_sequence_run"
+                        | "session.fixed_device_sequence_prepare"
+                        | "session.device_sequence_replay"
+                )
+            })
+            .collect();
+        let [dispatch] = dispatches.as_slice() else {
+            panic!(
+                "expected exactly one Device dispatch, got {}",
+                dispatches.len()
+            );
+        };
+        assert_eq!(dispatch.name, expected);
+        let args = dispatch.args.as_ref().unwrap();
+        assert_eq!(args["calls"].as_u64(), Some(3));
+        if expected == "session.fixed_device_sequence_prepare" {
+            assert_eq!(args["captured"].as_bool(), Some(true));
+        }
+        Ok(outputs)
+    };
+
+    for (index, phase) in [
+        "session.fixed_device_sequence_run",
+        "session.fixed_device_sequence_prepare",
+        "session.device_sequence_replay",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let value = index as f32 + 1.;
+        run(&mut primary, [-value, value], [2., 3.], phase)?;
+        run(&mut verify, [value + 1., -value - 1.], [4., 5.], phase)?;
+        assert_eq!(
+            primary.captured_device_sequence_count(),
+            usize::from(index != 0)
+        );
+        assert_eq!(
+            verify.captured_device_sequence_count(),
+            usize::from(index != 0)
+        );
+    }
+
+    let retained = run(
+        &mut verify,
+        [5., -4.],
+        [6., 7.],
+        "session.device_sequence_replay",
+    )?;
+    assert!(verify.retire_fixed_sequence_capture(first)?);
+    assert_eq!(verify.captured_device_sequence_count(), 0);
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    run(
+        &mut primary,
+        [-5., 3.],
+        [8., 9.],
+        "session.device_sequence_replay",
+    )?;
+    run(
+        &mut verify,
+        [-6., 2.],
+        [3., 4.],
+        "session.fixed_device_sequence_run",
+    )?;
+    assert_eq!(verify.captured_device_sequence_count(), 0);
+    drop(verify);
+    run(
+        &mut primary,
+        [1., -5.],
+        [1., 2.],
+        "session.device_sequence_replay",
+    )?;
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    assert_mixed_cuda_batch_outputs(&retained, [5., -4.], [5., -4.], [6., 7.]);
     Ok(())
 }
 

@@ -742,6 +742,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   The `built_in_cuda_batches_only_liveness_safe_device_sequences` fixture
   checks default recording and replay on real CUDA, and verifies that a plan
   split into multiple Device batches stays eager.
+  `built_in_cuda_verify_retirement_keeps_primary_replaying` checks that
+  sibling lanes record independently on the same mixed program. Retiring
+  and dropping the verify lane leaves the primary replaying, and outputs
+  already returned to the caller remain valid.
 - `enable_fixed_sequence_reuse` cancels a pending default recording and
   keeps fixed eager execution, including eligible cuts that cross an earlier
   eager release. It does not retire already captured graphs.
