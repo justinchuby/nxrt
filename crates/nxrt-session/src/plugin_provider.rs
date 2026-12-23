@@ -2869,6 +2869,76 @@ pub(crate) mod domain_tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
+    fn staged_claims_keep_independent_ports_without_resident_rights() {
+        let (_cleanup, library) = device_fixture("staged-pair");
+        let cpu = crate::session_build::auto_detect_cpu_ep().unwrap();
+        // SAFETY: The local fixture negates the declared FP32 vectors and
+        // completes the pending element at Flush before dropping its address.
+        let spec = unsafe {
+            NativePluginSpec::staged_device(
+                library,
+                Some("staged-pair".into()),
+                "fixture",
+                DeviceType::Custom(42),
+                Default::default(),
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            )
+        }
+        .unwrap();
+        let staged = Arc::new(PluginExecutionProvider::new(spec, cpu.clone()).unwrap());
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let mut outputs = Vec::new();
+        for (name, width) in [("x", 1), ("y", 3)] {
+            let x = graph.create_named_value(name, DataType::Float32, static_shape([width]));
+            let y = graph.create_named_value(
+                format!("out_{name}"),
+                DataType::Float32,
+                static_shape([width]),
+            );
+            graph.add_input(x);
+            graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+            outputs.push(y);
+        }
+        outputs.reverse();
+        graph.set_outputs(outputs);
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(staged.clone()).then(cpu.clone()),
+            )
+            .cpu_fallback_provider(cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        assert_eq!(session.graph().nodes().len(), 2);
+        for node in session.graph().nodes().values() {
+            let kernel = artifact_kernel(node, &staged.identity).unwrap();
+            assert!(kernel.supports_device_stream());
+            for error in [
+                kernel.require_external_device_invocation().unwrap_err(),
+                kernel
+                    .prepare_device_invocation(&[PluginOutputDisposition::Resident])
+                    .err()
+                    .unwrap(),
+            ] {
+                assert!(
+                    error.to_string().contains("staged Device partitions"),
+                    "{error}"
+                );
+            }
+        }
+        for value in [7., -2.] {
+            let x = crate::Tensor::from_f32(&[1], &[value]).unwrap();
+            let y = crate::Tensor::from_f32(&[3], &[1., value, -5.]).unwrap();
+            let out = session.run(&[("y", &y), ("x", &x)]).unwrap();
+            assert_eq!(out[0].to_vec_f32(), [-1., -value, 5.]);
+            assert_eq!(out[1].to_vec_f32(), [-value]);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
     fn trusted_device_entry_point_compiles_only_complete_closed_regions() {
         let (_cleanup, library) = device_fixture("profile");
         let cpu = Arc::new(

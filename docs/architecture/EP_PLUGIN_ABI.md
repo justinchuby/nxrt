@@ -203,6 +203,18 @@ profile: unsupported graphs fail to load instead of running on the CPU.
 boundaries explicitly; compatible resident plugin invocations can feed a
 device result directly into a later invocation.
 
+Native resolves storage access when it loads the registered allocator.
+A runtime may permit staging only or also permit resident bindings.
+Stream support governs completion independently. A stream-aware staged
+plugin still cannot expose resident tensors, accept external Device
+producers or enter retained replay.
+
+Each compiled claim carries its own input bindings, compute context and
+output allocation strategy. Host outputs are caller-sized or kernel-sized.
+Device ports carry static extents or a template resolved for each invocation.
+Neither a concrete shape nor a resolved symbolic extent grants access to
+Device storage. Ordered submission and capture require their own checks.
+
 For a complete strict Device claim, the Native host verifies that the node
 membership and full source boundary match exactly, with no duplicates. The
 Compile projection and invocation then use the model's declared port order,
