@@ -1,5 +1,6 @@
 //! Format-independent graph artifacts. Execution and actual source
 //! admission stay with the canonical runtime loader and caller.
+mod kv;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{MobiusError, ModelGraphInfo, Result, assembly::check_tensor, builder::Value};
@@ -384,6 +385,10 @@ impl ComponentArtifact {
                     )));
                 }
             }
+        }
+        if graph.opset_import(nxrt_ir::state::DOMAIN).is_some() {
+            let plan = nxrt_ir::state::inspect_kv(graph).map_err(invalid)?;
+            kv::check(graph, state_groups, &plan)?;
         }
         Ok(())
     }

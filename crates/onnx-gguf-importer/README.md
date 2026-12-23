@@ -259,8 +259,7 @@ state words are block low/high, stream low/high, and key low/high. A stream
 must not be reused after its 64-bit block counter wraps.
 
 Portable output uses only standard ONNX operators; the local declaration does
-not introduce an experimental wire format. Experimental `pkg.nxrt.state`
-export is rejected until the shared profile is admitted. Seed-only random
+not introduce an experimental wire format. The separate [opt-in Mobius KV profile](../../docs/architecture/STATE_OPERATORS.md) does not change GGUF export. Seed-only random
 nodes are not a substitute for caller-owned state. Runtime publication,
 further state families, and cross-component assembly are separate work.
 
