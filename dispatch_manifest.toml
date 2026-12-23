@@ -4,7 +4,7 @@
 # this tier, proved by this TEST_HITS counter."
 #
 # The CI lint (scripts/check_dispatch_manifest.py) verifies:
-#   1. The counter exists as a `static ...: Atomic{Usize,U64}` in the declared file.
+#   1. The counter exists as a static atomic or thread-local usize counter in the declared file.
 #   2. The counter has a paired test (delegated to check_dispatch_reachability.py).
 #
 # A missing row means "no claimed optimization" — the op may run on scalar

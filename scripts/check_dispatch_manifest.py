@@ -9,8 +9,8 @@ platform, a given op dispatches to at least a specified tier, and that a named
 ``_TEST_HITS`` counter proves it.  This lint verifies:
 
   1. The ``file`` path exists.
-  2. The ``counter`` is declared as a ``static ...: AtomicUsize`` in that file.
-  3. (Informational) The counter is incremented somewhere (``fetch_add``).
+  2. The ``counter`` is a static atomic or thread-local usize counter in that file.
+  3. (Informational) The counter is incremented at a dispatch site.
 
 If any claim is unsatisfied, the lint fails with a message naming the op,
 platform, expected tier, counter, and what is missing.
@@ -83,6 +83,8 @@ import re
 import sys
 from pathlib import Path
 
+from check_dispatch_reachability import COUNTER_TYPE
+
 try:
     import tomllib  # Python 3.11+
 except ModuleNotFoundError:
@@ -95,15 +97,6 @@ except ModuleNotFoundError:
 
 REPO = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO / "dispatch_manifest.toml"
-
-# Matches: static COUNTER_NAME: ... AtomicUsize ...
-COUNTER_DECL_RE = re.compile(
-    r"static\s+{name}\s*:\s*"
-    r"(?:std::sync::atomic::)?AtomicUsize",
-)
-
-# Matches: COUNTER_NAME.fetch_add(
-COUNTER_FETCH_RE = re.compile(r"{name}\.fetch_add\s*\(")
 
 VALID_TIERS = {"tier1", "tier2", "tier3"}
 
@@ -173,13 +166,13 @@ def check_counter_in_file(
     if not file_path.exists():
         return False, False, f"file does not exist: {file_path.relative_to(REPO)}"
 
-    text = file_path.read_text()
+    text = re.sub(r"//[^\n]*", "", file_path.read_text())
 
     decl_re = re.compile(
         rf"(?:pub(?:\([^)]*\))?\s+)?static\s+{re.escape(counter)}\s*:\s*"
-        rf"(?:std::sync::atomic::)?Atomic(?:Usize|U64)"
+        rf"(?P<ty>{COUNTER_TYPE})"
     )
-    declared = bool(decl_re.search(text))
+    declaration = decl_re.search(text)
 
     # `\s*` around the dot is load-bearing, not defensive. rustfmt wraps a long
     # increment as
@@ -191,18 +184,24 @@ def check_counter_in_file(
     # A lint that cries wolf over formatting teaches people to ignore it, which
     # costs more than the check is worth. See self_test().
     fetch_re = re.compile(rf"\b{re.escape(counter)}\s*\.\s*fetch_add\s*\(")
-    incremented = bool(fetch_re.search(text))
-
-    if not declared:
+    if declaration is None:
         return False, False, (
-            f"counter `{counter}` not found as `static {counter}: Atomic{{Usize,U64}}` "
+            f"counter `{counter}` not found as a static atomic or thread-local usize counter "
             f"in {file_path.relative_to(REPO)}"
         )
 
-    if not incremented:
+    if "Cell" in declaration["ty"]:
+        # A reset or a copy from a different thread-local proves no dispatch.
+        name = re.escape(counter)
+        increment = re.compile(
+            rf"\b{name}\s*\.\s*set\s*\(\s*{name}\s*\.\s*get\s*\(\s*\)\s*\+\s*1\s*,?\s*\)"
+        )
+    else:
+        increment = fetch_re
+    if not increment.search(text):
         return True, False, (
             f"counter `{counter}` is declared but never incremented "
-            f"(no .fetch_add()) in {file_path.relative_to(REPO)}"
+            f"in {file_path.relative_to(REPO)}"
         )
 
     return True, True, ""
@@ -366,8 +365,8 @@ def main() -> int:
 
     unclaimed: list[str] = []
     all_counter_re = re.compile(
-        r"^(?:pub(?:\([^)]*\))?\s+)?static\s+(\w+TEST_HITS)\s*:\s*"
-        r"(?:std::sync::atomic::)?Atomic(?:Usize|U64)",
+        r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?static\s+(\w+TEST_HITS)\s*:\s*"
+        + COUNTER_TYPE,
         re.MULTILINE,
     )
 
@@ -430,7 +429,17 @@ def self_test() -> int:
     """
     import tempfile
 
+    local = (
+        "thread_local! {\n"
+        "    static C_TEST_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };\n"
+        "}\n"
+    )
     cases = [
+        ("thread-local", local + "C_TEST_HITS.set(C_TEST_HITS.get() + 1);", True, True),
+        ("wrapped thread-local", local + "C_TEST_HITS\n    .set(\n C_TEST_HITS.get() + 1,\n);", True, True),
+        ("comment only", local + "// C_TEST_HITS.set(C_TEST_HITS.get() + 1);", True, False),
+        ("reset only", local + "C_TEST_HITS.set(0);", True, False),
+        ("different source", local + "C_TEST_HITS.set(OTHER.get() + 1);", True, False),
         # (label, source, expect_declared, expect_incremented)
         (
             "single-line increment",
