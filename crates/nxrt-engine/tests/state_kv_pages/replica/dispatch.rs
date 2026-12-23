@@ -43,13 +43,16 @@ fn exercise_dispatch(
     let host = HostTensorAllocator::standalone();
     let builder = InferenceSession::builder();
     let mut reader = if bound {
-        let cpu = || InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu);
+        let placement = || match &plugin {
+            Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+            None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        };
         let err = store
-            .compile_bound_rows(LAYOUT, region(encoding)?, cpu(), 2159, true)
+            .compile_bound_rows(LAYOUT, region(encoding)?, placement(), 2159, true)
             .err()
             .unwrap();
         assert!(format!("{err:#}").contains("2160 binding bytes"), "{err:#}");
-        store.compile_bound_rows(LAYOUT, region(encoding)?, cpu(), 2160, true)?
+        store.compile_bound_rows(LAYOUT, region(encoding)?, placement(), 2160, true)?
     } else {
         let (replica, builder) = match &plugin {
             Some(ep) => {
@@ -134,8 +137,8 @@ fn exercise_dispatch(
     let (mut steps, writes) = reader.stage(vec![(reserve(&a), a_feed), (cancel, b_feed)])?;
     assert_eq!(writes.pages, 3);
     assert_eq!(writes.kv_bytes, 18 * 40);
+    assert_eq!(writes.cleared_bytes, if bound { 1200 } else { 0 });
     if bound {
-        assert_eq!(writes.cleared_bytes, 1200);
         assert_eq!(writes.index_bytes, 16);
     }
     assert_eq!([a.version()?, b.version()?], before);
@@ -166,8 +169,8 @@ fn exercise_dispatch(
     let want = [check(&b, b_feed)?, check(&a, next)?];
     let (staged, changes) = reader.stage(vec![(reserve(&b), b_feed), (reserve(&a), next)])?;
     assert_eq!(changes.kv_bytes, 3 * 40);
+    assert_eq!(changes.cleared_bytes, 0);
     if bound {
-        assert_eq!(changes.cleared_bytes, 0);
         let stats = reader
             .binding_transfers()
             .collect::<std::collections::HashMap<_, _>>();
@@ -235,6 +238,16 @@ fn metal_runs_all_readers_before_publication() -> anyhow::Result<()> {
     let ep = metal()?;
     for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
         exercise_dispatch(encoding, Some(ep.clone()), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
+fn metal_reads_changed_pages_through_persistent_host_bindings() -> anyhow::Result<()> {
+    let ep = metal()?;
+    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
+        exercise_dispatch(encoding, Some(ep.clone()), true)?;
     }
     Ok(())
 }

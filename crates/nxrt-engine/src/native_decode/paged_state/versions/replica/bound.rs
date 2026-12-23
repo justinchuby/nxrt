@@ -2,7 +2,7 @@
 //! read cache. The page store alone owns the committed versions.
 use super::dispatch::ReaderPorts;
 use super::{
-    PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_plan, pack,
+    PagedKvStore, Placement, ReplicaInput, ReplicaLayout, ReplicaWrites, Source, index_plan,
     unchanged,
 };
 use anyhow::{Context, Result, ensure};
@@ -126,20 +126,11 @@ impl BoundPools {
             for (i, port) in self.ports[3..5].iter_mut().enumerate() {
                 let stride = port.allocation_bytes() / layout.blocks;
                 let scratch = &mut self.page.unique_host_bytes_mut()?[..stride];
-                let copied = pack(scratch, cache, source, i, cache.page_table.layer_configs[0])?;
-                let prior = match previous {
-                    None => stride,
-                    Some(None) => 0,
-                    Some(Some(s)) => s.rows * (stride / cache.page_table.page_size),
-                };
-                let upload = copied.max(prior);
-                scratch[copied..upload].fill(0);
+                let upload = writes.refresh(scratch, cache, previous, source, i)?;
                 if upload > 0 {
                     port.write_bytes(slot*stride,&scratch[..upload])
                         .with_context(||format!("upload paged KV component {i} at slot {slot}, retry the entire batch"))?;
                 }
-                writes.kv_bytes += copied;
-                writes.cleared_bytes += upload - copied;
             }
             writes.pages += usize::from(source.is_some());
         }

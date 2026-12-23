@@ -9,7 +9,7 @@ use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
 use anyhow::{Context, Result, ensure};
 use nxrt_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSharedTensorAllocator};
 use nxrt_ir::DataType;
-use nxrt_kv::{LayerTensorConfig, PageId, PagedIndexPlan, PagedKvCache, PagedRequest};
+use nxrt_kv::{PageId, PagedIndexPlan, PagedKvCache, PagedRequest};
 use nxrt_session::{HostTensorAllocator, Tensor, state::StateConflict};
 use std::{
     collections::HashMap,
@@ -204,6 +204,7 @@ impl PagedKvStore {
             layout,
             layers: buffers,
             indices,
+            // Both tensor allocators zero the entire pool before the first bind.
             resident: Some(vec![None; blocks]),
             payload_bytes,
         })
@@ -227,19 +228,16 @@ impl PagedReplica {
         let old = self.resident.take();
         let mut writes = ReplicaWrites::default();
         for (slot, &source) in placement.slots.iter().enumerate() {
-            if unchanged(old.as_ref().map(|slots| slots[slot]), source) {
+            let previous = old.as_ref().map(|slots| slots[slot]);
+            if unchanged(previous, source) {
                 continue;
             }
             for (i, pair) in self.layers.iter_mut().enumerate() {
-                let geom = cache.page_table.layer_configs[i];
                 for (kv, tensor) in pair.iter_mut().enumerate() {
                     let bytes = tensor.unique_host_bytes_mut()?;
                     let stride = bytes.len() / layout.blocks;
                     let block = &mut bytes[slot * stride..(slot + 1) * stride];
-                    let copied = pack(block, cache, source, i * 2 + kv, geom)?;
-                    block[copied..].fill(0);
-                    writes.kv_bytes += copied;
-                    writes.cleared_bytes += stride - copied;
+                    writes.refresh(block, cache, previous, source, i * 2 + kv)?;
                 }
             }
             writes.pages += usize::from(source.is_some());
@@ -329,14 +327,40 @@ fn update(target: &mut Tensor, data: impl ExactSizeIterator<Item = i32>) -> Resu
     Ok(written)
 }
 
+impl ReplicaWrites {
+    // Every successful bind leaves the part after the live rows zeroed.
+    // A missing map (fresh binding or failed refresh) proves nothing.
+    // Return exactly the span that a separate binding must upload.
+    fn refresh(
+        &mut self,
+        block: &mut [u8],
+        cache: &PagedKvCache,
+        previous: Option<Option<Source>>,
+        source: Option<Source>,
+        component: usize,
+    ) -> Result<usize> {
+        let prior = match previous {
+            None => block.len(),
+            Some(None) => 0,
+            Some(Some(s)) => s.rows * (block.len() / cache.page_table.page_size),
+        };
+        let copied = pack(block, cache, source, component)?;
+        let end = copied.max(prior);
+        block[copied..end].fill(0);
+        self.kv_bytes += copied;
+        self.cleared_bytes += end - copied;
+        Ok(end)
+    }
+}
+
 fn pack(
     block: &mut [u8],
     cache: &PagedKvCache,
     source: Option<Source>,
     component: usize,
-    geom: LayerTensorConfig,
 ) -> Result<usize> {
     let Some(source) = source else { return Ok(0) };
+    let geom = cache.page_table.layer_configs[component / 2];
     let page = &cache.page_table.pages[&source.page];
     let mut offset = 0;
     for row in 0..source.rows {

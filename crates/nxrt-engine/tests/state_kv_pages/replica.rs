@@ -207,7 +207,13 @@ fn exercise(
     assert_eq!(indices(first.cumulative_sequence_length), [0, 1, 2]);
     assert_eq!(first.writes.pages, 3);
     assert_eq!(first.writes.kv_bytes, 18 * 4 * 4);
-    assert_eq!(first.writes.cleared_bytes, 30 * 4 * 4);
+    // Both Host and shared allocations supplied zero padding before binding.
+    assert_eq!(first.writes.cleared_bytes, 0);
+    for tensor in &first.layers[0] {
+        for tail in tensor.as_bytes().chunks_exact(16 * 8).skip(1) {
+            assert!(tail[8..].iter().all(|&byte| byte == 0));
+        }
+    }
     let addr = first.layers[0][1].as_bytes().as_ptr();
     let table_addr = first.block_table.as_bytes().as_ptr();
     check_graph(session, &first, [&[17.], &[100.]])?;
@@ -229,12 +235,14 @@ fn exercise(
     let next = append(cpu, &head, 18.)?;
     let new = replica.bind(&[next.get().replica_input(NonZeroUsize::MIN), b])?;
     assert_eq!(new.writes.pages, 1);
+    assert_eq!(new.writes.cleared_bytes, 0);
     assert_eq!(new.writes.kv_bytes, 2 * 4 * 4);
     assert_eq!(indices(new.past_seqlens), [17, 16]);
     assert_eq!(indices(new.slot_mapping), [17, 32]);
     check_graph(session, &new, [&[17., 18.], &[100.]])?;
     let restored = replica.bind(&[a, b])?;
     assert_eq!(restored.writes.pages, 1);
+    assert_eq!(restored.writes.cleared_bytes, 16);
     check_graph(session, &restored, [&[17.], &[100.]])?;
     Ok(())
 }
@@ -345,10 +353,18 @@ fn recycled_ids_and_shorter_forks_cannot_expose_previous_data() -> anyhow::Resul
     let cut = full.get().fork_at(7)?.pin()?;
     let full_input = full.get().replica_input(NonZeroUsize::MIN);
     let short_input = cut.get().replica_input(NonZeroUsize::MIN);
-    assert_eq!(replica.bind(&[full_input])?.writes.pages, 2);
+    let long = replica.bind(&[full_input])?;
+    assert_eq!(long.writes.pages, 2);
+    let full_slot = indices(long.block_table)[0];
     let short = replica.bind(&[short_input])?;
     assert_eq!(short.writes.kv_bytes, 7 * 16);
-    assert_eq!(short.writes.cleared_bytes, (32 - 7) * 16);
+    // Only formerly live rows outside the replacement need clearing.
+    let overwritten = if indices(short.block_table)[0] == full_slot {
+        7
+    } else {
+        3
+    };
+    assert_eq!(short.writes.cleared_bytes, (19 - overwritten) * 16);
     // Physical slots are intentionally independent of logical page order.
     let start = indices(short.block_table)[0] as usize * 32;
     for tensor in &short.layers[0] {

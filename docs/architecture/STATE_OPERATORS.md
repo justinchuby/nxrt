@@ -1089,7 +1089,9 @@ replica-local indices. Never write to the slots or interpret table padding
 as a live block. The source page size must be a power of two of at least 16.
 
 The store checks identity, allocation generation and visible row count
-before skipping a copy. It clears vacated slots and unused tails. Updating
+before skipping a copy. Host and shared tensors start fully zeroed. When
+a slot changes, write its live rows and clear only previously live rows
+past the new end. A lost residency map requires a full refresh. Updating
 the replica never publishes model state. The view borrows the replica
 exclusively until its last use. The source may retire after binding because
 the projection owns its backing. No raw buffer may escape for asynchronous
@@ -1190,7 +1192,10 @@ the current context. A failed execution or download discards every private
 fork and requires rebuilding the reader. The caller retains the original
 committed versions. Inspect `binding_transfers()`, `capture_decline()` and
 `captured_segments()` separately. A provider may still gather dense KV
-internally. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
+internally. Stable Host addresses can still require packing on every
+read. When the provider accepts a shared pool directly, consider
+`shared_replica` with `compile_rows` and compare the provider's transfer
+counters. See the [binding checks](../validation/state-kv/README.md#persistent-reader-bindings).
 
 ### Independent paged chunks
 
