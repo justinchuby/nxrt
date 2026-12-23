@@ -375,6 +375,8 @@ for masked-language logits or features.
 `seq_relationship_logits`. `import_next_sentence_prediction_checkpoint`
 returns only the raw `[1, 2]` sentence logits from a pretraining checkpoint
 or the corresponding `ForNextSentencePrediction` class.
+`import_albert_pretraining_checkpoint` supports `AlbertForPreTraining` and
+returns `prediction_logits` followed by the raw `[1, 2]` `sop_logits`.
 
 `import_sequence_classification_checkpoint` selects raw `[1, num_labels]`
 `logits` for the supported `ForSequenceClassification` architectures. It
@@ -383,7 +385,7 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, MegatronBERT, DistilBERT, ELECTRA, RemBERT,
+checkpoints for ALBERT, BERT, MegatronBERT, DistilBERT, ELECTRA, RemBERT, MPNet,
 RoBERTa (including PreLayerNorm), XLM-R, XLM-R XL, CamemBERT, and Data2VecText.
 It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
