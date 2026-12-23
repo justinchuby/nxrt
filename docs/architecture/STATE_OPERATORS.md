@@ -145,7 +145,10 @@ For hybrid models, give each transition its own declaration. For example,
 an audio block must advance convolution and recurrence at the same cut.
 Discarding only the new matrix would combine two different histories.
 The [conformance tests](../../crates/nxrt-mobius/src/state/tests/conformance.rs)
-exercise these choices on Native CPU. A successful export does not grant
+exercise these choices on Native CPU. The [streaming comparison](../validation/state-kv/README.md#streaming-convolution-across-sessions)
+follows two convolution histories through CPU and Metal sessions, cancellation,
+fork and reset, and measures the cost against ordinary tensor feedback.
+A successful export does not grant
 a provider permission to mutate or publish any of these results.
 
 ## How to opt in
