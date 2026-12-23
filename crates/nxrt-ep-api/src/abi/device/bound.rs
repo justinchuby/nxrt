@@ -175,7 +175,15 @@ pub struct FixedDeviceSequence {
     executable: Option<FixedGraphExecutable>,
     stream: PluginDeviceStream,
     calls: Option<Vec<BoundCall>>,
+    refill_workspace: Option<RefillWorkspace>,
     completed: bool,
+}
+
+// All refills on a sequence are synchronous and exclusive. One allocation
+// covers every port, including ordinary feeds shared by both feedback banks.
+struct RefillWorkspace {
+    staging: HostStaging,
+    transfer: Transfer,
 }
 
 // The executable must outlive all submitted work, even on a failed fence.
@@ -478,6 +486,7 @@ impl PluginDeviceStream {
                 allocator: self.allocator.clone(),
             },
             calls: Some(calls),
+            refill_workspace: None,
             completed: false,
         }
     }
@@ -962,13 +971,14 @@ impl FixedDeviceSequence {
                 "fixed Device sequence call {call} input {input} is still owned outside the sequence; drop the original resident tensor and finish or drop other prepared readers before refilling",
             )));
         }
-        let spec = bound_tensor_spec(value, buffer.len)?;
-        if bytes.is_empty() || bytes.len() != spec.len {
+        let dtype = DataType::from_onnx(value.tensor.dtype as _).ok_or_else(|| {
+            kernel_error("fixed Device refill requires a compiled numeric input dtype")
+        })?;
+        if bytes.is_empty() || bytes.len() != buffer.len {
             return Err(kernel_error(format!(
-                "fixed Device sequence call {call} input {input} ({:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
-                spec.dtype,
-                spec.shape,
-                spec.len,
+                "fixed Device sequence call {call} input {input} ({dtype:?} {:?}) requires {} nonempty native-endian bytes, got {}; supply the complete input",
+                value.tensor.dims.as_deref(),
+                buffer.len,
                 bytes.len(),
             )));
         }
@@ -977,20 +987,42 @@ impl FixedDeviceSequence {
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PreparingDispatch)?;
         let action = "fixed Device input refill";
-        let (source, transfer) = stage_resident_upload(runtime, &spec, bytes, action)?;
+        let workspace = match &mut self.refill_workspace {
+            Some(workspace) => workspace,
+            None => self.refill_workspace.insert(RefillWorkspace {
+                staging: HostStaging::new(&bound_tensor_spec(value, buffer.len)?)?,
+                transfer: Transfer::for_upload(runtime, action)?,
+            }),
+        };
+        workspace.staging.write_refill(bytes, dtype.byte_size())?;
+        // The workspace owns the initialized prefix through this synchronous
+        // copy and is quarantined with both views on an ambiguous failure.
+        let source = HostOrtValue {
+            tensor: value.tensor.clone(),
+            storage: HostOrtValueStorage::Borrowed {
+                ptr: workspace.staging.ptr().cast(),
+                len: bytes.len(),
+            },
+        };
         // Every reader belongs to the idle sequence. Only this temporary
         // destination grants write access while the reservation blocks dispatch.
-        let mut destination = spec.value(HostOrtValueStorage::BoundDeviceOutput(buffer.clone()))?;
+        let mut destination = HostOrtValue {
+            tensor: value.tensor.clone(),
+            storage: HostOrtValueStorage::BoundDeviceOutput(buffer.clone()),
+        };
         let index = bound.state.shared.index;
         self.completed = false;
-        if let Err(error) = transfer.copy(index, action, &source, &mut destination) {
+        if let Err(error) = workspace
+            .transfer
+            .copy(index, action, &source, &mut destination)
+        {
             return Err(reservation.quarantine(
                 (
                     self.executable.take(),
                     self.calls.take(),
                     source,
                     destination,
-                    transfer,
+                    self.refill_workspace.take(),
                 ),
                 error,
             ));
