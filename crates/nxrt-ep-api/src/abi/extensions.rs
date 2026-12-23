@@ -55,6 +55,9 @@ pub const CAP_CREATE_CONFIGURED_FACTORY_V1: u64 = 1 << 11;
 pub const CAP_DEVICE_RUNTIME_V1: u64 = 1 << 12;
 /// Classify model functions for an exact standard strict-symbolic factory configuration.
 pub const CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1: u64 = 1 << 13;
+/// The plugin's governed Device factory preserves independent ComputeInfo
+/// batches on one EP across later GetCapability, Compile and release calls.
+pub const CAP_INDEPENDENT_COMPUTE_INFOS_V1: u64 = 1 << 14;
 
 /// Mask of the initial 7 V1 capabilities present in the base prefix of
 /// [`NxrtEpExtensionsV1`] (up to `query_unload_readiness`).
@@ -81,7 +84,8 @@ pub const CAP_KNOWN_MASK: u64 = CAP_V1_BASE_MASK
     | CAP_DEVICE_GRAPH_V1
     | CAP_CREATE_CONFIGURED_FACTORY_V1
     | CAP_DEVICE_RUNTIME_V1
-    | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1;
+    | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1
+    | CAP_INDEPENDENT_COMPUTE_INFOS_V1;
 
 /// Return the largest complete V1 prefix byte size (`<= struct_size`) that ends
 /// cleanly on a whole callback-slot boundary (never splitting a function pointer).
@@ -101,6 +105,7 @@ pub const fn negotiated_v1_size(struct_size: u32) -> u32 {
         std::mem::offset_of!(NxrtEpExtensionsV1, query_device_runtime_api) as u32 + ptr_size,
         std::mem::offset_of!(NxrtEpExtensionsV1, retain_configured_model_function) as u32
             + ptr_size,
+        std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos) as u32 + ptr_size,
     ];
     let mut best = EP_EXTENSIONS_V1_BASE_SIZE;
     let mut i = 0;
@@ -153,6 +158,11 @@ pub const fn allowed_v1_capabilities_for_size(struct_size: u32) -> u64 {
             + ptr_size
     {
         mask |= CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1;
+    }
+    if struct_size
+        >= std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos) as u32 + ptr_size
+    {
+        mask |= CAP_INDEPENDENT_COMPUTE_INFOS_V1;
     }
     mask
 }
@@ -536,7 +546,20 @@ pub struct NxrtEpExtensionsV1 {
     /// An older plugin may overwrite this field with uninitialized padding.
     pub reserved_configured_model_function: MaybeUninit<u32>,
     pub retain_configured_model_function: Option<RetainConfiguredModelFunctionV1>,
+    /// Keep the callback outside the previous table's possible trailing padding.
+    pub reserved_independent_compute_infos: MaybeUninit<u32>,
+    /// Return 1 only when all governed Device registrations in this image
+    /// honor independent ComputeInfo batches, including rollback on failure.
+    pub independent_compute_infos: Option<extern "C" fn() -> u8>,
 }
+
+const _: () = {
+    let previous_end = std::mem::offset_of!(NxrtEpExtensionsV1, retain_configured_model_function)
+        + std::mem::size_of::<Option<RetainConfiguredModelFunctionV1>>();
+    let alignment = std::mem::align_of::<NxrtEpExtensionsV1>();
+    let previous_size = previous_end.next_multiple_of(alignment);
+    assert!(std::mem::offset_of!(NxrtEpExtensionsV1, independent_compute_infos) >= previous_size);
+};
 
 impl Default for NxrtEpExtensionsV1 {
     fn default() -> Self {
@@ -559,6 +582,8 @@ impl Default for NxrtEpExtensionsV1 {
             query_device_runtime_api: None,
             reserved_configured_model_function: MaybeUninit::new(0),
             retain_configured_model_function: None,
+            reserved_independent_compute_infos: MaybeUninit::new(0),
+            independent_compute_infos: None,
         }
     }
 }
@@ -581,6 +606,7 @@ pub struct ResolvedPluginExtensions {
     pub create_configured_factory: Option<CreateConfiguredFactoryV1>,
     pub query_device_runtime_api: Option<QueryDeviceRuntimeApiV1>,
     pub retain_configured_model_function: Option<RetainConfiguredModelFunctionV1>,
+    pub independent_compute_infos: Option<extern "C" fn() -> u8>,
 }
 
 /// Write a NUL-terminated UTF-8 diagnostic into a caller-supplied C buffer.
@@ -735,6 +761,13 @@ pub fn validate_extensions_table(
             "configured model-function classification requires a configured factory callback for the same options; advertise both capabilities or clear the classifier bit".into(),
         ));
     }
+    if caps & CAP_INDEPENDENT_COMPUTE_INFOS_V1 != 0
+        && caps & (CAP_GOVERNED_FACTORY_V1 | CAP_CREATE_CONFIGURED_FACTORY_V1) == 0
+    {
+        return Err(load_err(
+            "independent ComputeInfo batches require governed factory creation; advertise the governed or configured factory callback, or clear the independence bit".into(),
+        ));
+    }
     Ok(ResolvedPluginExtensions {
         capabilities: caps,
         configure: require_slot(path, caps, CAP_CONFIGURE_V1, "configure", table.configure)?,
@@ -828,6 +861,13 @@ pub fn validate_extensions_table(
             CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
             "retain_configured_model_function",
             table.retain_configured_model_function,
+        )?,
+        independent_compute_infos: require_slot(
+            path,
+            caps,
+            CAP_INDEPENDENT_COMPUTE_INFOS_V1,
+            "independent_compute_infos",
+            table.independent_compute_infos,
         )?,
     })
 }
@@ -1035,6 +1075,9 @@ mod tests {
     ) -> u8 {
         0
     }
+    extern "C" fn certified_independent() -> u8 {
+        1
+    }
 
     #[test]
     fn empty_table_is_valid_for_pure_ort_plugin() {
@@ -1063,6 +1106,7 @@ mod tests {
             create_configured_factory: Some(dummy_configured_factory),
             query_device_runtime_api: Some(dummy_device_runtime),
             retain_configured_model_function: Some(dummy_configured_retain),
+            independent_compute_infos: Some(certified_independent),
             ..NxrtEpExtensionsV1::default()
         };
         let resolved = validate_extensions_table(Path::new("full.so"), &table).unwrap();
@@ -1080,6 +1124,7 @@ mod tests {
         assert!(resolved.create_configured_factory.is_some());
         assert!(resolved.query_device_runtime_api.is_some());
         assert!(resolved.retain_configured_model_function.is_some());
+        assert_eq!(resolved.independent_compute_infos.unwrap()(), 1);
         let live = unsafe { resolved.query_unload_readiness(Path::new("full.so")) }.unwrap();
         assert_eq!(live, Some(3));
     }
@@ -1155,6 +1200,64 @@ mod tests {
         table.capabilities &= !CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1;
         let legacy = validate_extensions_table(path, &table).unwrap();
         assert!(legacy.retain_configured_model_function.is_none());
+    }
+
+    #[test]
+    fn independent_compute_infos_requires_governed_factory_and_complete_tail() {
+        #[repr(C)]
+        struct PreviousV1 {
+            struct_size: u32,
+            version: u32,
+            capabilities: u64,
+            slots: [usize; 13],
+            reserved_configured_model_function: u32,
+            retain_configured_model_function: usize,
+        }
+
+        let path = Path::new("governed.so");
+        let mut table = NxrtEpExtensionsV1 {
+            capabilities: CAP_INDEPENDENT_COMPUTE_INFOS_V1,
+            independent_compute_infos: Some(certified_independent),
+            ..NxrtEpExtensionsV1::default()
+        };
+        assert!(validate_extensions_table(path, &table).is_err());
+        table.capabilities |= CAP_CREATE_CONFIGURED_FACTORY_V1;
+        table.create_configured_factory = Some(dummy_configured_factory);
+        let mut old_host = PreviousV1 {
+            struct_size: std::mem::size_of::<PreviousV1>() as u32,
+            version: EP_EXTENSIONS_VERSION,
+            capabilities: 0,
+            slots: [0; 13],
+            reserved_configured_model_function: 0,
+            retain_configured_model_function: 0,
+        };
+        // SAFETY: the previous host exposes its exact writable table size.
+        let status = unsafe {
+            respond_extensions_v1(
+                std::ptr::addr_of_mut!(old_host).cast(),
+                std::ptr::null_mut(),
+                0,
+                table,
+            )
+        };
+        assert_eq!(status, 0);
+        assert_eq!(old_host.capabilities, CAP_CREATE_CONFIGURED_FACTORY_V1);
+
+        let mut truncated = NxrtEpExtensionsV1 {
+            struct_size: old_host.struct_size,
+            ..table
+        };
+        assert!(validate_extensions_table(path, &truncated).is_err());
+        truncated.capabilities &= !CAP_INDEPENDENT_COMPUTE_INFOS_V1;
+        assert!(
+            validate_extensions_table(path, &truncated)
+                .unwrap()
+                .independent_compute_infos
+                .is_none()
+        );
+        table.independent_compute_infos = None;
+        let error = validate_extensions_table(path, &table).err().unwrap();
+        assert!(error.to_string().contains("independent_compute_infos"));
     }
 
     #[test]

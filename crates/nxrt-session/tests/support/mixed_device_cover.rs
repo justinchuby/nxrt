@@ -74,6 +74,7 @@ pub unsafe fn check(
     let limits = nxrt_loader::OnnxLoadLimits::default();
     let weights = Arc::new(nxrt_loader::WeightStore::new());
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let certified = Arc::new(provider.with_mixed_device_placement(64 << 10)?);
     let host = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())?
             .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
@@ -204,8 +205,6 @@ pub unsafe fn check(
             session(provider.clone()).is_err(),
             "a strict registration alone must not permit Host fallback"
         );
-        // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
-        let certified = Arc::new(unsafe { provider.with_mixed_device_placement(64 << 10) }?);
         let ordinary = session(certified);
         if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
             assert!(ordinary.is_err(), "opt-out must keep strict placement");

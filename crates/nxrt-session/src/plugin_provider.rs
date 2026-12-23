@@ -752,13 +752,10 @@ impl PluginExecutionProvider {
 
     /// Permit automatic Host/Device region placement for this governed
     /// strict-static registration when the session enables heterogeneous
-    /// placement. A whole Device graph remains preferred. An incomplete
-    /// mixed cover does not authorize an ordinary CPU fallback.
-    ///
-    /// # Safety
-    /// The configured plugin must preserve all earlier compute infos across
-    /// subsequent GetCapability and Compile callbacks, including failure.
-    pub unsafe fn with_mixed_device_placement(
+    /// placement. This loads and pins the exact plugin image to check its
+    /// independent ComputeInfo guarantee. A whole Device graph remains preferred, and an incomplete
+    /// mixed cover does not authorize an all-CPU fallback.
+    pub fn with_mixed_device_placement(
         &self,
         scratch_bytes_per_region: usize,
     ) -> nxrt_ep_api::Result<Self> {
@@ -773,6 +770,13 @@ impl PluginExecutionProvider {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' needs a governed strict static Device registration for ordinary mixed placement; select that profile or keep the whole-provider path",
                 self.name(),
+            )));
+        }
+        if !self.library()?.supports_independent_compute_infos() {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' at '{}' does not certify independent Compile batches; install a compatible plugin or keep whole-provider placement",
+                self.name(),
+                self.spec().library().display(),
             )));
         }
         Ok(Self {
@@ -2441,6 +2445,38 @@ mod domain_tests {
         };
         let device = PluginExecutionProvider::new(trusted_spec(None), cpu.clone()).unwrap();
         assert!(device.requires_exclusive_graph_claim());
+        let ledger = nxrt_memory_governor::LeaseLedger::new_for_device(
+            nxrt_memory_api::DeviceKey::device(0),
+            1 << 20,
+            0,
+            0,
+        );
+        let memory = nxrt_ep_api::abi::GovernedDeviceMemory::new(
+            0,
+            Arc::new(nxrt_memory_governor::LedgerGovernor::new(ledger)),
+        )
+        .unwrap();
+        // SAFETY: this fixture is a trusted image. Checking admission does
+        // not invoke its factory or presume that it implements this profile.
+        let uncertified = unsafe {
+            StrictDevicePluginSpec::new(
+                library.clone(),
+                None,
+                "fixture",
+                DeviceType::Custom(42),
+                Default::default(),
+                PluginDeviceFactory::Governed(memory),
+                PluginDeviceGeometry::Static,
+            )
+        }
+        .unwrap();
+        let uncertified = PluginExecutionProvider::new(uncertified, cpu.clone()).unwrap();
+        let error = uncertified.with_mixed_device_placement(0).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("does not certify independent Compile batches")
+        );
         let error = cold_load(&device);
         assert!(
             error.contains("fixture reached Device CreateEp with its exact hardware"),

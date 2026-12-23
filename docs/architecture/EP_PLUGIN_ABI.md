@@ -255,9 +255,11 @@ The plugin still routes its internal kernel slots.
 
 Ordinary single-provider Native sessions use this search for governed static
 Device registrations explicitly certified with
-`PluginExecutionProvider::with_mixed_device_placement`. The certification
-includes a per-region scratch allowance, not permission to fall back to an
-all-CPU graph. Without a complete mixed cover, ordinary strict selection still
+`CAP_INDEPENDENT_COMPUTE_INFOS_V1` from the exact pinned plugin image and
+configured with `PluginExecutionProvider::with_mixed_device_placement`.
+Older plugins stay exclusive. The setting supplies a per-region scratch
+allowance, not permission to fall back to an all-CPU graph. Without a
+complete mixed cover, ordinary strict selection still
 applies. The Host regions share the plugin's configured CPU context; a separate
 caller fallback or advanced resource configuration keeps the original path.
 Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local

@@ -39,7 +39,8 @@ extern "C" {
 #define NXRT_EP_EXT_CAP_CREATE_CONFIGURED_FACTORY_V1 (1ULL << 11)
 #define NXRT_EP_EXT_CAP_DEVICE_RUNTIME_V1 (1ULL << 12)
 #define NXRT_EP_EXT_CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1 (1ULL << 13)
-#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 14) - 1ULL)
+#define NXRT_EP_EXT_CAP_INDEPENDENT_COMPUTE_INFOS_V1 (1ULL << 14)
+#define NXRT_EP_EXT_CAP_KNOWN_MASK ((1ULL << 15) - 1ULL)
 
 struct OrtApiBase;
 struct OrtEpFactory;
@@ -207,6 +208,12 @@ typedef struct NxrtEpExtensionsV1 {
                                                const char *const *keys,
                                                const char *const *values,
                                                size_t count);
+  uint32_t reserved_independent_compute_infos;
+
+  /* Return 1 only if all governed Device registrations in this image preserve
+   * independent ComputeInfo batches on one EP across later GetCapability,
+   * Compile and release calls, including failures. */
+  uint8_t (*independent_compute_infos)(void);
 } NxrtEpExtensionsV1;
 
 /* Populate *out and return 0 on success, or non-zero with a NUL-terminated
