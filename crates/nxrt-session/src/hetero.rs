@@ -500,20 +500,40 @@ fn validate_mixed_tensor_graph(graph: &Graph) -> Result<()> {
 
 fn validate_static_values(graph: &Graph, ids: impl IntoIterator<Item = ValueId>) -> Result<()> {
     for value_id in ids {
-        let value = graph.value(value_id);
-        if value
-            .tensor_shape()
-            .and_then(|shape| as_static_shape(shape))
-            .is_none()
-        {
+        static_region_value_shape(graph, value_id)?;
+    }
+    Ok(())
+}
+
+fn static_region_value_shape(graph: &Graph, id: ValueId) -> Result<Vec<usize>> {
+    let value = graph.value(id);
+    value
+        .tensor_shape()
+        .and_then(|shape| as_static_shape(shape))
+        .ok_or_else(|| SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: format!(
+                "value {} ({}) has unknown rank or symbolic shape {:?}; mixed execution requires \
+                 fixed shapes for caller-owned buffers. Specialize this value or keep it private \
+                 to a compiled Host region",
+                id.0,
+                value.name.as_deref().unwrap_or("<unnamed>"),
+                value.shape()
+            ),
+        })
+}
+
+fn validate_host_region_ports(graph: &Graph, ids: impl IntoIterator<Item = ValueId>) -> Result<()> {
+    for id in ids {
+        let value = graph.value(id);
+        let shape = static_region_value_shape(graph, id)?;
+        if resident_storage_layout(value.dtype(), &shape).is_none() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "value {} ({}) has unknown rank or symbolic shape {:?}; mixed execution requires \
-                     fixed shapes for caller-owned buffers. Specialize this value or keep it private \
-                     to a compiled Host region",
-                    value_id.0,
+                    "Host region boundary value {} ({}) has unaddressable {:?} storage at shape \
+                     {shape:?}; reduce its fixed dimensions or keep the value private to a compiled region",
+                    id.0,
                     value.name.as_deref().unwrap_or("<unnamed>"),
-                    value.shape()
+                    value.dtype(),
                 ),
             });
         }
@@ -2078,7 +2098,7 @@ impl HostRegionOffers {
             for offer in &mut self.offers {
                 if offer.closed
                     && offer.claim.lowered_work.is_none()
-                    && validate_static_values(
+                    && validate_host_region_ports(
                         &self.source,
                         offer
                             .claim
@@ -3147,7 +3167,7 @@ fn validate_host_cover_shapes<'a>(
     {
         return validate_static_values(graph, graph.values().keys());
     }
-    validate_static_values(
+    validate_host_region_ports(
         graph,
         partitions
             .clone()
@@ -3179,7 +3199,7 @@ fn validate_host_hint_shapes(
     symbols: &[(NodeId, nxrt_ir::SymbolId)],
     claim: &SourceRegionClaim,
 ) -> Result<()> {
-    validate_static_values(
+    validate_host_region_ports(
         graph,
         claim
             .input_values
@@ -3679,25 +3699,29 @@ struct ResidentValue {
     shared: Option<Arc<SharedBacking>>,
 }
 
+fn resident_storage_layout(dtype: DataType, shape: &[usize]) -> Option<std::alloc::Layout> {
+    let elements = shape
+        .iter()
+        .try_fold(1usize, |product, &extent| product.checked_mul(extent))?;
+    let bytes = dtype.checked_storage_bytes(elements)?.max(1);
+    std::alloc::Layout::from_size_align(bytes, TensorLayout::contiguous().alignment).ok()
+}
+
 impl ResidentValue {
     fn allocate(
         dtype: DataType,
         shape: Vec<usize>,
         owner: Arc<dyn ExecutionProvider>,
     ) -> Result<Self> {
-        let elements = shape
-            .iter()
-            .try_fold(1usize, |product, &extent| product.checked_mul(extent));
-        let bytes = elements
-            .and_then(|elements| dtype.checked_storage_bytes(elements))
-            .ok_or_else(|| {
-                SessionError::shape_overflow("heterogeneous boundary value".into(), shape.clone())
-            })?
-            .max(1);
-        let alignment = TensorLayout::contiguous().alignment;
-        let committed = 0..bytes;
-        let buffer =
-            owner.allocate_committed(bytes, alignment, std::slice::from_ref(&committed))?;
+        let layout = resident_storage_layout(dtype, &shape).ok_or_else(|| {
+            SessionError::shape_overflow("heterogeneous boundary value".into(), shape.clone())
+        })?;
+        let committed = 0..layout.size();
+        let buffer = owner.allocate_committed(
+            layout.size(),
+            layout.align(),
+            std::slice::from_ref(&committed),
+        )?;
         Ok(Self {
             dtype,
             shape,

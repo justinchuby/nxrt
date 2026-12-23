@@ -6422,6 +6422,10 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
     ];
     let hardware = EpHardwareProfile::from_device_profile(DeviceProfile::new("fixed Host ports"))
         .with_dynamic_shape_support(crate::DynamicShapeSupport::FixedOnly);
+    let mut legacy_capable = AcceleratorEp::new(vec!["NonZero", "Shape"]);
+    legacy_capable.device = DeviceId::cpu();
+    legacy_capable.host_model_paths = Some(ModelPathLog::default());
+    let legacy_capable = Arc::new(legacy_capable);
     let context = || crate::placement::DeclaredHostPlanning {
         model_path: None,
         preparation: crate::PreparationOptions::DISABLED,
@@ -6436,7 +6440,7 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
             EpCandidate::from_provider(EpId(0), providers[0].provider.clone()),
             EpCandidate::new(EpId(1), providers[1].provider.clone(), hardware.clone()),
         ])
-        .with_control(control);
+        .with_control(control.clone());
         let plan = planner
             .plan_for_session(&graph, Some(&weights), &limits, Some(context()))
             .unwrap();
@@ -6467,20 +6471,93 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
 
         let mut exposed = graph.clone();
         exposed.add_output(coords);
-        assert!(
-            planner
-                .plan_for_session(&exposed, Some(&weights), &limits, Some(context()))
-                .is_err()
-        );
+        let error = PlacementPlanner::new(vec![
+            EpCandidate::from_provider(EpId(0), providers[0].provider.clone()),
+            EpCandidate::new(EpId(1), legacy_capable.clone(), hardware.clone()),
+        ])
+        .with_control(control)
+        .plan_for_session(&exposed, Some(&weights), &limits, Some(context()))
+        .unwrap_err();
+        assert!(error.to_string().contains("FixedOnly"), "{error}");
     }
 
-    let legacy = PlacementPlanner::new(vec![EpCandidate::new(
-        EpId(0),
-        providers[0].provider.clone(),
-        hardware,
-    )]);
-    let error = legacy.plan(&graph, Some(&weights), &limits).unwrap_err();
+    let z = graph.create_named_value("z", DataType::Int64, static_shape([2]));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![z]));
+    graph.set_outputs(vec![z]);
+    let mut competing = AcceleratorEp::new(vec!["Neg"]);
+    competing.device = DeviceId::cpu();
+    competing.host_model_paths = Some(ModelPathLog::default());
+    let error = PlacementPlanner::new(vec![
+        EpCandidate::from_provider(EpId(0), Arc::new(competing)),
+        EpCandidate::new(EpId(1), legacy_capable, hardware),
+    ])
+    .with_control(
+        PlacementControl::new()
+            .pin_region(
+                crate::RegionSelector::Nodes([nonzero, shape].into()),
+                EpId(1),
+            )
+            .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(0)),
+    )
+    .plan_for_session(&graph, Some(&weights), &limits, Some(context()))
+    .unwrap_err();
     assert!(error.to_string().contains("FixedOnly"), "{error}");
+}
+
+#[test]
+fn host_cover_skips_costing_unaddressable_ports_and_keeps_a_private_alternative() {
+    let element_bytes = std::mem::size_of::<f32>();
+    for (extent, case) in [
+        (usize::MAX / element_bytes + 1, "byte count"),
+        (isize::MAX as usize / element_bytes, "padded layout"),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+        let target = graph.create_named_value("target", DataType::Int64, static_shape([1]));
+        graph.set_initializer(target, inline_i64(&[1], &[i64::try_from(extent).unwrap()]));
+        let huge = graph.create_named_value("huge", DataType::Float32, static_shape([extent]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([1]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        let expand = graph.insert_node(Node::new(
+            NodeId(0),
+            "Expand",
+            vec![Some(x), Some(target)],
+            vec![huge],
+        ));
+        let shape = graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(huge)], vec![y]));
+        let provider = |id, ops, refuse_cost: bool| {
+            let mut provider = AcceleratorEp::new(ops);
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_work_failure =
+                refuse_cost.then_some("unaddressable Host port was priced");
+            EpCandidate::from_provider(EpId(id), Arc::new(provider))
+        };
+        let control = PlacementControl::new();
+        let offers = HostRegionOffers::query_for_preparation(
+            &graph,
+            weights(),
+            None,
+            vec![
+                provider(0, vec!["Expand"], true),
+                provider(1, vec!["Shape"], true),
+                provider(2, vec!["Expand", "Shape"], false),
+            ],
+            &OnnxLoadLimits::default(),
+            control.clone(),
+            crate::PreparationOptions::DISABLED,
+        )
+        .unwrap_or_else(|error| panic!("{case} overflow: {error}"));
+        let cover = offers
+            .search(PlacementCostModel::new(), control, |_| Ok(true))
+            .unwrap();
+        let [region] = cover.plan().partitions.as_slice() else {
+            panic!("the unaddressable intermediate must stay private");
+        };
+        assert_eq!(region.ep, EpId(2));
+        assert_eq!(region.nodes, [expand, shape]);
+    }
 }
 
 #[test]
