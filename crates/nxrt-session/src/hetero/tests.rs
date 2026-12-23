@@ -5388,7 +5388,10 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         assert_eq!(exec.graph().opset_import(""), Some(17));
         assert_eq!(exec.partitions.len(), 3);
         for partition in &exec.partitions {
-            let candidate = partition.executor.graph();
+            let PartitionRunner::Native(executor) = &partition.runner else {
+                panic!("expected an ordinary partition executor");
+            };
+            let candidate = executor.graph();
             let version = if partition.partition.ep == EpId(1) {
                 29
             } else {
