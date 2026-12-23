@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 mod fourier;
 pub(super) use fourier::Fourier;
 mod movement;
+mod projection;
 mod regions;
 mod vision;
 use regions::Region;
@@ -206,6 +207,14 @@ impl Compiler<'_> {
     fn node(&mut self, n: &Node, out: ValueId) -> Result<Tensor> {
         let g = self.g;
         let id = input(n, 0)?;
+        if n.op_type == "Cast"
+            && casts_to_fp32(n)
+            && g.is_constant_initializer(id)
+            && matches!(g.value(id).dtype(), DataType::Float16 | DataType::BFloat16)
+        {
+            let shape = dims(g, id)?;
+            return projection::projection_constant(g, &self.b, id, &shape, false);
+        }
         if n.op_type == "Gather"
             && n.inputs().len() == 2
             && n.attributes.keys().all(|k| k == "axis")
@@ -233,7 +242,7 @@ impl Compiler<'_> {
         let op = n.op_type.as_str();
         match op {
             "Resize" => vision::resize(g, b, n, &x, &target),
-            "Cast" if casts_to_fp32(n) => Ok(x),
+            "Cast" if casts_to(n, g.value(out).dtype()) => Ok(x),
             "Identity" if n.inputs().len() == 1 && n.attributes.is_empty() => Ok(x),
             "InstanceNormalization" if x.shape() == dims(g, id)? => {
                 vision::instance_norm(g, b, n, &x)
@@ -305,7 +314,28 @@ impl Compiler<'_> {
                 let (prefix, suffix) = x.shape().split_at(axis);
                 reshape(b, &x, &[prefix.iter().product(), suffix.iter().product()])
             }
-            "Gemm" => vision::gemm(g, b, n, &x),
+            "Gemm" => projection::gemm(g, b, n, &x),
+            "RMSNormalization"
+                if n.inputs().len() == 2 && g.effective_opset(n).is_some_and(|v| v >= 23) =>
+            {
+                let scale = input(n, 1)?;
+                if g.value(id).dtype() != DataType::Float32
+                    || g.value(scale).dtype() != DataType::Float32
+                    || x.shape() != dims(g, id)?
+                    || dims(g, scale)?
+                        != [*x
+                            .shape()
+                            .last()
+                            .ok_or("RMSNormalization needs a feature axis")?]
+                {
+                    return Err(
+                        "RMSNormalization requires FP32 activations and a last-axis scale vector"
+                            .into(),
+                    );
+                }
+                let scale = self.value(scale)?;
+                projection::rms_norm(&self.b, n, &x, &scale)
+            }
             "Conv" | "ConvTranspose" if !lower::static_convolution(g, n) => Err(format!(
                 "{op} requires immutable filters matching input rank and optional constant bias"
             )
@@ -458,10 +488,40 @@ impl Compiler<'_> {
 pub(super) fn plan(g: &Graph) -> nxrt_ep_api::Result<lower::Plan> {
     build(g).map_err(error)
 }
+// Only explicit low-precision projection chains may use FP16 compute.
+// A graph boundary or any other consumer must retain its declared type.
+fn projection_result(g: &Graph, n: &Node, v: ValueId) -> bool {
+    let dtype = g.value(v).dtype();
+    matches!(dtype, DataType::Float16 | DataType::BFloat16)
+        && !g.value(v).is_graph_output()
+        && (n.op_type == "Gemm"
+            || n.op_type == "CausalConvWithState"
+            || (n.op_type == "Transpose"
+                && n.input_values()
+                    .next()
+                    .is_some_and(|id| g.value(id).dtype() == dtype))
+            || (n.op_type == "Cast"
+                && casts_to(n, dtype)
+                && n.input_values()
+                    .next()
+                    .is_some_and(|x| g.value(x).dtype() == DataType::Float32)))
+        && g.uses(v).iter().all(|&(id, slot)| {
+            let next = g.node(id);
+            slot == 0
+                && (matches!(
+                    next.op_type.as_str(),
+                    "Gemm" | "CausalConvWithState" | "Transpose"
+                ) || n.op_type != "Cast" && next.op_type == "Cast" && casts_to_fp32(next))
+        })
+}
+
 fn casts_to_fp32(n: &Node) -> bool {
+    casts_to(n, DataType::Float32)
+}
+fn casts_to(n: &Node, dtype: DataType) -> bool {
     n.inputs().len() == 1
         && n.attributes.len() == 1
-        && n.attr("to").and_then(|a| a.as_int()) == Some(DataType::Float32.to_onnx().into())
+        && n.attr("to").and_then(|a| a.as_int()) == Some(dtype.to_onnx().into())
 }
 fn promoted_inputs(g: &Graph, order: &[nxrt_ir::NodeId]) -> Result<HashSet<ValueId>> {
     // A singleton INT64 can be cast once while writing the input surface
@@ -525,17 +585,23 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             || !vision::supported_opset(g, n)
             || n.outputs().is_empty()
             || n.outputs().iter().any(|o| {
-                o.is_none_or(|v| g.value(v).dtype() != DataType::Float32 && !promoted.contains(&v))
+                o.is_none_or(|v| {
+                    g.value(v).dtype() != DataType::Float32
+                        && !promoted.contains(&v)
+                        && !projection_result(g, n, v)
+                })
             })
-            || (!matches!(n.op_type.as_str(), "Resize" | "Slice" | "Clip")
-                && n.inputs().iter().any(Option::is_none))
+            || (!matches!(
+                n.op_type.as_str(),
+                "Resize" | "Slice" | "Clip" | "CausalConvWithState"
+            ) && n.inputs().iter().any(Option::is_none))
         {
             return Err(format!(
-                "{id:?} {} requires a supported standard FP32 signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)
+                "{id:?} {} requires a supported FP32 or internal FP16/BF16 projection signature with populated operands at opset {:?}", n.op_type, g.effective_opset(n)
             )
             .into());
         }
-        if n.op_type == "Split" {
+        if matches!(n.op_type.as_str(), "Split" | "CausalConvWithState") {
             // Packed head fusion may have bypassed every output.
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
                 live.extend(n.input_values());
@@ -543,7 +609,12 @@ fn build(g: &Graph) -> Result<lower::Plan> {
             continue;
         }
         let &[Some(out)] = n.outputs() else {
-            return Err(format!("expected one result at {id:?}").into());
+            return Err(format!(
+                "{} at {id:?} has {} outputs, expected one result for ANE lowering",
+                n.op_type,
+                n.outputs().len()
+            )
+            .into());
         };
         // Validate even reshapes bypassed by a fusion. A runtime shape
         // override must not be silently replaced by the inferred dimensions.
@@ -599,6 +670,13 @@ fn build(g: &Graph) -> Result<lower::Plan> {
     let mut tiled = HashMap::new();
     for id in order {
         let n = g.node(id);
+        if n.op_type == "CausalConvWithState" {
+            if n.outputs().iter().flatten().any(|v| live.contains(v)) {
+                c.causal_conv(n, &live)
+                    .map_err(|e| format!("lowering CausalConvWithState {id:?}: {e}"))?;
+            }
+            continue;
+        }
         if n.op_type == "Split" {
             if n.outputs().iter().flatten().any(|v| live.contains(v)) {
                 let tile = tiled.get(&input(n, 0)?).copied();

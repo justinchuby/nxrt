@@ -89,7 +89,15 @@ axis input at opset 20 and later. The convolutional subset also
 accepts selected opset 7–17 signatures. It supports spatial inference
 BatchNormalization with four immutable channel vectors, padded MaxPool,
 GlobalAveragePool, static Flatten and unit-coefficient Gemm with
-transposed immutable weights and optional channel bias. Single-output
+transposed immutable weights and optional channel bias. At opset 29 Gemm
+also accepts higher-rank activations and either matrix orientation.
+The explicit FP16 compute path can pack immutable FP16 or BF16 projection
+parameters directly from their original bytes. Internal BF16 projections
+use FP16 arithmetic and range, so their rounding can differ from BF16.
+It supports last-axis RMSNormalization and depthwise CausalConvWithState
+with optional bias, history, SiLU and a raw input history output.
+
+Single-output
 inference Dropout supports the legacy ratio attribute at opsets 7–11
 and an optional immutable scalar ratio input at opset 12 and later.
 Training and non-spatial normalization are excluded.
