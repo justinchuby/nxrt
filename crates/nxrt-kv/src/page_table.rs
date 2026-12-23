@@ -629,6 +629,7 @@ pub struct Page {
     pub filled: usize,
     /// Last access timestamp (for LRU eviction).
     pub last_access: u64,
+    allocation_generation: u64,
     /// Physical page storage.
     store: Box<dyn KvPageStore>,
     store_layout: PageStoreLayout,
@@ -708,12 +709,20 @@ impl Page {
             ref_count: 0,
             filled: 0,
             last_access: 0,
+            allocation_generation: 0,
             store: HostPageStoreFactory
                 .create(device, store_layout)
                 .expect("host store allocation is infallible"),
             store_layout,
             storage_layout,
         }
+    }
+
+    /// Distinguish successive uses of one page id inside this page table.
+    /// This is an allocation identity, not a write counter. Reuse requires
+    /// a separate guarantee of immutable contents. On exhaustion never reuse.
+    pub fn allocation_generation(&self) -> Option<u64> {
+        (self.allocation_generation != u64::MAX).then_some(self.allocation_generation)
     }
 
     /// Declared residency of the store that owns this page's bytes.
@@ -1750,6 +1759,7 @@ impl PageTable {
         {
             if let Some(page) = self.pages.get_mut(&page_id) {
                 page.ref_count = 1;
+                page.allocation_generation = page.allocation_generation.saturating_add(1);
                 page.reset_storage();
                 self.clock += 1;
                 page.last_access = self.clock;

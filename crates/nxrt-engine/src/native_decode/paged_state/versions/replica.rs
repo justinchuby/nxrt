@@ -1,0 +1,433 @@
+//! Read-only token-major projection of immutable histories. The source pool
+//! keeps page authority. A replica owns its allocations and local slot map.
+use super::{PagedHistory, PagedKvStore};
+use crate::{ProcessorAllocationRole, ProcessorAllocationScope};
+use anyhow::{Context, Result, ensure};
+use nxrt_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSharedTensorAllocator};
+use nxrt_ir::DataType;
+use nxrt_kv::{LayerTensorConfig, PageId, PagedIndexPlan, PagedKvCache, PagedRequest};
+use nxrt_session::{HostTensorAllocator, Tensor, state::StateConflict};
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, Weak},
+};
+
+/// Exact batch and query counts. Blocks and row width are upper bounds.
+#[derive(Clone, Copy)]
+pub struct ReplicaLayout {
+    pub blocks: usize,
+    pub batch: usize,
+    pub blocks_per_sequence: usize,
+    pub queries: usize,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReplicaInput<'a> {
+    history: &'a PagedHistory,
+    queries: NonZeroUsize,
+}
+
+impl PagedHistory {
+    /// The last `queries` committed rows supply the slot mapping.
+    pub fn replica_input(&self, queries: NonZeroUsize) -> ReplicaInput<'_> {
+        ReplicaInput {
+            history: self,
+            queries,
+        }
+    }
+}
+
+/// Writes to backing during this bind. Excludes initial allocation and any
+/// subsequent EP transfers. Count clearing separately from live payload.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicaWrites {
+    pub pages: usize,
+    pub kv_bytes: usize,
+    pub cleared_bytes: usize,
+    pub index_bytes: usize,
+}
+
+/// Synchronous tensor loan. Finish all reads before releasing this view.
+/// No mutable bindings or authority to update the original KV are granted.
+pub struct ReplicaView<'a> {
+    /// Separate K/V per layer, each [block, row, kv_head, component_width].
+    pub layers: &'a [[Tensor; 2]],
+    /// Local block numbers, padded to the configured row width.
+    pub block_table: &'a Tensor,
+    pub slot_mapping: &'a Tensor,
+    pub past_seqlens: &'a Tensor,
+    pub cumulative_sequence_length: &'a Tensor,
+    pub writes: ReplicaWrites,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Source {
+    page: PageId,
+    generation: Option<u64>,
+    rows: usize,
+}
+
+pub struct PagedReplica {
+    // Identity only. A bound view owns a copy and must not pin the source lease.
+    store: Weak<Mutex<super::Pool>>,
+    layout: ReplicaLayout,
+    layers: Vec<[Tensor; 2]>,
+    indices: [Tensor; 4],
+    // None after a partial failure. The next bind rewrites or clears every slot.
+    resident: Option<Vec<Option<Source>>>,
+    payload_bytes: usize,
+}
+
+impl PagedKvStore {
+    /// Explicit Host reference using the caller's allocation authority.
+    pub fn host_replica(
+        &self,
+        layout: ReplicaLayout,
+        host: &HostTensorAllocator,
+    ) -> Result<PagedReplica> {
+        self.make_replica(layout, |dtype, shape| Ok(host.zeros(dtype, shape)?))
+    }
+
+    /// All payloads, including indices, must use the requested plugin allocator.
+    /// A missing capability declines before allocation. No implicit Host fallback.
+    pub fn shared_replica(
+        &self,
+        layout: ReplicaLayout,
+        host: &HostTensorAllocator,
+        shared: &Arc<PluginSharedTensorAllocator>,
+        scope: &ProcessorAllocationScope,
+    ) -> Result<PagedReplica> {
+        ensure!(
+            shared.is_host_accessible()
+                && shared.supports_dtype(DataType::Float32)
+                && shared.supports_dtype(DataType::Int32),
+            "paged replica requires Host-accessible shared FP32 and INT32 storage, choose a compatible plugin or request a Host replica"
+        );
+        self.make_replica(layout, |dtype, shape| {
+            let bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
+                .context("shared replica shape overflow")?;
+            let funding = scope
+                .reserve_external(bytes.try_into()?, ProcessorAllocationRole::SemanticState)?;
+            let buffer = shared.allocate(dtype, &shape)?;
+            ensure!(
+                buffer.byte_len() == bytes,
+                "shared replica allocation size differs from {bytes} bytes, check plugin allocator"
+            );
+            // SAFETY: the allocator certifies Host access. We own a fresh,
+            // exclusive buffer, initialize it completely and transfer both
+            // its owner and funding to a Tensor before exposing any view.
+            unsafe {
+                std::ptr::write_bytes(buffer.address().as_ptr().cast::<u8>(), 0, bytes);
+                Ok(host.adopt_plugin_output(dtype, shape, buffer, funding)?)
+            }
+        })
+    }
+
+    fn make_replica(
+        &self,
+        layout: ReplicaLayout,
+        mut allocate: impl FnMut(DataType, Vec<usize>) -> Result<Tensor>,
+    ) -> Result<PagedReplica> {
+        let (size, layers) = {
+            let mut loan = self.borrow()?;
+            let table = &loan.cache().page_table;
+            (table.page_size, table.layer_configs.clone())
+        };
+        let ReplicaLayout {
+            blocks,
+            batch,
+            blocks_per_sequence: width,
+            queries,
+        } = layout;
+        ensure!(
+            nxrt_kv::is_valid_paged_block_size(size),
+            "paged replica needs a power-of-two block size of at least 16, got {size}"
+        );
+        let max = i32::MAX as usize;
+        ensure!(
+            blocks > 0
+                && blocks <= max / size
+                && batch > 0
+                && batch <= queries
+                && queries <= max
+                && width > 0
+                && width <= blocks
+                && batch <= max / width
+                && queries <= batch.saturating_mul(width * size),
+            "invalid replica shape ({blocks} blocks, batch {batch}, width {width}, queries {queries}), use positive INT32 extents and at least one query per sequence within capacity"
+        );
+        let mut payload_bytes = 0usize;
+        let mut tensor = |dtype, shape: Vec<usize>| -> Result<_> {
+            payload_bytes = nxrt_ir::checked_expected_bytes(dtype, &shape)
+                .and_then(|n| payload_bytes.checked_add(n))
+                .context("replica payload overflow, reduce the page or batch capacity")?;
+            allocate(dtype, shape).context(
+                "allocate paged replica, check the shared storage contract and available budget",
+            )
+        };
+        let mut buffers = Vec::new();
+        for layer in layers {
+            let mut pool = |width| {
+                tensor(
+                    DataType::Float32,
+                    vec![blocks, size, layer.num_kv_heads, width],
+                )
+            };
+            buffers.push([pool(layer.key_width)?, pool(layer.value_width)?]);
+        }
+        let indices = [
+            tensor(DataType::Int32, vec![batch, width])?,
+            tensor(DataType::Int32, vec![queries])?,
+            tensor(DataType::Int32, vec![batch])?,
+            tensor(DataType::Int32, vec![batch + 1])?,
+        ];
+        Ok(PagedReplica {
+            store: Arc::downgrade(&self.0),
+            layout,
+            layers: buffers,
+            indices,
+            resident: Some(vec![None; blocks]),
+            payload_bytes,
+        })
+    }
+}
+
+impl PagedReplica {
+    pub fn payload_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+
+    /// Bind only committed, compatible histories. Never materialize a full
+    /// present tensor. Reordering alone does not move resident KV pages.
+    pub fn bind(&mut self, inputs: &[ReplicaInput<'_>]) -> Result<ReplicaView<'_>> {
+        let layout = self.layout;
+        ensure!(
+            inputs.len() == layout.batch,
+            "replica expects {} sequences, got {}, select a matching layout",
+            layout.batch,
+            inputs.len()
+        );
+        let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
+        let mut loan = store.borrow()?;
+        let cache = loan.cache();
+        let size = cache.page_table.page_size;
+        let mut requests = Vec::with_capacity(inputs.len());
+        let mut total = 0usize;
+        for (i, input) in inputs.iter().enumerate() {
+            let history = input.history;
+            if !Arc::ptr_eq(&store.0, &history.store.0) {
+                return Err(StateConflict::Foreign.into());
+            }
+            ensure!(
+                history.rows().div_ceil(size) <= layout.blocks_per_sequence,
+                "sequence {i} needs {} blocks, increase replica row width beyond {}",
+                history.rows().div_ceil(size),
+                layout.blocks_per_sequence
+            );
+            let query_len = input.queries.get();
+            total = total
+                .checked_add(query_len)
+                .context("replica query count overflow, reduce the batch")?;
+            requests.push(PagedRequest {
+                seq: history.sequence,
+                query_len,
+            });
+        }
+        ensure!(
+            total == layout.queries,
+            "replica expects {} query rows, got {total}, select a matching layout",
+            layout.queries
+        );
+        let plan = cache.emit_paged_index_plan(&requests)?;
+        let placement = Placement::build(cache, &plan, layout, self.resident.as_deref())?;
+        let old = self.resident.take();
+        let mut writes = ReplicaWrites::default();
+        for (slot, &source) in placement.slots.iter().enumerate() {
+            if let Some(previous) = &old
+                && previous[slot] == source
+                && source.is_none_or(|s| s.generation.is_some())
+            {
+                continue;
+            }
+            for (i, pair) in self.layers.iter_mut().enumerate() {
+                let geom = cache.page_table.layer_configs[i];
+                for (kv, tensor) in pair.iter_mut().enumerate() {
+                    let bytes = tensor.unique_host_bytes_mut()?;
+                    let stride = bytes.len() / layout.blocks;
+                    let block = &mut bytes[slot * stride..(slot + 1) * stride];
+                    let copied = pack(block, cache, source, i * 2 + kv, geom)?;
+                    block[copied..].fill(0);
+                    writes.kv_bytes += copied;
+                    writes.cleared_bytes += stride - copied;
+                }
+            }
+            writes.pages += usize::from(source.is_some());
+        }
+        drop(loan);
+        let [table, mapping, past, cumulative] = &mut self.indices;
+        writes.index_bytes += update(table, placement.table.into_iter())?;
+        writes.index_bytes += update(mapping, placement.mapping.into_iter())?;
+        writes.index_bytes += update(past, plan.past_seqlens().iter().copied())?;
+        writes.index_bytes += update(
+            cumulative,
+            plan.cumulative_sequence_length().iter().copied(),
+        )?;
+        self.resident = Some(placement.slots);
+        Ok(ReplicaView {
+            layers: &self.layers,
+            block_table: table,
+            slot_mapping: mapping,
+            past_seqlens: past,
+            cumulative_sequence_length: cumulative,
+            writes,
+        })
+    }
+}
+
+fn update(target: &mut Tensor, data: impl ExactSizeIterator<Item = i32>) -> Result<usize> {
+    let buffer = target.unique_host_bytes_mut()?;
+    ensure!(
+        buffer.len() / 4 == data.len(),
+        "replica index shape changed, rebuild the binding"
+    );
+    let mut written = 0;
+    for (word, value) in buffer.chunks_exact_mut(4).zip(data) {
+        let bytes = value.to_ne_bytes();
+        if word != bytes {
+            word.copy_from_slice(&bytes);
+            written += 4;
+        }
+    }
+    Ok(written)
+}
+
+fn pack(
+    block: &mut [u8],
+    cache: &PagedKvCache,
+    source: Option<Source>,
+    component: usize,
+    geom: LayerTensorConfig,
+) -> Result<usize> {
+    let Some(source) = source else { return Ok(0) };
+    let page = &cache.page_table.pages[&source.page];
+    let mut offset = 0;
+    for row in 0..source.rows {
+        for head in 0..geom.num_kv_heads {
+            let values = page
+                .head_token_f32(cache.page_table.page_size, component, head, row)
+                .with_context(|| {
+                    format!(
+                        "page {} is not Host FP32, materialize it before binding",
+                        source.page
+                    )
+                })?;
+            let len = std::mem::size_of_val(values);
+            for (word, value) in block[offset..offset + len].chunks_exact_mut(4).zip(values) {
+                word.copy_from_slice(&value.to_ne_bytes());
+            }
+            offset += len;
+        }
+    }
+    Ok(offset)
+}
+
+struct Placement {
+    slots: Vec<Option<Source>>,
+    table: Vec<i32>,
+    mapping: Vec<i32>,
+}
+
+impl Placement {
+    fn build(
+        cache: &PagedKvCache,
+        plan: &PagedIndexPlan,
+        layout: ReplicaLayout,
+        old: Option<&[Option<Source>]>,
+    ) -> Result<Self> {
+        let size = plan.block_size();
+        let mut required = HashMap::<PageId, Source>::new();
+        let mut order = Vec::new();
+        for (row, &length) in plan.context_lens().iter().enumerate() {
+            // Padding may equal a real page number. Walk only the visible prefix.
+            let length = length as usize;
+            for (block, &id) in plan.block_table_row(row)[..length.div_ceil(size)]
+                .iter()
+                .enumerate()
+            {
+                let page = id as PageId;
+                let rows = size.min(length - block * size);
+                let physical = cache.page_table.pages.get(&page).with_context(|| {
+                    format!("missing page {page}, rebuild the replica from a live version")
+                })?;
+                ensure!(
+                    rows <= physical.filled,
+                    "page {page} needs {rows} rows but only {} are initialized, restore a complete version",
+                    physical.filled
+                );
+                let source = required.entry(page).or_insert_with(|| {
+                    order.push(page);
+                    Source {
+                        page,
+                        generation: physical.allocation_generation(),
+                        rows,
+                    }
+                });
+                source.rows = source.rows.max(rows);
+            }
+        }
+        ensure!(
+            order.len() <= layout.blocks,
+            "batch needs {} distinct pages, increase replica capacity from {} or split the batch",
+            order.len(),
+            layout.blocks
+        );
+        let mut slots = vec![None; layout.blocks];
+        let mut local = HashMap::new();
+        // Reserve all hits before assigning misses. A new first request must
+        // not evict a shared page required by a later member.
+        for (i, previous) in old.into_iter().flatten().enumerate() {
+            if let Some(old) = previous
+                && let Some(&next) = required.get(&old.page)
+            {
+                slots[i] = Some(next);
+                local.insert(next.page, i);
+            }
+        }
+        let mut free = slots.iter_mut().enumerate().filter(|(_, s)| s.is_none());
+        for page in order {
+            if let std::collections::hash_map::Entry::Vacant(entry) = local.entry(page) {
+                let (i, slot) = free
+                    .next()
+                    .context("no free replica slot, increase the page capacity")?;
+                *slot = Some(required[&page]);
+                entry.insert(i);
+            }
+        }
+        let width = layout.blocks_per_sequence;
+        let mut table = vec![0; layout.batch * width];
+        for (i, &length) in plan.context_lens().iter().enumerate() {
+            let n = (length as usize).div_ceil(size);
+            for (dst, &id) in table[i * width..i * width + n]
+                .iter_mut()
+                .zip(plan.block_table_row(i))
+            {
+                *dst = local[&(id as PageId)] as i32;
+            }
+        }
+        let mapping = plan
+            .slot_mapping()
+            .iter()
+            .map(|&slot| {
+                let slot = slot as usize;
+                let page = (slot / size) as PageId;
+                (local[&page] * size + slot % size) as i32
+            })
+            .collect();
+        Ok(Self {
+            slots,
+            table,
+            mapping,
+        })
+    }
+}

@@ -22,6 +22,10 @@ impl<C> PagedBundle<C> {
     pub fn rows(&self) -> usize {
         self.history.rows()
     }
+    /// Read only the KV component of this committed bundle.
+    pub fn replica_input(&self, queries: NonZeroUsize) -> super::ReplicaInput<'_> {
+        self.history.replica_input(queries)
+    }
     pub fn carry(&self) -> &C {
         &self.carry
     }

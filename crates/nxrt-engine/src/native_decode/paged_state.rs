@@ -17,8 +17,9 @@ use std::cell::Cell;
 mod versions;
 pub use versions::{
     BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
-    PagedKvStore, PagedLayerStep, PagedLayers, PagedStepResult, PagedStoreBusy, PendingPagedChunk,
-    PendingPagedLayers, PendingPagedStep, RecoveredPrefix, SparsePagedLayers,
+    PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult, PagedStoreBusy,
+    PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix, ReplicaInput,
+    ReplicaLayout, ReplicaView, ReplicaWrites, SparsePagedLayers,
 };
 
 pub struct PagedKvStep {
