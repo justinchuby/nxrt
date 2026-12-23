@@ -1000,13 +1000,33 @@ impl PreparedDeviceInvocation {
         inputs: Vec<super::PluginDeviceInput<'_>>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<Vec<super::PluginDeviceOutput>> {
+        self.run_to(inputs, extents, super::device::StagedReadback)
+    }
+
+    /// Read Host results directly into the supplying provider's owned buffers.
+    /// Every requested readback must succeed before any output can escape.
+    pub fn run_in(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+    ) -> Result<Vec<super::PluginDeviceOutput<crate::HostOutputBytes>>> {
+        self.run_to(inputs, extents, owner)
+    }
+
+    fn run_to<T: super::device::ReadbackTarget>(
+        &self,
+        inputs: Vec<super::PluginDeviceInput<'_>>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+        target: T,
+    ) -> Result<Vec<super::PluginDeviceOutput<T::Output>>> {
         let shared = &self.kernel.shared;
         let partition = shared
             .device_contract
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::execute_prepared_device(shared, &partition, inputs, &self.host_slots)
+        super::device::execute_prepared_device(shared, &partition, inputs, &self.host_slots, target)
     }
 }
 

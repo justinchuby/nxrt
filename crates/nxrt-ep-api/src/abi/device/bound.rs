@@ -720,7 +720,7 @@ impl PluginDeviceStream {
             .allocator
             .allocate(&spec, boundary.info, &mut HashSet::new())?;
         let mut device = spec.value(HostOrtValueStorage::Device(backing))?;
-        let host = source.readback_staging(&tensor.0)?;
+        let host = source.readback_staging(&tensor.0, StagedReadback)?;
         if let Err(error) = transfer.copy(0, action, &host, &mut device) {
             return Err(reservation.quarantine((host, device, transfer), error));
         }
@@ -743,12 +743,21 @@ impl PluginDeviceStream {
         self.readback_value(&tensor.0, consume)
     }
 
+    /// Download a completed tensor directly into provider-owned Host storage.
+    pub fn readback_in(
+        &self,
+        tensor: &PluginDeviceTensor,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+    ) -> Result<crate::HostOutputBytes> {
+        Ok(owner.finish(self.readback_staging(&tensor.0, owner)?))
+    }
+
     fn readback_value<T>(
         &self,
         value: &HostOrtValue,
         consume: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
-        let host = self.readback_staging(value)?;
+        let host = self.readback_staging(value, StagedReadback)?;
         let HostOrtValueStorage::Staging(bytes) = host.storage else {
             unreachable!("explicit Host staging");
         };
@@ -761,7 +770,11 @@ impl PluginDeviceStream {
 
     // Keep ownership through any subsequent Device upload, including
     // quarantine. No staging pointer escapes into Session code.
-    fn readback_staging(&self, value: &HostOrtValue) -> Result<HostOrtValue> {
+    fn readback_staging(
+        &self,
+        value: &HostOrtValue,
+        target: impl ReadbackTarget,
+    ) -> Result<HostOrtValue> {
         let runtime = &self.stream.runtime;
         let boundary = runtime.device.as_ref().expect("Device stream");
         let reservation =
@@ -777,7 +790,7 @@ impl PluginDeviceStream {
             ));
         }
         let spec = bound_tensor_spec(value, buffer.len)?;
-        let mut host = spec.value(HostOrtValueStorage::Staging(HostStaging::new(&spec)?))?;
+        let mut host = target.prepare_readback(&spec)?;
         let transfer = Transfer::create(runtime)?;
         let action = "explicit Device readback";
         transfer.check_pair(
@@ -1140,6 +1153,22 @@ impl FixedDeviceSequence {
         output: usize,
         consume: impl FnOnce(&[u8]) -> T,
     ) -> Result<T> {
+        self.stream
+            .readback_value(self.completed_output(call, output)?, consume)
+    }
+
+    /// Download a completed replay output into a new, independently owned Host buffer.
+    pub fn readback_in(
+        &self,
+        call: usize,
+        output: usize,
+        owner: &Arc<dyn crate::ExecutionProvider>,
+    ) -> Result<crate::HostOutputBytes> {
+        let value = self.completed_output(call, output)?;
+        Ok(owner.finish(self.stream.readback_staging(value, owner)?))
+    }
+
+    fn completed_output(&self, call: usize, output: usize) -> Result<&HostOrtValue> {
         if !self.completed {
             return Err(kernel_error(
                 "fixed Device sequence has no successfully fenced outputs; complete a run before reading it",
@@ -1155,7 +1184,7 @@ impl FixedDeviceSequence {
                     "fixed Device sequence has no output {output} for call {call}; select a prepared call and its bound output slot"
                 ))
             })?;
-        self.stream.readback_value(value, consume)
+        Ok(value)
     }
 }
 
