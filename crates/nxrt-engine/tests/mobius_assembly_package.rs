@@ -456,3 +456,6 @@ fn portable_and_explicit_kv_variants_share_packaged_projection_and_bias() -> any
     }
     Ok(())
 }
+
+#[path = "mobius_assembly_package/paged.rs"]
+mod paged;
