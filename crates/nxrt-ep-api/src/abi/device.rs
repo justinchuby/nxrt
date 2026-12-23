@@ -852,6 +852,12 @@ pub(super) struct Partition {
     staged_only: bool,
 }
 
+impl Partition {
+    pub(super) fn output_bytes(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        self.outputs.iter().map(|spec| spec.len)
+    }
+}
+
 #[derive(Clone)]
 pub(super) enum DeviceContract {
     Static(Partition),
@@ -1975,11 +1981,6 @@ fn upload_spec(contract: &Partition, slot: usize) -> Result<&TensorSpec> {
             contract.inputs.len()
         ))
     })?;
-    if spec.len == 0 {
-        return Err(kernel_error(format!(
-            "cannot upload empty input {slot}, choose a nonempty profile"
-        )));
-    }
     Ok(spec)
 }
 
@@ -1990,6 +1991,11 @@ pub(super) fn upload_filled_input(
     fill: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Result<PluginDeviceTensor> {
     let spec = upload_spec(contract, slot)?;
+    if spec.len == 0 {
+        return Err(kernel_error(format!(
+            "cannot fill empty input {slot}, use upload_input with an empty slice"
+        )));
+    }
     let staging = HostStaging::new(spec)?;
     // SAFETY: this zeroed allocation owns precisely spec.len bytes. No
     // transfer or other view exists until the callback's borrow expires.
@@ -2009,7 +2015,7 @@ pub(super) fn upload_resident_input(
     let spec = upload_spec(contract, slot)?;
     if bytes.len() != spec.len {
         return Err(kernel_error(format!(
-            "cannot upload input {slot} ({:?} {:?}): expected {} nonempty native-endian bytes, got {}; supply the complete input",
+            "cannot upload input {slot} ({:?} {:?}): expected {} native-endian bytes, got {}; supply the complete input",
             spec.dtype,
             spec.shape,
             spec.len,
@@ -2066,16 +2072,22 @@ fn upload_prepared(
             .0
             .validate_binding(runtime, spec)?;
     }
+    let take_backing = || match storage {
+        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
+            .allocate(spec, boundary.info, &mut HashSet::new()),
+        ResidentUploadStorage::Caller(loan) => Ok(loan.take().expect("validated upload loan").0),
+    };
+    // Empty symbolic seeds require a unique registered token and no
+    // transfer. A reclaimed zero-length loan has the same exact contract.
+    if spec.len == 0 {
+        return Ok(resident_output(take_backing()?.bind(runtime, spec)?));
+    }
     let action = "resident Host upload";
     let source = stage()?;
     let transfer = Transfer::for_upload(runtime, action)?;
     let tensor =
         HostTensorTypeAndShapeInfo::concrete(spec.dtype, &spec.shape).map_err(kernel_error)?;
-    let backing = match storage {
-        ResidentUploadStorage::Allocate => DeviceAllocator::create(runtime, boundary.info)?
-            .allocate(spec, boundary.info, &mut HashSet::new())?,
-        ResidentUploadStorage::Caller(loan) => loan.take().expect("validated upload loan").0,
-    };
+    let backing = take_backing()?;
     let mut device = HostOrtValue {
         tensor,
         storage: HostOrtValueStorage::Device(backing),

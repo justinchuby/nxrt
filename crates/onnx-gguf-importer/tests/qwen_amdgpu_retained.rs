@@ -4,8 +4,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use nxrt_ep_api::abi::{
-    PLUGIN_FUSED_OP, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
-    PluginOutputDisposition, PluginSessionOptions, StrictDevicePluginSpec,
+    PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginOutputDisposition,
+    PluginSessionOptions, StrictDevicePluginSpec,
 };
 use nxrt_ir::{DataType, DeviceType, Dim, SymbolId};
 use nxrt_session::{
@@ -239,11 +239,14 @@ fn run_original_qwen(transactional: bool) -> Result<()> {
         .build()
         .map_err(|error| format!("original Qwen strict Device claim/Compile: {error:#}"))?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(gpu.graph().num_nodes(), 1);
+    let plan = gpu.heterogeneous_plan().expect("strict ROCm region plan");
+    assert_eq!(plan.partitions.len(), 1);
     assert_eq!(
-        gpu.graph().nodes().values().next().unwrap().op_type,
-        PLUGIN_FUSED_OP
+        plan.partitions[0].device,
+        nxrt_ir::DeviceId::new(DeviceType::Rocm, 0)
     );
+    assert_eq!(plan.partitions[0].nodes.len(), gpu.graph().num_nodes());
+    assert!(plan.transfers.is_empty());
     println!("strict Device compiled: single partition, no fallback");
     let input = |name| {
         gpu.inputs()

@@ -73,6 +73,17 @@ impl<'a> ConvDispatch<'a> {
         self.region
     }
 
+    /// Borrow the validated dense signal and parameter ports for one dispatch.
+    pub fn chunk(&self) -> ConvChunk<'a> {
+        self.chunk
+    }
+
+    /// Borrow chronological [B,C,H] when available. For a wrapped ring,
+    /// use the ordered spans from `rows` without observing a physical cursor.
+    pub fn contiguous_history(&self) -> Option<&'a [f32]> {
+        (self.oldest == 0).then_some(self.history)
+    }
+
     pub fn length(&self) -> usize {
         self.length
     }

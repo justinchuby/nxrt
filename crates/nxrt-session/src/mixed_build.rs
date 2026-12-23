@@ -281,6 +281,9 @@ fn certified_device_settings<'a>(
         || mode.require_cuda
         || !mode.hetero_enabled
         || selected.shared_weights.is_some()
+        // Preserve the exclusive program's verified function catalog. A
+        // partial claim cannot authorize expansion or a different compiler.
+        || nxrt_executor::contains_model_function_calls(graph)
     {
         DeviceCoverPolicy::WholeDevice
     } else {
@@ -290,11 +293,10 @@ fn certified_device_settings<'a>(
         .nodes()
         .values()
         .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
     }
-    match crate::hetero::validate_execution_subset(graph) {
+    match crate::hetero::validate_device_source(graph, plugin) {
         Ok(()) => {}
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
             tracing::trace!(%placement_summary, "keeping strict Device placement for this source graph");
@@ -368,7 +370,7 @@ fn build_exclusive(
                 policy,
             )
         }?.ok_or_else(|| SessionError::Internal(format!(
-            "provider '{}' lost its validated Device graph during placement. Rebuild with static tensor ports",
+            "provider '{}' lost its validated Device graph during placement. Check the registered geometry and tensor ports",
             plugin.name(),
         )))
     };

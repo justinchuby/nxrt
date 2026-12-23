@@ -26487,6 +26487,9 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
     let sum = g.create_named_value("sum", DataType::Float32, static_shape([2, 3]));
     let product = g.create_named_value("product", DataType::Float32, static_shape([2, 3]));
     let tail = g.create_named_value("tail", DataType::Float32, static_shape([1, 3]));
+    let ranks = g.create_named_value("ranks", DataType::Int64, static_shape([2, 1]));
+    let mass = g.create_named_value("mass", DataType::Float32, static_shape([2, 1]));
+    let selected = g.create_named_value("selected", DataType::Int64, static_shape([2, 1]));
     let mut constant = |v: i64, shape: Vec<usize>| {
         let id = g.create_value(DataType::Int64, static_shape(shape.clone()));
         g.set_initializer(
@@ -26501,8 +26504,8 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
     let last = constant(-1, vec![]);
     let first = constant(0, vec![]);
     let end = constant(2, vec![1]);
-    g.set_inputs(vec![x, start]);
-    g.set_outputs(vec![indices, sum, product, tail]);
+    g.set_inputs(vec![x, start, ranks]);
+    g.set_outputs(vec![indices, sum, product, tail, mass, selected]);
     g.insert_node(Node::new(
         NodeId(0),
         "TopK",
@@ -26531,14 +26534,27 @@ fn strict_selection_scans_keep_indices_and_visible_prefixes() -> anyhow::Result<
         vec![Some(sum), Some(start), Some(end)],
         vec![tail],
     ));
+    for (id, data, out) in [(4, sum, mass), (5, indices, selected)] {
+        let mut gather = Node::new(
+            NodeId(id),
+            "GatherElements",
+            vec![Some(data), Some(ranks)],
+            vec![out],
+        );
+        gather.attributes.insert("axis".into(), Attribute::Int(1));
+        g.insert_node(gather);
+    }
     let mut s = build(g)?;
     let x = Tensor::from_f32(&[2, 5], &[1., 5., 3., 2., 4., 9., 8., 7., 10., 6.])?;
     let start = Tensor::from_i64(&[1], &[1])?;
-    let out = s.run(&[("x", &x), ("start", &start)])?;
+    let ranks = Tensor::from_i64(&[2, 1], &[2, 1])?;
+    let out = s.run(&[("x", &x), ("start", &start), ("ranks", &ranks)])?;
     assert_eq!(out[0].to_vec_i64(), [1, 4, 2, 3, 0, 1]);
     assert_eq!(out[1].to_vec_f32(), [5., 9., 12., 10., 19., 27.]);
     assert_eq!(out[2].to_vec_f32(), [10., 9., 8., 1., 1., 1.]);
     assert_eq!(out[3].to_vec_f32(), [10., 19., 27.]);
+    assert_eq!(out[4].to_vec_f32(), [12., 19.]);
+    assert_eq!(out[5].to_vec_i64(), [2, 0]);
     Ok(())
 }
 

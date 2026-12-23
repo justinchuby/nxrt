@@ -24,11 +24,21 @@ impl OptimizationPass for Fuse {
         "DriftComputePrefix"
     }
     fn run(&self, g: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
-        if !g
+        if !g.captured_inputs_by_node().is_empty() {
+            return Ok(());
+        }
+        // A control output can prevent whole-graph compilation even without
+        // runtime views. Keep complete graphs intact when they are supported.
+        let views = g
             .nodes()
             .values()
-            .any(|n| runtime_parameter(g, n).is_some())
-            || !g.captured_inputs_by_node().is_empty()
+            .any(|n| runtime_parameter(g, n).is_some());
+        if !views
+            && (!g
+                .nodes()
+                .values()
+                .any(|n| n.is_default_domain() && n.op_type == "TopK")
+                || admits_source_on_backend(g, || true))
         {
             return Ok(());
         }
@@ -41,7 +51,11 @@ impl OptimizationPass for Fuse {
             .enumerate()
             .map(|(i, id)| (id, i))
             .collect::<HashMap<_, _>>();
-        let mut groups = plan(g, &order).into_iter().collect::<Vec<_>>();
+        let mut groups = if views {
+            plan(g, &order).into_iter().collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let mut claimed = groups
             .iter()
             .flat_map(|(ids, _)| ids.iter().copied())
@@ -221,6 +235,11 @@ fn selection_op(g: &Graph, n: &Node, upstream: bool) -> bool {
                 Some(DataType::Float32 | DataType::Int64 | DataType::Float16 | DataType::BFloat16)
             ) && matches!(n.inputs(),[Some(_),Some(i)] if g.value(*i).dtype()==DataType::Int64)
         }
+        "GatherElements" => {
+            !upstream
+                && matches!(data(), Some(DataType::Float32 | DataType::Int64))
+                && matches!(n.inputs(),[Some(_),Some(i)] if g.value(*i).dtype()==DataType::Int64)
+        }
         "Cast" | "Where" => true,
         "Greater" | "GreaterOrEqual" | "Less" | "LessOrEqual" | "Equal" => {
             matches!(data(), Some(DataType::Float32 | DataType::Int64))
@@ -393,6 +412,64 @@ mod tests {
             nxrt_ir::TensorData::from_raw(DataType::Int64, dims, value.to_le_bytes().to_vec());
         g.set_initializer(id, WeightRef::Inline(data.into()));
         id
+    }
+
+    #[test]
+    fn selection_normalizes_rows_beside_a_control_output() {
+        for control in [false, true] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            let x = g.create_value(DataType::Float32, static_shape([2, 5]));
+            let [values, prob, scan, normalized] =
+                std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([2, 3])));
+            let indices = g.create_value(DataType::Int64, static_shape([2, 3]));
+            let rank = g.create_value(DataType::Int64, static_shape([2, 1]));
+            let mass = g.create_value(DataType::Float32, static_shape([2, 1]));
+            let k = index(&mut g, 3, vec![1]);
+            let dim = index(&mut g, -1, vec![]);
+            g.set_inputs(vec![x]);
+            g.set_outputs(vec![indices, normalized]);
+            for (i, op, inputs, outputs) in [
+                (0, "TopK", vec![x, k], vec![values, indices]),
+                (1, "Softmax", vec![values], vec![prob]),
+                (2, "CumSum", vec![prob, dim], vec![scan]),
+                (3, "ArgMax", vec![prob], vec![rank]),
+                (4, "GatherElements", vec![scan, rank], vec![mass]),
+                (5, "Div", vec![prob, mass], vec![normalized]),
+            ] {
+                let mut n = Node::new(
+                    NodeId(i),
+                    op,
+                    inputs.into_iter().map(Some).collect(),
+                    outputs,
+                );
+                if matches!(op, "ArgMax" | "GatherElements") {
+                    n.attributes
+                        .insert("axis".into(), nxrt_ir::Attribute::Int(1));
+                }
+                g.insert_node(n);
+            }
+            if control {
+                let done = g.create_value(DataType::Bool, static_shape([2, 5]));
+                g.insert_node(Node::new(
+                    NodeId(6),
+                    "Equal",
+                    vec![Some(x), Some(x)],
+                    vec![done],
+                ));
+                g.add_output(done);
+            }
+            Fuse.run(&mut g, &PassContext::new()).unwrap();
+            g.validate().unwrap();
+            let inner = g.nodes().values().find_map(|n| body(&g, n));
+            assert_eq!(inner.is_some(), control);
+            if let Some(inner) = inner {
+                inner.validate().unwrap();
+                assert_eq!(inner.num_nodes(), 6);
+                assert_eq!(inner.outputs(), &[indices, normalized]);
+                assert_eq!(g.num_nodes(), 2);
+            }
+        }
     }
 
     #[test]

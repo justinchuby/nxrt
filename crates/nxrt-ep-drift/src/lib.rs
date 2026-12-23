@@ -971,6 +971,13 @@ fn is_control_flow(node: &Node) -> bool {
 }
 
 impl DriftProvider {
+    fn with_native_compiler(backend: Backend) -> Result<Self> {
+        Self::new(
+            backend,
+            Some(Arc::new(nxrt_executor::NativeGraphCompiler::default())),
+        )
+    }
+
     fn new(backend: Backend, graph_compiler: Option<Arc<dyn GraphKernelCompiler>>) -> Result<Self> {
         let host_backing = Arc::new(nxrt_memory_governor::LargeAllocCache::default());
         let row_host = drift::row_host::RowHost::new(nxrt_tensor::host_allocator_with_cache(
@@ -1115,6 +1122,12 @@ fn current_opset(graph: &nxrt_ir::Graph) -> Result<std::borrow::Cow<'_, nxrt_ir:
 }
 
 impl ExecutionProvider for DriftProvider {
+    fn conv_chunk_compiler(
+        &self,
+    ) -> Option<&dyn nxrt_ep_api::state_region::StateCompiler<nxrt_ir::state::ConvRegion>> {
+        Some(self)
+    }
+
     fn name(&self) -> &str {
         "ml_drift"
     }
@@ -3018,18 +3031,41 @@ fn selected_backend(
         #[cfg(not(feature = "bundle-runtime"))]
         None => return Err(format!("Set {BACKEND_PATH} or rebuild with bundle-runtime")),
     };
-    let backend = Backend::load(&path).map_err(|error| error.to_string())?;
+    let backend = matching_backend(&path, expected).map_err(|error| error.to_string())?;
+    Ok((path, backend))
+}
+
+fn matching_backend(path: &Path, expected: Option<&[u8]>) -> Result<Backend> {
+    let backend = Backend::load(path)?;
     if let Some(expected) = expected
         && expected != backend.name.as_bytes()
     {
-        return Err(format!(
-            "Requested ML Drift backend '{}' but {} provides '{}'; select the matching library",
-            String::from_utf8_lossy(expected),
-            path.display(),
-            backend.name,
-        ));
+        return Err(EpError::EpLoadFailed {
+            path: path.to_path_buf(),
+            reason: format!(
+                "Requested ML Drift backend '{}' but {} provides '{}'; select the matching library",
+                String::from_utf8_lossy(expected),
+                path.display(),
+                backend.name,
+            ),
+        });
     }
-    Ok((path, backend))
+    Ok(backend)
+}
+
+/// Explicit in-process provider for Rust callers, including typed state programs.
+/// As in the plugin factory, the port device denotes Host memory. The named
+/// ML Drift backend owns graph compilation and synchronous accelerator execution.
+///
+/// # Safety
+/// `path` must identify a trusted native library implementing the ML Drift v5
+/// ABI, including synchronous completion on failure and serialized handle use.
+pub unsafe fn open_provider(
+    path: &Path,
+    expected_backend: &str,
+) -> Result<Box<dyn ExecutionProvider>> {
+    let backend = matching_backend(path, Some(expected_backend.as_bytes()))?;
+    Ok(Box::new(DriftProvider::with_native_compiler(backend)?))
 }
 
 /// # Safety
@@ -3095,11 +3131,7 @@ pub unsafe extern "C" fn CreateEpFactories(
         // SAFETY: the ABI caller supplies a null registration or a live C string.
         let registration = unsafe { registration.as_ref().map(|_| CStr::from_ptr(registration)) };
         let provider = selected_backend(registration).and_then(|(_, backend)| {
-            DriftProvider::new(
-                backend,
-                Some(Arc::new(nxrt_executor::NativeGraphCompiler::default())),
-            )
-            .map_err(|error| error.to_string())
+            DriftProvider::with_native_compiler(backend).map_err(|error| error.to_string())
         });
         match provider {
             Ok(provider) => unsafe {

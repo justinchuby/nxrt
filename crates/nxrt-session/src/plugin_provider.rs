@@ -135,42 +135,18 @@ impl StrictDeviceRegionOffer<'_> {
     /// Compile the selected region without probing any alternate region or
     /// falling back. The strict compiler revalidates the complete boundary.
     pub fn compile(self) -> nxrt_ep_api::Result<PluginCompiledKernel> {
-        use nxrt_ep_api::abi::PluginClaimRequirement;
         let provider = self.provider;
         let (spec, library) = provider
             .identity
             .effective_configuration(provider.ep_context_override.as_ref())?;
         let graph = self.materialize()?;
-        let compilation = match self.geometry {
-            PluginDeviceGeometry::Static => {
-                PluginExecutionPlan::compile_with_device_label_and_model_path(
-                    &graph,
-                    Some(self.initializers),
-                    &library,
-                    spec.registration(),
-                    spec.device_label(),
-                    provider.cpu.clone(),
-                    PluginClaimRequirement::AtLeastOneNode,
-                    self.model_path.as_deref(),
-                )
-            }
-            PluginDeviceGeometry::Symbolic => {
-                // SAFETY: the provider's strict Device registration certifies
-                // explicit extent submission, exactly as in whole-session Compile.
-                unsafe {
-                    PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(
-                        &graph,
-                        Some(self.initializers),
-                        &library,
-                        spec.registration(),
-                        spec.device_label(),
-                        provider.cpu.clone(),
-                        PluginClaimRequirement::AtLeastOneNode,
-                        self.model_path.as_deref(),
-                    )
-                }
-            }
-        }?;
+        let compilation = provider.compile_device_region(
+            &graph,
+            self.initializers,
+            &spec,
+            &library,
+            self.model_path.as_deref(),
+        )?;
         compilation.plan().kernel(0).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "provider '{}' did not compile the selected Device region {:?}; query a new offer after correcting the provider configuration",
@@ -466,6 +442,45 @@ impl PluginExecutionProvider {
         )
     }
 
+    fn compile_device_region<'g>(
+        &self,
+        graph: &'g Graph,
+        initializers: &dyn InitializerResolver,
+        spec: &NativePluginSpec,
+        library: &PluginLibrary,
+        model_path: Option<&Path>,
+    ) -> nxrt_ep_api::Result<nxrt_ep_api::abi::PluginGraphCompilation<'g>> {
+        use nxrt_ep_api::abi::PluginClaimRequirement;
+        let requirement = PluginClaimRequirement::AtLeastOneNode;
+        if spec.contract().uses_symbolic_geometry() {
+            // SAFETY: the strict registration certifies explicit extent
+            // submission for this exact plugin and configuration.
+            unsafe {
+                PluginExecutionPlan::compile_plan_with_explicit_device_extents_with_requirement(
+                    graph,
+                    Some(initializers),
+                    library,
+                    spec.registration(),
+                    spec.device_label(),
+                    self.cpu.clone(),
+                    requirement,
+                    model_path,
+                )
+            }
+        } else {
+            PluginExecutionPlan::compile_with_device_label_and_model_path(
+                graph,
+                Some(initializers),
+                library,
+                spec.registration(),
+                spec.device_label(),
+                self.cpu.clone(),
+                requirement,
+                model_path,
+            )
+        }
+    }
+
     pub(crate) fn automatic_device_offers<'a>(
         &'a self,
         graph: &'a Graph,
@@ -525,14 +540,11 @@ impl PluginExecutionProvider {
         let whole_decline = if let Some(error) = declined {
             error
         } else {
-            match PluginExecutionPlan::compile_with_device_label_and_model_path(
+            match self.compile_device_region(
                 &projection,
-                Some(initializers),
+                initializers,
+                &spec,
                 &library,
-                spec.registration(),
-                spec.device_label(),
-                self.cpu.clone(),
-                nxrt_ep_api::abi::PluginClaimRequirement::AtLeastOneNode,
                 model_path.as_deref(),
             ) {
                 Ok(compilation) => {
@@ -989,7 +1001,7 @@ impl PluginExecutionProvider {
 
     /// A standard plugin may enumerate its own ordinal during Compile.
     /// Every split cover needs its assignment before any region compiles.
-    pub(crate) fn static_region_device(
+    pub(crate) fn region_device(
         &self,
         policy: crate::hetero::DeviceCoverPolicy,
     ) -> crate::Result<Option<DeviceId>> {
@@ -998,9 +1010,10 @@ impl PluginExecutionProvider {
         let assigned = |index| DeviceId::new(self.spec().device_type(), index);
         let binding = self.spec().contract().resident_binding();
         match (binding, policy) {
-            (Some((PluginDeviceFactory::Governed(memory), PluginDeviceGeometry::Static)), _) =>
+            (Some((PluginDeviceFactory::Governed(memory), PluginDeviceGeometry::Static)), _)
+            | (Some((PluginDeviceFactory::Governed(memory), _)), DeviceCoverPolicy::WholeDevice) =>
                 Ok(Some(assigned(memory.ordinal()))),
-            (Some((PluginDeviceFactory::Standard(_), PluginDeviceGeometry::Static)), DeviceCoverPolicy::WholeDevice) => {
+            (Some((PluginDeviceFactory::Standard(_), _)), DeviceCoverPolicy::WholeDevice) => {
                 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
                 if let Some(DevicePlacement::Probe { ordinal }) = self.device_placement {
                     return Ok(Some(assigned(ordinal)));
@@ -1024,10 +1037,8 @@ impl PluginExecutionProvider {
     }
 
     pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
-        if !matches!(
-            self.spec().contract().resident_binding(),
-            Some((_, PluginDeviceGeometry::Static))
-        ) || self.ep_context_override.is_some()
+        if self.spec().contract().resident_binding().is_none()
+            || self.ep_context_override.is_some()
             || self
                 .spec()
                 .options()
@@ -1035,6 +1046,9 @@ impl PluginExecutionProvider {
                 .is_some_and(|value| value != "0")
         {
             return Ok(None);
+        }
+        if self.spec().contract().uses_symbolic_geometry() {
+            return Ok(Some(DevicePlacement::Whole));
         }
         let Some(memory) = self.device_placement else {
             return Ok(Some(DevicePlacement::Whole));
@@ -2105,31 +2119,55 @@ fn changed_plugin_verification(
 }
 
 fn verified_plugin_projection<'graph>(
-    graph: Cow<'graph, Graph>,
+    mut graph: Cow<'graph, Graph>,
     matcher: Option<&PluginFunctionMatcher>,
 ) -> Cow<'graph, Graph> {
-    if let Some(matcher) = matcher
-        && has_model_function_catalog(&graph)
-    {
-        let mut projection = graph.as_ref().clone();
-        attach_model_function_specializations(&graph, &graph, &mut projection, matcher);
-        Cow::Owned(projection)
-    } else {
-        graph
+    if !has_model_function_catalog(&graph) {
+        return graph;
     }
+    // Strict Device regions have no child graphs. Reuse the source when
+    // its tags agree with the pinned image, including for large catalogs.
+    if graph.subgraphs().is_empty() {
+        for (id, tag) in plugin_tag_changes(&graph, &graph, matcher) {
+            graph
+                .to_mut()
+                .node_mut(id)
+                .set_verified_function_specialization(tag);
+        }
+        return graph;
+    }
+    let mut projection = graph.as_ref().clone();
+    attach_model_function_specializations(&graph, &graph, &mut projection, matcher);
+    Cow::Owned(projection)
+}
+
+fn plugin_tag_changes(
+    graph: &Graph,
+    catalog: &Graph,
+    matcher: Option<&PluginFunctionMatcher>,
+) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
+    // A tag stamped at ingress is not the pinned plugin's authorization.
+    // A missing matcher clears any retained tags on the private projection.
+    graph
+        .nodes()
+        .iter()
+        .filter_map(|(id, node)| {
+            let tag = verified_model_function(graph, catalog, id, matcher)
+                .filter(|&tag| tag > 1)
+                .and_then(std::num::NonZeroU8::new);
+            (tag != node.verified_function_specialization()).then_some((id, tag))
+        })
+        .collect()
 }
 
 fn attach_model_function_specializations(
     graph: &Graph,
     inherited: &Graph,
     projection: &mut Graph,
-    matcher: &PluginFunctionMatcher,
+    matcher: Option<&PluginFunctionMatcher>,
 ) {
     let catalog = model_function_catalog(graph, inherited);
-    for id in graph.nodes().keys() {
-        let tag = verified_model_function(graph, catalog, id, Some(matcher))
-            .filter(|&tag| tag > 1)
-            .and_then(std::num::NonZeroU8::new);
+    for (id, tag) in plugin_tag_changes(graph, catalog, matcher) {
         projection
             .node_mut(id)
             .set_verified_function_specialization(tag);
@@ -3282,7 +3320,12 @@ pub(crate) mod domain_tests {
                     .build()
                     .unwrap()
             };
-            let session = build();
+            let mut session = build();
+            assert_eq!(session.heterogeneous_plan().unwrap().partitions.len(), 1);
+            // The output-only symbol has no implicit relation to the input.
+            let empty = crate::Tensor::from_f32(&[0], &[]).unwrap();
+            let err = session.run(&[("past", &empty)]).unwrap_err();
+            assert!(err.to_string().contains("unresolved symbol"), "{err}");
             let other = build();
             let resident = provider
                 .prepare_resident_invocation(&session, &[PluginOutputDisposition::Resident])
@@ -3324,15 +3367,22 @@ pub(crate) mod domain_tests {
                     .contains("unresolved symbol")
             );
             assert_eq!(unsafe { streams() }, before);
-            let mut initial = resident
-                .run(
-                    vec![PluginDeviceInput::Host(&[])],
-                    Some(&HashMap::from([(past, 0), (present, 1)])),
-                )
+            let empty = resident
+                .resolve_resident(Some(&HashMap::from([(past, 0), (present, 1)])))
                 .unwrap();
-            let PluginDeviceOutput::Resident(initial) = initial.remove(0) else {
-                panic!("expected resident output")
-            };
+            let seed_port = empty.upload_input(0, &[], &mut None).unwrap();
+            let mut reclaimed = Some(seed_port.try_into_allocation().ok().unwrap());
+            let seed_port = empty.upload_input(0, &[], &mut reclaimed).unwrap();
+            assert!(reclaimed.is_none());
+            let stream = resident.open_device_stream().unwrap();
+            let mut loans = vec![stream.allocate(size_of::<f32>()).unwrap()];
+            let initial = empty
+                .prepare_budgeted_dispatch(&stream, &[&seed_port], &mut loans, &mut Vec::new(), 0)
+                .unwrap()
+                .run()
+                .unwrap()
+                .outputs
+                .remove(0);
             let mut outputs = resident
                 .run(vec![PluginDeviceInput::Resident(&initial)], Some(&first))
                 .unwrap();

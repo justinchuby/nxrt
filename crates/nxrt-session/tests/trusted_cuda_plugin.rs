@@ -3,7 +3,6 @@
 use std::{path::PathBuf, sync::Arc};
 
 use nxrt_ep_api::DeviceGraphExecutable;
-use nxrt_ep_api::abi::PluginPartitionArtifact;
 use nxrt_ep_api::device_recording::FixedReplayStorage;
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, DeviceType, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
@@ -765,15 +764,7 @@ fn check_configured_fixed_pair_replay(
     let ledger = new_ledger();
     let mut gpu = build(source.clone(), true, ledger.clone())?;
     assert!(gpu.execution_provider_fallback_report().is_none());
-    assert_eq!(gpu.graph().num_nodes(), 1);
-    let artifact = gpu
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("one exact configured CUDA partition");
+    assert_whole_cuda(&gpu);
     let in_slot = |name| {
         gpu.inputs()
             .iter()
@@ -792,7 +783,7 @@ fn check_configured_fixed_pair_replay(
     ];
     let mut dispositions = [PluginOutputDisposition::Resident; 3];
     dispositions[out_slot("y")] = PluginOutputDisposition::Host;
-    let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+    let invocation = gpu.prepare_resident_invocation(&dispositions)?;
     let query_symbol = if transition {
         let [_, nxrt_ir::Dim::Symbolic(symbol)] = source.value(source.inputs()[5]).shape() else {
             panic!("transition positions must share the declared width symbol");
@@ -1100,15 +1091,7 @@ fn check_configured_fixed_pair_replay(
                 continue;
             }
         };
-        assert_eq!(ordinary.graph().num_nodes(), 1);
-        let artifact = ordinary
-            .graph()
-            .nodes()
-            .values()
-            .next()
-            .unwrap()
-            .runtime_artifact::<PluginPartitionArtifact>()
-            .expect("strict CUDA partition");
+        assert_whole_cuda(&ordinary);
         let input = |name| {
             ordinary
                 .inputs()
@@ -1128,7 +1111,7 @@ fn check_configured_fixed_pair_replay(
         for (_, carry) in pairs {
             dispositions[carry] = PluginOutputDisposition::Resident;
         }
-        let invocation = artifact.kernel().prepare_device_invocation(&dispositions)?;
+        let invocation = ordinary.prepare_resident_invocation(&dispositions)?;
         let error = invocation
             .prepare_fixed_pair_replay(&HashMap::new(), &pairs, storage)
             .err()
@@ -1574,17 +1557,8 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
 
     let mut session = build(false, false, false, false)?;
     assert!(session.execution_provider_fallback_report().is_none());
-    assert_eq!(session.graph().num_nodes(), 1);
-    let artifact = session
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("strict configured partition");
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
-    let projected = artifact.shape_graph();
+    assert_whole_cuda(&session);
+    let projected = session.graph();
     assert_eq!(
         projected.inputs().len(),
         1,
@@ -1618,17 +1592,8 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
     );
     let mut decoder = build(true, false, false, false)?;
     assert!(decoder.execution_provider_fallback_report().is_none());
-    assert_eq!(decoder.graph().num_nodes(), 1);
-    let artifact = decoder
-        .graph()
-        .nodes()
-        .values()
-        .next()
-        .unwrap()
-        .runtime_artifact::<PluginPartitionArtifact>()
-        .expect("configured CUDA decoder partition");
-    let projected = artifact.shape_graph();
-    assert_eq!(artifact.kernel().registered_device_ordinal(), Some(0));
+    assert_whole_cuda(&decoder);
+    let projected = decoder.graph();
     assert_eq!(
         projected.inputs().len(),
         1,

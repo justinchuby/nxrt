@@ -59,7 +59,6 @@ use nxrt_ir::{
     as_static_shape,
 };
 use nxrt_loader::WeightStore;
-use nxrt_tensor::input::RunInput;
 
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
@@ -431,6 +430,17 @@ fn plan_transfers(
 pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
     validate_mixed_tensor_graph(graph)?;
     validate_static_values(graph, graph.values().keys())
+}
+
+pub(crate) fn validate_device_source(
+    graph: &Graph,
+    plugin: &crate::PluginExecutionProvider,
+) -> Result<()> {
+    if plugin.spec().contract().uses_symbolic_geometry() {
+        validate_mixed_tensor_graph(graph)
+    } else {
+        validate_execution_subset(graph)
+    }
 }
 
 fn validate_mixed_tensor_graph(graph: &Graph) -> Result<()> {
@@ -1083,11 +1093,11 @@ impl HeterogeneousExecutor {
         let (mut providers, device_id) =
             Self::device_cover_providers(host, device.clone(), plugin, policy)?;
         match validate_region_source(graph, &providers, limits)
-            .and_then(|()| validate_execution_subset(graph))
+            .and_then(|()| validate_device_source(graph, plugin))
         {
             Ok(()) => {}
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
-                tracing::trace!(%placement_summary, "declining automatic static mixed Device cover");
+                tracing::trace!(%placement_summary, "declining automatic Device cover");
                 return Ok(None);
             }
             Err(error) => return Err(error),
@@ -1318,7 +1328,7 @@ impl HeterogeneousExecutor {
         plugin: &crate::PluginExecutionProvider,
         policy: DeviceCoverPolicy,
     ) -> Result<([ProviderPlacement; 2], Option<DeviceId>)> {
-        let device_id = plugin.static_region_device(policy)?;
+        let device_id = plugin.region_device(policy)?;
         if host.device_type() != DeviceType::Cpu {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary:
@@ -3041,6 +3051,7 @@ struct DeviceCall {
 /// Host result separate until the Device receipt arrives. A CPU failure must
 /// neither abandon an unfenced stream nor invalidate a healthy capture.
 struct DeviceRun<'a, 'input> {
+    extents: &'a HashMap<nxrt_ir::SymbolId, usize>,
     inputs: RegionInputs<'input>,
     residents: &'a mut RegionValues,
     bound: Option<&'a HostBindings>,
@@ -3102,43 +3113,24 @@ struct ProducerPort {
 
 struct DevicePorts {
     producers: Box<[Option<ProducerPort>]>,
-    output_bytes: Box<[usize]>,
 }
 
 impl DevicePorts {
     fn plan(
-        graph: &Graph,
         region: usize,
         ep: EpId,
         inputs: &[ValueId],
         outputs: &[ValueId],
         produced: &mut HashMap<(ValueId, EpId), ProducerPort>,
-    ) -> Result<Self> {
+    ) -> Self {
         let producers = inputs
             .iter()
             .map(|&id| produced.get(&(id, ep)).copied())
             .collect();
-        let output_bytes = outputs
-            .iter()
-            .enumerate()
-            .map(|(output, &value)| {
-                let metadata = graph.value(value);
-                let Some(bytes) = as_static_shape(metadata.shape())
-                    .and_then(|shape| nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape))
-                else {
-                    return Err(SessionError::Internal(format!(
-                        "Device region {region} output #{} needs a concrete, representable byte length",
-                        value.0,
-                    )));
-                };
-                produced.insert((value, ep), ProducerPort { region, output });
-                Ok(bytes)
-            })
-            .collect::<Result<_>>()?;
-        Ok(Self {
-            producers,
-            output_bytes,
-        })
+        for (output, &value) in outputs.iter().enumerate() {
+            produced.insert((value, ep), ProducerPort { region, output });
+        }
+        Self { producers }
     }
 
     // A previously submitted producer is already resident. Only outputs in
@@ -3149,14 +3141,14 @@ impl DevicePorts {
     }
 
     fn allocate(
-        &self,
+        resolved: &nxrt_ep_api::abi::ResolvedDeviceInvocation<'_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         mut workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<Vec<PluginDeviceAllocation>> {
-        self.output_bytes
-            .iter()
+        resolved
+            .output_bytes()
             .map(
-                |&bytes| match workspace.as_deref_mut().and_then(|w| w.take_port(bytes)) {
+                |bytes| match workspace.as_deref_mut().and_then(|w| w.take_port(bytes)) {
                     Some(port) => Ok(port),
                     None => stream.allocate(bytes).map_err(Into::into),
                 },
@@ -3726,13 +3718,12 @@ impl HeterogeneousExecutor {
                     partition.outputs.len()
                 ];
                 let ports = DevicePorts::plan(
-                    &graph,
                     index,
                     partition.ep,
                     &inputs,
                     &partition.outputs,
                     &mut device_ports,
-                )?;
+                );
                 partition_executors.push(PartitionExecutor {
                     partition: partition.clone(),
                     input_feeds: inputs
@@ -4235,16 +4226,21 @@ impl HeterogeneousExecutor {
     }
 
     fn upload_device_inputs(
-        &mut self,
+        &self,
+        extents: &HashMap<nxrt_ir::SymbolId, usize>,
         index: usize,
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
         mut workspace: Option<&mut DeviceWorkspace>,
-    ) -> Result<()> {
+    ) -> Result<(nxrt_ep_api::abi::ResolvedDeviceInvocation<'_>, usize)> {
         let part = &self.partitions[index];
         let PartitionRunner::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
+        let resolved = call
+            .invocation
+            .resolve_resident(call.invocation.requires_extents().then_some(extents))?;
+        let mut transfers = 0;
         for (slot, input) in part.input_feeds.iter().enumerate() {
             let RegionInput {
                 value,
@@ -4257,7 +4253,6 @@ impl HeterogeneousExecutor {
             let (bytes, transfer) = match source {
                 InputSource::Resident => continue,
                 InputSource::External => {
-                    let shape = shape();
                     let ProducerlessSource::ExternalInput(tensor) =
                         Self::producerless_source(&self.graph, *value, &self.inputs, inputs)?
                     else {
@@ -4265,14 +4260,8 @@ impl HeterogeneousExecutor {
                             "Device initializer '{name}' was projected as a runtime input; compile with owned immutable initializers"
                         )));
                     };
-                    if tensor.dtype() != metadata.dtype() || tensor.shape() != shape {
-                        return Err(SessionError::Internal(format!(
-                            "Device graph input '{name}' expects {:?} {shape:?}, got {:?} {:?}; supply a matching contiguous Host tensor",
-                            metadata.dtype(),
-                            tensor.dtype(),
-                            tensor.shape(),
-                        )));
-                    }
+                    // TensorInputPlan checked dtype, shape and repeated symbols
+                    // for this feed before resolving the compiled boundary.
                     (tensor.host_bytes()?, false)
                 }
                 InputSource::Materialize(transfer) => {
@@ -4303,16 +4292,11 @@ impl HeterogeneousExecutor {
             let mut port = workspace
                 .as_deref_mut()
                 .and_then(|w| w.take_port(bytes.len()));
-            let tensor = if port.is_some() {
-                call.invocation
-                    .upload_input_into(slot, bytes, &mut port, None)?
-            } else {
-                call.invocation.upload_input(slot, bytes, None)?
-            };
+            let tensor = resolved.upload_input(slot, bytes, &mut port)?;
             residents.insert((*value, part.partition.ep), RegionValue::Opaque(tensor));
-            self.last_transfer_count += usize::from(transfer);
+            transfers += usize::from(transfer);
         }
-        Ok(())
+        Ok((resolved, transfers))
     }
 
     fn run_device_regions(
@@ -4343,7 +4327,8 @@ impl HeterogeneousExecutor {
                         Ok(PluginDeviceInput::Host(tensor.host_bytes()?))
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let mut outputs = invocation.run(inputs, None)?;
+                let mut outputs =
+                    invocation.run(inputs, invocation.requires_extents().then_some(run.extents))?;
                 let Some(PluginDeviceOutput::Host(bytes)) = outputs.pop() else {
                     return Err(SessionError::Internal("synchronous Device call omitted its Host result. Check the compiled output disposition".into()));
                 };
@@ -4367,7 +4352,13 @@ impl HeterogeneousExecutor {
             }
         }
         let mut workspace = lane.workspace.as_deref_mut();
-        self.upload_device_inputs(index, run.inputs, run.residents, workspace.as_deref_mut())?;
+        let (resolved, transfers) = self.upload_device_inputs(
+            run.extents,
+            index,
+            run.inputs,
+            run.residents,
+            workspace.as_deref_mut(),
+        )?;
         let part = &self.partitions[index];
         let PartitionRunner::Device(call) = &part.runner else {
             unreachable!("selected Device partition runner");
@@ -4384,6 +4375,7 @@ impl HeterogeneousExecutor {
             })
             .count();
         if count != 0 {
+            self.last_transfer_count += transfers;
             self.run_device_sequence(index, count, run, stream, workspace)?;
             return Ok(count);
         }
@@ -4393,7 +4385,7 @@ impl HeterogeneousExecutor {
             .iter()
             .map(|input| input.device_tensor(run.residents))
             .collect::<Result<Vec<_>>>()?;
-        let mut outputs = call.ports.allocate(stream, workspace.as_deref_mut())?;
+        let mut outputs = DevicePorts::allocate(&resolved, stream, workspace.as_deref_mut())?;
         // Ordered calls above require a separate scratch-free certificate.
         // Dynamic regions can reuse backing only as each request arrives.
         let mut cold = Vec::new();
@@ -4401,17 +4393,16 @@ impl HeterogeneousExecutor {
             Some(cache) => cache.region_scratch.entry(index).or_default(),
             None => &mut cold,
         };
-        let completed = call
-            .invocation
+        let completed = resolved
             .prepare_budgeted_dispatch(
                 stream,
                 &inputs,
                 &mut outputs,
                 loans,
                 self.device_scratch_bytes,
-                None,
             )?
             .run()?;
+        self.last_transfer_count += transfers;
         *loans = completed.scratch;
         Self::publish_device_outputs(part, completed.outputs, run.residents)?;
         Ok(1)
@@ -4479,7 +4470,8 @@ impl HeterogeneousExecutor {
                         .map(DeviceDispatchInput::Resident)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let mut outputs = call.ports.allocate(stream, workspace.as_deref_mut())?;
+            let resolved = call.invocation.resolve_resident(None)?;
+            let mut outputs = DevicePorts::allocate(&resolved, stream, workspace.as_deref_mut())?;
             dispatches.push(call.invocation.prepare_sequence_dispatch(
                 stream,
                 &inputs,
@@ -4622,7 +4614,9 @@ impl HeterogeneousExecutor {
                     return Ok(0);
                 }
                 let mut private = RegionValues::new();
-                self.upload_device_inputs(first, run.inputs, &mut private, None)?;
+                let (_, transfers) =
+                    self.upload_device_inputs(run.extents, first, run.inputs, &mut private, None)?;
+                self.last_transfer_count += transfers;
                 // Like an eager certified submission, every call is prepared
                 // with an empty scratch loan on this exact stream.
                 let mut dispatches =
@@ -4798,9 +4792,9 @@ impl HeterogeneousExecutor {
         if matches!(inputs, RegionInputs::ScopedHost(_)) {
             self.require_host_schedule()?;
         }
-        self.inputs.bind(inputs, |_| false)?;
+        let extents = self.inputs.bind_extents(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
-        self.dispatch(inputs, lane, Publication::Tensors(&mut outputs))?;
+        self.dispatch(inputs, &extents, lane, Publication::Tensors(&mut outputs))?;
         Ok(outputs)
     }
 
@@ -4809,25 +4803,32 @@ impl HeterogeneousExecutor {
         inputs: &[(&str, &Tensor)],
     ) -> Result<Vec<crate::SessionOutput>> {
         let inputs = RegionInputs::Tensors(inputs);
-        self.inputs.bind(inputs, |_| false)?;
+        let extents = self.inputs.bind_extents(inputs, |_| false)?;
         let mut outputs = Vec::with_capacity(self.outputs.len());
-        self.dispatch(inputs, None, Publication::Values(&mut outputs))?;
+        self.dispatch(inputs, &extents, None, Publication::Values(&mut outputs))?;
         Ok(outputs)
     }
 
     fn dispatch(
         &mut self,
         inputs: RegionInputs<'_>,
+        extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: Option<&mut DeviceLane>,
         target: Publication<'_>,
     ) -> Result<()> {
         let Some(lane) = lane else {
-            return self.execute_bound_plan(inputs, &mut DeviceLane::default(), target, None);
+            return self.execute_bound_plan(
+                inputs,
+                extents,
+                &mut DeviceLane::default(),
+                target,
+                None,
+            );
         };
         if self.first_device.is_some() {
             lane.workspace.get_or_insert_default();
         }
-        let result = self.execute_bound_plan(inputs, lane, target, None);
+        let result = self.execute_bound_plan(inputs, extents, lane, target, None);
         if result.is_err() {
             // Submitted, unfenced loans belong to runtime quarantine.
             // Only previously completed loans can still be here.
@@ -4874,6 +4875,7 @@ impl HeterogeneousExecutor {
     fn execute_bound_plan(
         &mut self,
         inputs: RegionInputs<'_>,
+        extents: &HashMap<nxrt_ir::SymbolId, usize>,
         lane: &mut DeviceLane,
         mut publication: Publication<'_>,
         mut append: Option<fixed_append::Submission<'_, '_>>,
@@ -4899,6 +4901,7 @@ impl HeterogeneousExecutor {
                 }
                 (PartitionRunner::Device(_), None) => {
                     let mut run = DeviceRun {
+                        extents,
                         inputs,
                         residents: &mut residents,
                         bound: match &publication {
@@ -5008,8 +5011,12 @@ impl HeterogeneousExecutor {
                         | RegionValue::Opaque(_)
                         | RegionValue::FixedOutput { .. }) => {
                             let metadata = self.graph.value(value);
-                            let shape =
-                                as_static_shape(metadata.shape()).expect("validated static shape");
+                            let shape = metadata.shape().iter().map(|dim| match dim {
+                                nxrt_ir::Dim::Static(n) => Ok(*n),
+                                nxrt_ir::Dim::Symbolic(s) => extents.get(s).copied().ok_or_else(|| SessionError::Internal(format!(
+                                    "Device output #{} requires an unbound extent {s:?}. Supply all output dimensions through prepare_resident_invocation", value.0
+                                ))),
+                            }).collect::<Result<Vec<_>>>()?;
                             let output = Self::with_device_readback(&source, lane, |bytes| {
                                 Ok(Tensor::from_raw(metadata.dtype(), shape, bytes)?)
                             })?;

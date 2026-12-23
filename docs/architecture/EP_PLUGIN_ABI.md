@@ -363,11 +363,20 @@ Referenced provider-owned initializers stay in the Compile projection, not in
 the invocation input list. Unused initializers are not projected or uploaded.
 The plugin still routes its internal kernel slots.
 
-Ordinary strict Device sessions with static tensor graphs compile a complete
+Ordinary strict Device sessions with static or explicit symbolic geometry compile a complete
 claim on one factory. The session retains the source graph and declared
 ports. The plugin can register its own device during
 construction. A preassigned ordinal must match the compiled program.
 Single-region execution requires no repeated-Compile guarantee.
+
+A symbolic registration requires a whole claim. Each call binds symbols from
+the supplied feeds, validates all boundary extents before the first upload
+and sizes output loans from that resolved contract. An empty seed owns a
+registered token and skips the copy. Output-only symbols require explicit
+bindings through a prepared resident invocation. A lane can reuse its stream
+and exact-size loans across calls of different lengths. Ordered static capture
+remains unavailable for symbolic calls. A certified fixed append writer uses
+its own capacity and publishes the new prefix after all outputs succeed.
 
 Only a typed coverage miss permits split discovery. A malformed claim or
 failed capability or Compile callback ends construction. A split requires
@@ -381,8 +390,13 @@ A session with a shared weight group accepts only the complete
 Device claim. It retains the original group guard. Preparing that invocation
 proves the plugin's semantic inventory is stateless, so explicit feedback can
 use the normal publication protocol. Plans with other participants retain
-their state inventory restrictions. Symbolic profiles, model-local functions,
-export, a different caller fallback or advanced execution resources keep
+their state inventory restrictions. A graph retaining model-local calls
+requires one complete claim. Native checks the pinned plugin's candidacy
+tag against both the declaration and the encoded executable body. The
+strict Device contract independently checks the canonical operation before
+Compile. The source plan retains the original node IDs and immutable weights.
+A missing matcher or a mismatched body cannot authorize a packed operation.
+Export, a different caller fallback or advanced execution resources keep
 the original exclusive path.
 
 The built-in governed CUDA selector permits split discovery by default and
