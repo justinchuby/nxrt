@@ -844,8 +844,13 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
     if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19 || mode == 21)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
-    if (mode == 19) {
-        if (streams && *streams) append_upload_bytes += bytes;
+    if (mode == 19 || mode == 20) {
+        // Synchronous uploads and downloads can both omit the stream.
+        const OrtMemoryInfo *memory;
+        OrtMemoryInfoDeviceType source;
+        CHECK(api->GetTensorMemoryInfo(src[0], &memory));
+        api->MemoryInfoGetDeviceType(memory, &source);
+        if (source == OrtMemoryInfoDeviceType_CPU) append_upload_bytes += bytes;
         else append_download_bytes += bytes;
     }
     if (mode == 21) growth_bytes += bytes;
