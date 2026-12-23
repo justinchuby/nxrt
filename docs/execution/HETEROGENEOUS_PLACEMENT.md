@@ -400,6 +400,13 @@ shape, alias and storage constraints as execution without creating region
 loans. Each call returns an empty ID set to its own context, including on
 failure. A supplied port can change or disappear on the next call.
 
+Each context also retains a slot for each region that has accepted a
+projection or an external loan. On return, including a rejected call, it
+drops all projections and loans and clears the transfer-statistic order.
+Only empty vector capacity and the region-to-slot index survive. A previously
+used slot with no current binding does not block independent CPU execution
+during a Device submission. Reservation skips this table entirely.
+
 Workspace reservation, eager execution and replay share reusable port maps
 keyed by region-local value and role. Each invocation claims its slots again,
 including projected device ports and scoped Host inputs. Duplicate owners

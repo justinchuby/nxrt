@@ -3987,7 +3987,7 @@ impl DeviceRun<'_, '_> {
         let mut count = last.independent_cpu;
         if let Some(bound) = self.bound {
             count = (next..next + count)
-                .take_while(|index| !bound.regions.contains_key(index))
+                .take_while(|&index| !bound.has_bindings(index))
                 .count();
         }
         if count == 0 {
@@ -4428,8 +4428,8 @@ pub(crate) struct RegionRouting {
     private_feed: Option<(NativeRegionId, ValueId)>,
     // Authorizations belong to this exact compiled writer, never its sibling.
     persistent_aliases: HashSet<(ValueId, ValueId)>,
-    // Empty between invocations. Only the source-graph ID table is reusable.
-    scratch_bound_ports: HashSet<ValueId>,
+    // Only port identities and empty binding capacity survive a call.
+    scratch_bindings: HostBindings<'static>,
     host_output_allocator: Option<crate::HostTensorAllocator>,
     leases: BoundaryLeases,
     // Stays set after failed retirement, even if a prefix was restored.
@@ -4976,7 +4976,7 @@ impl RegionRouting {
                     .map(|feed| (index, feed.value))
             }),
             persistent_aliases: Default::default(),
-            scratch_bound_ports: Default::default(),
+            scratch_bindings: Default::default(),
             host_output_allocator,
             program,
             last_transfer_count: 0,
@@ -5372,11 +5372,7 @@ impl RegionRouting {
         plan: Option<&mut HostBindings<'_>>,
     ) -> Result<()> {
         let part = &self.program.steps[partition_index];
-        let caller = plan.and_then(|plan| {
-            plan.regions
-                .get_mut(&partition_index)
-                .map(|group| (&plan.bound, group))
-        });
+        let caller = plan.and_then(|plan| plan.caller(partition_index));
         let RegionTarget::Native(index) = part.runner else {
             unreachable!("expected native partition runner");
         };
