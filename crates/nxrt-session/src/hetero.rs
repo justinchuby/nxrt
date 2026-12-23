@@ -79,7 +79,7 @@ use transfers::{TransferBatch, TransferRecovery};
 mod fixed_append;
 pub use fixed_append::FixedAppendLane;
 mod host_bindings;
-use host_bindings::{BoundaryPorts, HostBindings, RegionBindings};
+use host_bindings::{BoundaryPorts, HostBindings};
 
 /// Exhaustive source classification for a value with no producing node.
 ///
@@ -4365,6 +4365,8 @@ pub(crate) struct RegionRouting {
     private_feed: Option<(NativeRegionId, ValueId)>,
     // Authorizations belong to this exact compiled writer, never its sibling.
     persistent_aliases: HashSet<(ValueId, ValueId)>,
+    // Empty between invocations. Only the source-graph ID table is reusable.
+    scratch_bound_ports: HashSet<ValueId>,
     host_output_allocator: Option<crate::HostTensorAllocator>,
     leases: BoundaryLeases,
     // Stays set after failed retirement, even if a prefix was restored.
@@ -4894,6 +4896,7 @@ impl RegionRouting {
                     .map(|feed| (index, feed.value))
             }),
             persistent_aliases: Default::default(),
+            scratch_bound_ports: Default::default(),
             host_output_allocator,
             program,
             last_transfer_count: 0,
@@ -5286,9 +5289,14 @@ impl RegionRouting {
         inputs: RegionInputs<'_>,
         residents: &mut RegionValues,
         lane: Option<&DeviceLane>,
-        mut caller: Option<&mut RegionBindings<'_>>,
+        plan: Option<&mut HostBindings<'_>>,
     ) -> Result<()> {
         let part = &self.program.steps[partition_index];
+        let caller = plan.and_then(|plan| {
+            plan.regions
+                .get_mut(&partition_index)
+                .map(|group| (&plan.bound, group))
+        });
         let RegionTarget::Native(index) = part.runner else {
             unreachable!("expected native partition runner");
         };
@@ -5322,7 +5330,7 @@ impl RegionRouting {
         {
             if caller
                 .as_ref()
-                .is_some_and(|ports| ports.inputs.contains(value))
+                .is_some_and(|(bound, _)| bound.contains(value))
             {
                 continue;
             }
@@ -5369,7 +5377,7 @@ impl RegionRouting {
             if metadata.dtype() == DataType::String
                 || caller
                     .as_ref()
-                    .is_some_and(|ports| ports.outputs.contains(&value))
+                    .is_some_and(|(bound, _)| bound.contains(&value))
             {
                 continue;
             }
@@ -5393,6 +5401,7 @@ impl RegionRouting {
             output_residents.push((value, resident));
         }
 
+        let mut caller = caller.map(|(_, group)| group);
         let mut bindings = caller
             .as_deref_mut()
             .map(|ports| std::mem::take(&mut ports.loans))
@@ -6374,10 +6383,7 @@ impl RegionRouting {
                         inputs,
                         &mut residents,
                         Some(lane),
-                        publication
-                            .bindings
-                            .as_deref_mut()
-                            .and_then(|plan| plan.regions.get_mut(&start)),
+                        publication.bindings.as_deref_mut(),
                     )?;
                     (CompletedBatch::Ordinary(1), 0)
                 }
