@@ -1821,6 +1821,7 @@ pub struct HostRegionOffers {
     offers: Vec<HostRegionOffer>,
     limits: OnnxLoadLimits,
     preparation: crate::PreparationOptions,
+    // An eagerly queried snapshot must not re-query work reported as unknown.
     required_work_collected: bool,
 }
 

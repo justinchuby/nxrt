@@ -3976,13 +3976,14 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
     };
     assert!(matches!(error, SessionError::Internal(message) if message == "resource check failed"));
 
+    let outputs = graph.outputs().to_vec();
     let mut session = builder()
         .compiled_host_placement(move |cover| {
             let [region] = cover.partitions.as_slice() else {
                 panic!("private control flow must remain in one region");
             };
             assert_eq!(region.nodes, nodes);
-            assert_eq!(region.outputs, graph.outputs());
+            assert_eq!(region.outputs, outputs);
             assert!(cover.transfers.is_empty());
             admissions.lock().unwrap().push(region.ep);
             Ok(region.ep == EpId(2))
@@ -4004,6 +4005,17 @@ fn private_control_flow_resource_admission_compares_only_exact_whole_offers() {
         .run(&[("condition", &condition), ("x", &x)])
         .unwrap();
     assert_eq!(actual[0].to_vec_f32(), [0., 2., 0., 4.]);
+
+    let Err(error) = builder().compiled_host_placement(|_| Ok(true)).build() else {
+        panic!("a failed estimation for an admitted offer must not retry a different cover");
+    };
+    assert!(matches!(
+        error,
+        SessionError::Ep(nxrt_ep_api::EpError::KernelFailed(message))
+            if message == "resource-declined control-flow offer was priced"
+    ));
+    assert_eq!(denied.host_work_queries.load(Ordering::Relaxed), 1);
+    assert!(denied.compiled_host_claims.lock().unwrap().is_empty());
 }
 
 #[test]
