@@ -1,6 +1,65 @@
 //! One run's canonical host inputs, reusing storage sized by supplied inputs.
 use super::*;
 
+/// A region may combine a borrowed caller input with a managed string tensor
+/// produced by an earlier region. Neither reference may outlive this run.
+#[derive(Clone, Copy)]
+pub enum RegionFeed<'a> {
+    Tensor(&'a Tensor),
+    Host(&'a crate::HostTensorRef<'a>),
+}
+
+impl<'a> RegionFeed<'a> {
+    /// Borrow the logical bytes only, keeping the caller's lifetime.
+    pub fn host_bytes(self) -> nxrt_tensor::Result<&'a [u8]> {
+        match self {
+            Self::Tensor(t) => t.try_as_host_bytes(),
+            Self::Host(t) => Ok(t.try_as_bytes()?),
+        }
+    }
+}
+
+impl RunInput for RegionFeed<'_> {
+    fn dtype(&self) -> DataType {
+        match self {
+            Self::Tensor(t) => t.dtype,
+            Self::Host(t) => t.dtype(),
+        }
+    }
+
+    fn shape(&self) -> &[usize] {
+        match self {
+            Self::Tensor(t) => &t.shape,
+            Self::Host(t) => t.shape(),
+        }
+    }
+
+    fn is_contiguous(&self) -> bool {
+        match self {
+            Self::Tensor(t) => t.is_contiguous(),
+            Self::Host(_) => true,
+        }
+    }
+
+    fn strides(&self) -> Option<&[i64]> {
+        match self {
+            Self::Tensor(t) => t.strides(),
+            Self::Host(_) => None,
+        }
+    }
+
+    fn raw_bytes(&self) -> nxrt_tensor::Result<&[u8]> {
+        self.host_bytes()
+    }
+
+    fn strings(&self) -> Option<&Tensor> {
+        match self {
+            Self::Tensor(t) => t.strings(),
+            Self::Host(_) => None,
+        }
+    }
+}
+
 pub(super) fn index_inputs(graph: &Graph) -> (HashMap<String, ValueId>, Vec<ValueId>) {
     let mut input_index = HashMap::new();
     let mut required_inputs = Vec::new();
@@ -105,6 +164,23 @@ impl TensorInputPlan {
 
     /// Validate the entire boundary before the first region may execute.
     pub fn bind(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
+        self.bind_boundary(inputs)
+    }
+
+    /// Apply the same graph-wide validation to invocation-scoped views.
+    pub fn bind_host(&mut self, inputs: &[(&str, crate::HostTensorRef<'_>)]) -> Result<()> {
+        for (name, view) in inputs {
+            if let Err(error) = view.try_as_bytes() {
+                self.supplied.clear();
+                return Err(RuntimeError::Internal(format!(
+                    "cannot borrow Host input '{name}' before region dispatch: {error}"
+                )));
+            }
+        }
+        self.bind_boundary(inputs)
+    }
+
+    fn bind_boundary<I: RunInput>(&mut self, inputs: &[(&str, I)]) -> Result<()> {
         self.supplied.clear();
         let result = self.bind_inputs(inputs);
         if result.is_err() {
@@ -113,25 +189,25 @@ impl TensorInputPlan {
         result
     }
 
-    fn bind_inputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<()> {
+    fn bind_inputs<I: RunInput>(&mut self, inputs: &[(&str, I)]) -> Result<()> {
         let graph = &self.graph;
         let mut symbols = HashMap::new();
-        for (argument, &(name, tensor)) in inputs.iter().enumerate() {
+        for (argument, &(name, ref tensor)) in inputs.iter().enumerate() {
             let &id = self
                 .index
                 .get(name)
                 .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
             let port = graph.value(id);
-            require_contiguous(name, &tensor)?;
-            if tensor.dtype != port.dtype() {
+            require_contiguous(name, tensor)?;
+            if tensor.dtype() != port.dtype() {
                 return Err(RuntimeError::DtypeMismatch {
                     name: name.into(),
                     expected: format!("{:?}", port.dtype()),
-                    got: format!("{:?}", tensor.dtype),
+                    got: format!("{:?}", tensor.dtype()),
                 });
             }
             if let Some(shape) = port.tensor_shape() {
-                bind_dimensions(graph, name, shape, &tensor.shape, &mut symbols)?;
+                bind_dimensions(graph, name, shape, tensor.shape(), &mut symbols)?;
             }
             self.supplied.record(id, argument);
         }

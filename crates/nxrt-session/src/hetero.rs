@@ -50,24 +50,44 @@ use nxrt_ep_api::{DeviceBuffer, DeviceId, DeviceType, EpId, ExecutionProvider, S
 pub use nxrt_executor::ProviderPlacement;
 #[cfg(test)]
 use nxrt_executor::{contains_model_function_calls, expand_model_function_nodes};
-use nxrt_executor::{legalize_for_placement, selected::TensorInputPlan};
+use nxrt_executor::{
+    legalize_for_placement,
+    selected::{RegionFeed, TensorInputPlan},
+};
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
     as_static_shape,
 };
 use nxrt_loader::WeightStore;
+use nxrt_tensor::input::RunInput;
 
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, PlacementControl, PlacementPlanner};
 use crate::tensor::{DeviceIoBinding, ExternalMemorySpec, Tensor};
 
+/// Index the caller's slice in place. The plan retains only argument indices.
+#[derive(Clone, Copy)]
+enum CoverInputs<'a> {
+    Tensors(&'a [(&'a str, &'a Tensor)]),
+    Host(&'a [(&'a str, crate::HostTensorRef<'a>)]),
+}
+
+impl<'a> CoverInputs<'a> {
+    fn get(self, index: usize) -> RegionFeed<'a> {
+        match self {
+            Self::Tensors(inputs) => RegionFeed::Tensor(inputs[index].1),
+            Self::Host(inputs) => RegionFeed::Host(&inputs[index].1),
+        }
+    }
+}
+
 /// Exhaustive source classification for a value with no producing node.
 ///
 /// An absent optional operand is not a value at all: it is a `None` node-input
 /// slot and therefore cannot reach this classification.
 enum ProducerlessSource<'input, 'weight> {
-    ExternalInput(&'input Tensor),
+    ExternalInput(RegionFeed<'input>),
     Initializer(&'weight WeightRef),
 }
 
@@ -696,7 +716,8 @@ impl SelectedDeviceRun<'_> {
     }
 
     pub fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.executor.run_with_device_lane(inputs, &mut self.device)
+        self.executor
+            .run_with_device_lane(CoverInputs::Tensors(inputs), &mut self.device)
     }
 }
 
@@ -3275,7 +3296,7 @@ impl HeterogeneousExecutor {
     fn run_native_partition(
         &mut self,
         partition_index: usize,
-        inputs: &[(&str, &Tensor)],
+        inputs: CoverInputs<'_>,
         residents: &mut RegionValues,
         lane: &DeviceCoverLane,
     ) -> Result<()> {
@@ -3329,7 +3350,7 @@ impl HeterogeneousExecutor {
                             value.0,
                         ))
                     })?;
-                normal_inputs.push((name.as_str(), tensor));
+                normal_inputs.push((name.as_str(), RegionFeed::Tensor(tensor)));
             }
         }
 
@@ -3400,7 +3421,7 @@ impl HeterogeneousExecutor {
             bindings.push(unsafe { child.device_binding_from_external_memory(spec)? });
         }
 
-        let returned = child.run_with_device_bindings(&normal_inputs, &mut bindings)?;
+        let returned = child.run_region(&normal_inputs, &mut bindings)?;
         drop(bindings);
         if returned.len() != output_values.len() {
             return Err(SessionError::Internal(
@@ -3431,7 +3452,7 @@ impl HeterogeneousExecutor {
     fn upload_device_inputs(
         &mut self,
         index: usize,
-        inputs: &[(&str, &Tensor)],
+        inputs: CoverInputs<'_>,
         residents: &mut RegionValues,
     ) -> Result<()> {
         let part = &self.partitions[index];
@@ -3458,15 +3479,15 @@ impl HeterogeneousExecutor {
                             "Device initializer '{name}' was projected as a runtime input; compile with owned immutable initializers"
                         )));
                     };
-                    if tensor.dtype != metadata.dtype() || tensor.shape != shape {
+                    if tensor.dtype() != metadata.dtype() || tensor.shape() != shape {
                         return Err(SessionError::Internal(format!(
                             "Device graph input '{name}' expects {:?} {shape:?}, got {:?} {:?}; supply a matching contiguous Host tensor",
                             metadata.dtype(),
-                            tensor.dtype,
-                            tensor.shape,
+                            tensor.dtype(),
+                            tensor.shape(),
                         )));
                     }
-                    (tensor.try_as_host_bytes()?, false)
+                    (tensor.host_bytes()?, false)
                 }
                 InputSource::Materialize(transfer) => {
                     let Some(RegionValue::Buffer(resident)) =
@@ -3505,7 +3526,7 @@ impl HeterogeneousExecutor {
     fn run_device_regions(
         &mut self,
         index: usize,
-        inputs: &[(&str, &Tensor)],
+        inputs: CoverInputs<'_>,
         residents: &mut RegionValues,
         lane: &mut DeviceCoverLane,
     ) -> Result<usize> {
@@ -3634,7 +3655,7 @@ impl HeterogeneousExecutor {
     fn try_run_fixed_pair(
         &mut self,
         first: usize,
-        inputs: &[(&str, &Tensor)],
+        inputs: CoverInputs<'_>,
         residents: &mut RegionValues,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
         pairs: &mut HashMap<usize, PairCapture>,
@@ -3711,7 +3732,7 @@ impl HeterogeneousExecutor {
                         input.name
                     ))
                 })?;
-                sequence.refill_input(0, slot, inputs[tensor].1.try_as_host_bytes()?)?;
+                sequence.refill_input(0, slot, inputs.get(tensor).host_bytes()?)?;
             }
         }
         let Some(PairCapture::Captured(sequence)) = pairs.get_mut(&first) else {
@@ -3758,13 +3779,13 @@ impl HeterogeneousExecutor {
         graph: &'weight Graph,
         value: ValueId,
         ports: &TensorInputPlan,
-        inputs: &[(&str, &'input Tensor)],
+        inputs: CoverInputs<'input>,
     ) -> Result<ProducerlessSource<'input, 'weight>> {
         if let Some(weight) = graph.initializers().get(&value) {
             return Ok(ProducerlessSource::Initializer(weight));
         }
         if let Some(argument) = ports.argument(value) {
-            return Ok(ProducerlessSource::ExternalInput(inputs[argument].1));
+            return Ok(ProducerlessSource::ExternalInput(inputs.get(argument)));
         }
         Err(SessionError::Internal(format!(
             "producer-less heterogeneous value {} ('{}') is neither a graph input nor an \
@@ -3810,15 +3831,28 @@ impl HeterogeneousExecutor {
     }
 
     pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
-        self.run_with_device_lane(inputs, &mut DeviceCoverLane::default())
+        self.run_with_device_lane(
+            CoverInputs::Tensors(inputs),
+            &mut DeviceCoverLane::default(),
+        )
+    }
+
+    pub(crate) fn run_host_inputs(
+        &mut self,
+        inputs: &[(&str, crate::HostTensorRef<'_>)],
+    ) -> Result<Vec<Tensor>> {
+        self.run_with_device_lane(CoverInputs::Host(inputs), &mut DeviceCoverLane::default())
     }
 
     fn run_with_device_lane(
         &mut self,
-        inputs: &[(&str, &Tensor)],
+        inputs: CoverInputs<'_>,
         lane: &mut DeviceCoverLane,
     ) -> Result<Vec<Tensor>> {
-        self.inputs.bind(inputs)?;
+        match inputs {
+            CoverInputs::Tensors(values) => self.inputs.bind(values)?,
+            CoverInputs::Host(values) => self.inputs.bind_host(values)?,
+        }
         if self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = Some(self.open_cover_stream()?);
         }
@@ -3880,7 +3914,14 @@ impl HeterogeneousExecutor {
                 OutputSlot::Repeat(index) => outputs[index].try_clone()?,
                 OutputSlot::Forward(value) => {
                     match Self::producerless_source(&self.graph, value, &self.inputs, inputs)? {
-                        ProducerlessSource::ExternalInput(tensor) => {
+                        ProducerlessSource::ExternalInput(RegionFeed::Host(view)) => {
+                            Tensor::from_raw(
+                                view.dtype(),
+                                view.shape().to_vec(),
+                                view.try_as_bytes()?,
+                            )?
+                        }
+                        ProducerlessSource::ExternalInput(RegionFeed::Tensor(tensor)) => {
                             let metadata = self.graph.value(value);
                             if metadata.dtype() == DataType::String
                                 && (tensor.dtype != DataType::String
