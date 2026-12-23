@@ -4,9 +4,11 @@ use super::{
     PreparedVision, Size, VisionDefinition, VisionKind, label_rows, layer_norm, square_patch_grid,
 };
 use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
-    encoder::clip_text::metadata_field, family_registry::FamilyRegistration,
-    open_checkpoint_weights, read_checkpoint_metadata, resolver::checkpoint_identity,
+    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component,
+    config::{checkpoint_metadata_field, declared_dtype},
+    family_registry::FamilyRegistration,
+    open_checkpoint_weights, read_checkpoint_metadata,
+    resolver::checkpoint_identity,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -356,7 +358,11 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
 }
 
 fn geometry(v: VisionConfig, outer_dtype: Option<DataType>, model: &str) -> Result<Geometry> {
-    if let Some(key) = v.metadata.keys().find(|key| !metadata_field(key)) {
+    if let Some(key) = v
+        .metadata
+        .keys()
+        .find(|key| !checkpoint_metadata_field(key))
+    {
         anyhow::bail!(
             "CLIP vision config field {key:?} is unsupported; supply an original config without custom execution overrides"
         );

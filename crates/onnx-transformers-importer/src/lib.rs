@@ -11,6 +11,7 @@ mod family_registry;
 mod gpt;
 mod gpt_neo;
 mod gpt_neox;
+mod hifi_gan;
 mod mpt;
 mod openai_gpt;
 mod opt;
@@ -18,7 +19,6 @@ mod qwen3_5;
 mod registry;
 mod resolver;
 mod siglip;
-mod speecht5_vocoder;
 mod t5;
 mod vision;
 mod waveform;
@@ -69,11 +69,9 @@ pub use encoder::{
     import_replaced_token_detection_checkpoint, import_sequence_classification_checkpoint,
     import_token_classification_checkpoint,
 };
+pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
-pub use speecht5_vocoder::{
-    ImportedSpeechT5Vocoder, VocoderGeometry, import_speecht5_vocoder_checkpoint,
-};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};
 pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};

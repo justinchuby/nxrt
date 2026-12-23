@@ -1,7 +1,9 @@
 use super::contrastive_stack::{PreNormText, TOKENS};
 use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, bind_component, config::declared_dtype,
-    family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
+    CONFIG, ComponentArtifact, ImportOptions, bind_component,
+    config::{checkpoint_metadata_field, declared_dtype},
+    family_registry::FamilyRegistration,
+    open_checkpoint_weights, read_checkpoint_metadata,
     resolver::checkpoint_identity,
 };
 use anyhow::{Context, Result, ensure};
@@ -127,55 +129,6 @@ fn default_eos() -> Option<u32> {
     Some(49_407)
 }
 
-pub(crate) fn metadata_field(name: &str) -> bool {
-    matches!(
-        name,
-        "_name_or_path"
-            | "initializer_range"
-            | "initializer_factor"
-            | "transformers_version"
-            | "attention_dropout"
-            | "dropout"
-            | "bos_token_id"
-            | "pad_token_id"
-            | "sep_token_id"
-            | "return_dict"
-            | "decoder_start_token_id"
-            | "cross_attention_hidden_size"
-            | "id2label"
-            | "label2id"
-            | "problem_type"
-            | "finetuning_task"
-            | "tokenizer_class"
-            | "prefix"
-            | "tie_encoder_decoder"
-            | "tie_word_embeddings"
-            | "torchscript"
-            | "task_specific_params"
-            | "max_length"
-            | "min_length"
-            | "bad_words_ids"
-            | "diversity_penalty"
-            | "do_sample"
-            | "early_stopping"
-            | "length_penalty"
-            | "encoder_no_repeat_ngram_size"
-            | "no_repeat_ngram_size"
-            | "num_beam_groups"
-            | "num_beams"
-            | "num_return_sequences"
-            | "output_scores"
-            | "remove_invalid_values"
-            | "forced_bos_token_id"
-            | "forced_eos_token_id"
-            | "repetition_penalty"
-            | "return_dict_in_generate"
-            | "temperature"
-            | "top_k"
-            | "top_p"
-    )
-}
-
 pub(crate) struct Profile {
     backbone: PreNormText,
     pub(crate) projected_width: Option<usize>,
@@ -222,7 +175,11 @@ impl Profile {
             };
             (cfg, projected_width, None)
         };
-        if let Some(key) = cfg.metadata.keys().find(|key| !metadata_field(key)) {
+        if let Some(key) = cfg
+            .metadata
+            .keys()
+            .find(|key| !checkpoint_metadata_field(key))
+        {
             anyhow::bail!(
                 "CLIP text config field {key:?} is unsupported; supply an original config without custom execution overrides"
             );
