@@ -13,6 +13,13 @@ use nxrt_session::{InferenceSession, Tensor};
 use std::{num::NonZeroUsize, sync::Arc};
 
 fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
+    fixture_with_capacity(encoding, 16)
+}
+
+fn fixture_with_capacity(
+    encoding: StateEncoding,
+    capacity: usize,
+) -> anyhow::Result<nxrt_ir::Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 8,
         max_inline_bytes: 0,
@@ -27,7 +34,7 @@ fn fixture(encoding: StateEncoding) -> anyhow::Result<nxrt_ir::Graph> {
             heads: NonZeroUsize::MIN,
             key_width: two,
             value_width: two,
-            capacity: NonZeroUsize::new(16).unwrap(),
+            capacity: NonZeroUsize::new(capacity).unwrap(),
         },
         p,
     )?;
@@ -342,3 +349,6 @@ mod negotiation;
 
 #[path = "state_kv_pages/versions.rs"]
 mod versions;
+
+#[path = "state_kv_pages/batch.rs"]
+mod batch;

@@ -319,7 +319,7 @@ impl StateKernel<KvRowRegion> for Pause {
 
 #[test]
 fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> anyhow::Result<()> {
-    use nxrt_engine::native_decode::{PagedKvStore, PagedStoreBusy};
+    use nxrt_engine::native_decode::{PagedChunk, PagedKvStore, PagedStoreBusy};
     use nxrt_session::state::{StateConflict, WriteOutcome};
     let g = fixture(StateEncoding::ExperimentalV1)?;
     let proof = || KvRowRegion::probe(&g, None).unwrap().unwrap();
@@ -356,7 +356,7 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     let ticket = head.reserve(before.version())?;
     let cancel = ticket.cancellation();
     std::thread::scope(|scope| -> anyhow::Result<()> {
-        let active = scope.spawn(move || slow.stage(ticket, &feeds));
+        let active = scope.spawn(|| slow.stage(ticket, &feeds));
         rx.recv_timeout(std::time::Duration::from_secs(10))?;
         assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
         // Drop an unrelated live sequence while provider code owns the cache.
@@ -380,5 +380,52 @@ fn cancellation_during_dispatch_defers_retirement_and_returns_the_cache() -> any
     fast.stage(head.reserve(before.version())?, &feeds)?
         .publish()?;
     assert_eq!(head.pin()?.get().rows(), 1);
+
+    // Cancel in the first member's first dispatch. Its second token must
+    // never run, and the sibling must still be able to commit independently.
+    let branch = head.pin()?.fork();
+    let base = head.version()?;
+    let fork = branch.version()?;
+    let steps = [&feeds[..]; 2];
+    let batch = slow.bind_batch(&[
+        PagedChunk {
+            handle: &head,
+            expected: &base,
+            steps: &steps,
+        },
+        PagedChunk {
+            handle: &branch,
+            expected: &fork,
+            steps: &steps[..1],
+        },
+    ])?;
+    let cancel = batch.cancellations().find(|(v, _)| *v == &base).unwrap().1;
+    std::thread::scope(|scope| -> anyhow::Result<()> {
+        let active = scope.spawn(move || batch.stage());
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+        let retry = head.reserve(&base)?;
+        tx.send(())?;
+        rx.recv_timeout(std::time::Duration::from_secs(10))?;
+        tx.send(())?;
+        let mut outcomes = active.join().unwrap()?.into_iter();
+        let cancelled = outcomes.next().unwrap();
+        assert_eq!(cancelled.base, base);
+        assert_eq!(
+            cancelled.staged.err().unwrap().downcast_ref(),
+            Some(&StateConflict::Cancelled)
+        );
+        let sibling = outcomes.next().unwrap();
+        assert_eq!(sibling.base, fork);
+        let published = sibling.staged?.publish_prefix(NonZeroUsize::MIN)?;
+        assert_eq!(published.get().rows(), 2);
+        assert_eq!(head.version()?, base);
+        assert_eq!(branch.version()?, *published.version());
+        retry.ensure_active()?;
+        Ok(())
+    })?;
+    assert_eq!(store.live_page_counts()?, (2, 0));
+    drop((head, branch));
+    assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
