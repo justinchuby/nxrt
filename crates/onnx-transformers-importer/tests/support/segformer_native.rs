@@ -8,14 +8,14 @@ use onnx_transformers_importer::{
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
 
-const LABELS: usize = 3;
-const WIDTHS: [usize; 2] = [4, 5];
+pub(super) const LABELS: usize = 3;
+pub(super) const WIDTHS: [usize; 2] = [4, 5];
 const HEADS: [usize; 2] = [2, 2];
 const DEPTHS: [usize; 2] = [1, 2];
 const PATCH: [usize; 2] = [3, 2];
 const REDUCTION: [usize; 2] = [2, 1];
 
-fn config(reshape_last_stage: bool) -> Value {
+pub(super) fn config(reshape_last_stage: bool) -> Value {
     json!({
         "model_type": "segformer",
         "architectures": ["SegformerForImageClassification"],
@@ -38,7 +38,7 @@ fn config(reshape_last_stage: bool) -> Value {
     })
 }
 
-fn legacy_key(name: &str) -> String {
+pub(super) fn legacy_key(name: &str) -> String {
     let Some(rest) = name.strip_prefix("segformer.stages.") else {
         return name.to_owned();
     };
@@ -71,7 +71,7 @@ fn legacy_key(name: &str) -> String {
     }
 }
 
-fn fixture(widths: [usize; 2], adaptive: bool) -> Weights {
+pub(super) fn fixture(widths: [usize; 2], adaptive: bool) -> Weights {
     let mut weights = Weights::new();
     let mut state = 0x59d3_146au32;
     let mut affine = |name: &str, shape: &[usize]| {
@@ -134,10 +134,10 @@ fn fixture(widths: [usize; 2], adaptive: bool) -> Weights {
 }
 
 #[derive(Clone)]
-struct Grid {
-    h: usize,
-    w: usize,
-    rows: Vec<Vec<f32>>,
+pub(super) struct Grid {
+    pub(super) h: usize,
+    pub(super) w: usize,
+    pub(super) rows: Vec<Vec<f32>>,
 }
 
 impl Grid {
@@ -289,7 +289,7 @@ fn attention(
     })
 }
 
-fn feature_reference(
+pub(super) fn stage_reference(
     weights: &Weights,
     pix: &[f32],
     h: usize,
@@ -297,9 +297,10 @@ fn feature_reference(
     widths: [usize; 2],
     epsilon: f32,
     adaptive: bool,
-) -> Grid {
+) -> Vec<Grid> {
     let rows = (0..h * w).map(|i| vec![pix[i], pix[h * w + i]]).collect();
     let mut x = Grid { h, w, rows };
+    let mut stages = Vec::new();
     for (i, &depth) in DEPTHS.iter().enumerate() {
         let stage = format!("segformer.stages.{i}");
         let patch = format!("{stage}.patch_embeddings");
@@ -338,8 +339,23 @@ fn feature_reference(
             x = x.residual(&out);
         }
         x = x.norm(weights, &format!("{stage}.layer_norm"), epsilon);
+        stages.push(x.clone());
     }
-    x
+    stages
+}
+
+fn feature_reference(
+    weights: &Weights,
+    pix: &[f32],
+    h: usize,
+    w: usize,
+    widths: [usize; 2],
+    epsilon: f32,
+    adaptive: bool,
+) -> Grid {
+    stage_reference(weights, pix, h, w, widths, epsilon, adaptive)
+        .pop()
+        .unwrap()
 }
 
 fn reference(

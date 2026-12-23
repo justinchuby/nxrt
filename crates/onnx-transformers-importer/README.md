@@ -319,6 +319,14 @@ SegFormer with `reshape_last_stage=false` returns `[1, patches, hidden]`
 with a symbolic patch count. This route does not bind the classifier or
 return intermediate backbone stages.
 
+`import_segformer_segmentation_checkpoint` imports Float32
+`SegformerForSemanticSegmentation` checkpoints with spatial encoder outputs
+(`reshape_last_stage=true`, the default). The original decode head projects
+each stage, resizes to the first stage's grid with half-pixel bilinear
+coordinates, and fuses the maps in reverse stage order. It returns unresized
+`logits` `[1, labels, first_stage_height, first_stage_width]`; final resizing
+and class selection belong to the caller.
+
 `Data2VecVisionForImageClassification` uses its original `data2vec_vision`
 SafeTensors namespace and Float32 `pixel_values` `[1, 3, size, size]`. It preserves
 per-layer and shared relative position bias, layer scales, and class-token
