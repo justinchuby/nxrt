@@ -3,6 +3,7 @@ pub(crate) mod albert;
 pub(crate) mod bert;
 mod classification;
 pub(crate) mod distilbert;
+pub(crate) mod electra;
 mod masked_lm;
 pub(crate) mod modernbert;
 pub(crate) mod mpnet;
@@ -33,6 +34,7 @@ pub(crate) enum EncoderTask {
     MaskedLanguage,
     SequenceClassification,
     TokenClassification,
+    ReplacedTokenDetection,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,9 @@ impl EncoderTask {
             Self::TokenClassification => ensure!(
                 head == CheckpointHead::TokenClassification,
                 "{architecture} is not declared as a token-classification checkpoint; use the ForTokenClassification architecture"
+            ),
+            Self::ReplacedTokenDetection => anyhow::bail!(
+                "{architecture} is not declared as a replaced-token detection checkpoint; use an ELECTRA ForPreTraining checkpoint"
             ),
             Self::Features => {}
         }
@@ -136,6 +141,21 @@ pub fn import_token_classification_checkpoint(
         admission,
         options,
         EncoderTask::TokenClassification,
+    )
+}
+
+/// Build a batch-one replaced-token detector emitting one raw score per token
+/// as `[1, sequence]`. For probabilities, apply a sigmoid to those scores.
+pub fn import_replaced_token_detection_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_encoder_task(
+        directory,
+        admission,
+        options,
+        EncoderTask::ReplacedTokenDetection,
     )
 }
 

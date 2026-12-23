@@ -294,7 +294,7 @@ do not retain classification or pooler parameters for feature extraction.
 `ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
-ALBERT, BERT, and RoBERTa-family graphs additionally take `token_type_ids`;
+ALBERT, BERT, ELECTRA, and RoBERTa-family graphs additionally take `token_type_ids`;
 DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R, CamemBERT, and MPNet
 count non-padding tokens from `pad_token_id + 1` independently of the mask.
 All profiles return Float32 `hidden_states`. As with the decoder importer, an
@@ -309,6 +309,15 @@ ALBERT sums and normalizes its original narrow word, position and segment
 embeddings before the learned hidden-width projection. Its encoder reuses
 each original layer group's parameters across the declared logical depths.
 Masking and segment IDs retain the same contract as BERT.
+
+ELECTRA supports `ElectraModel`, `ElectraForMaskedLM`, `ElectraForPreTraining`,
+and its sequence and token classifiers. Its encoder normalizes the original
+embedding-width rows before projecting them to hidden width when those widths
+differ. The masked generator projects back to embedding width and uses exact
+GELU before its head LayerNorm. The sequence classifier also uses exact GELU.
+`import_replaced_token_detection_checkpoint` imports `ElectraForPreTraining`
+as raw `[1, sequence]` `logits`, one score per token, without sigmoid. Feature
+extraction omits these task heads.
 
 ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
 for its global and bidirectional local layers. The local mask includes both
@@ -333,7 +342,7 @@ projection, and validates the checkpoint's label count and index mappings.
 ALBERT uses its original pooler followed by tanh.
 
 `import_token_classification_checkpoint` selects `ForTokenClassification`
-checkpoints for ALBERT, BERT, DistilBERT, RoBERTa (including PreLayerNorm),
+checkpoints for ALBERT, BERT, DistilBERT, ELECTRA, RoBERTa (including PreLayerNorm),
 XLM-R, XLM-R XL, and CamemBERT.
 It applies the original classifier
 directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
