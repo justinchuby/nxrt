@@ -584,6 +584,8 @@ fn copy_host_bytes(src: &[u8], dst: &mut [u8]) {
     #[cfg(test)]
     PARALLEL_HOST_COPIES.with(|n| n.set(n.get() + 1));
     let chunk = src.len().div_ceil(workers);
+    // Stays on Rayon: the task runtime showed no gain outside noise
+    // (docs/benchmarks/2026-12-22-cpu-task-runtime-phase1).
     use rayon::prelude::*;
     dst.par_chunks_mut(chunk)
         .zip(src.par_chunks(chunk))

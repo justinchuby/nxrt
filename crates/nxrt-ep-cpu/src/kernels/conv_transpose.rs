@@ -511,6 +511,9 @@ impl ConvTransposeKernel {
                 None
             };
 
+            // This kernel's loops stay on Rayon: the task runtime showed no native
+            // gain and lost up to 2.5x on the ORT plugin
+            // (docs/benchmarks/2026-12-22-cpu-task-runtime-phase1).
             for g in 0..self.group {
                 let w_base = g * ic_g * m;
                 let w_group = &w[w_base..w_base + k * m];

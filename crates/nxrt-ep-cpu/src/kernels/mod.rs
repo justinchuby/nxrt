@@ -4896,6 +4896,7 @@ mod tests {
 }
 
 mod decoded_projection;
+pub(crate) use decoded_projection::in_explicit_rayon_pool;
 mod packed_bytes;
 mod packed_projection;
 mod projection_input;

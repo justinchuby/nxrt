@@ -1090,6 +1090,8 @@ fn apply_requantization_rows(
 ) {
     #[cfg(not(miri))]
     if products.len() >= PARALLEL_MIN_WORK {
+        // Stays on Rayon: the task runtime lost up to 11x on the ORT plugin
+        // (docs/benchmarks/2026-12-22-cpu-task-runtime-phase1).
         destination
             .par_chunks_mut(n)
             .zip(products.par_chunks_exact(n))
