@@ -1,5 +1,5 @@
 use crate::{
-    bart, bloom,
+    absolute_seq2seq, bloom,
     encoder::{
         EncoderTask, PreparedEncoder, albert, bert, bert_generation, convbert, deberta, distilbert,
         electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer, squeezebert,
@@ -109,10 +109,12 @@ impl FamilyRegistration {
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
-    bart::REGISTRATION,
+    absolute_seq2seq::BART,
     beit::REGISTRATION,
     FamilyRegistration::new("bert").with_encoder(bert::prepare, true),
     bert_generation::REGISTRATION,
+    absolute_seq2seq::BLENDERBOT,
+    absolute_seq2seq::BLENDERBOT_SMALL,
     FamilyRegistration::new("bloom").with_causal(bloom::prepare),
     FamilyRegistration::new("camembert").with_encoder(roberta::prepare_camembert, true),
     clip_classifier::REGISTRATION,
@@ -140,7 +142,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     layoutlm::REGISTRATION,
     levit::REGISTRATION,
     longformer::REGISTRATION,
-    bart::MBART_REGISTRATION,
+    absolute_seq2seq::MBART,
     FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
     FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
     mobilevit::REGISTRATION,
@@ -150,6 +152,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("mt5").with_encoder_decoder(t5::prepare_mt5),
     FamilyRegistration::new("openai-gpt").with_causal(|bytes, _| openai_gpt::prepare(bytes)),
     FamilyRegistration::new("opt").with_causal(|bytes, _| opt::prepare(bytes)),
+    absolute_seq2seq::PEGASUS,
     FamilyRegistration::new("poolformer").with_vision(poolformer::prepare),
     qwen2_vl_tower::REGISTRATION,
     qwen3_5::REGISTRATION,

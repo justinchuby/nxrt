@@ -5,10 +5,10 @@ use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encode
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
+#[path = "support/absolute_seq2seq_native.rs"]
+mod absolute_seq2seq;
 #[path = "support/albert_native.rs"]
 mod albert;
-#[path = "support/bart_native.rs"]
-mod bart;
 #[path = "support/beit_native.rs"]
 mod beit;
 #[path = "support/bert_generation_native.rs"]

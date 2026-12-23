@@ -1,7 +1,7 @@
-//! A local, data-only Transformers frontend for supported causal decoders.
+//! A local, data-only frontend for supported Transformers checkpoints.
+mod absolute_seq2seq;
 mod affine_decoder;
 mod alibi;
-mod bart;
 mod bloom;
 mod config;
 mod encoder;
@@ -53,7 +53,7 @@ use serde::{
 };
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
-pub use bart::{ImportedBartCheckpoint, import_bart_checkpoint};
+pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
 pub use encoder::xlm::{XlmFeaturePorts, import_xlm_feature_checkpoint};
 pub use encoder::{
