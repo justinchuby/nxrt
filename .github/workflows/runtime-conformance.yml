@@ -2,6 +2,7 @@ name: Runtime conformance
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - .github/workflows/runtime-conformance.yml
       - scripts/conformance/**
@@ -19,6 +20,12 @@ on:
     - cron: '33 5 * * *'
   workflow_dispatch:
 
+concurrency:
+  # A pull request keeps only its newest run. Other events keep at most one run
+  # in progress and one pending per ref, instead of one run per commit.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -30,10 +37,15 @@ env:
 
 jobs:
   contracts:
+    if: github.event.pull_request.draft != true
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-2025]
+        # The hosted macOS pool is the scarcest; macOS runs nightly and on demand.
+        os: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["ubuntu-24.04","ubuntu-24.04-arm","windows-2025"]'
+          || '["ubuntu-24.04","ubuntu-24.04-arm","macos-15","windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     defaults:
