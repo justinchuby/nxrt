@@ -1,11 +1,11 @@
-"""Run the ten-song ACE-Music V1 Flash reference workload on one resident package."""
+"""Run an ACE-Music V1 Flash reference suite on one resident package."""
 
 import argparse
 from collections import Counter
 import hashlib
 import json
 from pathlib import Path
-from statistics import median
+from statistics import mean, median, stdev
 import subprocess
 import sys
 import time
@@ -17,13 +17,20 @@ import yaml
 from run_ace_music_planned import add_plugin_arguments, music_prompt_digest, session
 
 
-# The published suite-v2 digest covers all ten input texts, seeds and their order.
-SUITE_SHA256 = "aac33c434835a408abecdbd04eafcfa67df2dae1de81d91ac8d99132a13e0643"
+# Published digests cover prompts, seeds and order. v3 is the four-song
+# default. Keep the ten-song v2 available for matched historical runs.
+SUITE_DIGESTS = {
+    2: "aac33c434835a408abecdbd04eafcfa67df2dae1de81d91ac8d99132a13e0643",
+    3: "0ca36ef934d21f8514c6593895f1157d0507a64810a20aed3612c8b1d103e914",
+}
 
 
 def load_cases(suite, examples):
-    if suite.get("version") != 2 or suite.get("duration_policy") != "model":
-        raise ValueError("Use the ten-song suite-v2.json with model-selected duration")
+    version = suite.get("version")
+    if (not isinstance(version, int) or version not in SUITE_DIGESTS
+            or suite.get("duration_policy") != "model"):
+        raise ValueError("Use suite-v2.json or suite-v3.json with model-selected duration")
+    digest = SUITE_DIGESTS[version]
     by_id = {item["id"]: item for item in examples}
     cases = []
     for case in suite["samples"]:
@@ -32,8 +39,8 @@ def load_cases(suite, examples):
             raise ValueError(f"Missing example {case['example_id']} in examples.json")
         cases.append({**case, "caption": item["caption"], "lyrics": item["lyrics"]})
     data = json.dumps(cases, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-    if hashlib.sha256(data).hexdigest() != SUITE_SHA256 or suite["sha256"] != SUITE_SHA256:
-        raise ValueError("Reference prompts, order or seeds differ from suite v2. Use matching examples.json")
+    if hashlib.sha256(data).hexdigest() != digest or suite.get("sha256") != digest:
+        raise ValueError(f"Reference prompts, order or seeds differ from suite v{version}. Use matching examples.json")
     return cases
 
 
@@ -76,11 +83,11 @@ def audio_quality(path):
     return {"energy_fraction_above_12khz": treble / energy, "silent_100ms_blocks": silent}
 
 
-def frozen_scores(source, cases):
+def frozen_scores(source, cases, digest):
     """Load only plan and score inputs. Always resample the codes and audio."""
     report = json.loads((source / "results.json").read_text())
     expected = [(case["id"], case["seed"]) for case in cases]
-    if (report.get("status") != "complete" or report.get("suite_sha256") != SUITE_SHA256
+    if (report.get("status") != "complete" or report.get("suite_sha256") != digest
             or [(s["id"], s["seed"]) for s in report["samples"]] != expected):
         raise ValueError("Use a completed benchmark with the same suite, song order and seeds")
     scores = {}
@@ -102,7 +109,12 @@ def summarize(samples):
     """Aggregate sequential requests through buffered PCM delivery, excluding WAV export."""
     durations = [s["generation_seconds"] for s in samples]
     elapsed = sum(durations)
-    audio = sum(s["audio_seconds"] for s in samples)
+    lengths = [s["audio_seconds"] for s in samples]
+    audio = sum(lengths)
+    # Each song has equal weight in the single-request profile. The aggregate
+    # ratio below instead weights by audio duration.
+    ratios = [duration / length for duration, length in zip(durations, lengths, strict=True)] if all(lengths) else []
+    mean_rtf = mean(ratios) if ratios else None
     stages = {}
     for name, key in (("plan", "plan"), ("abc", "abc"), ("music", "codes")):
         # Whole-song runs combine music generation and rendering in one call.
@@ -118,6 +130,12 @@ def summarize(samples):
         "realtime": audio / elapsed if elapsed else None,
         "rtf": elapsed / audio if audio else None,
         "mean_seconds": elapsed / len(samples) if samples else None,
+        "stdev_seconds": stdev(durations) if len(durations) > 1 else None,
+        "mean_audio_seconds": mean(lengths) if lengths else None,
+        "stdev_audio_seconds": stdev(lengths) if len(lengths) > 1 else None,
+        "mean_rtf": mean_rtf,
+        "stdev_rtf": stdev(ratios) if len(ratios) > 1 else None,
+        "single_request_realtime": 1 / mean_rtf if mean_rtf else None,
         "median_seconds": median(durations) if samples else None,
         "slowest_seconds": max(durations, default=None),
         "stages": stages,
@@ -137,7 +155,10 @@ def summarize(samples):
 
 
 def run(args):
-    cases = load_cases(json.loads(args.suite.read_text()), json.loads(args.examples.read_text()))
+    suite = json.loads(args.suite.read_text())
+    cases = load_cases(suite, json.loads(args.examples.read_text()))
+    version = suite["version"]
+    digest = SUITE_DIGESTS[version]
     variant = "planned_dspark" if args.dspark else "planned"
     pipeline = json.loads((args.package / f"{variant}.yaml").read_text())["pipeline"]
     settings = pipeline["workflow"]["inputs"]
@@ -147,11 +168,11 @@ def run(args):
     source = args.scores_from
     if source is not None and source.resolve() == args.output.resolve():
         raise ValueError("Use a separate output directory to preserve the saved scores")
-    scores = frozen_scores(source, cases) if source is not None else None
+    scores = frozen_scores(source, cases, digest) if source is not None else None
     args.output.mkdir(parents=True, exist_ok=True)
     results = args.output / "results.json"
     report = {
-        "suite_sha256": SUITE_SHA256,
+        "suite_version": version, "suite_sha256": digest,
         "package": str(args.package.resolve()),
         "provider": args.mapped_plugin[0] if args.mapped_plugin else "cpu",
         "variant": variant, "mode": "until_stop" if args.until_stop else "split" if args.split_stages else "whole", "concurrency": 1, "solver_evaluations": steps,
