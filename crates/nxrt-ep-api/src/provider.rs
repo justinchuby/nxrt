@@ -3503,6 +3503,17 @@ pub trait ExecutionProvider: Send + Sync {
         None
     }
 
+    /// Create a region-compiling Host provider over this provider's existing
+    /// execution context using the supplied compiler. The fork must preserve
+    /// device identity, allocation ownership and resource authority. Return
+    /// `None` when this context cannot be used for compiled Host regions.
+    fn fork_with_host_region_compiler(
+        &self,
+        _compiler: Arc<dyn GraphKernelCompiler>,
+    ) -> Result<Option<Arc<dyn ExecutionProvider>>> {
+        Ok(None)
+    }
+
     /// Attempt a complete Host root when the caller has selected only this
     /// provider, without fallback or restored EP contexts. Prepare a private
     /// candidate and retain the source graph's ordered public ports. Return

@@ -63,6 +63,7 @@ struct AcceleratorEp {
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_failure: Option<&'static str>,
+    host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
     compiled_host_folding_only: Mutex<Vec<bool>>,
@@ -87,6 +88,7 @@ impl AcceleratorEp {
             host_buffer_fallback: None,
             host_root_probes: None,
             host_root_failure: None,
+            host_compiler_forks: None,
             host_lowered_work: None,
             compiled_host_claims: Mutex::default(),
             compiled_host_folding_only: Mutex::default(),
@@ -113,6 +115,22 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn fork_with_host_region_compiler(
+        &self,
+        compiler: Arc<dyn nxrt_ep_api::GraphKernelCompiler>,
+    ) -> EpResult<Option<Arc<dyn ExecutionProvider>>> {
+        let Some(forks) = &self.host_compiler_forks else {
+            return Ok(None);
+        };
+        forks.fetch_add(1, Ordering::Relaxed);
+        self.inner.fork_with_host_region_compiler(compiler)
+    }
+
+    fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
+        self.host_compiler_forks.as_ref()?;
+        self.inner.resource_domain()
+    }
+
     fn try_compile_host_root(
         &self,
         graph: &Graph,
@@ -214,7 +232,7 @@ impl ExecutionProvider for AcceleratorEp {
                 output_layouts: vec![TensorLayout::contiguous(); op.outputs().len()],
             };
         }
-        if self.allowed.contains(&op.op_type.as_str()) {
+        if self.host_compiler_forks.is_some() || self.allowed.contains(&op.op_type.as_str()) {
             self.inner
                 .supports_op(op, opset, shapes, input_dtypes, layouts)
         } else {
@@ -5732,6 +5750,45 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
             .iter()
             .all(|count| count.load(Ordering::SeqCst) == 2)
     );
+    assert_eq!(
+        plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 1., 0., 10.]
+    );
+
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut wrapped_fallback = AcceleratorEp::new(vec![]);
+    wrapped_fallback.device = DeviceId::cpu();
+    wrapped_fallback.host_compiler_forks = Some(forks.clone());
+    let wrapped_fallback = Arc::new(wrapped_fallback);
+    let mut plan = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights.clone(),
+        crate::ExecutionProviderOrder::new(provider("Add", &compiles[0]))
+            .then(provider("Abs", &Arc::new(AtomicUsize::new(0)))),
+        false,
+        true,
+        Some(wrapped_fallback.clone()),
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(forks.load(Ordering::Relaxed), 1);
+    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+        panic!("a wrapped fallback should supply a compiled Host region");
+    };
+    assert_eq!(execution.plan.partitions.len(), 2);
+    assert!(
+        execution
+            .plan
+            .partitions
+            .iter()
+            .all(|part| matches!(part.execution, PartitionExecution::CompiledHost(_)))
+    );
+    let fallback = execution.providers[&EpId(2)]
+        .as_any()
+        .and_then(|provider| provider.downcast_ref::<CpuExecutionProvider>())
+        .unwrap();
+    assert!(fallback.shares_host_allocation_context(&wrapped_fallback.inner));
     assert_eq!(
         plan.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [0., 1., 0., 10.]

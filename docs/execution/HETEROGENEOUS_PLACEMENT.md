@@ -21,6 +21,11 @@ private, so the primary-buffer visitor does not report them as source values.
 Operations requiring one persistent binding or capture owner reject a mixed
 plan before dispatch.
 
+When a mixed plan needs a compiled Host fallback, the session either uses
+the configured provider's compiler or asks it for a compiling fork of the
+same execution context. The fork must retain the device and resource domain;
+a configured fallback is never replaced with an independently funded CPU.
+
 Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
 or `InferenceSession::from_graph_with_providers`. Built-in and caller-supplied

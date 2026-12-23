@@ -6,26 +6,38 @@ use crate::hetero::{
 use crate::plugin_provider::MixedDeviceMemory;
 use nxrt_ep_api::EpId;
 
-fn compiled_cpu_fallback(
-    cpu: &Arc<dyn ExecutionProvider>,
+fn compiled_host_fallback(
+    host: &Arc<dyn ExecutionProvider>,
     weights: &Arc<WeightStore>,
     limits: &nxrt_loader::OnnxLoadLimits,
 ) -> Result<Option<Arc<dyn ExecutionProvider>>> {
-    if cpu.host_region_compiler().is_some() {
-        return Ok(Some(Arc::clone(cpu)));
+    if host.host_region_compiler().is_some() {
+        return Ok(Some(Arc::clone(host)));
     }
-    let Some(native) = cpu
-        .as_any()
-        .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+    let Some(fork) = host.fork_with_host_region_compiler(Arc::new(
+        nxrt_executor::NativeGraphCompiler::new(weights.clone(), *limits),
+    ))?
     else {
         return Ok(None);
     };
-    Ok(native
-        .fork_with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-            weights.clone(),
-            *limits,
-        )))?
-        .map(|provider| -> Arc<dyn ExecutionProvider> { provider }))
+    // The provider owns the allocator contract. These checks do not certify
+    // that unrelated buffers with matching device or domain labels can alias.
+    let same_domain = match (host.resource_domain(), fork.resource_domain()) {
+        (Some(original), Some(forked)) => original.is_same_domain(forked),
+        (None, None) => true,
+        _ => false,
+    };
+    if fork.host_region_compiler().is_none() || fork.device_id() != host.device_id() || !same_domain
+    {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' on {:?} returned an incompatible Host compiler '{}' on {:?}; preserve the source device and resource domain and install a Host region compiler",
+            host.name(),
+            host.device_id(),
+            fork.name(),
+            fork.device_id(),
+        )));
+    }
+    Ok(Some(fork))
 }
 
 #[allow(
@@ -56,7 +68,7 @@ pub(super) fn try_build_ordered_host_split(
     {
         return Ok(None);
     }
-    let Some(compiler) = compiled_cpu_fallback(cpu, weights, limits)? else {
+    let Some(compiler) = compiled_host_fallback(cpu, weights, limits)? else {
         return Ok(None);
     };
     let mut providers = requested.to_vec();
@@ -247,11 +259,6 @@ fn certified_device_settings<'a>(
             .fallback_ep
             .as_ref()
             .is_some_and(|configured| !Arc::ptr_eq(configured, cpu))
-        || (cpu.host_region_compiler().is_none()
-            && cpu
-                .as_any()
-                .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
-                .is_none())
     {
         tracing::trace!(
             provider = ep.name(),
@@ -300,6 +307,10 @@ fn build_exclusive(
         ) => decline,
         Err(error) => return Err(error),
     };
+    let cpu = plugin.host_context();
+    let Some(compiler) = compiled_host_fallback(cpu, &weights, &limits)? else {
+        return Err(decline);
+    };
     let (device, scratch_bytes): (Arc<dyn ExecutionProvider>, _) = match memory {
         MixedDeviceMemory::Governed(scratch_bytes) => (ep.clone(), scratch_bytes),
         #[cfg(target_os = "linux")]
@@ -310,10 +321,6 @@ fn build_exclusive(
                 )))?;
             (Arc::new(governed), scratch_bytes)
         }
-    };
-    let cpu = plugin.host_context();
-    let Some(compiler) = compiled_cpu_fallback(cpu, &weights, &limits)? else {
-        return Err(decline);
     };
     // SAFETY: both governed registrations use the exact image that certified
     // independent Compile batches. No allocation from the whole attempt is reused.
@@ -417,7 +424,7 @@ fn try_build(
     };
     let limits = &environment.selected.load_limits;
     let placement_cpu = if discover_host {
-        compiled_cpu_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu))
+        compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu))
     } else {
         Arc::clone(&cpu)
     };
