@@ -1355,11 +1355,30 @@ fn configured_cuda_retains_canonical_packed_projection() -> Result<(), Box<dyn s
         graph
             .model_functions
             .insert(ModelFunctionKey::from_function(&f), function);
+        let provider = Arc::new(PluginExecutionProvider::new(spec.clone(), cpu.clone())?);
+        if !gather && !tamper && !extra && !short {
+            let store = nxrt_loader::WeightStore::new();
+            let resolver = nxrt_executor::WeightStoreInitializerResolver(&store);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+            let offers =
+                nxrt_ep_api::SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None)?;
+            assert_eq!(offers.len(), 1);
+            assert_eq!(offers[0].input_values, [x, weight]);
+            assert_eq!(offers[0].output_values, [y]);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.verified_function_specialization().is_none())
+            );
+        }
         let builder = InferenceSession::builder()
-            .execution_provider(Arc::new(PluginExecutionProvider::new(
-                spec.clone(),
-                cpu.clone(),
-            )?))
+            .execution_provider(provider)
             .option("optimization", "none");
         if tamper {
             // Isolate executable IR tampering without altering the canonical declaration.
@@ -1760,6 +1779,18 @@ fn governed_legacy_session(
     ledger: Arc<nxrt_memory_governor::LeaseLedger>,
     geometry: PluginDeviceGeometry,
 ) -> SessionResult {
+    Ok(InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .execution_provider(governed_legacy_provider(ledger, geometry)?)
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?)
+}
+
+fn governed_legacy_provider(
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+    geometry: PluginDeviceGeometry,
+) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_governor::LedgerGovernor;
 
@@ -1778,18 +1809,14 @@ fn governed_legacy_session(
             geometry,
         )
     }?;
-    Ok(InferenceSession::builder()
-        .model_graph(source, Default::default())
-        .execution_provider(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
-        .option("optimization", "none")
-        .option("opset_conversion", "none")
-        .build()?)
+    Ok(Arc::new(PluginExecutionProvider::new(spec, cpu)?))
 }
 
 fn check_governed_cuda_legacy_region(
     with_weights: bool,
     symbolic: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::SourceRegionClaim;
     use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
@@ -1853,8 +1880,7 @@ fn check_governed_cuda_legacy_region(
     ));
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
-    let session = governed_legacy_session(
-        source,
+    let provider = governed_legacy_provider(
         ledger.clone(),
         if symbolic {
             PluginDeviceGeometry::Symbolic
@@ -1862,6 +1888,56 @@ fn check_governed_cuda_legacy_region(
             PluginDeviceGeometry::Static
         },
     )?;
+    let mut mixed = source.clone();
+    let terminal = mixed.create_named_value(
+        "terminal",
+        DataType::Float32,
+        mixed.value(y).shape().to_vec(),
+    );
+    let retained = [mixed.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![terminal]))];
+    mixed.set_outputs(vec![terminal]);
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = SourceRegionClaim::query_with_retained_regions(
+        provider.as_ref(),
+        &mixed,
+        &resolver,
+        None,
+        &[&retained],
+    )?;
+    let [offer] = offers.as_slice() else {
+        panic!("the remaining region must be offered as one closed CUDA claim: {offers:?}");
+    };
+    assert_eq!(offer.node_ids.len(), source.num_nodes());
+    assert!(
+        offer
+            .node_ids
+            .iter()
+            .all(|id| source.try_node(*id).is_some())
+    );
+    assert_eq!(offer.input_values[0], x);
+    assert_eq!(offer.input_values.len(), 1 + source.initializers().len());
+    assert!(
+        source
+            .initializers()
+            .keys()
+            .all(|id| offer.input_values.contains(id))
+    );
+    assert_eq!(offer.output_values, [y]);
+    assert_eq!(
+        ledger.used(Tier::Device),
+        0,
+        "discovery must not upload private literals or weights"
+    );
+    let mut selected =
+        mixed.isolate_region(&offer.node_ids, &offer.input_values, &offer.output_values)?;
+    selected.set_inputs(vec![x]);
+    let session = InferenceSession::builder()
+        .model_graph(selected, weights)
+        .execution_provider(provider)
+        .option("optimization", "none")
+        .option("opset_conversion", "none")
+        .build()?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().opset_import(""), Some(11));
     assert_eq!(session.graph().inputs(), [x]);

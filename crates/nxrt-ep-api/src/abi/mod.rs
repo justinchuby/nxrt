@@ -950,9 +950,88 @@ pub enum PluginClaimRequirement {
     CompleteTensorBody,
 }
 
+/// Strict Device capability discovery separates missing coverage from a
+/// failed plugin operation.
+pub enum StrictDeviceRegionDiscovery {
+    Complete(SubgraphClaim),
+    Declined(EpError),
+}
+
 type HostClaimSelector<'a> = dyn FnMut(&[SubgraphClaim], &mut [bool]) + 'a;
 
+fn query_plugin_support(runtime: &PluginRuntime, graph: &HostGraph<'_>) -> Result<HostSupportInfo> {
+    let mut support = HostSupportInfo::default();
+    // SAFETY: The live EP and graph projection outlive this callback. The
+    // plugin writes its claims only into the support-info object we supply.
+    let status = unsafe {
+        let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
+            path: runtime.path.clone(),
+            reason: "OrtEp.GetCapability is null; use a plugin that implements graph capability discovery".into(),
+        })?;
+        get_capability(
+            runtime.ep,
+            graph.as_ort_graph(),
+            ptr::from_mut(&mut support).cast(),
+        )
+    };
+    check_status(&runtime.path, "OrtEp.GetCapability", status)?;
+    Ok(support)
+}
+
+fn strict_device_claim(graph: &Graph, support: HostSupportInfo) -> Result<SubgraphClaim> {
+    if !device::referenced_initializers(graph).is_empty()
+        && !support.owns_initializers_for_complete_claim()
+    {
+        return Err(device::kernel_error(
+            "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
+        ));
+    }
+    let mut claims = support.into_claims(graph, EpId(0));
+    device::canonicalize_complete_claim(graph, &mut claims)?;
+    Ok(claims.remove(0))
+}
+
 impl PluginExecutionPlan {
+    /// Ask a strict Device plugin if it can compile the entire source region
+    /// at this geometry. The returned ports are the invocation boundary in
+    /// declared order, excluding proven provider-owned initializers.
+    /// A coverage or geometry miss declines without calling `Compile`.
+    pub fn discover_strict_device_claim(
+        graph: &Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        library: &PluginLibrary,
+        registration_name: Option<&CStr>,
+        geometry: PluginDeviceGeometry,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<StrictDeviceRegionDiscovery> {
+        if library.execution != PluginExecution::StrictDevice {
+            return Err(device::kernel_error(
+                "strict Device discovery requires a strict Device plugin registration; select that profile before requesting a closed Device offer",
+            ));
+        }
+        if let Err(reason) = device::DeviceContract::for_geometry(graph, geometry) {
+            return Ok(StrictDeviceRegionDiscovery::Declined(reason));
+        }
+        let runtime = PluginRuntime::load_from_library(library, registration_name)?;
+        let host = HostGraph::new_with_model_path(
+            graph,
+            resource_domain.cloned(),
+            initializer_resolver,
+            model_path,
+        )
+        .map_err(|reason| EpError::EpLoadFailed {
+            path: library.path.clone(),
+            reason,
+        })?;
+        let mut support = query_plugin_support(&runtime, &host)?;
+        support.exclude_runtime_artifacts(graph)?;
+        Ok(match strict_device_claim(graph, support) {
+            Ok(claim) => StrictDeviceRegionDiscovery::Complete(claim),
+            Err(reason) => StrictDeviceRegionDiscovery::Declined(reason),
+        })
+    }
+
     /// Load `library_path`, run capability discovery, compile the selected fused
     /// groups, and return the claims plus runnable kernels in the same order.
     /// `host_provider` is the caller's configured CPU workspace source for
@@ -1220,7 +1299,6 @@ impl PluginExecutionPlan {
             )));
         }
         let device_label: Arc<str> = Arc::from(device_label);
-        let mut support = HostSupportInfo::default();
         let library_path = &library.path;
         if explicit_extents && library.execution != PluginExecution::StrictDevice {
             return Err(device::kernel_error(
@@ -1228,14 +1306,15 @@ impl PluginExecutionPlan {
             ));
         }
         let mut runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let device_contract = match (library.execution, explicit_extents) {
-            (PluginExecution::StrictDevice, true) => Some(device::DeviceContract::Explicit(
-                device::PartitionTemplate::new(graph)?,
-            )),
-            (PluginExecution::StrictDevice, false) => Some(device::DeviceContract::Static(
-                device::Partition::new(graph)?,
-            )),
-            _ => None,
+        let device_contract = if library.execution == PluginExecution::StrictDevice {
+            let geometry = if explicit_extents {
+                PluginDeviceGeometry::Symbolic
+            } else {
+                PluginDeviceGeometry::Static
+            };
+            Some(device::DeviceContract::for_geometry(graph, geometry)?)
+        } else {
+            None
         };
         let host = HostGraph::new_with_model_path(
             graph,
@@ -1248,32 +1327,13 @@ impl PluginExecutionPlan {
             reason,
         })?;
 
-        // SAFETY: The EP pointer and graph projection are valid for the duration
-        // of the call. The plugin fills only the support-info object we pass.
-        let status = unsafe {
-            let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
-                path: library_path.to_path_buf(),
-                reason: "OrtEp.GetCapability is null; fix by using a plugin EP that implements capability discovery".into(),
-            })?;
-            get_capability(
-                runtime.ep,
-                host.as_ort_graph(),
-                &mut support as *mut HostSupportInfo as *mut ort::OrtEpGraphSupportInfo,
-            )
-        };
-        check_status(library_path, "OrtEp.GetCapability", status)?;
+        let mut support = query_plugin_support(&runtime, &host)?;
         support.exclude_runtime_artifacts(graph)?;
-        if device_contract.is_some()
-            && !device::referenced_initializers(graph).is_empty()
-            && !support.owns_initializers_for_complete_claim()
-        {
-            return Err(device::kernel_error(
-                "Device initializers require one complete claim with drop_constant_initializers; select a plugin that owns initializer storage after Compile",
-            ));
-        }
-        let reported = support.into_claims_with_ownership(graph, EpId(0));
-        let mut claims = Vec::with_capacity(reported.len());
-        let staged_contracts = if library.execution == PluginExecution::StagedDevice {
+        let (mut claims, staged_contracts) = if device_contract.is_some() {
+            (vec![strict_device_claim(graph, support)?], Vec::new())
+        } else if library.execution == PluginExecution::StagedDevice {
+            let reported = support.into_claims_with_ownership(graph, EpId(0));
+            let mut claims = Vec::with_capacity(reported.len());
             let mut contracts = Vec::with_capacity(reported.len());
             for (mut claim, owns_initializers) in reported {
                 if claim.input_values.iter().any(|id| {
@@ -1298,14 +1358,10 @@ impl PluginExecutionPlan {
                 ));
                 claims.push(claim);
             }
-            contracts
+            (claims, contracts)
         } else {
-            claims.extend(reported.into_iter().map(|(claim, _)| claim));
-            Vec::new()
+            (support.into_claims(graph, EpId(0)), Vec::new())
         };
-        if device_contract.is_some() {
-            device::canonicalize_complete_claim(graph, &mut claims)?;
-        }
         if claims.is_empty() {
             if requirement == PluginClaimRequirement::AllowNoNodes
                 || (requirement != PluginClaimRequirement::CompleteTensorBody
@@ -2032,20 +2088,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         // Capability-only and compiled paths use the same configured factory,
         // Host-device arrays and RAII teardown, including callback failures.
         let runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        let mut support = HostSupportInfo::default();
-        let status = unsafe {
-            let get_capability = (*runtime.ep).GetCapability.ok_or_else(|| EpError::EpLoadFailed {
-                path: library.path.clone(),
-                reason: "OrtEp.GetCapability is null; use a plugin that implements graph capability discovery".into(),
-            })?;
-            get_capability(
-                runtime.ep,
-                host.as_ort_graph(),
-                &mut support as *mut HostSupportInfo as *mut ort::OrtEpGraphSupportInfo,
-            )
-        };
-        check_status(&library.path, "OrtEp.GetCapability", status)?;
-        Ok(support.into_claims(graph, EpId(0)))
+        Ok(query_plugin_support(&runtime, &host)?.into_claims(graph, EpId(0)))
     }
 }
 

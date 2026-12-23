@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::{Arc, OnceLock};
 
@@ -6,7 +7,8 @@ use nxrt_ep_api::abi::plugin_shape_graph;
 use nxrt_ep_api::abi::{
     NativePluginProfile, NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginLibrary,
     PluginOutputDisposition, PluginPartitionArtifact, PreparedDeviceInvocation,
-    is_plugin_fused_node as is_plugin_fused, shared_tensor::PluginSharedTensorAllocator,
+    StrictDeviceRegionDiscovery, is_plugin_fused_node as is_plugin_fused,
+    shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
     CaptureRegionShapeStatus, DeviceBuffer, EpConfig, EpError, ExecutionProvider, Fence,
@@ -707,7 +709,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         model_path: Option<&std::path::Path>,
-        _retained: &[&[NodeId]],
+        retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
@@ -716,7 +718,67 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let mut claims = nxrt_ep_api::abi::OrtGraphView::new(&view).query_plugin_capabilities(
+        let partition = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        if let NativePluginProfile::StrictDevice { geometry, .. } = self.spec().profile() {
+            let library = self.library()?;
+            let matcher = self
+                .function_matcher
+                .get_or_init(|| self.identity.function_matcher());
+            let discover = |candidate: &Graph| -> nxrt_ep_api::Result<_> {
+                let projected = verified_plugin_projection(candidate, matcher.as_ref());
+                match PluginExecutionPlan::discover_strict_device_claim(
+                    &projected,
+                    Some(initializers),
+                    library,
+                    self.spec().registration(),
+                    *geometry,
+                    model_path,
+                    self.cpu.resource_domain(),
+                )? {
+                    StrictDeviceRegionDiscovery::Complete(claim) => Ok(Some(claim)),
+                    StrictDeviceRegionDiscovery::Declined(reason) => {
+                        tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
+                        Ok(None)
+                    }
+                }
+            };
+            if retained.is_empty() {
+                let Some(mut offer) = discover(graph)? else {
+                    return Ok(Vec::new());
+                };
+                let members: Vec<_> = view.nodes().collect();
+                let source =
+                    nxrt_ep_api::SourceRegionClaim::from_membership(&view, &members, |_| true);
+                offer.input_values.extend(
+                    source
+                        .input_values
+                        .into_iter()
+                        .filter(|&id| graph.is_initializer(id)),
+                );
+                return Ok(vec![offer.into()]);
+            }
+            let mut offers = Vec::new();
+            for candidate in partition.partition_remaining_nodes(retained, |_| true)? {
+                let mut region = graph.isolate_region(
+                    &candidate.node_ids,
+                    &candidate.input_values,
+                    &candidate.output_values,
+                )?;
+                region.set_inputs(
+                    candidate
+                        .input_values
+                        .iter()
+                        .copied()
+                        .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
+                        .collect(),
+                );
+                if discover(&region)?.is_some() {
+                    offers.push(candidate.into());
+                }
+            }
+            return Ok(offers);
+        }
+        let mut claims = partition.query_plugin_capabilities(
             self.library()?,
             self.identity.spec.registration(),
             Some(initializers),
@@ -1172,6 +1234,21 @@ fn has_model_function_catalog(graph: &Graph) -> bool {
     !graph.model_functions.is_empty() || graph.subgraphs().values().any(has_model_function_catalog)
 }
 
+fn verified_plugin_projection<'graph>(
+    graph: &'graph Graph,
+    matcher: Option<&PluginFunctionMatcher>,
+) -> Cow<'graph, Graph> {
+    if let Some(matcher) = matcher
+        && has_model_function_catalog(graph)
+    {
+        let mut projection = graph.clone();
+        attach_model_function_specializations(graph, graph, &mut projection, matcher);
+        Cow::Owned(projection)
+    } else {
+        Cow::Borrowed(graph)
+    }
+}
+
 fn attach_model_function_specializations(
     graph: &Graph,
     inherited: &Graph,
@@ -1270,19 +1347,8 @@ impl OptimizationPass for PluginFusionPass {
             } else {
                 PluginClaimRequirement::AtLeastOneNode
             };
-            let projected;
-            let plugin_graph = if let Some(matcher) = self.function_matcher.as_ref()
-                && has_model_function_catalog(graph)
-            {
-                projected = {
-                    let mut projection = graph.clone();
-                    attach_model_function_specializations(graph, graph, &mut projection, matcher);
-                    projection
-                };
-                &projected
-            } else {
-                &*graph
-            };
+            let projection = verified_plugin_projection(graph, self.function_matcher.as_ref());
+            let plugin_graph = projection.as_ref();
             let mut declined = Vec::new();
             let mut exclusive_host_coverage = None;
             let compilation = if spec.profile().uses_symbolic_geometry() {
@@ -1953,6 +2019,68 @@ mod domain_tests {
             )
         };
         let valid = graph(2);
+        let probe = |graph: &Graph, registration: &std::ffi::CStr| {
+            let discovery = PluginExecutionPlan::discover_strict_device_claim(
+                graph,
+                None,
+                &image,
+                Some(registration),
+                PluginDeviceGeometry::Static,
+                None,
+                None,
+            )?;
+            Ok::<_, EpError>(match discovery {
+                StrictDeviceRegionDiscovery::Complete(claim) => Some(claim),
+                StrictDeviceRegionDiscovery::Declined(_) => None,
+            })
+        };
+        let offer = probe(&valid, c"claim-only").unwrap().unwrap();
+        assert_eq!(offer.input_values, valid.inputs());
+        assert_eq!(offer.output_values, valid.outputs());
+        let error = compile(&valid, c"claim-only").err().unwrap().to_string();
+        assert!(
+            error.contains("claim-only fixture must not run Compile"),
+            "{error}"
+        );
+        assert!(probe(&valid, c"partial").unwrap().is_none());
+        assert!(probe(&graph(0), c"unavailable").unwrap().is_none());
+
+        let mut mixed = valid.clone();
+        let edge = mixed.outputs()[0];
+        let terminal = mixed.create_named_value("terminal", DataType::Float32, static_shape([2]));
+        let retained = [mixed.insert_node(Node::new(
+            NodeId(0),
+            "Abs",
+            vec![Some(edge)],
+            vec![terminal],
+        ))];
+        mixed.set_outputs(vec![terminal]);
+        let plugin =
+            PluginExecutionProvider::new(trusted_spec(Some("claim-only".into())), cpu.clone())
+                .unwrap();
+        let resolver =
+            nxrt_executor::WeightStoreInitializerResolver(&nxrt_loader::WeightStore::new());
+        let error = plugin
+            .claim_source_regions(&mixed, &resolver, None, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("wrong graph node count"), "{error}");
+        let offers = plugin
+            .claim_source_regions(&mixed, &resolver, None, &[&retained])
+            .unwrap();
+        let [offer] = offers.as_slice() else {
+            panic!("expected one source claim for the remaining Device region: {offers:?}");
+        };
+        assert_eq!(offer.node_ids.len(), 2);
+        assert!(
+            offer
+                .node_ids
+                .iter()
+                .all(|id| valid.try_node(*id).is_some())
+        );
+        assert_eq!(offer.input_values, valid.inputs());
+        assert_eq!(offer.output_values, [edge]);
+
         let error = compile(&valid, c"domain-add-failure")
             .err()
             .unwrap()
@@ -2021,6 +2149,10 @@ mod domain_tests {
             missing_opt_in.contains("drop_constant_initializers"),
             "{missing_opt_in}"
         );
+        assert!(probe(&weighted, c"whole").unwrap().is_none());
+        let offer = probe(&weighted, c"initializer").unwrap().unwrap();
+        assert_eq!(offer.input_values, [x, y]);
+        assert_eq!(offer.output_values, [out]);
         let mut unresolved = weighted.clone();
         unresolved.set_initializer(
             w,
