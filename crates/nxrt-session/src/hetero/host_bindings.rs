@@ -251,17 +251,6 @@ impl<'a> HostBindings<'a> {
 }
 
 impl RegionRouting {
-    pub(super) fn require_host_schedule(&self, native: &[Executor]) -> Result<()> {
-        if self.first_device.is_some()
-            || native
-                .iter()
-                .any(|region| !region.device_id().is_host_accessible())
-        {
-            return Err(crate::executor::scoped_host_graph_error().into());
-        }
-        Ok(())
-    }
-
     pub(super) fn boundary_ports(&self) -> &BoundaryPorts {
         self.boundary_ports
             .get_or_init(|| BoundaryPorts::index(&self.graph, &self.partitions))
@@ -382,12 +371,7 @@ impl RegionRouting {
         plan: &mut HostBindings<'_>,
         lane: Option<&mut DeviceLane>,
     ) -> Result<DeviceBindingOutputs> {
-        if matches!(inputs, RegionInputs::ScopedHost(_)) {
-            self.require_host_schedule(native)?;
-        }
-        let extents = self
-            .inputs
-            .bind_extents(inputs, |id| plan.bound.contains(&id))?;
+        let extents = self.bind_inputs(inputs, |id| plan.bound.contains(&id))?;
         RegionOutputs::bound(self.outputs.len(), |outputs| {
             self.dispatch(
                 native,
@@ -503,8 +487,7 @@ impl RegionRouting {
     ) -> Result<crate::WorkspacePreparationReport> {
         use crate::WorkspacePreparationReport;
         let plan = self.persistent_bindings(native, bindings, None)?;
-        self.inputs
-            .bind_extents(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))?;
+        self.bind_inputs(RegionInputs::Tensors(inputs), |id| plan.bound.contains(&id))?;
         self.transfers.settle()?;
         let report = self.workspaces.prepare(native)?;
         let Some(first) = self.first_device else {

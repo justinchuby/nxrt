@@ -9291,7 +9291,8 @@ fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
         .unwrap_err()
         .to_string();
     assert!(
-        error.contains("synchronous Host access in every region"),
+        error.contains("scoped input 'x'")
+            && error.contains("synchronous Host access in Native executor 0"),
         "{error}"
     );
     assert!(error.contains("run_host_inputs"), "{error}");
@@ -9837,10 +9838,7 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
     }
 }
 
-fn split_state_session(
-    graph: &Graph,
-    providers: [ProviderPlacement; 2],
-) -> crate::InferenceSession {
+fn two_region_session(graph: &Graph, providers: [ProviderPlacement; 2]) -> crate::InferenceSession {
     let parts = graph
         .nodes()
         .iter()
@@ -9872,9 +9870,56 @@ fn split_state_session(
 }
 
 #[test]
+fn scoped_device_admission_checks_direct_readers_before_a_host_prefix() {
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let views = [("x", input.borrow_host().unwrap())];
+    for reads_input in [true, false] {
+        let mut graph = build_chain(&["Relu"]);
+        let middle = graph.outputs()[0];
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        let mut inputs = vec![Some(middle)];
+        if reads_input {
+            inputs.push(Some(graph.inputs()[0]));
+        }
+        let op = if reads_input { "Add" } else { "Neg" };
+        graph.insert_node(Node::new(NodeId(0), op, inputs, vec![y]));
+        graph.set_outputs(vec![y]);
+        // Stop at the transfer boundary. The CPU-backed fixture cannot
+        // execute a kernel on the private destination.
+        let mut device = AsyncAcceleratorEp::new(vec![op], Arc::default());
+        device.inner.device = DeviceId::new(DeviceType::Cuda, 0);
+        *device.fault.lock().unwrap() = Some(CopyFault::Submission);
+        let device = Arc::new(device);
+        let slot = ProviderPlacement {
+            ep: EpId(1),
+            provider: device.clone(),
+        };
+        let mut session = two_region_session(&graph, [cpu_slot(0), slot]);
+        let before = session.exec.cache_stats();
+        let error = session
+            .run_scoped_host_inputs(&views)
+            .unwrap_err()
+            .to_string();
+        if reads_input {
+            assert!(
+                error.contains("scoped input 'x'") && error.contains("Native executor 1"),
+                "{error}"
+            );
+            assert_eq!(session.exec.cache_stats().misses, before.misses);
+            assert!(device.pending.lock().unwrap().is_empty());
+        } else {
+            assert!(error.contains("event recording failure"), "{error}");
+            let expected = Tensor::from_f32(&[4], &[0., 2., 0., 4.]).unwrap();
+            assert_eq!(device.pending.lock().unwrap()[0].0, expected.as_bytes());
+        }
+        *device.fault.lock().unwrap() = None;
+    }
+}
+
+#[test]
 fn region_inventory_refuses_unknown_suffix_before_lending_a_mutable_prefix() {
     let graph = build_chain(&["RandomUniformLike", "Neg"]);
-    let mut session = split_state_session(&graph, [cpu_slot(0), accel_slot(1, vec!["Neg"])]);
+    let mut session = two_region_session(&graph, [cpu_slot(0), accel_slot(1, vec!["Neg"])]);
     for error in [
         session.visit_initial_node_execution_states(|_, _| panic!("partial initial inventory")),
         session.visit_node_execution_states(|_, _| panic!("partial live inventory")),
@@ -9911,7 +9956,7 @@ fn region_node_state_restores_colliding_local_ids_in_source_order() {
         graph.insert_node(node);
     }
     graph.set_outputs(vec![a, b]);
-    let mut split = split_state_session(&graph, [cpu_slot(0), cpu_slot(1)]);
+    let mut split = two_region_session(&graph, [cpu_slot(0), cpu_slot(1)]);
     let mut direct = crate::InferenceSession::builder()
         .model_graph(graph, weights())
         .execution_provider(cpu_slot(0).provider)
@@ -9980,7 +10025,7 @@ fn region_node_state_restores_colliding_local_ids_in_source_order() {
 #[test]
 fn region_node_state_rejects_reused_slots_without_source_results() {
     let graph = build_chain(&["RandomUniformLike", "RandomUniformLike"]);
-    let mut split = split_state_session(&graph, [cpu_slot(0), cpu_slot(1)]);
+    let mut split = two_region_session(&graph, [cpu_slot(0), cpu_slot(1)]);
     let (routes, _) = split.exec.routed_mut().unwrap();
     routes.partitions[1].partition.nodes[0] = NodeId(0);
     for error in [
@@ -10762,7 +10807,12 @@ fn ordinary_symbolic_device_binds_current_rows_before_upload() {
     for (i, n) in [2, 2, 1, 1, 3].into_iter().enumerate() {
         let mut data = vec![i as f32 + 2.; n];
         let x = Tensor::from_f32(&[n], &data).unwrap();
-        let y = lane.run(&[("x", &x)]).unwrap();
+        let y = if i % 2 == 1 {
+            lane.run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
+                .unwrap()
+        } else {
+            lane.run(&[("x", &x)]).unwrap()
+        };
         data[0] += 1.;
         assert_eq!(&y[0].shape[..], &[n]);
         assert_eq!(y[0].to_vec_f32(), data);
@@ -10837,6 +10887,53 @@ fn ordinary_governed_session_records_one_complete_device_region() {
     let after = stats();
     assert_eq!((after[1] - before[1], after[2] - before[2]), (12, 12));
     assert_eq!(after[3], 1);
+    drop(lane);
+    assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn scoped_device_replay_stages_only_current_bytes_and_preserves_capture_on_invalid_feeds() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "scoped-device-replay",
+        "plugin_ordered_regions.c",
+    );
+    let (graph, _) = deferred_device_graph();
+    let (provider, ledger, stats) = deferred_region_provider(path, "record");
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(provider)
+        .build()
+        .unwrap();
+    let mut lane = session.execution_lane();
+    lane.enable_fixed_sequence_capture().unwrap();
+    let before = stats();
+    let mut outputs = Vec::new();
+    let mut buffers = [[0xcd; 12]; 3];
+    for (bytes, value) in buffers.iter_mut().zip([3f32, 8., 5.]) {
+        let offset = usize::from(bytes.as_ptr().addr().is_multiple_of(4));
+        bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        let view = crate::HostTensorRef::new(DataType::Float32, &[1], &bytes[offset..]).unwrap();
+        outputs.push(lane.run_scoped_host_inputs(&[("x", view)]).unwrap());
+        bytes.fill(0);
+        let warm = stats();
+        assert_eq!(warm[0] - before[0], 2);
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+        let wrong = crate::HostTensorRef::new(DataType::Float32, &[2], bytes).unwrap();
+        let error = lane.run_scoped_host_inputs(&[("x", wrong)]).unwrap_err();
+        assert!(error.to_string().contains("shape mismatch"), "{error}");
+        assert_eq!(stats(), warm);
+        assert_eq!(lane.captured_device_sequence_count(), 1);
+    }
+    assert_eq!(
+        outputs
+            .iter()
+            .map(|y| y[0].to_vec_f32()[0])
+            .collect::<Vec<_>>(),
+        [4., 9., 6.]
+    );
+    assert_eq!((stats()[1] - before[1], stats()[2] - before[2]), (12, 12));
     drop(lane);
     assert_eq!(ledger.used(Tier::Device), 0);
 }
@@ -11441,7 +11538,7 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 // independent destination until the synchronous run returns.
                 let error = unsafe {
                     lane.run_with_external_tensor_bindings(
-                        RegionInputs::Tensors(&inputs),
+                        RegionInputs::ScopedHost(&[("x", input.borrow_host().unwrap())]),
                         &mut [crate::ExternalTensorBinding::output_host(
                             "z",
                             &mut sentinel,
@@ -11464,7 +11561,16 @@ fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
                 assert_eq!(ledger.used(Tier::Device), 12);
                 continue;
             }
-            let results = lane.run(&inputs).unwrap();
+            let results = if step == 1 {
+                lane.run_scoped_host_inputs(&[("x", input.borrow_host().unwrap())])
+                    .unwrap()
+            } else {
+                lane.run(&inputs).unwrap()
+            };
+            if mixed {
+                assert_ne!(results[0].device_ptr(), input.device_ptr());
+            }
+            drop(input);
             assert_eq!(results[usize::from(mixed)].device_ptr().addr(), address(1));
             assert_eq!(results.last().unwrap().device_ptr().addr(), address(0));
             let values = results
@@ -12248,7 +12354,10 @@ fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
             assert!(outputs[0].is_none());
             assert_eq!(bound[1].read_bytes().unwrap(), (value - 1.).to_ne_bytes());
         } else {
-            let out = if round % 2 == 0 {
+            let out = if round == 2 {
+                lane.run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
+                    .unwrap()
+            } else if round % 2 == 0 {
                 lane.run(&[("x", &x)]).unwrap()
             } else {
                 lane.run_host_inputs(&[("x", x.borrow_host().unwrap())])
@@ -12453,7 +12562,12 @@ fn check_terminal_host_writers(profile: &str) {
         ];
         // SAFETY: the synchronous CPU region receives a separate next state.
         let output = ExternalTensorBinding::output_host("z", next);
-        unsafe { lane.run_with_external_tensor_bindings(RegionInputs::Host(&views), &mut [output]) }
+        let feeds = if profile == "ordered" {
+            RegionInputs::Host(&views)
+        } else {
+            RegionInputs::ScopedHost(&views)
+        };
+        unsafe { lane.run_with_external_tensor_bindings(feeds, &mut [output]) }
     };
     let mut state = Tensor::from_f32(&[1], &[5.]).unwrap();
     let mut other = Tensor::from_f32(&[1], &[8.]).unwrap();

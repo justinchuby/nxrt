@@ -2075,7 +2075,11 @@ fn selected_whole_cuda_region_replays_on_the_shared_lane() -> Result<(), Box<dyn
         let x = Tensor::from_f32(&[2], &values)?;
         let feeds = [("x", &x)];
         let expected = cpu.run(&feeds)?;
-        let outputs = lane.run(&feeds)?;
+        let outputs = if values[0] > 0. {
+            lane.run_scoped_host_inputs(&[("x", x.borrow_host()?)])?
+        } else {
+            lane.run(&feeds)?
+        };
         assert_eq!(outputs[0].to_vec_f32(), expected[0].to_vec_f32());
         assert_eq!(lane.captured_device_sequence_count(), 1);
     }

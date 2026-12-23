@@ -309,11 +309,14 @@ the first region executes. Mixed regions borrow the current call's fixed-width
 Host views and retain only argument indices between invocations. Padding stays
 outside the logical span. A forwarded view becomes an owned graph output.
 Ordinary executor staging and planned Device uploads still apply.
-`run_scoped_host_inputs` checks the whole schedule for synchronous Host access
-before dispatch. Each consuming region borrows eligible aligned views through
-the same binding scope as a whole graph, including the original backing proof.
-Ineligible views use owned staging. Device submissions require the ordinary
-input API. Scoped addresses never authorize capture or replay.
+`run_scoped_host_inputs` checks direct readers before dispatch. Synchronous
+Host regions borrow eligible aligned views with the original backing proof.
+A private Native reader without a scoped binding contract rejects the run.
+Compiled Device calls copy the logical bytes into runtime-owned staging
+before upload. Fixed replay and append refill from the current call. Only
+the private Device ports can enter a recording, and a failed transfer can
+quarantine its staging without keeping a caller pointer. These uploads
+still count as transfers.
 
 Whole graphs and mixed native regions use the same eager completion boundary.
 An independent region owns validation even inside another executor's kernel.
@@ -563,8 +566,8 @@ the copy path. Caller inputs and initializers retain their original owners.
   A lane borrows the session exclusively and retains the Device stream across
   runs on the same thread. Retained lanes reclaim exact-size eager port
   allocations after the last consumer or readback and recheck dynamic scratch
-  requests on every call. Host-only plans never open a stream. Scoped input
-  loans still require synchronous Host access throughout the plan.
+  requests on every call. Host-only plans never open a stream. Temporary Host
+  arenas still require a fully synchronous plan without Device calls.
 - Retained lanes automatically reuse fixed bindings when one eligible
   certified eager batch already contains all Device work. This doesn't
   lengthen the eager submission or allocate a second set of ports.
