@@ -6,9 +6,10 @@ use nxrt_ir::DeviceType;
 use super::{GovernedDeviceMemory, PluginHardwareDevice, PluginLibrary, PluginSessionOptions};
 use crate::{EpError, Result};
 
-/// Placement of a Host-boundary plugin's claims.
+/// Whether the caller permits CPU fallback for unclaimed work.
+/// This does not identify the computing device or its memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostPluginPlacement {
+pub enum PluginPlacement {
     AllowCpuFallback,
     Exclusive,
 }
@@ -39,34 +40,83 @@ pub enum PluginDeviceGeometry {
     Symbolic,
 }
 
-/// Effective Native execution profile. Staged Device always allows CPU fallback;
-/// strict Device always requires a complete claim.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum NativePluginProfile {
-    Host(HostPluginPlacement),
-    StagedDevice(PluginDeviceFactory),
-    StrictDevice {
-        factory: PluginDeviceFactory,
-        geometry: PluginDeviceGeometry,
-    },
+/// The caller can stage static ports or bind resident tensors. Fallback
+/// policy alone never authorizes access to a device allocation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DeviceIo {
+    Staged,
+    Resident(PluginDeviceGeometry),
 }
 
-impl NativePluginProfile {
+/// One immutable boundary contract shared by placement, loading and compilation.
+/// Only the registration constructors can authorize opaque device access.
+/// This describes I/O. A plugin may still use private storage inside a region.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PluginContract {
+    placement: PluginPlacement,
+    device: Option<(PluginDeviceFactory, DeviceIo)>,
+}
+
+impl PluginContract {
+    pub(super) fn host(placement: PluginPlacement) -> Self {
+        Self {
+            placement,
+            device: None,
+        }
+    }
+
+    pub(super) fn device(
+        placement: PluginPlacement,
+        factory: PluginDeviceFactory,
+        io: DeviceIo,
+    ) -> Self {
+        Self {
+            placement,
+            device: Some((factory, io)),
+        }
+    }
+
     pub fn allows_cpu_fallback(&self) -> bool {
-        matches!(
-            self,
-            Self::Host(HostPluginPlacement::AllowCpuFallback) | Self::StagedDevice(_)
-        )
+        self.placement == PluginPlacement::AllowCpuFallback
+    }
+
+    pub fn host_accessible(&self) -> bool {
+        self.device.is_none()
+    }
+
+    /// Factory and extent requirements for caller-bound resident tensors.
+    pub fn resident_binding(&self) -> Option<(&PluginDeviceFactory, PluginDeviceGeometry)> {
+        match self.device.as_ref()? {
+            (factory, DeviceIo::Resident(geometry)) => Some((factory, *geometry)),
+            (_, DeviceIo::Staged) => None,
+        }
+    }
+
+    pub fn stages_device_io(&self) -> bool {
+        matches!(self.device, Some((_, DeviceIo::Staged)))
     }
 
     pub fn uses_symbolic_geometry(&self) -> bool {
         matches!(
-            self,
-            Self::StrictDevice {
-                geometry: PluginDeviceGeometry::Symbolic,
-                ..
-            }
+            self.resident_binding(),
+            Some((_, PluginDeviceGeometry::Symbolic))
         )
+    }
+
+    pub(super) fn governed_memory(&self) -> Option<&GovernedDeviceMemory> {
+        match &self.device {
+            Some((PluginDeviceFactory::Governed(memory), _)) => Some(memory),
+            _ => None,
+        }
+    }
+
+    pub(super) fn candidate(&self) -> Option<PluginHardwareDevice> {
+        match &self.device {
+            Some((PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(device)), _)) => {
+                Some(*device)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -81,7 +131,7 @@ pub struct NativePluginSpec {
     device_label: String,
     device_type: DeviceType,
     options: PluginSessionOptions,
-    profile: NativePluginProfile,
+    contract: PluginContract,
     require_configured_factory: bool,
 }
 
@@ -93,7 +143,7 @@ impl NativePluginSpec {
         provider_name: impl Into<String>,
         device_label: impl Into<String>,
         options: PluginSessionOptions,
-        placement: HostPluginPlacement,
+        placement: PluginPlacement,
     ) -> Result<Self> {
         let label = device_label.into();
         let kind = DeviceType::from_trace_name(&label).unwrap_or(DeviceType::Custom(0));
@@ -103,7 +153,7 @@ impl NativePluginSpec {
             provider_name.into(),
             (kind, label),
             options,
-            NativePluginProfile::Host(placement),
+            PluginContract::host(placement),
         )
     }
 
@@ -127,7 +177,7 @@ impl NativePluginSpec {
             provider_name.into(),
             device_type,
             options,
-            NativePluginProfile::StagedDevice(factory),
+            PluginContract::device(PluginPlacement::AllowCpuFallback, factory, DeviceIo::Staged),
         )
     }
 
@@ -137,12 +187,12 @@ impl NativePluginSpec {
         provider_name: String,
         device_type: DeviceType,
         options: PluginSessionOptions,
-        profile: NativePluginProfile,
+        contract: PluginContract,
     ) -> Result<Self> {
         if device_type == DeviceType::Cpu {
             return Err(EpError::EpLoadFailed {
                 path: library,
-                reason: "trusted Device execution requires an accelerator placement kind; select the Host profile for CPU execution".into(),
+                reason: "trusted Device execution requires an accelerator placement kind; select the Host contract for CPU execution".into(),
             });
         }
         Self::build(
@@ -151,7 +201,7 @@ impl NativePluginSpec {
             provider_name,
             (device_type, device_type.trace_name().into_owned()),
             options,
-            profile,
+            contract,
         )
     }
 
@@ -161,7 +211,7 @@ impl NativePluginSpec {
         provider_name: String,
         (device_type, device_label): (DeviceType, String),
         options: PluginSessionOptions,
-        profile: NativePluginProfile,
+        contract: PluginContract,
     ) -> Result<Self> {
         let registration = registration
             .map(CString::new)
@@ -174,7 +224,7 @@ impl NativePluginSpec {
         // (`Exclusive` / `StrictDevice`), inform plugin EPs via
         // `session.disable_cpu_ep_fallback = "1"` so they do not intentionally
         // leave graph-boundary Q/DQ or cast nodes for a CPU fallback EP.
-        let options = if !profile.allows_cpu_fallback()
+        let options = if !contract.allows_cpu_fallback()
             && options.get("session.disable_cpu_ep_fallback").is_none()
         {
             options.with_entry("session.disable_cpu_ep_fallback", "1")?
@@ -188,7 +238,7 @@ impl NativePluginSpec {
             device_label,
             device_type,
             options,
-            profile,
+            contract,
             require_configured_factory: false,
         })
     }
@@ -213,8 +263,8 @@ impl NativePluginSpec {
         self.device_type
     }
 
-    pub fn profile(&self) -> &NativePluginProfile {
-        &self.profile
+    pub fn contract(&self) -> &PluginContract {
+        &self.contract
     }
 
     pub fn options(&self) -> &PluginSessionOptions {
@@ -223,7 +273,7 @@ impl NativePluginSpec {
 
     /// Return a copy of this spec modifying only standard ORT `EPContext`
     /// cache-serialization entries (`ep.context_enable`,
-    /// `ep.context_file_path`), preserving all trusted profile and FFI safety
+    /// `ep.context_file_path`), preserving all trusted contract and FFI safety
     /// invariants.
     pub fn with_ep_context_options(&self, enable: bool, file_path: Option<&Path>) -> Result<Self> {
         let mut options = self
@@ -313,7 +363,11 @@ impl StrictDevicePluginSpec {
             provider_name.into(),
             device_type,
             options,
-            NativePluginProfile::StrictDevice { factory, geometry },
+            PluginContract::device(
+                PluginPlacement::Exclusive,
+                factory,
+                DeviceIo::Resident(geometry),
+            ),
         )
         .map(Self)
     }
@@ -330,33 +384,31 @@ impl From<StrictDevicePluginSpec> for NativePluginSpec {
 }
 
 impl PluginLibrary {
-    /// Open the image with a validated Native profile and immutable options.
+    /// Open the image with a validated Native contract and immutable options.
     ///
     /// # Safety
     /// The native image and dependencies must satisfy [`Self::open`].
     pub unsafe fn open_native(spec: &NativePluginSpec) -> Result<Self> {
         // SAFETY: the caller chooses and trusts the native image. Only the
         // unsafe spec constructors can select the Device contracts below.
-        unsafe { Self::open(spec.library()) }?.into_native_profile(spec)
+        unsafe { Self::open(spec.library()) }?.with_native_spec(spec)
     }
 
-    /// Apply a Native profile to this exact loaded image, without reopening
+    /// Apply a Native contract to this exact loaded image, without reopening
     /// the path. The specification must identify the same trusted path.
-    pub fn into_native_profile(self, spec: &NativePluginSpec) -> Result<Self> {
+    pub fn with_native_spec(self, spec: &NativePluginSpec) -> Result<Self> {
         if self.path != spec.library {
             return Err(EpError::EpLoadFailed {
                 path: self.path,
                 reason: format!(
-                    "the loaded image does not match the Native profile's path '{}'; configure the profile for the exact opened plugin",
+                    "the loaded image does not match the Native contract's path '{}'; configure the contract for the exact opened plugin",
                     spec.library.display(),
                 ),
             });
         }
         let library = Self {
             session_options: spec.options.clone(),
-            execution: super::PluginExecution::Host,
-            device_candidate: None,
-            governed_device: None,
+            contract: spec.contract.clone(),
             ..self
         };
         if spec.require_configured_factory
@@ -374,32 +426,112 @@ impl PluginLibrary {
                 ),
             });
         }
-        let (library, factory) = match spec.profile() {
-            NativePluginProfile::Host(_) => return Ok(library),
-            NativePluginProfile::StagedDevice(factory) => {
-                (unsafe { library.with_staged_device_partitions() }, factory)
-            }
-            NativePluginProfile::StrictDevice { factory, .. } => {
-                (unsafe { library.with_device_execution() }, factory)
-            }
-        };
-        Ok(match factory {
-            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(candidate)) => {
-                library.with_device_candidate(*candidate)
-            }
-            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin) => {
-                library.with_empty_device_enumeration()
-            }
-            PluginDeviceFactory::Governed(memory) => {
-                library.require_governed_factory(memory.clone())
-            }
-        })
+        Ok(library)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accelerator_placement_does_not_imply_opaque_ports() {
+        for placement in [
+            PluginPlacement::AllowCpuFallback,
+            PluginPlacement::Exclusive,
+        ] {
+            let spec = NativePluginSpec::host(
+                "fixture".into(),
+                None,
+                "fixture",
+                "metal",
+                Default::default(),
+                placement,
+            )
+            .unwrap();
+            assert_eq!(spec.device_type(), DeviceType::Mlx);
+            let contract = spec.contract();
+            assert!(contract.host_accessible());
+            assert!(contract.resident_binding().is_none());
+            assert!(!contract.stages_device_io());
+            assert!(contract.governed_memory().is_none());
+            assert_eq!(
+                contract.allows_cpu_fallback(),
+                placement == PluginPlacement::AllowCpuFallback
+            );
+            assert_eq!(
+                spec.options().get("session.disable_cpu_ep_fallback"),
+                (placement == PluginPlacement::Exclusive).then_some("1")
+            );
+        }
+    }
+
+    #[test]
+    fn device_bindings_survive_cache_options_without_changing_authority() {
+        let candidate =
+            PluginHardwareDevice::new(super::super::ort::OrtHardwareDeviceType_GPU, 7, 2);
+        let factory = PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(candidate));
+        // SAFETY: these declarations never load or invoke an image.
+        let (staged, resident) = unsafe {
+            (
+                NativePluginSpec::staged_device(
+                    "fixture".into(),
+                    None,
+                    "fixture",
+                    DeviceType::Custom(1),
+                    Default::default(),
+                    factory.clone(),
+                )
+                .unwrap(),
+                StrictDevicePluginSpec::new(
+                    "fixture".into(),
+                    None,
+                    "fixture",
+                    DeviceType::Custom(1),
+                    Default::default(),
+                    factory.clone(),
+                    PluginDeviceGeometry::Symbolic,
+                )
+                .unwrap(),
+            )
+        };
+        for spec in [&staged, resident.spec()] {
+            let cached = spec.with_ep_context_options(true, None).unwrap();
+            assert_eq!(cached.contract(), spec.contract());
+            assert_eq!(cached.contract().candidate(), Some(candidate));
+            assert!(!cached.contract().host_accessible());
+            assert!(cached.contract().governed_memory().is_none());
+        }
+        assert!(staged.contract().allows_cpu_fallback());
+        assert!(staged.contract().stages_device_io());
+        assert!(staged.contract().resident_binding().is_none());
+        assert!(!staged.contract().uses_symbolic_geometry());
+        let resident = resident.spec().contract();
+        assert!(!resident.allows_cpu_fallback());
+        assert!(!resident.stages_device_io());
+        assert_eq!(
+            resident.resident_binding(),
+            Some((&factory, PluginDeviceGeometry::Symbolic))
+        );
+    }
+
+    #[test]
+    fn reject_cpu_opaque_ports_before_loading_a_plugin() {
+        // SAFETY: no library is loaded by the constructor.
+        let result = unsafe {
+            NativePluginSpec::staged_device(
+                "fixture".into(),
+                None,
+                "fixture",
+                DeviceType::Cpu,
+                Default::default(),
+                PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            )
+        };
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("accelerator placement kind"), "{error}");
+        assert!(error.contains("Host"), "{error}");
+    }
 
     #[test]
     fn configured_governed_symbolic_spec_requires_configured_factory() {
@@ -433,11 +565,11 @@ mod tests {
         .unwrap();
         assert!(spec.spec().require_configured_factory);
         assert!(matches!(
-            spec.spec().profile(),
-            NativePluginProfile::StrictDevice {
-                factory: PluginDeviceFactory::Governed(_),
-                geometry: PluginDeviceGeometry::Symbolic,
-            }
+            spec.spec().contract().resident_binding(),
+            Some((
+                PluginDeviceFactory::Governed(_),
+                PluginDeviceGeometry::Symbolic
+            ))
         ));
         assert_eq!(
             spec.spec().options().pre_factory_iter().collect::<Vec<_>>(),
@@ -454,7 +586,7 @@ mod tests {
             "fixture",
             "metal",
             PluginSessionOptions::default(),
-            HostPluginPlacement::Exclusive,
+            PluginPlacement::Exclusive,
         )
         .unwrap_err();
         assert!(

@@ -2,7 +2,7 @@
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_cpu::{CpuBackend, CpuExecutionProvider};
 use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
-use nxrt_session::plugin_interop::{HostPluginPlacement, NativePluginSpec};
+use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ fn provider(plugin: bool) -> Arc<dyn ExecutionProvider> {
         &name,
         &name,
         Default::default(),
-        HostPluginPlacement::Exclusive,
+        PluginPlacement::Exclusive,
     )
     .unwrap();
     Arc::new(PluginExecutionProvider::new(spec, cpu).unwrap())

@@ -1098,7 +1098,7 @@ impl RetainedAmdGgufAdmission {
     fn prepare(config: &EngineConfig) -> anyhow::Result<Option<Self>> {
         use crate::{NativeDecodeDevice, native_decode::NativeDecodeSession};
         use nxrt_ep_api::abi::{
-            NativePluginProfile, PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+            PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
         };
         let Some(device @ NativeDecodeDevice::TrustedDevicePlugin(plugin)) = &config.native_device
         else {
@@ -1111,11 +1111,11 @@ impl RetainedAmdGgufAdmission {
         let spec = plugin.spec();
         ensure!(
             matches!(
-                spec.profile(),
-                NativePluginProfile::StrictDevice {
-                    factory: PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
-                    geometry: PluginDeviceGeometry::Symbolic,
-                }
+                spec.contract().resident_binding(),
+                Some((
+                    PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                    PluginDeviceGeometry::Symbolic
+                ))
             ),
             "retained AMD bare GGUF requires the trusted symbolic Device profile with the standard plugin factory"
         );
