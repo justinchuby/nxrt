@@ -112,3 +112,6 @@ impl<R: StateRegion> StateProgram<R> {
         Ok(completion)
     }
 }
+
+#[cfg(test)]
+mod conv;
