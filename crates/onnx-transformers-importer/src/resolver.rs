@@ -17,7 +17,7 @@ use serde::{Deserialize, de::IgnoredAny};
 use crate::{
     DecoderDefinition,
     config::Config,
-    family_registry::CausalPrepare,
+    family_registry::{self, CausalPrepare},
     registry::{built_in, causal_prepare, encoder, encoder_decoder, vision_prepare},
 };
 
@@ -63,10 +63,7 @@ impl ArchitectureResolvers {
     ) -> Result<()> {
         ensure!(
             built_in(model_type).is_none()
-                && causal_prepare(model_type).is_none()
-                && encoder(model_type).is_none()
-                && encoder_decoder(model_type).is_none()
-                && vision_prepare(model_type).is_none()
+                && !family_registry::registered(model_type)
                 && !model_type.is_empty()
                 && model_type
                     .bytes()
@@ -159,6 +156,12 @@ pub(super) fn select<'a>(
         "model_type {:?} is a vision model, not a causal decoder; use the supported image-classification or image-feature importer",
         identity.model_type
     );
+    if let Some(entry_point) = family_registry::explicit_component(&identity.model_type) {
+        anyhow::bail!(
+            "model_type {:?} requires a specialized component interface; use {entry_point} instead of the causal decoder importer",
+            identity.model_type
+        );
+    }
     let handlers = resolvers
         .and_then(|registry| registry.handlers.get(&identity.model_type))
         .with_context(|| format!(

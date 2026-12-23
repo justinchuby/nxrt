@@ -1,0 +1,466 @@
+use super::{Admission, SourceTensor, Weights, gelu_exact, write_mapped_checkpoint};
+use nxrt_ir::DataType;
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_transformers_importer::{ImportOptions, import_bart_checkpoint};
+use serde_json::{Value, json};
+use std::{num::NonZeroUsize, sync::Arc};
+
+const HIDDEN: usize = 6;
+const VOCAB: usize = 9;
+const POSITIONS: usize = 8;
+const ENCODER_HEADS: usize = 2;
+const DECODER_HEADS: usize = 3;
+const ENCODER_FFN: usize = 7;
+const DECODER_FFN: usize = 5;
+const SHARED: &str = "model.shared.weight";
+const BIAS: &str = "final_logits_bias";
+
+fn config() -> Value {
+    json!({
+        "model_type": "bart", "architectures": ["BartForConditionalGeneration"],
+        "d_model": HIDDEN, "vocab_size": VOCAB, "max_position_embeddings": POSITIONS,
+        "encoder_layers": 1, "decoder_layers": 1,
+        "encoder_attention_heads": ENCODER_HEADS, "decoder_attention_heads": DECODER_HEADS,
+        "encoder_ffn_dim": ENCODER_FFN, "decoder_ffn_dim": DECODER_FFN,
+        "scale_embedding": true, "activation_function": "gelu", "torch_dtype": "float32"
+    })
+}
+
+fn weights() -> Weights {
+    let mut store = Weights::new();
+    let mut seed = 0x7d558e39u32;
+    let mut tensor = |key: String, shape: &[usize], center: f32| {
+        let values = (0..shape.iter().product())
+            .map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                center + (seed >> 24) as f32 * (0.9 / 255.) - 0.45
+            })
+            .collect();
+        store.insert(
+            key,
+            SourceTensor {
+                shape: shape.to_vec(),
+                values,
+            },
+        );
+    };
+    tensor(SHARED.into(), &[VOCAB, HIDDEN], 0.);
+    tensor(BIAS.into(), &[1, VOCAB], 0.);
+    for (stack, ffn, cross) in [
+        ("model.encoder", ENCODER_FFN, false),
+        ("model.decoder", DECODER_FFN, true),
+    ] {
+        tensor(
+            format!("{stack}.embed_positions.weight"),
+            &[POSITIONS + 2, HIDDEN],
+            0.,
+        );
+        let layer = format!("{stack}.layers.0");
+        for (stem, out, inp) in [
+            (format!("{layer}.fc1"), ffn, HIDDEN),
+            (format!("{layer}.fc2"), HIDDEN, ffn),
+        ] {
+            tensor(format!("{stem}.weight"), &[out, inp], 0.);
+            tensor(format!("{stem}.bias"), &[out], 0.);
+        }
+        let norm = |tensor: &mut dyn FnMut(String, &[usize], f32), stem: &str| {
+            tensor(format!("{stem}.weight"), &[HIDDEN], 1.);
+            tensor(format!("{stem}.bias"), &[HIDDEN], 0.);
+        };
+        norm(&mut tensor, &format!("{stack}.layernorm_embedding"));
+        norm(&mut tensor, &format!("{layer}.final_layer_norm"));
+        for kind in if cross {
+            &["self_attn", "encoder_attn"][..]
+        } else {
+            &["self_attn"][..]
+        } {
+            let stem = format!("{layer}.{kind}");
+            for name in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+                tensor(format!("{stem}.{name}.weight"), &[HIDDEN, HIDDEN], 0.);
+                tensor(format!("{stem}.{name}.bias"), &[HIDDEN], 0.);
+            }
+            norm(&mut tensor, &format!("{stem}_layer_norm"));
+        }
+    }
+    store
+}
+
+type Rows = Vec<Vec<f32>>;
+
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+fn project(weights: &Weights, stem: &str, x: &[f32]) -> Vec<f32> {
+    weights[&format!("{stem}.weight")]
+        .values
+        .chunks_exact(x.len())
+        .zip(&weights[&format!("{stem}.bias")].values)
+        .map(|(row, bias)| dot(row, x) + bias)
+        .collect()
+}
+
+fn norm(weights: &Weights, stem: &str, x: &[f32]) -> Vec<f32> {
+    let mean = x.iter().sum::<f32>() / HIDDEN as f32;
+    let variance = x.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / HIDDEN as f32;
+    let inv_std = (variance + 1e-5).sqrt().recip();
+    let scale = &weights[&format!("{stem}.weight")].values;
+    let bias = &weights[&format!("{stem}.bias")].values;
+    x.iter()
+        .zip(scale.iter().zip(bias))
+        .map(|(x, (s, b))| (x - mean) * inv_std * s + b)
+        .collect()
+}
+
+fn add(left: &[f32], right: &[f32]) -> Vec<f32> {
+    left.iter().zip(right).map(|(a, b)| a + b).collect()
+}
+
+fn attention(
+    weights: &Weights,
+    stem: &str,
+    heads: usize,
+    query: &Rows,
+    source: &Rows,
+    mask: &[i64],
+    causal: bool,
+) -> Rows {
+    let project_rows = |rows: &Rows, role: &str| {
+        rows.iter()
+            .map(|x| project(weights, &format!("{stem}.{role}"), x))
+            .collect::<Rows>()
+    };
+    let keys = project_rows(source, "k_proj");
+    let values = project_rows(source, "v_proj");
+    let width = HIDDEN / heads;
+    project_rows(query, "q_proj")
+        .iter()
+        .enumerate()
+        .map(|(i, q)| {
+            let mut context = [0.; HIDDEN];
+            for head in 0..heads {
+                let part = head * width..(head + 1) * width;
+                let scores: Vec<_> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(j, key)| {
+                        let score =
+                            dot(&q[part.clone()], &key[part.clone()]) / (width as f32).sqrt();
+                        if mask[j] == 0 || causal && i < j {
+                            score + f32::MIN
+                        } else {
+                            score
+                        }
+                    })
+                    .collect();
+                let max = scores.iter().copied().fold(f32::MIN, f32::max);
+                let probabilities: Vec<_> = scores.iter().map(|&s| (s - max).exp()).collect();
+                let sum: f32 = probabilities.iter().sum();
+                for (p, value) in probabilities.iter().zip(&values) {
+                    for lane in part.clone() {
+                        context[lane] += (p / sum) * value[lane];
+                    }
+                }
+            }
+            let output = project(weights, &format!("{stem}.out_proj"), &context);
+            norm(
+                weights,
+                &format!("{stem}_layer_norm"),
+                &add(&query[i], &output),
+            )
+        })
+        .collect()
+}
+
+fn stack(weights: &Weights, ids: &[i64], mask: &[i64], cross: Option<(&Rows, &[i64])>) -> Rows {
+    let (stack, heads) = if cross.is_some() {
+        ("model.decoder", DECODER_HEADS)
+    } else {
+        ("model.encoder", ENCODER_HEADS)
+    };
+    let layer = format!("{stack}.layers.0");
+    let tokens = &weights[SHARED].values;
+    let positions = &weights[&format!("{stack}.embed_positions.weight")].values;
+    let rows = ids
+        .iter()
+        .enumerate()
+        .map(|(i, &id)| {
+            let x: Vec<_> = (0..HIDDEN)
+                .map(|j| {
+                    tokens[id as usize * HIDDEN + j] * (HIDDEN as f32).sqrt()
+                        + positions[(i + 2) * HIDDEN + j]
+                })
+                .collect();
+            norm(weights, &format!("{stack}.layernorm_embedding"), &x)
+        })
+        .collect::<Rows>();
+    let mut rows = attention(
+        weights,
+        &format!("{layer}.self_attn"),
+        heads,
+        &rows,
+        &rows,
+        mask,
+        cross.is_some(),
+    );
+    if let Some((source, source_mask)) = cross {
+        rows = attention(
+            weights,
+            &format!("{layer}.encoder_attn"),
+            heads,
+            &rows,
+            source,
+            source_mask,
+            false,
+        );
+    }
+    rows.iter()
+        .map(|row| {
+            let mut up = project(weights, &format!("{layer}.fc1"), row);
+            for x in &mut up {
+                *x = gelu_exact(*x);
+            }
+            let down = project(weights, &format!("{layer}.fc2"), &up);
+            norm(
+                weights,
+                &format!("{layer}.final_layer_norm"),
+                &add(row, &down),
+            )
+        })
+        .collect()
+}
+
+fn close(actual: &[f32], expected: &[f32]) {
+    assert_eq!(actual.len(), expected.len());
+    for (i, (&a, &b)) in actual.iter().zip(expected).enumerate() {
+        assert!((a - b).abs() < 5e-5, "element {i}: got {a}, expected {b}");
+    }
+}
+
+#[test]
+fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
+    let root = tempfile::tempdir().unwrap();
+    let weights = weights();
+    let shared = &weights[SHARED];
+    let aliases = [
+        (
+            "model.encoder.embed_tokens.weight",
+            shared.shape.as_slice(),
+            shared.values.as_slice(),
+        ),
+        (
+            "model.decoder.embed_tokens.weight",
+            shared.shape.as_slice(),
+            shared.values.as_slice(),
+        ),
+        (
+            "lm_head.weight",
+            shared.shape.as_slice(),
+            shared.values.as_slice(),
+        ),
+    ];
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config(),
+        |key| Some(key.into()),
+        &aliases,
+    );
+    let imported = import_bart_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions {
+            context_limit: NonZeroUsize::new(6),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|err| panic!("{err:#}"));
+    assert_eq!(imported.max_sequence_length, 6);
+    assert_eq!(imported.decoder_start_token_id, Some(2));
+    assert_eq!(imported.vocab_size, VOCAB);
+    let mut shared_ranges = Vec::new();
+    for (graph, store) in [
+        (&imported.encoder, &imported.encoder_weights),
+        (imported.decoder.graph(), &imported.decoder_weights),
+    ] {
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(
+            graph
+                .nodes()
+                .iter()
+                .all(|(_, node)| node.is_default_domain())
+        );
+        for (alias, _, _) in aliases {
+            assert!(store.named_initializer(alias).is_none());
+        }
+        let tied = store.named_initializer(SHARED).unwrap();
+        shared_ranges.push(store.external_mmap_provenance(tied.weight()).unwrap());
+        assert_eq!(
+            store.bytes(tied.weight()).unwrap(),
+            shared
+                .values
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(shared_ranges[0], shared_ranges[1]);
+    let bias = imported.decoder_weights.named_initializer(BIAS).unwrap();
+    assert!(
+        imported
+            .decoder_weights
+            .external_mmap_provenance(bias.weight())
+            .is_some()
+    );
+
+    let source = [[2, 1, 4, 8, 0], [1, 0, 3, 5, 6]];
+    let source_mask = [[1, 1, 0, 1, 0], [1, 0, 1, 0, 1]];
+    let target = [[2, 7, 1], [2, 3, 5]];
+    let target_mask = [[1, 0, 1], [1, 1, 1]];
+    let mut expected_encoder = Vec::new();
+    let mut expected_logits = Vec::new();
+    for batch in 0..source.len() {
+        let enc = stack(&weights, &source[batch], &source_mask[batch], None);
+        let dec = stack(
+            &weights,
+            &target[batch],
+            &target_mask[batch],
+            Some((&enc, &source_mask[batch])),
+        );
+        expected_encoder.extend(enc.into_iter().flatten());
+        let lm = shared
+            .values
+            .chunks_exact(HIDDEN)
+            .zip(&weights[BIAS].values);
+        for x in dec {
+            expected_logits.extend(lm.clone().map(|(w, bias)| dot(w, &x) + bias));
+        }
+    }
+    let ids = Tensor::from_i64(&[2, 5], source.as_flattened()).unwrap();
+    let mask = Tensor::from_i64(&[2, 5], source_mask.as_flattened()).unwrap();
+    let mut encoder = InferenceSession::builder()
+        .model_graph(imported.encoder, imported.encoder_weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let encoder_output = encoder
+        .run(&[("input_ids", &ids), ("attention_mask", &mask)])
+        .unwrap()
+        .remove(0);
+    assert_eq!(encoder_output.shape, [2, 5, HIDDEN]);
+    close(&encoder_output.to_vec_f32(), &expected_encoder);
+    let feedback = imported.decoder.kv_feedback().unwrap();
+    assert_eq!(feedback.len(), 1);
+    let pair = &feedback[0];
+    assert_eq!(pair.capacity.get(), 6);
+    let graph = imported.decoder.graph();
+    for (lane, role) in ["key", "value"].into_iter().enumerate() {
+        assert_eq!(
+            graph.value(pair.past[lane]).name.as_deref(),
+            Some(format!("past_key_values.0.{role}").as_str()),
+        );
+        assert_eq!(
+            graph.value(pair.present[lane]).name.as_deref(),
+            Some(format!("present.0.{role}").as_str()),
+        );
+    }
+    let mut decoder = InferenceSession::builder()
+        .model_graph(imported.decoder.into_parts().0, imported.decoder_weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let width = HIDDEN / DECODER_HEADS;
+    for ends in [[3].as_slice(), [2, 3].as_slice()] {
+        let empty = Tensor::zeros(DataType::Float32, vec![2, DECODER_HEADS, 0, width]).unwrap();
+        let [mut key, mut value] = [empty.clone(), empty];
+        let mut start = 0;
+        for &end in ends {
+            let chunk = target
+                .iter()
+                .flat_map(|row| row[start..end].iter().copied())
+                .collect::<Vec<_>>();
+            let prefix_mask = target_mask
+                .iter()
+                .flat_map(|row| row[..end].iter().copied())
+                .collect::<Vec<_>>();
+            let ids = Tensor::from_i64(&[2, end - start], &chunk).unwrap();
+            let target_keep = Tensor::from_i64(&[2, end], &prefix_mask).unwrap();
+            let [output, next_key, next_value]: [Tensor; 3] = decoder
+                .run(&[
+                    ("decoder_input_ids", &ids),
+                    ("decoder_attention_mask", &target_keep),
+                    ("encoder_hidden_states", &encoder_output),
+                    ("encoder_attention_mask", &mask),
+                    ("past_key_values.0.key", &key),
+                    ("past_key_values.0.value", &value),
+                ])
+                .unwrap()
+                .try_into()
+                .unwrap();
+            for (prev, next) in [(&key, &next_key), (&value, &next_value)] {
+                assert_eq!(next.shape, [2, DECODER_HEADS, end, width]);
+                if start > 0 {
+                    for (prev, next) in prev
+                        .to_vec_f32()
+                        .chunks_exact(start * width)
+                        .zip(next.to_vec_f32().chunks_exact(end * width))
+                    {
+                        assert_eq!(prev, &next[..start * width]);
+                    }
+                }
+            }
+            key = next_key;
+            value = next_value;
+            let expected = expected_logits
+                .chunks_exact(3 * VOCAB)
+                .flat_map(|batch| batch[start * VOCAB..end * VOCAB].iter().copied())
+                .collect::<Vec<_>>();
+            assert_eq!(output.shape, [2, end - start, VOCAB]);
+            close(&output.to_vec_f32(), &expected);
+            start = end;
+        }
+    }
+}
+
+#[test]
+fn bart_rejects_mismatched_tied_alias_and_reserved_position_rows() {
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = weights();
+    let shared = &weights[SHARED];
+    let mut distinct = shared.values.clone();
+    distinct[0] += 1.;
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config(),
+        |key| Some(key.into()),
+        &[("lm_head.weight", &shared.shape, &distinct)],
+    );
+    let error = || {
+        let err =
+            import_bart_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+                .err()
+                .expect("BART import must reject inconsistent original weights");
+        format!("{err:#}")
+    };
+    assert!(error().contains("tied tensor \"lm_head.weight\" differs"));
+
+    let name = "model.decoder.embed_positions.weight";
+    let positions = weights.get_mut(name).unwrap();
+    positions.shape[0] = POSITIONS;
+    positions.values.truncate(POSITIONS * HIDDEN);
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config(),
+        |key| Some(key.into()),
+        &[],
+    );
+    let error = error();
+    assert!(
+        error.contains(name) && error.contains("expected Float32 [10, 6]"),
+        "{error}"
+    );
+}

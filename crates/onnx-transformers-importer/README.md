@@ -458,7 +458,31 @@ profiles. It returns separate Float32 `[1, sequence]` `start_logits` and
 `end_logits` in that order. The original two-row prediction matrix remains
 intact. Tokenization and selecting spans from the logits are caller-owned.
 
+## Specialized feature components
+
+These entry points keep each model's original input contract instead of
+substituting a text or image-classifier graph:
+
+| Component | Entry point | Inputs |
+|---|---|---|
+| XLM | `import_xlm_feature_checkpoint` | Unpadded or masked text IDs for the monolingual bidirectional profile |
+| LayoutLM v1 | `import_layoutlm_checkpoint` | Text IDs, bounding boxes, mask, token types, and positions |
+| Whisper encoder | `import_whisper_encoder_checkpoint` | Checkpoint-sized log-mel features |
+| Wav2Vec2 | `import_wav2vec2_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
+
+These are feature graphs, not audio transcription, CTC, or multimodal
+generation interfaces. Use the component's documented geometry and input
+validation before dispatch.
+
 ## Encoder-decoder generation
+
+`import_bart_checkpoint` imports tied `BartForConditionalGeneration` Float32
+checkpoints as an encoder and cached decoder. Pass the original encoder
+attention mask alongside its hidden states. The target mask spans the cached
+prefix and new tokens; the decoder exposes typed self-attention K/V feedback
+and emits logits only for the new tokens. Cross-attention reads the encoder
+outputs without retaining a separate cross-attention cache.
 
 `import_encoder_decoder_checkpoint` exports two opset-29 graphs for
 `T5ForConditionalGeneration` and `MT5ForConditionalGeneration` SafeTensors
