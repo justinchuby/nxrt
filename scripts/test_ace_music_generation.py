@@ -1850,6 +1850,9 @@ class PrefixCommitTest(FloatWorkflowTest):
         _bind_state_precision(groups, "model", graph)
         self.assertEqual([(p["contract"]["dtype"], p["layers"]["indices"]) for p in ports["model"]],
                          [("bfloat16", [0, 2]), ("float16", [1]), ("float32", [3])])
+        with self.assertRaisesRegex(ValueError, "match the empty seed"):
+            _bind_state_precision({"kv": {"kind": "full_attention", "port_templates": {"model": [template]}}},
+                                  "model", graph)
         graph.output[0].type.tensor_type.elem_type = types.FLOAT
         with self.assertRaisesRegex(ValueError, r"model.*past\.0.*next\.0"):
             _bind_state_precision(groups, "model", graph)

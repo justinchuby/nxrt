@@ -188,6 +188,12 @@ The DSpark summary divides accepted proposals by all proposals and generated
 music codes after prefill by all verification rounds. Stop tokens contribute
 to the round count and produce no audio.
 
+The target LM uses FP16 attention and KV state for prefill, decode and
+verification. Only the current Q/K/V rows and the attention result cross
+the precision boundary. Re-export the LM and metadata together so the
+empty seed matches the cache. The recurrent accumulator stays FP32.
+The lower precision can change a seeded song.
+
 To let the LM end a song, export with `--planning --only lm metadata`
 in an existing audio package. Pass `--until-stop --seed 42` to
 `run_ace_music_planned.py`. For DSpark,
