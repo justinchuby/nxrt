@@ -1270,8 +1270,8 @@ impl SessionBuilder {
     /// Region work is priced only for `optimization=none`. With optional
     /// rewrites, the compiled work is unknown and placement keeps priority.
     /// `admit_resources` checks memory and residency for complete alternatives
-    /// before pricing. It must not compile, mutate providers, or reserve
-    /// resources for a trial cover.
+    /// before requesting missing lowered-work estimates or pricing. It must
+    /// not compile, mutate providers, or reserve resources for a trial cover.
     /// Inspect the result with `heterogeneous_plan` and `lowered_cover_cost`.
     pub fn compiled_host_placement(
         mut self,
@@ -2031,14 +2031,15 @@ impl SessionBuilder {
                 error => error,
             }
         };
-        let offers = hetero::HostRegionOffers::query_for_preparation(
-            &graph,
+        let offers = hetero::HostRegionOffers::query_for_providers(
+            std::sync::Arc::new(graph),
             weights,
             model_path,
             candidates,
             &self.load_limits,
             control.clone(),
             preparation,
+            |_, _| true,
         )
         .map_err(&with_resource_context)?;
         let allow_split = session_build::hetero_placement_env_enabled(true);

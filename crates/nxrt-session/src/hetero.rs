@@ -50,7 +50,8 @@ use nxrt_ep_api::abi::{
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{
-    DeviceBuffer, DeviceId, DeviceType, EpError, EpId, ExecutionProvider, SourceRegionClaim,
+    DeviceBuffer, DeviceId, DeviceType, EpError, EpId, ExecutionProvider, KernelStructure,
+    SourceRegionClaim,
 };
 pub use nxrt_executor::ProviderPlacement;
 #[cfg(test)]
@@ -102,7 +103,7 @@ struct SelectedHostOffer {
     ep: EpId,
     provider: Weak<dyn ExecutionProvider>,
     source: Option<Weak<Graph>>,
-    claim: SourceRegionClaim,
+    claim: Arc<SourceRegionClaim>,
 }
 
 impl PartialEq for SelectedHostOffer {
@@ -345,10 +346,11 @@ fn partition_from_offer(slot: &ProviderPlacement, claim: SourceRegionClaim) -> P
 
 fn compiled_host_partition(
     slot: &ProviderPlacement,
-    claim: SourceRegionClaim,
+    claim: impl Into<Arc<SourceRegionClaim>>,
     source: Option<&Arc<Graph>>,
 ) -> Partition {
-    let mut partition = partition_from_offer(slot, claim.clone());
+    let claim = claim.into();
+    let mut partition = partition_from_offer(slot, claim.as_ref().clone());
     partition.execution = PartitionExecution::CompiledHost(SelectedHostOffer {
         ep: slot.ep,
         provider: Arc::downgrade(&slot.provider),
@@ -1795,7 +1797,7 @@ impl SessionPlan {
 /// An offer as returned by the Host provider queried in a [`HostRegionOffers`] snapshot.
 pub struct HostRegionOffer {
     provider: ProviderPlacement,
-    claim: SourceRegionClaim,
+    claim: Arc<SourceRegionClaim>,
     closed: bool,
 }
 
@@ -1819,7 +1821,10 @@ pub struct HostRegionOffers {
     offers: Vec<HostRegionOffer>,
     limits: OnnxLoadLimits,
     preparation: crate::PreparationOptions,
+    required_work_collected: bool,
 }
+
+type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
 
 struct RankedHostCover {
     plan: HeterogeneousPlan,
@@ -2078,7 +2083,7 @@ impl HostRegionOffers {
                         })
                         .map(|claim| HostRegionOffer {
                             provider: provider.clone(),
-                            claim,
+                            claim: Arc::new(claim),
                             closed: true,
                         }),
                 );
@@ -2142,7 +2147,7 @@ impl HostRegionOffers {
                 let closed = ports.closed_source_ports(&claim);
                 offers.push(HostRegionOffer {
                     provider: provider.clone(),
-                    claim,
+                    claim: Arc::new(claim),
                     closed,
                 });
             }
@@ -2155,6 +2160,7 @@ impl HostRegionOffers {
             offers,
             limits: *limits,
             preparation,
+            required_work_collected: false,
         })
     }
 
@@ -2175,11 +2181,12 @@ impl HostRegionOffers {
                     .is_ok()
                 {
                     let compiler = require_host_region_compiler(&offer.provider)?;
-                    offer.claim.lowered_work =
-                        compiler.required_host_work(&self.source, &offer.claim)?;
+                    let work = compiler.required_host_work(&self.source, &offer.claim)?;
+                    Arc::make_mut(&mut offer.claim).lowered_work = work;
                 }
             }
         }
+        self.required_work_collected = true;
         Ok(())
     }
 
@@ -2350,6 +2357,7 @@ impl HostRegionOffers {
             .collect();
         let mut exclusive_decline = None;
         let mut blocked_split = false;
+        let mut work_cache = HostWorkCache::new();
         let limit_reached = visit_disjoint_covers(
             &nodes,
             &by_node,
@@ -2391,7 +2399,7 @@ impl HostRegionOffers {
                         )
                     })
                     .collect();
-                let candidate = match self.finalize_cover(regions) {
+                let mut candidate = match self.finalize_cover(regions) {
                     Ok(candidate) => candidate,
                     Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                         tracing::trace!(%placement_summary, "declining a complete Host cover");
@@ -2401,6 +2409,11 @@ impl HostRegionOffers {
                     Err(error) => return Err(error),
                 };
                 if admit_resources(&candidate)? {
+                    if !self.required_work_collected
+                        && self.preparation.level == crate::OptimizationLevel::None
+                    {
+                        self.collect_admitted_work(&mut candidate, &mut work_cache)?;
+                    }
                     self.consider_cover(planner, &mut best, candidate)?;
                 }
                 // An unpriced or lower-bound winner can never be displaced.
@@ -2426,6 +2439,47 @@ impl HostRegionOffers {
                 ),
             }
         })
+    }
+
+    fn collect_admitted_work(
+        &self,
+        plan: &mut HeterogeneousPlan,
+        cache: &mut HostWorkCache,
+    ) -> Result<()> {
+        for region in &mut plan.partitions {
+            let PartitionExecution::CompiledHost(offer) = &mut region.execution else {
+                return Err(SessionError::Internal(
+                    "Host cover work estimation received a region without a selected Host offer; rebuild the cover from its discovery snapshot".into(),
+                ));
+            };
+            if offer.claim.lowered_work.is_some() {
+                continue;
+            }
+            // The snapshot owns the issued claim throughout the search. Its
+            // identity survives topological reordering and repeated covers.
+            let key = (offer.ep, Arc::as_ptr(&offer.claim));
+            let work = match cache.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let provider = offer.provider.upgrade().ok_or_else(|| {
+                        SessionError::Internal(format!(
+                            "the Host compiler for EpId({}) was dropped after discovery; query a new offer snapshot",
+                            offer.ep.0,
+                        ))
+                    })?;
+                    let slot = ProviderPlacement {
+                        ep: offer.ep,
+                        provider,
+                    };
+                    let compiler = require_host_region_compiler(&slot)?;
+                    entry.insert(compiler.required_host_work(&self.source, &offer.claim)?)
+                }
+            };
+            if let Some(work) = work {
+                Arc::make_mut(&mut offer.claim).lowered_work = Some(Arc::clone(work));
+            }
+        }
+        Ok(())
     }
 
     fn finalize_cover(&self, regions: Vec<Partition>) -> Result<HeterogeneousPlan> {
