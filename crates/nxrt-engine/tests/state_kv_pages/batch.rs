@@ -2,6 +2,9 @@ use super::*;
 use nxrt_engine::native_decode::{PagedChunk, PagedHistory, PagedKvSession, PagedKvStore};
 use nxrt_session::state::{StateConflict, StateHandle, StateVersion, WriteOutcome};
 
+#[path = "batch/agents.rs"]
+mod agents;
+
 fn store(
     page_size: usize,
     pages: usize,
