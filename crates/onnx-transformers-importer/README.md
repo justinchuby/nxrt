@@ -248,6 +248,15 @@ declared Float32 weights. Its classifier averages final patch tokens, excluding
 the class token; joint text-image CLIP and its retrieval embeddings are not
 part of this profile.
 
+Image classification also supports the documented Float32 profiles for BEiT,
+EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each
+model's original attention, convolution, and pooling behavior. Supply the
+checkpoint's expected RGB geometry: profiles that need a fixed grid reject
+unsupported resolutions rather than resizing or changing attention.
+
+The LeViT and DINOv3 ViT feature profiles return final token rows. DINOv3
+preserves register tokens and applies rotary positions to patch tokens only.
+
 `import_image_classification_checkpoint` imports `ViTForImageClassification`
 and `ViTMSNForImageClassification`.
 Supply Float32 `pixel_values` in `[1, 3, height, width]` order, already resized

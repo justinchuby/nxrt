@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
-use nxrt_ir::{DataType, Graph, WeightRef};
+use nxrt_ir::{DataType, Graph, Node, ValueId, WeightRef};
 use nxrt_session::{InferenceSession, Tensor};
 
 const ENV_NAME: &str = "NXRT_PROJECTION_FUSION";
@@ -78,6 +78,27 @@ fn count(graph: &Graph, op_type: &str) -> usize {
         .values()
         .filter(|node| node.op_type == op_type)
         .count()
+}
+
+fn producer<'a>(graph: &'a Graph, value: ValueId, expected: &str) -> &'a Node {
+    let node = graph.node(graph.value(value).producer().expect("produced value"));
+    assert_eq!(node.op_type, expected);
+    node
+}
+
+// Projection fusion is independent of CPU's lowering of the activation to SwiGLU.
+fn separate_projections(graph: &Graph) -> ValueId {
+    let activation = producer(graph, graph.outputs()[0], "SwiGLU");
+    let [Some(gate), Some(up)] = activation.inputs() else {
+        panic!("SwiGLU must consume gate and up");
+    };
+    assert_ne!(gate, up);
+    for value in [*gate, *up] {
+        producer(graph, value, "MatMulNBits");
+    }
+    assert_eq!(count(graph, "MatMulNBits"), 2);
+    assert_eq!(count(graph, "Split"), 0);
+    *gate
 }
 
 fn random_input() -> Tensor {
@@ -169,25 +190,22 @@ fn projection_fusion_runs_after_silu_rewrite() {
     let bytes = model_bytes("decomposed");
     let session = build(&bytes, true);
     assert_eq!(count(session.graph(), "Sigmoid"), 0);
-    assert_eq!(count(session.graph(), "Swish"), 1);
+    let graph = session.graph();
+    let activation = producer(graph, graph.outputs()[0], "SwiGLU");
+    let split = producer(graph, activation.inputs()[0].unwrap(), "Split");
+    assert_eq!(activation.inputs(), split.outputs());
+    producer(graph, split.inputs()[0].unwrap(), "MatMulNBits");
+    assert_eq!(graph.num_nodes(), 3);
     assert_eq!(count(session.graph(), "MatMulNBits"), 1);
     assert_eq!(count(session.graph(), "Split"), 1);
 }
 
 #[test]
-fn projection_fusion_flag_off_is_noop() {
+fn projection_fusion_flag_off_keeps_both_projections() {
     let _lock = env_lock();
-    let bytes = model_bytes("valid");
-    let (loaded, _) = nxrt_loader::load_model_bytes_with_weights(
-        &bytes,
-        ".",
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
-    let session = build(&bytes, false);
-    assert_eq!(session.graph().num_nodes(), loaded.num_nodes());
-    assert_eq!(count(session.graph(), "MatMulNBits"), 2);
-    assert_eq!(count(session.graph(), "Split"), 0);
+    let session = build(&model_bytes("valid"), false);
+    assert_eq!(session.graph().num_nodes(), 3);
+    separate_projections(session.graph());
 }
 
 #[test]
@@ -212,17 +230,12 @@ fn projection_fusion_skips_bias_zero_point_and_escaping_outputs() {
 #[test]
 fn projection_fusion_skips_projection_with_external_consumer() {
     let _lock = env_lock();
-    let bytes = model_bytes("extra_consumer");
-    let (loaded, _) = nxrt_loader::load_model_bytes_with_weights(
-        &bytes,
-        ".",
-        &nxrt_loader::OnnxLoadLimits::default(),
-    )
-    .unwrap();
-    let session = build(&bytes, true);
-    assert_eq!(session.graph().num_nodes(), loaded.num_nodes());
-    assert_eq!(count(session.graph(), "MatMulNBits"), 2);
-    assert_eq!(count(session.graph(), "Split"), 0);
+    let session = build(&model_bytes("extra_consumer"), true);
+    let graph = session.graph();
+    assert_eq!(graph.num_nodes(), 4);
+    let gate = separate_projections(graph);
+    let external = producer(graph, graph.outputs()[1], "Identity");
+    assert_eq!(external.inputs(), &[Some(gate)]);
 }
 
 #[test]

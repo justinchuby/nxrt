@@ -7,6 +7,8 @@ use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 #[path = "support/albert_native.rs"]
 mod albert;
+#[path = "support/beit_native.rs"]
+mod beit;
 #[path = "support/bert_generation_native.rs"]
 mod bert_generation;
 #[path = "support/clip_classifier_native.rs"]
@@ -17,14 +19,22 @@ mod convnext;
 mod deberta_v2;
 #[path = "support/dinov2_native.rs"]
 mod dinov2;
+#[path = "support/dinov3_vit_native.rs"]
+mod dinov3_vit;
+#[path = "support/efficientnet_native.rs"]
+mod efficientnet;
 #[path = "support/electra_native.rs"]
 mod electra;
 #[path = "support/fnet_native.rs"]
 mod fnet;
+#[path = "support/levit_native.rs"]
+mod levit;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
 #[path = "support/mobilenet_native.rs"]
 mod mobilenet;
+#[path = "support/mobilevit_native.rs"]
+mod mobilevit;
 #[path = "support/modernbert_native.rs"]
 mod modernbert;
 #[path = "support/mpnet_native.rs"]
@@ -35,14 +45,22 @@ mod poolformer;
 mod pretraining;
 #[path = "support/qa_native.rs"]
 mod qa;
+#[path = "support/regnet_native.rs"]
+mod regnet;
 #[path = "support/rembert_native.rs"]
 mod rembert;
 #[path = "support/resnet_native.rs"]
 mod resnet;
 #[path = "support/roformer_native.rs"]
 mod roformer;
+#[path = "support/segformer_native.rs"]
+mod segformer;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
+#[path = "support/siglip_classifier_native.rs"]
+mod siglip_classifier;
+#[path = "support/swin_native.rs"]
+mod swin;
 #[path = "support/t5_native.rs"]
 mod t5;
 #[path = "support/vit_native.rs"]
