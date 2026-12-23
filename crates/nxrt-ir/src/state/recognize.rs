@@ -11,7 +11,7 @@ pub struct KvFeedback {
 }
 
 /// Prove all requested feedback groups in one traversal. A miss on any
-/// binding declines the whole request. Reader fan-out, sibling appends and
+/// binding declines the whole request. Reader fan-out, sibling writes and
 /// old-version reads are allowed. Unrelated tensor users retain their IDs.
 pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
     if feedback.is_empty()
@@ -47,7 +47,18 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
     }
     // Two layers can have identical shapes. Validate the producer of each
     // declared output against its own parent, independent of declaration order.
-    for id in g.topological_order().ok()? {
+    let order = g.topological_order().ok()?;
+    // A masked read of the old bank may precede its first write. Establish
+    // fixed bank lineage from the declared outputs before visiting readers.
+    for f in feedback {
+        if matches!(
+            paired_write(g, f.present),
+            Some((_, _, _, KvWrite::Indexed { .. }))
+        ) {
+            versions.resolve(g, f.present)?;
+        }
+    }
+    for id in order {
         let n = g.node(id);
         if n.op_type != "Attention" {
             continue;
@@ -65,7 +76,7 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
             if !n.overload.is_empty() || n.has_runtime_artifact() || !full_attention(n) {
                 return None;
             }
-            versions.append(past, [*k, *v], next)?;
+            versions.update(past, [*k, *v], next, KvWrite::Append)?;
             versions.ops.push(KvOp::Attention {
                 state: next,
                 query: *query,
@@ -78,7 +89,9 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
             continue;
         };
         let state = [*k, *v];
-        if !versions.resolve(g, state)? {
+        // Indexed readers may build an arbitrary physical visibility mask.
+        // Preserve the original tensor reader and every input to that mask.
+        if !versions.resolve(g, state)? || versions.indexed.contains(&state) {
             continue;
         }
         let [Some(output)] = n.outputs() else {
@@ -108,17 +121,26 @@ pub fn recognize_kv(g: &Graph, feedback: &[KvFeedback]) -> Option<KvPlan> {
 struct Versions {
     roots: HashMap<Pair, Pair>,
     projected: HashSet<ValueId>,
+    indexed: HashSet<Pair>,
     ops: Vec<KvOp>,
 }
 
 impl Versions {
-    fn append(&mut self, past: Pair, step: Pair, next: Pair) -> Option<()> {
+    fn update(&mut self, past: Pair, step: Pair, next: Pair, write: KvWrite) -> Option<()> {
         // A single tensor projection cannot belong to two logical versions.
         if !next.iter().all(|&id| self.projected.insert(id)) {
             return None;
         }
         self.roots.insert(next, self.roots[&past]);
-        self.ops.push(KvOp::Append { past, step, next });
+        if matches!(write, KvWrite::Indexed { .. }) {
+            self.indexed.extend([past, next]);
+        }
+        self.ops.push(KvOp::Update {
+            past,
+            step,
+            next,
+            write,
+        });
         Some(())
     }
 
@@ -129,31 +151,62 @@ impl Versions {
     fn resolve(&mut self, g: &Graph, mut pair: Pair) -> Option<bool> {
         let mut chain = Vec::new();
         while !self.roots.contains_key(&pair) {
-            let (Ok((_, pk, k)), Ok((_, pv, v))) = (concat(g, pair[0]), concat(g, pair[1])) else {
+            let Some((_, past, step, write)) = paired_write(g, pair) else {
                 return Some(false);
             };
-            chain.push(([pk, pv], [k, v], pair));
-            pair = [pk, pv];
+            chain.push((past, step, pair, write));
+            pair = past;
         }
-        for (past, step, next) in chain.into_iter().rev() {
-            self.append(past, step, next)?;
+        for (past, step, next, write) in chain.into_iter().rev() {
+            self.update(past, step, next, write)?;
         }
         Some(true)
     }
 }
 
-pub(super) fn concat(g: &Graph, output: ValueId) -> Result<(NodeId, ValueId, ValueId), String> {
-    let id = producer(g, output, "Concat")?;
-    let n = g.node(id);
-    if let [Some(past), Some(step)] = n.inputs()
-        && n.attributes.len() == 1
-        && n.attr("axis").and_then(Attribute::as_int) == Some(2)
-    {
-        return Ok((id, *past, *step));
-    }
-    Err(error(format!(
-        "{id:?} must concatenate past then update on axis 2"
-    )))
+// One rule for author provenance and structural recognition. Both lanes
+// must write the same rows, including the exact start operand and mode.
+pub(super) fn paired_write(g: &Graph, pair: Pair) -> Option<([NodeId; 2], Pair, Pair, KvWrite)> {
+    let lane = |output| {
+        let n = g.node(g.try_value(output)?.producer()?);
+        if !standard_output(n, output) {
+            return None;
+        }
+        let id = n.id();
+        let axis = n.attr("axis");
+        let write = match (n.op_type.as_str(), n.inputs()) {
+            ("Concat", [Some(past), Some(step)])
+                if n.attributes.len() == 1 && axis?.as_int() == Some(2) =>
+            {
+                (id, *past, *step, KvWrite::Append)
+            }
+            ("TensorScatter", [Some(past), Some(step), Some(start)])
+                if n.attributes
+                    .keys()
+                    .all(|k| matches!(k.as_str(), "mode" | "axis"))
+                    && matches!(axis, None | Some(Attribute::Int(2 | -2))) =>
+            {
+                let mode = match n.attr("mode") {
+                    None => IndexedMode::Linear,
+                    attr => IndexedMode::parse(attr)?,
+                };
+                (
+                    id,
+                    *past,
+                    *step,
+                    KvWrite::Indexed {
+                        start: *start,
+                        mode,
+                    },
+                )
+            }
+            _ => return None,
+        };
+        Some(write)
+    };
+    let (a, pk, k, write) = lane(pair[0])?;
+    let (b, pv, v, other) = lane(pair[1])?;
+    (a != b && write == other).then_some(([a, b], [pk, pv], [k, v], write))
 }
 
 pub(super) fn full_attention(n: &Node) -> bool {

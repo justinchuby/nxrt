@@ -38,8 +38,8 @@ use std::sync::Arc;
 pub struct StateSession {
     session: InferenceSession,
     plan: KvPlan,
-    // One successful unmasked signature, never data, pointers or a sequence.
-    // A Boolean feed always takes the full check, even at identical shapes.
+    // One successful shape-only signature, never data, pointers or a sequence.
+    // A mask or write offset always takes the full check, even at identical shapes.
     signature: Vec<InputSignature>,
 }
 
@@ -86,7 +86,7 @@ impl SessionBuilder {
     ) -> Result<StateSession> {
         let plan = state::recognize_kv(&graph, feedback).ok_or_else(|| {
             rejected(format!(
-                "cannot prove KV append and full Attention for {feedback:?}, use ordinary tensor execution"
+                "cannot prove KV writes and readers for {feedback:?}, use ordinary tensor execution"
             ))
         })?;
         StateSession::build(self, graph, weights, plan)
@@ -159,7 +159,7 @@ impl StateSession {
                 Some(Binding {
                     dtype: t.dtype,
                     shape: &t.shape,
-                    mask: if t.dtype == DataType::Bool {
+                    data: if matches!(t.dtype, DataType::Bool | DataType::Int64) {
                         t.try_as_host_bytes().ok()
                     } else {
                         None
@@ -168,7 +168,7 @@ impl StateSession {
             })
             .map_err(rejected)?;
         let outputs = self.session.run(inputs)?;
-        if inputs.iter().all(|(_, t)| t.dtype != DataType::Bool) {
+        if !self.plan.has_value_guards() {
             self.signature.truncate(inputs.len());
             for (index, &(name, t)) in inputs.iter().enumerate() {
                 if let Some(s) = self.signature.get_mut(index) {

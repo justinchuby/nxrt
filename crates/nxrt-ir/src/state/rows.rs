@@ -66,7 +66,12 @@ impl KvRowRegion {
     fn closed(g: &Graph, plan: KvPlan) -> Option<Self> {
         let [
             KvOp::Import { pair, .. },
-            KvOp::Append { past, step, next },
+            KvOp::Update {
+                write: KvWrite::Append,
+                past,
+                step,
+                next,
+            },
             reads @ ..,
         ] = plan.operations()
         else {
@@ -251,7 +256,7 @@ impl KvRowRegion {
                 return Some(Binding {
                     dtype: DataType::Bool,
                     shape: &mask_shape,
-                    mask: Some(mask),
+                    data: Some(mask),
                 });
             }
             let shape = if let Some(i) = self.past.iter().position(|n| n == name) {
@@ -270,7 +275,7 @@ impl KvRowRegion {
             Some(Binding {
                 dtype: DataType::Float32,
                 shape,
-                mask: None,
+                data: None,
             })
         })?;
         let row =

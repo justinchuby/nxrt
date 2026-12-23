@@ -38,6 +38,32 @@ class KVAppend(OpRun):
         },)
 
 
+class KVUpdate(OpRun):
+    op_domain = DOMAIN
+
+    def _run(self, past, k, v, start, mode=None):
+        capacity = past["capacity"]
+        batch, heads, rows, _ = k.shape
+        if (mode not in ("linear", "circular") or not 1 <= rows <= capacity
+                or start.dtype != np.int64 or start.shape != (batch,)
+                or np.any(start < 0)
+                or (mode == "linear" and np.any(start > capacity - rows))):
+            raise ValueError("invalid indexed KV write")
+        result = {"capacity": capacity}
+        for name, delta in (("k", k), ("v", v)):
+            bank = past[name].copy()
+            if (bank.shape != (batch, heads, capacity, delta.shape[3])
+                    or delta.shape[:3] != (batch, heads, rows)):
+                raise ValueError("inconsistent indexed KV geometry")
+            for lane, offset in enumerate(start):
+                first = int(offset) % capacity
+                n = min(rows, capacity - first)
+                bank[lane, :, first:first + n] = delta[lane, :, :n]
+                bank[lane, :, :rows - n] = delta[lane, :, n:]
+            result[name] = bank
+        return (result,)
+
+
 class KVExport(OpRun):
     op_domain = DOMAIN
 
@@ -84,22 +110,34 @@ def backend_case(directory, model, index, feeds, outputs):
 
 
 def verify_indexed(directory, vectors, mode, steps):
-    model = onnx.load(directory / f"{mode}.onnx")
-    assert [(o.domain, o.version) for o in model.opset_import] == [("", 29)]
-    onnx.checker.check_model(model, full_check=True)
-    runner = ReferenceEvaluator(
-        onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
-    )
-    writers = [n for n in model.graph.node if n.op_type == "TensorScatter"]
-    assert len(writers) == 2
-    for writer in writers:
-        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in writer.attribute}
-        assert attrs == {"axis": 2, "mode": mode.encode()}
-    if vectors:
-        target = vectors / f"test_kv_{mode}"
-        target.mkdir(parents=True, exist_ok=True)
-        # export-precision: synthetic FP32 indexed KV backend fixtures
-        onnx.save(model, target / "model.onnx")
+    runners = []
+    for variant in (mode, f"{mode}_expanded", f"{mode}_explicit"):
+        model = onnx.load(directory / f"{variant}.onnx")
+        imports = {o.domain: o.version for o in model.opset_import}
+        onnx.checker.check_model(model, full_check=True)
+        if variant.endswith("_explicit"):
+            assert imports == {"": 29, DOMAIN: 1}
+            assert [n.op_type for n in model.graph.node if n.domain == DOMAIN] == [
+                "KVImport", "KVUpdate", "KVExport"
+            ]
+            runner = ReferenceEvaluator(model, new_ops=[KVImport, KVUpdate, KVExport])
+        else:
+            assert imports == {"": 29}
+            runner = ReferenceEvaluator(
+                onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+            )
+            writers = [n for n in model.graph.node if n.op_type == "TensorScatter"]
+            assert len(writers) == 2
+            for writer in writers:
+                attrs = {a.name: onnx.helper.get_attribute_value(a) for a in writer.attribute}
+                assert attrs == {"axis": 2, "mode": mode.encode()}
+        target = None
+        if vectors:
+            target = vectors / f"test_kv_{variant}"
+            target.mkdir(parents=True, exist_ok=True)
+            # export-precision: synthetic FP32 indexed KV backend fixtures
+            onnx.save(model, target / "model.onnx")
+        runners.append((runner, model, target))
     rng = np.random.default_rng(4200)
 
     def data(count, width):
@@ -144,13 +182,14 @@ def verify_indexed(directory, vectors, mode, steps):
                 expected[lane, 0, row] = np.average(
                     v[lane, 0, slots], axis=0, weights=weights
                 )
-        context, key, value = runner.run(None, feeds)
-        np.testing.assert_array_equal(key, k, strict=True)
-        np.testing.assert_array_equal(value, v, strict=True)
-        np.testing.assert_allclose(context, expected, rtol=2e-5, atol=2e-5, strict=True)
-        if vectors:
-            backend_case(target, model, index, feeds, [expected, k, v])
-    print(f"{mode} passed {len(steps)} fixed-capacity transitions")
+        for runner, model, target in runners:
+            context, key, value = runner.run(None, feeds)
+            np.testing.assert_array_equal(key, k, strict=True)
+            np.testing.assert_array_equal(value, v, strict=True)
+            np.testing.assert_allclose(context, expected, rtol=2e-5, atol=2e-5, strict=True)
+            if target:
+                backend_case(target, model, index, feeds, [expected, k, v])
+    print(f"{mode} portable, expanded and explicit passed {len(steps)} fixed-capacity transitions")
 
 
 def verify(directory: Path, vectors: Path | None) -> None:

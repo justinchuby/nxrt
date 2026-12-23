@@ -40,7 +40,7 @@ fn model(encoding: StateEncoding) -> Result<Graph, Box<dyn Error>> {
     Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
 }
 
-fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
+fn indexed(circular: bool, encoding: StateEncoding) -> Result<Graph, Box<dyn Error>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 64,
         max_inline_bytes: 1024,
@@ -93,7 +93,7 @@ fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
     let y = g.ops().kv_indexed_attention(&q, &next, read, Some(&mask))?;
     g.output("context", &y)?;
     g.kv_output(&cache, &next)?;
-    Ok(g.finish_component()?.into_parts().0)
+    Ok(g.finish_component_with_encoding(encoding)?.into_parts().0)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -108,8 +108,15 @@ fn main() -> Result<(), Box<dyn Error>> {
         Ok(())
     };
     write("portable.onnx", &model(StateEncoding::Portable)?)?;
-    write("linear.onnx", &indexed(false)?)?;
-    write("circular.onnx", &indexed(true)?)?;
+    for (mode, circular) in [("linear", false), ("circular", true)] {
+        write(
+            &format!("{mode}.onnx"),
+            &indexed(circular, StateEncoding::Portable)?,
+        )?;
+        let explicit = indexed(circular, StateEncoding::ExperimentalV1)?;
+        write(&format!("{mode}_explicit.onnx"), &explicit)?;
+        write(&format!("{mode}_expanded.onnx"), &expand_kv(explicit)?.0)?;
+    }
     let explicit = model(StateEncoding::ExperimentalV1)?;
     write("explicit.onnx", &explicit)?;
     let (expanded, _) = expand_kv(explicit)?;
