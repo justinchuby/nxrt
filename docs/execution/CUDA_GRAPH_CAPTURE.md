@@ -206,6 +206,22 @@ competing consume or Drop paths acquire that sticky result and then retire their
 own slots. The isolated test reset also requires `Idle → Resetting`, so it either
 linearizes before a begin or fails closed without clearing active work.
 
+## Stream-ordered boundary transfers
+
+Native passes a live invocation stream to `CopyTensors` for staged Device inputs.
+CUDA checks the native handle against the selected compute queue. Outside capture,
+a compute event orders the transfer queue after the previous use of the buffer.
+The transfer completion event orders the next kernel or replay on compute.
+Both waits are queue dependencies. Neither releases the input staging allocation.
+Native retains it through the invocation fence and quarantines unresolved work.
+A partial submission error cannot fall back to a second copy.
+
+Readback, streamless transfers and unrecognized handles keep synchronous copy
+semantics. Pageable Host staging can still block inside the driver. This path
+uses two events per copy and makes no guarantee of device overlap. Run
+`copy_async_fence_orders_h2d_prefetch_through_ep_api` with CUDA hardware to
+check both directions by delaying each queue separately.
+
 ## Multi-component / routed decoders (step-inputs capture, default-on)
 
 A multi-component pipeline decoder (e.g. gemma-3n / gemma4-e2b, and the

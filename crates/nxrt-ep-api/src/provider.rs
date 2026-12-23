@@ -1241,6 +1241,31 @@ impl Fence {
     }
 }
 
+/// Order a transfer between the last use of the endpoints on the compute queue
+/// and their next use there. Both waits enqueue dependencies. Neither proves
+/// that the host may release the backing allocations.
+///
+/// # Safety
+/// The caller must have matched the invocation to this EP's compute queue and
+/// excluded capture. Keep both allocations alive and free of conflicting access
+/// until the queues complete, including after a partially submitted failure.
+pub unsafe fn enqueue_fenced_copy(
+    ep: &dyn ExecutionProvider,
+    src: &DeviceBuffer,
+    dst: &mut DeviceBuffer,
+    size: usize,
+) -> Result<()> {
+    let prior = ep.record_compute_fence()?;
+    if !prior.is_signalled() {
+        ep.copy_wait_fence(&prior)?;
+    }
+    let copied = ep.copy_async(src, dst, size)?;
+    if !copied.is_signalled() {
+        ep.wait_fence(&copied)?;
+    }
+    Ok(())
+}
+
 /// Resolved-shape facts needed by an EP's structural capture-region policy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureRegionShapeStatus {
@@ -2640,6 +2665,26 @@ pub trait ExecutionProvider: Send + Sync {
 
     /// Synchronous copy (host↔device or device↔device).
     fn copy(&self, src: &DeviceBuffer, dst: &mut DeviceBuffer, size: usize) -> Result<()>;
+
+    /// Enqueue a Host upload or same-device copy ordered on the supplied native
+    /// compute stream. Return `Ok(false)` only before submitting any work, to
+    /// select the synchronous path. An error must never trigger a second copy.
+    /// An accepting EP must order both prior and future compute accesses and
+    /// drain all participating queues at [`Self::sync`].
+    ///
+    /// # Safety
+    /// The stream is live. The caller retains both allocations until completion,
+    /// even on errors, and orders conflicting accesses on that stream.
+    unsafe fn try_copy_on_stream(
+        &self,
+        _stream: std::num::NonZeroUsize,
+        _src: &DeviceBuffer,
+        _dst: &mut DeviceBuffer,
+        _size: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Asynchronous copy; returns a [`Fence`] to await.
     ///
     /// The copy is enqueued on a dedicated transfer stream (not the compute
