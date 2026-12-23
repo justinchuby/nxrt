@@ -54,6 +54,10 @@ or an explicitly configured CPU fallback for other primaries. Only a
 capability decline advances provider selection; other provider build errors
 and runtime errors are not retried on another provider. An exclusive Host
 candidate with incomplete coverage is a decline, not a compilation failure.
+A strict Device candidate that wins an ordered probe executes as one region
+with its original provider slot and registered hardware ordinal. A partial
+claim cannot start a split during the probe. A whole-graph assignment from
+the planner is binding, so even a capability decline ends that build.
 Compiled EPContext artifacts are restored on the primary and do not participate
 in ordered selection. The loader still uses the primary EP to decide which
 model-local calls to retain for fusion; secondary-only function retention is

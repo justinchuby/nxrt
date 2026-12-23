@@ -1057,9 +1057,18 @@ impl crate::InferenceSession {
 
 #[derive(Clone, Copy)]
 pub(crate) enum DeviceCoverPolicy {
-    WholeDevice,
+    WholeDevice(EpId),
     SuppliedHostCompiler,
     AllowHostCompilerFork,
+}
+
+impl DeviceCoverPolicy {
+    pub(crate) fn device_slot(self) -> EpId {
+        match self {
+            Self::WholeDevice(slot) => slot,
+            Self::SuppliedHostCompiler | Self::AllowHostCompilerFork => EpId(1),
+        }
+    }
 }
 
 enum DeviceSelection<'a> {
@@ -1180,7 +1189,7 @@ impl HeterogeneousExecutor {
             return Ok(Some(Vec::new()));
         }
         match policy {
-            DeviceCoverPolicy::WholeDevice => return Ok(None),
+            DeviceCoverPolicy::WholeDevice(_) => return Ok(None),
             DeviceCoverPolicy::SuppliedHostCompiler => {}
             DeviceCoverPolicy::AllowHostCompilerFork => {
                 let Some(compiler) = crate::session_build::compiled_host_fallback(
@@ -1343,15 +1352,18 @@ impl HeterogeneousExecutor {
             });
         }
 
+        // The Host context is private for a whole program. Keep its slot
+        // distinct even if the caller assigned the Device to slot zero.
+        let device_slot = policy.device_slot();
         let host = ProviderPlacement {
-            ep: EpId(0),
+            ep: EpId(u32::from(device_slot == EpId(0))),
             provider: host,
         };
         Ok((
             [
                 host,
                 ProviderPlacement {
-                    ep: EpId(1),
+                    ep: device_slot,
                     provider: device,
                 },
             ],

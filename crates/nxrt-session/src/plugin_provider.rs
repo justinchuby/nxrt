@@ -574,7 +574,7 @@ impl PluginExecutionProvider {
                 Err(error) => return Err(error),
             }
         };
-        if matches!(policy, DeviceCoverPolicy::WholeDevice) {
+        if matches!(policy, DeviceCoverPolicy::WholeDevice(_)) {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
@@ -1011,9 +1011,9 @@ impl PluginExecutionProvider {
         let binding = self.spec().contract().resident_binding();
         match (binding, policy) {
             (Some((PluginDeviceFactory::Governed(memory), PluginDeviceGeometry::Static)), _)
-            | (Some((PluginDeviceFactory::Governed(memory), _)), DeviceCoverPolicy::WholeDevice) =>
+            | (Some((PluginDeviceFactory::Governed(memory), _)), DeviceCoverPolicy::WholeDevice(_)) =>
                 Ok(Some(assigned(memory.ordinal()))),
-            (Some((PluginDeviceFactory::Standard(_), _)), DeviceCoverPolicy::WholeDevice) => {
+            (Some((PluginDeviceFactory::Standard(_), _)), DeviceCoverPolicy::WholeDevice(_)) => {
                 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
                 if let Some(DevicePlacement::Probe { ordinal }) = self.device_placement {
                     return Ok(Some(assigned(ordinal)));
