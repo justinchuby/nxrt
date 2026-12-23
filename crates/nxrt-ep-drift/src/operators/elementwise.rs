@@ -486,6 +486,21 @@ impl NarrowAdd {
     }
 }
 
+// Only standalone leaves reach this path. Keep the two borrowed operands
+// and the staged result within the host budget even after broadcasting.
+// Leave division on the backend to preserve its rounding for probabilities.
+fn compact_binary(program: &Program, elements: usize) -> Option<fn(f32, f32) -> f32> {
+    if !(1..=super::MAX_HOST_LAYOUT_BYTES / (3 * size_of::<f32>())).contains(&elements) {
+        return None;
+    }
+    match program {
+        Program::Pointwise(super::ADD_CODE) => Some(|x, y| x + y),
+        Program::Pointwise(super::SUB_CODE) => Some(|x, y| x - y),
+        Program::Pointwise(super::MUL_CODE) => Some(|x, y| x * y),
+        _ => None,
+    }
+}
+
 impl Kernel for Elementwise {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -577,6 +592,35 @@ impl Kernel for Elementwise {
         }
         if expected.contains(&0) {
             return Ok(());
+        }
+        if let [left, right] = inputs
+            && let Some(n) = output.checked_numel()
+            && let Some(op) = compact_binary(&self.program, n)
+            && output.device.is_host_accessible()
+            && inputs
+                .iter()
+                .all(|v| v.device.is_host_accessible() && v.data_ptr::<f32>().is_aligned())
+        {
+            use nxrt_ep_api::tensor::host::{
+                contiguous_f32_slice, elem_offset, next_index, write_dense_f32,
+            };
+            use nxrt_ep_ops::arithmetic::broadcast_effective_strides;
+
+            let a = contiguous_f32_slice(left)?;
+            let b = contiguous_f32_slice(right)?;
+            let sa = broadcast_effective_strides(left.shape, &expected)?;
+            let sb = broadcast_effective_strides(right.shape, &expected)?;
+            let mut index = vec![0; expected.len()];
+            // Finish reading both inputs before writing a possibly aliased output.
+            let mut result = Vec::with_capacity(n);
+            for _ in 0..n {
+                result.push(op(
+                    a[elem_offset(&sa, &index) as usize],
+                    b[elem_offset(&sb, &index) as usize],
+                ));
+                next_index(&expected, &mut index);
+            }
+            return write_dense_f32(output, &result);
         }
         let mut compiled = self.compiled.lock().map_err(|_| {
             EpError::KernelFailed(format!("ML Drift {} graph cache is poisoned", self.name))
@@ -785,6 +829,23 @@ impl NarrowAdd {
 mod tests {
     use super::*;
     use nxrt_ir::{NodeId, static_shape};
+
+    #[test]
+    fn compact_arithmetic_limits_expanded_work_and_preserves_operand_order() {
+        let limit = super::super::MAX_HOST_LAYOUT_BYTES / (3 * size_of::<f32>());
+        for (code, expected) in [
+            (super::super::ADD_CODE, 5.),
+            (super::super::SUB_CODE, -1.),
+            (super::super::MUL_CODE, 6.),
+        ] {
+            let program = Program::Pointwise(code);
+            assert_eq!(compact_binary(&program, limit).unwrap()(2., 3.), expected);
+            assert!(compact_binary(&program, 0).is_none());
+            assert!(compact_binary(&program, limit + 1).is_none());
+        }
+        assert!(compact_binary(&Program::Pointwise(2), 1).is_none());
+        assert!(compact_binary(&Program::SigmoidMul(0), 1).is_none());
+    }
 
     #[test]
     fn symbolic_half_residuals_do_not_admit_outer_broadcasts() {

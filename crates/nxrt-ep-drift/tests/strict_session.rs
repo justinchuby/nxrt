@@ -26478,3 +26478,41 @@ fn strict_projection_after_variable_slice_rebinds_rows() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_arithmetic_rebinds_across_shared_storage_limit() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    for op in ["Add", "Sub", "Mul"] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let rows = Dim::Symbolic(g.intern_symbol("rows"));
+        let x = g.create_named_value("x", DataType::Float32, vec![rows, Dim::Static(1)]);
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 3]));
+        let z = g.create_named_value("z", DataType::Float32, vec![rows, Dim::Static(3)]);
+        g.set_inputs(vec![x, y]);
+        g.set_outputs(vec![z]);
+        g.insert_node(Node::new(NodeId(0), op, vec![Some(x), Some(y)], vec![z]));
+        let mut session = build(g)?;
+        let values = [-3., 2., 0.5];
+        let y = Tensor::from_f32(&[1, 3], &values)?;
+        for rows in [910, 911, 1, 911] {
+            let data: Vec<_> = (0..rows).map(|i| i as f32 - 7.).collect();
+            let x = Tensor::from_f32(&[rows, 1], &data)?;
+            let out = session.run(&[("x", &x), ("y", &y)])?;
+            let expected: Vec<_> = data
+                .into_iter()
+                .flat_map(|a| {
+                    values.map(|b| match op {
+                        "Add" => a + b,
+                        "Sub" => a - b,
+                        _ => a * b,
+                    })
+                })
+                .collect();
+            assert_eq!(out[0].shape, [rows, 3]);
+            assert_eq!(out[0].to_vec_f32(), expected, "{op} with {rows} rows");
+        }
+    }
+    Ok(())
+}

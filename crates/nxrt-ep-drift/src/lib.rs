@@ -368,6 +368,7 @@ impl Lowering {
 }
 
 const ADD_CODE: u32 = 0;
+const MUL_CODE: u32 = 1;
 const SUB_CODE: u32 = 29;
 
 fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
@@ -379,7 +380,13 @@ fn opcode(node: &Node, opset: u64) -> Option<Lowering> {
             },
             7,
         ),
-        "Mul" => (Lowering::Elementwise { code: 1, inputs: 2 }, 7),
+        "Mul" => (
+            Lowering::Elementwise {
+                code: MUL_CODE,
+                inputs: 2,
+            },
+            7,
+        ),
         "Div" => (Lowering::Elementwise { code: 2, inputs: 2 }, 7),
         "Pow" => (Lowering::Elementwise { code: 3, inputs: 2 }, 7),
         "Cos" => (Lowering::Elementwise { code: 4, inputs: 1 }, 7),
