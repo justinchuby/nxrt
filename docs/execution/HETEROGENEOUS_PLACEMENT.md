@@ -453,7 +453,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   ordered sequence.
   A single compiled call can represent the entire graph. It must pass the
   same stream, scratch and lifetime checks as a longer sequence.
-  Calls may read the first region's private graph inputs and
+  The first region can upload external inputs or completed Host results
+  into its private ports. The lane refills those ports from the current
+  invocation before dispatch or replay. The Host source keeps its original
+  last use, including publication when it is also a graph output. Calls can
   forward outputs of earlier calls in the same sequence. No Device reader of
   these bindings may be outside the sequence. Fixed sequences may cross the eager
   release of refillable private ingress or a private output produced and
@@ -463,9 +466,9 @@ the copy path. Caller inputs and initializers retain their original owners.
   If the extra retained backing does not fit, the lane reports the allocation
   failure and disables the fixed sequence at that start. A later invocation can try the
   ordinary submission without those retained bindings.
-  A retained private output has no Host readers and requires no readback.
-  Later Host readers of public outputs use planned Device-to-Host copies,
-  which also serve public output publication.
+  A result used only inside the sequence requires no readback.
+  A later Host reader uses the planned Device-to-Host copy after the
+  fence, including on internal edges. This same copy can serve publication.
   The lane refills inputs in place, owns private Device storage, and releases
   captures on drop. Ineligible sequences
   keep their ordinary placement. When capture is enabled, the first eligible

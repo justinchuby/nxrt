@@ -17,14 +17,13 @@ pub struct FixedAppendLane<'a> {
 }
 
 struct Route {
-    inputs: Vec<ValueId>,
     past: [ValueId; 2],
     output: ValueId,
     slot: usize,
 }
 
 fn unsupported() -> SessionError {
-    SessionError::UnsupportedModel { reason: "fixed append requires one strict Device region with external inputs and two private, terminal state pairs. Supply the compiled key/value names in order or use ordinary execution".into() }
+    SessionError::UnsupportedModel { reason: "fixed append requires one strict Device region with Host-fed inputs and two private, terminal state pairs. Supply the compiled key/value names in order or use ordinary execution".into() }
 }
 
 impl<'a> SessionExecutionLane<'a> {
@@ -51,10 +50,7 @@ impl<'a> SessionExecutionLane<'a> {
             .iter()
             .skip(index + 1)
             .any(|p| matches!(p.runner, PartitionRunner::Device(_)))
-            || part
-                .input_feeds
-                .iter()
-                .any(|f| !matches!(f.source, InputSource::External))
+            || part.input_feeds.iter().any(|f| !f.can_refill_from_host())
         {
             return Err(unsupported());
         }
@@ -100,7 +96,6 @@ impl<'a> SessionExecutionLane<'a> {
             .position(|id| !present.contains(id))
             .ok_or_else(unsupported)?;
         let route = Route {
-            inputs,
             past,
             output: outputs[slot],
             slot,
@@ -129,29 +124,24 @@ impl<'a> SessionExecutionLane<'a> {
 
 pub(super) struct Submission<'a, 'p> {
     route: &'a Route,
-    extents: &'a HashMap<SymbolId, usize>,
     turn: &'a mut PreparedDeviceReplayTurn<'p>,
 }
 
 impl Submission<'_, '_> {
-    pub(super) fn run(
+    pub(super) fn run<'a>(
         &mut self,
-        ports: &TensorInputPlan<impl std::ops::Deref<Target = Graph>>,
-        inputs: RegionInputs<'_>,
+        feeds: &[RegionInput],
+        extents: &HashMap<SymbolId, usize>,
         owner: &Arc<dyn ExecutionProvider>,
+        mut read: impl FnMut(&RegionInput) -> Result<&'a [u8]>,
     ) -> Result<(ValueId, nxrt_ep_api::HostOutputBytes)> {
         let mut payloads = [None; 6];
-        for (&value, payload) in self.route.inputs.iter().zip(&mut payloads) {
-            if !self.route.past.contains(&value) {
-                *payload = Some(
-                    ports
-                        .feed(value, inputs)
-                        .ok_or_else(unsupported)?
-                        .host_bytes()?,
-                );
+        for (feed, payload) in feeds.iter().zip(&mut payloads) {
+            if !self.route.past.contains(&feed.value) {
+                *payload = Some(read(feed)?);
             }
         }
-        let mut outputs = self.turn.run_in(&payloads, self.extents, owner)?;
+        let mut outputs = self.turn.run_in(&payloads, extents, owner)?;
         Ok((
             self.route.output,
             outputs[self.route.slot].take().ok_or_else(unsupported)?,
@@ -178,7 +168,6 @@ impl FixedAppendLane<'_> {
         let mut turn = self.replay.begin_turn()?;
         let binding = Submission {
             route,
-            extents: &extents,
             turn: &mut turn,
         };
         let outputs = RegionOutputs::bound(self.execution.outputs.len(), |outputs| {
@@ -213,7 +202,15 @@ mod tests {
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     const PAIRS: [(&str, &str); 2] = [("pk", "k"), ("pv", "v")];
 
-    fn build(path: &Path, mixed: bool, ledger: Arc<LeaseLedger>) -> InferenceSession {
+    #[derive(Clone, Copy)]
+    enum Cover {
+        Whole,
+        HostTail,
+        HostBothSides,
+    }
+
+    fn build(path: &Path, cover: Cover, ledger: Arc<LeaseLedger>) -> InferenceSession {
+        let mixed = !matches!(cover, Cover::Whole);
         // SAFETY: the local fixture authorizes only the six inputs below,
         // preserves the committed prefix and finishes Y in stream Flush.
         let spec = unsafe {
@@ -260,7 +257,16 @@ mod tests {
                 g.value_mut(id).set_shape(shape);
             }
         }
-        let ids = vec![pk, pv, dk, dv, q, pos];
+        g.set_inputs(vec![pk, pv, dk, dv, q, pos]);
+        let query = if matches!(cover, Cover::HostBothSides) {
+            let projected =
+                g.create_named_value("projected", DataType::Float32, static_shape([1, 1, 1, 1]));
+            g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(q)], vec![projected]));
+            projected
+        } else {
+            q
+        };
+        let ids = [pk, pv, dk, dv, query, pos];
         let mut node = Node::new(
             NodeId(0),
             "TestAppend",
@@ -269,7 +275,6 @@ mod tests {
         );
         node.set_domain("fixture");
         let writer = g.insert_node(node);
-        g.set_inputs(ids);
         g.set_outputs(vec![k, v, y]);
         if !mixed {
             return InferenceSession::builder()
@@ -341,13 +346,15 @@ mod tests {
             unsafe { stats(values.as_mut_ptr()) };
             values
         };
-        for mixed in [false, true] {
+        for cover in [Cover::Whole, Cover::HostTail, Cover::HostBothSides] {
+            let mixed = !matches!(cover, Cover::Whole);
+            let projected = matches!(cover, Cover::HostBothSides);
             let before = counts();
             let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
-            let mut session = build(&path, mixed, ledger.clone());
+            let mut session = build(&path, cover, ledger.clone());
             assert_eq!(
                 session.heterogeneous_plan().unwrap().partitions.len(),
-                if mixed { 2 } else { 1 }
+                1 + usize::from(mixed) + usize::from(projected)
             );
             let width = if mixed { 1 } else { 2 };
             let mut swapped = PAIRS;
@@ -373,7 +380,11 @@ mod tests {
                 };
                 let k = row(tag);
                 let v = row(10 * tag);
-                let q = Tensor::from_f32(&[1, 1, 1, 1], &[0.]).unwrap();
+                let q = Tensor::from_f32(
+                    &[1, 1, 1, 1],
+                    &[if projected { f32::from(tag) } else { 0. }],
+                )
+                .unwrap();
                 let pos = Tensor::from_i64(&[1, 1], &[pos]).unwrap();
                 let idx = Tensor::from_i64(&[1], &[idx]).unwrap();
                 let mut args = vec![("q", &q), ("pos", &pos), ("dv", &v), ("dk", &k)];
@@ -390,6 +401,10 @@ mod tests {
                 if mixed {
                     assert_eq!(out[0].as_ref().unwrap().to_vec_f32(), y);
                 }
+                assert_eq!(
+                    lane.execution.last_transfer_count(),
+                    usize::from(mixed) + usize::from(projected)
+                );
                 Ok::<_, SessionError>(y[0])
             };
             if !mixed {
@@ -416,18 +431,31 @@ mod tests {
                 assert_eq!(step(&mut lane, 2, 3, 0).unwrap(), 40.);
                 lane.truncate(0).unwrap();
             }
-            assert_eq!(step(&mut lane, 0, 1, 0).unwrap(), 12.);
+            let projection = |tag: u16| if projected { f32::from(tag) } else { 0. };
+            assert_eq!(step(&mut lane, 0, 1, 0).unwrap(), 12. - projection(1));
+            let before_failure = counts();
+            let error = step(&mut lane, 1, 99, 0).unwrap_err();
+            assert!(
+                error.to_string().contains("failed after private append"),
+                "{error}"
+            );
+            assert!(lane.truncate(2).is_err());
+            assert_eq!(
+                counts()[2],
+                before_failure[2],
+                "failed append must not download Y"
+            );
             if mixed {
                 let error = step(&mut lane, 1, 9, 1).unwrap_err();
                 assert!(error.to_string().contains("out of"), "{error}");
                 assert!(lane.truncate(2).is_err());
             }
             assert!(step(&mut lane, 2, 3, 0).is_err());
-            assert_eq!(step(&mut lane, 1, 2, 0).unwrap(), 34.);
+            assert_eq!(step(&mut lane, 1, 2, 0).unwrap(), 34. - projection(2));
             lane.truncate(1).unwrap();
-            assert_eq!(step(&mut lane, 1, 3, 0).unwrap(), 45.);
+            assert_eq!(step(&mut lane, 1, 3, 0).unwrap(), 45. - projection(3));
             lane.truncate(0).unwrap();
-            assert_eq!(step(&mut lane, 0, 4, 0).unwrap(), 45.);
+            assert_eq!(step(&mut lane, 0, 4, 0).unwrap(), 45. - projection(4));
             // Q, updates and positions cost 16 bytes per row. The sole
             // downloaded value is Y, even when both Host and caller use it.
             let rows = if mixed { 5 } else { 7 };
@@ -437,9 +465,9 @@ mod tests {
                 after,
                 [
                     prepared[0],
-                    prepared[1] + rows * 16,
+                    prepared[1] + (rows + 1) * 16, // includes the failed append
                     prepared[2] + rows * 4,
-                    prepared[3] + calls
+                    prepared[3] + calls + 1
                 ]
             );
             assert_eq!(ledger.used(Tier::Device), bytes);

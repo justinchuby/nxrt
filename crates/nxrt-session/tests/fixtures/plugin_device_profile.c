@@ -368,6 +368,10 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         }
         ((struct ResidentStream *)stream)->pending = dst[2];
         ++staged_compute_calls;
+        // Inject failure after writing both provisional rows. Flush still
+        // has to drain the queued output before the caller can retry.
+        if (((const uint16_t *)src[2])[0] == 99)
+            return api->CreateStatus(ORT_FAIL, "fixture failed after private append");
         return NULL;
     }
     if (mode == 18) {
