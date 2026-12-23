@@ -939,6 +939,83 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
 }
 
 #[test]
+fn automatic_memory_cpu_compiles_complete_roots_without_changing_defaults() {
+    let mut graph = Graph::new();
+    graph.ir_version = Some(8);
+    graph.set_opset_import("", 13);
+    let n = graph.intern_symbol("rows");
+    let [x, weight, sum] = ["x", "weight", "sum"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, vec![n.into()]));
+    graph.set_inputs(vec![x, weight]);
+    graph.add_output(sum);
+    graph.set_initializer(weight, inline_f32(&[2], &[2., 3.]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(weight)],
+        vec![sum],
+    ));
+    let mut split = graph.clone();
+    let neg = split.create_named_value("neg", DataType::Float32, vec![n.into()]);
+    split.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![neg]));
+    split.add_output(neg);
+
+    let short = Tensor::from_f32(&[2], &[0., 1.]).unwrap();
+    let long = Tensor::from_f32(&[3], &[4., 5., 6.]).unwrap();
+    let override_weight = Tensor::from_f32(&[3], &[1., 10., 100.]).unwrap();
+    let cpu_builder = || crate::InferenceSession::builder().device(crate::DevicePreference::Cpu);
+    for (graph, adopts_root) in [(graph, true), (split, false)] {
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        let weights = Arc::new(nxrt_loader::WeightStore::new());
+        let bound = cpu_builder()
+            .model_graph(graph.clone(), weights.clone())
+            .build()
+            .unwrap();
+        assert!(Arc::ptr_eq(bound.initializer_store(), &weights));
+        let modes = [
+            (
+                crate::InferenceSession::from_graph(graph).unwrap(),
+                adopts_root,
+            ),
+            (
+                cpu_builder().model_bytes(bytes.clone()).build().unwrap(),
+                adopts_root,
+            ),
+            (bound, adopts_root),
+            (
+                cpu_builder()
+                    .model_bytes(bytes)
+                    .execution_provider(crate::session_build::auto_detect_cpu_ep().unwrap())
+                    .build()
+                    .unwrap(),
+                false,
+            ),
+        ];
+        for (mut session, expected_root) in modes {
+            assert_eq!(
+                session.exec.core().adopted_native_host_program(),
+                expected_root
+            );
+            assert_eq!(
+                session.run(&[("x", &short)]).unwrap()[0].to_vec_f32(),
+                [2., 4.]
+            );
+            assert_eq!(
+                session
+                    .run(&[("x", &long), ("weight", &override_weight)])
+                    .unwrap()[0]
+                    .to_vec_f32(),
+                [5., 15., 106.]
+            );
+            assert_eq!(
+                session.run(&[("x", &short)]).unwrap()[0].to_vec_f32(),
+                [2., 4.]
+            );
+        }
+    }
+}
+
+#[test]
 fn automatic_file_cpu_prefers_one_owned_region_without_losing_alias_bindings() {
     struct Models(std::path::PathBuf);
     impl Drop for Models {
