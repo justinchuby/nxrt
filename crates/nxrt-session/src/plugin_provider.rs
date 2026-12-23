@@ -3402,11 +3402,11 @@ pub(crate) mod domain_tests {
             let empty = resident
                 .resolve_resident(Some(&HashMap::from([(past, 0), (present, 1)])))
                 .unwrap();
-            let seed_port = empty.upload_input(0, &[], &mut None).unwrap();
-            let mut reclaimed = Some(seed_port.try_into_allocation().ok().unwrap());
-            let seed_port = empty.upload_input(0, &[], &mut reclaimed).unwrap();
-            assert!(reclaimed.is_none());
             let stream = resident.open_device_stream().unwrap();
+            let seed_port = empty.upload_input(&stream, 0, &[], &mut None).unwrap();
+            let mut reclaimed = Some(seed_port.try_into_allocation().ok().unwrap());
+            let seed_port = empty.upload_input(&stream, 0, &[], &mut reclaimed).unwrap();
+            assert!(reclaimed.is_none());
             let mut loans = vec![stream.allocate(size_of::<f32>()).unwrap()];
             let initial = empty
                 .prepare_budgeted_dispatch(&stream, &[&seed_port], &mut loans, &mut Vec::new(), 0)
