@@ -1968,7 +1968,7 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
             );
         }
         assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
-        Ok::<_, nxrt_ep_api::EpError>(warmed.outputs.pop().expect("one completed output"))
+        Ok::<_, nxrt_ep_api::EpError>(warmed)
     };
     let before = first.upload_input(0, &[0; 8], None)?;
     let mut input_loan = Some(
@@ -1985,15 +1985,54 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
         &mut input_loan,
         None,
     )?;
-    let device_a = run(&first, &[&before])?;
-    let host_a = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_a)?)?;
+    let mut warm_a = run(&first, &[&before])?;
+    let device_a = &warm_a.outputs[0];
+    let host_a = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(device_a)?)?;
     assert_eq!(host_a.to_vec_f32(), [0., 4.]);
     let mut cpu = InferenceSession::from_graph(source.isolate_region(&retained, &[a], &[root])?)?;
     let host_root = cpu.run(&[("a", &host_a)])?;
     let device_root = second.upload_input(1, host_root[0].as_bytes(), None)?;
-    let device_y = run(&second, &[&device_a, &device_root])?;
-    let actual = Tensor::from_raw(DataType::Float32, vec![1, 2], &stream.readback(&device_y)?)?;
+    let mut warm_y = run(&second, &[device_a, &device_root])?;
+    let actual = Tensor::from_raw(
+        DataType::Float32,
+        vec![1, 2],
+        &stream.readback(&warm_y.outputs[0])?,
+    )?;
     assert_eq!(actual.to_vec_f32(), [0., 4.]);
+
+    let alternate = first.upload_input(0, &[3_f32, -1.].map(f32::to_ne_bytes).concat(), None)?;
+    let recycled = warm_y
+        .outputs
+        .pop()
+        .unwrap()
+        .try_into_allocation()
+        .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
+    let mut calls = [
+        first.prepare_bound_dispatch(
+            &stream,
+            &[&alternate],
+            &mut vec![stream.allocate(8)?],
+            &mut warm_a.scratch,
+            None,
+        )?,
+        second.prepare_bound_dispatch(
+            &stream,
+            &[device_a, &device_root],
+            &mut vec![recycled],
+            &mut warm_y.scratch,
+            None,
+        )?,
+    ];
+    // SAFETY: these first-party routed kernels enqueue on this CUDA stream.
+    // Both calls have independent ComputeInfo, state, outputs, and scratch.
+    let completed = unsafe { stream.run_dispatches(&mut calls) }?;
+    assert_eq!(completed.len(), 2);
+    for (region, expected) in completed.iter().zip([[3_f32, 0.], [0., 4.]]) {
+        assert_eq!(
+            stream.readback(&region.outputs[0])?,
+            expected.map(f32::to_ne_bytes).concat()
+        );
+    }
 
     Ok(())
 }

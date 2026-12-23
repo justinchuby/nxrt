@@ -55,6 +55,17 @@ struct BoundCall {
 }
 
 impl BoundCall {
+    fn compute(&mut self) -> Result<()> {
+        let shared = &self.state.shared;
+        invoke_device_compute(
+            &mut self.context,
+            &shared.runtime,
+            shared.index,
+            |context| unsafe { (shared.compute)(shared.info, self.state.raw, context) },
+        )
+        .and_then(|()| self.check_scratch())
+    }
+
     fn check_scratch(&self) -> Result<()> {
         let scratch = self
             .context
@@ -75,13 +86,42 @@ impl BoundCall {
             _ => Ok(()),
         }
     }
+
+    fn publish(self) -> CompletedDeviceDispatch {
+        self.state
+            .shared
+            .calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let Self { state, mut context } = self;
+        drop(state);
+        let scratch = context
+            .device_scratch
+            .take()
+            .expect("bound scratch")
+            .into_inner();
+        let scratch = match scratch.backing {
+            ScratchBacking::Borrowed(loans) => loans.loans,
+            ScratchBacking::Warmup(warmup) => warmup.loans,
+            _ => unreachable!("prepared dispatch uses bound or warmup workspace"),
+        };
+        let outputs = context
+            .take_device_outputs()
+            .into_iter()
+            .map(resident_output)
+            .collect();
+        CompletedDeviceDispatch { outputs, scratch }
+    }
 }
 
 /// A submitted dispatch whose buffers must remain live until the explicit
 /// completion fence. Dropping it without fencing quarantines the runtime.
 #[must_use = "finish the submitted Device dispatch before releasing its buffers"]
 pub struct PendingDeviceDispatch {
-    submitted: Option<(BoundCall, Result<()>)>,
+    pending: PendingCalls<[BoundCall; 1]>,
+}
+
+struct PendingCalls<C: AsRef<[BoundCall]>> {
+    submitted: Option<(C, Result<()>)>,
 }
 
 /// An explicit, budgeted trial run on the caller's Device stream. It may
@@ -253,6 +293,53 @@ impl PluginDeviceStream {
             .map(PluginDeviceAllocation)
     }
 
+    /// Submit independent, prebound calls in order on this exact stream,
+    /// then fence once before publishing any outputs. Later calls must not
+    /// depend on as-yet-unpublished outputs. Invalid or busy admission leaves
+    /// every call intact; after admission this consumes all calls. A Compute
+    /// failure stops further submission, but still requires the fence.
+    ///
+    /// # Safety
+    /// Every compiled Compute must order its work on the supplied stream and
+    /// permit a later Compute before the stream is flushed, including on an
+    /// error path. In-flight uses of private backing must remain valid until
+    /// the fence, including when calls share a compiled kernel. Ordinary
+    /// strict Device admission alone does not certify this.
+    pub unsafe fn run_dispatches(
+        &self,
+        dispatches: &mut [PreparedDeviceDispatch],
+    ) -> Result<Vec<CompletedDeviceDispatch>> {
+        if dispatches.is_empty() {
+            return Err(kernel_error(
+                "Device dispatch sequence is empty; provide at least one prepared call",
+            ));
+        }
+        for (index, dispatch) in dispatches.iter().enumerate() {
+            let call = dispatch.call.as_ref().ok_or_else(|| {
+                kernel_error(format!(
+                    "Device dispatch sequence call {index} was already enqueued; prepare a new call before submitting the sequence"
+                ))
+            })?;
+            if !matches!(
+                &call.context.stream,
+                Some(ComputeStream::Shared(stream)) if Rc::ptr_eq(stream, &self.stream)
+            ) {
+                return Err(kernel_error(format!(
+                    "Device dispatch sequence call {index} uses a different stream; prepare every call on this exact stream"
+                )));
+            }
+        }
+        let boundary = self.stream.runtime.device.as_ref().expect("Device stream");
+        let reservation =
+            DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
+        let calls: Vec<_> = dispatches
+            .iter_mut()
+            .map(|dispatch| dispatch.call.take().expect("checked Device dispatch"))
+            .collect();
+        PendingCalls::submit(calls, reservation)
+            .finish(|calls| calls.into_iter().map(BoundCall::publish).collect())
+    }
+
     /// Explicit synchronous readback of a completed allocation from this
     /// runtime. It is not part of dispatch or completion.
     pub fn readback(&self, tensor: &PluginDeviceTensor) -> Result<Vec<u8>> {
@@ -413,19 +500,12 @@ impl PreparedDeviceDispatch {
         let boundary = runtime.device.as_ref().expect("prepared Device runtime");
         let reservation =
             DispatchReservation::acquire(boundary, DeviceTransaction::PendingDispatch)?;
-        let mut pending = PendingDeviceDispatch {
-            submitted: Some((self.call.take().expect("checked Device dispatch"), Ok(()))),
-        };
-        reservation.leave_pending();
-        let (dispatch, result) = pending.submitted.as_mut().expect("pending Device call");
-        *result = invoke_device_compute(
-            &mut dispatch.context,
-            runtime,
-            shared.index,
-            |context| unsafe { (shared.compute)(shared.info, dispatch.state.raw, context) },
-        )
-        .and_then(|()| dispatch.check_scratch());
-        Ok(pending)
+        Ok(PendingDeviceDispatch {
+            pending: PendingCalls::submit(
+                [self.call.take().expect("checked Device dispatch")],
+                reservation,
+            ),
+        })
     }
 }
 
@@ -451,21 +531,52 @@ impl PendingDeviceDispatch {
     /// Fence this dispatch and return its completed outputs and scratch loans.
     /// Loans remain exclusive and can be bound again, without allocating new
     /// backing, after the fence proves completion.
-    pub fn finish_with_scratch(mut self) -> Result<CompletedDeviceDispatch> {
-        let (dispatch, _) = self.submitted.as_ref().expect("pending Device dispatch");
-        let shared = dispatch.state.shared.clone();
+    pub fn finish_with_scratch(self) -> Result<CompletedDeviceDispatch> {
+        self.pending.finish(|[call]| call.publish())
+    }
+}
+
+impl<C: AsRef<[BoundCall]>> PendingCalls<C> {
+    fn submit(calls: C, reservation: DispatchReservation<'_>) -> Self
+    where
+        C: AsMut<[BoundCall]>,
+    {
+        let mut pending = Self {
+            submitted: Some((calls, Ok(()))),
+        };
+        reservation.leave_pending();
+        let (calls, result) = pending.submitted.as_mut().expect("pending Device calls");
+        let sequence = calls.as_ref().len() > 1;
+        *result = calls
+            .as_mut()
+            .iter_mut()
+            .enumerate()
+            .try_for_each(|(index, call)| {
+                call.compute().map_err(|error| {
+                    if sequence {
+                        kernel_error(format!(
+                            "Device dispatch sequence call {index} failed: {error}"
+                        ))
+                    } else {
+                        error
+                    }
+                })
+            });
+        pending
+    }
+
+    fn finish<T>(mut self, publish: impl FnOnce(C) -> T) -> Result<T> {
+        let (calls, _) = self.submitted.as_ref().expect("pending Device calls");
+        let first = &calls.as_ref()[0];
+        let shared = first.state.shared.clone();
         let boundary = shared
             .runtime
             .device
             .as_ref()
             .expect("prepared Device runtime");
-        let stream = dispatch
-            .context
-            .stream
-            .as_ref()
-            .expect("bound Device stream");
+        let stream = first.context.stream.as_ref().expect("bound Device stream");
         let fence = stream.flush(shared.index);
-        let (dispatch, submitted) = self.submitted.take().expect("fenced Device dispatch");
+        let (calls, submitted) = self.submitted.take().expect("fenced Device calls");
         let reservation = DispatchReservation(Some(boundary));
         if let Err(fence) = fence {
             let error = match submitted {
@@ -474,49 +585,32 @@ impl PendingDeviceDispatch {
                 )),
                 Ok(()) => fence,
             };
-            return Err(reservation.quarantine(dispatch, error));
+            return Err(reservation.quarantine(calls, error));
         }
-        let published =
-            submitted.and_then(|()| dispatch.context.acquired_device_outputs().map(|_| ()));
-        if let Err(error) = published {
-            drop(dispatch);
+        if let Err(error) = submitted.and_then(|()| {
+            calls
+                .as_ref()
+                .iter()
+                .try_for_each(|call| call.context.acquired_device_outputs().map(|_| ()))
+        }) {
+            drop(calls);
             return Err(error);
         }
-        shared
-            .calls
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let BoundCall { state, mut context } = dispatch;
-        drop(state);
-        let scratch = context
-            .device_scratch
-            .take()
-            .expect("bound scratch")
-            .into_inner();
-        let scratch = match scratch.backing {
-            ScratchBacking::Borrowed(loans) => loans.loans,
-            ScratchBacking::Warmup(warmup) => warmup.loans,
-            _ => unreachable!("prepared dispatch uses bound or warmup workspace"),
-        };
-        let outputs = context
-            .take_device_outputs()
-            .into_iter()
-            .map(resident_output)
-            .collect();
-        Ok(CompletedDeviceDispatch { outputs, scratch })
+        Ok(publish(calls))
     }
 }
 
-impl Drop for PendingDeviceDispatch {
+impl<C: AsRef<[BoundCall]>> Drop for PendingCalls<C> {
     fn drop(&mut self) {
-        if let Some((dispatch, submitted)) = self.submitted.take() {
-            let runtime = dispatch.state.shared.runtime.clone();
+        if let Some((calls, submitted)) = self.submitted.take() {
+            let runtime = calls.as_ref()[0].state.shared.runtime.clone();
             let boundary = runtime.device.as_ref().expect("prepared Device runtime");
             let error = submitted.err().unwrap_or_else(|| {
                 kernel_error(
                     "pending Device dispatch was dropped without an explicit completion fence",
                 )
             });
-            let error = DispatchReservation(Some(boundary)).quarantine(dispatch, error);
+            let error = DispatchReservation(Some(boundary)).quarantine(calls, error);
             eprintln!("{error}");
         }
     }

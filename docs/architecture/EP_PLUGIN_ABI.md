@@ -233,8 +233,13 @@ Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to
 allocation. An abandoned submission or unproven fence quarantines the
-runtime and retains all in-flight owners. This is not capture admission or
-ordinary mixed-session scheduling.
+runtime and retains all in-flight owners. A caller that can certify same-stream
+ordering and independent in-flight lifetimes for its compiled kernels can
+submit prebound calls on the exact same stream with `run_dispatches`. The
+bridge enqueues them in order and fences once; it stops after a Compute error
+and publishes no outputs unless the whole sequence succeeds. No call can bind
+an unpublished output from another call in the sequence. This is not capture
+admission or ordinary mixed-session scheduling.
 
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device
