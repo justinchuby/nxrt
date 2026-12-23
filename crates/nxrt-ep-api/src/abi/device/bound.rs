@@ -655,6 +655,29 @@ fn bound_tensor_spec(value: &HostOrtValue, len: usize) -> Result<TensorSpec> {
 }
 
 impl FixedDeviceSequence {
+    /// Whether the next run will replay a backend executable. Fixed bindings
+    /// alone allow ordinary dispatch without requiring graph capture.
+    pub fn is_captured(&self) -> bool {
+        self.executable.is_some()
+    }
+
+    /// Execute an uncaptured sequence and attempt to record it. On success
+    /// the outputs are ready for readback whether or not recording was admitted.
+    pub fn run_with_capture_attempt(&mut self) -> Result<()> {
+        if self.is_captured() {
+            return Err(kernel_error(
+                "fixed Device sequence already has an executable; use run to replay it",
+            ));
+        }
+        self.run()?;
+        // A clean decline preserves the fenced warmup. Only a successful
+        // recording invalidates it and requires replay before publication.
+        if self.capture()? {
+            self.run()?;
+        }
+        Ok(())
+    }
+
     /// Record a warmed sequence into one backend-owned executable. `false`
     /// means the plugin did not admit capture and the ordinary plan is intact.
     /// On success, subsequent `run` calls replay this exact executable.
