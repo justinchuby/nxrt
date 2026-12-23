@@ -4000,7 +4000,9 @@ mod decode_core_coverage_tests {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
-                if !SKIPPED.contains(&name.as_str()) {
+                // Bazel output links lead back to the checkout and to
+                // runfiles with copies of the same package fixtures.
+                if !path.is_symlink() && !SKIPPED.contains(&name.as_str()) {
                     collect(&path, root, out);
                 }
                 continue;
