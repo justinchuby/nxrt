@@ -806,18 +806,27 @@ impl crate::InferenceSession {
     }
 
     /// Compile one complete cover on a Host compiler and a governed strict
-    /// Device plugin. `scratch_bytes_per_region` is the allowance for each
-    /// region's explicitly fenced workspace warmup.
+    /// Device plugin. With `None`, the Device provider offers the remaining
+    /// regions. Otherwise it must admit each proposed Device region exactly,
+    /// without regrouping, before any region compiles. The Host and Device
+    /// regions must cover the source once and remain schedulable.
+    /// `scratch_bytes_per_region` is the allowance for each region's fenced
+    /// workspace warmup.
     ///
     /// # Safety
     /// The configured Device plugin must preserve earlier ComputeInfos across
     /// subsequent GetCapability and Compile callbacks, including failure.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Explicit covers supply both providers, source boundaries, and workspace limits"
+    )]
     pub unsafe fn from_selected_device_regions(
         graph: &Graph,
         weights: &Arc<WeightStore>,
         host: Arc<dyn ExecutionProvider>,
         host_offers: Vec<SourceRegionClaim>,
         device: Arc<crate::PluginExecutionProvider>,
+        device_regions: Option<&[&[NodeId]]>,
         scratch_bytes_per_region: usize,
         limits: &OnnxLoadLimits,
     ) -> Result<Self> {
@@ -854,7 +863,14 @@ impl crate::InferenceSession {
             .map(|part| part.nodes.as_slice())
             .collect();
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let offers = device.strict_device_cover_offers(graph, &resolver, &retained)?;
+        let offers = match device_regions {
+            None => device.strict_device_cover_offers(graph, &resolver, &retained)?,
+            Some(requested) => device.strict_exact_device_offers(
+                graph,
+                &resolver,
+                Self::exact_device_claims(&view, &retained, requested)?,
+            )?,
+        };
         if offers.is_empty() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "the strict Device plugin offered none of the remaining regions; choose a different complete cover".into(),
@@ -877,6 +893,79 @@ impl crate::InferenceSession {
             )?
         };
         Self::from_device_execution(execution, &providers[0].provider)
+    }
+
+    fn exact_device_claims(
+        view: &nxrt_ir::GraphView<'_>,
+        host_regions: &[&[NodeId]],
+        device_regions: &[&[NodeId]],
+    ) -> Result<Vec<SourceRegionClaim>> {
+        let invalid = |reason| SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: reason,
+        };
+        if device_regions.is_empty() {
+            return Err(invalid(
+                "select at least one Device region for an exact mixed cover".into(),
+            ));
+        }
+
+        let mut owners = HashMap::with_capacity(view.graph().num_nodes());
+        for (kind, regions) in [("Host", host_regions), ("Device", device_regions)] {
+            for (index, region) in regions.iter().enumerate() {
+                if region.is_empty() {
+                    return Err(invalid(format!(
+                        "proposed {kind} region #{index} has no source nodes; supply a nonempty cut"
+                    )));
+                }
+                for &node in *region {
+                    if view.node_index(node).is_none() {
+                        return Err(invalid(format!(
+                            "proposed {kind} region #{index} names absent source node #{}; select nodes from the supplied graph",
+                            node.0,
+                        )));
+                    }
+                    if let Some((other_kind, other_index)) = owners.insert(node, (kind, index)) {
+                        return Err(invalid(format!(
+                            "source node #{} appears more than once in the proposed cover ({other_kind} region #{other_index}, {kind} region #{index}); select disjoint cuts",
+                            node.0,
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(node) = view
+            .graph()
+            .nodes()
+            .keys()
+            .find(|node| !owners.contains_key(node))
+        {
+            return Err(invalid(format!(
+                "the proposed mixed cover does not cover source node #{}; include it in a Host or Device region",
+                node.0,
+            )));
+        }
+        if !OrtGraphView::new(view).source_regions_are_schedulable(
+            host_regions
+                .iter()
+                .copied()
+                .chain(device_regions.iter().copied()),
+        ) {
+            return Err(invalid(
+                "the proposed mixed regions form a cycle when treated as indivisible cuts; choose convex cuts that can execute in dependency order".into(),
+            ));
+        }
+        Ok(device_regions
+            .iter()
+            .map(|region| {
+                let mut nodes: Vec<_> = region
+                    .iter()
+                    .map(|&id| view.node_index(id).expect("validated region member"))
+                    .collect();
+                nodes.sort_unstable_by_key(|index| index.as_usize());
+                let members: HashSet<_> = nodes.iter().copied().collect();
+                SourceRegionClaim::from_membership(view, &nodes, |node| members.contains(&node))
+            })
+            .collect())
     }
 
     /// Opt in to Device-first placement: prefer a whole Device program,

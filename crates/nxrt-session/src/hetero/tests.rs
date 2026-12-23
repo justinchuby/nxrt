@@ -4344,6 +4344,39 @@ fn priority_offers_preserve_earlier_regions_without_closing_a_cycle() {
 }
 
 #[test]
+fn exact_device_claims_reject_invalid_indivisible_cuts() {
+    let graph = build_chain(&["Neg", "Relu", "Tanh"]);
+    let topo = graph.topological_order().unwrap();
+    let [first, middle, last] = topo.as_slice() else {
+        panic!("expected three source nodes");
+    };
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let host: &[&[NodeId]] = &[&[*middle]];
+    let claims =
+        crate::InferenceSession::exact_device_claims(&view, host, &[&[*first], &[*last]]).unwrap();
+    assert_eq!(claims[0].node_ids, [*first]);
+    assert_eq!(claims[1].node_ids, [*last]);
+
+    let invalid: &[(&[&[NodeId]], &str)] = &[
+        (&[], "at least one Device region"),
+        (&[&[*first], &[]], "Device region #1 has no source nodes"),
+        (
+            &[&[*first], &[NodeId(u32::MAX)]],
+            "Device region #1 names absent source node",
+        ),
+        (&[&[*first], &[*first]], "appears more than once"),
+        (&[&[*first]], "does not cover source node"),
+        (&[&[*first, *last]], "form a cycle"),
+    ];
+    for (device, reason) in invalid {
+        let error = crate::InferenceSession::exact_device_claims(&view, host, device)
+            .expect_err("an invalid exact cover must not reach Device offer discovery");
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+}
+
+#[test]
 fn selected_regions_must_cover_each_source_node_once() {
     let graph = build_chain(&["Relu", "Abs"]);
     let nodes = graph.topological_order().unwrap();

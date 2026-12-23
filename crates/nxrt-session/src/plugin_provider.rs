@@ -66,6 +66,14 @@ pub struct StrictDeviceRegionOffer<'a> {
     geometry: PluginDeviceGeometry,
 }
 
+enum StrictDeviceRegions<'a> {
+    Remaining {
+        retained: &'a [&'a [NodeId]],
+        required: bool,
+    },
+    Exact(Vec<SourceRegionClaim>),
+}
+
 impl StrictDeviceRegionOffer<'_> {
     pub fn claim(&self) -> &SourceRegionClaim {
         &self.claim
@@ -385,7 +393,15 @@ impl PluginExecutionProvider {
         model_path: Option<&Path>,
         retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
-        self.discover_strict_device_regions(graph, initializers, model_path, retained, false)
+        self.discover_strict_device_regions(
+            graph,
+            initializers,
+            model_path,
+            StrictDeviceRegions::Remaining {
+                retained,
+                required: false,
+            },
+        )
     }
 
     pub(crate) fn strict_device_cover_offers<'a>(
@@ -394,7 +410,29 @@ impl PluginExecutionProvider {
         initializers: &'a dyn InitializerResolver,
         retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
-        self.discover_strict_device_regions(graph, initializers, None, retained, true)
+        self.discover_strict_device_regions(
+            graph,
+            initializers,
+            None,
+            StrictDeviceRegions::Remaining {
+                retained,
+                required: true,
+            },
+        )
+    }
+
+    pub(crate) fn strict_exact_device_offers<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        regions: Vec<SourceRegionClaim>,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        self.discover_strict_device_regions(
+            graph,
+            initializers,
+            None,
+            StrictDeviceRegions::Exact(regions),
+        )
     }
 
     pub(crate) fn automatic_device_offers<'a>(
@@ -558,8 +596,7 @@ impl PluginExecutionProvider {
         graph: &'a Graph,
         initializers: &'a dyn InitializerResolver,
         model_path: Option<&Path>,
-        retained: &[&[NodeId]],
-        require_complete_cover: bool,
+        selection: StrictDeviceRegions<'_>,
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
         let Some((_, geometry)) = self.spec().contract().resident_binding() else {
             return Err(EpError::KernelFailed(format!(
@@ -576,7 +613,17 @@ impl PluginExecutionProvider {
         let matcher = self
             .function_matcher
             .get_or_init(|| self.identity.function_matcher());
-        let discover = |candidate: &Graph| -> nxrt_ep_api::Result<_> {
+        let require_complete_cover = !matches!(
+            &selection,
+            StrictDeviceRegions::Remaining {
+                required: false,
+                ..
+            }
+        );
+        let exact = matches!(&selection, StrictDeviceRegions::Exact(_));
+        let discover = |candidate: &Graph,
+                        proposed: Option<(usize, &[NodeId])>|
+         -> nxrt_ep_api::Result<_> {
             match PluginExecutionPlan::discover_strict_device_claim(
                 candidate,
                 Some(initializers),
@@ -589,11 +636,18 @@ impl PluginExecutionProvider {
                 StrictDeviceRegionDiscovery::Complete(claim) => Ok(Some(claim)),
                 StrictDeviceRegionDiscovery::Declined(reason) => {
                     if require_complete_cover {
+                        let label = if let Some((index, nodes)) = proposed {
+                            format!("proposed Device region #{index} with source nodes {nodes:?}")
+                        } else {
+                            format!(
+                                "required Device region of {} nodes starting at {:?}",
+                                candidate.num_nodes(),
+                                candidate.nodes().keys().next(),
+                            )
+                        };
                         return Err(EpError::KernelFailed(format!(
-                            "provider '{}' declined a required Device region of {} nodes starting at {:?}: {reason}; select a Host region for the unsupported nodes or use a CPU session",
+                            "provider '{}' declined {label}: {reason}; choose an admitted cut or move unsupported nodes to Host",
                             self.name(),
-                            candidate.num_nodes(),
-                            candidate.nodes().keys().next(),
                         )));
                     }
                     tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
@@ -612,9 +666,10 @@ impl PluginExecutionProvider {
             model_path: model_path.clone(),
             geometry,
         };
-        if retained.is_empty() {
+        if matches!(&selection, StrictDeviceRegions::Remaining { retained, .. } if retained.is_empty())
+        {
             let region = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
-            let Some(mut claim) = discover(&region)? else {
+            let Some(mut claim) = discover(&region, None)? else {
                 return Ok(Vec::new());
             };
             let runtime_inputs = claim.input_values.clone();
@@ -628,13 +683,23 @@ impl PluginExecutionProvider {
             );
             return Ok(vec![offer(&region, claim.into(), runtime_inputs, true)]);
         }
+        let claims: Vec<SourceRegionClaim> = match selection {
+            StrictDeviceRegions::Remaining { retained, .. } => {
+                nxrt_ep_api::abi::OrtGraphView::new(&view)
+                    .partition_remaining_nodes(retained, |_| true)?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect()
+            }
+            StrictDeviceRegions::Exact(claims) => claims,
+        };
         let mut offers = Vec::new();
-        let partition = nxrt_ep_api::abi::OrtGraphView::new(&view);
-        for candidate in partition.partition_remaining_nodes(retained, |_| true)? {
-            let claim = candidate.into();
+        for (index, claim) in claims.into_iter().enumerate() {
             let region = isolate_strict_device_region(graph, &claim)?;
             let region = verified_plugin_projection(Cow::Owned(region), matcher.as_ref());
-            if let Some(discovery) = discover(&region)? {
+            if let Some(discovery) =
+                discover(&region, exact.then_some((index, claim.node_ids.as_slice())))?
+            {
                 offers.push(offer(&region, claim, discovery.input_values, false));
             }
         }

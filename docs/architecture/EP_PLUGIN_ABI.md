@@ -331,7 +331,11 @@ physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
 then uses a governed factory funded by that snapshot for the mixed retry.
 An older ROCm image without the probe keeps its original strict path.
 Heterogeneous placement must be enabled. Explicit and automatic placement
-produce the same session type. For mixed Device plans, ordinary `run` opens
+produce the same session type. `from_selected_device_regions` can discover
+the remaining Device regions or confirm exact proposed Device cuts. Exact
+cuts must form a complete disjoint, acyclic cover with the Host offers;
+each cut is admitted privately before any region compiles. For mixed Device
+plans, ordinary `run` opens
 a stream after input validation and before the first region executes.
 `InferenceSession::execution_lane` retains that stream on the calling thread
 across invocations. Only `enable_fixed_sequence_capture` requests capture.
