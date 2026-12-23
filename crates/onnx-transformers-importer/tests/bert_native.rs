@@ -99,6 +99,8 @@ mod siglip_joint;
 mod siglip_text;
 #[path = "support/squeezebert_native.rs"]
 mod squeezebert;
+#[path = "support/swiftformer_native.rs"]
+mod swiftformer;
 #[path = "support/swin_native.rs"]
 mod swin;
 #[path = "support/t5_native.rs"]
