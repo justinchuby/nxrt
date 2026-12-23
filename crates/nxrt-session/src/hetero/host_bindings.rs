@@ -108,6 +108,38 @@ impl HeterogeneousExecutor {
             .get_or_init(|| HostPorts::index(&self.graph, &self.partitions))
     }
 
+    pub(crate) fn host_alias_writer(
+        &self,
+        input: &str,
+        output: &str,
+        slot: &str,
+    ) -> Option<&nxrt_ir::Node> {
+        self.require_host_schedule().ok()?;
+        let (region, Some(past), out) = self.host_ports().route(Some(input), output).ok()? else {
+            return None;
+        };
+        let part = &self.partitions[region];
+        // Only a source offer was compiled against the original port names.
+        // Extracted subgraphs can have a different plugin namespace.
+        let (PartitionExecution::CompiledHost(_), PartitionRunner::Native(child)) =
+            (&part.partition.execution, &part.runner)
+        else {
+            return None;
+        };
+        let data = part.input_feeds.iter().find(|feed| feed.value == past)?;
+        let index = part.input_feeds.iter().find(|feed| {
+            matches!(feed.source, InputSource::External)
+                && !self.graph.is_initializer(feed.value)
+                && self.graph.value(feed.value).name.as_deref() == Some(slot)
+        })?;
+        crate::external_tensor_binding::host_writer(
+            child.graph(),
+            &data.name,
+            &subgraph_value_name(out),
+            &index.name,
+        )
+    }
+
     /// # Safety
     /// Same exclusive lifetime, alias legality and completion requirements as
     /// InferenceSession::run_with_external_tensor_bindings.

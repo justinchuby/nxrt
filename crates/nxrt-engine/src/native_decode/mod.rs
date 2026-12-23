@@ -118,7 +118,8 @@ mod slot_batch;
 mod state_binding_tests;
 mod state_bindings;
 pub(crate) use state_bindings::{
-    FixedKvAccess, FixedStageSeed, fixed_kv_access, fixed_multi_slot_partition, fixed_stage_seeds,
+    FixedKvAccess, FixedStageSeed, MultiSlotAlias, fixed_kv_access, fixed_multi_slot_partition,
+    fixed_stage_seeds,
 };
 mod connector;
 mod tiered_prefix;
@@ -1332,7 +1333,7 @@ impl NativeDecodeSession {
             || self.state_bindings.replacements().any(|name| {
                 !self.state_bindings.get(name).is_some_and(|binding| {
                     binding.single_slot_alias
-                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.multi_slot_alias.is_some()
                         && binding.is_zero_seed()
                 })
             })
@@ -1868,7 +1869,7 @@ impl NativeDecodeSession {
             let is_fixed_zero_kv = can_in_place_kv
                 && self.state_bindings.get(name).is_some_and(|binding| {
                     binding.single_slot_alias
-                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.multi_slot_alias.is_some()
                         && binding.is_zero_seed()
                         && tensor.dtype == binding.dtype()
                         && tensor.shape == binding.seed_shape()
@@ -2471,7 +2472,7 @@ impl NativeDecodeSession {
                 .filter_map(|(name, owner)| {
                     let is_fixed_zero = self.state_bindings.get(name).is_some_and(|binding| {
                         binding.single_slot_alias
-                            && binding.multi_slot_alias_producer.is_some()
+                            && binding.multi_slot_alias.is_some()
                             && binding.is_zero_seed()
                             && owner.dtype == binding.dtype()
                             && owner.shape == binding.seed_shape()
@@ -4832,7 +4833,7 @@ impl NativeDecodeSession {
             for (name, owner) in &self.past {
                 let is_fixed_zero_kv = self.state_bindings.get(name).is_some_and(|binding| {
                     binding.single_slot_alias
-                        && binding.multi_slot_alias_producer.is_some()
+                        && binding.multi_slot_alias.is_some()
                         && binding.is_zero_seed()
                         && owner.dtype == binding.dtype()
                         && owner.shape == binding.seed_shape()

@@ -130,7 +130,7 @@ pub struct FixedPipelineStage {
     // These state pairs borrow the old tensor and publish a distinct output.
     replacements: Vec<(String, String)>,
     shared: Option<Arc<PluginSharedTensorAllocator>>,
-    alias_producers: Vec<nxrt_ir::NodeId>,
+    alias_producers: Vec<crate::native_decode::MultiSlotAlias>,
     cut: usize,
     tail: bool,
     uses_positions: bool,
@@ -352,7 +352,7 @@ impl PreparedModel {
         };
         let replacements = state.split_off(aliases);
         let alias_producers = if tail {
-            state.iter().map(|(past,present)|crate::native_decode::fixed_multi_slot_partition(session.graph(),past,present,"position_ids")
+            state.iter().map(|(past,present)|crate::native_decode::fixed_multi_slot_partition(&session,past,present,"position_ids")
                 .with_context(||format!("suffix cannot prove contiguous writes to {past}. Use whole-graph execution"))).collect::<Result<Vec<_>>>()?
         } else {
             vec![]
@@ -407,16 +407,9 @@ impl FixedPipelineStage {
             "expected batch-one Float32 residuals within capacity"
         );
         let count = u32::try_from(rows)?;
-        for ((past, present), id) in self.names.iter().zip(&self.alias_producers) {
+        for ((past, present), writer) in self.names.iter().zip(&self.alias_producers) {
             ensure!(
-                nxrt_session::plugin_interop::plugin_supports_host_alias(
-                    self.session.graph().node(*id),
-                    past,
-                    present,
-                    "position_ids",
-                    2,
-                    count
-                ),
+                writer.permits(&self.session, past, present, "position_ids", count),
                 "suffix cannot bind {past} in place for {rows} rows. Use whole-graph execution"
             );
         }

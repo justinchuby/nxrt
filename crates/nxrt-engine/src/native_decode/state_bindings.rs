@@ -34,7 +34,10 @@ pub(crate) fn fixed_kv_access(
     )
 }
 
-pub(super) struct NativeStateBindings(HashMap<String, NativeStateBinding>);
+pub(super) struct NativeStateBindings {
+    ports: HashMap<String, NativeStateBinding>,
+    pub(super) has_host_append: bool,
+}
 pub(super) struct NativeStateBinding {
     // Resolve the inverse port map once. The append journal can retain an
     // input key without allocating a String per head or borrowing the session.
@@ -45,7 +48,7 @@ pub(super) struct NativeStateBinding {
     pub sequence_axis: Option<usize>,
     pub exact_cpu_update: Option<ExactCpuUpdate>,
     pub(super) single_slot_alias: bool,
-    pub(super) multi_slot_alias_producer: Option<NodeId>,
+    pub(super) multi_slot_alias: Option<MultiSlotAlias>,
     pub(super) verify_state: VerifyState,
     batch_axis: Option<usize>,
     shape: Vec<Dim>,
@@ -100,47 +103,108 @@ fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &st
     .then_some(())
 }
 
-// Admit contiguous multi-row host aliasing (e.g. prefill chunks) on a compiled
-// partition whose TensorScatter shares its update extent with the position
-// port or whose ScatterElements broadcasts `[B, S]` positions to `[B, 1, S, 1]`
-// along axis 2; returns the compiled partition producer NodeId so callers query
-// `nxrt_query_host_alias_v1` with the exact runtime row count.
+/// A static writer can be queried once at load. A variable-width writer
+/// still needs the actual invocation extent. Its node ID is local to the
+/// selected graph and is never used to index an outer mixed graph.
+#[derive(Clone, Copy)]
+pub(crate) enum MultiSlotAlias {
+    FixedRows(u32),
+    Dynamic(NodeId),
+}
+
+impl MultiSlotAlias {
+    pub(crate) fn permits(
+        self,
+        session: &InferenceSession,
+        past: &str,
+        present: &str,
+        positions: &str,
+        rows: u32,
+    ) -> bool {
+        match self {
+            Self::FixedRows(n) => n == rows,
+            Self::Dynamic(id) => nxrt_session::plugin_interop::plugin_supports_host_alias(
+                session.graph().node(id),
+                past,
+                present,
+                positions,
+                2,
+                rows,
+            ),
+        }
+    }
+}
+
 pub(crate) fn fixed_multi_slot_partition(
-    graph: &Graph,
+    session: &InferenceSession,
     past: &str,
     present: &str,
     positions: &str,
-) -> Option<NodeId> {
-    use nxrt_ir::Attribute;
-
-    // A linear TensorScatter writes exactly the position extent when its
-    // update shares the BNSH geometry and token dimension. Unlike the static
-    // single-slot proof, this also verifies the immutable Gather index against
-    // the executable graph (partition shape graphs expose it as a formal).
-    if let Some(producer) = fixed_kv_partition(graph, past, present, positions, false, false) {
-        let body = nxrt_session::plugin_interop::plugin_shape_graph(producer)?;
-        if body.outputs().iter().any(|&id| {
-            body.value(id).name.as_deref() == Some(present)
-                && body
-                    .value(id)
-                    .producer()
-                    .is_some_and(|n| body.node(n).op_type == "TensorScatter")
-        }) {
-            return Some(producer.id());
-        }
-    }
-    fixed_slot_partition(graph, past, present, positions)?;
-    let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
+) -> Option<MultiSlotAlias> {
+    let graph = session.graph();
+    let producer = session.host_alias_writer(past, present, positions)?;
     let body = nxrt_session::plugin_interop::plugin_shape_graph(producer)?;
-    let output = body
-        .outputs()
-        .iter()
-        .copied()
-        .find(|&id| body.value(id).name.as_deref() == Some(present))?;
+    let port = |ids: &[ValueId], name: &str| {
+        ids.iter()
+            .copied()
+            .find(|&id| body.value(id).name.as_deref() == Some(name))
+    };
+    let input = port(body.inputs(), past)?;
+    let output = port(body.outputs(), present)?;
+    let slot = port(body.inputs(), positions)?;
     let scatter = body.node(body.value(output).producer()?);
-    if scatter.op_type != "ScatterElements" {
-        return None;
+    let supports = |rows| {
+        nxrt_session::plugin_interop::plugin_supports_host_alias(
+            producer, past, present, positions, 2, rows,
+        )
+    };
+    match scatter.op_type.as_str() {
+        "TensorScatter" => {
+            let out = graph
+                .outputs()
+                .iter()
+                .copied()
+                .find(|&id| graph.value(id).name.as_deref() == Some(present))?;
+            if !graph.value(out).consumers().is_empty() || has_capture(graph, out) {
+                return None;
+            }
+            // Check the immutable Gather index against the executable source.
+            fixed_kv_body(body, graph, input, output, positions, false, false)?;
+        }
+        "ScatterElements" => {
+            fixed_kv_body(body, body, input, output, positions, true, false)?;
+            check_position_axes(graph, body, scatter)?;
+        }
+        _ => return None,
     }
+    match body.value(slot).tensor_shape()?.as_slice() {
+        [Dim::Static(1), Dim::Static(rows)] => {
+            let rows = u32::try_from(*rows).ok()?;
+            let update = scatter
+                .inputs()
+                .get(if scatter.op_type == "TensorScatter" {
+                    1
+                } else {
+                    2
+                })
+                .copied()
+                .flatten()?;
+            complete_tail_shape(body, input, update, slot)?;
+            (rows != 0 && supports(rows)).then_some(MultiSlotAlias::FixedRows(rows))
+        }
+        _ if graph
+            .try_node(producer.id())
+            .is_some_and(|node| std::ptr::eq(node, producer))
+            && (scatter.op_type == "TensorScatter" || supports(1)) =>
+        {
+            Some(MultiSlotAlias::Dynamic(producer.id()))
+        }
+        _ => None,
+    }
+}
+
+fn check_position_axes(graph: &Graph, body: &Graph, scatter: &nxrt_ir::Node) -> Option<()> {
+    use nxrt_ir::Attribute;
     let [Some(_), Some(indices), Some(_)] = scatter.inputs() else {
         return None;
     };
@@ -158,7 +222,9 @@ pub(crate) fn fixed_multi_slot_partition(
                     .collect()
             })
         };
-        if let Some(nxrt_ir::WeightRef::Inline(td)) = body.initializers().get(axes_id) {
+        if let Some(nxrt_ir::WeightRef::Inline(td)) = body.initializers().get(axes_id)
+            && body.is_constant_initializer(*axes_id)
+        {
             decode_i64(td)?
         } else if let Some(pid) = body.value(*axes_id).producer()
             && body.node(pid).op_type == "Constant"
@@ -171,6 +237,7 @@ pub(crate) fn fixed_multi_slot_partition(
                 .keys()
                 .copied()
                 .find(|&id| graph.value(id).name.as_deref() == Some(name))
+            && graph.is_constant_initializer(outer_id)
             && let Some(nxrt_ir::WeightRef::Inline(td)) = graph.initializers().get(&outer_id)
         {
             decode_i64(td)?
@@ -192,7 +259,7 @@ pub(crate) fn fixed_multi_slot_partition(
     if axes != [1, 3] {
         return None;
     }
-    Some(producer.id())
+    Some(())
 }
 
 fn fixed_kv_partition<'a>(
@@ -470,7 +537,7 @@ pub(crate) fn fixed_stage_seeds(
     ports: &[(String, String)],
 ) -> anyhow::Result<Vec<FixedStageSeed>> {
     let pairs = ports.iter().map(|(i, o)| (o.clone(), i.clone())).collect();
-    let mut bindings = NativeStateBindings::resolve(session, Some(io), &pairs)?.0;
+    let mut bindings = NativeStateBindings::resolve(session, Some(io), &pairs)?.ports;
     ports.iter().map(|(input, _)| {
         let binding = bindings.remove(input)
             .with_context(|| format!("missing fixed state '{input}'. Use whole-graph execution"))?;
@@ -774,26 +841,19 @@ impl NativeStateBindings {
             // A declared write-start vector is not the per-token position proof
             // used by the fixed-slot alias and verification optimizations.
             let aliasable = !indexed && fixed_kv == Some(FixedKvAccess::MayAlias);
-            let multi_slot_alias_producer = if aliasable {
+            let multi_slot_alias = if aliasable {
                 positions.and_then(|positions| {
-                    fixed_multi_slot_partition(session.graph(), input, output, positions)
+                    fixed_multi_slot_partition(session, input, output, positions)
                 })
             } else {
                 None
             };
             let single_slot_alias = aliasable
-                && positions.is_some_and(|positions| {
-                    fixed_slot_partition(session.graph(), input, output, positions).is_some()
-                        || multi_slot_alias_producer.is_some_and(|id| {
-                            nxrt_session::plugin_interop::plugin_supports_host_alias(
-                                session.graph().node(id),
-                                input,
-                                output,
-                                positions,
-                                2,
-                                1,
-                            )
-                        })
+                && positions.is_some_and(|positions| match multi_slot_alias {
+                    Some(proof) => proof.permits(session, input, output, positions, 1),
+                    None => {
+                        fixed_slot_partition(session.graph(), input, output, positions).is_some()
+                    }
                 });
             let verify_contract = positions
                 .filter(|_| {
@@ -861,7 +921,7 @@ impl NativeStateBindings {
                 sequence_axis,
                 exact_cpu_update,
                 single_slot_alias,
-                multi_slot_alias_producer,
+                multi_slot_alias,
                 verify_state,
                 batch_axis,
                 shape: effective_shape,
@@ -884,13 +944,19 @@ impl NativeStateBindings {
             }
             bindings.insert(input.clone(), binding);
         }
-        Ok(Self(bindings))
+        let has_host_append = bindings
+            .values()
+            .any(|b| b.single_slot_alias || b.multi_slot_alias.is_some());
+        Ok(Self {
+            ports: bindings,
+            has_host_append,
+        })
     }
     pub fn get(&self, name: &str) -> Option<&NativeStateBinding> {
-        self.0.get(name)
+        self.ports.get(name)
     }
     pub fn replacements(&self) -> impl Iterator<Item = &String> {
-        self.0
+        self.ports
             .iter()
             .filter(|(_, b)| matches!(b.update, StateUpdate::Replace))
             .map(|(name, _)| name)
@@ -900,7 +966,7 @@ impl NativeStateBindings {
     /// recurrence (such as coordinate history), which must retain whole-state
     /// host snapshots rather than KV-only in-place CPU cache bindings.
     pub fn has_bounded_replacement(&self) -> bool {
-        self.0
+        self.ports
             .values()
             .any(|b| matches!(b.update, StateUpdate::Replace) && b.bounded.is_some())
     }
@@ -1073,7 +1139,7 @@ impl NativeStateBinding {
 }
 impl NativeStateBindings {
     pub fn requires_host_seed(&self) -> bool {
-        self.0
+        self.ports
             .values()
             .filter(|binding| matches!(binding.update, StateUpdate::Replace))
             .any(|binding| {
@@ -1088,7 +1154,7 @@ impl NativeStateBindings {
             })
     }
     pub fn payload_bytes(&self, append: bool, max_context: usize) -> anyhow::Result<u64> {
-        self.0
+        self.ports
             .iter()
             .filter(|(_, binding)| matches!(binding.update, StateUpdate::Append) == append)
             .try_fold(0u64, |sum, (name, binding)| {
@@ -1186,7 +1252,7 @@ impl NativeDecodeSession {
         }
         if self
             .state_bindings
-            .0
+            .ports
             .values()
             .any(|state| state.wants_retained_host_cache(self.target_verification))
         {
@@ -1379,7 +1445,7 @@ pub(super) mod fixed_slot_tests {
     fn fixed_prefix_move_rejects_mismatched_reset_images_before_exchange() -> anyhow::Result<()> {
         let (mut source, mut target) = crate::native_decode::tests::fixed_test_pair(4)?;
         source.decode(&[3], 0)?;
-        target.state_bindings.0.get_mut("history").unwrap().seed =
+        target.state_bindings.ports.get_mut("history").unwrap().seed =
             SeedBytes::Scalar(1f32.to_le_bytes().to_vec());
         let error = source.transfer_fixed_prefix_to(&mut target).unwrap_err();
         assert!(error.to_string().contains("initializer"), "{error:#}");
@@ -1389,19 +1455,27 @@ pub(super) mod fixed_slot_tests {
     }
 
     fn scatter_graph() -> (Graph, ValueId, ValueId) {
+        scatter_rows(1)
+    }
+
+    fn scatter_rows(rows: usize) -> (Graph, ValueId, ValueId) {
         let mut body = Graph::new();
         body.set_opset_import(String::new(), 29);
         let past = body.create_named_value("past", DataType::Float32, static_shape([1, 1, 4, 1]));
         let present =
             body.create_named_value("present", DataType::Float32, static_shape([1, 1, 4, 1]));
-        let positions = body.create_named_value("positions", DataType::Int64, static_shape([1, 1]));
-        let axes = body.create_value(DataType::Int64, static_shape([2]));
-        let shape = body.create_value(DataType::Int64, static_shape([4]));
-        let view = body.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
-        let indices = body.create_value(DataType::Int64, static_shape([1, 1, 1, 1]));
+        let positions =
+            body.create_named_value("positions", DataType::Int64, static_shape([1, rows]));
+        let axes = body.create_named_value("axes", DataType::Int64, static_shape([2]));
+        let shape = body.create_named_value("target", DataType::Int64, static_shape([4]));
+        let view = body.create_value(DataType::Int64, static_shape([1, 1, rows, 1]));
+        let indices = body.create_value(DataType::Int64, static_shape([1, 1, rows, 1]));
         let updates =
-            body.create_named_value("updates", DataType::Float32, static_shape([1, 1, 1, 1]));
-        for (id, values) in [(axes, &[1i64, 3][..]), (shape, &[1i64, 1, 1, 1][..])] {
+            body.create_named_value("updates", DataType::Float32, static_shape([1, 1, rows, 1]));
+        for (id, values) in [
+            (axes, &[1i64, 3][..]),
+            (shape, &[1i64, 1, rows as i64, 1][..]),
+        ] {
             let data = values
                 .iter()
                 .flat_map(|value| value.to_le_bytes())
@@ -1440,6 +1514,98 @@ pub(super) mod fixed_slot_tests {
         scatter.attributes.insert("axis".into(), Attribute::Int(2));
         body.insert_node(scatter);
         (body, past, present)
+    }
+
+    #[test]
+    #[ignore = "requires the production MLX plugin and Metal"]
+    fn fixed_mlx_scatter_uses_the_actual_region_and_exact_row_count() -> anyhow::Result<()> {
+        use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
+        let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").context("set NXRT_MLX_PLUGIN_PATH")?;
+        for mixed in [false, true] {
+            for rows in [1, 2] {
+                let (mut graph, past, _) = scatter_rows(rows);
+                let dims = [1, 1, rows, 1];
+                if mixed {
+                    let updates = graph.inputs()[0];
+                    let positions = graph.inputs()[2];
+                    let raw =
+                        graph.create_named_value("raw", DataType::Float8E4M3FN, static_shape(dims));
+                    graph.set_inputs(vec![raw, past, positions]);
+                    let mut cast = Node::new(NodeId(3), "Cast", vec![Some(raw)], vec![updates]);
+                    cast.attributes.insert(
+                        "to".into(),
+                        Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+                    );
+                    graph.insert_node(cast);
+                }
+                let placement = if mixed {
+                    PluginPlacement::AllowCpuFallback
+                } else {
+                    PluginPlacement::Exclusive
+                };
+                let plugin = nxrt_session::PluginExecutionProvider::new(
+                    NativePluginSpec::host(
+                        path.clone().into(),
+                        None,
+                        "mlx",
+                        "mlx",
+                        Default::default(),
+                        placement,
+                    )?,
+                    Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?),
+                )?;
+                let mut session = InferenceSession::builder()
+                    .model_graph(graph, Arc::new(nxrt_loader::WeightStore::default()))
+                    .execution_provider(Arc::new(plugin))
+                    .build()?;
+                assert_eq!(session.heterogeneous_placement_report().is_some(), mixed);
+                let proof = fixed_multi_slot_partition(&session, "past", "present", "positions")
+                    .with_context(|| {
+                        format!("expected exact compiled scatter for mixed={mixed}, rows={rows}")
+                    })?;
+                let permits = |n| proof.permits(&session, "past", "present", "positions", n);
+                assert!(permits(rows as u32));
+                assert!(!permits(3 - rows as u32));
+                let mut state = Tensor::from_f32(&[1, 1, 4, 1], &[9.; 4])?;
+                let address = state.as_bytes().as_ptr();
+                let (name, update) = if mixed {
+                    (
+                        "raw",
+                        Tensor::from_raw(DataType::Float8E4M3FN, dims.to_vec(), &vec![0x38; rows])?,
+                    )
+                } else {
+                    ("updates", Tensor::from_f32(&dims, &vec![1.; rows])?)
+                };
+                let mut expected = [9.; 4];
+                for start in [4, 0, 4 - rows] {
+                    let ids = (start..start + rows).map(|n| n as i64).collect::<Vec<_>>();
+                    let positions = Tensor::from_i64(&[1, rows], &ids)?;
+                    let loan = nxrt_session::ExternalTensorBinding::alias_host(
+                        "past", "present", &mut state,
+                    );
+                    // SAFETY: the exact compiled writer completed synchronously on
+                    // its exclusive Host state. Positions are consecutive.
+                    let result = unsafe {
+                        session.run_with_external_tensor_bindings(
+                            nxrt_session::RegionInputs::Tensors(&[
+                                (name, &update),
+                                ("positions", &positions),
+                            ]),
+                            &mut [loan],
+                        )
+                    };
+                    if start == 4 {
+                        assert!(result.is_err());
+                    } else {
+                        assert!(result?.0[0].is_none());
+                        expected[start..start + rows].fill(1.);
+                    }
+                    assert_eq!(state.as_bytes().as_ptr(), address);
+                    assert_eq!(state.to_vec_f32(), expected);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -1760,7 +1926,7 @@ pub(super) mod fixed_slot_tests {
         // changing the independent compact fixture's dispatch contract.
         decoder
             .state_bindings
-            .0
+            .ports
             .get_mut("past")
             .unwrap()
             .single_slot_alias = true;
@@ -2226,10 +2392,8 @@ pub(super) mod fixed_slot_tests {
             .execution_provider(plugin)
             .option("optimization", "none")
             .build()?;
-        assert!(
-            fixed_multi_slot_partition(session.graph(), "past", "present", "positions").is_some()
-        );
-        assert!(fixed_multi_slot_partition(session.graph(), "past", "present", "ids").is_none());
+        assert!(fixed_multi_slot_partition(&session, "past", "present", "positions").is_some());
+        assert!(fixed_multi_slot_partition(&session, "past", "present", "ids").is_none());
         let mut graph = verify_fixture_graph(false, 2, false)?;
         let past = graph.inputs()[2];
         let positions = graph.inputs()[1];
