@@ -5,10 +5,10 @@ use onnx_transformers_importer::{ImportOptions, import_absolute_seq2seq_checkpoi
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, sync::Arc};
 
-const HIDDEN: usize = 6;
+const HIDDEN: usize = 9;
 const VOCAB: usize = 9;
 const POSITIONS: usize = 8;
-const ENCODER_HEADS: usize = 2;
+const ENCODER_HEADS: usize = 1;
 const DECODER_HEADS: usize = 3;
 const ENCODER_FFN: usize = 7;
 const DECODER_FFN: usize = 5;
@@ -28,6 +28,7 @@ struct Layout {
     position_offset: usize,
     embedding: [Embedding; 2],
     sinusoidal: bool,
+    counted_pad: Option<i64>,
 }
 
 const BART: Layout = Layout {
@@ -35,6 +36,7 @@ const BART: Layout = Layout {
     position_offset: 2,
     embedding: [Embedding::NormalizeSum; 2],
     sinusoidal: false,
+    counted_pad: None,
 };
 const MBART: Layout = Layout {
     pre_norm: true,
@@ -45,6 +47,7 @@ const BLENDERBOT: Layout = Layout {
     position_offset: 0,
     embedding: [Embedding::Plain; 2],
     sinusoidal: false,
+    counted_pad: None,
 };
 const BLENDERBOT_SMALL: Layout = Layout {
     pre_norm: false,
@@ -53,6 +56,10 @@ const BLENDERBOT_SMALL: Layout = Layout {
 };
 const PEGASUS: Layout = Layout {
     sinusoidal: true,
+    ..BLENDERBOT
+};
+const M2M100: Layout = Layout {
+    counted_pad: Some(3),
     ..BLENDERBOT
 };
 
@@ -86,16 +93,20 @@ fn weights(layout: Layout) -> Weights {
         );
     };
     tensor(SHARED.into(), &[VOCAB, HIDDEN], 0.);
-    tensor(BIAS.into(), &[1, VOCAB], 0.);
+    if layout.counted_pad.is_none() {
+        tensor(BIAS.into(), &[1, VOCAB], 0.);
+    }
     for (stack, ffn, cross) in [
         ("model.encoder", ENCODER_FFN, false),
         ("model.decoder", DECODER_FFN, true),
     ] {
-        tensor(
-            format!("{stack}.embed_positions.weight"),
-            &[POSITIONS + layout.position_offset, HIDDEN],
-            0.,
-        );
+        if layout.counted_pad.is_none() {
+            tensor(
+                format!("{stack}.embed_positions.weight"),
+                &[POSITIONS + layout.position_offset, HIDDEN],
+                0.,
+            );
+        }
         let layer = format!("{stack}.layers.0");
         for (stem, out, inp) in [
             (format!("{layer}.fc1"), ffn, HIDDEN),
@@ -132,9 +143,9 @@ fn weights(layout: Layout) -> Weights {
         let values: Vec<_> = (0..POSITIONS)
             .flat_map(|p| {
                 (0..HIDDEN).map(move |d| {
-                    let phase =
-                        p as f64 / 10_000_f64.powf(2. * (d % (HIDDEN / 2)) as f64 / HIDDEN as f64);
-                    if d < HIDDEN / 2 {
+                    let split = HIDDEN.div_ceil(2);
+                    let phase = p as f64 / 10_000_f64.powf(2. * (d % split) as f64 / HIDDEN as f64);
+                    if d < split {
                         phase.sin() as f32
                     } else {
                         phase.cos() as f32
@@ -255,6 +266,7 @@ fn stack(
     mask: &[i64],
     cross: Option<(&Rows, &[i64])>,
     layout: Layout,
+    chunk_ends: &[usize],
 ) -> Rows {
     let (stack, heads) = if cross.is_some() {
         ("model.decoder", DECODER_HEADS)
@@ -263,7 +275,7 @@ fn stack(
     };
     let layer = format!("{stack}.layers.0");
     let tokens = &weights[SHARED].values;
-    let positions = &weights[&format!("{stack}.embed_positions.weight")].values;
+    let positions = weights.get(&format!("{stack}.embed_positions.weight"));
     let embedding = layout.embedding[usize::from(cross.is_some())];
     let norm_stem = format!("{stack}.layernorm_embedding");
     let rows = ids
@@ -273,8 +285,21 @@ fn stack(
             let token: Vec<_> = (0..HIDDEN)
                 .map(|j| tokens[id as usize * HIDDEN + j] * (HIDDEN as f32).sqrt())
                 .collect();
-            let position = (i + layout.position_offset) * HIDDEN;
-            let pos = &positions[position..position + HIDDEN];
+            let generated;
+            let pos = if let Some(pad) = layout.counted_pad {
+                let start = chunk_ends
+                    .iter()
+                    .copied()
+                    .take_while(|&end| end <= i)
+                    .last()
+                    .unwrap_or(0);
+                let visible = ids[start..=i].iter().filter(|&&id| id != pad).count();
+                generated = counted_position(id, pad, start + visible);
+                &generated[..]
+            } else {
+                let position = (i + layout.position_offset) * HIDDEN;
+                &positions.unwrap().values[position..position + HIDDEN]
+            };
             match embedding {
                 Embedding::Plain => add(&token, pos),
                 Embedding::NormalizeToken => add(&norm(weights, &norm_stem, &token), pos),
@@ -314,7 +339,11 @@ fn stack(
             };
             let mut up = project(weights, &format!("{layer}.fc1"), input);
             for x in &mut up {
-                *x = gelu_exact(*x);
+                *x = if layout.counted_pad.is_some() {
+                    x.max(0.)
+                } else {
+                    gelu_exact(*x)
+                };
             }
             let down = project(weights, &format!("{layer}.fc2"), &up);
             let residual = add(row, &down);
@@ -325,6 +354,20 @@ fn stack(
             }
         })
         .collect()
+}
+
+fn counted_position(id: i64, pad: i64, count: usize) -> [f32; HIDDEN] {
+    let mut row = [0.; HIDDEN];
+    if id != pad {
+        let half = HIDDEN / 2;
+        for lane in 0..half {
+            let phase =
+                (pad as usize + count) as f64 / 10_000_f64.powf(lane as f64 / (half - 1) as f64);
+            row[lane] = phase.sin() as f32;
+            row[lane + half] = phase.cos() as f32;
+        }
+    }
+    row
 }
 
 fn close(actual: &[f32], expected: &[f32]) {
@@ -417,6 +460,51 @@ fn pegasus_does_not_replace_a_missing_checkpoint_position_table() {
     assert!(format!("{err:#}").contains(missing));
 }
 
+#[test]
+fn m2m100_native_positions_count_chunk_tokens_on_top_of_physical_cache_length() {
+    let mut cfg = config();
+    cfg["model_type"] = json!("m2m_100");
+    cfg["architectures"] = json!(["M2M100ForConditionalGeneration"]);
+    cfg["pad_token_id"] = json!(3);
+    cfg["tokenizer_class"] = json!("NllbTokenizer");
+    let fields = cfg.as_object_mut().unwrap();
+    fields.remove("activation_function");
+    fields.remove("scale_embedding");
+    check_cache_parity(&cfg, M2M100, Some(2));
+}
+
+#[test]
+fn m2m100_rejects_missing_pad_id_and_saved_position_tables() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config();
+    cfg["model_type"] = json!("m2m_100");
+    cfg["architectures"] = json!(["M2M100ForConditionalGeneration"]);
+    let source = weights(M2M100);
+    let key = "model.encoder.embed_positions.weight";
+    let import_error = || {
+        let Err(err) = import_absolute_seq2seq_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        ) else {
+            panic!("must reject unsupported M2M100 position metadata or tensors");
+        };
+        format!("{err:#}")
+    };
+    cfg["pad_token_id"] = Value::Null;
+    write_mapped_checkpoint(root.path(), &source, &cfg, |name| Some(name.into()), &[]);
+    assert!(import_error().contains("pad_token_id"));
+    cfg["pad_token_id"] = json!(3);
+    write_mapped_checkpoint(
+        root.path(),
+        &source,
+        &cfg,
+        |name| Some(name.into()),
+        &[(key, &[POSITIONS, HIDDEN], &[0.; POSITIONS * HIDDEN])],
+    );
+    assert!(import_error().contains(key));
+}
+
 fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
     let root = tempfile::tempdir().unwrap();
     let weights = weights(layout);
@@ -498,6 +586,11 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
             }
         }
         let key = format!("{stack}.embed_positions.weight");
+        if layout.counted_pad.is_some() {
+            assert!(store.named_initializer(&key).is_none());
+            assert!(graph.nodes().values().any(|n| n.op_type == "CumSum"));
+            continue;
+        }
         let bound = store.named_initializer(&key).unwrap();
         let original: Vec<_> = weights[&key]
             .values
@@ -512,38 +605,38 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
         assert!(store.external_mmap_provenance(bound.weight()).is_some());
     }
     assert_eq!(shared_ranges[0], shared_ranges[1]);
-    let bias = imported.decoder_weights.named_initializer(BIAS).unwrap();
-    assert!(
-        imported
-            .decoder_weights
-            .external_mmap_provenance(bias.weight())
-            .is_some()
-    );
+    let bias = imported.decoder_weights.named_initializer(BIAS);
+    if layout.counted_pad.is_some() {
+        assert!(bias.is_none());
+    } else {
+        assert!(
+            imported
+                .decoder_weights
+                .external_mmap_provenance(bias.unwrap().weight())
+                .is_some()
+        );
+    }
 
     let source = [[2, 1, 4, 8, 0], [1, 0, 3, 5, 6]];
     let source_mask = [[1, 1, 0, 1, 0], [1, 0, 1, 0, 1]];
-    let target = [[2, 7, 1], [2, 3, 5]];
+    let target = if layout.counted_pad.is_some() {
+        [[2, 3, 4], [2, 6, 5]]
+    } else {
+        [[2, 7, 1], [2, 3, 5]]
+    };
     let target_mask = [[1, 0, 1], [1, 1, 1]];
-    let mut expected_encoder = Vec::new();
-    let mut expected_logits = Vec::new();
-    for batch in 0..source.len() {
-        let enc = stack(&weights, &source[batch], &source_mask[batch], None, layout);
-        let dec = stack(
-            &weights,
-            &target[batch],
-            &target_mask[batch],
-            Some((&enc, &source_mask[batch])),
-            layout,
-        );
-        expected_encoder.extend(enc.into_iter().flatten());
-        let lm = shared
-            .values
-            .chunks_exact(HIDDEN)
-            .zip(&weights[BIAS].values);
-        for x in dec {
-            expected_logits.extend(lm.clone().map(|(w, bias)| dot(w, &x) + bias));
-        }
-    }
+    let expected_encoder: Vec<_> = (0..source.len())
+        .map(|batch| {
+            stack(
+                &weights,
+                &source[batch],
+                &source_mask[batch],
+                None,
+                layout,
+                &[],
+            )
+        })
+        .collect();
     let ids = Tensor::from_i64(&[2, 5], source.as_flattened()).unwrap();
     let mask = Tensor::from_i64(&[2, 5], source_mask.as_flattened()).unwrap();
     let mut encoder = InferenceSession::builder()
@@ -557,7 +650,13 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
         .unwrap()
         .remove(0);
     assert_eq!(encoder_output.shape, [2, 5, HIDDEN]);
-    close(&encoder_output.to_vec_f32(), &expected_encoder);
+    let encoder_rows: Vec<_> = expected_encoder
+        .iter()
+        .flatten()
+        .flatten()
+        .copied()
+        .collect();
+    close(&encoder_output.to_vec_f32(), &encoder_rows);
     let feedback = imported.decoder.kv_feedback().unwrap();
     assert_eq!(feedback.len(), 1);
     let pair = &feedback[0];
@@ -581,6 +680,28 @@ fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
         .unwrap();
     let width = HIDDEN / DECODER_HEADS;
     for ends in [[3].as_slice(), [2, 3].as_slice()] {
+        let mut expected_logits = Vec::new();
+        for batch in 0..target.len() {
+            let dec = stack(
+                &weights,
+                &target[batch],
+                &target_mask[batch],
+                Some((&expected_encoder[batch], &source_mask[batch])),
+                layout,
+                ends,
+            );
+            for x in dec {
+                expected_logits.extend(
+                    shared
+                        .values
+                        .chunks_exact(HIDDEN)
+                        .enumerate()
+                        .map(|(i, row)| {
+                            dot(row, &x) + weights.get(BIAS).map_or(0., |b| b.values[i])
+                        }),
+                );
+            }
+        }
         let empty = Tensor::zeros(DataType::Float32, vec![2, DECODER_HEADS, 0, width]).unwrap();
         let [mut key, mut value] = [empty.clone(), empty];
         let mut start = 0;
@@ -671,7 +792,8 @@ fn bart_rejects_mismatched_tied_alias_and_reserved_position_rows() {
     );
     let error = error();
     assert!(
-        error.contains(name) && error.contains("expected Float32 [10, 6]"),
+        error.contains(name)
+            && error.contains(&format!("expected Float32 [{}, {HIDDEN}]", POSITIONS + 2)),
         "{error}"
     );
 }

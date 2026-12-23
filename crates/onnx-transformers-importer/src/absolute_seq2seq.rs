@@ -9,8 +9,8 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
     models::absolute_seq2seq::{
-        AbsoluteSeq2Seq, AffineNorm, AttentionWeights, CrossDecoderLayer, EmbeddingNormSite,
-        Seq2SeqLayer, StackNormalization, TokenInput,
+        AbsolutePositions, AbsoluteSeq2Seq, AffineNorm, AttentionWeights, CrossDecoderLayer,
+        EmbeddingNormSite, LogitsBias, Seq2SeqLayer, StackNormalization, TokenInput,
     },
     nn::Activation,
 };
@@ -40,6 +40,7 @@ pub(crate) const BART: FamilyRegistration = registration("bart");
 pub(crate) const MBART: FamilyRegistration = registration("mbart");
 pub(crate) const BLENDERBOT: FamilyRegistration = registration("blenderbot");
 pub(crate) const BLENDERBOT_SMALL: FamilyRegistration = registration("blenderbot-small");
+pub(crate) const M2M100: FamilyRegistration = registration("m2m_100");
 pub(crate) const PEGASUS: FamilyRegistration = registration("pegasus");
 
 /// Import a supported absolute-position encoder and decoder with typed
@@ -106,8 +107,8 @@ fn enabled() -> bool {
     true
 }
 
-fn default_activation() -> String {
-    "gelu".into()
+fn default_padding_token() -> Option<u32> {
+    Some(1)
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]
@@ -122,12 +123,26 @@ enum DecoderStart {
 #[derive(Clone, Copy)]
 struct Profile {
     architecture: &'static str,
-    position_offset: usize,
+    positions: PositionSource,
     embedding_norms: [Option<EmbeddingNormSite>; 2],
     pre_norm: bool,
-    static_positions: bool,
+    scale_embedding: bool,
+    activation: &'static str,
+    logits_bias: bool,
     decoder_start: Option<u32>,
     legacy_layernorm_variant: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+enum PositionSource {
+    Table { offset: usize, frozen: bool },
+    CountedSinusoidal,
+}
+
+#[derive(Clone, Copy)]
+enum PositionLayout {
+    Table { offset: usize, rows: usize },
+    CountedSinusoidal { pad_id: u32 },
 }
 
 impl Profile {
@@ -135,21 +150,29 @@ impl Profile {
         use EmbeddingNormSite::{AfterPosition, BeforePosition};
         const BART_PROFILE: Profile = Profile {
             architecture: "BartForConditionalGeneration",
-            position_offset: 2,
+            positions: PositionSource::Table {
+                offset: 2,
+                frozen: false,
+            },
             embedding_norms: [Some(AfterPosition); 2],
             pre_norm: false,
-            static_positions: false,
+            scale_embedding: false,
+            activation: "gelu",
+            logits_bias: true,
             decoder_start: Some(2),
             legacy_layernorm_variant: None,
         };
         const BLENDERBOT_PROFILE: Profile = Profile {
             architecture: "BlenderbotForConditionalGeneration",
-            position_offset: 0,
+            positions: PositionSource::Table {
+                offset: 0,
+                frozen: false,
+            },
             embedding_norms: [None; 2],
             pre_norm: true,
-            static_positions: false,
             decoder_start: Some(1),
             legacy_layernorm_variant: Some("prelayernorm"),
+            ..BART_PROFILE
         };
         match model_type {
             "bart" => Ok(BART_PROFILE),
@@ -169,13 +192,26 @@ impl Profile {
             }),
             "pegasus" => Ok(Self {
                 architecture: "PegasusForConditionalGeneration",
-                static_positions: true,
+                positions: PositionSource::Table {
+                    offset: 0,
+                    frozen: true,
+                },
                 decoder_start: Some(0),
                 legacy_layernorm_variant: None,
                 ..BLENDERBOT_PROFILE
             }),
+            "m2m_100" => Ok(Self {
+                architecture: "M2M100ForConditionalGeneration",
+                positions: PositionSource::CountedSinusoidal,
+                scale_embedding: true,
+                activation: "relu",
+                logits_bias: false,
+                decoder_start: Some(2),
+                legacy_layernorm_variant: None,
+                ..BLENDERBOT_PROFILE
+            }),
             _ => anyhow::bail!(
-                "model_type={model_type:?} is unsupported; supply an original BART, mBART, BlenderBot, BlenderBot Small, or Pegasus conditional generation checkpoint"
+                "model_type={model_type:?} is unsupported; supply an original BART, mBART, BlenderBot, BlenderBot Small, Pegasus, or M2M100 conditional generation checkpoint"
             ),
         }
     }
@@ -202,10 +238,8 @@ struct Config {
     decoder_attention_heads: usize,
     encoder_ffn_dim: usize,
     decoder_ffn_dim: usize,
-    #[serde(default = "default_activation")]
-    activation_function: String,
-    #[serde(default)]
-    scale_embedding: bool,
+    activation_function: Option<String>,
+    scale_embedding: Option<bool>,
     #[serde(default = "enabled")]
     tie_word_embeddings: bool,
     #[serde(default = "enabled")]
@@ -246,8 +280,8 @@ struct Config {
     _classif_dropout: Option<IgnoredAny>,
     #[serde(rename = "init_std")]
     _init_std: Option<IgnoredAny>,
-    #[serde(rename = "pad_token_id")]
-    _pad_token_id: Option<IgnoredAny>,
+    #[serde(default = "default_padding_token")]
+    pad_token_id: Option<u32>,
     #[serde(rename = "unk_token_id")]
     _unk_token_id: Option<IgnoredAny>,
     #[serde(rename = "bos_token_id")]
@@ -364,7 +398,10 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
         (
             "static_position_embeddings",
             config.static_position_embeddings,
-            profile.static_positions,
+            matches!(
+                profile.positions,
+                PositionSource::Table { frozen: true, .. }
+            ),
         ),
         ("extra_layer_norm", config.extra_layer_norm, false),
     ] {
@@ -382,7 +419,10 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
         config.layernorm_variant,
         profile.legacy_layernorm_variant
     );
-    let position_offset = profile.position_offset;
+    let position_offset = match profile.positions {
+        PositionSource::Table { offset, .. } => offset,
+        PositionSource::CountedSinusoidal => 0,
+    };
     ensure!(
         config
             .extra_pos_embeddings
@@ -428,18 +468,38 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
         config.encoder_layers <= 512 && config.decoder_layers <= 512,
         "{architecture} layer counts must each be at most 512; select a smaller checkpoint"
     );
-    let position_rows = config
-        .max_position_embeddings
-        .checked_add(position_offset)
-        .filter(|&n| i64::try_from(n).is_ok())
-        .with_context(|| format!("{architecture} max_position_embeddings plus offset {position_offset} must fit ONNX Int64"))?;
+    let positions = match profile.positions {
+        PositionSource::Table { offset, .. } => PositionLayout::Table {
+            offset,
+            rows: config
+                .max_position_embeddings
+                .checked_add(offset)
+                .filter(|&n| i64::try_from(n).is_ok())
+                .with_context(|| format!("{architecture} max_position_embeddings plus offset {offset} must fit ONNX Int64"))?,
+        },
+        PositionSource::CountedSinusoidal => {
+            let pad_id = config.pad_token_id
+                .filter(|&id| (id as usize) < config.vocab_size && id <= i32::MAX as u32)
+                .with_context(|| format!("{architecture} pad_token_id={:?} must identify a token in 0..{} and fit Int32; restore the original padding token", config.pad_token_id, config.vocab_size))?;
+            ensure!(
+                config.d_model >= 4
+                    && config.max_position_embeddings <= i32::MAX as usize - pad_id as usize,
+                "{architecture} sinusoidal positions need d_model >= 4 and max_position_embeddings + pad_token_id within Int32; restore supported dimensions"
+            );
+            PositionLayout::CountedSinusoidal { pad_id }
+        }
+    };
     let decoder_start_token_id = profile.resolve_decoder_start(config.decoder_start_token_id);
     ensure!(
         decoder_start_token_id.is_none_or(|id| (id as usize) < config.vocab_size),
         "{architecture} decoder_start_token_id={decoder_start_token_id:?} is outside vocab_size={}",
         config.vocab_size
     );
-    let activation = match config.activation_function.as_str() {
+    let activation = match config
+        .activation_function
+        .as_deref()
+        .unwrap_or(profile.activation)
+    {
         "gelu" => Activation::GeluErf,
         "gelu_new" => Activation::GeluTanh,
         "relu" => Activation::Relu,
@@ -458,7 +518,7 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
     });
     Ok(Box::new(move |source| {
         Ok(PreparedComponents {
-            model: definition(&config, source, position_rows, activation, profile)?,
+            model: definition(&config, source, positions, activation, profile)?,
             max_sequence_length,
             vocab_size: config.vocab_size,
             decoder_start_token_id,
@@ -502,16 +562,21 @@ fn input(
     roles: &mut Roles<'_>,
     stem: &str,
     hidden: usize,
-    position_rows: usize,
+    positions: PositionLayout,
     heads: usize,
     profile: Profile,
     embedding_norm_site: Option<EmbeddingNormSite>,
 ) -> Result<TokenInput> {
     Ok(TokenInput {
-        positions: roles.take(
-            &format!("{stem}.embed_positions.weight"),
-            &[position_rows, hidden],
-        )?,
+        positions: match positions {
+            PositionLayout::Table { rows, offset } => AbsolutePositions::Table {
+                weight: roles.take(&format!("{stem}.embed_positions.weight"), &[rows, hidden])?,
+                offset,
+            },
+            PositionLayout::CountedSinusoidal { pad_id } => {
+                AbsolutePositions::CountedSinusoidal { pad_id }
+            }
+        },
         embedding_norm: embedding_norm_site
             .map(|site| {
                 norm(roles, &format!("{stem}.layernorm_embedding"), hidden).map(|p| (site, p))
@@ -531,7 +596,7 @@ fn input(
 fn definition(
     config: &Config,
     set: &AdmittedSafeTensors,
-    position_rows: usize,
+    positions: PositionLayout,
     activation: Activation,
     profile: Profile,
 ) -> Result<AbsoluteSeq2Seq> {
@@ -562,7 +627,7 @@ fn definition(
         &mut roles,
         "model.encoder",
         hidden,
-        position_rows,
+        positions,
         config.encoder_attention_heads,
         profile,
         profile.embedding_norms[0],
@@ -571,7 +636,7 @@ fn definition(
         &mut roles,
         "model.decoder",
         hidden,
-        position_rows,
+        positions,
         config.decoder_attention_heads,
         profile,
         profile.embedding_norms[1],
@@ -595,12 +660,14 @@ fn definition(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    // The pinned loader allows this zero-initialized buffer to be missing.
-    let logits_bias = roles
-        .source
-        .contains_key(LOGITS_BIAS)
-        .then(|| roles.take(LOGITS_BIAS, &[1, vocab]))
-        .transpose()?;
+    let logits_bias = if !profile.logits_bias {
+        LogitsBias::None
+    } else if roles.source.contains_key(LOGITS_BIAS) {
+        LogitsBias::Parameter(roles.take(LOGITS_BIAS, &[1, vocab])?)
+    } else {
+        // The pinned loader allows this zero-initialized buffer to be missing.
+        LogitsBias::Zero
+    };
     if let Some(name) = roles.source.keys().next() {
         anyhow::bail!(
             "unexpected {architecture} tensor {name:?}; restore the original tied layout"
@@ -614,12 +681,11 @@ fn definition(
             scale: None,
         },
         embedding,
-        embedding_scale: if config.scale_embedding {
+        embedding_scale: if config.scale_embedding.unwrap_or(profile.scale_embedding) {
             (hidden as f64).sqrt() as f32
         } else {
             1.
         },
-        position_offset: profile.position_offset as i64,
         norm_epsilon: NORM_EPSILON,
         activation,
         encoder_input,

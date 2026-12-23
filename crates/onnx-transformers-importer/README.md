@@ -486,7 +486,14 @@ validation before dispatch.
 checkpoints for BART, mBART, BlenderBot, BlenderBot Small, and Pegasus as an
 encoder and cached decoder. It retains each family's embedding normalization
 order and original position tables, including the frozen sinusoidal tables
-in Pegasus. If a config does not specify a decoder start token and the
+in Pegasus. The same API accepts tied Float32 `M2M100ForConditionalGeneration`
+checkpoints, including dense NLLB with `model_type: "m2m_100"`. M2M100 has
+no stored position table: the graph generates sinusoidal positions from
+non-padding token IDs in each chunk and the physical length of the cached
+prefix, independently of the attention mask. The caller supplies language
+control tokens; NLLB-MoE is not supported by this profile.
+
+If a config does not specify a decoder start token and the
 architecture has no default, the caller supplies the start sequence.
 Pass the original encoder
 attention mask alongside its hidden states. The target mask spans the cached
