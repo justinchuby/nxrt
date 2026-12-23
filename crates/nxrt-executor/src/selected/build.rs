@@ -981,6 +981,22 @@ pub struct BuildEnvironment {
     pub shared_weights: Option<Arc<nxrt_ep_api::SharedWeightSessionGuard>>,
 }
 
+/// Separate provider preparation declines from later build or rollback failures.
+#[doc(hidden)]
+pub enum SelectedBuildFailure {
+    /// Provider preparation failed and its artifact transaction rolled back.
+    ProviderPreparation(RuntimeError),
+    Build(RuntimeError),
+}
+
+impl SelectedBuildFailure {
+    pub fn into_error(self) -> RuntimeError {
+        match self {
+            Self::ProviderPreparation(error) | Self::Build(error) => error,
+        }
+    }
+}
+
 /// Executor inputs after provider rewrites, placement and resource validation.
 struct PreparedProviderGraph {
     graph: Graph,
@@ -1097,11 +1113,33 @@ impl Executor {
         options: SelectedBuildOptions,
         authorize_fallback: Option<FallbackAuthorizer<'_>>,
     ) -> Result<Self> {
-        ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())?;
-        let mut artifact_transaction = ArtifactBuildTransaction::begin(Arc::clone(&ep))?;
+        Self::build_selected_with_failure_phase(
+            graph,
+            weights,
+            ep,
+            environment,
+            options,
+            authorize_fallback,
+        )
+        .map_err(SelectedBuildFailure::into_error)
+    }
+
+    #[doc(hidden)]
+    pub fn build_selected_with_failure_phase(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        ep: Arc<dyn ExecutionProvider>,
+        environment: BuildEnvironment,
+        options: SelectedBuildOptions,
+        authorize_fallback: Option<FallbackAuthorizer<'_>>,
+    ) -> std::result::Result<Self, SelectedBuildFailure> {
+        ensure_provider_supports_initializer_defaults(&graph, ep.as_ref())
+            .map_err(SelectedBuildFailure::Build)?;
+        let mut artifact_transaction = ArtifactBuildTransaction::begin(Arc::clone(&ep))
+            .map_err(SelectedBuildFailure::Build)?;
         let instance_id = artifact_transaction.scope().executor();
         let preallocated_outputs = options.preallocated_outputs;
-        let build = provider_graph::prepare(
+        let prepared = provider_graph::prepare(
             graph,
             weights,
             ep,
@@ -1109,8 +1147,9 @@ impl Executor {
             environment,
             options,
             authorize_fallback,
-        )
-        .and_then(|prepared| {
+        );
+        let preparation_failed = prepared.is_err();
+        let build = prepared.and_then(|prepared| {
             Self::build_prepared_graph(
                 prepared,
                 instance_id,
@@ -1128,11 +1167,14 @@ impl Executor {
                 Ok(exec)
             }
             Err(ArtifactBuildFailure { build, rollback }) => match rollback {
-                None => Err(build),
-                Some(rollback) => Err(RuntimeError::ExecutionProviderArtifactRollbackFailed {
-                    build: Box::new(build),
-                    rollback,
-                }),
+                None if preparation_failed => Err(SelectedBuildFailure::ProviderPreparation(build)),
+                None => Err(SelectedBuildFailure::Build(build)),
+                Some(rollback) => Err(SelectedBuildFailure::Build(
+                    RuntimeError::ExecutionProviderArtifactRollbackFailed {
+                        build: Box::new(build),
+                        rollback,
+                    },
+                )),
             },
         }
     }

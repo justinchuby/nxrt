@@ -1,7 +1,7 @@
 use super::*;
 use crate::hetero::{
-    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, PlacementDecision,
-    PrepareHostFallback, ProviderPlacement,
+    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, Partition,
+    PlacementDecision, PrepareHostFallback, ProviderPlacement, bind_discovered_host_cover,
 };
 use crate::plugin_provider::DevicePlacement;
 
@@ -151,7 +151,7 @@ pub(super) fn try_build_homogeneous_host_cover(
             None,
         )
     } else {
-        crate::hetero::plan_automatic_host_split(
+        match crate::hetero::plan_automatic_host_split(
             graph,
             &mut providers,
             weights,
@@ -159,8 +159,20 @@ pub(super) fn try_build_homogeneous_host_cover(
             path,
             mode.preparation,
             None,
-        )
-        .map(AutomaticHostCover::into_split)
+        ) {
+            Ok(AutomaticHostCover::Whole(Some(offer))) => {
+                return build_whole_host_with_offer(
+                    offer,
+                    graph,
+                    weights,
+                    &providers[0],
+                    mode,
+                    selected,
+                )
+                .map(Some);
+            }
+            other => other.map(AutomaticHostCover::into_split),
+        }
     };
     match plan {
         Ok(Some(plan)) => build_host_candidate(
@@ -179,6 +191,78 @@ pub(super) fn try_build_homogeneous_host_cover(
             | SessionError::HeterogeneousExecutionUnsupported { .. },
         ) => Ok(None),
         Err(error) => Err(error),
+    }
+}
+
+fn build_whole_host_with_offer(
+    offer: Partition,
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    provider: &ProviderPlacement,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<SessionPlan> {
+    // Let ordinary preparation mutate a private copy without changing the
+    // source coordinates of the reserved offer.
+    let ordinary = build_selected_for_session_with_failure_phase(
+        graph.as_ref().clone(),
+        Arc::clone(weights),
+        Arc::clone(&provider.provider),
+        mode,
+        BuildEnvironment {
+            load_limits: selected.load_limits,
+            node_state_scope: selected.node_state_scope.clone(),
+            fallback_ep: selected.fallback_ep.clone(),
+            execution_resources: selected.execution_resources.clone(),
+            model_path: selected.model_path.clone(),
+            shared_weights: selected.shared_weights.clone(),
+        },
+    );
+    match ordinary {
+        Ok(executor) => Ok(SessionPlan::direct(executor)),
+        Err(SelectedBuildFailure::ProviderPreparation(error)) => {
+            let decline = SessionError::from(error);
+            if provider.provider.device_type() == DeviceType::Cuda
+                || !matches!(
+                    &decline,
+                    SessionError::UnsupportedOp { .. }
+                        | SessionError::Optimize(
+                            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                        )
+                )
+            {
+                return Err(decline);
+            }
+            tracing::trace!(%decline, "trying the complete Host offer after ordinary whole-provider admission declined");
+            let providers = std::slice::from_ref(provider);
+            let plan = match bind_discovered_host_cover(
+                graph,
+                vec![offer],
+                providers,
+                weights,
+                selected.model_path.as_deref(),
+                mode.preparation,
+            ) {
+                Ok(plan) => plan,
+                Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                    tracing::trace!(%error, "the reserved whole Host offer cannot be bound");
+                    return Err(decline);
+                }
+                Err(error) => return Err(error),
+            };
+            build_host_candidate(
+                plan,
+                graph,
+                weights,
+                providers,
+                None,
+                mode.log_growing_symbols,
+                mode.preparation,
+                selected,
+            )?
+            .ok_or(decline)
+        }
+        Err(failure) => Err(failure.into_error().into()),
     }
 }
 
@@ -744,6 +828,17 @@ fn try_build(
             Ok(AutomaticHostCover::NoRetainedRegion) => {
                 environment.placement_mode.unclaimed_host_discovery = true;
                 Ok(None)
+            }
+            Ok(AutomaticHostCover::Whole(Some(offer))) => {
+                return build_whole_host_with_offer(
+                    offer,
+                    graph,
+                    weights,
+                    &providers[0],
+                    environment.placement_mode,
+                    &environment.selected,
+                )
+                .map(Some);
             }
             other => other.map(AutomaticHostCover::into_split),
         }

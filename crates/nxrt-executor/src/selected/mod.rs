@@ -970,7 +970,8 @@ mod kernel_cache;
 use build::*;
 pub use build::{
     BuildEnvironment, DefaultHostProvider, FallbackAuthorizer, FallbackRequest,
-    SelectedBuildOptions, bind_execution_resources, ensure_execution_supported, prepare_execution,
+    SelectedBuildFailure, SelectedBuildOptions, bind_execution_resources,
+    ensure_execution_supported, prepare_execution,
 };
 use capture::*;
 pub use capture::{
