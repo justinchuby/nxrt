@@ -4,6 +4,7 @@
 //! Use immutable bundles that own their backing and allocation credits.
 //! Providers must retain each in-flight use until completion, even on abort.
 mod feedback;
+pub use feedback::growth::{FeedbackGrowth, GrowthCost, HostPrefixCopy, PrefixGrowth};
 pub use feedback::resident::{
     PendingResidentStep, PublishedResidentStep, ReadyResidentStep, ResidentFeedbackCycle,
     ResidentFeedbackSession, ResidentHandoff, ResidentReplica, ResidentState, ResidentTransfer,

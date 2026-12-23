@@ -1,5 +1,6 @@
 //! Explicit feedback for ordinary and guarded tensor graphs.
 //! The spec is an in-process capability. Port names are local to a program.
+pub(super) mod growth;
 pub(super) mod resident;
 
 use super::{
@@ -433,6 +434,14 @@ impl FeedbackSession {
                 "foreign state spec, use the same authorized spec across sibling sessions".into(),
             ));
         }
+        self.evaluate_slots(inputs, |i| &base.values[i])
+    }
+
+    fn evaluate_slots<'a>(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        value_at: impl Fn(usize) -> &'a Tensor,
+    ) -> Result<Vec<Tensor>> {
         let mut feeds = Vec::with_capacity(self.inputs.len() + inputs.len());
         for &(name, value) in inputs {
             if self.inputs.iter().any(|(p, _)| p.name == name) {
@@ -443,7 +452,7 @@ impl FeedbackSession {
             feeds.push((name, value));
         }
         for (port, slot) in &self.inputs {
-            let value = &base.values[*slot];
+            let value = value_at(*slot);
             self.spec.0.slots[*slot].check_profile(port, value)?;
             feeds.push((port.name.as_str(), value));
         }
