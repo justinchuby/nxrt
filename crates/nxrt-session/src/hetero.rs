@@ -1759,6 +1759,10 @@ impl SelectedHostCover {
         &self.cost
     }
 
+    pub(crate) fn into_costed_plan(self) -> (HeterogeneousPlan, LoweredCoverCost) {
+        (self.plan, self.cost)
+    }
+
     /// Compile the selected offers once into a reusable Native session.
     /// The caller has already admitted the cover's resources. The compiled
     /// regions keep their original source ports and discovery's rewrite policy.
@@ -1861,10 +1865,36 @@ impl HostRegionOffers {
         graph: &Graph,
         weights: Arc<WeightStore>,
         model_path: Option<&Path>,
+        candidates: Vec<EpCandidate>,
+        limits: &OnnxLoadLimits,
+        control: PlacementControl,
+        preparation: crate::PreparationOptions,
+    ) -> Result<Self> {
+        Self::query_for_providers(
+            Arc::new(graph.clone()),
+            weights,
+            model_path,
+            candidates,
+            limits,
+            control,
+            preparation,
+            |_, _| true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Discovery binds source, candidates, and preparation; a fixed assignment can omit providers that own no nodes"
+    )]
+    pub(crate) fn query_for_providers(
+        source: Arc<Graph>,
+        weights: Arc<WeightStore>,
+        model_path: Option<&Path>,
         mut candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
         control: PlacementControl,
         preparation: crate::PreparationOptions,
+        admits_members: impl Fn(EpId, &[NodeId]) -> bool,
     ) -> Result<Self> {
         validate_host_offer_path(model_path)?;
         let providers: Vec<_> = candidates
@@ -1874,8 +1904,7 @@ impl HostRegionOffers {
                 provider: candidate.provider.clone(),
             })
             .collect();
-        validate_source_for_host_regions(graph, &providers, limits)?;
-        let source = Arc::new(graph.clone());
+        validate_source_for_host_regions(&source, &providers, limits)?;
         let planner = PlacementPlanner::new(candidates.clone()).with_control(control);
         let constraints = planner.host_cover_constraints(&source)?;
         let cache = source_view_cache(&source)?;
@@ -1891,7 +1920,9 @@ impl HostRegionOffers {
         let mut preferred = Vec::<Partition>::new();
         let mut occupied = HashSet::new();
         for (mut provider, candidate) in providers.into_iter().zip(&mut candidates) {
-            if constraints.region_violation(provider.ep, &[]).is_some() {
+            if !admits_members(provider.ep, &[])
+                || constraints.region_violation(provider.ep, &[]).is_some()
+            {
                 continue;
             }
             if provider.provider.device_id().is_host_accessible()
@@ -1912,38 +1943,42 @@ impl HostRegionOffers {
                 &resolver,
                 model_path,
             )?;
-            if !provider.provider.requires_exclusive_graph_claim()
-                && occupied.len() < source.num_nodes()
-            {
-                if claims.iter().any(|claim| {
+            let retain_hints = !provider.provider.requires_exclusive_graph_claim()
+                && occupied.len() < source.num_nodes();
+            if retain_hints
+                && claims.iter().any(|claim| {
                     claim.node_ids.iter().any(|id| occupied.contains(id))
                         && claim.node_ids.iter().any(|id| !occupied.contains(id))
-                }) {
-                    let retained: Vec<_> =
-                        preferred.iter().map(|part| part.nodes.as_slice()).collect();
-                    let mut residual = SourceRegionClaim::query_with_retained_regions(
-                        provider.provider.as_ref(),
-                        &source,
-                        &resolver,
-                        model_path,
-                        &retained,
-                    )?;
-                    let key = |claim: &SourceRegionClaim| {
-                        let mut members = claim.node_ids.clone();
-                        members.sort_unstable_by_key(|id| id.0);
-                        (
-                            members,
-                            claim.input_values.clone(),
-                            claim.output_values.clone(),
-                        )
-                    };
-                    let mut issued: HashSet<_> = claims.iter().map(key).collect();
-                    residual.retain(|claim| {
-                        claim.node_ids.iter().all(|id| !occupied.contains(id))
-                            && issued.insert(key(claim))
-                    });
-                    claims.extend(residual);
-                }
+                })
+            {
+                let retained: Vec<_> = preferred.iter().map(|part| part.nodes.as_slice()).collect();
+                let mut residual = SourceRegionClaim::query_with_retained_regions(
+                    provider.provider.as_ref(),
+                    &source,
+                    &resolver,
+                    model_path,
+                    &retained,
+                )?;
+                let key = |claim: &SourceRegionClaim| {
+                    let mut members = claim.node_ids.clone();
+                    members.sort_unstable_by_key(|id| id.0);
+                    (
+                        members,
+                        claim.input_values.clone(),
+                        claim.output_values.clone(),
+                    )
+                };
+                let mut issued: HashSet<_> = claims.iter().map(key).collect();
+                residual.retain(|claim| {
+                    claim.node_ids.iter().all(|id| !occupied.contains(id))
+                        && issued.insert(key(claim))
+                });
+                claims.extend(residual);
+            }
+            // An incompatible offer can request residual discovery but can
+            // never be retained as a hint or need a lowered-work estimate.
+            claims.retain(|claim| admits_members(provider.ep, &claim.node_ids));
+            if retain_hints {
                 let hints = claims.iter().filter(|claim| {
                     if constraints.region_violation(provider.ep, &claim.node_ids).is_some() {
                         return false;
@@ -2083,12 +2118,22 @@ impl HostRegionOffers {
         model: PlacementCostModel,
         control: PlacementControl,
         allow_split: bool,
-        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+        admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
         let planner = PlacementPlanner::new(self.candidates.clone())
             .with_cost_model(model)
             .with_control(control);
         let constraints = planner.host_cover_constraints(&self.source)?;
+        self.search_with_constraints(&planner, &constraints, allow_split, admit_resources)
+    }
+
+    pub(crate) fn search_with_constraints(
+        &self,
+        planner: &PlacementPlanner,
+        constraints: &crate::placement::HostCoverConstraints<'_>,
+        allow_split: bool,
+        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+    ) -> Result<SelectedHostCover> {
         let cache = source_view_cache(&self.source)?;
         let view = nxrt_ir::GraphView::new(&self.source, &cache);
         let ports = OrtGraphView::new(&view);
@@ -2176,7 +2221,7 @@ impl HostRegionOffers {
                     Err(error) => return Err(error),
                 };
                 if admit_resources(&candidate)? {
-                    self.consider_cover(&planner, &mut best, candidate)?;
+                    self.consider_cover(planner, &mut best, candidate)?;
                 }
                 // An unpriced or lower-bound winner can never be displaced.
                 Ok(best

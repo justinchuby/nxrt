@@ -15,6 +15,7 @@ use crate::executor::{
     BuildEnvironment, ChildBuildRequest, ChildCompiler, Executor, FallbackRequest,
     SelectedBuildOptions, host_strings, prepare_execution, validate_cpu_fallback,
 };
+use crate::hetero::ProviderPlacement;
 use crate::session_plan::SessionPlan;
 use crate::{Result, SessionError};
 
@@ -234,6 +235,14 @@ fn resolve_cpu_fallback(
     }
 }
 
+pub(super) fn explicit_mixed_cpu_owner(
+    providers: &[ProviderPlacement],
+) -> Option<&ProviderPlacement> {
+    providers
+        .iter()
+        .find(|slot| slot.provider.device_type() == DeviceType::Cpu)
+}
+
 #[cfg(test)]
 fn heterogeneous_api_error_for_test() -> SessionError {
     SessionError::Internal(
@@ -388,7 +397,7 @@ fn build_ordered_with_policy(
     explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
     try_host_root: bool,
 ) -> Result<SessionPlan> {
-    use crate::hetero::{PlacementDecision, ProviderPlacement};
+    use crate::hetero::PlacementDecision;
 
     // Export constrains every extracted partition, including automatic
     // heterogeneous placement. Any explicit strict upgrade already ran.
@@ -501,12 +510,11 @@ fn build_ordered_with_policy(
                 },
             );
         }
-        let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
-        crate::hetero::validate_execution_subset(effective_graph)?;
-        let cpu = match slots
-            .iter()
-            .find(|s| s.provider.device_type() == DeviceType::Cpu)
-        {
+        if !plan.is_compiled_host_cover() {
+            let effective_graph = plan.legalized_graph.as_deref().unwrap_or(&graph);
+            crate::hetero::validate_execution_subset(effective_graph)?;
+        }
+        let cpu = match explicit_mixed_cpu_owner(&slots) {
             Some(slot) => Arc::clone(&slot.provider),
             None => resolve_cpu_fallback(selected.fallback_ep.as_ref())?,
         };
