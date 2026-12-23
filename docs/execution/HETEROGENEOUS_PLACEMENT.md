@@ -70,7 +70,11 @@ preserve priority. `HostRegionOffers::search` can enumerate alternatives from
 the same snapshot, using provider order at each uncovered source node. It
 bounds the additional trials, skips unschedulable covers, and checks memory
 and residency with the caller's admission callback before comparing costs.
-This explicit search does not change ordinary session placement.
+Both methods return a `SelectedHostCover` that keeps the exact source, weights,
+and provider instances alive. `into_session()` compiles only its chosen offers
+and reuses those executables across calls to `run`; it does not rerun placement
+or require that the discovery snapshot stay alive. This explicit search does
+not change ordinary session placement.
 
 The highest-priority provider that supports a node owns it. Unsupported-by-all
 errors report the node/domain/opset, provider order, and each provider's decline
