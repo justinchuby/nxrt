@@ -77,6 +77,12 @@ pub enum EncoderPosEncoding {
         cos_sin_scale: f32,
         yarn: Option<(usize, f32, f32, f32)>,
     },
+    /// Full-head rotation from original `[positions, head_width]` rows with sine followed by cosine.
+    RotaryTable {
+        table: String,
+        layout: RotaryLayout,
+        rotate_value: bool,
+    },
     SymmetricAlibi {
         max_bias: f32,
     },
@@ -171,11 +177,8 @@ pub enum EncoderHead {
     MaskedLanguageModel(Box<MaskedLanguageHead>),
     /// Emit one vector of raw scores from the first token of the sequence.
     SequenceClassification(Box<SequenceClassificationHead>),
-    /// Apply one classifier to every token without pooling.
-    TokenClassification {
-        output: LinearWeights,
-        labels: usize,
-    },
+    /// Apply a task-selected projection, optionally after a normalized transform.
+    Classification(Box<ClassificationHead>),
     /// Emit one raw score per token as `[1, sequence]`.
     TokenScores(Box<TokenScoreHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
@@ -188,18 +191,37 @@ pub enum EncoderHead {
 
 #[derive(Clone, Debug)]
 pub struct MaskedLanguageHead {
-    pub transform: LinearWeights,
-    pub activation: Activation,
-    pub norm: NormSpec,
+    pub transform: PredictionTransform,
     pub decoder: LinearWeights,
     pub vocab_size: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct PredictionTransform {
+    pub dense: LinearWeights,
+    pub activation: Activation,
+    pub norm: NormSpec,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ClassificationTask {
+    SequenceCls,
+    SequenceMean,
+    Token,
+    Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClassificationHead {
+    pub task: ClassificationTask,
+    pub transform: Option<PredictionTransform>,
+    pub output: LinearWeights,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum ClassifierActivation {
-    Relu,
     Tanh,
-    GeluErf,
+    Elementwise(Activation),
 }
 
 #[derive(Clone, Debug)]
@@ -284,9 +306,15 @@ pub struct BuiltEncoderModel {
     pub output_dim: usize,
     pub max_sequence_length: usize,
     pub pooling: EncoderPooling,
+    /// Name of the first graph output; span models also publish `end_logits`.
     pub output_name: String,
     pub is_diffusion: bool,
     pub output_vocab: Option<usize>,
+}
+
+enum HeadValues {
+    Single(Value),
+    Span { start: Value, end: Value },
 }
 
 /// Optional explicit request ports for token-based encoders.
@@ -389,6 +417,17 @@ impl NonCausalEncoder {
         let weight = self.param(&w.weight)?;
         let bias = w.bias.as_deref().map(|b| self.param(b)).transpose()?;
         Linear::new(weight, bias, DataType::Float32)
+    }
+
+    fn prediction_transform(
+        &self,
+        op: &mut OpBuilder<'_>,
+        transform: &PredictionTransform,
+        x: Value,
+    ) -> Result<Value> {
+        let x = self.make_linear(&transform.dense)?.forward(op, x)?;
+        let x = transform.activation.forward(op, x)?;
+        self.apply_norm(op, &transform.norm, x)
     }
 
     fn apply_norm(&self, op: &mut OpBuilder<'_>, spec: &NormSpec, x: Value) -> Result<Value> {
@@ -602,7 +641,8 @@ impl NonCausalEncoder {
             .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
             .transpose()?;
         let padding_mask = attention_mask
-            .map(|mask| encoder_key_mask(&mut graph.ops(), &mask))
+            .as_ref()
+            .map(|mask| encoder_key_mask(&mut graph.ops(), mask))
             .transpose()?;
 
         // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
@@ -915,6 +955,42 @@ impl NonCausalEncoder {
                             q = rotary.rotate(ascope, &q, &cos, &sin, layer.heads)?;
                             k = rotary.rotate(ascope, &k, &cos, &sin, layer.kv_heads)?;
                         }
+                        EncoderPosEncoding::RotaryTable { table, layout, rotate_value } => {
+                            let width = i64::try_from(layer.head_width).ok()
+                                .filter(|&n| n > 0 && n % 2 == 0)
+                                .ok_or_else(|| bad(format!("rotary table {table:?} requires a positive even head width that fits ONNX Int64")))?;
+                            let (cos, sin) = ascope.memo_pair(
+                                &positions_2d,
+                                format!("encoder_rotary_table/{width}/{table}").into_bytes(),
+                                |s| {
+                                    let param = self.param(table)?;
+                                    if !matches!(param.binding().logical_shape.as_slice(),
+                                        [rows, cols] if *rows >= self.def.context && *cols == layer.head_width)
+                                    {
+                                        return Err(bad(format!(
+                                            "rotary table {table:?} has shape {:?}; restore at least {} position rows of width {width}",
+                                            param.binding().logical_shape,
+                                            self.def.context
+                                        )));
+                                    }
+                                    let table = read_parameter(s, &param, DataType::Float32)?;
+                                    let selected = s.onnx("Gather", &[(&table).into(), (&positions_2d).into()], &[])?;
+                                    let mut half = |start, end| s.onnx(
+                                        "Slice",
+                                        &[(&selected).into(), Input::Ints(&[start]), Input::Ints(&[end]), Input::Ints(&[-1])],
+                                        &[],
+                                    );
+                                    let sin = half(0, width / 2)?;
+                                    let cos = half(width / 2, width)?;
+                                    Ok((cos, sin))
+                                },
+                            )?;
+                            q = Rotary::apply_phases(ascope, &q, &cos, &sin, layer.heads, width, *layout)?;
+                            k = Rotary::apply_phases(ascope, &k, &cos, &sin, layer.kv_heads, width, *layout)?;
+                            if *rotate_value {
+                                v = Rotary::apply_phases(ascope, &v, &cos, &sin, layer.kv_heads, width, *layout)?;
+                            }
+                        }
                         EncoderPosEncoding::SymmetricAlibi { max_bias } => {
                             attn_bias = Some(build_symmetric_alibi_bias(
                                 ascope,
@@ -1148,16 +1224,14 @@ impl NonCausalEncoder {
                         for proj in projections {
                             x = self.make_linear(proj)?.forward(scope, x)?;
                         }
-                        Ok((x, "hidden_states".to_string(), *output_dim, false, None))
+                        Ok((HeadValues::Single(x), "hidden_states", *output_dim, false, None))
                     }
                     EncoderHead::MaskedLanguageModel(head) => {
-                        let transformed = self.make_linear(&head.transform)?.forward(scope, x)?;
-                        let activated = head.activation.forward(scope, transformed)?;
-                        let normed = self.apply_norm(scope, &head.norm, activated)?;
+                        let normed = self.prediction_transform(scope, &head.transform, x)?;
                         let logits = self.make_linear(&head.decoder)?.forward(scope, normed)?;
                         Ok((
-                            logits,
-                            "logits".into(),
+                            HeadValues::Single(logits),
+                            "logits",
                             head.vocab_size,
                             false,
                             Some(head.vocab_size),
@@ -1172,22 +1246,49 @@ impl NonCausalEncoder {
                         let transformed =
                             self.make_linear(&head.transform)?.forward(scope, first)?;
                         let activated = match head.activation {
-                            ClassifierActivation::Relu => {
-                                Activation::Relu.forward(scope, transformed)?
-                            }
+                            ClassifierActivation::Elementwise(activation) => activation.forward(scope, transformed)?,
                             ClassifierActivation::Tanh => {
                                 scope.onnx("Tanh", &[(&transformed).into()], &[])?
                             }
-                            ClassifierActivation::GeluErf => {
-                                Activation::GeluErf.forward(scope, transformed)?
-                            }
                         };
                         let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
-                        Ok((logits, "logits".into(), head.labels, false, None))
+                        Ok((HeadValues::Single(logits), "logits", head.labels, false, None))
                     }
-                    EncoderHead::TokenClassification { output, labels } => {
-                        let logits = self.make_linear(output)?.forward(scope, x)?;
-                        Ok((logits, "logits".into(), *labels, false, None))
+                    EncoderHead::Classification(head) => {
+                        let x = match head.task {
+                            ClassificationTask::SequenceCls => scope.onnx(
+                                "Gather",
+                                &[(&x).into(), Input::I64(0)],
+                                &[("axis", Attribute::Int(1))],
+                            )?,
+                            ClassificationTask::SequenceMean => mean_pool(scope, x, attention_mask.as_ref())?,
+                            ClassificationTask::Token | ClassificationTask::Span => x,
+                        };
+                        let x = if let Some(transform) = &head.transform {
+                            self.prediction_transform(scope, transform, x)?
+                        } else {
+                            x
+                        };
+                        let projection = self.make_linear(&head.output)?;
+                        let width = projection.output_width();
+                        let logits = projection.forward(scope, x)?;
+                        if matches!(head.task, ClassificationTask::Span) {
+                            if width != 2 {
+                                return Err(bad(format!(
+                                    "span output {:?} must have exactly two rows (start/end), got {width}; restore the original question-answering head",
+                                    head.output.weight,
+                                )));
+                            }
+                            let mut column = |index| scope.onnx(
+                                "Gather",
+                                &[(&logits).into(), Input::I64(index)],
+                                &[("axis", Attribute::Int(-1))],
+                            );
+                            Ok((HeadValues::Span { start: column(0)?, end: column(1)? },
+                                "start_logits", 1, false, None))
+                        } else {
+                            Ok((HeadValues::Single(logits), "logits", width, false, None))
+                        }
                     }
                     EncoderHead::TokenScores(head) => {
                         let transform = self.make_linear(&head.transform)?;
@@ -1203,7 +1304,7 @@ impl NonCausalEncoder {
                         let x = head.activation.forward(scope, x)?;
                         let logits = output.forward(scope, x)?;
                         let scores = scope.onnx("Squeeze", &[(&logits).into(), Input::Ints(&[-1])], &[])?;
-                        Ok((scores, "logits".into(), 1, false, None))
+                        Ok((HeadValues::Single(scores), "logits", 1, false, None))
                     }
                     EncoderHead::MaskedDiffusionLm {
                         output,
@@ -1211,8 +1312,8 @@ impl NonCausalEncoder {
                     } => {
                         let logits = self.make_linear(output)?.forward(scope, x)?;
                         Ok((
-                            logits,
-                            "logits".to_string(),
+                            HeadValues::Single(logits),
+                            "logits",
                             *output_vocab,
                             true,
                             Some(*output_vocab),
@@ -1221,7 +1322,13 @@ impl NonCausalEncoder {
                 }
             })?;
 
-        graph.output(&output_name, &final_out)?;
+        match final_out {
+            HeadValues::Single(value) => graph.output(output_name, &value)?,
+            HeadValues::Span { start, end } => {
+                graph.output(output_name, &start)?;
+                graph.output("end_logits", &end)?;
+            }
+        }
         let built_graph = graph.finish()?;
         let source_bindings: Vec<TensorBinding> = self.def.tensors.values().cloned().collect();
         Ok(BuiltEncoderModel {
@@ -1231,7 +1338,7 @@ impl NonCausalEncoder {
             output_dim,
             max_sequence_length: max_seq,
             pooling: self.def.pooling,
-            output_name,
+            output_name: output_name.into(),
             is_diffusion,
             output_vocab,
         })
@@ -1601,6 +1708,27 @@ impl NonCausalEncoder {
 fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
     let keep = op.cast(mask, DataType::Bool)?;
     op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
+}
+
+fn mean_pool(op: &mut OpBuilder<'_>, rows: Value, mask: Option<&Value>) -> Result<Value> {
+    let Some(mask) = mask else {
+        return op.onnx(
+            "ReduceMean",
+            &[(&rows).into(), Input::Ints(&[1])],
+            &[("keepdims", Attribute::Int(0))],
+        );
+    };
+    let count = op.onnx("ReduceSum", &[mask.into(), Input::Ints(&[1])], &[])?;
+    let count = op.cast(&count, DataType::Float32)?;
+    let weights = op.cast(mask, DataType::Float32)?;
+    let weights = op.onnx("Unsqueeze", &[(&weights).into(), Input::Ints(&[-1])], &[])?;
+    let weighted = op.mul(&rows, &weights)?;
+    let summed = op.onnx(
+        "ReduceSum",
+        &[(&weighted).into(), Input::Ints(&[1])],
+        &[("keepdims", Attribute::Int(0))],
+    )?;
+    op.div(&summed, &count)
 }
 
 /// Compute symmetric bidirectional ALiBi bias `[1, heads, seq, seq]` = `-slope_h * |i - j|`.

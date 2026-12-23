@@ -4,7 +4,7 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::{
-        dense::{NormalizationKind, QkvWeights},
+        dense::{NormalizationKind, QkvWeights, RotaryLayout},
         encoder::{
             EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayerDefinition,
             EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderQkNorm, NormSpec,
@@ -51,6 +51,18 @@ pub(super) struct SharedRelativeBias {
     pub max_distance: usize,
 }
 
+#[derive(Default)]
+pub(super) enum PositionEncoding {
+    #[default]
+    Learned,
+    LearnedWithRelativeBias(SharedRelativeBias),
+    RotaryTable {
+        table: &'static str,
+        layout: RotaryLayout,
+        rotate_value: bool,
+    },
+}
+
 #[derive(Clone, Copy, Default)]
 pub(super) enum AbsoluteNormalization {
     #[default]
@@ -74,7 +86,7 @@ pub(super) struct AbsoluteEncoder {
     pub positions: usize,
     pub context: usize,
     pub token_types: Option<usize>,
-    pub relative_bias: Option<SharedRelativeBias>,
+    pub position_encoding: PositionEncoding,
     pub normalization: AbsoluteNormalization,
     pub epsilon: f32,
     pub activation: Activation,
@@ -120,10 +132,14 @@ impl AbsoluteEncoder {
                 )
             })
             .transpose()?;
-        let position = roles.take(
-            &key("embeddings.position_embeddings.weight"),
-            &[self.positions, embedding_width],
-        )?;
+        let position = if matches!(self.position_encoding, PositionEncoding::RotaryTable { .. }) {
+            None
+        } else {
+            Some(roles.take(
+                &key("embeddings.position_embeddings.weight"),
+                &[self.positions, embedding_width],
+            )?)
+        };
         let position_ids = key("embeddings.position_ids");
         if let Some(tensor) = roles.source.remove(position_ids.as_str()) {
             ensure!(
@@ -142,13 +158,22 @@ impl AbsoluteEncoder {
                 "legacy position buffer {position_ids:?} is not the canonical sequence; restore the original positions"
             );
         }
-        let positional = match &self.relative_bias {
-            Some(bias) => EncoderPosEncoding::T5RelativeBias {
+        let positional = match &self.position_encoding {
+            PositionEncoding::Learned => EncoderPosEncoding::None,
+            PositionEncoding::LearnedWithRelativeBias(bias) => EncoderPosEncoding::T5RelativeBias {
                 table: roles.take(&key(bias.table), &[bias.buckets, heads])?,
                 num_buckets: bias.buckets,
                 max_distance: bias.max_distance,
             },
-            None => EncoderPosEncoding::None,
+            PositionEncoding::RotaryTable {
+                table,
+                layout,
+                rotate_value,
+            } => EncoderPosEncoding::RotaryTable {
+                table: roles.take(&key(table), &[self.positions, head_width])?,
+                layout: *layout,
+                rotate_value: *rotate_value,
+            },
         };
         let norm = |roles: &mut Roles<'_>, path: &str, width| -> Result<NormSpec> {
             Ok(NormSpec {
@@ -260,7 +285,7 @@ impl AbsoluteEncoder {
             embedding_scale: 1.,
             token_embd_proj,
             token_types,
-            position_embedding: Some(position),
+            position_embedding: position,
             embedding_norm,
             norm_placement: if pre_norm {
                 EncoderNormPlacement::PreNorm

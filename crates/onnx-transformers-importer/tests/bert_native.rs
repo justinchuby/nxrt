@@ -23,10 +23,14 @@ mod modernbert;
 mod mpnet;
 #[path = "support/poolformer_native.rs"]
 mod poolformer;
+#[path = "support/qa_native.rs"]
+mod qa;
 #[path = "support/rembert_native.rs"]
 mod rembert;
 #[path = "support/resnet_native.rs"]
 mod resnet;
+#[path = "support/roformer_native.rs"]
+mod roformer;
 #[path = "support/sequence_classification_native.rs"]
 mod sequence_classification;
 #[path = "support/t5_native.rs"]
@@ -379,12 +383,36 @@ fn reference_blocks_with_bias(
 
 fn reference_blocks_with_layout(
     weights: &Weights,
-    mut state: Vec<Vec<f32>>,
+    state: Vec<Vec<f32>>,
     keep: &[i64],
     epsilon: f32,
     layer_order: impl IntoIterator<Item = usize>,
     (activation, bias): (impl Fn(f32) -> f32, impl Fn(usize, usize, usize) -> f32),
     pre_norm: bool,
+) -> Vec<Vec<f32>> {
+    reference_blocks_with_qkv(
+        weights,
+        state,
+        keep,
+        epsilon,
+        layer_order,
+        (activation, bias, |_, _, _| {}),
+        (pre_norm, HEADS),
+    )
+}
+
+fn reference_blocks_with_qkv(
+    weights: &Weights,
+    mut state: Vec<Vec<f32>>,
+    keep: &[i64],
+    epsilon: f32,
+    layer_order: impl IntoIterator<Item = usize>,
+    (activation, bias, mut position): (
+        impl Fn(f32) -> f32,
+        impl Fn(usize, usize, usize) -> f32,
+        impl FnMut(&str, usize, &mut [f32]),
+    ),
+    (pre_norm, heads): (bool, usize),
 ) -> Vec<Vec<f32>> {
     for layer in layer_order {
         let role = |name| format!("encoder.layer.{layer}.{name}");
@@ -398,10 +426,15 @@ fn reference_blocks_with_layout(
         } else {
             &state
         };
-        let projection = |name| {
+        let mut projection = |name| {
             attention_input
                 .iter()
-                .map(|x| linear(weights, &role(name), x))
+                .enumerate()
+                .map(|(i, x)| {
+                    let mut y = linear(weights, &role(name), x);
+                    position(name, i, &mut y);
+                    y
+                })
                 .collect::<Vec<_>>()
         };
         let q = projection("attention.self.query");
@@ -412,8 +445,8 @@ fn reference_blocks_with_layout(
             .enumerate()
             .map(|(token, query)| {
                 let mut attended = [0.; HIDDEN];
-                let width = HIDDEN / HEADS;
-                for head in 0..HEADS {
+                let width = HIDDEN / heads;
+                for head in 0..heads {
                     let start = head * width;
                     let end = start + width;
                     let valid = k.iter().enumerate().filter(|(index, _)| keep[*index] != 0);
@@ -912,7 +945,7 @@ fn bert_rejects_the_wrong_task_and_unsupported_source_contracts() {
     for (field, value) in [
         ("is_decoder", json!(true)),
         ("position_embedding_type", json!("relative_key")),
-        ("architectures", json!(["BertForQuestionAnswering"])),
+        ("architectures", json!(["BertForMultipleChoice"])),
         ("auto_map", json!({"AutoModel": "other.Model"})),
     ] {
         let mut config = config(false);

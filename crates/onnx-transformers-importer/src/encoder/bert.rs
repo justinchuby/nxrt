@@ -5,8 +5,8 @@ use super::{
         qualified,
     },
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
-    masked_lm::{MaskedLmGeometry, MaskedLmRoles},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
+    masked_lm::{BERT_HEAD, MaskedLmGeometry, MaskedLmRoles},
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
@@ -78,12 +78,6 @@ struct Config {
     _tokenizer_type: Option<IgnoredAny>,
 }
 
-const BERT_HEAD: MaskedLmRoles = MaskedLmRoles {
-    transform: "cls.predictions.transform.dense",
-    norm: "cls.predictions.transform.LayerNorm",
-    decoder_weight: "cls.predictions.decoder.weight",
-    decoder_biases: &["cls.predictions.bias", "cls.predictions.decoder.bias"],
-};
 const REMBERT_HEAD: MaskedLmRoles = MaskedLmRoles {
     transform: "cls.predictions.dense",
     norm: "cls.predictions.LayerNorm",
@@ -177,16 +171,12 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
     })?;
     let head = checkpoint_head(config.architectures.as_deref(), profile.class_prefix)?;
     task.validate_checkpoint(head, name)?;
-    let labels = head
-        .uses_label_mapping()
-        .then(|| {
-            label_count(
-                config.num_labels,
-                config.id2label.as_ref(),
-                config.label2id.as_ref(),
-            )
-        })
-        .transpose()?;
+    let labels = task_labels(
+        head,
+        config.num_labels,
+        config.id2label.as_ref(),
+        config.label2id.as_ref(),
+    )?;
     ensure!(
         !config.is_decoder.unwrap_or(false) && !config.add_cross_attention.unwrap_or(false),
         "{name} feature extraction requires bidirectional self-attention without decoder or cross-attention settings"
@@ -287,7 +277,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
         positions: config.max_position_embeddings,
         context: config.max_position_embeddings,
         token_types: Some(config.type_vocab_size),
-        relative_bias: None,
+        position_encoding: Default::default(),
         normalization: profile.normalization,
         epsilon: config.layer_norm_eps,
         activation,
@@ -305,6 +295,16 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
                         .bind(roles, source, geometry, embedding, tied, activation);
                 }
                 let pooler = qualified(prefix, CLASSIFIER.transform);
+                if matches!(
+                    head,
+                    CheckpointHead::Base | CheckpointHead::QuestionAnswering
+                ) {
+                    omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
+                    omit(roles, &format!("{pooler}.bias"), &[hidden])?;
+                }
+                if head == CheckpointHead::QuestionAnswering {
+                    return span_prediction(roles, hidden, task);
+                }
                 if let Some(labels) = labels {
                     if head == CheckpointHead::TokenClassification {
                         return token_classifier(roles, hidden, labels, task);
@@ -315,9 +315,6 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
                     CLASSIFIER.omit(roles, &pooler, hidden, labels)?;
                 } else if head == CheckpointHead::MaskedLanguage {
                     profile.mask_head.omit(roles, geometry)?;
-                } else {
-                    omit(roles, &format!("{pooler}.weight"), &[hidden, hidden])?;
-                    omit(roles, &format!("{pooler}.bias"), &[hidden])?;
                 }
                 Ok(hidden_states_head(hidden))
             })?;

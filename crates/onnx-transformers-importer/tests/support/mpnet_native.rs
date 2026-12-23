@@ -1,11 +1,13 @@
 use super::{
     Admission, EPSILON, HEADS, HIDDEN, INTERMEDIATE, LAYERS, SourceTensor, VOCAB, Weights, add,
-    gelu_exact, linear, norm, reference_blocks_with_bias, weights,
-    write_mapped_checkpoint_with_positions,
+    gelu_exact, linear, norm,
+    qa::{TENSORS, check_span},
+    reference_blocks_with_bias, weights, write_mapped_checkpoint_with_positions,
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
+    import_question_answering_checkpoint,
 };
 use serde_json::json;
 use std::sync::Arc;
@@ -222,6 +224,32 @@ fn mpnet_distinguishes_padding_aware_embedding_positions_from_physical_relative_
             "lm_head.decoder.bias",
         ] {
             assert!(imported.weights.named_initializer(unused).is_none());
+        }
+        if !bare {
+            let qa = tempfile::tempdir().unwrap();
+            let mut cfg = cfg.clone();
+            cfg["architectures"] = json!(["MPNetForQuestionAnswering"]);
+            write_mapped_checkpoint_with_positions(
+                qa.path(),
+                &w,
+                &cfg,
+                |name| {
+                    if name.starts_with("lm_head.") {
+                        None
+                    } else {
+                        source_name(name, false)
+                    }
+                },
+                TENSORS,
+                None,
+            );
+            let qa = import_question_answering_checkpoint(
+                qa.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"));
+            check_span(&qa, &ids, &keep, None, &hidden);
         }
         let ids = Tensor::from_i64(&[1, SEQ], &ids).unwrap();
         let keep = Tensor::from_i64(&[1, SEQ], &keep).unwrap();
