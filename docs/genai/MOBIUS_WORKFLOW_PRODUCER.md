@@ -249,21 +249,34 @@ executing any chunk. The last slot remains usable. Ordinary Engine
 conversations keep this behavior; preparing a new decoder and replaying
 history is not live migration.
 
-To opt in before decoding, open `PreparedModel::open_fixed_capacity_host_decoder`
-with the initial and larger capacities on an admitted, token-only Native CPU
-GGUF source. Both capacities must fit within the prepared context ceiling:
-prepare for at least 16 to request 8→16. A destination beyond this ceiling
-is refused before reserving decoder resources. The returned
-`FixedCapacityHostDecoder` is an exclusive owner,
-separate from the reusable Engine decoder and all of its conversations. It
-binds both all-visible logical-prefix executors to the same admitted weights,
-Host memory authority, arithmetic profile and declared scalar K/V storage.
-Key and value may have different element widths. After at least one
-token is committed, call `grow()` once to activate the already prepared larger
-capacity without replay. Both executors and the temporary copied state must
-fit on that authority; failure leaves the current executor intact, and
-unused transitions can be retried. Other physical owners retain their
-original checkpoints. The replacement will reject old-owner checkpoints.
+An admitted, token-only Native CPU GGUF source can open a standalone
+`FixedCapacityHostDecoder`. The caller chooses each capacity within the
+prepared context ceiling. Only the initial executor is built at open.
+For example, prepare for at least 16 slots to allow the following sequence.
+
+```rust
+let mut decoder = prepared.open_fixed_capacity_host_decoder(NonZeroUsize::new(4).unwrap())?;
+drop(prepared);
+decoder.prepare_growth(NonZeroUsize::new(8).unwrap())?;
+decoder.decode(&[0, 1, 3])?;
+decoder.grow()?;  // 8 slots, 3 committed
+decoder.prepare_growth(NonZeroUsize::new(16).unwrap())?;
+decoder.decode(&[2, 4])?;
+decoder.grow()?;  // 16 slots, 5 committed
+```
+
+`prepare_growth` synchronously builds one larger destination. It retains the
+original admitted mappings, Host memory authority, arithmetic policy and
+declared K/V storage across transitions. Key and value may have different
+element widths. Inspect `pending_capacity()` or call `discard_growth()` to
+release an unused destination before choosing another. The active executor,
+destination and temporary copied state must fit on the same authority.
+
+`grow()` takes the latest nonempty committed prefix, including tokens decoded
+after preparation. If staging fails, the active executor can keep decoding
+within its capacity and the pending destination can be retried. Success
+retires the old executor and consumes the target. Its replacement rejects
+checkpoints from the old owner. Other owners keep their own checkpoints.
 
 A live migration needs an explicit capacity family with a shared semantic
 identity and a transfer contract for every carried state port. Prefix ports
@@ -278,8 +291,8 @@ Snapshots and captured bindings must remain associated with the capacity
 family member that created them. Qualification requires bitwise continuation
 against a fresh larger run and fault injection before publication.
 
-The same fixed-attention builder supplies ordinary fixed sessions and the
-two growth graphs. The importer selects a supported producer. A producer
+The same fixed-attention builder supplies ordinary fixed sessions and each
+requested capacity. The importer selects a supported producer. A producer
 without proven layer cuts returns an empty residual list. This still allows
 whole-graph execution. Growth has additional requirements.
 
@@ -302,8 +315,10 @@ shared causal mask and contiguous positions for linear TensorScatter and
 position-indexed ScatterElements. Only the attention reads are sliced.
 Present tensors retain their full capacity. The transfer planner verifies
 one key and one value per layer, whether a group represents one layer or
-many. The dense test grows 4→8 with FP32 and FP16. A hybrid fixture grows
-8→16 with recurrent carries. These sizes are test inputs.
+many. Dense FP32 and FP16 fixtures grow 4→8→16. The hybrid fixture repeats
+this with mixed-width K/V and recurrent carries, injects failure on the
+second transition, decodes another token, retries and compares all state
+bytes with a fresh 16-slot run. These sizes are test inputs.
 
 Equal-capacity Host handoff exchanges exclusive buffers directly. Both
 decoders must agree on reset values, shapes and types. For example, an
@@ -313,8 +328,8 @@ optimizations restricted to eligible zero-initialized buffers.
 
 The producer qualifies all-visible pairs from one admitted weight source.
 In particular, it rejects Qwen4 2051→2052 because the smaller graph never
-produced the sparse indexer's pooled history or raw tail. The only issuer is
-the exclusive owner constructor; callers cannot attach a transfer plan to
+produced the sparse indexer's pooled history or raw tail. Only the exclusive owner
+can prepare a transition. Callers cannot attach a transfer plan to
 arbitrary graphs or import a checkpoint from another owner. Adapters,
 conditioned inputs, semantic node state and proposers are outside this
 contract.
