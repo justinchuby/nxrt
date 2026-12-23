@@ -98,6 +98,7 @@ impl std::ops::Deref for HostDims {
 }
 
 #[repr(C)]
+#[derive(Clone)]
 pub(super) struct HostTensorTypeAndShapeInfo {
     pub(super) dtype: ort::ONNXTensorElementDataType,
     pub(super) dims: Option<HostDims>,
