@@ -169,6 +169,9 @@ requirements. When multiple providers compete for a partially pinned graph,
 independent closed offers must preserve every hardware-eligible assignment
 before the planner compares larger covers. An incomplete cover or missing
 independent offer leaves the existing planner in charge.
+The search requests missing lowered work only for complete, schedulable
+covers it reaches. An unpriced priority cover does not trigger work queries
+for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
 supplies a cost model and requests `optimization=none`. The complete cover
 must have a calibrated estimate, not just a lower bound; otherwise the
