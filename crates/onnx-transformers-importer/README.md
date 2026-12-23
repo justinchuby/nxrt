@@ -294,7 +294,7 @@ do not retain classification or pooler parameters for feature extraction.
 `ModernBertModel`, `ModernBertForMaskedLM`, `MPNetModel`, and `MPNetForMaskedLM` checkpoints,
 without their pooler or language model head. Their opset-29 graphs take
 batch-one Int64 `input_ids` and `attention_mask` (nonzero marks a visible key).
-ALBERT, BERT, MegatronBERT, RemBERT, ELECTRA, Data2VecText, and RoBERTa-family
+ALBERT, BERT, MegatronBERT, RemBERT, ELECTRA, RoFormer, Data2VecText, and RoBERTa-family
 graphs additionally take `token_type_ids`;
 DistilBERT, ModernBERT, and MPNet have no segment input. RoBERTa, XLM-R,
 CamemBERT, MPNet, and Data2VecText count non-padding tokens from `pad_token_id + 1` independently
@@ -312,6 +312,12 @@ and sequence and token classification. MegatronBERT has no embedding
 normalization: it normalizes before both residual branches and after the
 last layer. Data2VecText uses the RoBERTa-style post-residual layout and
 the original `data2vec_text.` parameter namespace.
+
+RoFormer supports bidirectional feature extraction, masked-language logits,
+and sequence and token classification. It uses the original
+`encoder.embed_positions.weight` sine/cosine table with adjacent-pair rotary
+attention. The checkpoint's `rotary_value` setting controls value rotation;
+the attention mask controls key visibility without renumbering positions.
 
 ALBERT sums and normalizes its original narrow word, position and segment
 embeddings before the learned hidden-width projection. Its encoder reuses

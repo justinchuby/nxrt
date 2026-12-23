@@ -4,6 +4,7 @@ use crate::config::{
 };
 use crate::encoder::{
     EncoderTask, PreparedEncoder, albert, bert, distilbert, electra, modernbert, mpnet, roberta,
+    roformer,
 };
 use crate::{
     bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
@@ -530,6 +531,12 @@ static ENCODERS: &[EncoderProfile] = &[
     EncoderProfile {
         model_type: "electra",
         prepare: electra::prepare,
+        attention_mask: true,
+        token_type_ids: true,
+    },
+    EncoderProfile {
+        model_type: "roformer",
+        prepare: roformer::prepare,
         attention_mask: true,
         token_type_ids: true,
     },

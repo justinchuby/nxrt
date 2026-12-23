@@ -86,7 +86,7 @@ const GENERATOR: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "classifier.dense",
     output: "classifier.out_proj",
-    activation: ClassifierActivation::GeluErf,
+    activation: ClassifierActivation::Elementwise(Activation::GeluErf),
 };
 
 const DISC_TRANSFORM: &str = "discriminator_predictions.dense";
@@ -184,7 +184,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         positions: c.max_position_embeddings,
         context: c.max_position_embeddings,
         token_types: Some(c.type_vocab_size),
-        relative_bias: None,
+        position_encoding: Default::default(),
         normalization: Default::default(),
         epsilon: c.layer_norm_eps,
         activation,

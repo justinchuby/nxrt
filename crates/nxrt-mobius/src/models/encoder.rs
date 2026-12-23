@@ -77,6 +77,12 @@ pub enum EncoderPosEncoding {
         cos_sin_scale: f32,
         yarn: Option<(usize, f32, f32, f32)>,
     },
+    /// Full-head rotation from original `[positions, head_width]` rows with sine followed by cosine.
+    RotaryTable {
+        table: String,
+        layout: RotaryLayout,
+        rotate_value: bool,
+    },
     SymmetricAlibi {
         max_bias: f32,
     },
@@ -197,9 +203,8 @@ pub struct MaskedLanguageHead {
 
 #[derive(Clone, Copy, Debug)]
 pub enum ClassifierActivation {
-    Relu,
     Tanh,
-    GeluErf,
+    Elementwise(Activation),
 }
 
 #[derive(Clone, Debug)]
@@ -915,6 +920,42 @@ impl NonCausalEncoder {
                             q = rotary.rotate(ascope, &q, &cos, &sin, layer.heads)?;
                             k = rotary.rotate(ascope, &k, &cos, &sin, layer.kv_heads)?;
                         }
+                        EncoderPosEncoding::RotaryTable { table, layout, rotate_value } => {
+                            let width = i64::try_from(layer.head_width).ok()
+                                .filter(|&n| n > 0 && n % 2 == 0)
+                                .ok_or_else(|| bad(format!("rotary table {table:?} requires a positive even head width that fits ONNX Int64")))?;
+                            let (cos, sin) = ascope.memo_pair(
+                                &positions_2d,
+                                format!("encoder_rotary_table/{width}/{table}").into_bytes(),
+                                |s| {
+                                    let param = self.param(table)?;
+                                    if !matches!(param.binding().logical_shape.as_slice(),
+                                        [rows, cols] if *rows >= self.def.context && *cols == layer.head_width)
+                                    {
+                                        return Err(bad(format!(
+                                            "rotary table {table:?} has shape {:?}; restore at least {} position rows of width {width}",
+                                            param.binding().logical_shape,
+                                            self.def.context
+                                        )));
+                                    }
+                                    let table = read_parameter(s, &param, DataType::Float32)?;
+                                    let selected = s.onnx("Gather", &[(&table).into(), (&positions_2d).into()], &[])?;
+                                    let mut half = |start, end| s.onnx(
+                                        "Slice",
+                                        &[(&selected).into(), Input::Ints(&[start]), Input::Ints(&[end]), Input::Ints(&[-1])],
+                                        &[],
+                                    );
+                                    let sin = half(0, width / 2)?;
+                                    let cos = half(width / 2, width)?;
+                                    Ok((cos, sin))
+                                },
+                            )?;
+                            q = Rotary::apply_phases(ascope, &q, &cos, &sin, layer.heads, width, *layout)?;
+                            k = Rotary::apply_phases(ascope, &k, &cos, &sin, layer.kv_heads, width, *layout)?;
+                            if *rotate_value {
+                                v = Rotary::apply_phases(ascope, &v, &cos, &sin, layer.kv_heads, width, *layout)?;
+                            }
+                        }
                         EncoderPosEncoding::SymmetricAlibi { max_bias } => {
                             attn_bias = Some(build_symmetric_alibi_bias(
                                 ascope,
@@ -1172,14 +1213,9 @@ impl NonCausalEncoder {
                         let transformed =
                             self.make_linear(&head.transform)?.forward(scope, first)?;
                         let activated = match head.activation {
-                            ClassifierActivation::Relu => {
-                                Activation::Relu.forward(scope, transformed)?
-                            }
+                            ClassifierActivation::Elementwise(activation) => activation.forward(scope, transformed)?,
                             ClassifierActivation::Tanh => {
                                 scope.onnx("Tanh", &[(&transformed).into()], &[])?
-                            }
-                            ClassifierActivation::GeluErf => {
-                                Activation::GeluErf.forward(scope, transformed)?
                             }
                         };
                         let logits = self.make_linear(&head.output)?.forward(scope, activated)?;

@@ -274,7 +274,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
         let encoder = AbsoluteEncoder {
             embedding_projection: None,
             shared_groups: None,
-            relative_bias: None,
+            position_encoding: Default::default(),
             normalization: profile.normalization,
             namespace,
             weight_prefix: profile.weight_prefix,

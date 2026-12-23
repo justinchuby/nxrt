@@ -2438,13 +2438,25 @@ impl Rotary {
         sin: &Value,
         heads: usize,
     ) -> Result<Value> {
+        Self::apply_phases(op, value, cos, sin, heads, self.width, self.layout)
+    }
+
+    pub(crate) fn apply_phases(
+        op: &mut OpBuilder<'_>,
+        value: &Value,
+        cos: &Value,
+        sin: &Value,
+        heads: usize,
+        width: i64,
+        layout: RotaryLayout,
+    ) -> Result<Value> {
         op.onnx(
             "RotaryEmbedding",
             &[Input::Value(value), Input::Value(cos), Input::Value(sin)],
             &[
                 ("num_heads", Attribute::Int(heads as i64)),
-                ("rotary_embedding_dim", Attribute::Int(self.width)),
-                ("interleaved", Attribute::Int(self.layout.interleaved())),
+                ("rotary_embedding_dim", Attribute::Int(width)),
+                ("interleaved", Attribute::Int(layout.interleaved())),
             ],
         )
     }

@@ -1,7 +1,8 @@
 use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{
-        AbsoluteEncoder, LayerRoles, SharedRelativeBias, hidden_states_head, omit, qualified,
+        AbsoluteEncoder, LayerRoles, PositionEncoding, SharedRelativeBias, hidden_states_head,
+        omit, qualified,
     },
     checkpoint_head,
     masked_lm::MaskedLmRoles,
@@ -137,7 +138,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         positions: c.max_position_embeddings,
         context,
         token_types: None,
-        relative_bias: Some(SharedRelativeBias {
+        position_encoding: PositionEncoding::LearnedWithRelativeBias(SharedRelativeBias {
             table: "encoder.relative_attention_bias.weight",
             buckets: BUCKETS,
             max_distance: MAX_DISTANCE,

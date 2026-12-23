@@ -6,7 +6,7 @@ use super::{
     },
     checkpoint_head,
     classification::{ClassifierRoles, label_count, token_classifier},
-    masked_lm::{MaskedLmGeometry, MaskedLmRoles},
+    masked_lm::{BERT_HEAD, MaskedLmGeometry, MaskedLmRoles},
 };
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
@@ -78,12 +78,6 @@ struct Config {
     _tokenizer_type: Option<IgnoredAny>,
 }
 
-const BERT_HEAD: MaskedLmRoles = MaskedLmRoles {
-    transform: "cls.predictions.transform.dense",
-    norm: "cls.predictions.transform.LayerNorm",
-    decoder_weight: "cls.predictions.decoder.weight",
-    decoder_biases: &["cls.predictions.bias", "cls.predictions.decoder.bias"],
-};
 const REMBERT_HEAD: MaskedLmRoles = MaskedLmRoles {
     transform: "cls.predictions.dense",
     norm: "cls.predictions.LayerNorm",
@@ -287,7 +281,7 @@ fn prepare_profile(bytes: &[u8], task: EncoderTask, profile: Profile) -> Result<
         positions: config.max_position_embeddings,
         context: config.max_position_embeddings,
         token_types: Some(config.type_vocab_size),
-        relative_bias: None,
+        position_encoding: Default::default(),
         normalization: profile.normalization,
         epsilon: config.layer_norm_eps,
         activation,

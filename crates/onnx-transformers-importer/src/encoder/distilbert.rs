@@ -67,7 +67,7 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "pre_classifier",
     output: "classifier",
-    activation: ClassifierActivation::Relu,
+    activation: ClassifierActivation::Elementwise(Activation::Relu),
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {
@@ -133,7 +133,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         let encoder = AbsoluteEncoder {
             embedding_projection: None,
             shared_groups: None,
-            relative_bias: None,
+            position_encoding: Default::default(),
             normalization: Default::default(),
             namespace: "distilbert",
             weight_prefix: "distilbert",

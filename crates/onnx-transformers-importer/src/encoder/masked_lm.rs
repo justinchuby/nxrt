@@ -18,6 +18,13 @@ pub(super) struct MaskedLmRoles {
     pub decoder_biases: &'static [&'static str],
 }
 
+pub(super) const BERT_HEAD: MaskedLmRoles = MaskedLmRoles {
+    transform: "cls.predictions.transform.dense",
+    norm: "cls.predictions.transform.LayerNorm",
+    decoder_weight: "cls.predictions.decoder.weight",
+    decoder_biases: &["cls.predictions.bias", "cls.predictions.decoder.bias"],
+};
+
 #[derive(Clone, Copy)]
 pub(super) struct MaskedLmGeometry {
     pub hidden: usize,

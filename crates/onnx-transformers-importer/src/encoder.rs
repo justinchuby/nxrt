@@ -8,6 +8,7 @@ mod masked_lm;
 pub(crate) mod modernbert;
 pub(crate) mod mpnet;
 pub(crate) mod roberta;
+pub(crate) mod roformer;
 
 use crate::{
     CONFIG, ImportOptions, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,

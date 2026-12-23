@@ -182,7 +182,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         positions: c.max_position_embeddings,
         context: c.max_position_embeddings,
         token_types: Some(c.type_vocab_size),
-        relative_bias: None,
+        position_encoding: Default::default(),
         normalization: Default::default(),
         epsilon,
         activation,
