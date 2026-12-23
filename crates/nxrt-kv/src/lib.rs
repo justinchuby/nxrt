@@ -56,7 +56,9 @@ pub use paged_index::{
     token_major_element_offset,
 };
 pub use prefix_cache::PrefixCache;
-pub use telemetry::{Applicability, KvNotApplicable, KvTelemetry, KvTelemetrySnapshot};
+pub use telemetry::{
+    Applicability, KvNotApplicable, KvPageTraffic, KvTelemetry, KvTelemetrySnapshot,
+};
 pub use tiered::{RuntimeTieringPolicy, StateStorageDisposition};
 pub use tiered_prefix_store::{
     DEFAULT_PREFIX_BLOCK_TOKENS, PrefixBlockHash, TieredPrefixBlock, TieredPrefixConfig,
