@@ -76,13 +76,22 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
     if (status)
         return status;
-    if (count != (mode == 10 ? 4 : 2))
+    if (mode == 17 ? count > 4 : count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
     if (mode == 13)
         CHECK(check_model_path(graph, 1));
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (mode == 17) {
+        for (size_t i = 0; i < count; ++i) {
+            const char *op = NULL;
+            CHECK(api->Node_GetOperatorType(nodes[i], &op));
+            if (!strcmp(op, "Add"))
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
+        }
+        return NULL;
+    }
     if (mode == 6) {
         const char *op = NULL;
         CHECK(api->Node_GetOperatorType(nodes[0], &op));
@@ -101,6 +110,22 @@ static OrtStatus *create_state(OrtNodeComputeInfo *info, OrtNodeComputeContext *
 }
 
 static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContext *context) {
+    if (mode == 17) {
+        const OrtValue *input;
+        const void *a, *b;
+        OrtValue *output;
+        void *sum;
+        const int64_t shape[] = {2};
+        CHECK(api->KernelContext_GetInput(context, 0, &input));
+        CHECK(api->GetTensorData(input, &a));
+        CHECK(api->KernelContext_GetInput(context, 1, &input));
+        CHECK(api->GetTensorData(input, &b));
+        CHECK(api->KernelContext_GetOutput(context, 0, shape, 1, &output));
+        CHECK(api->GetTensorMutableData(output, &sum));
+        for (size_t i = 0; i < 2; ++i)
+            ((float *)sum)[i] = ((const float *)a)[i] + ((const float *)b)[i];
+        return NULL;
+    }
     if (mode == 11) {
         const OrtValue *input;
         const void *token, *past;
@@ -385,7 +410,7 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 10 ? 4 : mode == 6 ? 1 : 2))
+    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17) ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 13)
         CHECK(check_model_path(graphs[0], 0));
@@ -523,9 +548,10 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
     if (staged != (mode == 6))
         return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
-    if (count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
+    if (mode != 17 && count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
         return api->CreateStatus(ORT_FAIL, "fixture reached Host CreateEp");
-    if (count == 1 && devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7) {
+    if (count == 1 && ((mode == 17 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU) ||
+                       (devices[0] == advertised && api->HardwareDevice_DeviceId(devices[0]) == 7))) {
         if (mode) {
             static OrtEp compiled = {
                 .ort_version_supported = ORT_API_VERSION,
@@ -665,7 +691,8 @@ OrtStatus *CreateEpFactories(const char *name, const OrtApiBase *base,
            name && !strcmp(name, "path-aware") ? 13 :
            name && !strcmp(name, "batch-failure") ? 14 :
            name && !strcmp(name, "batch-success") ? 15 :
-           name && !strcmp(name, "missing-release") ? 16 : 0;
+           name && !strcmp(name, "missing-release") ? 16 :
+           name && !strcmp(name, "host-add") ? 17 : 0;
     if (mode == 14 || mode == 15) {
         batch_compiles = batch_releases = live_batch_infos = invalid_batch_release = 0;
         staged_infos[0] = staged_infos[1] = NULL;

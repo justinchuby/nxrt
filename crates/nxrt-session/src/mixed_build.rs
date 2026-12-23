@@ -6,6 +6,28 @@ use crate::hetero::{
 use crate::plugin_provider::MixedDeviceMemory;
 use nxrt_ep_api::EpId;
 
+fn compiled_cpu_fallback(
+    cpu: &Arc<dyn ExecutionProvider>,
+    weights: &Arc<WeightStore>,
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> Result<Option<Arc<dyn ExecutionProvider>>> {
+    if cpu.host_region_compiler().is_some() {
+        return Ok(Some(Arc::clone(cpu)));
+    }
+    let Some(native) = cpu
+        .as_any()
+        .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
+    else {
+        return Ok(None);
+    };
+    Ok(native
+        .fork_with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+            weights.clone(),
+            *limits,
+        )))?
+        .map(|provider| -> Arc<dyn ExecutionProvider> { provider }))
+}
+
 pub(super) fn authorize_cuda_fallback(
     request: FallbackRequest<'_>,
     placement: BuildPlacement,
@@ -226,19 +248,8 @@ fn build_exclusive(
         }
     };
     let cpu = plugin.host_context();
-    let compiler = if cpu.host_region_compiler().is_some() {
-        Arc::clone(cpu)
-    } else {
-        let native = cpu
-            .as_any()
-            .and_then(|provider| provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>())
-            .ok_or_else(|| SessionError::Internal(format!(
-                "provider '{}' lost its native CPU compilation context; keep the exact provider while building the mixed cover", cpu.name(),
-            )))?;
-        native.fork_with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-            weights.clone(),
-            limits,
-        )))?
+    let Some(compiler) = compiled_cpu_fallback(cpu, &weights, &limits)? else {
+        return Err(decline);
     };
     // SAFETY: both governed registrations use the exact image that certified
     // independent Compile batches. No allocation from the whole attempt is reused.
@@ -347,25 +358,47 @@ fn try_build(
         }
         None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
     };
-    let providers = [
+    let limits = &environment.selected.load_limits;
+    let placement_cpu = if discover_host {
+        compiled_cpu_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu))
+    } else {
+        Arc::clone(&cpu)
+    };
+    let mut providers = [
         ProviderPlacement {
             ep: EpId(0),
             provider: Arc::clone(ep),
         },
         ProviderPlacement {
             ep: EpId(1),
-            provider: Arc::clone(&cpu),
+            provider: placement_cpu,
         },
     ];
-    let limits = &environment.selected.load_limits;
     let plan = if discover_host {
-        crate::hetero::plan_automatic_host_split(
-            graph,
-            &providers,
-            weights,
-            limits,
-            environment.selected.model_path.as_deref(),
-        )
+        let discover = |providers: &[ProviderPlacement]| {
+            crate::hetero::plan_automatic_host_split(
+                graph,
+                providers,
+                weights,
+                limits,
+                environment.selected.model_path.as_deref(),
+            )
+        };
+        let result = discover(&providers);
+        if !Arc::ptr_eq(&providers[1].provider, &cpu)
+            && matches!(
+                &result,
+                Err(SessionError::UnsupportedOp { .. }
+                    | SessionError::HeterogeneousExecutionUnsupported { .. })
+            )
+        {
+            // Some eligible legacy splits need CPU leaf behavior (for example
+            // scoped random state). Retry only discovery; never retry Compile.
+            providers[1].provider = Arc::clone(&cpu);
+            discover(&providers)
+        } else {
+            result
+        }
     } else {
         crate::hetero::classify_placement(graph, &providers, limits).map(
             |selection| match selection {
