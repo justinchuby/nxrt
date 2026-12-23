@@ -9361,6 +9361,12 @@ fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
             primary.compiled_host_claims.lock().unwrap().as_slice(),
             &offers[..primary_count],
         );
+        let owner: Arc<dyn ExecutionProvider> = if primary_count == 1 {
+            fallback.clone()
+        } else {
+            primary.clone()
+        };
+        assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
         let routing = session.routing().expect("the automatic cover must execute");
         assert!(routing.program.plan.is_compiled_host_cover());
         if primary_count == 1 {
@@ -9388,45 +9394,51 @@ fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
 }
 
 #[test]
-fn automatic_host_discovery_keeps_a_declining_fork_for_the_legacy_retry() {
-    let graph = build_chain(&["Neg", "Relu"]);
+fn automatic_host_discovery_retries_a_declining_fork_with_the_original_cpu() {
+    let graph = build_chain(&["Neg", "RandomUniformLike"]);
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut fallback = AcceleratorEp::new(vec![]);
+    fallback.device = DeviceId::cpu();
+    fallback.host_compiler_forks = Some(forks.clone());
+    let fallback: Arc<dyn ExecutionProvider> = Arc::new(fallback);
     let mut primary = AcceleratorEp::new(vec!["Neg"]);
     primary.host_model_paths = Some(ModelPathLog::default());
-    let mut declining = AcceleratorEp::new(vec![]);
-    declining.device = DeviceId::cpu();
-    declining.host_model_paths = Some(ModelPathLog::default());
-    let declining: Arc<dyn ExecutionProvider> = Arc::new(declining);
-    let cpu = cpu_slot(1).provider;
-    let mut providers = [
-        ProviderPlacement {
-            ep: EpId(0),
-            provider: Arc::new(primary),
-        },
-        ProviderPlacement {
-            ep: EpId(1),
-            provider: cpu.clone(),
-        },
-    ];
-    let weights = weights();
-    let limits = OnnxLoadLimits::default();
-    let result = plan_automatic_host_split(
-        &graph,
-        &mut providers,
-        &weights,
-        &limits,
+    primary.return_host_artifact = true;
+    primary.automatic_host_fallback = Some(fallback.clone());
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights(),
+        crate::ExecutionProviderOrder::new(Arc::new(primary)),
+        false,
+        true,
+        Some(fallback.clone()),
         None,
-        Some(&|| Ok(Some(declining.clone()))),
-    );
-    assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
-    assert!(Arc::ptr_eq(&providers[1].provider, &declining));
-    providers[1].provider = cpu;
-    let plan = plan_automatic_host_split(&graph, &mut providers, &weights, &limits, None, None)
-        .unwrap()
-        .expect("the original CPU can complete a legacy cover");
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(forks.load(Ordering::Relaxed), 1);
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let routing = session
+        .routing()
+        .expect("the original CPU can complete the Host cover");
     assert!(matches!(
-        plan.partitions[1].execution,
+        routing.program.plan.partitions[0].execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    assert!(matches!(
+        routing.program.plan.partitions[1].execution,
         PartitionExecution::Extracted
     ));
+    assert!(Arc::ptr_eq(&routing.program.providers[&EpId(1)], &fallback));
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].shape, [4]);
+    assert!(
+        outputs[0]
+            .to_vec_f32()
+            .iter()
+            .all(|sample| (0.0..1.0).contains(sample))
+    );
 }
 
 #[test]
