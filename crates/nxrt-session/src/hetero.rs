@@ -2953,19 +2953,17 @@ impl HeterogeneousExecutor {
         Ok(true)
     }
 
-    fn run_device_partition(
+    fn upload_device_inputs(
         &mut self,
         index: usize,
         input_by_value: &HashMap<ValueId, &Tensor>,
         residents: &HashMap<(ValueId, EpId), ResidentValue>,
         device: &mut DeviceRunValues,
-        lane: &mut DeviceCoverLane,
     ) -> Result<()> {
         let part = &self.partitions[index];
         let PartitionRunner::Device(invocation) = &part.runner else {
             unreachable!("selected Device partition runner");
         };
-        let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
         for (slot, (value, name, _)) in part.input_feeds.iter().enumerate() {
             if device.produced.contains_key(value) || device.uploads.contains_key(value) {
                 continue;
@@ -3017,6 +3015,39 @@ impl HeterogeneousExecutor {
                 .insert(*value, invocation.upload_input(slot, bytes, None)?);
             self.last_transfer_count += usize::from(transfer);
         }
+        Ok(())
+    }
+
+    fn allocate_device_outputs(
+        &self,
+        part: &PartitionExecutor,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<Vec<nxrt_ep_api::abi::PluginDeviceAllocation>> {
+        part.output_values
+            .iter()
+            .map(|&value| {
+                let metadata = self.graph.value(value);
+                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
+                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
+                    .expect("validated Device port");
+                stream.allocate(bytes).map_err(Into::into)
+            })
+            .collect()
+    }
+
+    fn run_device_partition(
+        &mut self,
+        index: usize,
+        input_by_value: &HashMap<ValueId, &Tensor>,
+        residents: &HashMap<(ValueId, EpId), ResidentValue>,
+        device: &mut DeviceRunValues,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<()> {
+        self.upload_device_inputs(index, input_by_value, residents, device)?;
+        let part = &self.partitions[index];
+        let PartitionRunner::Device(invocation) = &part.runner else {
+            unreachable!("selected Device partition runner");
+        };
         let inputs = part
             .input_feeds
             .iter()
@@ -3027,17 +3058,7 @@ impl HeterogeneousExecutor {
                     .unwrap_or_else(|| &device.uploads[value])
             })
             .collect::<Vec<_>>();
-        let mut outputs = part
-            .output_values
-            .iter()
-            .map(|&value| {
-                let metadata = self.graph.value(value);
-                let shape = as_static_shape(metadata.shape()).expect("validated static shape");
-                let bytes = nxrt_ir::checked_expected_bytes(metadata.dtype(), &shape)
-                    .expect("validated Device port");
-                stream.allocate(bytes)
-            })
-            .collect::<nxrt_ep_api::Result<Vec<_>>>()?;
+        let mut outputs = self.allocate_device_outputs(part, stream)?;
         // A static boundary does not promise stable scratch requests.
         // Budget each execution until the plugin can certify a reusable layout.
         let completed = invocation
@@ -3049,14 +3070,124 @@ impl HeterogeneousExecutor {
                 None,
             )?
             .run()?;
-        if completed.outputs.len() != part.output_values.len() {
+        self.publish_device_outputs(index, completed.outputs, device)
+    }
+
+    fn device_pair_is_admitted(
+        &self,
+        index: usize,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+        device: &DeviceRunValues,
+        remaining_consumers: &HashMap<ValueId, usize>,
+        graph_outputs: &HashSet<ValueId>,
+    ) -> bool {
+        let Some(second) = self.partitions.get(index + 1) else {
+            return false;
+        };
+        let first = &self.partitions[index];
+        let (PartitionRunner::Device(a), PartitionRunner::Device(b)) =
+            (&first.runner, &second.runner)
+        else {
+            return false;
+        };
+        // The second call must not need early staging, and no Device input
+        // of the first call may have been freed before the second call.
+        // Thus both output allocations fit the same boundary liveness peak
+        // as individually fenced calls.
+        first.input_feeds.iter().all(|(value, _, _)| {
+            if let Some(count) = device.upload_consumers.get(value) {
+                *count > 1
+            } else {
+                graph_outputs.contains(value)
+                    || remaining_consumers
+                        .get(value)
+                        .is_some_and(|&count| count > 1)
+            }
+        }) && second.input_feeds.iter().all(|(value, _, _)| {
+            device.produced.contains_key(value)
+                || device.uploads.contains_key(value)
+                || first.output_values.contains(value)
+                || first.input_feeds.iter().any(|(input, _, _)| input == value)
+        }) && a.supports_ordered_dispatch_on(stream)
+            && b.supports_ordered_dispatch_on(stream)
+    }
+
+    fn run_device_pair(
+        &mut self,
+        first: usize,
+        input_by_value: &HashMap<ValueId, &Tensor>,
+        residents: &HashMap<(ValueId, EpId), ResidentValue>,
+        device: &mut DeviceRunValues,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> Result<()> {
+        use nxrt_ep_api::abi::DeviceDispatchInput;
+
+        self.upload_device_inputs(first, input_by_value, residents, device)?;
+        let parts = &self.partitions[first..first + 2];
+        let mut dispatches = Vec::with_capacity(parts.len());
+        for (index, part) in parts.iter().enumerate() {
+            let PartitionRunner::Device(invocation) = &part.runner else {
+                unreachable!("admitted Device pair");
+            };
+            let inputs = part
+                .input_feeds
+                .iter()
+                .map(|(value, _, _)| {
+                    if index == 1
+                        && let Some(output) = parts[0].output_values.iter().position(|id| id == value)
+                    {
+                        return Ok(DeviceDispatchInput::EarlierOutput { call: 0, output });
+                    }
+                    device
+                        .produced
+                        .get(value)
+                        .or_else(|| device.uploads.get(value))
+                        .map(DeviceDispatchInput::Resident)
+                        .ok_or_else(|| {
+                            SessionError::Internal(format!(
+                                "Device pair input value#{} is not resident; only batch calls whose inputs are already available on the planned stream",
+                                value.0,
+                            ))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut outputs = self.allocate_device_outputs(part, stream)?;
+            dispatches.push(invocation.prepare_sequence_dispatch(
+                stream,
+                &inputs,
+                &mut outputs,
+                &mut Vec::new(),
+                None,
+            )?);
+        }
+        let _span = nxrt_tracer::current_context()
+            .or_else(nxrt_tracer::global_context)
+            .map(|trace| trace.span("session.device_pair", "session"));
+        for (offset, completed) in stream
+            .run_certified_dispatches(&mut dispatches)?
+            .into_iter()
+            .enumerate()
+        {
+            self.publish_device_outputs(first + offset, completed.outputs, device)?;
+        }
+        Ok(())
+    }
+
+    fn publish_device_outputs(
+        &mut self,
+        index: usize,
+        outputs: Vec<nxrt_ep_api::abi::PluginDeviceTensor>,
+        device: &mut DeviceRunValues,
+    ) -> Result<()> {
+        let part = &self.partitions[index];
+        if outputs.len() != part.output_values.len() {
             return Err(SessionError::Internal(
                 "selected Device region did not produce its full output boundary".into(),
             ));
         }
         device
             .produced
-            .extend(part.output_values.iter().copied().zip(completed.outputs));
+            .extend(part.output_values.iter().copied().zip(outputs));
         for &(value, _, _) in &part.input_feeds {
             if let Some(remaining) = device.upload_consumers.get_mut(&value) {
                 *remaining -= 1;
@@ -3218,26 +3349,49 @@ impl HeterogeneousExecutor {
         let mut host_strings: HashMap<ValueId, Tensor> = HashMap::new();
         self.last_transfer_count = 0;
         self.last_release_counts.clear();
-        for partition_index in 0..self.partitions.len() {
+        let mut next_partition = 0;
+        while next_partition < self.partitions.len() {
+            let partition_index = next_partition;
+            next_partition += 1;
             if matches!(
                 self.partitions[partition_index].runner,
                 PartitionRunner::Device(_)
             ) {
-                self.run_device_partition(
+                let stream = lane.stream.as_ref().expect("prepared mixed Device stream");
+                if self.device_pair_is_admitted(
                     partition_index,
-                    &input_by_value,
-                    &residents,
-                    &mut device,
-                    lane,
-                )?;
-                self.release_consumed(
-                    partition_index,
-                    &mut remaining_consumers,
+                    stream,
+                    &device,
+                    &remaining_consumers,
                     &graph_outputs,
-                    &mut residents,
-                    &mut device.produced,
-                    &mut host_strings,
-                )?;
+                ) {
+                    self.run_device_pair(
+                        partition_index,
+                        &input_by_value,
+                        &residents,
+                        &mut device,
+                        stream,
+                    )?;
+                    next_partition += 1;
+                } else {
+                    self.run_device_partition(
+                        partition_index,
+                        &input_by_value,
+                        &residents,
+                        &mut device,
+                        stream,
+                    )?;
+                }
+                for completed in partition_index..next_partition {
+                    self.release_consumed(
+                        completed,
+                        &mut remaining_consumers,
+                        &graph_outputs,
+                        &mut residents,
+                        &mut device.produced,
+                        &mut host_strings,
+                    )?;
+                }
                 continue;
             }
             let ep = self.partitions[partition_index].partition.ep;
