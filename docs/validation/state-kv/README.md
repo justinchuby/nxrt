@@ -61,6 +61,42 @@ export NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT/libnxrt_drift_metal.dylib"
     "$DRIFT/libnxrt_ep_drift_plugin.dylib"
 ```
 
+## CPU to Metal to CPU handoff
+
+The [handoff example](../../../crates/nxrt-mobius/examples/state_kv_probe/handoff.rs)
+passed on the same host with the same plugin and backend hashes, and also
+with a CPU middle session. It uses the public synchronous tensor boundary.
+The CPU producer is destroyed after the first 15 rows. The next session
+discards a completed 17-row candidate, retries with different rows, reaches
+18 rows and rejects a request for 65. After that session is destroyed,
+a fresh CPU consumer appends to both the 18-row child and the old 15-row
+parent. All K/V elements match exactly. Every context element agrees with
+an independent FP64 reference to 2e-5 absolute error, with nonzero queries.
+
+The untraced run required exclusive placement (one plugin node out of one).
+A separate debug trace recorded the following counters. The over-capacity
+call produced no fourth Metal run. Each accepted invocation or discarded
+candidate submitted three command buffers. Both buffer plans used ten
+records with reported live peaks of 864 and 880 bytes, respectively.
+
+|Candidate|Repacked input bytes|Direct output bytes|Reused KV bytes|
+|---|---:|---:|---:|
+|15 → 17, discarded|356|364|0|
+|15 → 17, retry|356|364|0|
+|17 → 18|368|372|0|
+
+This demonstrates completion before handoff and immutable caller-owned
+history. It gives no evidence of GPU page sharing or cancellation in flight.
+Run with the same environment and lock as above. Omit the final plugin path
+for the CPU control. Use the two transfer diagnostics above only for tracing.
+
+```sh
+cargo build --locked -p nxrt-mobius --example state_kv --example state_kv_probe
+target/debug/examples/state_kv target/state-kv
+target/debug/examples/state_kv_probe target/state-kv/explicit.onnx --handoff \
+    "$DRIFT/libnxrt_ep_drift_plugin.dylib"
+```
+
 ## Import baselines on the same host
 
 The paired Llama fixture uses equivalent FP32 weights and independently
@@ -119,12 +155,14 @@ case where bindings and existing operators cannot express the required result.
 
 ## Acceptance record for Mobius and functional state
 
-These local runs use the same host as the probe. Counts below cover separate
-test targets. The focused state suite is included in the first row.
+These local runs use the same host as the probe. Counts are per run.
+The first row covers revision `921f0c9c4`. The next row reruns its Mobius
+subset after the component expansion change. Do not add these counts.
 
 |Scope|Passed|Skipped or excluded|
 |---|---:|---|
-|IR, KV, Mobius, GGUF, Transformers and Torch unit and integration tests|1060|21 ignored, including two import probes run separately above|
+|IR, KV, Mobius, GGUF, Transformers and Torch unit and integration tests|1065|21 ignored, including two import probes run separately above|
+|Mobius unit and integration tests after single-build export|173|0|
 |Session library|174|20 ignored|
 |Engine library, Native run|2032|34 ignored, 40 reference-only tests filtered out|
 |Engine package and page integration targets|4|0|
@@ -153,10 +191,12 @@ python3 .github/scripts/verify_hotpath_invariants.py
   Torch importer does not pull in the GGUF frontend. The dependency checker
   verified eight product roots under default, minimal and CUDA features.
 - The [state tests](../../../crates/nxrt-mobius/src/state/tests.rs)
-  ran 29 tests across KV, linear attention, causal convolution, recurrent
+  ran 35 tests across KV, linear attention, causal convolution, recurrent
   cells, Philox and windowing. They include all five cuts of a four-token
   hybrid candidate, stochastic diffusion retry and 256 logical Philox
-  streams split across two workers in reverse order. Only the KV subset
+  streams split across two workers in reverse order. The projection tests
+  include dynamic masks, a changed transpose, an overridable split vector,
+  distinct group capacities and a stale feedback declaration. Only the KV subset
   described in the wire contract has experimental serialization.
 - The [page tests](../../../crates/nxrt-engine/tests/state_kv_pages.rs)
   check unchanged full-page identities and a distinct partial tail, two
