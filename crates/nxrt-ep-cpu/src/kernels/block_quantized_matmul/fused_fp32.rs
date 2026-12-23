@@ -28,9 +28,7 @@ use crate::kernels::decoded_projection::{DecodedProjectionPlan, ProjectionScratc
 pub(super) fn available() -> bool {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        !crate::kernels::matmul::serial_projection_is_portable()
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        !crate::kernels::matmul::serial_projection_is_portable() && crate::isa::avx2_fma()
     }
     #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
     {

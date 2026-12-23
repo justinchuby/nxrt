@@ -85,7 +85,7 @@ impl AmxK {
     /// `None` unless the host has AVX-512 VNNI and OS-enabled AMX-INT8, and
     /// no other tile session is live on this thread.
     pub(super) fn new(format: KTile) -> Option<Self> {
-        if !super::rows8_common::has_avx512_vnni() {
+        if !crate::isa::avx512_vnni() {
             return None;
         }
         TileSession::new().map(|tiles| Self { tiles, format })

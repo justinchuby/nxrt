@@ -755,17 +755,14 @@ fn silu_native_chunk(input: &[f32], output: &mut [f32]) {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::isa::avx512() {
             // SAFETY: runtime verified avx512f + fma.
             unsafe {
                 silu_f32_avx512(input, output);
             }
             return;
         }
-        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
-        {
+        if crate::isa::avx2_fma() {
             // SAFETY: runtime verified avx2 + fma.
             unsafe {
                 silu_f32_avx2(input, output);
@@ -1184,9 +1181,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn silu_f32_avx2_matches_scalar_across_band_tails_and_specials() {
-        if !(std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma"))
-        {
+        if !(crate::isa::avx2_fma()) {
             return;
         }
         let mut x = vec![

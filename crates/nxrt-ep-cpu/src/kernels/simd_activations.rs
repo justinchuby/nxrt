@@ -1491,7 +1491,7 @@ const FRAC_1_SQRT_2_F32: f32 = std::f32::consts::FRAC_1_SQRT_2;
 pub(crate) fn vector_path_available() -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        crate::isa::avx2_fma()
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -6098,7 +6098,7 @@ mod saturation_absorption {
     }
 
     fn avx2() -> bool {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        crate::isa::avx2_fma()
     }
 
     #[test]
