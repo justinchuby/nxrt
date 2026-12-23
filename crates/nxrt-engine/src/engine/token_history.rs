@@ -14,6 +14,8 @@ impl Engine {
         if prompt.is_empty() && generated.is_empty() {
             return Ok(TokenIds::empty());
         }
+        #[cfg(test)]
+        crate::generation_payload::history::record_writes(prompt.len() + generated.len());
         TokenIds::copy_from_slices(scope,prompt,generated,crate::ProcessorAllocationRole::History).context("admit Native logical history before publication; release retained sessions/snapshots or increase Host headroom")
     }
 }

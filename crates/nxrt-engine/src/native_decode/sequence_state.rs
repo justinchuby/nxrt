@@ -30,24 +30,21 @@ impl StateGroup for NativeConditioningCheckpoint {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct MaterializedPosition(pub(crate) usize);
 
-struct LogicalPosition(usize);
-
 struct LogicalPrefix {
     tokens: TokenIds,
-    materialized: MaterializedPosition,
 }
 
 impl LogicalPrefix {
-    fn position(&self) -> LogicalPosition {
-        LogicalPosition(self.tokens.len())
-    }
-
-    fn continuation<'a>(&self, prompt: &'a [TokenId]) -> anyhow::Result<&'a [TokenId]> {
+    fn continuation<'a>(
+        &self,
+        materialized: MaterializedPosition,
+        prompt: &'a [TokenId],
+    ) -> anyhow::Result<&'a [TokenId]> {
         anyhow::ensure!(
-            prompt.get(..self.position().0) == Some(self.tokens.as_slice()),
+            self.tokens.is_prefix_of(prompt),
             "prompt does not extend the saved logical prefix; retain the pending sampled token and all preceding tokens"
         );
-        let suffix = &prompt[self.materialized.0..];
+        let suffix = &prompt[materialized.0..];
         anyhow::ensure!(
             !suffix.is_empty(),
             "checkpoint continuation has no forward inputs; extend the saved prompt"
@@ -57,8 +54,15 @@ impl LogicalPrefix {
 }
 
 pub(crate) struct SequenceState {
-    origin: Arc<()>,
     prefix: LogicalPrefix,
+    rollback: CpuRollback,
+}
+
+/// Once continuation has been checked, the live session still owns the
+/// committed token view. Rollback needs only the original physical cut.
+pub(crate) struct CpuRollback {
+    origin: Arc<()>,
+    materialized: MaterializedPosition,
     graph: NativePastMap,
     conditioning: NativeConditioningCheckpoint,
     identity: Option<NativeConditioningIdentity>,
@@ -88,14 +92,14 @@ impl SequenceState {
         let conditioning = decoder.capture_conditioning_checkpoint();
         decoder.validate_conditioning_checkpoint(&conditioning)?;
         Ok(Self {
-            origin: decoder.physical_output_origin.clone(),
-            prefix: LogicalPrefix {
-                tokens,
+            prefix: LogicalPrefix { tokens },
+            rollback: CpuRollback {
+                origin: decoder.physical_output_origin.clone(),
                 materialized: MaterializedPosition(len),
+                graph: decoder.past.clone(),
+                conditioning,
+                identity: decoder.conditioning_identity,
             },
-            graph: decoder.past.clone(),
-            conditioning,
-            identity: decoder.conditioning_identity,
         })
     }
 
@@ -239,15 +243,15 @@ impl SequenceState {
     ) -> anyhow::Result<&'a [TokenId]> {
         Self::require_source(decoder)?;
         anyhow::ensure!(
-            anchor == self.prefix.materialized,
+            anchor == self.rollback.materialized,
             "no joint append/replace checkpoint at {}; restore the saved materialized boundary {}",
             anchor.0,
-            self.prefix.materialized.0
+            self.rollback.materialized.0
         );
-        let suffix = self.prefix.continuation(prompt)?;
+        let suffix = self.prefix.continuation(anchor, prompt)?;
         let identity = decoder.active_request_conditioning_identity();
         anyhow::ensure!(
-            anchor.0 == 0 || identity == self.identity,
+            anchor.0 == 0 || identity == self.rollback.identity,
             "CPU checkpoint conditioning differs from this request; use the original conditioning inputs"
         );
         Ok(suffix)
@@ -282,12 +286,39 @@ impl SequenceState {
         prompt: &'a [TokenId],
     ) -> anyhow::Result<&'a [TokenId]> {
         let suffix = self.continuation(decoder, anchor, prompt)?;
-        self.restore(decoder, decoder.active_request_conditioning_identity())?;
+        self.rollback
+            .restore(decoder, decoder.active_request_conditioning_identity())?;
         Ok(suffix)
     }
 
+    pub(crate) fn into_rollback(self) -> CpuRollback {
+        self.rollback
+    }
+
+    /// Restore the same owner's exact boundary before a speculative branch is
+    /// published. The caller still owns proposer rollback and output staging.
+    pub(crate) fn restore_unpublished_proposal(
+        &self,
+        decoder: &mut NativeDecodeSession,
+    ) -> anyhow::Result<()> {
+        self.rollback.restore(decoder, self.rollback.identity)
+    }
+
+    pub(crate) fn validate_unpublished_extension(
+        &self,
+        decoder: &NativeDecodeSession,
+        base: MaterializedPosition,
+        history: &[TokenId],
+    ) -> anyhow::Result<()> {
+        self.rollback.require_owner(decoder)?;
+        self.continuation(decoder, base, history)?;
+        Ok(())
+    }
+}
+
+impl CpuRollback {
     pub(crate) fn position(&self) -> usize {
-        self.prefix.materialized.0
+        self.materialized.0
     }
 
     pub(crate) fn restore_aborted_turn(
@@ -299,26 +330,6 @@ impl SequenceState {
         #[cfg(test)]
         decoder.check_rewind_failure_for_test()?;
         self.restore(decoder, self.identity)
-    }
-
-    /// Restore the same owner's exact boundary before a speculative branch is
-    /// published. The caller still owns proposer rollback and output staging.
-    pub(crate) fn restore_unpublished_proposal(
-        &self,
-        decoder: &mut NativeDecodeSession,
-    ) -> anyhow::Result<()> {
-        self.restore(decoder, self.identity)
-    }
-
-    pub(crate) fn validate_unpublished_extension(
-        &self,
-        decoder: &NativeDecodeSession,
-        base: MaterializedPosition,
-        history: &[TokenId],
-    ) -> anyhow::Result<()> {
-        self.require_owner(decoder)?;
-        self.continuation(decoder, base, history)?;
-        Ok(())
     }
 
     fn require_owner(&self, decoder: &NativeDecodeSession) -> anyhow::Result<()> {
@@ -334,7 +345,7 @@ impl SequenceState {
         decoder: &mut NativeDecodeSession,
         identity: Option<NativeConditioningIdentity>,
     ) -> anyhow::Result<()> {
-        Self::admit(decoder)?;
+        SequenceState::admit(decoder)?;
         self.require_owner(decoder)?;
         let graph = self.graph.prepare_restore(decoder)?;
         for compact in &decoder.compact_gqa {

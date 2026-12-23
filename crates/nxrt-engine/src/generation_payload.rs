@@ -6,6 +6,8 @@ use crate::{
 use anyhow::Context as _;
 use std::{ops::Range, sync::Arc};
 
+pub(crate) mod history;
+
 trait PayloadBacking<T: ProcessorElement>: Send + Sync {
     fn as_slice(&self) -> &[T];
     fn capacity(&self) -> usize;
@@ -313,6 +315,12 @@ impl TokenIds {
             data.require_backing_release();
         }
     }
+    pub(crate) fn is_prefix_of(&self, prompt: &[TokenId]) -> bool {
+        let prefix = self.as_slice();
+        prefix.len() <= prompt.len()
+            && (prefix.as_ptr() == prompt.as_ptr() || prompt.starts_with(prefix))
+    }
+
     pub(crate) fn shares_backing(&self, other: &Self) -> bool {
         match (&self.0.data, &other.0.data) {
             (None, None) => true,
