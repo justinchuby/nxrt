@@ -85,10 +85,11 @@ cost-based split fails rather than silently reassigning the node. An
 assignment to just one provider still runs the whole graph on that provider.
 A fixed Host assignment (including pins or exclusions) may select one
 exact, whole-graph offer for a graph with private control-flow bodies and
-fixed tensor ports. Explicit resource admission can compare such offers
-across providers without splitting the graph. The provider compiles the
-bodies under the same Host resource scope. A partial offer cannot turn
-a control-flow body into a region boundary.
+fixed tensor ports. One effective top-level pin is enough to fix the owner
+when the graph cannot split; all effective pins must agree. Explicit resource
+admission can compare such offers across providers without splitting the
+graph. The provider compiles the bodies under the same Host resource scope.
+A partial offer cannot turn a control-flow body into a region boundary.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.
