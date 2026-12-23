@@ -15,6 +15,13 @@ static size_t resident_calls;
 static size_t resident_uploads, resident_readbacks;
 static size_t stream_creations;
 static size_t retained_allocations;
+static size_t append_allocations, append_upload_bytes, append_download_bytes;
+void fixture_append_stats(size_t *counts) {
+    counts[0] = append_allocations;
+    counts[1] = append_upload_bytes;
+    counts[2] = append_download_bytes;
+    counts[3] = staged_compute_calls;
+}
 
 size_t fixture_device_stream_creations(void) { return stream_creations; }
 
@@ -711,6 +718,7 @@ static void *alloc(OrtAllocator *allocator, size_t size) {
             free(block);
             return NULL;
         }
+        ++append_allocations;
         return block + 1;
     }
     void *data = malloc(size);
@@ -763,6 +771,10 @@ static OrtStatus *copy(OrtDataTransferImpl *transfer, const OrtValue **src, OrtV
     size_t bytes = sizeof(float) * (mode == 1 ? 2 : 1);
     if (mode == 5 || mode == 6 || mode == 7 || mode == 8 || mode == 9 || mode == 10 || mode == 11 || mode == 19)
         CHECK(api->GetTensorSizeInBytes(src[0], &bytes));
+    if (mode == 19) {
+        if (streams && *streams) append_upload_bytes += bytes;
+        else append_download_bytes += bytes;
+    }
     memcpy(to, from, bytes);
     ++copies;
     return NULL;

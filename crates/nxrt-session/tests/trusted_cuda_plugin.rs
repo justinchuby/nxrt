@@ -1154,7 +1154,7 @@ fn check_configured_fixed_pair_replay(
             ]))?;
             assert_eq!(actual.iter().flatten().count(), 1);
             let result = actual[y].as_ref().unwrap();
-            assert_eq!(result.shape(), q.shape());
+            assert_eq!(result.shape, q.shape);
             assert_eq!(result.as_bytes(), expected);
         }
     }

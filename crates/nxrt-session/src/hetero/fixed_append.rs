@@ -398,7 +398,20 @@ mod tests {
     #[test]
     fn fixed_append_publication() {
         let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("fixed-append");
+        // SAFETY: this test built the library above. Its synchronous stats
+        // callback fills exactly four size_t entries on this thread.
+        let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
+        let stats =
+            unsafe { fixture.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_append_stats\0") }
+                .unwrap();
+        let counts = || {
+            let mut values = [0; 4];
+            // SAFETY: stats cannot outlive the library or retain this array.
+            unsafe { stats(values.as_mut_ptr()) };
+            values
+        };
         for mixed in [false, true] {
+            let before = counts();
             let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
             let mut session = build(&path, mixed, ledger.clone());
             let width = if mixed { 1 } else { 2 };
@@ -414,6 +427,8 @@ mod tests {
                 .execution_lane()
                 .bind_fixed_append(PAIRS, width)
                 .unwrap();
+            let prepared = counts();
+            assert_eq!(prepared[0] - before[0], 7);
             let bytes = ledger.used(Tier::Device);
             assert!(bytes > 0);
             let step = |lane: &mut FixedAppendLane<'_>, pos: i64, tag: u16, idx: i64| {
@@ -475,6 +490,20 @@ mod tests {
             assert_eq!(step(&mut lane, 1, 3, 0).unwrap(), 45.);
             lane.truncate(0).unwrap();
             assert_eq!(step(&mut lane, 0, 4, 0).unwrap(), 45.);
+            // Q, updates and positions cost 16 bytes per row. The sole
+            // downloaded value is Y, even when both Host and caller use it.
+            let rows = if mixed { 5 } else { 7 };
+            let calls = if mixed { 5 } else { 6 };
+            let after = counts();
+            assert_eq!(
+                after,
+                [
+                    prepared[0],
+                    prepared[1] + rows * 16,
+                    prepared[2] + rows * 4,
+                    prepared[3] + calls
+                ]
+            );
             assert_eq!(ledger.used(Tier::Device), bytes);
             drop(lane);
             drop(session);
