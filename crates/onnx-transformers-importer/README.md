@@ -367,6 +367,11 @@ Talking-head projections are not supported.
 `BertGenerationEncoder` SafeTensors are supported for bidirectional features.
 The encoder uses sequence-order learned positions and has no token-type input.
 
+SqueezeBERT and ConvBERT support Float32 feature extraction with their
+original grouped and content-dependent projections, respectively. The
+Float32 Longformer feature profile uses the original local attention windows
+and a binary mask; it does not select global-attention tokens.
+
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
 also preserves its original embedding LayerNorm.
