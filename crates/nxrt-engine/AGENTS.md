@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Exercise cross-session slot handoff and rollback against the real page pool. Keep slot validation and publication in the session layer.
 - Adapt the shared page pool to raw invocation. Keep pool loans, import layout conversion, private forks, failure cleanup and explicit export here. The session owns graph bindings and provider dispatch.
 - Offer opt-in operation recovery to serving owners. Pair a bounded result reference with the exact state reservation, and keep transport acknowledgements, durable journals and retry policy with the caller.
 - Finalize caller-owned generation data at the exact accepted paged cut. Keep the sampling decision outside replay and publish it together with KV and recurrent state under the original ticket.
