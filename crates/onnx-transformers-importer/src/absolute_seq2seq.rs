@@ -18,6 +18,9 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod bart_derivatives;
+pub(crate) use bart_derivatives::{MVP, PLBART};
+
 const SHARED: &str = "model.shared.weight";
 const ENCODER_EMBEDDING: &str = "model.encoder.embed_tokens.weight";
 const DECODER_EMBEDDING: &str = "model.decoder.embed_tokens.weight";
@@ -191,6 +194,9 @@ impl Profile {
             decoder_start: Some(2),
             legacy_layernorm_variant: None,
         };
+        if let Some(profile) = bart_derivatives::profile(model_type, BART_PROFILE) {
+            return Ok(profile);
+        }
         const BLENDERBOT_PROFILE: Profile = Profile {
             architecture: "BlenderbotForConditionalGeneration",
             positions: PositionSource::Table {
@@ -254,7 +260,7 @@ impl Profile {
                 ..BLENDERBOT_PROFILE
             }),
             _ => anyhow::bail!(
-                "model_type={model_type:?} is unsupported; supply an original BART, mBART, BlenderBot, BlenderBot Small, Marian, Pegasus, or M2M100 conditional generation checkpoint"
+                "model_type={model_type:?} is unsupported; supply an original BART, mBART, PLBART, prompt-free MVP, BlenderBot, BlenderBot Small, Marian, Pegasus, or M2M100 conditional generation checkpoint"
             ),
         }
     }
@@ -308,6 +314,9 @@ struct Config {
     extra_pos_embeddings: Option<usize>,
     layernorm_variant: Option<String>,
     extra_layer_norm: Option<bool>,
+    use_prompt: Option<bool>,
+    prompt_length: Option<usize>,
+    prompt_mid_dim: Option<usize>,
     // Validate training probabilities even though eval mode does not sample them.
     #[serde(default)]
     attention_dropout: f32,
@@ -389,6 +398,17 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
     )?;
     let profile = Profile::for_type(&config.model_type)?;
     let architecture = profile.architecture;
+    ensure!(
+        config.model_type == "mvp"
+            || (config.use_prompt.is_none()
+                && config.prompt_length.is_none()
+                && config.prompt_mid_dim.is_none()),
+        "MVP prompt settings are not part of {architecture}; restore the original model config"
+    );
+    ensure!(
+        config.use_prompt != Some(true),
+        "{architecture} use_prompt=true requires learned attention-prefix graphs; supply a prompt-free checkpoint"
+    );
     ensure!(
         config
             .architectures
