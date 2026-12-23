@@ -245,8 +245,7 @@ state encoding is opt-in and must be proved for the specific transition.
 
 `CLIPForImageClassification` supports fixed square RGB inputs with explicitly
 declared Float32 weights. Its classifier averages final patch tokens, excluding
-the class token; joint text-image CLIP and its retrieval embeddings are not
-part of this profile.
+the class token.
 
 `import_clip_vision_checkpoint` accepts original Float32 `CLIPVisionModel`,
 `CLIPVisionModelWithProjection`, or the vision tower of a paired `CLIPModel`.
@@ -254,6 +253,15 @@ Supply normalized square RGB pixels at the original size. The graph returns
 all final token rows without post-normalization, and either a normalized CLS
 pooler row or its raw `image_embeds` projection. These are not L2-normalized
 retrieval embeddings.
+
+`import_clip_checkpoint` imports paired Float32 `CLIPModel` checkpoints for
+image-text retrieval. Supply normalized Float32 `pixel_values` with shape
+`[images, 3, size, size]` and Int64 `input_ids` and binary `attention_mask`
+with shape `[batch, sequence]`. The text and image counts are independent.
+The graph returns `logits_per_image` (`[images, batch]`), `logits_per_text`
+(`[batch, images]`), `text_embeds`, and `image_embeds`. It L2-normalizes the
+projected rows and scales their dot products with the exponential of the
+original learned `logit_scale` scalar. It does not compute training loss.
 
 Image classification also supports the documented Float32 profiles for BEiT,
 EfficientNet, MobileViT, RegNet, SegFormer, SigLIP, and Swin. These retain each

@@ -3,6 +3,7 @@ mod absolute_seq2seq;
 mod affine_decoder;
 mod alibi;
 mod bloom;
+mod clip;
 mod config;
 mod encoder;
 mod falcon;
@@ -54,6 +55,7 @@ use serde::{
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
+pub use clip::{ImportedClip, import_clip_checkpoint};
 pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
 pub use encoder::xlm::{XlmFeaturePorts, import_xlm_feature_checkpoint};

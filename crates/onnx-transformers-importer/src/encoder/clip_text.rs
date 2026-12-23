@@ -180,22 +180,22 @@ pub(crate) fn metadata_field(name: &str) -> bool {
     )
 }
 
-struct Profile {
-    vocab: usize,
+pub(crate) struct Profile {
+    pub(crate) vocab: usize,
     hidden: usize,
     intermediate: usize,
     heads: usize,
     layers: usize,
-    positions: usize,
+    pub(crate) positions: usize,
     epsilon: f32,
     activation: Activation,
-    projected_width: Option<usize>,
+    pub(crate) projected_width: Option<usize>,
     eos: u32,
     paired: bool,
 }
 
 impl Profile {
-    fn read(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn read(bytes: &[u8]) -> Result<Self> {
         let identity = checkpoint_identity(bytes)?;
         let paired = match identity.model_type.as_str() {
             "clip_text_model" => false,
@@ -317,7 +317,7 @@ impl Profile {
         })
     }
 
-    fn pool(&self) -> TokenPool {
+    pub(crate) fn pool(&self) -> TokenPool {
         if self.eos == 2 {
             TokenPool::GreatestTokenId
         } else {
@@ -327,7 +327,7 @@ impl Profile {
         }
     }
 
-    fn bind(
+    pub(crate) fn bind(
         &self,
         source: &AdmittedSafeTensors,
     ) -> Result<(AbsoluteSequence, EncoderStack, Option<LinearWeights>)> {
