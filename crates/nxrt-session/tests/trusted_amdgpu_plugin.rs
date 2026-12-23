@@ -140,6 +140,14 @@ fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::e
         Default::default(),
     )?);
     let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
+    let library = provider.library()?;
+    let info = library
+        .probe_device_memory(0)?
+        .expect("AMD GPU plugin should report the selected ordinal's capacity");
+    assert!(info.free_bytes <= info.total_bytes);
+    assert!(info.total_bytes > 0);
+    let error = library.probe_device_memory(u32::MAX).unwrap_err();
+    assert!(error.to_string().contains("HIP ordinal range"), "{error}");
     // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
     unsafe { mixed_device_cover::check(provider, ledger, automatic) }
 }

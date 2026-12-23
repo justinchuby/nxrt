@@ -3,6 +3,7 @@ use crate::hetero::{
     HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision, ProviderPlacement,
     SelectedDeviceCover,
 };
+use crate::plugin_provider::MixedDeviceMemory;
 use nxrt_ep_api::EpId;
 
 pub(super) fn authorize_cuda_fallback(
@@ -112,11 +113,11 @@ pub(super) fn build_with_placement(
         .map(SessionPlan::Selected)
 }
 
-fn certified_device_settings(
+fn certified_device_settings<'a>(
     graph: &Graph,
-    ep: &dyn ExecutionProvider,
+    ep: &'a dyn ExecutionProvider,
     environment: &SessionBuildEnvironment,
-) -> Result<Option<(Arc<dyn ExecutionProvider>, usize)>> {
+) -> Result<Option<(&'a crate::PluginExecutionProvider, MixedDeviceMemory)>> {
     let mode = environment.placement_mode;
     let selected = &environment.selected;
     if mode.require_cuda
@@ -135,7 +136,7 @@ fn certified_device_settings(
     else {
         return Ok(None);
     };
-    let Some(scratch_bytes) = plugin.certified_mixed_device_scratch_bytes()? else {
+    let Some(memory) = plugin.certified_mixed_device_memory()? else {
         return Ok(None);
     };
     if graph
@@ -172,7 +173,7 @@ fn certified_device_settings(
         );
         return Ok(None);
     }
-    Ok(Some((Arc::clone(cpu), scratch_bytes)))
+    Ok(Some((plugin, memory)))
 }
 
 fn build_exclusive(
@@ -181,7 +182,7 @@ fn build_exclusive(
     ep: Arc<dyn ExecutionProvider>,
     environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
-    let Some((cpu, scratch_bytes)) = certified_device_settings(&graph, ep.as_ref(), &environment)?
+    let Some((plugin, memory)) = certified_device_settings(&graph, ep.as_ref(), &environment)?
     else {
         return build_selected_for_session(
             graph,
@@ -213,8 +214,20 @@ fn build_exclusive(
         ) => decline,
         Err(error) => return Err(error),
     };
+    let (device, scratch_bytes): (Arc<dyn ExecutionProvider>, _) = match memory {
+        MixedDeviceMemory::Governed(scratch_bytes) => (ep.clone(), scratch_bytes),
+        #[cfg(target_os = "linux")]
+        MixedDeviceMemory::Probe { ordinal } => {
+            let (governed, scratch_bytes) = plugin.probe_governed_mixed_device(ordinal)
+                .map_err(|error| SessionError::ExecutionProviderUnavailable(format!(
+                    "{decline}; could not fund mixed Device placement on ordinal {ordinal}: {error}"
+                )))?;
+            (Arc::new(governed), scratch_bytes)
+        }
+    };
+    let cpu = plugin.host_context();
     let compiler = if cpu.host_region_compiler().is_some() {
-        Arc::clone(&cpu)
+        Arc::clone(cpu)
     } else {
         let native = cpu
             .as_any()
@@ -227,14 +240,14 @@ fn build_exclusive(
             limits,
         )))?
     };
-    // SAFETY: admission queried the pinned image of this exact governed
-    // registration for independent Compile batches.
+    // SAFETY: both governed registrations use the exact image that certified
+    // independent Compile batches. No allocation from the whole attempt is reused.
     let cover = unsafe {
         SelectedDeviceCover::build_automatic_for_session(
             &graph,
             &weights,
             compiler,
-            ep,
+            device,
             scratch_bytes,
             &limits,
             model_path.as_deref(),
@@ -248,7 +261,7 @@ fn build_exclusive(
     with_scaffold(
         cover.into_executor(),
         &weights,
-        &cpu,
+        cpu,
         None,
         mode.log_growing_symbols,
         &limits,
