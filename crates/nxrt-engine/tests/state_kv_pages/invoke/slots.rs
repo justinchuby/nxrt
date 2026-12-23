@@ -176,25 +176,7 @@ fn renamed_ports_handoff_read_and_fork_at_one_committed_cut() -> anyhow::Result<
     let ticket = head.reserve(old.version())?;
     let pending = consumer.stage(ticket, &inputs)?;
 
-    let mut g = GraphBuilder::new(Limits {
-        max_nodes: 1,
-        max_inline_bytes: 0,
-    });
-    let bank = g.kv_state_input("bank")?;
-    let query = g.input(
-        "query",
-        DataType::Float32,
-        vec![1.into(), 2.into(), 1.into(), 2.into()],
-    )?;
-    let result = bank.attention(&mut g.ops(), &query, None)?;
-    g.output("result", &result)?;
-    let mut reader = InvocationSession::new(
-        g.finish()?,
-        Arc::new(nxrt_loader::WeightStore::new()),
-        cpu()?,
-        &[("bank", owner)],
-    )?
-    .bind_slots(&[binding("first", "bank", None)])?;
+    let mut reader = reader_session(owner)?.bind_slots(&[binding("first", "bank", None)])?;
     let read = reader.read(&head.pin()?, &[("query", &q)])?;
     assert_eq!(read.state.version(), old.version());
     assert_eq!(read.outputs["result"].to_vec_f32(), [1., 2., 1., 2.]);
@@ -261,5 +243,181 @@ fn only_the_selected_sibling_enters_the_head() -> anyhow::Result<()> {
         [3., 4.]
     );
     assert_eq!(store.live_page_counts()?, (1, 0));
+    Ok(())
+}
+
+fn reader_session(owner: KvOwner) -> anyhow::Result<InvocationSession> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let bank = g.kv_state_input("bank")?;
+    let query = g.input(
+        "query",
+        DataType::Float32,
+        vec![1.into(), 2.into(), 1.into(), 2.into()],
+    )?;
+    let result = bank.attention(&mut g.ops(), &query, None)?;
+    g.output("result", &result)?;
+    Ok(InvocationSession::new(
+        g.finish()?,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        cpu()?,
+        &[("bank", owner)],
+    )?)
+}
+
+use nxrt_engine::managed::ManagedComponents;
+use nxrt_metadata::WorkflowSpec;
+use std::collections::BTreeMap;
+
+fn program() -> anyhow::Result<WorkflowSpec> {
+    Ok(serde_yaml::from_str(
+        r#"
+components:
+  populate: {implementation: {kind: graph}}
+  advance: {implementation: {kind: graph}}
+  inspect: {implementation: {kind: graph}}
+slot_groups:
+  history:
+    recovery: {branch_access: allowed, coordinate_with: [aux]}
+    binding:
+      slots:
+        first:
+          value_type: {domain: pkg.nxrt.state, name: KVCache}
+          initializer: empty
+          bindings:
+            populate: {input: a, successor: a_out}
+            advance: {input: kv_tensor_0, successor: next}
+            inspect: {input: bank}
+  aux:
+    recovery: {branch_access: allowed}
+    binding:
+      slots:
+        second:
+          value_type: {domain: pkg.nxrt.state, name: KVCache}
+          initializer: required
+          bindings:
+            populate: {input: b, successor: b_out}
+"#,
+    )?)
+}
+
+fn executors(owner: &KvOwner) -> anyhow::Result<BTreeMap<String, InvocationSession>> {
+    Ok(BTreeMap::from([
+        ("populate".into(), pair(owner)?),
+        (
+            "advance".into(),
+            session(native::reload()?.0, cpu()?, owner)?,
+        ),
+        ("inspect".into(), reader_session(owner.clone())?),
+    ]))
+}
+
+#[test]
+fn managed_components_share_only_authorized_cuts() -> anyhow::Result<()> {
+    let store = pool(16)?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let mut spec = program()?;
+    let sessions = executors(&owner)?;
+    let x = Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?;
+    let seed = sessions["populate"].initial("b", [x.clone(), x.clone()])?;
+    let foreign = pair(&KvOwner::dense(8.try_into()?))?.empty("b")?;
+    let mut components = ManagedComponents::bind(spec.view(), sessions)?;
+    assert!(components.start(&[]).is_err());
+    assert!(components.start(&[("second", foreign)]).is_err());
+    assert!(
+        components
+            .start(&[("second", seed.clone()), ("second", seed.clone())])
+            .is_err()
+    );
+    assert!(
+        components
+            .start(&[("second", seed.clone()), ("first", seed.clone())])
+            .is_err()
+    );
+    let state = components.start(&[("second", seed.clone())])?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let query = [("query", &q)];
+    assert!(components.run("inspect", &state, &query).is_err());
+    assert_eq!(state.version()?.epoch(), 0);
+    components.run("populate", &state, &[("x", &x)])?;
+    let cut = state.version()?;
+    assert_eq!(cut.epoch(), 1);
+    assert!(components.run("advance", &state, &[]).is_err());
+    assert_eq!(state.version()?, cut);
+    let fork = state.fork()?;
+    let row = Tensor::from_f32(&[1, 1, 1, 2], &[3., 4.])?;
+    let inputs = [("q", &q), ("q2", &q), ("k", &row), ("v", &row)];
+    components.run("advance", &fork, &inputs)?;
+    assert_eq!(
+        components.run("inspect", &fork, &query)?["result"].to_vec_f32(),
+        [2., 3., 2., 3.]
+    );
+    assert_eq!(
+        components.run("inspect", &state, &query)?["result"].to_vec_f32(),
+        [1., 2., 1., 2.]
+    );
+    assert_eq!(state.version()?, cut);
+    spec.slot_groups
+        .get_mut("aux")
+        .unwrap()
+        .recovery
+        .branch_access = nxrt_metadata::BranchAccess::Denied;
+    let mut other = ManagedComponents::bind(spec.view(), executors(&owner)?)?;
+    assert!(other.run("inspect", &state, &query).is_err());
+    assert!(other.start(&[("second", seed)])?.fork().is_err());
+    drop(fork);
+    drop(state);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn managed_admission_checks_actual_graph_type_lineage_and_owner() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(8.try_into()?);
+    let mut sessions = executors(&owner)?;
+    sessions.insert(
+        "inspect".into(),
+        reader_session(KvOwner::dense(8.try_into()?))?,
+    );
+    let mut spec = program()?;
+    let error = ManagedComponents::bind(spec.view(), sessions)
+        .err()
+        .unwrap();
+    assert!(
+        format!("{error:#}").contains("different state owners"),
+        "{error:#}"
+    );
+    for (name, successor) in [("Other", "a_out"), ("KVCache", "z"), ("KVCache", "missing")] {
+        let slot = spec
+            .slot_groups
+            .get_mut("history")
+            .unwrap()
+            .binding
+            .slots
+            .get_mut("first")
+            .unwrap();
+        slot.value_type.name = name.into();
+        slot.bindings.get_mut("populate").unwrap().successor = Some(successor.into());
+        assert!(ManagedComponents::bind(spec.view(), executors(&owner)?).is_err());
+    }
+    for (group, id, successor) in [("history", "first", "b_out"), ("aux", "second", "a_out")] {
+        spec.slot_groups
+            .get_mut(group)
+            .unwrap()
+            .binding
+            .slots
+            .get_mut(id)
+            .unwrap()
+            .bindings
+            .get_mut("populate")
+            .unwrap()
+            .successor = Some(successor.into());
+    }
+    let error = ManagedComponents::bind(spec.view(), executors(&owner)?)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("descended"), "{error:#}");
     Ok(())
 }

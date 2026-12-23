@@ -37,8 +37,10 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
     let resolved = view.resolved_program();
     let workflow = &resolved;
     let state_plan = resolve_state_plan(workflow);
+    let slots = view.slot_bindings()?;
     let mut compiler = Compiler {
         workflow,
+        slots: &slots,
         state_plan: &state_plan,
         next_token: 1,
     };
@@ -54,6 +56,13 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
             .ok_or_else(|| format!("workflow invoke references unknown component '{name}'"))?;
         domains.extend(component.effects.iter().cloned());
     }
+    domains.extend(
+        workflow
+            .slot_groups
+            .values()
+            .flat_map(|g| g.binding.slots.keys())
+            .map(|id| format!("state:{id}")),
+    );
     domains.extend(workflow.effects.keys().cloned());
     domains.extend(workflow.state.keys().map(|cell| format!("state:{cell}")));
     if workflow.steps.iter().any(contains_emit) {
@@ -77,6 +86,7 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
 
 struct Compiler<'a> {
     workflow: &'a WorkflowSpec,
+    slots: &'a crate::SlotBindings<'a>,
     state_plan: &'a ResolvedStatePlan,
     next_token: usize,
 }
@@ -113,6 +123,25 @@ impl Compiler<'_> {
                 let mut transitions = BTreeMap::new();
                 for domain in &declaration.effects {
                     transitions.insert(domain.clone(), self.transition(domain, effects)?);
+                }
+                // Order readers as well as writers. Effect tokens order access,
+                // only a selected successor publishes a new state version.
+                let slots = self.slots;
+                if let Some(bindings) = slots.get(component.as_str()) {
+                    for (id, binding) in bindings {
+                        if inputs.contains_key(&binding.input)
+                            || binding
+                                .successor
+                                .as_ref()
+                                .is_some_and(|p| outputs.contains_key(p))
+                        {
+                            return Err(format!(
+                                "invoke {component} also binds a managed port of slot {id} as a tensor"
+                            ));
+                        }
+                        let domain = format!("state:{id}");
+                        transitions.insert(domain.clone(), self.transition(&domain, effects)?);
+                    }
                 }
                 Ok(WorkflowNode::Invoke {
                     component: component.clone(),

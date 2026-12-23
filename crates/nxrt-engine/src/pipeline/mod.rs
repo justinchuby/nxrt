@@ -1170,6 +1170,45 @@ fn workflow_adapter_shape(contract: &TensorContract) -> Vec<i64> {
         .collect()
 }
 
+fn compile_tensor_workflow(
+    workflow: &WorkflowSpec,
+) -> anyhow::Result<nxrt_metadata::lowering::CompiledWorkflow> {
+    anyhow::ensure!(
+        workflow.slot_groups.is_empty(),
+        "tensor workflow execution cannot supply opaque slot_groups, bind the graph sessions with ManagedComponents::bind"
+    );
+    nxrt_metadata::lowering::compile_workflow(workflow.view())
+        .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))
+}
+
+#[test]
+fn tensor_runner_rejects_implicit_slot_access() {
+    let workflow: WorkflowSpec = serde_yaml::from_str(
+        r#"
+components:
+  reader: {implementation: {kind: graph}}
+slot_groups:
+  group:
+    binding:
+      slots:
+        history:
+          value_type: {domain: pkg.nxrt.state, name: KVCache}
+          initializer: required
+          bindings:
+            reader: {input: cache}
+steps: [{kind: invoke, component: reader}]
+"#,
+    )
+    .unwrap();
+    assert!(!invocation_local(&workflow));
+    assert!(
+        compile_tensor_workflow(&workflow)
+            .unwrap_err()
+            .to_string()
+            .contains("ManagedComponents")
+    );
+}
+
 fn validate_workflow_adapter_support(workflow: &WorkflowSpec) -> anyhow::Result<()> {
     for (component, declaration) in &workflow.components {
         if let ComponentImplementation::Adapter { abi, version, .. } = &declaration.implementation
@@ -1463,8 +1502,7 @@ impl WorkflowRuntime {
         let execution_admission =
             WorkflowExecutionAdmission::from_speculative(speculative.as_ref(), Some(&workflow));
         execution_admission.require_supported()?;
-        let compiled_workflow = nxrt_metadata::lowering::compile_workflow(workflow.view())
-            .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
+        let compiled_workflow = compile_tensor_workflow(&workflow)?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
@@ -1661,7 +1699,7 @@ impl WorkflowRuntime {
             for program in
                 std::iter::once(&workflow).chain(directory.spec.additional_workflows.values())
             {
-                if !program.state.is_empty()
+                if program.has_state()
                     || program.storage_policy == nxrt_metadata::WorkflowStoragePolicy::PrivateHost
                 {
                     device.require_retained_state_support()?;
@@ -1671,8 +1709,7 @@ impl WorkflowRuntime {
                 device.require_retained_state_support()?;
             }
         }
-        let compiled_workflow = nxrt_metadata::lowering::compile_workflow(workflow.view())
-            .map_err(|error| anyhow::anyhow!("Failed to lower workflow metadata: {error}"))?;
+        let compiled_workflow = compile_tensor_workflow(&workflow)?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);
@@ -3355,7 +3392,8 @@ pub(crate) use workflow::{
 pub(crate) use workflow::workflow_literal_value_with_shape;
 
 fn invocation_local(program: &WorkflowSpec) -> bool {
-    program.effects.is_empty()
+    program.slot_groups.is_empty()
+        && program.effects.is_empty()
         && program
             .state
             .values()
@@ -3478,8 +3516,7 @@ impl WorkflowRuntime {
             .selected_workflow(Some(name))
             .map_err(anyhow::Error::msg)?
             .resolved_program();
-        let compiled_workflow = nxrt_metadata::lowering::compile_workflow(workflow.view())
-            .map_err(anyhow::Error::msg)?;
+        let compiled_workflow = compile_tensor_workflow(&workflow)?;
         let row_wise_outputs = workflow::workflow_row_wise_outputs(compiled_workflow.graph());
         let movable_emit_values =
             workflow::compile_movable_emit_values(compiled_workflow.graph(), &workflow);

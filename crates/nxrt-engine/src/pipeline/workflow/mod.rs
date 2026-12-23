@@ -219,7 +219,7 @@ impl WorkflowRuntime {
             "private tensor workflow invocation requires pipeline.workflow.storage_policy: private_host; declare its actual storage capability before loading"
         );
         anyhow::ensure!(
-            self.plan.workflow.state.is_empty() && self.plan.workflow.effects.is_empty(),
+            !self.plan.workflow.has_state() && self.plan.workflow.effects.is_empty(),
             "private tensor workflow execution requires no state cells or external effects; author a stateless head workflow"
         );
         if self.plan.decode_backend == EngineDecodeBackend::Native {

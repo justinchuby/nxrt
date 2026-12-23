@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Intersect shared input constraints and verify owner identity before initialization. Enforce each graph's read preconditions at invocation.
 - Bind explicit slot transitions to source value lineages. Use one existing write ticket for the caller-selected bundle, and retain read-only access to pinned versions without advancing the epoch.
 - Bind named tensor and opaque inputs to a validated graph without a workflow. Return immutable values scoped to explicit owners. Keep source guards on tensor projections, select compatible row programs before lowering, and leave page allocation with the store.
 - Keep fenced resident outputs private until publication. Offer optional bounded Host inspection inside the decision and recheck the ticket and destination before handing out Device handles.
