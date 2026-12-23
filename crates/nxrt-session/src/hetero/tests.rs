@@ -6052,6 +6052,93 @@ fn ordered_graph_claims_only_restrict_the_selected_extracted_regions() {
 }
 
 #[test]
+fn host_cover_checks_graph_claims_on_its_selected_legacy_members() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let relu = graph.value(graph.outputs()[0]).producer().unwrap();
+    for (legacy_claim, host_claim, mixed) in [
+        (Some("Neg"), None, true),
+        (Some("Relu"), None, false),
+        (None, Some("Relu"), true),
+    ] {
+        let mut legacy = AcceleratorEp::new(vec!["Relu"]);
+        legacy.device = DeviceId::cpu();
+        legacy.graph_claims.extend(legacy_claim);
+        let legacy = Arc::new(legacy);
+        let mut host = AcceleratorEp::new(vec!["Neg"]);
+        host.claim_only.push("Relu");
+        host.graph_claims.extend(host_claim);
+        host.host_model_paths = Some(Arc::new(Mutex::new(Vec::new())));
+        host.return_host_artifact = true;
+        host.automatic_host_fallback = Some(legacy.clone());
+        let host = Arc::new(host);
+        let slots = [
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: host.clone(),
+            },
+            ProviderPlacement {
+                ep: EpId(1),
+                provider: legacy.clone(),
+            },
+        ];
+        let offers = SourceRegionClaim::query(host.as_ref(), &graph, &resolver, None).unwrap();
+        let [offer] = offers.as_slice() else {
+            panic!("expected exactly one compiled Neg offer");
+        };
+        let explicit = plan_with_selected_host_regions(
+            &graph,
+            &slots,
+            vec![(EpId(0), offer.clone())],
+            &weights,
+            None,
+            &limits,
+        );
+        if mixed {
+            let plan = explicit.unwrap();
+            assert!(matches!(
+                plan.partitions[1].execution,
+                PartitionExecution::Extracted
+            ));
+        } else {
+            assert!(matches!(
+                explicit,
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                    if placement_summary.contains(&format!("graph-backed claim for selected source node #{} (Relu)", relu.0))
+            ));
+        }
+
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(host.clone()),
+            false,
+            true,
+            Some(legacy),
+            None,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            session.heterogeneous_placement_report().is_some(),
+            mixed,
+            "legacy_claim={legacy_claim:?}, host_claim={host_claim:?}"
+        );
+        assert_eq!(
+            host.compiled_host_claims.lock().unwrap().len(),
+            usize::from(mixed)
+        );
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn compiled_host_boundary_failure_does_not_retry_placement() {
     let graph = build_chain(&["Neg", "Relu"]);
     for ordered in [true, false] {

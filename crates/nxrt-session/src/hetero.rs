@@ -599,7 +599,6 @@ pub(crate) fn plan_ordered_host_split(
         return Ok(None);
     }
     let mut plan = plan_host_cover(graph.clone(), regions, |ep| host_provider(providers, ep))?;
-    validate_ordered_extracted_claims(graph, &plan, providers)?;
     plan.host_model_path = model_path.map(Path::to_path_buf);
     Ok(Some(plan))
 }
@@ -1978,6 +1977,7 @@ fn plan_host_cover<'a>(
     } else {
         validate_static_values(&graph, graph.values().keys())?;
     }
+    validate_extracted_graph_claims(&graph, &plan.partitions, &provider)?;
     let mut checked = HashMap::new();
     plan.transfers.retain(|transfer| {
         let pair = (transfer.from_ep, transfer.to_ep);
@@ -2104,23 +2104,26 @@ pub(crate) fn classify_ordered_mixed_placement(
     validate_execution_subset(graph)?;
     let decision = classify_placement(graph, providers, limits)?;
     if let PlacementDecision::Heterogeneous(plan) = &decision {
-        validate_ordered_extracted_claims(graph, plan, providers)?;
+        validate_extracted_graph_claims(
+            plan.legalized_graph.as_deref().unwrap_or(graph),
+            &plan.partitions,
+            |ep| host_provider(providers, ep),
+        )?;
     }
     Ok(decision)
 }
 
-fn validate_ordered_extracted_claims(
+fn validate_extracted_graph_claims<'a>(
     graph: &Graph,
-    plan: &HeterogeneousPlan,
-    providers: &[ProviderPlacement],
+    regions: &[Partition],
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<()> {
-    let graph = plan.legalized_graph.as_deref().unwrap_or(graph);
     let mut claims = HashMap::new();
-    for region in &plan.partitions {
+    for region in regions {
         if region.execution != PartitionExecution::Extracted {
             continue;
         }
-        let provider = host_provider(providers, region.ep).ok_or_else(|| {
+        let provider = provider(region.ep).ok_or_else(|| {
             SessionError::Internal(format!(
                 "selected extracted region references missing EpId({}); rebuild the cover with its offering providers",
                 region.ep.0
