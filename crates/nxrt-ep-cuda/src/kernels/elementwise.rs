@@ -714,6 +714,13 @@ impl Kernel for UnaryKernel {
         self.capture_support().is_supported()
     }
 
+    fn enable_fixed_device_graph(&mut self) {
+        self.configure_shape_facts(nxrt_ep_api::KernelShapeFacts {
+            evolution: nxrt_ep_api::ShapeEvolution::Stable,
+            capture_eligible: true,
+        });
+    }
+
     fn supports_metadata_output_shapes(&self) -> bool {
         self.op == UnaryOp::DecomposedSilu
     }

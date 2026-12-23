@@ -648,12 +648,7 @@ impl ExportedComputeInfo {
                     .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
             })
         {
-            self.entries[0]
-                .kernel
-                .configure_shape_facts(nxrt_ep_api::KernelShapeFacts {
-                    evolution: nxrt_ep_api::ShapeEvolution::Stable,
-                    capture_eligible: true,
-                });
+            self.entries[0].kernel.enable_fixed_device_graph();
         }
     }
 

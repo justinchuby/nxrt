@@ -1829,6 +1829,10 @@ pub trait Kernel: Send + KernelType {
         false
     }
 
+    /// Opt in to warming for fixed Device graph capture after the adapter
+    /// has proved this compiled call's boundary shapes cannot grow.
+    fn enable_fixed_device_graph(&mut self) {}
+
     /// Output slots describe the views this kernel receives, after any graph
     /// lowering, and preserve positions marked absent by that caller. Unknown geometry must
     /// remain Unresolved. Return Deferred when values or storage origins are

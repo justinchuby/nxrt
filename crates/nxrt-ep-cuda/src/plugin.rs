@@ -369,6 +369,7 @@ mod cuda_impl {
                 let capturing = preflight_runtime.is_capturing().map_err(|error| format!("cannot inspect the registered CUDA stream capture state: {error}; restore the CUDA context and recreate the session"))?;
                 if capturing
                     && !owned_capture_for_preflight.load(std::sync::atomic::Ordering::Acquire)
+                    && !super::cuda_ext_hooks::is_bound_graph_recording_on(&preflight_runtime)
                 {
                     return Err("ORT external CUDA graph capture has no registered workspace ownership pins; end the capture and recreate the session in ordinary execution mode".into());
                 }
@@ -2325,6 +2326,31 @@ mod cuda_ext_hooks {
         host_api: usize,
     }
 
+    thread_local! {
+        static BOUND_GRAPH_RECORDING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn is_bound_graph_recording_on(runtime: &crate::runtime::CudaRuntime) -> bool {
+        BOUND_GRAPH_RECORDING.with(|active| active.get() == std::ptr::from_ref(runtime).addr())
+    }
+
+    struct BoundGraphRecordingScope(usize);
+
+    impl BoundGraphRecordingScope {
+        fn enter(runtime: &crate::runtime::CudaRuntime) -> Self {
+            Self(
+                BOUND_GRAPH_RECORDING
+                    .with(|active| active.replace(std::ptr::from_ref(runtime).addr())),
+            )
+        }
+    }
+
+    impl Drop for BoundGraphRecordingScope {
+        fn drop(&mut self) {
+            BOUND_GRAPH_RECORDING.with(|active| active.set(self.0));
+        }
+    }
+
     unsafe extern "C" fn record_bound_graph(
         factory: *mut ort::OrtEpFactory,
         native_stream: usize,
@@ -2364,6 +2390,9 @@ mod cuda_ext_hooks {
             let graph = reg
                 .runtime
                 .record_detached_graph(Vec::new(), || {
+                    // This is the synchronous, verified prebound callback on
+                    // this runtime, not an external recording of arbitrary Compute.
+                    let _recording = BoundGraphRecordingScope::enter(&reg.runtime);
                     // SAFETY: the host retains the callback and all bound backing
                     // across capture, replay, and release of the returned handle.
                     if unsafe { record_calls(context) } == 1 {

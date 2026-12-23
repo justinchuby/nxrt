@@ -712,6 +712,9 @@ impl FixedDeviceSequence {
             (Ok(()), false, None, None) => Ok(false),
             (Ok(()), true, None, Some(executable)) => {
                 self.completed = false;
+                if let Err(error) = self.stream.stream.flush(0) {
+                    return Err(reservation.quarantine((executable, self.calls.take()), error));
+                }
                 self.executable = Some(executable);
                 Ok(true)
             }
