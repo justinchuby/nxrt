@@ -752,7 +752,7 @@ fn history_capacity_accounts_for_append_and_rejects_overflow() {
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_append_padding_keeps_logical_cache_and_resets() -> anyhow::Result<()> {
-    for width in [1, 3] {
+    for width in [1, 3, 5] {
         check_append(width)?;
     }
     Ok(())
@@ -837,8 +837,16 @@ fn check_append(width: usize) -> anyhow::Result<()> {
         let row = compute_contiguous_strides(&one)?;
         // A rewind may also switch to a different prefix of the same length.
         let history = if step % 2 == 0 { 1.0 } else { -1.0 };
+        // Probe a different key component magnitude per head and query.
+        let query_at = |i: usize| {
+            if width > 1 && i.is_multiple_of(4) {
+                (i / 4 + 1) as f32 / 128.
+            } else {
+                0.
+            }
+        };
         let data = [
-            vec![0f32; 8 * width],
+            (0..8 * width).map(query_at).collect::<Vec<_>>(),
             (1..=8 * width).map(|i| i as f32).collect(),
             vec![7.; t * 8],
             vec![history; t * 8],
@@ -944,17 +952,25 @@ fn check_append(width: usize) -> anyhow::Result<()> {
         for token in 0..width {
             for i in 0..8 {
                 let a = (token * 8 + i + 1) as f32;
-                let sum = (0..=token)
-                    .map(|j| 2. * (j * 8 + i + 1) as f32)
-                    .sum::<f32>();
-                let expected = (history * t as f32 + sum) / (t + token + 1) as f32;
+                let head = i / 4 * 4;
+                let query = query_at(token * 8 + head);
+                // Normalize by the history weight. Each head has depth four.
+                let mut sum = history * t as f32;
+                let mut mass = t as f32;
+                for j in 0..=token {
+                    let k = j * 8 + head;
+                    let weight = (((k + 1) as f32 + query_at(k) - 7.) * query * 0.5).exp();
+                    sum += weight * 2. * (j * 8 + i + 1) as f32;
+                    mass += weight;
+                }
+                let expected = sum / mass;
                 let actual = dst[0][token * 8 + i];
                 assert!(
                     (actual - expected).abs() < 1e-4,
                     "past={t} token={token} i={i} {actual} vs {expected}"
                 );
                 let idx = (i / 4 * (t + width) + t + token) * 4 + i % 4;
-                assert_eq!(dst[1][idx], a);
+                assert_eq!(dst[1][idx], a + query_at(token * 8 + i));
                 assert_eq!(dst[2][idx], 2. * a);
             }
         }

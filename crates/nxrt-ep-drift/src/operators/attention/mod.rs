@@ -263,12 +263,6 @@ impl AttentionSpec {
                 builder.reshape(&out, bhwc(&geometry.outputs[0]).ok_or_else(fail)?)?,
             ]);
         }
-        if past > 0 {
-            let past_k = builder.reshape(port(4)?, [1, batch * kh, past, depth])?;
-            let past_v = builder.reshape(port(5)?, [1, batch * kh, past, vd])?;
-            key = builder.concat(&[past_k, key], 2)?;
-            value = builder.concat(&[past_v, value], 2)?;
-        }
         let mask = geometry
             .mask
             .map(|[batches, heads, q, k]| {
@@ -338,6 +332,28 @@ impl AttentionSpec {
                 ))
                 || mask.is_none())
             && builder.supports_x_workgroup(128)?;
+        // A masked append can keep the physical history flat and read the
+        // projected rows separately. Preserve the score and value reductions.
+        let mut key_prefix = None;
+        let mut value_prefix = None;
+        if past > 0 {
+            if !self.present
+                && !flash_prefill
+                && queries > 1
+                && flat_key.is_none()
+                && flat_value.is_none()
+                && let Some(k) = lowering::flat_prefix(port(4)?, batch * kh, past, depth)?
+                && let Some(v) = lowering::flat_prefix(port(5)?, batch * kh, past, vd)?
+            {
+                key_prefix = Some(k);
+                value_prefix = Some(v);
+            } else {
+                let past_k = builder.reshape(port(4)?, [1, batch * kh, past, depth])?;
+                let past_v = builder.reshape(port(5)?, [1, batch * kh, past, vd])?;
+                key = builder.concat(&[past_k, key], 2)?;
+                value = builder.concat(&[past_v, value], 2)?;
+            }
+        }
         let mut output = if fuse_scores {
             if keys > 256 {
                 lowering::score_softmax_value_decode_split_k(
@@ -386,7 +402,7 @@ impl AttentionSpec {
                 value_layout,
             )?
         } else {
-            let logits = lowering::scores_with_flat_key(
+            let logits = lowering::scores_with_cache(
                 builder,
                 query,
                 key.clone(),
@@ -406,7 +422,7 @@ impl AttentionSpec {
                     exporter_bias: false,
                     empty_external_bias: false,
                 },
-                key_layout,
+                key_prefix.unwrap_or_else(|| key_layout.into()),
                 mask_limit.clone(),
             )?;
             let probability =
@@ -418,7 +434,7 @@ impl AttentionSpec {
                 false,
                 None,
                 bound,
-                value_layout,
+                value_prefix.unwrap_or_else(|| value_layout.into()),
             )?
         };
         if flags & 4 != 0 && queries > 1 && qh > 1 {
