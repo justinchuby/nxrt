@@ -31,6 +31,8 @@ mod convnext;
 mod dac;
 #[path = "support/deberta_v2_native.rs"]
 mod deberta_v2;
+#[path = "support/decision_transformer_native.rs"]
+mod decision_transformer;
 #[path = "support/dinov2_native.rs"]
 mod dinov2;
 #[path = "support/dinov3_vit_native.rs"]

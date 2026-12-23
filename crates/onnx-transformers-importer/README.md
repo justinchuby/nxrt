@@ -677,6 +677,16 @@ column, channel order and returns `projected_features` as
 dtype. The vision tower, image-token splicing, and text decoder are not
 part of this component.
 
+## Offline trajectory prediction
+
+`import_decision_transformer_checkpoint` imports original Float32
+`DecisionTransformerModel` weights. Supply batch-one `states`, `actions`,
+`returns_to_go`, Int64 `timesteps`, and Int64 binary `attention_mask` for
+the same nonempty trajectory. The graph returns `last_hidden_state`,
+`state_preds`, `action_preds`, and `return_preds` from a full causal pass.
+The reported `max_steps` counts trajectory steps, not interleaved tokens.
+No rewards, external cache, or environment interaction are part of the graph.
+
 ## Audio spectrogram transformer
 
 `import_ast_checkpoint` imports AST features or raw audio classification
