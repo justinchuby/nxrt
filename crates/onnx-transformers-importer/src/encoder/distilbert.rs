@@ -2,7 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, LayerRoles, hidden_states_head},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -41,6 +41,8 @@ struct DistilBertConfig {
     _pad_token_id: Option<IgnoredAny>,
     #[serde(rename = "qa_dropout")]
     _qa_dropout: Option<IgnoredAny>,
+    #[serde(rename = "output_past")]
+    _output_past: Option<IgnoredAny>,
     #[serde(rename = "seq_classif_dropout")]
     _seq_classif_dropout: Option<IgnoredAny>,
     // This affects initialization, not the table used in forward.
@@ -75,16 +77,12 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         .context("read DistilBERT config.json; supply the original data-only encoder config")?;
     let head = checkpoint_head(config.architectures.as_deref(), "DistilBert")?;
     task.validate_checkpoint(head, "DistilBERT")?;
-    let labels = head
-        .uses_label_mapping()
-        .then(|| {
-            label_count(
-                config.num_labels,
-                config.id2label.as_ref(),
-                config.label2id.as_ref(),
-            )
-        })
-        .transpose()?;
+    let labels = task_labels(
+        head,
+        config.num_labels,
+        config.id2label.as_ref(),
+        config.label2id.as_ref(),
+    )?;
     if task == EncoderTask::MaskedLanguage {
         ensure!(
             config
@@ -170,6 +168,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                             .or(config.tie_weights_legacy)
                             .unwrap_or(true);
                         return HEAD.bind(roles, source, &encoder, embedding, tied, activation);
+                    }
+                    if head == CheckpointHead::QuestionAnswering {
+                        return span_prediction(roles, hidden, task);
                     }
                     if let Some(labels) = labels {
                         if head == CheckpointHead::TokenClassification {

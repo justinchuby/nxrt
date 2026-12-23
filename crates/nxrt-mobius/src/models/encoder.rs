@@ -182,6 +182,8 @@ pub enum EncoderHead {
         output: LinearWeights,
         labels: usize,
     },
+    /// Emit separate `[1, sequence]` start and end logits from a two-column affine head.
+    SpanPrediction { output: LinearWeights },
     /// Emit one raw score per token as `[1, sequence]`.
     TokenScores(Box<TokenScoreHead>),
     /// Emit `[1, seq, vocab]` logits for masked diffusion language models
@@ -289,9 +291,15 @@ pub struct BuiltEncoderModel {
     pub output_dim: usize,
     pub max_sequence_length: usize,
     pub pooling: EncoderPooling,
+    /// Name of the first graph output; span models also publish `end_logits`.
     pub output_name: String,
     pub is_diffusion: bool,
     pub output_vocab: Option<usize>,
+}
+
+enum HeadValues {
+    Single(Value),
+    Span { start: Value, end: Value },
 }
 
 /// Optional explicit request ports for token-based encoders.
@@ -1189,7 +1197,7 @@ impl NonCausalEncoder {
                         for proj in projections {
                             x = self.make_linear(proj)?.forward(scope, x)?;
                         }
-                        Ok((x, "hidden_states".to_string(), *output_dim, false, None))
+                        Ok((HeadValues::Single(x), "hidden_states", *output_dim, false, None))
                     }
                     EncoderHead::MaskedLanguageModel(head) => {
                         let transformed = self.make_linear(&head.transform)?.forward(scope, x)?;
@@ -1197,8 +1205,8 @@ impl NonCausalEncoder {
                         let normed = self.apply_norm(scope, &head.norm, activated)?;
                         let logits = self.make_linear(&head.decoder)?.forward(scope, normed)?;
                         Ok((
-                            logits,
-                            "logits".into(),
+                            HeadValues::Single(logits),
+                            "logits",
                             head.vocab_size,
                             false,
                             Some(head.vocab_size),
@@ -1219,11 +1227,28 @@ impl NonCausalEncoder {
                             }
                         };
                         let logits = self.make_linear(&head.output)?.forward(scope, activated)?;
-                        Ok((logits, "logits".into(), head.labels, false, None))
+                        Ok((HeadValues::Single(logits), "logits", head.labels, false, None))
                     }
                     EncoderHead::TokenClassification { output, labels } => {
                         let logits = self.make_linear(output)?.forward(scope, x)?;
-                        Ok((logits, "logits".into(), *labels, false, None))
+                        Ok((HeadValues::Single(logits), "logits", *labels, false, None))
+                    }
+                    EncoderHead::SpanPrediction { output } => {
+                        let projection = self.make_linear(output)?;
+                        if projection.output_width() != 2 {
+                            return Err(bad(format!(
+                                "span output {:?} must have exactly two rows (start/end), got {}; restore the original question-answering head",
+                                output.weight, projection.output_width()
+                            )));
+                        }
+                        let logits = projection.forward(scope, x)?;
+                        let mut column = |index| scope.onnx(
+                            "Gather",
+                            &[(&logits).into(), Input::I64(index)],
+                            &[("axis", Attribute::Int(-1))],
+                        );
+                        Ok((HeadValues::Span { start: column(0)?, end: column(1)? },
+                            "start_logits", 1, false, None))
                     }
                     EncoderHead::TokenScores(head) => {
                         let transform = self.make_linear(&head.transform)?;
@@ -1239,7 +1264,7 @@ impl NonCausalEncoder {
                         let x = head.activation.forward(scope, x)?;
                         let logits = output.forward(scope, x)?;
                         let scores = scope.onnx("Squeeze", &[(&logits).into(), Input::Ints(&[-1])], &[])?;
-                        Ok((scores, "logits".into(), 1, false, None))
+                        Ok((HeadValues::Single(scores), "logits", 1, false, None))
                     }
                     EncoderHead::MaskedDiffusionLm {
                         output,
@@ -1247,8 +1272,8 @@ impl NonCausalEncoder {
                     } => {
                         let logits = self.make_linear(output)?.forward(scope, x)?;
                         Ok((
-                            logits,
-                            "logits".to_string(),
+                            HeadValues::Single(logits),
+                            "logits",
                             *output_vocab,
                             true,
                             Some(*output_vocab),
@@ -1257,7 +1282,13 @@ impl NonCausalEncoder {
                 }
             })?;
 
-        graph.output(&output_name, &final_out)?;
+        match final_out {
+            HeadValues::Single(value) => graph.output(output_name, &value)?,
+            HeadValues::Span { start, end } => {
+                graph.output(output_name, &start)?;
+                graph.output("end_logits", &end)?;
+            }
+        }
         let built_graph = graph.finish()?;
         let source_bindings: Vec<TensorBinding> = self.def.tensors.values().cloned().collect();
         Ok(BuiltEncoderModel {
@@ -1267,7 +1298,7 @@ impl NonCausalEncoder {
             output_dim,
             max_sequence_length: max_seq,
             pooling: self.def.pooling,
-            output_name,
+            output_name: output_name.into(),
             is_diffusion,
             output_vocab,
         })

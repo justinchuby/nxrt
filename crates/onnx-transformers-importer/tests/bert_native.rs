@@ -23,6 +23,8 @@ mod modernbert;
 mod mpnet;
 #[path = "support/poolformer_native.rs"]
 mod poolformer;
+#[path = "support/qa_native.rs"]
+mod qa;
 #[path = "support/rembert_native.rs"]
 mod rembert;
 #[path = "support/resnet_native.rs"]
@@ -943,7 +945,7 @@ fn bert_rejects_the_wrong_task_and_unsupported_source_contracts() {
     for (field, value) in [
         ("is_decoder", json!(true)),
         ("position_embedding_type", json!("relative_key")),
-        ("architectures", json!(["BertForQuestionAnswering"])),
+        ("architectures", json!(["BertForMultipleChoice"])),
         ("auto_map", json!({"AutoModel": "other.Model"})),
     ] {
         let mut config = config(false);

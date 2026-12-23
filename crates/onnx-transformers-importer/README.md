@@ -369,6 +369,13 @@ directly to each encoder row and returns raw Float32 `[1, sequence, num_labels]`
 it does not zero the logits at masked token positions. Feature extraction
 can also load these checkpoints without retaining their classifier.
 
+`import_question_answering_checkpoint` selects extractive
+`ForQuestionAnswering` checkpoints for BERT, MegatronBERT, RemBERT, ALBERT,
+DistilBERT, ELECTRA, RoFormer, MPNet, and the supported RoBERTa and Data2VecText
+profiles. It returns separate Float32 `[1, sequence]` `start_logits` and
+`end_logits` in that order. The original two-row prediction matrix remains
+intact. Tokenization and selecting spans from the logits are caller-owned.
+
 ## Encoder-decoder generation
 
 `import_encoder_decoder_checkpoint` exports two opset-29 graphs for

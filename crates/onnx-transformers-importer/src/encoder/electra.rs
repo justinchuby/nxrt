@@ -2,7 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, BERT_LAYERS, hidden_states_head, omit},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::MaskedLmRoles,
 };
 use crate::config::declared_dtype;
@@ -112,14 +112,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
             Head::Encoder(head)
         }
     };
-    let labels = if matches!(head, Head::Encoder(h) if h.uses_label_mapping()) {
-        Some(label_count(
-            c.num_labels,
-            c.id2label.as_ref(),
-            c.label2id.as_ref(),
-        )?)
-    } else {
-        None
+    let labels = match head {
+        Head::Encoder(h) => task_labels(h, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?,
+        Head::Discriminator => None,
     };
     ensure!(
         !c.is_decoder.unwrap_or(false) && !c.add_cross_attention.unwrap_or(false),
@@ -221,6 +216,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                             labels.context("resolve the ELECTRA token label count")?,
                             task,
                         );
+                    }
+                    Head::Encoder(CheckpointHead::QuestionAnswering) => {
+                        return span_prediction(roles, hidden, task);
                     }
                     Head::Discriminator => {
                         if task == EncoderTask::ReplacedTokenDetection {

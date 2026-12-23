@@ -2,7 +2,7 @@ use super::{
     CheckpointHead, EncoderTask, PreparedEncoder,
     absolute::{AbsoluteEncoder, BERT_LAYERS, PositionEncoding, hidden_states_head},
     checkpoint_head,
-    classification::{ClassifierRoles, label_count, token_classifier},
+    classification::{ClassifierRoles, span_prediction, task_labels, token_classifier},
     masked_lm::BERT_HEAD,
 };
 use crate::config::declared_dtype;
@@ -69,10 +69,7 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
         .context("read RoFormer config.json; supply the original data-only RoFormer config")?;
     let head = checkpoint_head(c.architectures.as_deref(), "RoFormer")?;
     task.validate_checkpoint(head, "RoFormer")?;
-    let labels = head
-        .uses_label_mapping()
-        .then(|| label_count(c.num_labels, c.id2label.as_ref(), c.label2id.as_ref()))
-        .transpose()?;
+    let labels = task_labels(head, c.num_labels, c.id2label.as_ref(), c.label2id.as_ref())?;
     ensure!(
         !c.is_decoder.unwrap_or(false) && !c.add_cross_attention.unwrap_or(false),
         "RoFormer encoder import requires bidirectional self-attention; supply a checkpoint without decoder or cross-attention settings"
@@ -171,6 +168,9 @@ pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder
                             labels.context("resolve the RoFormer token label count")?,
                             task,
                         );
+                    }
+                    CheckpointHead::QuestionAnswering => {
+                        return span_prediction(roles, hidden, task);
                     }
                     CheckpointHead::Base => {}
                 }
