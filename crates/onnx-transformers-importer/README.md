@@ -27,6 +27,13 @@ let graph = imported.model.graph;
 let weights = imported.weights; // Keep with the graph; owns the original byte windows.
 ```
 
+OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,
+input-major Conv1D projections, and a LayerNorm after each residual branch,
+without a final LayerNorm. Both the original bare namespace and
+`transformer.`-prefixed checkpoints are supported. The original `afn="gelu"`
+uses tanh-approximated GELU. This profile exposes token IDs and positions,
+not optional token-type embeddings.
+
 GPT-2 uses learned absolute positions, fused Q/K/V, affine LayerNorm, and
 the original biased Conv1D projections. Its native `[input, output]` weights
 remain mapped in their original order and use `Gemm` without transposing the
@@ -183,7 +190,7 @@ attention and logits caps. Null caps remain disabled.
 Text-only Gemma 3 additionally applies offset RMSNorm to each Q/K head and
 supports independent default or linear RoPE for full and sliding layers.
 Multimodal Gemma 3 checkpoints are not admitted by this text profile.
-Outside GPT-2, projections retain Transformers' `[output, input]` rows even
+Outside the Conv1D profiles, projections retain Transformers' `[output, input]` rows even
 for square matrices. The model uses the same Mobius dense decoder as GGUF,
 but each importer keeps the checkpoint's own rotary basis. The graph has
 `input_ids`, `position_ids`, and append-only K/V ports, and returns `logits`,

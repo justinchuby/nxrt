@@ -1,17 +1,17 @@
 use crate::{
-    Roles,
     config::declared_dtype,
-    gpt_decoder::{GptDecoder, Position, Projections, omit_legacy_attention_buffers},
+    gpt_decoder::{
+        GPT_LEARNED_POSITION, GPT_TOKEN_EMBEDDING, GptDecoder, NormPlacement, Position,
+        Projections, omit_legacy_attention_buffers,
+    },
     resolver::PreparedDecoder,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    component::LinearWeights,
     models::dense::{QkvWeights, ResidualKind},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
-use std::collections::BTreeSet;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -226,7 +226,7 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
                 config.rotary != Some(true) && config.rotary_dim.is_none(),
                 "{name} uses learned positions; restore a {class} config without rotary dimensions"
             );
-            (Position::Learned, ResidualKind::Sequential)
+            (GPT_LEARNED_POSITION, ResidualKind::Sequential)
         }
         Family::GptJ => {
             ensure!(
@@ -258,7 +258,9 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
         activation,
         tied: config.tie_word_embeddings.unwrap_or(family != Family::GptJ),
         head_bias: family == Family::GptJ,
+        token_embedding: GPT_TOKEN_EMBEDDING,
         position,
+        norm_placement: NormPlacement::PreResidual,
         residual,
         attention_scale: (config.scale_attn_weights == Some(false)).then_some(1.),
     };
@@ -318,39 +320,5 @@ fn prepare(bytes: &[u8], family: Family) -> Result<PreparedDecoder> {
             })
         }));
     }
-    let qkv = decoder
-        .hidden
-        .checked_mul(3)
-        .filter(|&n| i64::try_from(n).is_ok())
-        .context("GPT-2 3*n_embd exceeds ONNX Int64; restore the original QKV dimensions")?;
-    Ok(Box::new(move |source| {
-        let hidden = decoder.hidden;
-        let mut input_major_projections = BTreeSet::new();
-        let mut conv1d =
-            |roles: &mut Roles<'_>, stem: &str, input, output| -> Result<LinearWeights> {
-                let weight = roles.take(&format!("{stem}.weight"), &[input, output])?;
-                input_major_projections.insert(weight.clone());
-                Ok(LinearWeights {
-                    weight,
-                    bias: Some(roles.take(&format!("{stem}.bias"), &[output])?),
-                    scale: None,
-                })
-            };
-        let mut definition = decoder.bind(dtype, source, |roles, stem, _| {
-            omit_legacy_attention_buffers(roles, &format!("{stem}.attn"), decoder.positions)?;
-            Ok(Projections {
-                qkv: QkvWeights::Fused {
-                    projection: conv1d(roles, &format!("{stem}.attn.c_attn"), hidden, qkv)?,
-                    widths: [hidden; 3],
-                    output_biases: None,
-                },
-                output: conv1d(roles, &format!("{stem}.attn.c_proj"), hidden, hidden)?,
-                up: conv1d(roles, &format!("{stem}.mlp.c_fc"), hidden, inner)?,
-                down: conv1d(roles, &format!("{stem}.mlp.c_proj"), inner, hidden)?,
-                window: None,
-            })
-        })?;
-        definition.model_extensions.input_major_projections = input_major_projections;
-        Ok(definition)
-    }))
+    decoder.prepare_conv1d(dtype)
 }

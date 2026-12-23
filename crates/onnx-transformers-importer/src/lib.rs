@@ -9,6 +9,7 @@ mod gpt_decoder;
 mod gpt_neo;
 mod gpt_neox;
 mod mpt;
+mod openai_gpt;
 mod opt;
 mod registry;
 mod resolver;
