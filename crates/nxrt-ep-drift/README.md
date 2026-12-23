@@ -90,7 +90,14 @@ shapes whose known dimensions exceed that limit for every nonempty feed.
 A nonfinite GPU result does not establish that the exact inverse overflows.
 Any failure leaves the entire output unchanged.
 
-### Single-query attention and mapped inputs on Metal
+### Cached attention and mapped inputs on Metal
+
+For ONNX Attention with matching FP16 or BF16 ports, Drift can read a
+head-major past and return head-major presents with either rank-three
+or rank-four Q/K/V. Short causal appends can reuse padded history and
+publish just the new block from the GPU. The host still supplies and
+receives dense logical histories. Online softmax accumulates in FP32.
+A local left window requires exact positions and skips padded reuse.
 
 For eligible single-query attention with more than 256 keys, Drift
 partitions unpacked FP32 KV across 16 workgroups per query head. The

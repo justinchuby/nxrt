@@ -15,7 +15,8 @@ struct Port {
 
 struct Write {
     output: usize,
-    dst: Vec<f32>,
+    // Word-aligned scratch for one block of FP32 values or packed half pairs.
+    dst: Vec<u32>,
     packed_heads: Option<usize>,
     output_stride: Vec<i64>,
 }
@@ -213,7 +214,7 @@ impl Bucket {
             if node.op_type != "Attention" || !node.is_default_domain() {
                 continue;
             }
-            if half_attention::is_half(graph, node) {
+            if half_attention::is_half(graph, node) && node.inputs().len() == 3 {
                 if !half_attention::admits(graph, node)
                     || !node
                         .attributes
@@ -319,10 +320,15 @@ impl Bucket {
                 let Some(output) = g.outputs().iter().position(|&v| v == y) else {
                     return Ok(None);
                 };
+                let dtype = g.value(x).dtype();
+                let bytes = match dtype {
+                    DataType::Float32 => 4,
+                    DataType::Float16 | DataType::BFloat16 => 2,
+                    _ => return Ok(None),
+                };
                 if graph.outputs().contains(&x)
                     || !g.uses(y).is_empty()
-                    || g.value(x).dtype() != DataType::Float32
-                    || g.value(y).dtype() != DataType::Float32
+                    || g.value(y).dtype() != dtype
                     || !matches!(
                         parent.graph.value(x).shape().get(2),
                         Some(nxrt_ir::Dim::Symbolic(_))
@@ -335,6 +341,7 @@ impl Bucket {
                     return Ok(None);
                 };
                 if t != past
+                    || (bytes == 2 && !d.is_multiple_of(2))
                     || logical_shape(graph, y)? != [b, h, t + width, d]
                     || shape.contains(&0)
                 {
@@ -360,7 +367,7 @@ impl Bucket {
                 };
                 let ys = logical_shape(graph, delta)?;
                 if (ys != [b, h, width, d] && ys != [b, width, h * d])
-                    || graph.value(delta).dtype() != DataType::Float32
+                    || graph.value(delta).dtype() != dtype
                     || result_ids.contains(&delta)
                     || graph.value(delta).producer().is_none()
                 {
@@ -380,12 +387,12 @@ impl Bucket {
                 ports.push(Port {
                     input,
                     rows: b * h,
-                    row_bytes: d * 4,
+                    row_bytes: d * bytes,
                     input_stride: compute_contiguous_strides(&xs)
                         .map_err(|e| invalid(e.to_string()))?,
                     write: Some(Write {
                         output,
-                        dst: vec![0.; b * h * width * d],
+                        dst: vec![0; (b * h * width * d * bytes).div_ceil(4)],
                         packed_heads: (ys.len() == 3 && width > 1 && h > 1).then_some(h),
                         output_stride: compute_contiguous_strides(&ys)
                             .map_err(|e| invalid(e.to_string()))?,
@@ -549,11 +556,11 @@ impl Bucket {
                 if !y.is_contiguous()
                     || !y.device.is_host_accessible()
                     || y.shape != shapes[w.output]
-                    || y.dtype != DataType::Float32
+                    || y.dtype != *dtype
                     || y.is_absent()
                 {
                     return Err(invalid(
-                        "Drift KV requires a dense host FP32 present tensor matching the appended length",
+                        "Drift KV requires a dense host present tensor matching the history dtype and appended length",
                     ));
                 }
                 if mirror {
@@ -565,7 +572,7 @@ impl Bucket {
                 }
                 outs[w.output] = TensorMut::new(
                     DevicePtrMut(w.dst.as_mut_ptr().cast()),
-                    DataType::Float32,
+                    *dtype,
                     &self.kernel.output_shapes[w.output].1,
                     &w.output_stride,
                     host,
@@ -1157,4 +1164,156 @@ fn early_publication_requires_disjoint_dense_views() {
         DeviceId::cpu(),
     );
     assert!(!disjoint_outputs(&[strided], &[out(16)]));
+}
+
+#[cfg(test)]
+fn half_append_graph(dtype: DataType, width: usize) -> Graph {
+    use nxrt_ir::{Attribute, Dim};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let past = Dim::Symbolic(g.intern_symbol("past"));
+    let total = Dim::Symbolic(g.intern_symbol("total"));
+    let [q, x, k, v, y] = [(); 5].map(|_| g.create_value(dtype, static_shape([1, width, 8])));
+    let [pk, pv, nk, nv] = [past, past, total, total].map(|t| {
+        g.create_value(
+            dtype,
+            vec![Dim::Static(1), Dim::Static(2), t, Dim::Static(4)],
+        )
+    });
+    g.set_inputs(vec![q, x, pk, pv]);
+    g.set_outputs(vec![y, nk, nv]);
+    g.insert_node(Node::new(NodeId(0), "Add", vec![Some(q), Some(q)], vec![k]));
+    g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(q)], vec![v]));
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
+        vec![y, nk, nv],
+    );
+    for name in ["q_num_heads", "kv_num_heads"] {
+        node.attributes.insert(name.into(), Attribute::Int(2));
+    }
+    node.attributes
+        .insert("is_causal".into(), Attribute::Int(1));
+    g.insert_node(node);
+    g
+}
+
+#[test]
+fn half_append_checks_cache_precision_and_rank() {
+    let mut g = half_append_graph(DataType::Float16, 3);
+    let id = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Attention")
+        .unwrap()
+        .id();
+    assert!(half_attention::admits(&g, g.node(id)));
+    let pk = g.inputs()[2];
+    g.value_mut(pk).set_dtype(DataType::BFloat16);
+    assert!(!half_attention::admits(&g, g.node(id)));
+    g.value_mut(pk).set_dtype(DataType::Float16);
+    g.value_mut(pk).set_shape(static_shape([1, 2, 4]));
+    assert!(!half_attention::admits(&g, g.node(id)));
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_half_append_causal_cache() -> anyhow::Result<()> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    for f in [DataType::Float16, DataType::BFloat16] {
+        let encode = |v| {
+            if f == DataType::Float16 {
+                half::f16::from_f32(v).to_bits()
+            } else {
+                half::bf16::from_f32(v).to_bits()
+            }
+        };
+        for width in [1, 3, 33] {
+            let g = half_append_graph(f, width);
+            let kernel = prepare(backend.primitive_api.clone(), &g)?;
+            for t in [0, 2, 7, 1, 1024] {
+                let one = [1, width, 8];
+                let prev = [1, 2, t, 4];
+                let next = [1, 2, t + width, 4];
+                let stride = compute_contiguous_strides(&prev)?;
+                let dst_stride = compute_contiguous_strides(&next)?;
+                let row = compute_contiguous_strides(&one)?;
+                let data = [
+                    vec![encode(1.); 8 * width],
+                    (1..=8 * width).map(|i| encode((i % 61) as f32)).collect(),
+                    vec![encode(3.); t * 8],
+                    vec![encode(-1.); t * 8],
+                ];
+                let feeds: Vec<_> = data
+                    .iter()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        TensorView::new(
+                            DevicePtr(x.as_ptr().cast()),
+                            f,
+                            if i < 2 { &one } else { &prev },
+                            if i < 2 { &row } else { &stride },
+                            DeviceId::cpu(),
+                        )
+                    })
+                    .collect();
+                let mut dst = [
+                    vec![0xffffu16; 8 * width],
+                    vec![0xffffu16; (t + width) * 8],
+                    vec![0xffffu16; (t + width) * 8],
+                ];
+                let mut outs: Vec<_> = dst
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, x)| {
+                        TensorMut::new(
+                            DevicePtrMut(x.as_mut_ptr().cast()),
+                            f,
+                            if i == 0 { &one } else { &next },
+                            if i == 0 { &row } else { &dst_stride },
+                            DeviceId::cpu(),
+                        )
+                    })
+                    .collect();
+                kernel.execute(&feeds, &mut outs)?;
+                for h in 0..2 {
+                    for d in 0..4 {
+                        // Scaled QK scores are 6 for past keys and 4 for new keys.
+                        let mass = t as f32 * 2f32.exp();
+                        let mut sum = -mass;
+                        for j in 0..t + width {
+                            let idx = (h * (t + width) + j) * 4 + d;
+                            if j < t {
+                                assert_eq!(dst[1][idx], encode(3.));
+                                assert_eq!(dst[2][idx], encode(-1.));
+                            } else {
+                                let i = (j - t) * 8 + h * 4 + d;
+                                let value = ((i + 1) % 61) as f32 + 1.;
+                                sum += value;
+                                assert_eq!(dst[1][idx], encode(2.));
+                                assert_eq!(dst[2][idx], encode(value));
+                                assert_eq!(
+                                    dst[0][i],
+                                    encode(sum / (mass + (j - t + 1) as f32)),
+                                    "{f:?} t={t} width={width} i={i}"
+                                );
+                            }
+                        }
+                    }
+                }
+                if t > 0 && width <= 32 {
+                    let symbolic = kernel
+                        .as_ref()
+                        .as_any()
+                        .downcast_ref::<SymbolicGraph>()
+                        .unwrap();
+                    assert!(symbolic.specializations.lock().unwrap().bucket.is_some());
+                }
+            }
+        }
+    }
+    Ok(())
 }

@@ -7062,7 +7062,10 @@ MAIN_FUNCTION($0) {{
                 .collect::<Result<Vec<_>>>()?;
             if half_attention::is_half(graph, node) {
                 let inputs = node
-                    .input_values()
+                    .inputs()
+                    .iter()
+                    .zip(&shapes)
+                    .filter_map(|(slot, shape)| slot.filter(|_| !shape.contains(&0)))
                     .map(|arg| bind_value(graph, &mut builder, &mut values, arg))
                     .collect::<Result<Vec<_>>>()?;
                 let result = half_attention::emit(
@@ -7074,7 +7077,7 @@ MAIN_FUNCTION($0) {{
                     &mut builder,
                     subgroup,
                 )?;
-                values.insert(node.output_values().next().unwrap(), result);
+                values.extend(node.output_values().zip(result));
                 continue;
             }
             let sparse_source = sparse_attention_indices.remove(&id);

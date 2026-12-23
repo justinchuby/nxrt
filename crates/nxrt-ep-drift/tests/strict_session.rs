@@ -26364,57 +26364,74 @@ fn strict_int64_clip_projection() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_multi_row_attention_append() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
-    let mut graph = Graph::new();
-    graph.set_opset_import("", 29);
-    let past = Dim::Symbolic(graph.intern_symbol("past"));
-    let total = Dim::Symbolic(graph.intern_symbol("total"));
-    let dtype = DataType::Float32;
-    let state = |s| vec![Dim::Static(1), Dim::Static(2), s, Dim::Static(1)];
-    let q = graph.create_named_value("q", dtype, static_shape([1, 2, 4]));
-    let k = graph.create_named_value("k", dtype, static_shape([1, 2, 2]));
-    let v = graph.create_named_value("v", dtype, static_shape([1, 2, 2]));
-    let pk = graph.create_named_value("pk", dtype, state(past));
-    let pv = graph.create_named_value("pv", dtype, state(past));
-    let y = graph.create_named_value("y", dtype, static_shape([1, 2, 4]));
-    let key = graph.create_named_value("key", dtype, state(total));
-    let value = graph.create_named_value("value", dtype, state(total));
-    graph.set_inputs(vec![q, k, v, pk, pv]);
-    graph.set_outputs(vec![y, key, value]);
-    let mut node = Node::new(
-        NodeId(0),
-        "Attention",
-        vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
-        vec![y, key, value],
-    );
-    for (name, n) in [("q_num_heads", 4), ("kv_num_heads", 2), ("is_causal", 1)] {
-        node.attributes.insert(name.into(), Attribute::Int(n));
-    }
-    graph.insert_node(node);
-    let mut session = build(graph)?;
-    let q = Tensor::from_f32(&[1, 2, 4], &[0.; 8])?;
-    let k = Tensor::from_f32(&[1, 2, 2], &[1., 2., 3., 4.])?;
-    let v = Tensor::from_f32(&[1, 2, 2], &[2., 4., 8., 16.])?;
-    for n in [3, 4, 2, 128, 129, 3] {
-        let shape = [1, 2, n, 1];
-        let pk = Tensor::from_f32(&shape, &vec![5.; 2 * n])?;
-        let pv = Tensor::from_f32(&shape, &vec![1.; 2 * n])?;
-        let out = session.run(&[("q", &q), ("k", &k), ("v", &v), ("pk", &pk), ("pv", &pv)])?;
-        for (i, x) in out[0].to_vec_f32().into_iter().enumerate() {
-            let expected = (n as f32 + [2., 4., 10., 20.][i / 2]) / (n + 1 + i / 4) as f32;
-            assert!(
-                (x - expected).abs() < 1e-5,
-                "past={n}, index={i}, {x} vs {expected}"
-            );
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let past = Dim::Symbolic(graph.intern_symbol("past"));
+        let total = Dim::Symbolic(graph.intern_symbol("total"));
+
+        let state = |s| vec![Dim::Static(1), Dim::Static(2), s, Dim::Static(1)];
+        let q = graph.create_named_value("q", dtype, static_shape([1, 2, 4]));
+        let k = graph.create_named_value("k", dtype, static_shape([1, 2, 2]));
+        let v = graph.create_named_value("v", dtype, static_shape([1, 2, 2]));
+        let pk = graph.create_named_value("pk", dtype, state(past));
+        let pv = graph.create_named_value("pv", dtype, state(past));
+        let y = graph.create_named_value("y", dtype, static_shape([1, 2, 4]));
+        let key = graph.create_named_value("key", dtype, state(total));
+        let value = graph.create_named_value("value", dtype, state(total));
+        graph.set_inputs(vec![q, k, v, pk, pv]);
+        graph.set_outputs(vec![y, key, value]);
+        let mut node = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), None, Some(pk), Some(pv)],
+            vec![y, key, value],
+        );
+        for (name, n) in [("q_num_heads", 4), ("kv_num_heads", 2), ("is_causal", 1)] {
+            node.attributes.insert(name.into(), Attribute::Int(n));
         }
-        for (y, fill, tail) in [
-            (&out[1], 5., [1., 3., 2., 4.]),
-            (&out[2], 1., [2., 8., 4., 16.]),
-        ] {
-            assert_eq!(y.shape, [1, 2, n + 2, 1]);
-            assert_eq!(
-                y.to_vec_f32(),
-                [&vec![fill; n][..], &tail[..2], &vec![fill; n], &tail[2..]].concat()
-            );
+        graph.insert_node(node);
+        let mut session = build(graph)?;
+        let q = elementary_contrib_tensor(dtype, &[1, 2, 4], &[0.; 8])?;
+        let k = elementary_contrib_tensor(dtype, &[1, 2, 2], &[1., 2., 3., 4.])?;
+        let v = elementary_contrib_tensor(dtype, &[1, 2, 2], &[2., 4., 8., 16.])?;
+        for n in [3, 4, 2, 128, 129, 3] {
+            let shape = [1, 2, n, 1];
+            let pk = elementary_contrib_tensor(dtype, &shape, &vec![5.; 2 * n])?;
+            let pv = elementary_contrib_tensor(dtype, &shape, &vec![1.; 2 * n])?;
+            let out = session.run(&[("q", &q), ("k", &k), ("v", &v), ("pk", &pk), ("pv", &pv)])?;
+            let expected = (0..8)
+                .map(|i| (n as f32 + [2., 4., 10., 20.][i / 2]) / (n + 1 + i / 4) as f32)
+                .collect::<Vec<_>>();
+            if dtype == DataType::Float32 {
+                for (i, x) in out[0].to_vec_f32().into_iter().enumerate() {
+                    let expected = expected[i];
+                    assert!(
+                        (x - expected).abs() < 1e-5,
+                        "past={n}, index={i}, {x} vs {expected}"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    out[0].as_bytes(),
+                    elementary_contrib_tensor(dtype, &[1, 2, 4], &expected)?.as_bytes()
+                );
+            }
+            for (y, fill, tail) in [
+                (&out[1], 5., [1., 3., 2., 4.]),
+                (&out[2], 1., [2., 8., 4., 16.]),
+            ] {
+                assert_eq!(y.shape, [1, 2, n + 2, 1]);
+                assert_eq!(
+                    y.as_bytes(),
+                    elementary_contrib_tensor(
+                        dtype,
+                        &y.shape,
+                        &[&vec![fill; n][..], &tail[..2], &vec![fill; n], &tail[2..]].concat()
+                    )?
+                    .as_bytes()
+                );
+            }
         }
     }
     Ok(())
