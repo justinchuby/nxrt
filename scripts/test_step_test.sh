@@ -218,40 +218,19 @@ STATUS=$?
 check "run_test_step propagates a real failure's exit status" \
     "$([ "$STATUS" = "101" ] && echo 0 || echo 1)" "$OUT"
 
-# ─── Wiring: native oracle steps (#2055) ─────────────────────────────────
-# These steps select tests by name/module path, and libtest exits 0 on a
-# filter that matches nothing. Asserting the guard exists is not enough; assert
-# each filter is actually routed through it.
+# ─── Wiring: name-filtered steps (#2055) ─────────────────────────────────
+# Some steps select tests by name/module path, and libtest exits 0 on a filter
+# that matches nothing. Every such step must be routed through the guard.
 
 CI="$ROOT/.github/workflows/ci.yml"
 
-check "the Rust quality lane sources this wrapper" \
+check "ci.yml sources this wrapper" \
     "$(grep -q 'scripts/test_step\.sh' "$CI" && echo 0 || echo 1)" \
-    "ci.yml does not source scripts/test_step.sh -- the native steps are unguarded"
+    "ci.yml does not source scripts/test_step.sh -- its name-filtered steps are unguarded"
 
-for filter in \
-    native_kernel_reference:: \
-    conv_native_reference \
-    native_dispatch_observation
-do
-    # The filter must appear inside a `run_test_step` invocation, not merely
-    # somewhere in the file: a step that still shells out to a bare `cargo
-    # test` would satisfy a naive grep for the filter alone.
-    check "the '$filter' native oracle step runs through run_test_step" \
-        "$(awk -v f="$filter" '
-            /run_test_step/ { armed = 1 }
-            /^      - name:/ { armed = 0 }
-            armed && index($0, f) { found = 1 }
-            END { exit(found ? 0 : 1) }
-        ' "$CI" && echo 0 || echo 1)" \
-        "ci.yml runs '$filter' outside the guard, so an empty filter there is still green"
-done
-
-# The three cells above pin the filters that exist today. This one is the
-# forward-looking half: ANY `cargo test` step in ci.yml that carries a bare
-# name filter must be routed through the guard. Without it, #2055 is fixed for
-# exactly three steps and reopens the moment a fourth is added -- which is how
-# the hole got here in the first place.
+# ANY `cargo test` step in ci.yml that carries a bare name filter must be
+# routed through the guard. Pinning today's filters alone would leave #2055
+# open for the next step added -- which is how the hole got here.
 #
 # A "bare name filter" is a positional argument: a token that is not an option
 # and not the value of one. That is the only selector libtest does not police;
@@ -488,9 +467,9 @@ check "MUTATION: the detector finds an unguarded filtered step" \
 # whole point of this file is that "it looks like it only emits -p" is the
 # kind of claim that is wrong exactly when it matters.
 #
-# Only `cargo-args` substitutions are generators: their expansion lands *in* a
-# cargo command line, which is what makes a bare word there a silent test
-# filter. The same script also answers `verify`, which is a checker -- prose on
+# Only `cargo-args` and the CUDA `--host-target-args` substitutions are
+# generators: their expansion lands *in* a cargo command line, which is what
+# makes a bare word there a silent test filter. The same script also answers `verify`, which is a checker -- prose on
 # stdout, the exit status is the signal, never substituted into cargo. Running
 # one of those as if it were a generator reports a defect that is not there
 # (it did: a `verify` call carrying a loop variable is unexpandable here, so
@@ -542,7 +521,7 @@ misclassified_subs() {
                     if (!artifact_assignment(body))
                         print name ": artifact path must be assigned outside cargo arguments: $(python" body ")"
                 } else if (block ~ /cargo /) {
-                    if (body !~ /workspace_test_packages\.py cargo-args /)
+                    if (body !~ /workspace_test_packages\.py cargo-args / && body !~ /verify_cuda_test_honesty\.py --host-target-args$/)
                         print name ": in a cargo step but not a generator: $(python" body ")"
                 } else if (body !~ /workspace_test_packages\.py (verify|verify-required-tier|self-test)( |$|\))/) {
                     print name ": outside a cargo step and not a known checker: $(python" body ")"
@@ -563,7 +542,7 @@ misclassified_subs() {
 }
 
 SUBS="$(python_subs "$CI")"
-ARGS_SUBS="$(printf '%s\n' "$SUBS" | grep -F 'cargo-args ' || true)"
+ARGS_SUBS="$(printf '%s\n' "$SUBS" | grep -E -e 'cargo-args |--host-target-args\)$' || true)"
 check "ci.yml's package-list generators are actually enumerated" \
     "$([ -n "$ARGS_SUBS" ] && echo 0 || echo 1)" \
     "found no \$(python ... cargo-args ...) substitutions in ci.yml -- the cell below would be vacuous"
@@ -583,7 +562,7 @@ while IFS= read -r sub; do
             -*) prev="$tok"; continue ;;
         esac
         case "$prev" in
-            -p|--package|--exclude) prev=""; continue ;;
+            -p|--package|--exclude|--test) prev=""; continue ;;
         esac
         BAD_SUB="$BAD_SUB [$sub emits bare token: $tok]"
         break
@@ -668,7 +647,7 @@ check "MUTATION: artifact paths cannot become cargo filters directly, via variab
     "expected both artifact-filter hazards to be refused, got [$ARTIFACT_BAD]"
 
 echo ""
-EXPECTED=40
+EXPECTED=37
 TOTAL=$((PASS + FAIL))
 if [ "$TOTAL" -ne "$EXPECTED" ]; then
     echo "✗ $TOTAL assertions ran, expected $EXPECTED — a cell was added or lost" >&2

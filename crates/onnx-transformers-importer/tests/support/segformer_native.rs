@@ -1,7 +1,10 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_image_classification_checkpoint};
+use onnx_transformers_importer::{
+    ImageFeatureLayout, ImportOptions, import_image_classification_checkpoint,
+    import_image_feature_checkpoint,
+};
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
 
@@ -286,7 +289,7 @@ fn attention(
     })
 }
 
-fn reference(
+fn feature_reference(
     weights: &Weights,
     pix: &[f32],
     h: usize,
@@ -294,7 +297,7 @@ fn reference(
     widths: [usize; 2],
     epsilon: f32,
     adaptive: bool,
-) -> Vec<f32> {
+) -> Grid {
     let rows = (0..h * w).map(|i| vec![pix[i], pix[h * w + i]]).collect();
     let mut x = Grid { h, w, rows };
     for (i, &depth) in DEPTHS.iter().enumerate() {
@@ -336,6 +339,19 @@ fn reference(
         }
         x = x.norm(weights, &format!("{stage}.layer_norm"), epsilon);
     }
+    x
+}
+
+fn reference(
+    weights: &Weights,
+    pix: &[f32],
+    h: usize,
+    w: usize,
+    widths: [usize; 2],
+    epsilon: f32,
+    adaptive: bool,
+) -> Vec<f32> {
+    let x = feature_reference(weights, pix, h, w, widths, epsilon, adaptive);
     let pooled: Vec<_> = (0..x.rows[0].len())
         .map(|c| x.rows.iter().map(|row| row[c]).sum::<f32>() / x.rows.len() as f32)
         .collect();
@@ -694,4 +710,173 @@ fn pvt_v2_linear_requires_pointwise_reduction_weights() {
         text.contains("attention.spatial_reduction.weight") && text.contains("[4, 4, 1, 1]"),
         "{text}"
     );
+}
+
+#[test]
+fn spatial_reduction_features_keep_the_original_layout_without_classifier() {
+    enum Checkpoint {
+        Segformer {
+            legacy: bool,
+            wrapped: bool,
+            tokens: bool,
+        },
+        PvtV2 {
+            wrapped: bool,
+            adaptive: bool,
+        },
+    }
+
+    for checkpoint in [
+        Checkpoint::Segformer {
+            legacy: true,
+            wrapped: false,
+            tokens: true,
+        },
+        Checkpoint::Segformer {
+            legacy: false,
+            wrapped: true,
+            tokens: false,
+        },
+        Checkpoint::PvtV2 {
+            wrapped: false,
+            adaptive: false,
+        },
+        Checkpoint::PvtV2 {
+            wrapped: true,
+            adaptive: true,
+        },
+    ] {
+        let (cfg, prefix, wrapped, tokens, widths, epsilon, adaptive) = match checkpoint {
+            Checkpoint::Segformer {
+                wrapped, tokens, ..
+            } => {
+                let mut cfg = config(!tokens);
+                if !wrapped {
+                    cfg["architectures"] = json!(["SegformerModel"]);
+                }
+                (cfg, "segformer.", wrapped, tokens, WIDTHS, 1e-5, false)
+            }
+            Checkpoint::PvtV2 { wrapped, adaptive } => {
+                let mut cfg = pvt_config(true);
+                if !wrapped {
+                    cfg["architectures"] = json!(["PvtV2Model"]);
+                }
+                cfg["reshape_last_stage"] = json!(false);
+                cfg["linear_attention"] = json!(adaptive);
+                (
+                    cfg,
+                    "pvt_v2.",
+                    wrapped,
+                    false,
+                    PVT_WIDTHS,
+                    PVT_EPSILON,
+                    adaptive,
+                )
+            }
+        };
+        let root = tempfile::tempdir().unwrap();
+        let weights = fixture(widths, adaptive);
+        let key = |name: &str| {
+            let name = match checkpoint {
+                Checkpoint::Segformer { legacy: true, .. } => legacy_key(name),
+                Checkpoint::Segformer { legacy: false, .. } => name.to_owned(),
+                Checkpoint::PvtV2 { .. } => pvt_key(name),
+            };
+            if wrapped {
+                name
+            } else {
+                name.strip_prefix(prefix).unwrap_or(&name).to_owned()
+            }
+        };
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &cfg,
+            |name| (wrapped || !name.starts_with("classifier.")).then(|| key(name)),
+            &[],
+        );
+        let imported = import_image_feature_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{prefix} wrapped={wrapped}: {e:#}"));
+        let hidden = widths[1];
+        assert_eq!(
+            imported.layout,
+            if tokens {
+                ImageFeatureLayout::DynamicTokens {
+                    hidden_size: hidden,
+                }
+            } else {
+                ImageFeatureLayout::Nchw { channels: hidden }
+            }
+        );
+        assert!(imported.pixel_dimensions.is_none());
+        assert_eq!(imported.graph.opset_import(""), Some(29));
+        assert!(
+            imported
+                .graph
+                .nodes()
+                .values()
+                .all(|n| n.is_default_domain())
+        );
+        assert!(
+            imported
+                .weights
+                .named_initializer("classifier.weight")
+                .is_none()
+        );
+        assert!(
+            imported
+                .weights
+                .named_initializer("classifier.bias")
+                .is_none()
+        );
+        let name = key("segformer.stages.1.layer_norm.weight");
+        let retained = imported.weights.named_initializer(&name).unwrap();
+        assert!(
+            imported
+                .weights
+                .external_mmap_provenance(retained.weight())
+                .is_some()
+        );
+        for optimization in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", optimization)
+                .build()
+                .unwrap();
+            assert_eq!(session.outputs()[0].name, "hidden_states");
+            for (h, w) in [(7, 11), (11, 6)] {
+                let pixels: Vec<_> = (0..2 * h * w)
+                    .map(|i| (i as f32 * 0.41).cos() - 0.16)
+                    .collect();
+                let expected =
+                    feature_reference(&weights, &pixels, h, w, widths, epsilon, adaptive);
+                let shape = if tokens {
+                    vec![1, expected.h * expected.w, hidden]
+                } else {
+                    vec![1, hidden, expected.h, expected.w]
+                };
+                let input = Tensor::from_f32(&[1, 2, h, w], &pixels).unwrap();
+                let got = session.run(&[("pixel_values", &input)]).unwrap();
+                assert_eq!(got[0].shape, shape);
+                let expected: Vec<_> = if tokens {
+                    expected.rows.into_iter().flatten().collect()
+                } else {
+                    (0..hidden)
+                        .flat_map(|c| expected.rows.iter().map(move |row| row[c]))
+                        .collect()
+                };
+                for (a, b) in got[0].to_vec_f32().into_iter().zip(expected) {
+                    assert!(
+                        (a - b).abs() < 5e-5,
+                        "{prefix} {optimization} wrapped={wrapped}, {h}x{w}: {a} != {b}"
+                    );
+                }
+            }
+        }
+    }
 }

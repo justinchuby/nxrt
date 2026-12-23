@@ -403,13 +403,7 @@ impl Kernel for HalfWeightMatMul {
                     std::slice::from_raw_parts(x.data_ptr::<f32>(), rows_count * self.depth)
                 };
                 super::half_gemv::gemm_half_nk_rows_uninit(
-                    format,
-                    x_flat,
-                    w_bits,
-                    direct_out,
-                    rows_count,
-                    self.depth,
-                    self.width,
+                    format, x_flat, w_bits, direct_out, rows_count, self.depth, self.width,
                 );
                 return Ok(());
             }

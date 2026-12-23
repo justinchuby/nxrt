@@ -8396,8 +8396,8 @@ fn deferred_region_provider(
         }
         counts
     };
-    // SAFETY: the local fixture defers the final increment to Flush and
-    // certifies ordered dispatch only for its scratch-free profile.
+    // SAFETY: the local fixture completes writes before returning or at
+    // Flush and certifies ordered dispatch only for its scratch-free stream.
     let spec = unsafe {
         StrictDevicePluginSpec::new(
             path,
@@ -9300,6 +9300,152 @@ fn ordinary_governed_feedback_preserves_group_and_publication() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn synchronous_device_regions_bind_all_ports_and_publish_only_after_readback() {
+    use nxrt_ep_api::abi::{PluginDeviceInput, PluginOutputDisposition};
+    use nxrt_memory_api::Tier;
+    for (mixed, fail) in [(false, false), (true, false), (true, true)] {
+        let label = format!("sync-ports-{mixed}-{fail}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (provider, ledger, stats) = deferred_region_provider(
+            path,
+            if fail {
+                "synchronous-failure"
+            } else {
+                "synchronous"
+            },
+        );
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        graph.set_opset_import("fixture", 1);
+        let [x, a, y, w, z] = ["x", "a", "y", "w", "z"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+        graph.set_inputs(vec![x]);
+        let mut offers = Vec::new();
+        let mut neg = |graph: &mut Graph, input, output| {
+            let id =
+                graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(input)], vec![output]));
+            offers.push(SourceRegionClaim {
+                node_ids: vec![id],
+                input_values: vec![input],
+                output_values: vec![output],
+                lowered_work: None,
+            });
+        };
+        if mixed {
+            neg(&mut graph, x, a);
+        }
+        let mut node = Node::new(
+            NodeId(1),
+            "Deferred",
+            vec![Some(if mixed { a } else { x })],
+            vec![y, w],
+        );
+        node.set_domain("fixture");
+        let writer = graph.insert_node(node);
+        if mixed {
+            neg(&mut graph, y, z);
+            graph.set_outputs(vec![x, y, z, w]);
+        } else {
+            graph.set_outputs(vec![y, w]);
+        }
+        let weights = weights();
+        let limits = OnnxLoadLimits::default();
+        let host = Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    limits,
+                ))),
+        );
+        // SAFETY: the test owns this image. Its synchronous Compute initializes
+        // every declared output and its copy routine never retains Host borrows.
+        let mut session = unsafe {
+            crate::InferenceSession::from_selected_device_regions(
+                &graph,
+                &weights,
+                host,
+                offers,
+                provider,
+                Some(&[&[writer]]),
+                0,
+                &limits,
+            )
+        }
+        .unwrap();
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.partitions.len(), if mixed { 3 } else { 1 });
+        assert_eq!(plan.transfers.len(), if mixed { 2 } else { 0 });
+        assert_eq!(plan.partitions[usize::from(mixed)].nodes, [writer]);
+        if !mixed {
+            let invocation = session
+                .prepare_resident_invocation(&[
+                    PluginOutputDisposition::Host,
+                    PluginOutputDisposition::Resident,
+                ])
+                .unwrap();
+            let error = invocation
+                .run(vec![PluginDeviceInput::Host(&3f32.to_ne_bytes())], None)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("request every output on Host"), "{error}");
+            assert_eq!(stats()[1..], [0, 0, 1]);
+        }
+        let mut lane = session.execution_lane();
+        for (step, x) in [3., -7.].into_iter().enumerate() {
+            let input = Tensor::from_f32(&[1], &[x]).unwrap();
+            let inputs = [("x", &input)];
+            if fail {
+                let mut sentinel = Tensor::from_f32(&[1], &[91.]).unwrap();
+                // SAFETY: the terminal CPU result has exclusive access to this
+                // independent destination until the synchronous run returns.
+                let error = unsafe {
+                    lane.run_with_external_tensor_bindings(
+                        RegionInputs::Tensors(&inputs),
+                        &mut [crate::ExternalTensorBinding::output_host(
+                            "z",
+                            &mut sentinel,
+                        )],
+                    )
+                }
+                .unwrap_err()
+                .to_string();
+                assert_eq!(sentinel.to_vec_f32(), [91.]);
+                assert!(
+                    error.contains(if step == 0 {
+                        "second slot"
+                    } else {
+                        "quarantined"
+                    }),
+                    "{error}"
+                );
+                assert_eq!(stats()[1..], [4, 8, 1]);
+                continue;
+            }
+            let values = lane
+                .run(&inputs)
+                .unwrap()
+                .iter()
+                .map(|t| t.to_vec_f32()[0])
+                .collect::<Vec<_>>();
+            assert!(lane.device.workspace.is_none());
+            if mixed {
+                assert_eq!(values, [x, 1. - x, x - 1., 2. - x]);
+            } else {
+                assert_eq!(values, [x + 1., x + 2.]);
+            }
+            assert_eq!(stats()[1..], [4 * (step + 1), 8 * (step + 1), 1]);
+            assert_eq!(ledger.used(Tier::Device), 0);
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn resident_ports_reuse_the_whole_device_region_after_session_drop() {
     use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
     use nxrt_memory_api::Tier;
@@ -9546,6 +9692,34 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
         graph.insert_node(node)
     });
     let weights = weights();
+    // A Host-only result cannot satisfy the second cut's resident port.
+    let (_sync_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "synchronous-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (sync, _, counters) = deferred_region_provider(path, "synchronous");
+    // SAFETY: the fixture synchronously completes all Host-only bindings.
+    let error = unsafe {
+        InferenceSession::from_selected_device_regions(
+            &graph,
+            &weights,
+            sync.host_context().clone(),
+            vec![],
+            sync,
+            Some(&[&[first], &[second]]),
+            8,
+            &OnnxLoadLimits::default(),
+        )
+    }
+    .err()
+    .expect("resident Device edge requires a stream");
+    assert!(
+        error
+            .to_string()
+            .contains("requires a resident Device value"),
+        "{error}"
+    );
+    assert_eq!(&counters()[..3], &[0, 0, 0]);
     // SAFETY: each Compile returns the same immutable callbacks, with
     // separate state and a fence before any subsequent submission.
     let build = |cuts: &[&[NodeId]]| unsafe {

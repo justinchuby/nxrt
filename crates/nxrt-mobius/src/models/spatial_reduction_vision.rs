@@ -1,4 +1,4 @@
-//! Hierarchical image classifier with spatial key/value reduction and convolutional MLPs.
+//! Hierarchical vision encoder with spatial key/value reduction and convolutional MLPs.
 
 use super::spatial_conv::{SpatialProjection, parameter, shaped_parameter};
 use crate::{
@@ -57,10 +57,21 @@ pub struct SpatialStage {
     pub output_norm: ChannelNorm,
 }
 
+#[derive(Clone, Copy)]
+pub enum SpatialFeatureLayout {
+    Nchw,
+    Tokens,
+}
+
+pub enum SpatialVisionOutput {
+    Classifier(LinearWeights),
+    Features(SpatialFeatureLayout),
+}
+
 pub struct SpatialReductionVision {
     pub pixel_channels: usize,
     pub stages: Vec<SpatialStage>,
-    pub classifier: LinearWeights,
+    pub output: SpatialVisionOutput,
     pub epsilon: f32,
     pub tensors: BTreeMap<String, TensorBinding>,
 }
@@ -329,7 +340,15 @@ impl SpatialReductionVision {
             DataType::Float32,
             vec![1usize.into(), self.pixel_channels.into(), h, w],
         )?;
-        let (logits, labels) = graph.ops().with_scope("visual_classifier", |op| {
+        let scope = match self.output {
+            SpatialVisionOutput::Classifier(_) => "visual_classifier",
+            SpatialVisionOutput::Features(_) => "visual_encoder",
+        };
+        let keep_final_tokens = !matches!(
+            self.output,
+            SpatialVisionOutput::Features(SpatialFeatureLayout::Nchw)
+        );
+        let (name, output, width) = graph.ops().with_scope(scope, |op| {
             let mut x = pixels;
             let mut width = self.pixel_channels;
             for (i, stage) in self.stages.iter().enumerate() {
@@ -345,7 +364,7 @@ impl SpatialReductionVision {
                         })?;
                     }
                     let tokens = self.normalize(op, tokens, channels, &stage.output_norm)?;
-                    let output = if i + 1 == self.stages.len() {
+                    let output = if i + 1 == self.stages.len() && keep_final_tokens {
                         tokens
                     } else {
                         to_grid(op, &tokens, channels, &height_width)?
@@ -353,15 +372,24 @@ impl SpatialReductionVision {
                     Ok((output, channels))
                 })?;
             }
-            let pooled = op.onnx(
-                "ReduceMean",
-                &[(&x).into(), Input::Ints(&[1])],
-                &[("keepdims", Attribute::Int(0))],
-            )?;
-            let classifier = self.linear(&self.classifier, width, None)?;
-            Ok((classifier.forward(op, pooled)?, classifier.output_width()))
+            match &self.output {
+                SpatialVisionOutput::Classifier(classifier) => {
+                    let pooled = op.onnx(
+                        "ReduceMean",
+                        &[(&x).into(), Input::Ints(&[1])],
+                        &[("keepdims", Attribute::Int(0))],
+                    )?;
+                    let classifier = self.linear(classifier, width, None)?;
+                    Ok((
+                        "logits",
+                        classifier.forward(op, pooled)?,
+                        classifier.output_width(),
+                    ))
+                }
+                SpatialVisionOutput::Features(_) => Ok(("hidden_states", x, width)),
+            }
         })?;
-        graph.output("logits", &logits)?;
-        Ok((graph.finish()?, labels))
+        graph.output(name, &output)?;
+        Ok((graph.finish()?, width))
     }
 }
