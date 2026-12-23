@@ -11,7 +11,7 @@ use super::{
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{ClassifierActivation, EncoderPositions},
+    models::encoder::{EncoderActivation, EncoderPositions},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -85,7 +85,7 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "classifier.dense",
     output: "classifier.out_proj",
-    activation: ClassifierActivation::Tanh,
+    activation: EncoderActivation::Tanh,
 };
 
 struct Profile {

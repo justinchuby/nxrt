@@ -6,9 +6,9 @@ use nxrt_mobius::{
     models::{
         dense::{NormalizationKind, QkvWeights, RotaryLayout},
         encoder::{
-            EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayer, EncoderLayerDefinition,
-            EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderQkNorm,
-            FourierEncoderLayer, NormSpec,
+            EmbeddingProjectionOrder, EncoderDefinition, EncoderEmbeddingProjection, EncoderFfn,
+            EncoderHead, EncoderLayer, EncoderLayerDefinition, EncoderNormPlacement,
+            EncoderPooling, EncoderPosEncoding, EncoderQkNorm, FourierEncoderLayer, NormSpec,
         },
     },
     nn::Activation,
@@ -262,7 +262,11 @@ impl AbsoluteEncoder {
             .map(|(width, name)| {
                 roles
                     .linear(&key(name), hidden, width, true)
-                    .map(|p| (width, p))
+                    .map(|weights| EncoderEmbeddingProjection {
+                        input_width: width,
+                        weights,
+                        order: EmbeddingProjectionOrder::NormalizeThenProject,
+                    })
             })
             .transpose()?;
         let physical_count = self
@@ -362,6 +366,7 @@ impl AbsoluteEncoder {
             },
             per_layer_input: None,
             layers,
+            first_layer_convolution: None,
             final_norm,
             head,
             pooling: EncoderPooling::None,

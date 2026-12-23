@@ -463,6 +463,7 @@ fn definition(
         norm_placement: EncoderNormPlacement::PreNorm,
         per_layer_input: None,
         layers,
+        first_layer_convolution: None,
         final_norm: Some(final_norm),
         head,
         pooling: EncoderPooling::None,

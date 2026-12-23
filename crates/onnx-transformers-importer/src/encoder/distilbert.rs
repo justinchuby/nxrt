@@ -8,7 +8,7 @@ use super::{
 use crate::config::declared_dtype;
 use anyhow::{Context, Result, ensure};
 use nxrt_mobius::{
-    models::encoder::{ClassifierActivation, EncoderPositions},
+    models::encoder::{EncoderActivation, EncoderPositions},
     nn::Activation,
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -69,7 +69,7 @@ const HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "pre_classifier",
     output: "classifier",
-    activation: ClassifierActivation::Elementwise(Activation::Relu),
+    activation: EncoderActivation::Elementwise(Activation::Relu),
 };
 
 pub(crate) fn prepare(bytes: &[u8], task: EncoderTask) -> Result<PreparedEncoder> {

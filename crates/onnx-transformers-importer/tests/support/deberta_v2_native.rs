@@ -4,7 +4,8 @@ use super::{
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_encoder_checkpoint, import_sequence_classification_checkpoint,
+    ImportOptions, import_encoder_checkpoint, import_masked_lm_checkpoint,
+    import_sequence_classification_checkpoint,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -14,6 +15,8 @@ const REL_NORM: &str = "encoder.LayerNorm";
 const LABELS: usize = 3;
 const IDS: [i64; 5] = [2, 1, 3, 4, 0];
 const KEEP: [i64; 5] = [1, 0, 1, 0, 1];
+const TYPES: [i64; 5] = [0, 1, 1, 0, 1];
+const CONV: &str = "encoder.conv.conv.weight";
 
 fn put(w: &mut Weights, key: String, shape: &[usize], seed: usize) {
     let values = (0..shape.iter().product())
@@ -78,7 +81,7 @@ fn config(shared: bool) -> Value {
 }
 
 fn disk_key(name: &str) -> String {
-    if name.starts_with("pooler.") || name.starts_with("classifier.") {
+    if name.starts_with("pooler.") || name.starts_with("classifier.") || name.starts_with("cls.") {
         name.to_owned()
     } else {
         format!(
@@ -96,17 +99,31 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
 
 fn reference(w: &Weights, shared: bool) -> Vec<f32> {
     let width = HIDDEN / HEADS;
-    let row = |table: &str, i| &w[table].values[i * HIDDEN..(i + 1) * HIDDEN];
+    let embedding_width = w["embeddings.word_embeddings.weight"].shape[1];
+    let row = |table: &str, i| &w[table].values[i * embedding_width..(i + 1) * embedding_width];
     let mut state: Vec<_> = IDS
         .iter()
         .enumerate()
         .map(|(i, &id)| {
             let word = row("embeddings.word_embeddings.weight", id as usize);
-            let x = if shared {
+            let mut x = if shared {
                 word.to_vec()
             } else {
                 add(word, row("embeddings.position_embeddings.weight", i))
             };
+            if w.contains_key("embeddings.token_type_embeddings.weight") {
+                x = add(
+                    &x,
+                    row("embeddings.token_type_embeddings.weight", TYPES[i] as usize),
+                );
+            }
+            if let Some(projection) = w.get("embeddings.embed_proj.weight") {
+                x = projection
+                    .values
+                    .chunks_exact(embedding_width)
+                    .map(|row| dot(row, &x))
+                    .collect();
+            }
             let mut x = norm(w, "embeddings.LayerNorm", &x, EPSILON);
             if KEEP[i] == 0 {
                 x.fill(0.)
@@ -114,6 +131,7 @@ fn reference(w: &Weights, shared: bool) -> Vec<f32> {
             x
         })
         .collect();
+    let convolution_input = w.contains_key(CONV).then(|| state.clone());
     let table: Vec<_> = w[TABLE]
         .values
         .chunks_exact(HIDDEN)
@@ -204,8 +222,57 @@ fn reference(w: &Weights, shared: bool) -> Vec<f32> {
                 norm(w, &stem("output.LayerNorm"), &residual, EPSILON)
             })
             .collect();
+        if i == 0
+            && let Some(embeddings) = &convolution_input
+        {
+            state = conv_reference(w, embeddings, &state);
+        }
     }
     state.into_iter().flatten().collect()
+}
+
+fn conv_reference(w: &Weights, embeddings: &[Vec<f32>], first: &[Vec<f32>]) -> Vec<Vec<f32>> {
+    let weight = &w[CONV];
+    let [_, inputs, kernel] = *weight.shape.as_slice() else {
+        panic!("rank-three Conv fixture")
+    };
+    first
+        .iter()
+        .enumerate()
+        .map(|(t, residual)| {
+            let branch: Vec<_> = (0..HIDDEN)
+                .map(|out| {
+                    if KEEP[t] != 1 {
+                        return 0.;
+                    }
+                    let start = out / inputs * inputs;
+                    let mut accum = w["encoder.conv.conv.bias"].values[out];
+                    for input in 0..inputs {
+                        for k in 0..kernel {
+                            if let Some(s) = (t + k)
+                                .checked_sub(kernel / 2)
+                                .filter(|&s| s < embeddings.len())
+                            {
+                                accum += embeddings[s][start + input]
+                                    * weight.values[(out * inputs + input) * kernel + k];
+                            }
+                        }
+                    }
+                    accum.tanh()
+                })
+                .collect();
+            let mut x = norm(
+                w,
+                "encoder.conv.LayerNorm",
+                &add(residual, &branch),
+                EPSILON,
+            );
+            if KEEP[t] == 0 {
+                x.fill(0.);
+            }
+            x
+        })
+        .collect()
 }
 
 #[test]
@@ -309,14 +376,176 @@ fn deberta_v2_preserves_signed_relative_scores_and_fully_masked_queries() {
 }
 
 #[test]
-fn deberta_v2_declines_convolutional_profiles_before_mapping() {
+fn deberta_v2_rejects_even_convolution_kernels_before_mapping() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = config(true);
-    cfg["conv_kernel_size"] = json!(3);
+    cfg["conv_kernel_size"] = json!(2);
     std::fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
     let error =
         import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
             .err()
-            .expect("convolutional profiles are not the same topology");
-    assert!(format!("{error:#}").contains("without a convolution layer"));
+            .expect("even convolution kernels do not preserve the source sequence length");
+    assert!(format!("{error:#}").contains("require an odd Int64 kernel"));
+}
+
+#[test]
+fn deberta_v2_preserves_grouped_first_layer_convolution_and_projected_mlm() {
+    const EMBED: usize = 3;
+    let root = tempfile::tempdir().unwrap();
+    let mut w = fixture(false);
+    w.retain(|name, _| !(name.starts_with("classifier.") || name.starts_with("pooler.")));
+    for role in [
+        "embeddings.word_embeddings.weight",
+        "embeddings.position_embeddings.weight",
+    ] {
+        let tensor = w.get_mut(role).unwrap();
+        tensor.shape[1] = EMBED;
+        tensor.values = tensor
+            .values
+            .chunks_exact(HIDDEN)
+            .flat_map(|row| row[..EMBED].iter().copied())
+            .collect();
+    }
+    for (name, dims, seed) in [
+        ("embeddings.embed_proj.weight", &[HIDDEN, EMBED][..], 5),
+        (
+            "embeddings.token_type_embeddings.weight",
+            &[2, EMBED][..],
+            8,
+        ),
+        (CONV, &[HIDDEN, HIDDEN / 2, 3][..], 11),
+        ("encoder.conv.conv.bias", &[HIDDEN][..], 12),
+        ("encoder.conv.LayerNorm.weight", &[HIDDEN][..], 13),
+        ("encoder.conv.LayerNorm.bias", &[HIDDEN][..], 14),
+        (
+            "cls.predictions.transform.dense.weight",
+            &[EMBED, HIDDEN][..],
+            16,
+        ),
+        ("cls.predictions.transform.dense.bias", &[EMBED][..], 17),
+        (
+            "cls.predictions.transform.LayerNorm.weight",
+            &[EMBED][..],
+            18,
+        ),
+        ("cls.predictions.transform.LayerNorm.bias", &[EMBED][..], 19),
+        ("cls.predictions.bias", &[VOCAB][..], 20),
+    ] {
+        put(&mut w, name.into(), dims, seed);
+    }
+    let mut cfg = config(false);
+    cfg["architectures"] = json!(["DebertaV2ForMaskedLM"]);
+    cfg["embedding_size"] = json!(EMBED);
+    cfg["type_vocab_size"] = json!(2);
+    cfg["conv_kernel_size"] = json!(3);
+    cfg["conv_groups"] = json!(2);
+    cfg["conv_act"] = json!("tanh");
+    write_mapped_checkpoint_with_positions(
+        root.path(),
+        &w,
+        &cfg,
+        |name| Some(disk_key(name)),
+        &[],
+        None,
+    );
+    let features =
+        import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let mlm =
+        import_masked_lm_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(features.model.graph.opset_import(""), Some(29));
+    assert!(
+        features
+            .model
+            .graph
+            .nodes()
+            .values()
+            .all(|n| n.is_default_domain())
+    );
+    let conv: Vec<_> = features
+        .model
+        .graph
+        .nodes()
+        .values()
+        .filter(|n| n.op_type == "Conv")
+        .collect();
+    assert_eq!(conv.len(), 1);
+    assert_eq!(
+        conv[0].attr("group").and_then(nxrt_ir::Attribute::as_int),
+        Some(2)
+    );
+    for role in [
+        CONV,
+        "embeddings.embed_proj.weight",
+        "embeddings.token_type_embeddings.weight",
+    ] {
+        let name = disk_key(role);
+        let bound = features.weights.named_initializer(&name).unwrap();
+        assert_eq!(bound.weight().dims(), w[role].shape);
+        assert_eq!(
+            features.weights.bytes(bound.weight()).unwrap(),
+            w[role]
+                .values
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            features
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+    }
+    assert!(
+        features
+            .weights
+            .named_initializer("cls.predictions.bias")
+            .is_none()
+    );
+    let hidden = reference(&w, false);
+    let logits: Vec<_> = hidden
+        .chunks_exact(HIDDEN)
+        .flat_map(|x| {
+            let h: Vec<_> = linear(&w, "cls.predictions.transform.dense", x)
+                .into_iter()
+                .map(gelu_exact)
+                .collect();
+            let h = norm(&w, "cls.predictions.transform.LayerNorm", &h, EPSILON);
+            w["embeddings.word_embeddings.weight"]
+                .values
+                .chunks_exact(EMBED)
+                .zip(&w["cls.predictions.bias"].values)
+                .map(|(row, bias)| dot(row, &h) + bias)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let shape = [1, IDS.len()];
+    let input = Tensor::from_i64(&shape, &IDS).unwrap();
+    let mask = Tensor::from_i64(&shape, &KEEP).unwrap();
+    let segments = Tensor::from_i64(&shape, &TYPES).unwrap();
+    for (model, expected, width) in [(&features, &hidden, HIDDEN), (&mlm, &logits, VOCAB)] {
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(model.model.graph.clone(), model.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            let output = session
+                .run(&[
+                    ("input_ids", &input),
+                    ("attention_mask", &mask),
+                    ("token_type_ids", &segments),
+                ])
+                .unwrap();
+            assert_eq!(output[0].shape, [1, IDS.len(), width]);
+            let values = output[0].to_vec_f32();
+            assert_eq!(values.len(), expected.len());
+            for (i, (&a, &b)) in values.iter().zip(expected).enumerate() {
+                assert!((a - b).abs() < 5e-4, "{opt}[{i}]: Native={a} scalar={b}");
+            }
+        }
+    }
 }

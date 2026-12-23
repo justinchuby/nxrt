@@ -13,8 +13,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::encoder::{
-        ClassifierActivation, EncoderHead, EncoderPositions, EncoderPretrainingHead,
-        SentenceObjective,
+        EncoderActivation, EncoderHead, EncoderPositions, EncoderPretrainingHead, SentenceObjective,
     },
     nn::Activation,
 };
@@ -91,12 +90,12 @@ const REMBERT_HEAD: MaskedLmRoles = MaskedLmRoles {
 const CLASSIFIER: ClassifierRoles = ClassifierRoles {
     transform: "pooler.dense",
     output: "classifier",
-    activation: ClassifierActivation::Tanh,
+    activation: EncoderActivation::Tanh,
 };
 const SENTENCE: ClassifierRoles = ClassifierRoles {
     transform: "pooler.dense",
     output: "cls.seq_relationship",
-    activation: ClassifierActivation::Tanh,
+    activation: EncoderActivation::Tanh,
 };
 
 struct Profile {
