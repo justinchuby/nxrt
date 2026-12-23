@@ -51,9 +51,10 @@ Delivery order and acceptance gates
    streaming and cancellation. Leave adaptive compression deferred.
 
 The initial native profile covers bounded FP32 append and attention. Its
-schema, shared plan, CPU page dispatch and tensor lowering are available.
-The general named invocation API, managed package bindings and migration
-of the Mobius tensor builders are separate delivery steps.
+schema, [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv), shared
+plan, CPU page dispatch and tensor lowering are available. General named
+invocation, managed package bindings and migration of existing tensor model
+families are separate delivery steps.
 
 ## Version semantics
 
@@ -709,11 +710,12 @@ The fixture is a correctness check. It provides no evidence of GPU speedup.
 
 Each transition consumes an explicit input and produces a candidate. A
 caller may publish, branch or discard it. No model file carries live state.
-Mobius currently expresses all six families in standard ONNX. The native
-KV schema below also accepts a history directly at the graph boundary.
+Mobius can express all six families as standard ONNX. For native FP32 KV,
+use the typed graph input and functional operations below.
 
 |Mobius operation|What crosses the call boundary|What a reader can recover|
 |---|---|---|
+|`KvState::append`, `KvState::attention`|One opaque version and optional mask|Keep the input or any successor. A reader returns only its context.|
 |`kv_append`, `kv_attention`|K and V, plus caller-provided visibility when needed|An append preserves the old prefix. Indexed writes require their own positions and valid lengths.|
 |`linear_attention`|One matrix [B,Hv,Dk,Dv]|With trajectory enabled, cut k>0 uses entry k−1. Cut zero uses the input. Otherwise replay from a retained checkpoint.|
 |`causal_conv`|The last dilation × (kernel−1) raw samples per channel|After L samples, take [L,L+history) of the joined input. A zero-length chunk preserves history.|
@@ -1027,7 +1029,7 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
-Python adds a control graph using standard Attention's past and
+Python checks the native opaque signature and adds a control graph using standard Attention's past and
 present ports directly. ONNX checks all four tensor KV graphs structurally
 and runs strict shape inference. ReferenceEvaluator runs five steps per graph
 against an independent FP64 NumPy reference. The optional vectors include

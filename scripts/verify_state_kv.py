@@ -120,6 +120,18 @@ def verify(directory: Path, vectors: Path | None) -> None:
             (1, [16, 13], [13, 11], [4, 3]),
         ],
     )
+    # Check the actual author's signature independently of the Rust loader.
+    native = onnx.load(directory / "native.onnx")
+    onnx.checker.check_model(native)
+    domain = "pkg.nxrt.state"
+    assert {i.domain: i.version for i in native.opset_import} == {"": 29, domain: 2}
+    for port in (native.graph.input[0], native.graph.output[1]):
+        assert port.type.WhichOneof("value") == "opaque_type"
+        assert port.type.opaque_type.domain == domain
+        assert port.type.opaque_type.name == "KVCache"
+    assert [(n.domain, n.op_type) for n in native.graph.node] == [
+        (domain, "KVAppend"), (domain, "KVAttention")
+    ]
     for variant in ("portable", "direct"):
         if variant == "direct":
             # Independent control using the same public ABI. Do not infer

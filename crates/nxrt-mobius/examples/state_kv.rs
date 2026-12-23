@@ -1,4 +1,4 @@
-//! Emit portable tensor graphs for independent ONNX checker and runtime tests.
+//! Author native KV once. Derive the tensor reference on explicit export.
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{Model, encode_model};
 use nxrt_metadata::StateAliasing;
@@ -13,16 +13,8 @@ fn model() -> Result<Graph, Box<dyn Error>> {
         max_nodes: 32,
         max_inline_bytes: 1024,
     });
-    let p = g.symbol("past")?;
     let t = g.symbol("step")?;
-    let spec = KvSpec {
-        batch: 1.into(),
-        heads: NonZeroUsize::MIN,
-        key_width: NonZeroUsize::new(2).unwrap(),
-        value_width: NonZeroUsize::new(3).unwrap(),
-        capacity: NonZeroUsize::new(64).unwrap(),
-    };
-    let parent = g.kv_input("kv", 0, spec, p)?;
+    let parent = g.kv_state_input("history")?;
     let mut input = |name, width: usize| {
         g.input(
             name,
@@ -33,11 +25,34 @@ fn model() -> Result<Graph, Box<dyn Error>> {
     let q = input("query", 2)?;
     let k = input("key", 2)?;
     let v = input("value", 3)?;
-    let next = g.ops().kv_append(&parent, &k, &v)?;
-    let y = g.ops().kv_attention(&q, &next, None)?;
+    let next = parent.append(&mut g.ops(), &k, &v)?;
+    let y = next.attention(&mut g.ops(), &q, None)?;
     g.output("context", &y)?;
-    g.kv_output(&parent, &next)?;
-    Ok(g.finish_component()?.into_parts().0)
+    g.kv_state_output("next", &next)?;
+    Ok(g.finish()?)
+}
+
+fn tensor_export(native: Graph) -> Result<Graph, Box<dyn Error>> {
+    use nxrt_ir::state::{NativeKvInput, lower_kv};
+    let input = native.inputs()[0];
+    let output = native.outputs()[1];
+    let mut export = lower_kv(
+        native,
+        &[NativeKvInput {
+            input,
+            capacity: 64.try_into()?,
+        }],
+    )?;
+    // Match the independent standard Attention control's external names.
+    for (port, prefix) in [(input, "past_key_values"), (output, "present")] {
+        for (id, role) in export.ports[&port].into_iter().zip(["key", "value"]) {
+            export
+                .graph
+                .value_mut(id)
+                .set_name(Some(format!("{prefix}.0.{role}")));
+        }
+    }
+    Ok(export.graph)
 }
 
 fn indexed(circular: bool) -> Result<Graph, Box<dyn Error>> {
@@ -107,7 +122,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::fs::write(dir.join(name), encode_model(&Model::new(g))?)?;
         Ok(())
     };
-    write("portable.onnx", &model()?)?;
+    let native = model()?;
+    write("native.onnx", &native)?;
+    write("portable.onnx", &tensor_export(native)?)?;
     for (mode, circular) in [("linear", false), ("circular", true)] {
         write(&format!("{mode}.onnx"), &indexed(circular)?)?;
     }
