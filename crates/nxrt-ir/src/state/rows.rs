@@ -65,7 +65,7 @@ impl KvRowRegion {
 
     fn closed(g: &Graph, plan: KvPlan) -> Option<Self> {
         let [
-            KvOp::Import { pair, .. },
+            KvOp::Import { state: source, .. },
             KvOp::Update {
                 write: KvWrite::Append,
                 past,
@@ -77,12 +77,16 @@ impl KvRowRegion {
         else {
             return None;
         };
-        if pair != past
-            || past[0] == past[1]
+        if source != past {
+            return None;
+        }
+        let past = plan.tensor_pair(*past);
+        let exports = plan.tensor_pair(*next);
+        if past[0] == past[1]
             || reads.is_empty()
             || !g.initializers().is_empty()
             || g.outputs().len() != reads.len() + 2
-            || &g.outputs()[reads.len()..] != next
+            || g.outputs()[reads.len()..] != exports
         {
             return None;
         }
@@ -151,7 +155,7 @@ impl KvRowRegion {
         // No other computation, captures, extra inputs or observable results.
         let append_nodes = if g.opset_import(DOMAIN).is_some() {
             3
-        } else if g.value(next[0]).producer() == g.value(next[1]).producer() {
+        } else if g.value(exports[0]).producer() == g.value(exports[1]).producer() {
             0
         } else {
             2

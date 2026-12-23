@@ -1,6 +1,60 @@
-# Experimental functional state operators
+# Functional state operators
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
+
+## Decision C and delivery plan
+
+[The architecture decision](https://github.com/justinchuby/nxrt/issues/4779)
+makes a state version a graph value. A management slot can span invocations.
+A transaction can publish changes to several slots together. Only the store
+knows the physical representation. A plan-local `StateValueId` identifies a
+definition in one checked graph. Never use it as a stable slot, a request
+handle or a key across graph rewrites.
+
+```text
+native opaque graph ports     external tensor ports
+  resolve op schemas             prove equivalence
+            |                         |
+            +------- version edges ---+
+                         |
+                 provider selection
+                    /          \
+             native region    tensor lowering
+                    \          /
+                immutable results
+                  /            \
+        caller selects     managed transaction
+```
+
+Delivery order and acceptance gates
+
+1. [Graph semantics](https://github.com/justinchuby/nxrt/issues/4200).
+   Normalize dependencies independently of the source operands. Preserve
+   branches, old readers and multiple reads of a single successor. Replace
+   the v1 experiment with native opaque input and output ports under a new
+   domain revision. Reject obsolete signatures. Save and reload one artifact,
+   then compare two invocations, retained forks and explicit exports on a
+   direct CPU claim and tensor fallback. Only lower when needed.
+2. [Invocation and metadata](https://github.com/justinchuby/nxrt/issues/4788).
+   Run the bare graph with weights and caller-provided values alone. Return
+   named results without implicit feedback. Explicit in-memory or packaged
+   bindings authorize managed execution. Migrate the schema, producers,
+   consumers and fixtures together. Keep tensor recurrence on tensor
+   bindings. A group declares retention and coordination requirements.
+3. [Execution and lifetime](https://github.com/justinchuby/nxrt/issues/4186).
+   Coordinate shared resources, pins, completion and publication across
+   sessions. Prove each required recovery outcome against live stores.
+   Check cancellation and mixed-state recovery against serial execution.
+4. [Distribution](https://github.com/justinchuby/nxrt/issues/4788).
+   Run and serve the same graph from a self-contained package. Test directory
+   and ZIP loading offline, chat and non-language workflows, isolated requests,
+   streaming and cancellation. Leave adaptive compression deferred.
+
+The initial implementation resolves logical version edges for existing KV
+plans. The tensor-boundary v1 examples below describe the implementation
+being replaced. Do not use them as the target for new operators.
+
+## Version semantics
 
 A stateful computation describes a transition. For instance, two decoders can
 extend one prefix differently while a third request reads the original. Choosing

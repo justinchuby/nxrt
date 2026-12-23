@@ -302,7 +302,7 @@ fn admission_rejects_bad_versions_ops_types_and_stale_provenance() -> Result<()>
     let err = encode_kv(
         g,
         &[KvOp::Import {
-            pair: [nxrt_ir::ValueId(9999); 2],
+            state: [nxrt_ir::ValueId(9999); 2],
             capacity: 1,
         }],
     )

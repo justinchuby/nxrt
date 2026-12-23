@@ -121,9 +121,12 @@ pub(super) fn check(graph: &Graph, groups: &[DecoderStateGroup], plan: &KvPlan) 
         return Ok(());
     }
     let mut roots = BTreeMap::new();
-    for &op in plan.operations() {
+    for op in plan.tensor_operations() {
         match op {
-            KvOp::Import { pair, capacity } => {
+            KvOp::Import {
+                state: pair,
+                capacity,
+            } => {
                 roots.insert(pair, (pair, capacity, None));
             }
             KvOp::Update {

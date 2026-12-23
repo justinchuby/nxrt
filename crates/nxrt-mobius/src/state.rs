@@ -54,7 +54,7 @@ pub enum StateEncoding {
 pub(crate) struct Declarations {
     groups: Vec<Declaration>,
     // IDs already issued by the typed builder. No graph search or second forward.
-    kv: Vec<KvOp>,
+    kv: Vec<KvOp<nxrt_ir::state::Pair>>,
 }
 
 impl Declarations {
@@ -869,7 +869,7 @@ impl GraphBuilder {
         if matches!(update, KvUpdate::Append | KvUpdate::Indexed(_)) {
             let [k, v] = &edge.values;
             self.states.kv.push(KvOp::Import {
-                pair: [self.check(k)?, self.check(v)?],
+                state: [self.check(k)?, self.check(v)?],
                 capacity: spec.capacity.get(),
             });
         }
