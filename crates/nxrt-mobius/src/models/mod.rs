@@ -1,4 +1,5 @@
 //! Shared model topologies selected by explicit input frontends.
+pub mod attention_subsample_vision;
 pub mod audio_codec;
 pub mod audio_mmproj;
 pub mod causal_audio;
@@ -15,11 +16,19 @@ pub mod eagle3;
 pub mod embedding;
 pub mod encoder;
 mod fixed_attention;
+pub mod grouped_bottleneck_vision;
 pub mod hybrid;
 pub mod mobilenet;
+pub mod patch_fold_vision;
 pub mod poolformer;
+pub mod relative_bias_vision;
 pub mod resnet;
+pub mod rotary_register_vision;
+pub mod shifted_window_vision;
+pub mod sigmoid_vision_classifier;
 pub mod spatial_conv;
+pub mod spatial_reduction_vision;
+pub mod squeeze_excited_mbconv;
 
 pub mod decoder;
 pub mod hybrid_causal;

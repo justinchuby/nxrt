@@ -1,9 +1,18 @@
+pub(crate) mod beit;
 pub(crate) mod clip_classifier;
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
+pub(crate) mod dinov3_vit;
+pub(crate) mod efficientnet;
+pub(crate) mod levit;
 pub(crate) mod mobilenet;
+pub(crate) mod mobilevit;
 pub(crate) mod poolformer;
+pub(crate) mod regnet;
 pub(crate) mod resnet;
+pub(crate) mod segformer;
+pub(crate) mod siglip_classifier;
+pub(crate) mod swin;
 pub(crate) mod vit;
 
 use crate::{
@@ -13,6 +22,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
+use nxrt_mobius::builder::Limits;
 use nxrt_mobius::models::{
     clip::{self, ClipDefinition, ClipModel, NormKind, NormWeights, VisionTask},
     conv_norm::{ConvActivation, ConvBatchNorm, ConvPadding},
@@ -31,6 +41,17 @@ pub(crate) enum VisionDefinition {
     ConvNext(Box<ConvNext>),
     MobileNet(Box<MobileNet>),
     PoolFormer(Box<PoolFormer>),
+    FamilyBuilder(Box<BuildFamilyVision>),
+}
+
+type BuildFamilyVision = dyn FnOnce(Limits) -> Result<(VisionGeometry, Graph)>;
+
+impl VisionDefinition {
+    fn from_builder(
+        build: impl FnOnce(Limits) -> Result<(VisionGeometry, Graph)> + 'static,
+    ) -> Self {
+        Self::FamilyBuilder(Box::new(build))
+    }
 }
 
 pub(crate) type PreparedVision = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<VisionDefinition>>;
@@ -238,13 +259,29 @@ pub fn import_image_feature_checkpoint(
     })
 }
 
-struct VisionGeometry {
+pub(crate) struct VisionGeometry {
     pixel_dimensions: Option<(usize, usize)>,
     tokens: Option<usize>,
     projected_width: usize,
 }
 
 impl VisionGeometry {
+    fn projected(
+        graph: Graph,
+        pixel_dimensions: (usize, usize),
+        tokens: Option<usize>,
+        projected_width: usize,
+    ) -> (Self, Graph) {
+        (
+            Self {
+                pixel_dimensions: Some(pixel_dimensions),
+                tokens,
+                projected_width,
+            },
+            graph,
+        )
+    }
+
     fn spatial((graph, channels): (Graph, usize)) -> (Self, Graph) {
         (
             Self {
@@ -303,6 +340,7 @@ fn import_vision(
         VisionDefinition::PoolFormer(definition) => {
             VisionGeometry::spatial(definition.build(options.graph_limits)?)
         }
+        VisionDefinition::FamilyBuilder(build) => build(options.graph_limits)?,
     };
     let (graph, weights) = crate::bind_component(
         "vision",
