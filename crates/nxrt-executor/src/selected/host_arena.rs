@@ -112,7 +112,7 @@ struct HostArenaStorage {
     scratch_output_shapes: Vec<Vec<usize>>,
     scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
-    scratch_external_bindings: ExternalBindings<'static>,
+    port_storage: PortStorage,
     scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
     slot_capture: [SlotCaptureState; DeviceGraphSlot::COUNT],
     workspaces: WorkspaceLane,
@@ -191,7 +191,7 @@ impl HostArenaStorage {
             scratch_output_shapes: Default::default(),
             scratch_output_strides: Default::default(),
             scratch_materialized_inputs: Default::default(),
-            scratch_external_bindings: Default::default(),
+            port_storage: Default::default(),
             scratch_resolved_shapes: Default::default(),
             slot_capture: Default::default(),
             workspaces: WorkspaceLane::private(),
@@ -270,10 +270,7 @@ impl HostArenaStorage {
             &mut self.scratch_materialized_inputs,
             &mut executor.scratch_materialized_inputs,
         );
-        swap(
-            &mut self.scratch_external_bindings,
-            &mut executor.scratch_external_bindings,
-        );
+        swap(&mut self.port_storage, &mut executor.port_storage);
         swap(
             &mut self.scratch_resolved_shapes,
             &mut executor.scratch_resolved_shapes,

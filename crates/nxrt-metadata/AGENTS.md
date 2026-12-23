@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Resolve versioned chat profile declarations against workflow contracts. Tokenization, rendering and generation stay above metadata.
 - Define one portable relative artifact path vocabulary for graph, tokenizer and weight declarations.
 - Derive session carriers from the compiled workflow’s resolved state plan once. Keep live values and publication outside metadata.
 - Resolve recovery dependencies across typed group interfaces. Keep the component index in the compiled state plan.

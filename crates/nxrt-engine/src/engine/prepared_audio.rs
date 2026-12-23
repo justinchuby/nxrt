@@ -192,6 +192,7 @@ fn profile(
         .into_iter()
         .map(|name| (name.into(), name.into()))
         .collect(),
+        chat: None,
         pooling: None,
         decoding: None,
         reranking: None,

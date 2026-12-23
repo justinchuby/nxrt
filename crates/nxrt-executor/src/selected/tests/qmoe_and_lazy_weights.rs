@@ -6959,7 +6959,7 @@ fn scoped_shape_operands_follow_live_external_loans() {
                 );
             }
             assert!(
-                exec.scratch_external_bindings
+                exec.port_storage
                     .inputs
                     .values()
                     .all(|binding| binding.ptr == 0)

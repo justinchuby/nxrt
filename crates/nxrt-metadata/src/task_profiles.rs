@@ -1,13 +1,15 @@
-//! Resolved execution contracts for non-generative task profiles.
+//! Resolved execution contracts for task profiles.
+pub(crate) mod chat;
 use crate::{
     InferenceMetadata, ProfileRequirement, RuntimeInputRole, SemanticInputRole, TensorDimension,
     WorkflowInputSource, WorkflowOutputRole,
 };
+pub use chat::{ChatContract, chat_contract};
 
 /// Unsupported versions of an ignorable task contract have no semantic effect.
 pub(crate) fn skip_unsupported_version(profile: &crate::TaskProfile) -> bool {
     let supported = match profile.kind.as_str() {
-        "embedding" | "realtime" => profile.version == "1",
+        "chat" | "embedding" | "realtime" => profile.version == "1",
         "generation" | "classification" | "reward" => {
             matches!(profile.version.as_str(), "1" | "1.0")
         }

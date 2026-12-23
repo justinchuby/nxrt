@@ -611,25 +611,7 @@ impl ChatTemplate {
         )
     }
 
-    fn render_controlled(
-        &self,
-        messages: &[ChatMessage],
-        tools: Option<&str>,
-        add_generation_prompt: bool,
-        reasoning_effort: Option<&str>,
-        kwargs: &std::collections::BTreeMap<String, Value>,
-        limits: Option<TemplateLimits>,
-    ) -> Result<String> {
-        Self::validate_kwargs(kwargs)?;
-        let tools = match tools {
-            Some(tools) => serde_json::from_str::<Value>(tools).map_err(|err| {
-                ModelIoError::InvalidArgument(format!(
-                    "invalid tools JSON for chat template: {err}"
-                ))
-            })?,
-            None => Value::Null,
-        };
-
+    fn environment<'a>(limits: Option<TemplateLimits>) -> Result<Environment<'a>> {
         let mut env = Environment::new();
         if let Some(limits) = limits {
             env.set_fuel(Some(limits.max_operations.get()));
@@ -656,6 +638,62 @@ impl ChatTemplate {
         env.add_filter("replace", python_replace_filter);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
+        Ok(env)
+    }
+
+    fn normalized_source<'a>(source: &'a str, env: &Environment<'_>) -> Result<Cow<'a, str>> {
+        let generation_source = normalize_hf_generation(source).map_err(|error| {
+            ModelIoError::InvalidArgument(format!(
+                "invalid chat-template generation block: {error}"
+            ))
+        })?;
+        let jinja = normalize_hf_jinja(&generation_source);
+        let template_source =
+            python_values::normalize(&jinja, env.syntax().clone()).map_err(|error| {
+                ModelIoError::InvalidArgument(format!(
+                    "cannot normalize Python chat-template value semantics: {error}"
+                ))
+            })?;
+        // Each normalization pass borrows the full input if unchanged.
+        if let Cow::Owned(text) = template_source {
+            return Ok(Cow::Owned(text));
+        }
+        if let Cow::Owned(text) = jinja {
+            return Ok(Cow::Owned(text));
+        }
+        Ok(generation_source)
+    }
+
+    /// Check syntax with the rendering dialect without executing user code.
+    pub(crate) fn validate_source(&self) -> Result<()> {
+        let env = Self::environment(None)?;
+        let source = Self::normalized_source(&self.template, &env)?;
+        env.template_from_str(&source).map_err(|error| {
+            ModelIoError::InvalidArgument(format!("invalid chat template: {error}"))
+        })?;
+        Ok(())
+    }
+
+    fn render_controlled(
+        &self,
+        messages: &[ChatMessage],
+        tools: Option<&str>,
+        add_generation_prompt: bool,
+        reasoning_effort: Option<&str>,
+        kwargs: &std::collections::BTreeMap<String, Value>,
+        limits: Option<TemplateLimits>,
+    ) -> Result<String> {
+        Self::validate_kwargs(kwargs)?;
+        let tools = match tools {
+            Some(tools) => serde_json::from_str::<Value>(tools).map_err(|err| {
+                ModelIoError::InvalidArgument(format!(
+                    "invalid tools JSON for chat template: {err}"
+                ))
+            })?,
+            None => Value::Null,
+        };
+
+        let mut env = Self::environment(limits)?;
         let has_tools=match &tools {
             Value::Null=>false,
             Value::Array(tools)=>!tools.is_empty(),
@@ -667,18 +705,7 @@ impl ChatTemplate {
         } else {
             &self.template
         };
-        let generation_source = normalize_hf_generation(source).map_err(|error| {
-            ModelIoError::InvalidArgument(format!(
-                "invalid chat-template generation block: {error}"
-            ))
-        })?;
-        let template_source = normalize_hf_jinja(&generation_source);
-        let template_source = python_values::normalize(&template_source, env.syntax().clone())
-            .map_err(|error| {
-                ModelIoError::InvalidArgument(format!(
-                    "cannot normalize Python chat-template value semantics: {error}"
-                ))
-            })?;
+        let template_source = Self::normalized_source(source, &env)?;
         env.add_template("chat", &template_source).map_err(|err| {
             ModelIoError::InvalidArgument(format!("invalid chat template: {err}"))
         })?;

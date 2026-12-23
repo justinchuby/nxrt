@@ -2,8 +2,10 @@
 //! selects the component and supplies tensor arguments. This API does not
 //! interpret workflow steps or authorize package entrypoints. Use
 //! [ManagedWorkflow] to run an authored program with these same bindings.
+mod chat;
 mod workflow;
 use anyhow::{Context, Result, ensure};
+pub use chat::{ChatReply, ManagedChat};
 use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
     Tensor,

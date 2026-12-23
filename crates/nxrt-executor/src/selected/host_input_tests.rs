@@ -432,7 +432,7 @@ fn public_scoped_host_inputs_exclude_dynamic_owned_staging_while_ordinary_run_re
             );
             assert!(
                 session
-                    .scratch_external_bindings
+                    .port_storage
                     .inputs
                     .values()
                     .all(|binding| binding.ptr == 0)
@@ -490,7 +490,7 @@ fn public_scoped_host_inputs_clear_actual_loans_on_kernel_error_and_unwind_then_
         );
         assert!(
             session
-                .scratch_external_bindings
+                .port_storage
                 .inputs
                 .values()
                 .all(|binding| binding.ptr == 0)
@@ -617,7 +617,7 @@ fn managed_dynamic_input_replacement_records_original_arena_owner_transition() {
         assert!(session.parked_input_buffers.is_empty());
         assert!(
             session
-                .scratch_external_bindings
+                .port_storage
                 .inputs
                 .values()
                 .all(|binding| binding.ptr == 0)

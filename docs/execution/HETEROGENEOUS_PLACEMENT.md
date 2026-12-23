@@ -414,7 +414,11 @@ keyed by region-local value and role. Each invocation claims its slots again,
 including projected device ports and scoped Host inputs. Duplicate owners
 are rejected before execution. Unclaimed slots are removed before shape
 binding. Only map and geometry storage survives in scratch, with source
-indices and addresses cleared. Reservation uses capacity for growing axes
+indices, byte extents and addresses cleared. The same scope guard owns the
+table through direct and routed eager dispatch, reservation, capture and
+segmented replay. Rejected preflight and unwinding also return the table.
+The executor and parked Host arenas cannot store the invocation's source
+slices. Reservation uses capacity for growing axes
 and execution refills the current kernel-visible shape.
 
 Whole graphs and mixed native regions use the same eager completion boundary.

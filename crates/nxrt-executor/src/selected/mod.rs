@@ -1055,6 +1055,7 @@ mod routed_program_tests;
 mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
+use scoped_bindings::{BindingScope, PortGeometry};
 pub use scoped_bindings::{HostWriter, KvTail, caller_sized_kv_tail_shapes};
 
 #[cfg(test)]

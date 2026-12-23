@@ -115,7 +115,7 @@ impl DevicePort<'_> {
             alignment: self.alignment,
             device: self.device,
         });
-        // into_scratch clears every source. A populated slot therefore belongs
+        // BindingScope clears every source. A populated slot therefore belongs
         // to this invocation, even when a projection renamed the port.
         if value.backing_source.is_some() {
             return Err(RuntimeError::Internal(format!(
@@ -1888,7 +1888,7 @@ impl Executor {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_device_bindings(inputs, bindings, &mut [], RunBindingLifetime::Persistent)
+        self.run_device_bindings(inputs, bindings, RunBindingLifetime::Persistent)
     }
 
     /// Temporary bindings and any borrowed inputs share a single completion
@@ -1900,10 +1900,10 @@ impl Executor {
     ) -> Result<crate::DeviceBindingOutputs> {
         match inputs {
             RegionInputs::Tensors(values) => {
-                self.run_device_bindings(values, bindings, &mut [], RunBindingLifetime::Scoped)
+                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
             }
             RegionInputs::Host(values) => {
-                self.run_device_bindings(values, bindings, &mut [], RunBindingLifetime::Scoped)
+                self.run_device_bindings(values, bindings, RunBindingLifetime::Scoped)
             }
             RegionInputs::ScopedHost(values) => {
                 self.run_scoped_host_inputs_with_device_bindings(values, bindings)
@@ -1934,33 +1934,6 @@ impl Executor {
             tails,
             buffers,
         )
-    }
-
-    fn run_device_bindings<I: RunInput>(
-        &mut self,
-        inputs: &[(&str, I)],
-        bindings: &mut [DeviceIoBinding],
-        regional: &mut [RegionBinding<'_>],
-        lifetime: RunBindingLifetime,
-    ) -> Result<crate::DeviceBindingOutputs> {
-        let validation_submission =
-            self.begin_device_validation_submission_for_bindings(bindings, regional)?;
-        let mut external = self.prepare_region_bindings(bindings, regional)?;
-        external.lifetime = lifetime;
-        let result = self.execute_bound_region(inputs, &external, validation_submission);
-        self.scratch_external_bindings = external.into_scratch();
-        result
-    }
-
-    pub(super) fn execute_bound_region<I: RunInput>(
-        &mut self,
-        inputs: &[(&str, I)],
-        external: &ExternalBindings<'_>,
-        submission: DeviceValidationSubmission,
-    ) -> Result<crate::DeviceBindingOutputs> {
-        RegionOutputs::bound(self.graph.outputs().len(), |outputs| {
-            self.execute_eager_region(inputs, external, Some(submission), outputs)
-        })
     }
 
     pub fn arm_block_quantized_moe_traffic(&mut self, request_id: u32) -> Result<usize> {
@@ -2007,16 +1980,17 @@ impl Executor {
         if self.cap().device_graph_token.is_some() {
             self.reset_device_graph()?;
         }
-        let external = self.prepare_external_bindings(bindings)?;
-        let mut outputs = crate::DeviceBindingOutputs::with_capacity(self.graph.outputs().len());
-        let result = self.run_scoped_mode(
+        let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
+        let mut outputs =
+            crate::DeviceBindingOutputs::with_capacity(scope.executor.graph.outputs().len());
+        let result = scope.executor.run_scoped_mode(
             inputs,
             &HashMap::new(),
-            &external,
+            &scope.bindings,
             run::RunBoundary::Capture,
             RegionOutputs::device(&mut outputs),
         );
-        self.scratch_external_bindings = external.into_scratch();
+        drop(scope);
         let captured = self.finish_capture_with_bindings(result, outputs, bindings);
         if let Some(token) = self.cap().device_graph_token {
             for binding in bindings {
@@ -2186,16 +2160,17 @@ impl Executor {
         let artifact_requirement = exact_requirement.clone();
         let validation_submission =
             self.begin_device_validation_submission_for_bindings(bindings, &mut [])?;
-        let external = self.prepare_external_bindings(bindings)?;
-        let mut outputs = crate::DeviceBindingOutputs::with_capacity(self.graph.outputs().len());
-        let result = self.run_scoped_mode::<&Tensor>(
+        let scope = BindingScope::persistent(self, bindings, PortGeometry::Current)?;
+        let mut outputs =
+            crate::DeviceBindingOutputs::with_capacity(scope.executor.graph.outputs().len());
+        let result = scope.executor.run_scoped_mode::<&Tensor>(
             &[],
             &HashMap::new(),
-            &external,
+            &scope.bindings,
             run::RunBoundary::Replay(validation_submission, artifact_requirement),
             RegionOutputs::device(&mut outputs),
         );
-        self.scratch_external_bindings = external.into_scratch();
+        drop(scope);
         self.release_workspaces()?;
         match result? {
             // `run_scoped_mode` clears `capture_schedule` when a branch flip
@@ -2604,38 +2579,10 @@ impl Executor {
         Ok(())
     }
 
-    pub(super) fn prepare_external_bindings<'input>(
-        &mut self,
-        bindings: &'input mut [DeviceIoBinding],
-    ) -> Result<ExternalBindings<'input>> {
-        self.prepare_region_bindings(bindings, &mut [])
-    }
-
-    pub(super) fn prepare_region_bindings<'input>(
-        &mut self,
-        bindings: &'input mut [DeviceIoBinding],
-        regional: &'input mut [RegionBinding<'_>],
-    ) -> Result<ExternalBindings<'input>> {
-        self.refill_external_bindings(bindings, regional, false)
-    }
-
-    pub(super) fn refill_external_bindings<'input>(
-        &mut self,
-        bindings: &'input mut [DeviceIoBinding],
-        regional: &'input mut [RegionBinding<'_>],
-        plan_capacity: bool,
-    ) -> Result<ExternalBindings<'input>> {
-        let mut external = std::mem::take(&mut self.scratch_external_bindings);
-        external.lifetime = RunBindingLifetime::Persistent;
-        self.bind_device_ports(&mut external, bindings, regional, plan_capacity)?;
-        external.finish_ports();
-        Ok(external)
-    }
-
     /// Add device ports before scoped Host loans. Call finish_ports
     /// after both sources have had a chance to reclaim their shape storage.
     ///
-    /// Workspace planning (#1179) sets `plan_capacity` to reserve for the
+    /// Workspace planning (#1179) uses `PortGeometry::Capacity` to reserve for the
     /// largest growing KV prefix even if the current logical length is zero.
     /// Static axes still use their declared extent after validation. Padding
     /// affects only physical strides and backing. Execution uses the current
@@ -2645,7 +2592,7 @@ impl Executor {
         external: &mut ExternalBindings<'input>,
         bindings: &'input mut [DeviceIoBinding],
         regional: &'input mut [RegionBinding<'_>],
-        plan_capacity: bool,
+        geometry: PortGeometry,
     ) -> Result<()> {
         for (binding, _, _) in ports(bindings, regional) {
             binding.require_usable()?;
@@ -2691,7 +2638,7 @@ impl Executor {
                     }
                 })?;
                 let value = port.bind(&mut external.inputs, input_vid, "input", input_name)?;
-                if plan_capacity {
+                if geometry == PortGeometry::Capacity {
                     refill_binding_capacity_shape(
                         input_name,
                         self.value_shapes.get(&input_vid).and_then(|s| s.as_deref()),
@@ -2724,7 +2671,7 @@ impl Executor {
         // binding and an output-aliasing binding sharing `past_tokens`), align the
         // capacity-exposing peers to their logical shape so `bind_symbols` does
         // not fail with `SymbolConflict`.
-        if !plan_capacity
+        if geometry == PortGeometry::Current
             && ports(bindings, regional)
                 .any(|(b, _, _)| b.binds_input() && b.exposes_logical_input_shape())
             && ports(bindings, regional)

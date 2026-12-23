@@ -804,6 +804,7 @@ fn validate_generation_contract(metadata: &InferenceMetadata, errors: &mut Vec<S
 /// ignorable`), including skipping its `decoding` block in
 /// `validate_profile_decoding`.
 const KNOWN_PROFILE_KINDS: &[&str] = &[
+    "chat",
     "generation",
     "embedding",
     "reranking",
@@ -842,6 +843,13 @@ fn validate_profiles(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
         if !known || crate::task_profiles::skip_unsupported_version(profile) {
             continue;
         }
+        if profile.kind == "chat" {
+            if let Err(error) = crate::task_profiles::chat::resolve(metadata, name, profile) {
+                errors.push(error);
+            }
+        } else if profile.chat.is_some() {
+            errors.push(format!("profiles.{name}.chat requires kind chat"));
+        }
         if !profile.config.is_empty() {
             errors.push(format!(
                 "profiles.{name}.config contains unexpected keys {:?} for built-in profile \
@@ -857,7 +865,13 @@ fn validate_profiles(metadata: &InferenceMetadata, errors: &mut Vec<String>) {
                 profile
                     .decision
                     .as_ref()
-                    .and_then(|spec| spec.workflow.as_deref()),
+                    .and_then(|spec| spec.workflow.as_deref())
+                    .or_else(|| {
+                        profile
+                            .chat
+                            .as_ref()
+                            .and_then(|spec| spec.workflow.as_deref())
+                    }),
             )
         });
         let workflow = match selected {
