@@ -9,8 +9,9 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
     models::absolute_seq2seq::{
-        AbsolutePositions, AbsoluteSeq2Seq, AffineNorm, AttentionWeights, CrossDecoderLayer,
-        EmbeddingNormSite, LogitsBias, Seq2SeqLayer, StackNormalization, TokenInput,
+        AbsolutePositions, AbsoluteSequence, AffineNorm, AttentionScale, AttentionWeights,
+        CrossDecoderLayer, DecoderStack, EmbeddingNormSite, EncoderMemory, EncoderStack,
+        LogitsBias, Seq2SeqLayer, StackNormalization, TokenInput,
     },
     nn::Activation,
 };
@@ -69,12 +70,16 @@ pub fn import_absolute_seq2seq_checkpoint(
     let resolve = prepare(&bytes, options.context_limit)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let prepared = resolve(&source)?;
-    let encoder = prepared.model.build_encoder(options.graph_limits).context(
-        "build the absolute-position encoder; check source role shapes and graph limits",
-    )?;
+    let encoder = prepared
+        .sequence
+        .build_encoder(&prepared.encoder, options.graph_limits)
+        .context(
+            "build the absolute-position encoder; check source role shapes and graph limits",
+        )?;
     let decoder = prepared
-        .model
+        .sequence
         .build_decoder(
+            &prepared.decoder,
             NonZeroUsize::new(prepared.max_sequence_length).context(
                 "cached decoder needs a positive context; restore its position configuration",
             )?,
@@ -103,7 +108,9 @@ pub fn import_absolute_seq2seq_checkpoint(
 }
 
 struct PreparedComponents {
-    model: AbsoluteSeq2Seq,
+    sequence: AbsoluteSequence,
+    encoder: EncoderStack,
+    decoder: DecoderStack,
     max_sequence_length: usize,
     vocab_size: usize,
     decoder_vocab_size: usize,
@@ -555,15 +562,18 @@ fn prepare(bytes: &[u8], context_limit: Option<NonZeroUsize>) -> Result<Prepared
         config.max_position_embeddings.min(limit.get())
     });
     Ok(Box::new(move |source| {
+        let (sequence, encoder, decoder) = definition(
+            &config,
+            source,
+            positions,
+            activation,
+            profile,
+            decoder_vocab_size,
+        )?;
         Ok(PreparedComponents {
-            model: definition(
-                &config,
-                source,
-                positions,
-                activation,
-                profile,
-                decoder_vocab_size,
-            )?,
+            sequence,
+            encoder,
+            decoder,
             max_sequence_length,
             vocab_size: config.vocab_size,
             decoder_vocab_size,
@@ -594,32 +604,39 @@ fn validate_vocab(config: &Config, profile: Profile) -> Result<usize> {
     Ok(target)
 }
 
-fn norm(roles: &mut Roles<'_>, stem: &str, width: usize) -> Result<AffineNorm> {
+pub(super) fn norm(roles: &mut Roles<'_>, stem: &str, width: usize) -> Result<AffineNorm> {
     Ok(AffineNorm {
         scale: roles.take(&format!("{stem}.weight"), &[width])?,
         bias: roles.take(&format!("{stem}.bias"), &[width])?,
     })
 }
 
-fn attention(
+pub(super) fn attention(
     roles: &mut Roles<'_>,
     layer: &str,
     name: &str,
     hidden: usize,
+    key_bias: bool,
 ) -> Result<AttentionWeights> {
     let stem = format!("{layer}.{name}");
     Ok(AttentionWeights {
         query: roles.linear(&format!("{stem}.q_proj"), hidden, hidden, true)?,
-        key: roles.linear(&format!("{stem}.k_proj"), hidden, hidden, true)?,
+        key: roles.linear(&format!("{stem}.k_proj"), hidden, hidden, key_bias)?,
         value: roles.linear(&format!("{stem}.v_proj"), hidden, hidden, true)?,
         output: roles.linear(&format!("{stem}.out_proj"), hidden, hidden, true)?,
         norm: norm(roles, &format!("{stem}_layer_norm"), hidden)?,
     })
 }
 
-fn layer(roles: &mut Roles<'_>, stem: &str, hidden: usize, ffn: usize) -> Result<Seq2SeqLayer> {
+pub(super) fn layer(
+    roles: &mut Roles<'_>,
+    stem: &str,
+    hidden: usize,
+    ffn: usize,
+    key_bias: bool,
+) -> Result<Seq2SeqLayer> {
     Ok(Seq2SeqLayer {
-        self_attention: attention(roles, stem, "self_attn", hidden)?,
+        self_attention: attention(roles, stem, "self_attn", hidden, key_bias)?,
         expand: roles.linear(&format!("{stem}.fc1"), ffn, hidden, true)?,
         contract: roles.linear(&format!("{stem}.fc2"), hidden, ffn, true)?,
         ffn_norm: norm(roles, &format!("{stem}.final_layer_norm"), hidden)?,
@@ -680,7 +697,7 @@ fn input(
     })
 }
 
-fn check_alias(
+pub(super) fn check_alias(
     roles: &mut Roles<'_>,
     source: &AdmittedSafeTensors,
     alias: &str,
@@ -705,7 +722,7 @@ fn definition(
     activation: Activation,
     profile: Profile,
     target_vocab: usize,
-) -> Result<AbsoluteSeq2Seq> {
+) -> Result<(AbsoluteSequence, EncoderStack, DecoderStack)> {
     let architecture = profile.architecture;
     ensure!(
         set.tensors().count() <= 16_384,
@@ -773,6 +790,7 @@ fn definition(
                 &format!("model.encoder.layers.{i}"),
                 hidden,
                 config.encoder_ffn_dim,
+                true,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -780,8 +798,8 @@ fn definition(
         .map(|i| {
             let stem = format!("model.decoder.layers.{i}");
             Ok(CrossDecoderLayer {
-                core: layer(&mut roles, &stem, hidden, config.decoder_ffn_dim)?,
-                cross_attention: attention(&mut roles, &stem, "encoder_attn", hidden)?,
+                core: layer(&mut roles, &stem, hidden, config.decoder_ffn_dim, true)?,
+                cross_attention: attention(&mut roles, &stem, "encoder_attn", hidden, true)?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -798,25 +816,33 @@ fn definition(
             "unexpected {architecture} tensor {name:?}; restore the original layout for the declared sharing options"
         );
     }
-    Ok(AbsoluteSeq2Seq {
-        hidden,
-        output: LinearWeights {
-            weight: output_weight,
-            bias: None,
-            scale: None,
+    Ok((
+        AbsoluteSequence {
+            hidden,
+            embedding_scale: if config.scale_embedding.unwrap_or(profile.scale_embedding) {
+                (hidden as f64).sqrt() as f32
+            } else {
+                1.
+            },
+            norm_epsilon: NORM_EPSILON,
+            activation,
+            tensors: roles.bindings,
         },
-        embedding_scale: if config.scale_embedding.unwrap_or(profile.scale_embedding) {
-            (hidden as f64).sqrt() as f32
-        } else {
-            1.
+        EncoderStack {
+            input: encoder_input,
+            layers: encoder_layers,
         },
-        norm_epsilon: NORM_EPSILON,
-        activation,
-        encoder_input,
-        encoder_layers,
-        decoder_input,
-        decoder_layers,
-        logits_bias,
-        tensors: roles.bindings,
-    })
+        DecoderStack {
+            input: decoder_input,
+            layers: decoder_layers,
+            output: LinearWeights {
+                weight: output_weight,
+                bias: None,
+                scale: None,
+            },
+            logits_bias,
+            source: EncoderMemory::Masked,
+            scale: AttentionScale::Scores,
+        },
+    ))
 }
