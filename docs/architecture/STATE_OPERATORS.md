@@ -23,6 +23,29 @@ A model never obtains a writable pointer, a session identity or a page table.
 Each edge is immutable. Dropping A cannot change B or the old read. A projection
 can stay internal when its tensors are only needed for decomposition.
 
+## Which state belongs in the model?
+
+Each transition consumes an explicit input and produces a candidate. A
+caller may publish, branch or discard it. No model file carries live state.
+Mobius can express all six families in standard ONNX. Only the bounded KV
+profile has an additional experimental encoding.
+
+|Mobius operation|What crosses the call boundary|What a reader can recover|
+|---|---|---|
+|`kv_append`, `kv_attention`|K and V, plus caller-provided visibility when needed|An append preserves the old prefix. Indexed writes require their own positions and valid lengths.|
+|`linear_attention`|One matrix [B,Hv,Dk,Dv]|With trajectory enabled, cut k>0 uses entry k−1. Cut zero uses the input. Otherwise replay from a retained checkpoint.|
+|`causal_conv`|The last dilation × (kernel−1) raw samples per channel|After L samples, take [L,L+history) of the joined input. A zero-length chunk preserves history.|
+|`recurrent`|H for RNN or GRU, (H,C) together for LSTM|Respect per-lane sequence lengths. The streaming API rejects reverse and bidirectional cells. Use full-sequence ONNX for those.|
+|`rng_draw_block` and distribution helpers|Six UINT32 words|Replay the same state or choose a separate stream. Consumption is measured in blocks.|
+|`window_push`|Overlap, cursor, next origin and end flag|An empty push preserves the phase. A flush can produce a final frame.|
+
+For hybrid models, give each transition its own declaration. For example,
+an audio block must advance convolution and recurrence at the same cut.
+Discarding only the new matrix would combine two different histories.
+The [conformance tests](../../crates/nxrt-mobius/src/state/tests/conformance.rs)
+exercise these choices on Native CPU. A successful export does not grant
+a provider permission to mutate or publish any of these results.
+
 ## How to opt in
 
 ```text
@@ -189,12 +212,25 @@ carry the input forward without a draw. Normal samples use FP32 transcendental
 operations with provider-dependent rounding. The stream itself is exact.
 The caller chooses how to couple a separate sampler stream to model state.
 
+### Test a portable draw in a second implementation
+
+The [RNG example](../../crates/nxrt-mobius/examples/state_rng.rs) deliberately
+produces three views of the **same** block for comparison. They are correlated.
+It reloads the serialized graph on Native CPU and checks two successive
+raw blocks. The [Python check](../../scripts/verify_state_rng.py) uses stock
+ONNX with strict shape inference and tests three known blocks including
+wraparound. Raw words, successor and uniform samples must agree exactly.
+Normal samples use absolute and relative tolerance 2e-6 against a double
+precision Box-Muller reference. These tests use public constants as inputs.
+
 ## Reproduce the checks
 
 ```sh
 NXRT_ORT_LIB=/nonexistent/nxrt-no-ort cargo test --locked -p nxrt-mobius --lib state::tests
 cargo run --locked -p nxrt-mobius --example state_kv -- target/state-kv
 uv run --no-project --with onnx==1.24.0 python scripts/verify_state_kv.py target/state-kv --vectors target/state-kv/backend
+cargo run --locked -p nxrt-mobius --example state_rng -- target/state-kv/rng.onnx
+uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py target/state-kv/rng.onnx --vectors target/state-kv/backend
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
@@ -204,7 +240,8 @@ strict shape inference on the three standard graphs. NXRT owns custom
 schema validation. ONNX ReferenceEvaluator runs all four models using
 local Python operators for the experimental one. It checks five steps against a separate FP64 NumPy
 reference, then verifies explicit capacity rejection. The optional vectors
-directory contains four ONNX backend-test cases with five datasets each.
+directory contains four KV backend-test cases with five datasets each
+and one Philox case with three datasets.
 The Python operators illustrate execution on this fixture. The full version,
 type and binding checks live in NXRT.
 K and V must match exactly. Context uses absolute and relative tolerance 2e-5.

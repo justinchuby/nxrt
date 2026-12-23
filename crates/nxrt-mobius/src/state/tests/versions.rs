@@ -705,6 +705,7 @@ fn feedback_proves_every_append_even_without_an_attention_reader() -> Result<()>
                     ("k2", &t(&[0.])),
                     ("v2", &t(&[6.])),
                 ])
+                .map_err(|e| e.to_string())
             };
             let out = run(1).unwrap();
             if read {
@@ -712,7 +713,7 @@ fn feedback_proves_every_append_even_without_an_attention_reader() -> Result<()>
             }
             assert_eq!(out[out.len() - 2].to_vec_f32(), [1., 3., 0.]);
             assert_eq!(out[out.len() - 1].to_vec_f32(), [2., 4., 6.]);
-            assert!(run(7).err().unwrap().to_string().contains("capacity"));
+            assert!(run(7).err().unwrap().contains("capacity"));
             assert!(run(6).is_ok());
         }
         // The outer pair still looks valid when an inner append is wrong.
