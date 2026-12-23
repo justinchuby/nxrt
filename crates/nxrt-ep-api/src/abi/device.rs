@@ -650,7 +650,8 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        unsafe { (self.allocator.free)(self.allocator.raw, self.token) };
+        // Transfer the token back to the allocator. A valid allocator can
+        // publish its replacement from inside Free, before that callback returns.
         self.allocator
             .runtime
             .device
@@ -660,6 +661,7 @@ impl Drop for DeviceBuffer {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.token.addr());
+        unsafe { (self.allocator.free)(self.allocator.raw, self.token) };
     }
 }
 
@@ -2149,8 +2151,10 @@ mod tests {
 
         type MockAllocation = [u32; 4];
         type ReentryHook = Box<dyn FnOnce()>;
+        type FreeHandoff = Box<dyn FnOnce(*mut c_void)>;
         thread_local! {
             static BOUND_REENTRY: RefCell<Option<ReentryHook>> = const { RefCell::new(None) };
+            static FREE_HANDOFF: RefCell<Option<FreeHandoff>> = const { RefCell::new(None) };
             static LAST_ALLOCATION: Cell<*mut c_void> = const { Cell::new(ptr::null_mut()) };
             static DUPLICATE_NEXT: Cell<bool> = const { Cell::new(false) };
         }
@@ -2179,6 +2183,10 @@ mod tests {
             token
         }
         unsafe extern "C" fn free(_: *mut ort::OrtAllocator, data: *mut c_void) {
+            if let Some(handoff) = FREE_HANDOFF.with(|slot| slot.borrow_mut().take()) {
+                handoff(data);
+                return;
+            }
             let value = unsafe { Box::from_raw(data.cast::<MockAllocation>()) };
             DEVICE_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if value[0] == SCRATCH_MARKER {
@@ -2974,19 +2982,38 @@ mod tests {
             let error = second_stream.allocate(4).err().unwrap().to_string();
             assert!(error.contains("same live token twice"), "{error}");
             assert_eq!(DEVICE_FREES.load(Relaxed), frees + 1);
+            let reusable = stream.allocate(4).unwrap();
+            let replacement = Rc::new(RefCell::new(None));
+            let issued = replacement.clone();
+            FREE_HANDOFF.with(|slot| {
+                slot.replace(Some(Box::new(move |released| {
+                    LAST_ALLOCATION.with(|last| last.set(released));
+                    DUPLICATE_NEXT.with(|flag| flag.set(true));
+                    *issued.borrow_mut() = Some(second_stream.allocate(4).unwrap());
+                })));
+            });
+            drop(reusable);
+            drop(
+                replacement
+                    .borrow_mut()
+                    .take()
+                    .expect("allocator reused its released token"),
+            );
             let prepare = |scratch_bytes| {
                 invocation
                     .prepare_bound_dispatch(
                         &stream,
                         &[&first],
-                        vec![stream.allocate(4).unwrap()],
-                        vec![stream.allocate(scratch_bytes).unwrap()],
+                        &mut vec![stream.allocate(4).unwrap()],
+                        &mut vec![stream.allocate(scratch_bytes).unwrap()],
                         None,
                     )
                     .unwrap()
             };
             let mut first_call = prepare(8);
             let mut blocked_call = prepare(3);
+            let mut held_outputs = vec![stream.allocate(4).unwrap()];
+            let mut held_scratch = vec![stream.allocate(4).unwrap()];
             let check_reentry = || {
                 let stream = stream.clone();
                 let runtime = owner.clone();
@@ -3019,6 +3046,25 @@ mod tests {
                 DEVICE_FREES.load(Relaxed),
                 frees,
                 "busy enqueue keeps the prepared loans"
+            );
+            let error = invocation
+                .prepare_bound_dispatch(
+                    &stream,
+                    &[&first],
+                    &mut held_outputs,
+                    &mut held_scratch,
+                    None,
+                )
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("PendingDispatch"), "{error}");
+            assert_eq!(held_outputs.len(), 1);
+            assert_eq!(held_scratch.len(), 1);
+            assert_eq!(
+                DEVICE_FREES.load(Relaxed),
+                frees,
+                "busy prepare leaves caller loans untouched"
             );
             check_reentry();
             let result = pending.finish().unwrap();
@@ -4042,8 +4088,8 @@ mod tests {
                 .prepare_bound_dispatch(
                     &stream,
                     &[&input],
-                    vec![stream.allocate(4).unwrap()],
-                    vec![stream.allocate(4).unwrap()],
+                    &mut vec![stream.allocate(4).unwrap()],
+                    &mut vec![stream.allocate(4).unwrap()],
                     None,
                 )
                 .unwrap()

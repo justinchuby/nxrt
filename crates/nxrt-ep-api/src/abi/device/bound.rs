@@ -177,8 +177,9 @@ impl PluginDeviceStream {
             boundary.info.cast(),
             memory_info::host_cpu_memory_info().cast(),
         )?;
-        if let Err(error) = transfer.copy(0, action, &tensor.0, &mut host) {
-            return Err(reservation.quarantine((buffer.clone(), host, transfer), error));
+        let source = spec.value(HostOrtValueStorage::Resident(buffer.clone()))?;
+        if let Err(error) = transfer.copy(0, action, &source, &mut host) {
+            return Err(reservation.quarantine((source, host, transfer), error));
         }
         let HostOrtValueStorage::Staging(bytes) = host.storage else {
             unreachable!("explicit Host staging");
@@ -194,8 +195,8 @@ pub(in crate::abi) fn prepare_dispatch(
     partition: &Partition,
     stream: &PluginDeviceStream,
     inputs: &[&PluginDeviceTensor],
-    outputs: Vec<PluginDeviceAllocation>,
-    scratch: Vec<PluginDeviceAllocation>,
+    outputs: &mut Vec<PluginDeviceAllocation>,
+    scratch: &mut Vec<PluginDeviceAllocation>,
 ) -> Result<PreparedDeviceDispatch> {
     let runtime = &shared.runtime;
     let boundary = runtime.device.as_ref().expect("prepared Device runtime");
@@ -238,34 +239,38 @@ pub(in crate::abi) fn prepare_dispatch(
         }
         Ok(())
     };
+    for (spec, output) in partition.outputs.iter().zip(outputs.iter()) {
+        check_allocation(output)?;
+        if output.0.len != spec.len {
+            return Err(kernel_error(format!(
+                "Device output requires {} bytes, got {}; allocate the exact compiled output size",
+                spec.len, output.0.len,
+            )));
+        }
+    }
+    for allocation in scratch.iter() {
+        check_allocation(allocation)?;
+    }
+    let state = State::create(shared)?;
     let outputs = partition
         .outputs
         .iter()
-        .zip(outputs)
-        .map(|(spec, output)| {
-            check_allocation(&output)?;
-            output.0.bind(runtime, spec)
-        })
+        .zip(std::mem::take(outputs))
+        .map(|(spec, output)| output.0.bind(runtime, spec))
         .collect::<Result<_>>()?;
-    for allocation in &scratch {
-        check_allocation(allocation)?;
-    }
     let mut context = HostKernelContext::device(inputs, outputs);
     context.stream = Some(ComputeStream::Shared(stream.stream.clone()));
     context.device_scratch = Some(RefCell::new(DeviceScratch {
         info: boundary.info,
         live,
         backing: ScratchBacking::Borrowed(DispatchScratch {
-            loans: scratch,
+            loans: std::mem::take(scratch),
             next: 0,
             refused: false,
         }),
     }));
     Ok(PreparedDeviceDispatch {
-        call: Some(BoundCall {
-            state: State::create(shared)?,
-            context,
-        }),
+        call: Some(BoundCall { state, context }),
     })
 }
 

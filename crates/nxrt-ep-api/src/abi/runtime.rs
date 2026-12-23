@@ -528,15 +528,15 @@ impl PreparedDeviceInvocation {
     }
 
     /// Bind one invocation with completed resident inputs and the caller's
-    /// exclusive outputs and ordered whole-allocation scratch loans. Prepare outside graph
-    /// capture. The resulting dispatch performs no bridge staging or readback,
-    /// and requires an explicit fence before its outputs can be used.
+    /// exclusive outputs and ordered whole-allocation scratch loans. Prepare
+    /// outside graph capture. Validation or busy rejection leaves the loans
+    /// with the caller. The dispatch requires an explicit completion fence.
     pub fn prepare_bound_dispatch(
         &self,
         stream: &super::PluginDeviceStream,
         inputs: &[&super::PluginDeviceTensor],
-        outputs: Vec<super::PluginDeviceAllocation>,
-        scratch: Vec<super::PluginDeviceAllocation>,
+        outputs: &mut Vec<super::PluginDeviceAllocation>,
+        scratch: &mut Vec<super::PluginDeviceAllocation>,
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PreparedDeviceDispatch> {
         if !self.host_slots.is_empty() {

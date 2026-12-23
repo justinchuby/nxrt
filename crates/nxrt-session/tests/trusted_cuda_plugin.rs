@@ -1978,8 +1978,8 @@ fn check_governed_cuda_legacy_region(
             let mut undersized = bound.prepare_bound_dispatch(
                 &stream,
                 &[&resident],
-                vec![stream.allocate(bytes.len())?],
-                vec![stream.allocate(1)?],
+                &mut vec![stream.allocate(bytes.len())?],
+                &mut vec![stream.allocate(1)?],
                 extents.as_ref(),
             )?;
             let Err(error) = undersized.enqueue()?.finish() else {
@@ -1991,15 +1991,15 @@ fn check_governed_cuda_legacy_region(
             );
         }
         let output = stream.allocate(bytes.len())?;
-        let scratch = (0..4)
+        let mut scratch = (0..4)
             .map(|_| stream.allocate(256))
             .collect::<Result<Vec<_>, _>>()?;
         let pending = bound
             .prepare_bound_dispatch(
                 &stream,
                 &[&resident],
-                vec![output],
-                scratch,
+                &mut vec![output],
+                &mut scratch,
                 extents.as_ref(),
             )?
             .enqueue()?;
