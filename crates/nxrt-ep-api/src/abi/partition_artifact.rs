@@ -31,6 +31,27 @@ impl PluginGraphCompilation<'_> {
         (self.claims, self.plan)
     }
 
+    /// Fix the caller's prepared scopes on a single selected Host region.
+    /// Only the unpublished compilation may establish this binding.
+    pub fn bind_host_resources(
+        &mut self,
+        resources: Arc<crate::resources::ExecutionResources>,
+    ) -> Result<()> {
+        let [kernel] = self.plan.kernels.as_mut_slice() else {
+            return Err(EpError::KernelFailed(
+                "a Host resource binding requires exactly one compiled region. Compile the selected claim independently".into(),
+            ));
+        };
+        if kernel.device_contract.is_some() {
+            return Err(EpError::KernelFailed(
+                "a Device kernel cannot accept a Host region binding. Bind the strict Device program before preparing calls".into(),
+            ));
+        }
+        Arc::get_mut(kernel).ok_or_else(|| EpError::KernelFailed(
+            "cannot attach resources to a shared Host kernel. Bind the original compilation before retaining its partition".into(),
+        ))?.bind_resources(resources)
+    }
+
     /// Retain the exact source boundary and kernel for one accepted claim.
     /// The caller associates the result with its owning provider instance.
     pub fn retain_partition<T: Any + Send + Sync>(

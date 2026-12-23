@@ -50,9 +50,10 @@ pub(super) fn try_build_ordered_host_split(
     cpu: &Arc<dyn ExecutionProvider>,
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
-    model_path: Option<&std::path::Path>,
-    limits: &nxrt_loader::OnnxLoadLimits,
+    selected: &BuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
+    let limits = &selected.load_limits;
+    let model_path = selected.model_path.as_deref();
     let Some((fallback, requested)) = slots.split_last() else {
         return Ok(None);
     };
@@ -96,7 +97,7 @@ pub(super) fn try_build_ordered_host_split(
         cpu,
         log_growing_symbols,
         preparation,
-        limits,
+        selected,
     )
 }
 
@@ -112,21 +113,37 @@ fn build_host_candidate(
     cpu: &Arc<dyn ExecutionProvider>,
     log_growing_symbols: bool,
     preparation: crate::PreparationOptions,
-    limits: &nxrt_loader::OnnxLoadLimits,
+    selected: &BuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
+    // Ordered placement can append an ungoverned CPU that wins no region.
+    // Keep the normal Host owner for automatic placement and explicit CPUs.
+    let owner = match &selected.execution_resources {
+        Some(resources)
+            if selected.fallback_ep.is_none()
+                && !cpu
+                    .resource_domain()
+                    .is_some_and(|domain| resources.uses_domain(domain)) =>
+        {
+            &providers[0].provider
+        }
+        _ => cpu,
+    };
+    if let Some(resources) = &selected.execution_resources {
+        resources.validate_provider(owner.as_ref())?;
+    }
     match HeterogeneousExecutor::build_with_logging(
         plan,
         graph,
         weights,
         providers,
-        None,
+        selected.execution_resources.clone(),
         log_growing_symbols,
         preparation,
-        limits,
+        &selected.load_limits,
         None,
         Some(cpu),
     ) {
-        Ok(execution) => SessionPlan::mixed(execution, cpu).map(Some),
+        Ok(execution) => SessionPlan::mixed(execution, owner).map(Some),
         Err(SessionError::LegacyHostBoundaryDeclined { reason }) => {
             // Ordinary placement may select different boundaries. No accepted
             // Host offer has been compiled in this abandoned attempt.
@@ -432,7 +449,6 @@ fn automatic_host_fallback(
     if !environment.placement_mode.hetero_enabled
         || environment.placement_mode.preserve_single_opset
         || selected.node_state_scope.is_some()
-        || selected.execution_resources.is_some()
         || selected.shared_weights.is_some()
     {
         return None;
@@ -502,6 +518,13 @@ fn try_build(
         }
         None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
     };
+    if discover_host && environment.selected.execution_resources.is_some() {
+        environment.selected.execution_resources = crate::executor::bind_execution_resources(
+            ep.as_ref(),
+            weights,
+            environment.selected.execution_resources.as_ref(),
+        )?;
+    }
     let limits = &environment.selected.load_limits;
     let placement_cpu = if discover_host {
         compiled_host_fallback(&cpu, weights, limits)?.unwrap_or_else(|| Arc::clone(&cpu))
@@ -573,7 +596,7 @@ fn try_build(
             &cpu,
             log_growing_symbols,
             environment.placement_mode.preparation,
-            limits,
+            &environment.selected,
         )?;
         if session.is_none() {
             environment.placement_mode.hetero_enabled = false;

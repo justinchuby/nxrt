@@ -157,8 +157,17 @@ other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is need
 For file-backed models, discovery and compilation use the same source model
 path and initializer store. The linked CPU compiler applies the caller's
 optimization limit to its private Host program without changing the source
-offer or its ordered ports. Model-local calls, export, governed resources,
-and general cost-aware placement do not use this automatic Host path yet.
+offer or its ordered ports. Model-local calls, export and general cost-aware
+placement do not use this automatic Host path yet.
+
+Automatic and ordered Host covers can use prepared execution resources.
+Native binds the model's retained initializer mappings once and checks the
+domain of every participating provider before compiling the first selected
+Host region. All regions share that bound resource object. An unused implicit
+CPU fallback needs no quota. A compiled plugin region rejects missing or
+replacement resources, even in the same memory domain. To change arenas,
+build a new plan from the source graph.
+
 For an ordered list of explicitly configured Host compilers, the session
 tries the normal whole-provider candidates first. If they decline, eligible
 graphs with fixed ports can use a complete compiled Host cover in the caller's provider

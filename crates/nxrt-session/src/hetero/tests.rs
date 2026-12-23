@@ -11,8 +11,8 @@
 //! gated separately (GPU-only) and is not part of CI.
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-#[path = "device_resources_tests.rs"]
-mod device_resources_tests;
+#[path = "region_resources_tests.rs"]
+mod region_resources_tests;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -6064,6 +6064,39 @@ fn ordered_executor_uses_explicit_fallback_for_an_unsplittable_sequence_graph() 
 
 #[test]
 fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
+    check_ordered_host_offers(None, Default::default());
+}
+
+#[test]
+fn ordered_host_resources_allow_compiled_offers_without_funding_an_unused_fallback() {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    let manager = ProcessMemoryManager::new().unwrap();
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, books.clone()).unwrap())
+        .unwrap();
+    let cpu = CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap();
+    let resources = nxrt_ep_api::resources::ExecutionResources::new(
+        cpu.resource_domain().unwrap().clone(),
+        Vec::new(),
+    )
+    .unwrap();
+    check_ordered_host_offers(Some(Arc::new(resources)), memory);
+    drop(cpu);
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+fn check_ordered_host_offers(
+    resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
+    memory: nxrt_ep_cpu::CpuMemoryResources,
+) {
     use std::sync::atomic::AtomicBool;
 
     use nxrt_ep_api::{
@@ -6148,7 +6181,7 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
     let fail_compile = Arc::new(AtomicBool::new(false));
     let provider = |op, count: &Arc<AtomicUsize>| {
         Arc::new(
-            CpuExecutionProvider::initialized_with_resources(Default::default())
+            CpuExecutionProvider::initialized_with_resources(memory.clone())
                 .unwrap()
                 .with_host_region_compiler(Arc::new(SubsetCompiler {
                     native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
@@ -6172,7 +6205,7 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
             false,
             hetero_enabled,
             None,
-            None,
+            resources.clone(),
             &limits,
         )
     };
@@ -6203,6 +6236,15 @@ fn ordered_session_uses_compiled_host_offers_after_whole_provider_declines() {
             .all(|count| count.load(Ordering::SeqCst) == 0)
     );
     let mut plan = build(true).unwrap();
+    if let Some(resources) = &resources {
+        resources.validate_provider(plan.memory_owner()).unwrap();
+        for region in plan.native_regions() {
+            assert!(Arc::ptr_eq(
+                region.execution_resources().unwrap(),
+                resources
+            ));
+        }
+    }
     let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
         panic!("ordered Host offers should form a complete compiled mix");
     };

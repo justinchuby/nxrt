@@ -520,7 +520,6 @@ fn build_ordered_with_policy(
             })
             .collect::<Vec<_>>();
         if !preserve_single_opset
-            && selected.execution_resources.is_none()
             && selected.shared_weights.is_none()
             && let Some(exec) = mixed::try_build_ordered_host_split(
                 &graph,
@@ -529,8 +528,7 @@ fn build_ordered_with_policy(
                 &cpu,
                 preparation,
                 log_growing_symbols,
-                selected.model_path.as_deref(),
-                limits,
+                &selected,
             )?
         {
             return Ok(exec);
