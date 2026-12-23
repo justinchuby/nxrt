@@ -1619,17 +1619,7 @@ impl Executor {
                     });
                 }
                 self.supplied_host_inputs.record(vid, argument);
-                // Ordinary host uploads borrow/copy a contiguous byte prefix. A
-                // custom strided Tensor must never be silently reinterpreted as
-                // dense storage; explicit fixed-stride bindings carry that layout.
-                if !tensor.is_contiguous() {
-                    return Err(RuntimeError::Internal(format!(
-                        "host input '{name}' has non-contiguous strides {:?} for {:?} shape {:?}; ordinary host input uploads require contiguous storage: materialize a contiguous host tensor or use allocate_device_binding_fixed_strides to preserve a physical layout",
-                        tensor.strides(),
-                        tensor.dtype(),
-                        tensor.shape()
-                    )));
-                }
+                super::input_presence::require_contiguous(name, tensor)?;
                 self.bind_input_shape(name, vid, tensor.dtype(), tensor.shape(), &mut bindings)?;
             }
             self.supplied_host_inputs.finish();
@@ -1679,42 +1669,7 @@ impl Executor {
         let Some(decl) = &self.value_shapes[&vid] else {
             return Ok(());
         };
-        if decl.len() != shape.len() {
-            return Err(RuntimeError::RankMismatch {
-                name: name.to_string(),
-                expected: decl.len(),
-                got: shape.len(),
-            });
-        }
-        for (dim, &actual) in decl.iter().zip(shape) {
-            match dim {
-                Dim::Static(n) if *n != actual => {
-                    return Err(RuntimeError::ShapeMismatch {
-                        name: name.to_string(),
-                        expected: as_static_shape(decl).unwrap_or_default(),
-                        got: shape.to_vec(),
-                    });
-                }
-                Dim::Static(_) => {}
-                Dim::Symbolic(s) => {
-                    if let Some(&prev) = bindings.get(s) {
-                        if prev != actual {
-                            let sym = self
-                                .symbol_name(*s)
-                                .unwrap_or_else(|| format!("symbol#{}", s.0));
-                            return Err(RuntimeError::SymbolConflict {
-                                symbol: sym,
-                                first: prev,
-                                second: actual,
-                            });
-                        }
-                    } else {
-                        bindings.insert(*s, actual);
-                    }
-                }
-            }
-        }
-        Ok(())
+        super::input_presence::bind_dimensions(&self.graph, name, decl, shape, bindings)
     }
 
     /// Human-readable name of a symbol, if the graph recorded one.

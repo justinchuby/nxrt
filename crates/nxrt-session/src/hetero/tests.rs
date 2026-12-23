@@ -4534,6 +4534,49 @@ fn paired_dispatch_needs_resident_inputs_and_no_early_device_release() {
 }
 
 #[test]
+fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
+    let mut graph = build_chain(&["Relu", "Abs"]);
+    let late = graph.create_named_value("late", DataType::Float32, static_shape([4]));
+    graph.add_input(late);
+    graph.add_output(late);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let plan = plan(&graph, &providers, &limits).unwrap();
+    let mut executor =
+        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let other = Tensor::from_f32(&[4], &[8., 7., 6., 5.]).unwrap();
+    let short = Tensor::from_f32(&[1], &[0.]).unwrap();
+    let integer = Tensor::from_i64(&[4], &[0; 4]).unwrap();
+    let initial: Vec<_> = executor
+        .native_regions()
+        .map(|e| e.cache_stats().misses)
+        .collect();
+    for (feeds, reason) in [
+        (vec![("x", &x)], "missing required"),
+        (vec![("x", &x), ("late", &short)], "shape mismatch"),
+        (vec![("x", &x), ("late", &integer)], "dtype mismatch"),
+        (
+            vec![("x", &x), ("late", &other), ("x", &other)],
+            "more than once",
+        ),
+        (vec![("x", &x), ("late", &other), ("typo", &other)], "typo"),
+    ] {
+        let error = executor.run(&feeds).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert!(
+            executor
+                .native_regions()
+                .map(|e| e.cache_stats().misses)
+                .eq(initial.iter().copied())
+        );
+    }
+    for feeds in [[("x", &x), ("late", &other)], [("late", &x), ("x", &other)]] {
+        assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
+    }
+}
+
+#[test]
 fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
     let mut graph = build_chain(&["Relu", "Abs"]);
     let y = graph

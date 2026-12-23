@@ -271,6 +271,11 @@ Recording does not execute or publish outputs. A decline leaves ordinary runs
 available; an unproven failure quarantines the owners. This is not default
 mixed-session capture.
 
+`retire_capture` releases only that fixed sequence's fenced executable while
+retaining its bindings. The sequence then runs ordinarily and can be warmed
+again before recapture. Another sequence on the same stream keeps its
+independently owned executable.
+
 An explicitly trusted plugin that supports successive independent `Compile`
 calls on the same EP can compile selected disjoint regions into one Device
 runtime. Each call still receives one complete region and owns its original
