@@ -1,7 +1,7 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, write_mapped_checkpoint};
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_bart_checkpoint};
+use onnx_transformers_importer::{ImportOptions, import_absolute_seq2seq_checkpoint};
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, sync::Arc};
 
@@ -15,6 +15,47 @@ const DECODER_FFN: usize = 5;
 const SHARED: &str = "model.shared.weight";
 const BIAS: &str = "final_logits_bias";
 
+#[derive(Clone, Copy)]
+enum Embedding {
+    Plain,
+    NormalizeToken,
+    NormalizeSum,
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    pre_norm: bool,
+    position_offset: usize,
+    embedding: [Embedding; 2],
+    sinusoidal: bool,
+}
+
+const BART: Layout = Layout {
+    pre_norm: false,
+    position_offset: 2,
+    embedding: [Embedding::NormalizeSum; 2],
+    sinusoidal: false,
+};
+const MBART: Layout = Layout {
+    pre_norm: true,
+    ..BART
+};
+const BLENDERBOT: Layout = Layout {
+    pre_norm: true,
+    position_offset: 0,
+    embedding: [Embedding::Plain; 2],
+    sinusoidal: false,
+};
+const BLENDERBOT_SMALL: Layout = Layout {
+    pre_norm: false,
+    embedding: [Embedding::NormalizeSum, Embedding::NormalizeToken],
+    ..BLENDERBOT
+};
+const PEGASUS: Layout = Layout {
+    sinusoidal: true,
+    ..BLENDERBOT
+};
+
 fn config() -> Value {
     json!({
         "model_type": "bart", "architectures": ["BartForConditionalGeneration"],
@@ -26,7 +67,7 @@ fn config() -> Value {
     })
 }
 
-fn weights(pre_norm: bool) -> Weights {
+fn weights(layout: Layout) -> Weights {
     let mut store = Weights::new();
     let mut seed = 0x7d558e39u32;
     let mut tensor = |key: String, shape: &[usize], center: f32| {
@@ -52,7 +93,7 @@ fn weights(pre_norm: bool) -> Weights {
     ] {
         tensor(
             format!("{stack}.embed_positions.weight"),
-            &[POSITIONS + 2, HIDDEN],
+            &[POSITIONS + layout.position_offset, HIDDEN],
             0.,
         );
         let layer = format!("{stack}.layers.0");
@@ -67,8 +108,10 @@ fn weights(pre_norm: bool) -> Weights {
             tensor(format!("{stem}.weight"), &[HIDDEN], 1.);
             tensor(format!("{stem}.bias"), &[HIDDEN], 0.);
         };
-        norm(&mut tensor, &format!("{stack}.layernorm_embedding"));
-        if pre_norm {
+        if !matches!(layout.embedding[usize::from(cross)], Embedding::Plain) {
+            norm(&mut tensor, &format!("{stack}.layernorm_embedding"));
+        }
+        if layout.pre_norm {
             norm(&mut tensor, &format!("{stack}.layer_norm"));
         }
         norm(&mut tensor, &format!("{layer}.final_layer_norm"));
@@ -83,6 +126,27 @@ fn weights(pre_norm: bool) -> Weights {
                 tensor(format!("{stem}.{name}.bias"), &[HIDDEN], 0.);
             }
             norm(&mut tensor, &format!("{stem}_layer_norm"));
+        }
+    }
+    if layout.sinusoidal {
+        let values: Vec<_> = (0..POSITIONS)
+            .flat_map(|p| {
+                (0..HIDDEN).map(move |d| {
+                    let phase =
+                        p as f64 / 10_000_f64.powf(2. * (d % (HIDDEN / 2)) as f64 / HIDDEN as f64);
+                    if d < HIDDEN / 2 {
+                        phase.sin() as f32
+                    } else {
+                        phase.cos() as f32
+                    }
+                })
+            })
+            .collect();
+        for stack in ["encoder", "decoder"] {
+            store
+                .get_mut(&format!("model.{stack}.embed_positions.weight"))
+                .unwrap()
+                .values = values.clone();
         }
     }
     store
@@ -190,7 +254,7 @@ fn stack(
     ids: &[i64],
     mask: &[i64],
     cross: Option<(&Rows, &[i64])>,
-    pre_norm: bool,
+    layout: Layout,
 ) -> Rows {
     let (stack, heads) = if cross.is_some() {
         ("model.decoder", DECODER_HEADS)
@@ -200,17 +264,22 @@ fn stack(
     let layer = format!("{stack}.layers.0");
     let tokens = &weights[SHARED].values;
     let positions = &weights[&format!("{stack}.embed_positions.weight")].values;
+    let embedding = layout.embedding[usize::from(cross.is_some())];
+    let norm_stem = format!("{stack}.layernorm_embedding");
     let rows = ids
         .iter()
         .enumerate()
         .map(|(i, &id)| {
-            let x: Vec<_> = (0..HIDDEN)
-                .map(|j| {
-                    tokens[id as usize * HIDDEN + j] * (HIDDEN as f32).sqrt()
-                        + positions[(i + 2) * HIDDEN + j]
-                })
+            let token: Vec<_> = (0..HIDDEN)
+                .map(|j| tokens[id as usize * HIDDEN + j] * (HIDDEN as f32).sqrt())
                 .collect();
-            norm(weights, &format!("{stack}.layernorm_embedding"), &x)
+            let position = (i + layout.position_offset) * HIDDEN;
+            let pos = &positions[position..position + HIDDEN];
+            match embedding {
+                Embedding::Plain => add(&token, pos),
+                Embedding::NormalizeToken => add(&norm(weights, &norm_stem, &token), pos),
+                Embedding::NormalizeSum => norm(weights, &norm_stem, &add(&token, pos)),
+            }
         })
         .collect::<Rows>();
     let mut rows = attention(
@@ -220,7 +289,7 @@ fn stack(
         &rows,
         None,
         mask,
-        (cross.is_some(), pre_norm),
+        (cross.is_some(), layout.pre_norm),
     );
     if let Some((source, source_mask)) = cross {
         rows = attention(
@@ -230,14 +299,14 @@ fn stack(
             &rows,
             Some(source),
             source_mask,
-            (false, pre_norm),
+            (false, layout.pre_norm),
         );
     }
     rows.iter()
         .map(|row| {
             let stem = format!("{layer}.final_layer_norm");
             let normalized;
-            let input = if pre_norm {
+            let input = if layout.pre_norm {
                 normalized = norm(weights, &stem, row);
                 &normalized
             } else {
@@ -249,7 +318,7 @@ fn stack(
             }
             let down = project(weights, &format!("{layer}.fc2"), &up);
             let residual = add(row, &down);
-            if pre_norm {
+            if layout.pre_norm {
                 norm(weights, &format!("{stack}.layer_norm"), &residual)
             } else {
                 norm(weights, &stem, &residual)
@@ -267,7 +336,7 @@ fn close(actual: &[f32], expected: &[f32]) {
 
 #[test]
 fn bart_native_masked_encoder_and_prefix_decoder_match_scalar() {
-    check_cache_parity(&config(), false, Some(2));
+    check_cache_parity(&config(), BART, Some(2));
 }
 
 fn mbart_config() -> Value {
@@ -283,12 +352,74 @@ fn mbart_config() -> Value {
 
 #[test]
 fn mbart_native_pre_normalizes_and_reuses_cached_attention_rows() {
-    check_cache_parity(&mbart_config(), true, None);
+    check_cache_parity(&mbart_config(), MBART, None);
 }
 
-fn check_cache_parity(cfg: &Value, pre_norm: bool, decoder_start: Option<u32>) {
+#[test]
+fn blenderbot_native_without_embedding_norm_uses_zero_based_cached_positions() {
+    let mut cfg = config();
+    cfg["model_type"] = json!("blenderbot");
+    cfg["architectures"] = json!(["BlenderbotForConditionalGeneration"]);
+    cfg["normalize_before"] = json!(true);
+    cfg["normalize_embedding"] = json!(false);
+    cfg["add_final_layer_norm"] = json!(true);
+    cfg["extra_pos_embeddings"] = json!(0);
+    cfg["layernorm_variant"] = json!("prelayernorm");
+    check_cache_parity(&cfg, BLENDERBOT, Some(1));
+}
+
+#[test]
+fn blenderbot_small_native_normalizes_decoder_words_before_position_addition() {
+    let mut cfg = config();
+    cfg["model_type"] = json!("blenderbot-small");
+    cfg["architectures"] = json!(["BlenderbotSmallForConditionalGeneration"]);
+    cfg["normalize_embedding"] = json!(true);
+    cfg["extra_pos_embeddings"] = json!(0);
+    cfg["layernorm_variant"] = json!("xlm");
+    cfg["do_blenderbot_90_layernorm"] = json!(true);
+    check_cache_parity(&cfg, BLENDERBOT_SMALL, Some(1));
+}
+
+#[test]
+fn pegasus_native_retains_frozen_sinusoidal_tables_for_cached_positions() {
+    let mut cfg = config();
+    cfg["model_type"] = json!("pegasus");
+    cfg["architectures"] = json!(["PegasusForConditionalGeneration"]);
+    cfg["normalize_before"] = json!(true);
+    cfg["normalize_embedding"] = json!(false);
+    cfg["add_final_layer_norm"] = json!(true);
+    cfg["static_position_embeddings"] = json!(true);
+    cfg["extra_pos_embeddings"] = json!(0);
+    check_cache_parity(&cfg, PEGASUS, Some(0));
+}
+
+#[test]
+fn pegasus_does_not_replace_a_missing_checkpoint_position_table() {
     let root = tempfile::tempdir().unwrap();
-    let weights = weights(pre_norm);
+    let mut cfg = config();
+    cfg["model_type"] = json!("pegasus");
+    cfg["architectures"] = json!(["PegasusForConditionalGeneration"]);
+    let missing = "model.encoder.embed_positions.weight";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights(PEGASUS),
+        &cfg,
+        |name| (name != missing).then(|| name.into()),
+        &[],
+    );
+    let Err(err) = import_absolute_seq2seq_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    ) else {
+        panic!("must not synthesize a replacement position table");
+    };
+    assert!(format!("{err:#}").contains(missing));
+}
+
+fn check_cache_parity(cfg: &Value, layout: Layout, decoder_start: Option<u32>) {
+    let root = tempfile::tempdir().unwrap();
+    let weights = weights(layout);
     let shared = &weights[SHARED];
     let aliases = [
         (
@@ -308,7 +439,7 @@ fn check_cache_parity(cfg: &Value, pre_norm: bool, decoder_start: Option<u32>) {
         ),
     ];
     write_mapped_checkpoint(root.path(), &weights, cfg, |key| Some(key.into()), &aliases);
-    let imported = import_bart_checkpoint(
+    let imported = import_absolute_seq2seq_checkpoint(
         root.path(),
         Arc::new(Admission),
         ImportOptions {
@@ -353,7 +484,7 @@ fn check_cache_parity(cfg: &Value, pre_norm: bool, decoder_start: Option<u32>) {
                 .flat_map(|x| x.to_le_bytes())
                 .collect::<Vec<_>>(),
         );
-        if pre_norm {
+        if layout.pre_norm {
             for kind in ["weight", "bias"] {
                 let key = format!("{stack}.layer_norm.{kind}");
                 let bound = store.named_initializer(&key).unwrap();
@@ -366,6 +497,19 @@ fn check_cache_parity(cfg: &Value, pre_norm: bool, decoder_start: Option<u32>) {
                 assert!(store.external_mmap_provenance(bound.weight()).is_some());
             }
         }
+        let key = format!("{stack}.embed_positions.weight");
+        let bound = store.named_initializer(&key).unwrap();
+        let original: Vec<_> = weights[&key]
+            .values
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        assert_eq!(
+            bound.weight().dims(),
+            [POSITIONS + layout.position_offset, HIDDEN]
+        );
+        assert_eq!(store.bytes(bound.weight()).unwrap(), original);
+        assert!(store.external_mmap_provenance(bound.weight()).is_some());
     }
     assert_eq!(shared_ranges[0], shared_ranges[1]);
     let bias = imported.decoder_weights.named_initializer(BIAS).unwrap();
@@ -383,19 +527,13 @@ fn check_cache_parity(cfg: &Value, pre_norm: bool, decoder_start: Option<u32>) {
     let mut expected_encoder = Vec::new();
     let mut expected_logits = Vec::new();
     for batch in 0..source.len() {
-        let enc = stack(
-            &weights,
-            &source[batch],
-            &source_mask[batch],
-            None,
-            pre_norm,
-        );
+        let enc = stack(&weights, &source[batch], &source_mask[batch], None, layout);
         let dec = stack(
             &weights,
             &target[batch],
             &target_mask[batch],
             Some((&enc, &source_mask[batch])),
-            pre_norm,
+            layout,
         );
         expected_encoder.extend(enc.into_iter().flatten());
         let lm = shared
@@ -497,7 +635,7 @@ fn check_cache_parity(cfg: &Value, pre_norm: bool, decoder_start: Option<u32>) {
 #[test]
 fn bart_rejects_mismatched_tied_alias_and_reserved_position_rows() {
     let root = tempfile::tempdir().unwrap();
-    let mut weights = weights(false);
+    let mut weights = weights(BART);
     let shared = &weights[SHARED];
     let mut distinct = shared.values.clone();
     distinct[0] += 1.;
@@ -509,10 +647,13 @@ fn bart_rejects_mismatched_tied_alias_and_reserved_position_rows() {
         &[("lm_head.weight", &shared.shape, &distinct)],
     );
     let error = || {
-        let err =
-            import_bart_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
-                .err()
-                .expect("BART import must reject inconsistent original weights");
+        let err = import_absolute_seq2seq_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .err()
+        .expect("BART import must reject inconsistent original weights");
         format!("{err:#}")
     };
     assert!(error().contains("tied tensor \"lm_head.weight\" differs"));
@@ -538,12 +679,14 @@ fn bart_rejects_mismatched_tied_alias_and_reserved_position_rows() {
 #[test]
 fn mbart_rejects_post_norm_flags_and_missing_original_stack_norm() {
     let root = tempfile::tempdir().unwrap();
-    let original = weights(true);
+    let original = weights(MBART);
     let mut cfg = mbart_config();
     let error = || {
-        let Err(err) =
-            import_bart_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
-        else {
+        let Err(err) = import_absolute_seq2seq_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        ) else {
             panic!("must reject inconsistent mBART profile");
         };
         format!("{err:#}")

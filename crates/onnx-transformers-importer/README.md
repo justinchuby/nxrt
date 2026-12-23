@@ -482,11 +482,13 @@ validation before dispatch.
 
 ## Encoder-decoder generation
 
-`import_bart_checkpoint` imports tied `BartForConditionalGeneration` and
-`MBartForConditionalGeneration` Float32 checkpoints as an encoder and cached
-decoder. mBART retains pre-residual and final stack normalization; if its
-config does not specify a decoder start token, the caller supplies the
-appropriate start sequence. Pass the original encoder
+`import_absolute_seq2seq_checkpoint` imports tied Float32 conditional-generation
+checkpoints for BART, mBART, BlenderBot, BlenderBot Small, and Pegasus as an
+encoder and cached decoder. It retains each family's embedding normalization
+order and original position tables, including the frozen sinusoidal tables
+in Pegasus. If a config does not specify a decoder start token and the
+architecture has no default, the caller supplies the start sequence.
+Pass the original encoder
 attention mask alongside its hidden states. The target mask spans the cached
 prefix and new tokens; the decoder exposes typed self-attention K/V feedback
 and emits logits only for the new tokens. Cross-attention reads the encoder

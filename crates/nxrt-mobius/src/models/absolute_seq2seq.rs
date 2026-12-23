@@ -1,4 +1,4 @@
-//! Encoder and cached decoder with learned absolute positions.
+//! Encoder and cached decoder with original absolute position tables.
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -26,9 +26,15 @@ pub struct AttentionWeights {
 
 pub struct TokenInput {
     pub positions: String,
-    pub norm: AffineNorm,
+    pub embedding_norm: Option<(EmbeddingNormSite, AffineNorm)>,
     pub heads: usize,
     pub stack_norm: StackNormalization,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingNormSite {
+    BeforePosition,
+    AfterPosition,
 }
 
 pub enum StackNormalization {
@@ -301,11 +307,14 @@ impl AbsoluteSeq2Seq {
         input: &TokenInput,
     ) -> Result<Value> {
         let token = read_parameter_rows(op, &self.parameter(&self.embedding)?, ids, FLOAT)?;
-        let token = op.onnx(
+        let mut token = op.onnx(
             "Mul",
             &[(&token).into(), Input::F32(self.embedding_scale)],
             &[],
         )?;
+        if let Some((EmbeddingNormSite::BeforePosition, norm)) = &input.embedding_norm {
+            token = self.norm(op, token, norm)?;
+        }
         let positions = op.onnx(
             "Add",
             &[positions.into(), Input::I64(self.position_offset)],
@@ -313,7 +322,11 @@ impl AbsoluteSeq2Seq {
         )?;
         let pos = read_parameter_rows(op, &self.parameter(&input.positions)?, &positions, FLOAT)?;
         let x = op.add(&token, &pos)?;
-        self.norm(op, x, &input.norm)
+        if let Some((EmbeddingNormSite::AfterPosition, norm)) = &input.embedding_norm {
+            self.norm(op, x, norm)
+        } else {
+            Ok(x)
+        }
     }
 
     fn feed_forward(
