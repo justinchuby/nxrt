@@ -2986,7 +2986,8 @@ impl InferenceSession {
     /// Uses ordinary storage planning: executor-owned input staging may remain
     /// allocated across calls. This differs from `run_scoped_host_inputs`, whose
     /// eligible Host inputs enter the invocation-scoped external-binding path.
-    /// Heterogeneous plans require owned Tensor inputs via `run`.
+    /// Mixed plans validate every input before dispatch and borrow the same
+    /// views for each region. Graph outputs always own their storage.
     pub fn run_host_inputs(&mut self, inputs: &[(&str, HostTensorRef<'_>)]) -> Result<Vec<Tensor>> {
         self.exec.run_host_inputs(inputs)
     }

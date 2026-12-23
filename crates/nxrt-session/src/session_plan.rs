@@ -268,10 +268,10 @@ impl SessionPlan {
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        let exec = self.require_selected_mut(|| SessionError::UnsupportedModel {
-            reason: "run_host_inputs cannot lend host input views to a heterogeneous plan; use run with owned Tensor inputs or build a single-provider session".into(),
-        })?;
-        Ok(exec.run_host_inputs(inputs)?)
+        match self {
+            Self::Selected(exec) => Ok(exec.run_host_inputs(inputs)?),
+            Self::Mixed { execution, .. } => execution.run_host_inputs(inputs),
+        }
     }
 
     pub(crate) fn run_scoped_host_inputs(

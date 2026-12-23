@@ -4830,6 +4830,12 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
     ] {
         let error = executor.run(&feeds).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
+        let views = feeds
+            .iter()
+            .map(|&(name, tensor)| (name, tensor.borrow_host().unwrap()))
+            .collect::<Vec<_>>();
+        let error = executor.run_host_inputs(&views).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
         assert!(
             executor
                 .native_regions()
@@ -4838,7 +4844,22 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
         );
     }
     for feeds in [[("x", &x), ("late", &other)], [("late", &x), ("x", &other)]] {
-        assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
+        let expected = reference(&graph, &feeds);
+        let returned = {
+            let mut padded = feeds[1].1.as_bytes().to_vec();
+            padded.extend_from_slice(&[0xab; 16]);
+            let view = crate::HostTensorRef::new(DataType::Float32, &[4], &padded).unwrap();
+            let outputs = executor
+                .run_host_inputs(&[
+                    (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
+                    (feeds[1].0, view),
+                ])
+                .unwrap();
+            padded.fill(0);
+            outputs
+        };
+        assert_byte_identical(&returned, &expected);
+        assert_byte_identical(&executor.run(&feeds).unwrap(), &expected);
     }
 }
 
@@ -6676,7 +6697,7 @@ fn guard_enabled_mixed_fails_closed() {
 }
 
 #[test]
-fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
+fn mixed_host_views_rebind_without_enabling_capture() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
     let mut executor = crate::session_build::build_with_heterogeneous_enabled(
@@ -6690,14 +6711,16 @@ fn borrowed_host_input_api_rejects_a_mixed_plan_before_running_it() {
     assert!(executor.heterogeneous_placement_report().is_some());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
-    let error = executor
-        .run_host_inputs(&[("x", view)])
-        .unwrap_err()
-        .to_string();
-    assert!(
-        error.contains("heterogeneous plan") && error.contains("owned Tensor"),
-        "{error}"
-    );
+    let first = executor.run_host_inputs(&[("x", view)]).unwrap();
+    assert!(executor.run_scoped_host_inputs(&[("x", view)]).is_err());
+    let next = {
+        let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
+        executor
+            .run_host_inputs(&[("x", changed.borrow_host().unwrap())])
+            .unwrap()
+    };
+    assert_eq!(first[0].to_vec_f32(), [-0., -2., -0., -4.]);
+    assert_eq!(next[0].to_vec_f32(), [-7., -0., -3., -0.]);
     let Err(error) = executor.try_capture_with_device_bindings(&[("x", &input)], &mut []) else {
         panic!("mixed capture must not enter the selected executor");
     };
