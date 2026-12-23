@@ -3,9 +3,10 @@ use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, WaveformMask, import_data2vec_audio_checkpoint, import_hubert_checkpoint,
-    import_sew_checkpoint, import_unispeech_checkpoint, import_unispeech_sat_checkpoint,
-    import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
-    import_waveform_ctc_checkpoint, import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
+    import_sew_checkpoint, import_sew_d_checkpoint, import_unispeech_checkpoint,
+    import_unispeech_sat_checkpoint, import_wav2vec2_checkpoint,
+    import_waveform_classification_checkpoint, import_waveform_ctc_checkpoint,
+    import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -1180,13 +1181,13 @@ fn sew_key(name: &str, task_head: bool) -> String {
     }
 }
 
-fn sew_oracle(
+fn sew_short_input(
     w: &Weights,
     samples: &[f32],
     valid: usize,
     factor: usize,
     kernel: usize,
-) -> Vec<Vec<f32>> {
+) -> (Vec<Vec<f32>>, usize) {
     let features = stem(w, samples, true);
     let mut x = if w.contains_key("feature_projection.projection.weight") {
         features
@@ -1209,11 +1210,17 @@ fn sew_oracle(
                 .enumerate()
                 .map(|(c, p)| rows.iter().map(|x| x[c]).sum::<f32>() / factor as f32 + p)
                 .collect();
-            norm(w, "encoder.layer_norm", &sum, EPS)
+            if w.contains_key("encoder.layer_norm.weight") {
+                norm(w, "encoder.layer_norm", &sum, EPS)
+            } else {
+                sum
+            }
         })
         .collect();
-    let visible = valid.div_ceil(factor).min(short.len());
-    let short = scalar_attention_ffn(w, short, visible, false);
+    (short, x.len())
+}
+
+fn sew_restore(w: &Weights, short: Vec<Vec<f32>>, length: usize) -> Vec<Vec<f32>> {
     if w.contains_key("layer_weights") {
         return short;
     }
@@ -1226,8 +1233,20 @@ fn sew_oracle(
                 .collect::<Vec<_>>()
         })
         .collect();
-    restored.resize_with(x.len(), || vec![0.; HIDDEN]);
+    restored.resize_with(length, || vec![0.; HIDDEN]);
     restored
+}
+
+fn sew_oracle(
+    w: &Weights,
+    samples: &[f32],
+    valid: usize,
+    factor: usize,
+    kernel: usize,
+) -> Vec<Vec<f32>> {
+    let (short, length) = sew_short_input(w, samples, valid, factor, kernel);
+    let visible = valid.div_ceil(factor).min(short.len());
+    sew_restore(w, scalar_attention_ffn(w, short, visible, false), length)
 }
 
 #[test]
@@ -1420,6 +1439,349 @@ fn sew_rejects_zero_squeeze_or_missing_upsample_weights() {
         };
         assert!(format!("{err:#}").contains(expected), "{err:#}");
     }
+}
+
+const SEWD_EPS: f32 = 0.031;
+const SEWD_TABLE: &str = "encoder.encoder.rel_embeddings.weight";
+const SEWD_NORM: &str = "encoder.encoder.LayerNorm";
+
+fn sewd_key(name: &str, headed: bool) -> String {
+    let name = if let Some(role) = name.strip_prefix("encoder.layers.0.") {
+        let aliases = [
+            ("attention.q_proj.", "attention.self.query_proj."),
+            ("attention.k_proj.", "attention.self.key_proj."),
+            ("attention.v_proj.", "attention.self.value_proj."),
+            ("attention.out_proj.", "attention.output.dense."),
+            ("layer_norm.", "attention.output.LayerNorm."),
+            ("feed_forward.intermediate_dense.", "intermediate.dense."),
+            ("feed_forward.output_dense.", "output.dense."),
+            ("final_layer_norm.", "output.LayerNorm."),
+        ];
+        let role = aliases
+            .iter()
+            .find_map(|(old, new)| {
+                role.strip_prefix(old)
+                    .map(|suffix| format!("{new}{suffix}"))
+            })
+            .unwrap();
+        format!("encoder.encoder.layer.0.{role}")
+    } else {
+        name.into()
+    };
+    sew_key(&name, headed).replacen("sew.", "sew_d.", 1)
+}
+
+fn sewd_oracle(
+    w: &Weights,
+    short: Vec<Vec<f32>>,
+    valid: usize,
+    buckets: Option<usize>,
+    c2p: bool,
+    p2c: bool,
+) -> Vec<Vec<f32>> {
+    let span = buckets.unwrap_or(7);
+    let embeddings: Vec<Vec<f32>> = w[SEWD_TABLE]
+        .values
+        .chunks_exact(HIDDEN)
+        .map(|r| {
+            if w.contains_key(&format!("{SEWD_NORM}.weight")) {
+                norm(w, SEWD_NORM, r, SEWD_EPS)
+            } else {
+                r.to_vec()
+            }
+        })
+        .collect();
+    let projection = |suffix: &str, rows: &[Vec<f32>]| {
+        rows.iter()
+            .map(|r| linear(w, &format!("{LAYER}.attention.{suffix}_proj"), r))
+            .collect::<Vec<_>>()
+    };
+    let (q, k, v) = (
+        projection("q", &short),
+        projection("k", &short),
+        projection("v", &short),
+    );
+    let (pkey, pquery) = (projection("k", &embeddings), projection("q", &embeddings));
+    let width = HIDDEN / HEADS;
+    let scale = (width as f32 * (1 + usize::from(c2p) + usize::from(p2c)) as f32).sqrt();
+    let bin = |i: usize, j: usize| {
+        let delta = i as i64 - j as i64;
+        let bucket = if let Some(b) = buckets {
+            let mid = (b / 2) as i64;
+            if delta.abs() <= mid {
+                delta
+            } else {
+                let fraction = (delta.abs() as f32 / mid as f32).ln() / (6. / mid as f32).ln();
+                delta.signum() * (mid + (fraction * (mid - 1) as f32).ceil() as i64)
+            }
+        } else {
+            delta
+        };
+        (bucket + span as i64).clamp(0, 2 * span as i64 - 1) as usize
+    };
+    short
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let mut context = [0.; HIDDEN];
+            for (h, result) in context.chunks_exact_mut(width).enumerate() {
+                let range = h * width..(h + 1) * width;
+                let score: Vec<_> = (0..valid)
+                    .map(|j| {
+                        let index = bin(i, j);
+                        let mut s = range
+                            .clone()
+                            .map(|d| q[i][d] * (k[j][d] / scale))
+                            .sum::<f32>();
+                        if c2p {
+                            s += range.clone().map(|d| q[i][d] * pkey[index][d]).sum::<f32>()
+                                / scale;
+                        }
+                        if p2c {
+                            s += range
+                                .clone()
+                                .map(|d| k[j][d] * pquery[index][d])
+                                .sum::<f32>()
+                                / scale;
+                        }
+                        s
+                    })
+                    .collect();
+                let max = score.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let ratios: Vec<_> = score.iter().map(|s| (s - max).exp()).collect();
+                let sum: f32 = ratios.iter().sum();
+                for (lane, result) in range.zip(result) {
+                    *result = v
+                        .iter()
+                        .zip(&ratios)
+                        .map(|(v, p)| v[lane] * (p / sum))
+                        .sum();
+                }
+            }
+            let attended = linear(w, &format!("{LAYER}.attention.out_proj"), &context);
+            let x = norm(
+                w,
+                &format!("{LAYER}.layer_norm"),
+                &super::add(row, &attended),
+                SEWD_EPS,
+            );
+            let inner: Vec<_> = linear(w, &format!("{LAYER}.feed_forward.intermediate_dense"), &x)
+                .into_iter()
+                .map(gelu_exact)
+                .collect();
+            let projected = linear(w, &format!("{LAYER}.feed_forward.output_dense"), &inner);
+            let output = norm(
+                w,
+                &format!("{LAYER}.final_layer_norm"),
+                &super::add(&x, &projected),
+                SEWD_EPS,
+            );
+            if let Some(taps) = w.get("layer_weights") {
+                let a = taps.values[0].exp();
+                let b = taps.values[1].exp();
+                row.iter()
+                    .zip(output)
+                    .map(|(x, y)| (a * x + b * y) / (a + b))
+                    .collect()
+            } else {
+                output
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn sewd_preserves_signed_relative_scores_and_key_only_visibility() {
+    let samples = 69;
+    let lengths = [25, samples];
+    let wave: Vec<_> = (0..2 * samples)
+        .map(|i| (i as f32 * 0.37).sin() + 0.3 * (i as f32 * 0.33).cos())
+        .collect();
+    let keep: Vec<i64> = lengths
+        .iter()
+        .flat_map(|&n| (0..samples).map(move |i| i64::from(i < n)))
+        .collect();
+    let input = Tensor::from_f32(&[2, samples], &wave).unwrap();
+    let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
+    for (class, buckets, c2p, p2c, normalize) in [
+        ("SEWDModel", Some(4), true, true, true),
+        ("SEWDForCTC", None, true, false, false),
+        ("SEWDForSequenceClassification", Some(4), false, true, true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(true, 4, true);
+        cfg["model_type"] = json!("sew-d");
+        cfg["architectures"] = json!([class]);
+        cfg["feature_extractor_type"] = json!("Wav2Vec2FeatureExtractor");
+        cfg["feature_layer_norm_eps"] = json!(EPS);
+        cfg["layer_norm_eps"] = json!(SEWD_EPS);
+        cfg["max_position_embeddings"] = json!(7);
+        cfg["position_buckets"] = json!(buckets.map_or(-1, |n| n as i64));
+        cfg["pos_att_type"] = json!(
+            [c2p.then_some("c2p"), p2c.then_some("p2c")]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        cfg["norm_rel_ebd"] = json!(if normalize { "layer_norm" } else { "none" });
+        let mut w = sew_fixture(2, 4, false);
+        w.remove("encoder.layer_norm.weight").unwrap();
+        w.remove("encoder.layer_norm.bias").unwrap();
+        let rows = 2 * buckets.unwrap_or(7);
+        w.insert(
+            SEWD_TABLE.into(),
+            SourceTensor {
+                shape: vec![rows, HIDDEN],
+                values: (0..rows * HIDDEN)
+                    .map(|i| ((i * 13 + 19) % 31) as f32 * 0.056 - 0.67)
+                    .collect(),
+            },
+        );
+        if normalize {
+            for (suffix, values) in [
+                ("weight", vec![0.88, 1.21, 0.93, 1.1]),
+                ("bias", vec![0.02, -0.03, 0.07, 0.1]),
+            ] {
+                w.insert(
+                    format!("{SEWD_NORM}.{suffix}"),
+                    SourceTensor {
+                        shape: vec![HIDDEN],
+                        values,
+                    },
+                );
+            }
+        }
+        let (base, ctc) = (class == "SEWDModel", class == "SEWDForCTC");
+        if ctc {
+            cfg["vocab_size"] = json!(LABELS);
+            sew_affine(&mut w, "lm_head", LABELS, HIDDEN);
+        } else if !base {
+            cfg["classifier_proj_size"] = json!(FEATURES);
+            cfg["use_weighted_layer_sum"] = json!(true);
+            sew_affine(&mut w, "projector", FEATURES, HIDDEN);
+            sew_affine(&mut w, "classifier", 2, FEATURES);
+            w.insert(
+                "layer_weights".into(),
+                SourceTensor {
+                    shape: vec![2],
+                    values: vec![-0.4, 0.72],
+                },
+            );
+        }
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            &cfg,
+            |name| Some(sewd_key(name, !base)),
+            &[],
+        );
+        let admission = Arc::new(Admission);
+        let opts = ImportOptions::default();
+        let mode = WaveformMask::RightPadded;
+        let (graph, weights, geometry) = if base {
+            let model = import_sew_d_checkpoint(root.path(), admission, opts, mode)
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            (model.graph, model.weights, model.geometry)
+        } else if ctc {
+            let model = import_waveform_ctc_checkpoint(root.path(), admission, opts, mode)
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            (model.graph, model.weights, model.geometry)
+        } else {
+            let model =
+                import_waveform_classification_checkpoint(root.path(), admission, opts, mode)
+                    .unwrap_or_else(|e| panic!("{e:#}"));
+            (model.graph, model.weights, model.geometry)
+        };
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.nodes().values().all(|n| n.is_default_domain()));
+        let table = weights
+            .named_initializer(&sewd_key(SEWD_TABLE, !base))
+            .unwrap();
+        assert_eq!(table.weight().dims(), [rows, HIDDEN]);
+        assert!(weights.external_mmap_provenance(table.weight()).is_some());
+        let expected: Vec<_> = wave
+            .chunks_exact(samples)
+            .zip(lengths)
+            .flat_map(|(row, valid)| {
+                let valid = geometry.frames(valid).unwrap();
+                let (short, full) = sew_short_input(&w, row, valid, 2, 4);
+                let visible = valid.div_ceil(2).min(short.len());
+                let short = sewd_oracle(&w, short, visible, buckets, c2p, p2c);
+                let rows = sew_restore(&w, short, full);
+                if base {
+                    rows.into_iter().flatten().collect()
+                } else if ctc {
+                    rows.iter()
+                        .flat_map(|row| linear(&w, "lm_head", row))
+                        .collect()
+                } else {
+                    let count = valid.min(rows.len());
+                    let mut mean = [0.; FEATURES];
+                    for row in &rows[..count] {
+                        for (x, y) in mean.iter_mut().zip(linear(&w, "projector", row)) {
+                            *x += y / count as f32;
+                        }
+                    }
+                    linear(&w, "classifier", &mean)
+                }
+            })
+            .collect();
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            let outputs = session
+                .run(&[("input_values", &input), ("attention_mask", &mask)])
+                .unwrap();
+            let [tensor] = outputs.as_slice() else {
+                panic!("expected one SEW-D output")
+            };
+            let frames = geometry.frames(samples).unwrap();
+            assert_eq!(
+                tensor.shape,
+                if base {
+                    vec![2, frames, HIDDEN]
+                } else if ctc {
+                    vec![2, frames, LABELS]
+                } else {
+                    vec![2, 2]
+                }
+            );
+            let values = tensor.to_vec_f32();
+            assert_eq!(values.len(), expected.len());
+            for (i, (&a, &b)) in values.iter().zip(&expected).enumerate() {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{class} {opt} {i}: Native={a} scalar={b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn sewd_rejects_unshared_relative_projections() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(true, 4, true);
+    cfg["model_type"] = json!("sew-d");
+    cfg["architectures"] = json!(["SEWDModel"]);
+    cfg["share_att_key"] = json!(false);
+    fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+    let Err(err) = import_sew_d_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::Unmasked,
+    ) else {
+        panic!("this SEW-D profile requires shared relative projections");
+    };
+    assert!(
+        format!("{err:#}").contains("shared disentangled projections"),
+        "{err:#}"
+    );
 }
 
 fn xvector_fixture(cfg: &mut Value, family: &str, weighted: bool) -> Weights {

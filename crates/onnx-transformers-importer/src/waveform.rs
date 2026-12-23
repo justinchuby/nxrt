@@ -12,9 +12,10 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     component::LinearWeights,
     models::waveform_transformer_encoder::{
-        AffineNorm, EncoderNormalization, FrameOutput, GatedRelativePosition, Ports, PositionConv,
-        PositionConvLayer, PositionEmbedding, RelativeGate, StemConv, StemNorm, TdnnLayer,
-        TemporalSqueeze, TransformerLayer, WaveformTransformerEncoder, XVectorHead,
+        AffineNorm, DisentangledWaveformPosition, EncoderNormalization, FrameOutput,
+        GatedRelativePosition, Ports, PositionConv, PositionConvLayer, PositionEmbedding,
+        RelativeGate, StemConv, StemNorm, TdnnLayer, TemporalSqueeze, TransformerLayer,
+        WaveformRelativePosition, WaveformTransformerEncoder, XVectorHead,
     },
     nn::Activation,
 };
@@ -46,6 +47,9 @@ pub(crate) const UNISPEECH_SAT: crate::family_registry::FamilyRegistration =
 pub(crate) const SEW: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new(SEW_PROFILE.key)
         .with_explicit_component("import_sew_checkpoint");
+pub(crate) const SEW_D: crate::family_registry::FamilyRegistration =
+    crate::family_registry::FamilyRegistration::new(SEW_D_PROFILE.key)
+        .with_explicit_component("import_sew_d_checkpoint");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveformMask {
@@ -62,7 +66,7 @@ pub enum WaveformMask {
 /// `geometry.minimum_samples(batch)`. Mask mode selects the graph input schema.
 ///
 /// Output `last_hidden_state` is Float32 `[batch, frames, hidden_size]`.
-/// All supported feature profiles except HuBERT and SEW also return normalized
+/// All supported feature profiles except HuBERT, SEW and SEW-D also return normalized
 /// `extract_features` before projection.
 /// Outputs have `geometry.frames(samples)` frames, including padded queries.
 pub struct ImportedWaveformFeatures {
@@ -171,6 +175,16 @@ pub fn import_sew_checkpoint(
     mask: WaveformMask,
 ) -> Result<ImportedWaveformFeatures> {
     import_features(directory, admission, options, mask, &SEW_PROFILE)
+}
+
+/// Import original Float32 `SEWDModel` features with shared relative projections.
+pub fn import_sew_d_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    mask: WaveformMask,
+) -> Result<ImportedWaveformFeatures> {
+    import_features(directory, admission, options, mask, &SEW_D_PROFILE)
 }
 
 /// Import raw Float32 frame `logits` for adapter-free waveform CTC models.
@@ -377,6 +391,7 @@ enum PositionProfile {
     WeightNormalized,
     LayerNormalizedStack,
     GatedRelative,
+    Disentangled,
 }
 
 struct Family {
@@ -421,7 +436,7 @@ impl Family {
 
     fn for_type(model_type: &str) -> Result<&'static Self> {
         [&WAV2VEC2_PROFILE, &HUBERT_PROFILE, &DATA2VEC_AUDIO_PROFILE, &WAVLM_PROFILE,
-            &UNISPEECH_PROFILE, &UNISPEECH_SAT_PROFILE, &SEW_PROFILE]
+            &UNISPEECH_PROFILE, &UNISPEECH_SAT_PROFILE, &SEW_PROFILE, &SEW_D_PROFILE]
             .into_iter().find(|f| f.key == model_type).with_context(|| {
                 format!("waveform model_type {model_type:?} is unsupported; supply a documented waveform checkpoint")
             })
@@ -509,6 +524,20 @@ static SEW_PROFILE: Family = Family {
     )
 };
 
+static SEW_D_PROFILE: Family = Family {
+    extracted: false,
+    squeezed: true,
+    position: PositionProfile::Disentangled,
+    ..Family::standard(
+        "sew-d",
+        "sew_d.",
+        "SEWDModel",
+        "SEWDForCTC",
+        "SEWDForSequenceClassification",
+        None,
+    )
+};
+
 #[derive(Clone, Copy)]
 enum Task {
     Features(&'static Family),
@@ -555,6 +584,17 @@ struct Config {
     intermediate_size: Option<usize>,
     hidden_act: Option<String>,
     layer_norm_eps: Option<f32>,
+    feature_layer_norm_eps: Option<f32>,
+    attention_head_size: Option<usize>,
+    max_position_embeddings: Option<i64>,
+    max_relative_positions: Option<i64>,
+    position_buckets: Option<i64>,
+    pos_att_type: Option<Vec<String>>,
+    relative_attention: Option<bool>,
+    share_att_key: Option<bool>,
+    norm_rel_ebd: Option<String>,
+    position_biased_input: Option<bool>,
+    conv_kernel_size: Option<usize>,
     feat_extract_norm: Option<String>,
     feat_extract_activation: Option<String>,
     feat_proj_layer_norm: Option<bool>,
@@ -708,7 +748,7 @@ fn default_blank() -> Option<usize> {
 
 fn activation(class: &str, field: &str, value: Option<&str>) -> Result<Activation> {
     Ok(match value.unwrap_or("gelu") {
-        "gelu" => Activation::GeluErf,
+        "gelu" | "gelu_python" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
         "relu" => Activation::Relu,
         value => anyhow::bail!(
@@ -804,7 +844,18 @@ fn prepare(
     let heads = c.num_attention_heads.unwrap_or(12);
     let intermediate = c.intermediate_size.unwrap_or(3072);
     let layer_count = c.num_hidden_layers.unwrap_or(12);
-    let epsilon = c.layer_norm_eps.unwrap_or(1e-5);
+    let disentangled = family.position == PositionProfile::Disentangled;
+    let epsilon = c
+        .layer_norm_eps
+        .unwrap_or(if disentangled { 1e-7 } else { 1e-5 });
+    let feature_epsilon = if disentangled {
+        c.feature_layer_norm_eps.unwrap_or(1e-5)
+    } else {
+        epsilon
+    };
+    let disentangled = disentangled
+        .then(|| SewdRelativeLayout::read(&c, class, hidden, heads))
+        .transpose()?;
     let xvector = matches!(task, Task::XVector)
         .then(|| XVectorLayout::from_config(&c, class))
         .transpose()?;
@@ -936,8 +987,8 @@ fn prepare(
         "{class} invalid encoder dimensions: hidden_size={hidden}, num_attention_heads={heads}, intermediate_size={intermediate}, num_hidden_layers={layer_count}, positional kernel={pos_kernel}, num_conv_pos_embedding_groups={pos_groups}; supply positive Int64 geometry with dividing head/group counts and 1 to 128 Transformer layers"
     );
     ensure!(
-        epsilon.is_finite() && epsilon > 0.,
-        "{class} layer_norm_eps={epsilon} must be finite and positive; restore the original epsilon"
+        epsilon.is_finite() && epsilon > 0. && feature_epsilon.is_finite() && feature_epsilon > 0.,
+        "{class} layer_norm_eps={epsilon} and feature projection epsilon {feature_epsilon} must be finite and positive; restore the original epsilons"
     );
     let mask_time = c.mask_time_prob.unwrap_or(0.05);
     let mask_feature = c.mask_feature_prob.unwrap_or(0.);
@@ -996,7 +1047,12 @@ fn prepare(
                 } else {
                     "feature_projection.layer_norm"
                 };
-                norm(&mut roles, &format!("{prefix}{path}"), channels, epsilon)
+                norm(
+                    &mut roles,
+                    &format!("{prefix}{path}"),
+                    channels,
+                    feature_epsilon,
+                )
             })
             .transpose()?;
         let feature_projection = (!family.squeezed || hidden != channels)
@@ -1062,19 +1118,59 @@ fn prepare(
                 groups: pos_groups,
             })
         };
-        let stack_norm = norm(
-            &mut roles,
-            &format!("{prefix}encoder.layer_norm"),
-            hidden,
-            epsilon,
-        )?;
-        let normalization = if pre_norm {
-            EncoderNormalization::PreResidual { output: stack_norm }
+        let normalization = if disentangled.is_some() {
+            EncoderNormalization::PostResidual { input: None }
         } else {
-            EncoderNormalization::PostResidual { input: stack_norm }
+            let stack_norm = norm(
+                &mut roles,
+                &format!("{prefix}encoder.layer_norm"),
+                hidden,
+                epsilon,
+            )?;
+            if pre_norm {
+                EncoderNormalization::PreResidual { output: stack_norm }
+            } else {
+                EncoderNormalization::PostResidual {
+                    input: Some(stack_norm),
+                }
+            }
         };
         let mut layers = Vec::with_capacity(layer_count);
         for i in 0..layer_count {
+            if disentangled.is_some() {
+                let path = |role: &str| format!("{prefix}encoder.encoder.layer.{i}.{role}");
+                layers.push(TransformerLayer {
+                    query: roles.linear(
+                        &path("attention.self.query_proj"),
+                        hidden,
+                        hidden,
+                        true,
+                    )?,
+                    key: roles.linear(&path("attention.self.key_proj"), hidden, hidden, true)?,
+                    value: roles.linear(
+                        &path("attention.self.value_proj"),
+                        hidden,
+                        hidden,
+                        true,
+                    )?,
+                    output: roles.linear(&path("attention.output.dense"), hidden, hidden, true)?,
+                    attention_norm: norm(
+                        &mut roles,
+                        &path("attention.output.LayerNorm"),
+                        hidden,
+                        epsilon,
+                    )?,
+                    expand: roles.linear(
+                        &path("intermediate.dense"),
+                        intermediate,
+                        hidden,
+                        true,
+                    )?,
+                    contract: roles.linear(&path("output.dense"), hidden, intermediate, true)?,
+                    output_norm: norm(&mut roles, &path("output.LayerNorm"), hidden, epsilon)?,
+                });
+                continue;
+            }
             let path = |role| format!("{prefix}encoder.layers.{i}.{role}");
             layers.push(TransformerLayer {
                 query: roles.linear(&path("attention.q_proj"), hidden, hidden, true)?,
@@ -1097,7 +1193,7 @@ fn prepare(
                 output_norm: norm(&mut roles, &path("final_layer_norm"), hidden, epsilon)?,
             });
         }
-        let relative_position = relative_geometry
+        let gated_position = relative_geometry
             .map(|(buckets, max_distance)| -> Result<_> {
                 let table = roles.take(
                     &format!("{prefix}encoder.layers.0.attention.rel_attn_embed.weight"),
@@ -1117,14 +1213,21 @@ fn prepare(
                         })
                     })
                     .collect::<Result<_>>()?;
-                Ok(GatedRelativePosition {
+                Ok(WaveformRelativePosition::Gated(GatedRelativePosition {
                     table,
                     buckets,
                     max_distance,
                     gates,
-                })
+                }))
             })
             .transpose()?;
+        let relative_position = if let Some(layout) = disentangled {
+            Some(WaveformRelativePosition::Disentangled(
+                layout.bind(&mut roles, prefix, hidden, epsilon)?,
+            ))
+        } else {
+            gated_position
+        };
         // Eval without explicit mask_time_indices never reads this parameter.
         if family.always_spec_embedding || mask_time > 0. || mask_feature > 0. {
             let key = format!("{prefix}masked_spec_embed");
@@ -1182,6 +1285,114 @@ fn prepare(
             output,
         })
     })
+}
+
+struct SewdRelativeLayout {
+    max_distance: usize,
+    buckets: Option<usize>,
+    norm: bool,
+    content_to_position: bool,
+    position_to_content: bool,
+}
+
+impl SewdRelativeLayout {
+    fn read(c: &Config, class: &str, hidden: usize, heads: usize) -> Result<Self> {
+        ensure!(
+            c.relative_attention != Some(false)
+                && c.share_att_key != Some(false)
+                && c.conv_kernel_size.unwrap_or(0) == 0
+                && c.position_biased_input != Some(true)
+                && c.attention_head_size
+                    .is_none_or(|n| heads != 0 && n == hidden / heads),
+            "{class} requires shared disentangled projections with equal hidden/head geometry, no absolute input bias and no first-layer convolution; restore the original shared-projection config"
+        );
+        let distance = c
+            .max_relative_positions
+            .filter(|&n| n > 0)
+            .unwrap_or(c.max_position_embeddings.unwrap_or(512));
+        let max_distance = usize::try_from(distance)
+            .ok()
+            .filter(|&n| n > 0)
+            .with_context(|| {
+                format!("{class} requires positive relative position distance, got {distance}")
+            })?;
+        let bucket_count = c.position_buckets.unwrap_or(256);
+        let buckets = (bucket_count > 0)
+            .then(|| usize::try_from(bucket_count))
+            .transpose()
+            .with_context(|| {
+                format!("{class} position_buckets={bucket_count} does not fit host indices")
+            })?;
+        ensure!(
+            buckets.is_none_or(|n| (4..=16_384).contains(&n)
+                && n.is_multiple_of(2)
+                && max_distance > n / 2 + 1)
+                && buckets
+                    .unwrap_or(max_distance)
+                    .checked_mul(2)
+                    .is_some_and(|n| i64::try_from(n).is_ok()),
+            "{class} requires a positive relative table span; logarithmic buckets must be even, 4..=16384, with distance above the midpoint; got buckets={buckets:?}, distance={max_distance}"
+        );
+        let terms = c.pos_att_type.as_deref();
+        let content_to_position = terms.is_none_or(|xs| xs.iter().any(|x| x == "c2p"));
+        let position_to_content = terms.is_none_or(|xs| xs.iter().any(|x| x == "p2c"));
+        ensure!(
+            (content_to_position || position_to_content)
+                && terms.is_none_or(|xs| xs.len()
+                    == usize::from(content_to_position) + usize::from(position_to_content)
+                    && xs.iter().all(|term| matches!(term.as_str(), "c2p" | "p2c"))),
+            "{class} pos_att_type={terms:?} must contain distinct c2p and/or p2c terms"
+        );
+        let norm_mode = c
+            .norm_rel_ebd
+            .as_deref()
+            .unwrap_or("layer_norm")
+            .to_ascii_lowercase();
+        ensure!(
+            norm_mode
+                .split('|')
+                .all(|part| matches!(part.trim(), "none" | "layer_norm")),
+            "{class} norm_rel_ebd={norm_mode:?} must use none or layer_norm"
+        );
+        Ok(Self {
+            max_distance,
+            buckets,
+            norm: norm_mode.split('|').any(|part| part.trim() == "layer_norm"),
+            content_to_position,
+            position_to_content,
+        })
+    }
+
+    fn bind(
+        self,
+        roles: &mut Roles<'_>,
+        prefix: &str,
+        hidden: usize,
+        epsilon: f32,
+    ) -> Result<DisentangledWaveformPosition> {
+        let rows = 2 * self.buckets.unwrap_or(self.max_distance);
+        Ok(DisentangledWaveformPosition {
+            table: roles.take(
+                &format!("{prefix}encoder.encoder.rel_embeddings.weight"),
+                &[rows, hidden],
+            )?,
+            norm: self
+                .norm
+                .then(|| {
+                    norm(
+                        roles,
+                        &format!("{prefix}encoder.encoder.LayerNorm"),
+                        hidden,
+                        epsilon,
+                    )
+                })
+                .transpose()?,
+            max_distance: self.max_distance,
+            buckets: self.buckets,
+            content_to_position: self.content_to_position,
+            position_to_content: self.position_to_content,
+        })
+    }
 }
 
 struct XVectorLayout {
