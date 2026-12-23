@@ -68,9 +68,24 @@ pub(crate) fn declare_inference_metadata(
     let mut invoke_outputs: BTreeMap<String, String> = BTreeMap::new();
     let mut emit_steps: Vec<WorkflowStep> = Vec::new();
 
+    // A rank >= 1 state pair binds a serving state group whose rows are requests. Caller-facing
+    // tensors then share that row axis, so the runtime can associate result rows with requests.
+    let request_rows = signature
+        .state_pairs
+        .iter()
+        .any(|pair| !pair.shape.is_empty());
+    let caller_contract = |value| -> Result<TensorContract> {
+        let contract = port_contract(graph, value, BatchLayout::Shared)?;
+        if request_rows && contract.rank() > 0 {
+            port_contract(graph, value, BatchLayout::RequestAligned { axis: 0 })
+        } else {
+            Ok(contract)
+        }
+    };
+
     // Register caller-facing user inputs.
     for inp in &signature.user_inputs {
-        let contract = port_contract(graph, inp.value_id, BatchLayout::Shared)?;
+        let contract = caller_contract(inp.value_id)?;
         ports_in.insert(inp.name.clone(), contract.clone());
         let ssa_name = format!("in_{}", sanitize_ident(&inp.name));
         wf_inputs.insert(
@@ -93,7 +108,7 @@ pub(crate) fn declare_inference_metadata(
 
     // Register caller-facing user outputs.
     for out in &signature.user_outputs {
-        let contract = port_contract(graph, out.value_id, BatchLayout::Shared)?;
+        let contract = caller_contract(out.value_id)?;
         ports_out.insert(out.name.clone(), contract.clone());
         let ssa_name = format!("out_{}", sanitize_ident(&out.name));
         invoke_outputs.insert(out.name.clone(), ssa_name.clone());
