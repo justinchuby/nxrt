@@ -700,11 +700,38 @@ pub struct SessionExecutionLane<'a> {
 }
 
 impl SessionExecutionLane<'_> {
+    /// Keep fixed bindings for eligible ordered Device sequences and dispatch
+    /// them without recording a graph. The lane retains their private backing
+    /// until drop. This does not disable capture if it was already enabled.
+    pub fn enable_fixed_sequence_reuse(&mut self) -> Result<()> {
+        if self
+            .device
+            .fixed_sequences
+            .as_ref()
+            .is_some_and(|sequences| sequences.policy == FixedSequencePolicy::Capture)
+        {
+            return Ok(());
+        }
+        self.enable_fixed_sequences(FixedSequencePolicy::Reuse)
+    }
+
     /// Allow capture of eligible ordered sequences with private ingress and
     /// intermediates whose readers are all in the sequence. The plugin must
     /// separately admit ordered dispatch and capture. If it declines capture,
-    /// keep the bindings for ordinary dispatch.
+    /// keep the bindings for ordinary dispatch. The first call schedules
+    /// recording for existing prepared sequences without replacing their
+    /// bindings. Retired captures still require an explicit recapture request.
     pub fn enable_fixed_sequence_capture(&mut self) -> Result<()> {
+        self.enable_fixed_sequences(FixedSequencePolicy::Capture)
+    }
+
+    /// Return to ordinary eager dispatch, retiring this lane's fixed
+    /// bindings and any captured executables.
+    pub fn disable_fixed_sequences(&mut self) {
+        self.device.fixed_sequences = None;
+    }
+
+    fn enable_fixed_sequences(&mut self, policy: FixedSequencePolicy) -> Result<()> {
         if self
             .plan
             .routing()
@@ -712,15 +739,35 @@ impl SessionExecutionLane<'_> {
             .is_none()
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "fixed-sequence capture requires mixed Device regions; use try_capture_with_device_bindings for a single Device program".into(),
+                placement_summary: "fixed sequences require a region-backed Device session; use try_capture_with_device_bindings to capture a legacy selected Device executor".into(),
             });
         }
-        if self.device.fixed_sequences.is_none() {
-            // Private capture bindings will replace some eager ports.
+        if let Some(sequences) = &mut self.device.fixed_sequences {
+            if sequences.policy == FixedSequencePolicy::Automatic {
+                // A prepared automatic batch already covers all Device
+                // calls. Only eligibility declines need a wider search.
+                sequences
+                    .starts
+                    .retain(|_, entry| !matches!(entry, FixedSequence::Declined));
+                if let Some(workspace) = &mut self.device.workspace {
+                    workspace.ports.clear();
+                }
+            }
+            if policy == FixedSequencePolicy::Capture
+                && sequences.policy != FixedSequencePolicy::Capture
+            {
+                for entry in sequences.starts.values_mut() {
+                    if let FixedSequence::Prepared { recording, .. } = entry {
+                        *recording = Some(FixedRecording::Initial);
+                    }
+                }
+            }
+            sequences.policy = policy;
+        } else {
             if let Some(workspace) = &mut self.device.workspace {
                 workspace.ports.clear();
             }
-            self.device.fixed_sequences = Some(HashMap::new());
+            self.device.fixed_sequences = Some(FixedSequences::new(policy));
         }
         Ok(())
     }
@@ -729,6 +776,7 @@ impl SessionExecutionLane<'_> {
     pub fn captured_device_sequence_count(&self) -> usize {
         self.device.fixed_sequences.as_ref().map_or(0, |sequences| {
             sequences
+                .starts
                 .values()
                 .filter(
                     |entry| matches!(entry, FixedSequence::Prepared { sequence, .. } if sequence.is_captured()),
@@ -753,21 +801,27 @@ impl SessionExecutionLane<'_> {
     /// Request one warm-and-record attempt the next time this prepared
     /// sequence runs. The bindings and sibling captures stay unchanged.
     /// Returns `false` without changing the lane if no uncaptured sequence
-    /// starts here or if an attempt is already requested. A recording decline
-    /// keeps ordinary dispatch and does not request another attempt.
+    /// starts here, if capture is not enabled, or if an attempt is already
+    /// requested. A recording decline keeps ordinary dispatch and does not
+    /// request another attempt.
     pub fn request_fixed_sequence_recapture(&mut self, first_region: usize) -> Result<bool> {
+        let capture_enabled = self
+            .device
+            .fixed_sequences
+            .as_ref()
+            .is_some_and(|sequences| sequences.policy == FixedSequencePolicy::Capture);
         let Some(FixedSequence::Prepared {
             sequence,
-            recapture_requested,
+            recording,
             ..
         }) = self.fixed_sequence_at(first_region)?
         else {
             return Ok(false);
         };
-        if sequence.is_captured() || *recapture_requested {
+        if !capture_enabled || sequence.is_captured() || recording.is_some() {
             return Ok(false);
         }
-        *recapture_requested = true;
+        *recording = Some(FixedRecording::Recapture);
         Ok(true)
     }
 
@@ -788,7 +842,7 @@ impl SessionExecutionLane<'_> {
             .device
             .fixed_sequences
             .as_mut()
-            .and_then(|sequences| sequences.get_mut(&first_region)))
+            .and_then(|sequences| sequences.starts.get_mut(&first_region)))
     }
 
     /// Run with the same input validation and output order as the session.
@@ -839,11 +893,21 @@ impl SessionExecutionLane<'_> {
 
 impl crate::InferenceSession {
     /// Borrow this session on the calling thread. Device streams open lazily
-    /// after input validation. Capture is opt-in and local to the lane.
+    /// after input validation. A certified Device batch can reuse fixed
+    /// bindings automatically without extending its eager submission span.
+    /// Capture is opt-in and local to the lane.
     pub fn execution_lane(&mut self) -> SessionExecutionLane<'_> {
+        let fixed_sequences = self
+            .exec
+            .routing()
+            .and_then(|routes| routes.first_device)
+            .map(|_| FixedSequences::new(FixedSequencePolicy::Automatic));
         SessionExecutionLane {
             plan: &mut self.exec,
-            device: DeviceLane::default(),
+            device: DeviceLane {
+                fixed_sequences,
+                ..Default::default()
+            },
         }
     }
 
@@ -3484,10 +3548,31 @@ impl DevicePorts {
 #[derive(Default)]
 pub(crate) struct DeviceLane {
     // Release graph handles and their resident bindings before the stream.
-    fixed_sequences: Option<HashMap<usize, FixedSequence>>,
+    fixed_sequences: Option<FixedSequences>,
     // Only an explicitly retained lane can see the same region again.
     workspace: Option<Box<DeviceWorkspace>>,
     stream: Option<nxrt_ep_api::abi::PluginDeviceStream>,
+}
+
+struct FixedSequences {
+    starts: HashMap<usize, FixedSequence>,
+    policy: FixedSequencePolicy,
+}
+
+impl FixedSequences {
+    fn new(policy: FixedSequencePolicy) -> Self {
+        Self {
+            starts: HashMap::new(),
+            policy,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FixedSequencePolicy {
+    Automatic,
+    Reuse,
+    Capture,
 }
 
 #[derive(Default)]
@@ -3498,11 +3583,17 @@ struct DeviceWorkspace {
 
 enum FixedSequence {
     Declined,
+    Failed,
     Prepared {
         sequence: nxrt_ep_api::abi::FixedDeviceSequence,
         calls: usize,
-        recapture_requested: bool,
+        recording: Option<FixedRecording>,
     },
+}
+
+enum FixedRecording {
+    Initial,
+    Recapture,
 }
 
 /// The key is the source value and the provider that owns this realization.
@@ -4249,7 +4340,7 @@ impl RegionRouting {
                 let Some(FixedSequence::Prepared { sequence, .. }) = lane
                     .fixed_sequences
                     .as_ref()
-                    .and_then(|sequences| sequences.get(sequence_start))
+                    .and_then(|sequences| sequences.starts.get(sequence_start))
                 else {
                     return Err(SessionError::Internal(format!(
                         "fixed Device sequence starting at region #{sequence_start} has no prepared calls in its lane; rebuild the execution lane"
@@ -4719,14 +4810,23 @@ impl RegionRouting {
             self.last_transfer_count += transfers;
             return Ok(1);
         };
-        if let Some(sequences) = &mut lane.fixed_sequences {
-            match self.try_run_fixed_sequence(index, run, stream, sequences) {
+        if let Some(sequences) = &mut lane.fixed_sequences
+            && (sequences.policy != FixedSequencePolicy::Automatic
+                || (self.first_device == Some(index) && run.bound.is_none()))
+        {
+            match self.try_run_fixed_sequence(
+                index,
+                run,
+                stream,
+                sequences,
+                lane.workspace.as_deref_mut(),
+            ) {
                 Ok(0) => {}
                 Ok(count) => return Ok(count),
                 Err(error) => {
                     // Report the error for this run, but do not repeatedly
                     // warm or capture a sequence that failed in this lane.
-                    sequences.insert(index, FixedSequence::Declined);
+                    sequences.starts.insert(index, FixedSequence::Failed);
                     return Err(error);
                 }
             }
@@ -4864,7 +4964,7 @@ impl RegionRouting {
         Ok(dispatches)
     }
 
-    fn fixed_capture_len(
+    fn fixed_sequence_len(
         &self,
         first: usize,
         inputs: RegionInputs<'_>,
@@ -4889,7 +4989,7 @@ impl RegionRouting {
             .collect();
         let mut live_ingress = ingress_keys.clone();
 
-        // A private output is local to the recording. Only public graph
+        // A private output is local to the fixed sequence. Only public graph
         // outputs can escape it, via a planned Host realization or readback.
         let mut output_lifetimes: HashMap<_, _> = self
             .partitions
@@ -4984,16 +5084,25 @@ impl RegionRouting {
         first: usize,
         run: &mut DeviceRun<'_, '_>,
         stream: &nxrt_ep_api::abi::PluginDeviceStream,
-        sequences: &mut HashMap<usize, FixedSequence>,
+        sequences: &mut FixedSequences,
+        workspace: Option<&mut DeviceWorkspace>,
     ) -> Result<usize> {
-        let count = match sequences.get_mut(&first) {
-            Some(FixedSequence::Declined) => return Ok(0),
+        let automatic = sequences.policy == FixedSequencePolicy::Automatic;
+        let count = match sequences.starts.get_mut(&first) {
+            Some(FixedSequence::Declined | FixedSequence::Failed) => return Ok(0),
             None => {
-                let count = self.fixed_capture_len(first, run.inputs, run.residents, stream);
+                let count = if automatic {
+                    self.automatic_fixed_sequence_len(first, run, stream)
+                } else {
+                    self.fixed_sequence_len(first, run.inputs, run.residents, stream)
+                };
                 if count == 0 {
-                    sequences.insert(first, FixedSequence::Declined);
+                    sequences.starts.insert(first, FixedSequence::Declined);
                     return Ok(0);
                 }
+                // Automatic reuse takes the same port loans as one ordinary
+                // eager submission. Explicit reuse may retain a larger cut.
+                let mut workspace = if automatic { workspace } else { None };
                 let mut private = RegionValues::new();
                 let (_, transfers) = self.upload_device_inputs(
                     stream,
@@ -5001,22 +5110,28 @@ impl RegionRouting {
                     first,
                     run.inputs,
                     &mut private,
-                    None,
+                    workspace.as_deref_mut(),
                 )?;
                 self.last_transfer_count += transfers;
                 // Like an eager certified submission, every call is prepared
                 // with an empty scratch loan on this exact stream.
                 let mut dispatches =
-                    self.prepare_device_sequence(first, count, &private, stream, None)?;
+                    self.prepare_device_sequence(first, count, &private, stream, workspace)?;
                 let mut sequence = stream.prepare_fixed_sequence(&mut dispatches)?;
                 drop(private);
-                Self::run_fixed_capture_attempt(&mut sequence, count, false)?;
-                sequences.insert(
+                if sequences.policy == FixedSequencePolicy::Capture {
+                    Self::run_fixed_capture_attempt(&mut sequence, count, false)?;
+                } else {
+                    Self::dispatch_fixed_sequence(&mut sequence, count, || {
+                        run.advance(self, first + count);
+                    })?;
+                }
+                sequences.starts.insert(
                     first,
                     FixedSequence::Prepared {
                         sequence,
                         calls: count,
-                        recapture_requested: false,
+                        recording: None,
                     },
                 );
                 count
@@ -5024,7 +5139,7 @@ impl RegionRouting {
             Some(FixedSequence::Prepared {
                 sequence,
                 calls,
-                recapture_requested,
+                recording,
             }) => {
                 for (slot, input) in self.partitions[first].input_feeds.iter().enumerate() {
                     let tensor = self.inputs.feed(input.value, run.inputs).ok_or_else(|| {
@@ -5035,24 +5150,14 @@ impl RegionRouting {
                 })?;
                     sequence.refill_input(0, slot, tensor.host_bytes()?)?;
                 }
-                if std::mem::take(recapture_requested) {
-                    Self::run_fixed_capture_attempt(sequence, *calls, true)?;
+                if let Some(recording) = recording.take() {
+                    Self::run_fixed_capture_attempt(
+                        sequence,
+                        *calls,
+                        matches!(recording, FixedRecording::Recapture),
+                    )?;
                 } else {
-                    let _span = nxrt_tracer::current_context()
-                        .or_else(nxrt_tracer::global_context)
-                        .map(|trace| {
-                            let mut span = trace.span(
-                                if sequence.is_captured() {
-                                    "session.device_sequence_replay"
-                                } else {
-                                    "session.fixed_device_sequence_run"
-                                },
-                                "session",
-                            );
-                            span.set_args(nxrt_tracer::Args::new().with("calls", *calls as u64));
-                            span
-                        });
-                    sequence.run_during(|| {
+                    Self::dispatch_fixed_sequence(sequence, *calls, || {
                         run.advance(self, first + *calls);
                     })?;
                 }
@@ -5074,6 +5179,48 @@ impl RegionRouting {
             }
         }
         Ok(count)
+    }
+
+    fn automatic_fixed_sequence_len(
+        &self,
+        first: usize,
+        run: &DeviceRun<'_, '_>,
+        stream: &nxrt_ep_api::abi::PluginDeviceStream,
+    ) -> usize {
+        let PartitionRunner::Device(call) = &self.partitions[first].runner else {
+            return 0;
+        };
+        if self.partitions[first + call.max_calls..]
+            .iter()
+            .any(|part| matches!(part.runner, PartitionRunner::Device(_)))
+        {
+            return 0;
+        }
+        let count = self.fixed_sequence_len(first, run.inputs, run.residents, stream);
+        // A shorter or longer cut would change the eager liveness plan.
+        if count == call.max_calls { count } else { 0 }
+    }
+
+    fn dispatch_fixed_sequence(
+        sequence: &mut nxrt_ep_api::abi::FixedDeviceSequence,
+        calls: usize,
+        independent: impl FnOnce(),
+    ) -> Result<()> {
+        let _span = nxrt_tracer::current_context()
+            .or_else(nxrt_tracer::global_context)
+            .map(|trace| {
+                let mut span = trace.span(
+                    if sequence.is_captured() {
+                        "session.device_sequence_replay"
+                    } else {
+                        "session.fixed_device_sequence_run"
+                    },
+                    "session",
+                );
+                span.set_args(nxrt_tracer::Args::new().with("calls", calls as u64));
+                span
+            });
+        Ok(sequence.run_during(independent)?)
     }
 
     fn run_fixed_capture_attempt(
@@ -5234,6 +5381,13 @@ impl RegionRouting {
             // Submitted, unfenced loans belong to runtime quarantine.
             // Only previously completed loans can still be here.
             lane.workspace = None;
+            if let Some(sequences) = &mut lane.fixed_sequences
+                && sequences.policy == FixedSequencePolicy::Automatic
+            {
+                sequences
+                    .starts
+                    .retain(|_, entry| !matches!(entry, FixedSequence::Prepared { .. }));
+            }
         }
         result
     }
@@ -5283,6 +5437,16 @@ impl RegionRouting {
         mut append: Option<fixed_append::Submission<'_, '_>>,
     ) -> Result<()> {
         self.transfers.settle()?;
+        if (append.is_some() || publication.bindings.is_some())
+            && lane
+                .fixed_sequences
+                .as_ref()
+                .is_some_and(|sequences| sequences.policy == FixedSequencePolicy::Automatic)
+        {
+            // External writes use their own bound path. Stay eager rather
+            // than rebuilding fixed backing on every unbound invocation.
+            lane.fixed_sequences = None;
+        }
         if append.is_none() && self.first_device.is_some() && lane.stream.is_none() {
             lane.stream = self.open_device_stream()?;
         }
@@ -5332,7 +5496,10 @@ impl RegionRouting {
             next += submitted;
             let private_ingress = (append.is_some() && self.first_device == Some(start))
                 || lane.fixed_sequences.as_ref().is_some_and(|sequences| {
-                    matches!(sequences.get(&start), Some(FixedSequence::Prepared { .. }))
+                    matches!(
+                        sequences.starts.get(&start),
+                        Some(FixedSequence::Prepared { .. })
+                    )
                 });
             self.retire_regions(
                 start,

@@ -435,29 +435,41 @@ the copy path. Caller inputs and initializers retain their original owners.
   allocations after the last consumer or readback and recheck dynamic scratch
   requests on every call. Host-only plans never open a stream. Scoped input
   loans still require synchronous Host access throughout the plan.
-- A Device lane can opt into `enable_fixed_sequence_capture`.
-  Capture uses a nonempty prefix of a liveness-safe ordered sequence.
+- Retained lanes automatically reuse fixed bindings when one eligible
+  certified eager batch already contains all Device work. This doesn't
+  lengthen the eager submission or allocate a second set of ports.
+  Other plans keep liveness-scheduled eager dispatch. A one-shot session run
+  doesn't retain these bindings. Use `disable_fixed_sequences` on a lane to
+  force ordinary eager dispatch. An externally bound run also ends automatic
+  reuse on that lane, rather than rebuilding fixed storage between bound runs.
+- A Device lane can opt into `enable_fixed_sequence_reuse` to retain fixed
+  bindings and submit an ordered sequence with one fence, without recording
+  a graph, including eligible cuts that cross an earlier eager release.
+  `enable_fixed_sequence_capture` additionally schedules an initial
+  recording for eligible sequences, preserving any already prepared
+  bindings. Both use a nonempty prefix of a liveness-safe
+  ordered sequence.
   A single compiled call can represent the entire graph. It must pass the
   same stream, scratch and lifetime checks as a longer sequence.
   Calls may read the first region's private graph inputs and
-  forward outputs of earlier calls in the same capture. No Device reader of
-  these bindings may be outside the sequence. Capture may cross the eager
+  forward outputs of earlier calls in the same sequence. No Device reader of
+  these bindings may be outside the sequence. Fixed sequences may cross the eager
   release of refillable private ingress or a private output produced and
   consumed entirely in the sequence. These allocations remain charged to
   the governed Device allocator. Other releases and uploads still end the
   sequence. One-shot eager submissions release idle loans at completion.
   If the extra retained backing does not fit, the lane reports the allocation
-  failure and disables capture at that start. A later invocation can try the
+  failure and disables the fixed sequence at that start. A later invocation can try the
   ordinary submission without those retained bindings.
-  A captured private output has no Host readers and requires no readback.
+  A retained private output has no Host readers and requires no readback.
   Later Host readers of public outputs use planned Device-to-Host copies,
   which also serve public output publication.
   The lane refills inputs in place, owns private Device storage, and releases
   captures on drop. Ineligible sequences
-  keep their ordinary placement. The first eligible run warms the sequence
-  and attempts recording. A clean recording decline publishes the completed
-  warmup once. Later calls refill the same buffers and submit the certified
-  sequence with one fence. Only successful captures count toward
+  keep their ordinary placement. When capture is enabled, the first eligible
+  run warms the sequence and attempts recording. A clean recording decline
+  publishes the completed warmup once. Later calls refill the same buffers
+  and submit the certified sequence with one fence. Only successful captures count toward
   `captured_device_sequence_count`. A failed submission, recording or replay
   fails that run and disables the sequence in that lane.
   The `session.fixed_device_sequence_prepare` span includes the warm-and-record
@@ -469,9 +481,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   from the mixed plan. It releases that executable only; its bindings still
   stay live for certified eager dispatch and other captures keep replaying.
   Drop the lane to release its retained ingress and outputs and restore eager lifetimes.
-  `request_fixed_sequence_recapture` schedules one warm-and-record attempt
-  when the prepared sequence next runs. It does not recreate its bindings or
-  retry a recording decline automatically.
+  Once capture is enabled, `request_fixed_sequence_recapture` schedules one
+  warm-and-record attempt when a retired or previously declined recording's
+  prepared sequence next runs. It does not recreate its bindings or retry
+  a recording decline automatically.
 - Placement estimates charge an inbound realization to its first consuming
   partition. Unknown link rates or symbolic transfer sizes remain unknown,
   rather than appearing as free copies or one-element estimates.
