@@ -120,6 +120,8 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
         &graph,
         &providers,
         vec![(EpId(0), missing_output)],
+        &weights,
+        None,
         &limits,
     ) else {
         panic!("a selected Host region must expose its escaping output");
@@ -128,8 +130,14 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
 
     let mut reordered = offer.clone();
     reordered.input_values.reverse();
-    let invalid =
-        plan_with_selected_host_regions(&graph, &providers, vec![(EpId(0), reordered)], &limits)?;
+    let invalid = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), reordered)],
+        &weights,
+        None,
+        &limits,
+    )?;
     let Err(error) = execute(&invalid, &graph, &weights, &providers, &inputs, &limits) else {
         panic!("Compile must not silently change a selected input order");
     };
@@ -140,8 +148,14 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     );
     assert_eq!(unsafe { compiled() }, before);
 
-    let plan =
-        plan_with_selected_host_regions(&graph, &providers, vec![(EpId(0), offer)], &limits)?;
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), offer)],
+        &weights,
+        None,
+        &limits,
+    )?;
     assert_eq!(plan.node_placement[&cpu_node], EpId(1));
     assert_eq!(plan.node_placement[&unselected], EpId(1));
     assert_eq!(plan.transfers.len(), 1);
