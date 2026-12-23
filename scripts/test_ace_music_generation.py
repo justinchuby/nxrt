@@ -1618,7 +1618,6 @@ class PrefixCommitTest(FloatWorkflowTest):
         output.type = x.type
         output.shape = ir.Shape([1, 1, "sequence", 2])
         gb.add_output(output, "output")
-        commit = prefix_commit(graph, pairs)
 
         def runner(model):
             proto = ir.to_proto(model)
@@ -1629,6 +1628,12 @@ class PrefixCommitTest(FloatWorkflowTest):
                 return dict(zip(reference.output_names, reference.run(None, feeds), strict=True))
             return run
 
+        # Capture an independent one-token oracle before rewriting the verifier.
+        decode = runner(ir.Model(graph, ir_version=14))
+        commit = prefix_commit(graph, pairs)
+        self.assertEqual([value.name for value in graph.outputs], [
+            "trace.next_conv", "trace.next_state", "next_k", "next_v", "output",
+        ])
         target = runner(ir.Model(graph, ir_version=14))
         select = runner(commit)
         rng = np.random.default_rng(1)
@@ -1636,12 +1641,12 @@ class PrefixCommitTest(FloatWorkflowTest):
                    for p, _ in pairs}
         data = rng.normal(size=(1, 5, 2)).astype(np.float32)
 
-        def visit(cache, tokens):
+        def visit(cache, tokens, run=decode):
             shape = (*tokens.shape[:2], 1)
-            return target(**cache, x=tokens, decay=np.full(shape, -0.2, np.float32),
-                          beta=np.full(shape, 0.7, np.float32))
+            return run(**cache, x=tokens, decay=np.full(shape, -0.2, np.float32),
+                       beta=np.full(shape, 0.7, np.float32))
 
-        block = visit(initial, data[:, :4])
+        block = visit(initial, data[:, :4], target)
         serial = initial
         for keep in range(1, 5):
             step = visit(serial, data[:, keep - 1:keep])

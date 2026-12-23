@@ -6860,8 +6860,10 @@ MAIN_FUNCTION($0) {{
                         .map(Option::unwrap_or_default)
                 })
                 .collect::<Result<Vec<_>>>()?;
-            let outputs = node
-                .output_values()
+            let (spec, output_ids) = spec.graph_outputs(graph, node);
+            let outputs = output_ids
+                .iter()
+                .copied()
                 .map(|id| {
                     let wire = match recurrent_layouts.get(&id) {
                         Some(wire) => *wire,
@@ -7033,7 +7035,7 @@ MAIN_FUNCTION($0) {{
                 values.insert(cf.conv_present, reshaped);
             }
             if let Some(fusion) = la_rms_fusion {
-                let mut iter = node.output_values().zip(results);
+                let mut iter = output_ids.into_iter().zip(results);
                 if let Some((out0_id, out0_val)) = iter.next() {
                     let target_shape = tensor(graph, fusion.output)?.shape();
                     let reshaped = builder.reshape(&out0_val, target_shape)?;
@@ -7042,7 +7044,7 @@ MAIN_FUNCTION($0) {{
                 }
                 values.extend(iter);
             } else {
-                values.extend(node.output_values().zip(results));
+                values.extend(output_ids.into_iter().zip(results));
             }
             continue;
         }
