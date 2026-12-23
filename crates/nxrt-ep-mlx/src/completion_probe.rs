@@ -38,7 +38,7 @@ pub unsafe extern "C" fn nxrt_mlx_completion_probe_install(
     mode: u32,
     out: *mut *const c_void,
 ) -> i32 {
-    if out.is_null() || !(1..=5).contains(&mode) {
+    if out.is_null() || !(1..=6).contains(&mode) {
         return 1;
     }
     unsafe {
@@ -163,6 +163,9 @@ pub(crate) unsafe fn inject(
     }
     if probe.mode == 2 {
         panic!("injected completion panic after async encode");
+    }
+    if probe.mode == 6 {
+        return Err("injected completion error after explicit Metal commit".into());
     }
     Err("injected completion error after async encode".into())
 }

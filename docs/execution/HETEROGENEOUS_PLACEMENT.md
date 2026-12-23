@@ -233,6 +233,16 @@ those owners. A new writer requires exclusive access, and a failed run never
 publishes the private bytes. A shared Host address alone does not guarantee
 direct GPU binding. The backend can still stage an incompatible layout.
 
+When neither side offers a shared allocator, a producer can declare a
+managed Host input granule. Explicit warmup can retain private edges covering
+whole granules under the original allocation's charge. The provider must
+certify stable backing for that exact allocation. The consumer receives the
+original owner with its scoped loan and can revalidate cached imports.
+Retaining the owner grants lifetime only. A failed completion revokes reuse
+before another producer write. Ordinary runs without warmup and partial
+granules keep invocation-local bindings. If admission fails during warmup,
+new owners unwind together and previously prepared slots remain intact.
+
 Each invocation stores values by source value and owning EP. The plan
 records the last consumer of each realization independently. When a region
 completes, the owner can release a source even if a copy still has readers.
