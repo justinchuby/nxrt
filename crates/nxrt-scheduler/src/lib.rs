@@ -13,6 +13,7 @@ pub mod governor;
 pub mod host_lease;
 pub mod locality;
 pub mod policy;
+pub mod prefill;
 pub mod pressure;
 pub mod residency;
 
