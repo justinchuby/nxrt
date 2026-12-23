@@ -2,7 +2,7 @@ use super::*;
 use nxrt_engine::native_decode::{PagedHistory, PagedKvStore};
 use nxrt_session::state::{StateConflict, StateHandle, WriteOutcome, WriteTicket};
 
-fn program(encoding: StateEncoding) -> anyhow::Result<StateProgram<KvRowRegion>> {
+pub(super) fn program(encoding: StateEncoding) -> anyhow::Result<StateProgram<KvRowRegion>> {
     let graph = fixture(encoding)?;
     let feedback = graph
         .opset_import(nxrt_ir::state::DOMAIN)
@@ -57,7 +57,8 @@ fn sibling_programs_branch_from_one_page_and_retry_cancelled_stages() -> anyhow:
     let b = store.bind(program(StateEncoding::ExperimentalV1)?);
     let head = store.start()?;
     for _ in 0..4 {
-        a.stage(reserve(&head), &inputs(&[1., 2.]))?.publish()?;
+        a.stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[1., 2.])))?
+            .publish()?;
     }
     let prefix = head.pin()?;
     drop(a);
@@ -65,14 +66,14 @@ fn sibling_programs_branch_from_one_page_and_retry_cancelled_stages() -> anyhow:
     assert_eq!(store.live_page_counts()?, (1, 0));
     let ticket = reserve(&head);
     let cancel = ticket.cancellation();
-    let late = b.stage(ticket, &inputs(&[8., 9.]))?;
+    let late = b.stage(ticket, KvRowInputs::unmasked(&inputs(&[8., 9.])))?;
     assert_eq!(prefix.get().rows(), 4);
     assert_eq!(store.live_page_counts()?, (2, 1));
-    let child = b.stage(reserve(&fork), &inputs(&[6., 7.]))?;
+    let child = b.stage(reserve(&fork), KvRowInputs::unmasked(&inputs(&[6., 7.])))?;
     assert_eq!(child.contexts().len(), 2);
     assert_eq!(store.live_page_counts()?, (3, 1));
     assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
-    let retry = b.stage(reserve(&head), &inputs(&[11., 12.]))?;
+    let retry = b.stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[11., 12.])))?;
     assert_eq!(store.live_page_counts()?, (4, 1));
     assert!(matches!(late.publish(), Err(StateConflict::Cancelled)));
     assert_eq!(store.live_page_counts()?, (3, 1));
@@ -115,7 +116,10 @@ fn identical_pool_geometry_cannot_authorize_foreign_writes_or_resurrect_revoked_
     let a = group.bind(program(StateEncoding::Portable)?);
     let head = other.start()?;
     let local = group.start()?;
-    let err = a.stage(reserve(&head), &inputs(&[3., 4.])).err().unwrap();
+    let err = a
+        .stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[3., 4.])))
+        .err()
+        .unwrap();
     assert_eq!(
         err.downcast_ref::<StateConflict>(),
         Some(&StateConflict::Foreign)
@@ -123,14 +127,17 @@ fn identical_pool_geometry_cannot_authorize_foreign_writes_or_resurrect_revoked_
     assert_eq!(head.version()?.epoch(), 0);
     let cancelled = reserve(&local);
     cancelled.cancellation().cancel();
-    let err = a.stage(cancelled, &[]).err().unwrap();
+    let err = a
+        .stage(cancelled, KvRowInputs::unmasked(&[]))
+        .err()
+        .unwrap();
     assert_eq!(
         err.downcast_ref::<StateConflict>(),
         Some(&StateConflict::Cancelled)
     );
-    drop(a.stage(reserve(&local), &inputs(&[1., 2.]))?);
+    drop(a.stage(reserve(&local), KvRowInputs::unmasked(&inputs(&[1., 2.])))?);
     assert_eq!(group.live_page_counts()?, (0, 0));
-    let pending = a.stage(reserve(&local), &inputs(&[3., 4.]))?;
+    let pending = a.stage(reserve(&local), KvRowInputs::unmasked(&inputs(&[3., 4.])))?;
     local.revoke();
     assert!(matches!(pending.publish(), Err(StateConflict::Revoked)));
     assert_eq!(group.live_page_counts()?, (0, 0));
@@ -159,11 +166,11 @@ fn last_snapshot_owns_the_governor_grant_after_source_teardown() -> anyhow::Resu
     let session = pool.bind(program(StateEncoding::Portable)?);
     let head = pool.start()?;
     let saved = session
-        .stage(reserve(&head), &inputs(&[7., 8.]))?
+        .stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[7., 8.])))?
         .publish()?
         .state;
     let failed = session
-        .stage(reserve(&head), &inputs(&[9., 10.]))
+        .stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[9., 10.])))
         .err()
         .unwrap();
     assert!(matches!(
@@ -187,7 +194,9 @@ fn prefix_forks_and_rewind_share_pages_until_the_first_divergent_write() -> anyh
     let mut oracle = Vec::new();
     for i in 0..10 {
         let v = [i as f32, -(i as f32)];
-        session.stage(reserve(&head), &inputs(&v))?.publish()?;
+        session
+            .stage(reserve(&head), KvRowInputs::unmasked(&inputs(&v)))?
+            .publish()?;
         oracle.extend(v);
     }
     let saved = head.pin()?;
@@ -203,7 +212,7 @@ fn prefix_forks_and_rewind_share_pages_until_the_first_divergent_write() -> anyh
         );
         let divergent = [42., 43.];
         let child = session
-            .stage(reserve(&branch), &inputs(&divergent))?
+            .stage(reserve(&branch), KvRowInputs::unmasked(&inputs(&divergent)))?
             .publish()?;
         assert_eq!(store.live_page_counts()?, (4, cut / 4));
         let mut expected = oracle[..2 * cut].to_vec();
@@ -218,7 +227,7 @@ fn prefix_forks_and_rewind_share_pages_until_the_first_divergent_write() -> anyh
     assert_eq!(short.get().rows(), 5);
     assert_eq!(short.get().export()?.layers[0].value, oracle[..10]);
     let resumed = session
-        .stage(reserve(&head), &inputs(&[44., 45.]))?
+        .stage(reserve(&head), KvRowInputs::unmasked(&inputs(&[44., 45.])))?
         .publish()?;
     assert_eq!(
         &resumed.state.get().export()?.layers[0].value[10..],

@@ -131,12 +131,15 @@ mod load;
 mod paged_gqa;
 mod paged_state;
 pub use paged_state::{
-    BoundPagedBatch, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession, PagedKvStep,
-    PagedKvStore, PagedStepResult, PagedStoreBusy, PendingPagedChunk, PendingPagedStep,
-    StagedKvStep,
+    BoundPagedBatch, PagedBundle, PagedChunk, PagedChunkOutcome, PagedHistory, PagedKvSession,
+    PagedKvStep, PagedKvStore, PagedLayerStep, PagedLayers, PagedReplica, PagedStepResult,
+    PagedStoreBusy, PendingPagedChunk, PendingPagedLayers, PendingPagedStep, RecoveredPrefix,
+    ReplicaInput, ReplicaLayout, ReplicaView, ReplicaWrites, SparsePagedLayers, StagedKvStep,
 };
 mod parameter_bindings;
 mod prefix_window;
+mod recovery;
+pub use recovery::{RecoveryCuts, RecoveryPlan};
 mod request_bindings;
 pub(crate) mod resident;
 pub(crate) mod sequence_state;

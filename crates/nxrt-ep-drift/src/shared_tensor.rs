@@ -286,6 +286,7 @@ impl Drop for SharedScratch {
 
 fn shared_element_size(dtype: i32) -> Option<usize> {
     match dtype {
+        dtype if dtype == DataType::Int32.to_onnx() => Some(size_of::<i32>()),
         dtype if dtype == DataType::Float32.to_onnx() => Some(size_of::<f32>()),
         dtype if dtype == DataType::Float16.to_onnx() => Some(size_of::<u16>()),
         dtype if dtype == DataType::Float8E4M3FN.to_onnx() => Some(size_of::<u8>()),
@@ -318,7 +319,7 @@ unsafe extern "C" fn allocate_shared(
         let width = shared_element_size(dtype)
             .filter(|width| bytes != 0 && bytes.is_multiple_of(*width))
             .ok_or_else(|| format!(
-                "Drift Metal shared tensors require nonempty dense FP32 or FP16 storage, got ONNX dtype {dtype} and {bytes} bytes"
+                "Drift Metal shared tensors require nonempty dense INT32, FP32, FP16 or E4M3FN storage, got ONNX dtype {dtype} and {bytes} bytes"
             ))?;
         if context.is_null() || owner.is_null() || data.is_null() {
             return Err(
@@ -357,6 +358,24 @@ unsafe extern "C" fn release_allocator(owner: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_index_storage_advertises_only_supported_widths() {
+        let mut dummy = 0u8;
+        let context = std::ptr::from_mut(&mut dummy).cast();
+        assert_eq!(
+            nxrt_shared_tensor_supports_dtype(context, DataType::Int32.to_onnx()),
+            1
+        );
+        assert_eq!(
+            nxrt_shared_tensor_supports_dtype(context, DataType::Int64.to_onnx()),
+            0
+        );
+        assert_eq!(
+            nxrt_shared_tensor_supports_dtype(std::ptr::null_mut(), DataType::Int32.to_onnx()),
+            0
+        );
+    }
 
     #[test]
     fn host_accessible_query_checks_live_context() {

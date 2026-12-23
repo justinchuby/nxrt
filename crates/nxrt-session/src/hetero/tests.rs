@@ -3845,6 +3845,20 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     .unwrap();
     assert!(shared.transfers.is_empty());
 
+    let sum = shared.partitions[0].outputs[0];
+    assert_eq!(
+        shared::private_edges(&graph, &shared).get(&sum),
+        Some(&(host.ep, cpu.ep))
+    );
+    let mut escaping = graph.clone();
+    escaping.add_output(sum);
+    assert!(shared::private_edges(&escaping, &shared).is_empty());
+    let mut fanout = shared.clone();
+    let mut extra = fanout.partitions[1].clone();
+    extra.ep = EpId(2);
+    fanout.partitions.push(extra);
+    assert!(shared::private_edges(&graph, &fanout).is_empty());
+
     let replacement = cpu_slot(1);
     assert_eq!(replacement.provider.device_id(), cpu.provider.device_id());
     assert!(!Arc::ptr_eq(&replacement.provider, &cpu.provider));
@@ -3852,6 +3866,7 @@ fn shared_host_boundary_requires_the_same_fallback_instance_at_build() {
     let copied = plan_automatic_host_split(&graph, &providers, &weights, &limits, None)
         .unwrap()
         .unwrap();
+    assert!(shared::private_edges(&graph, &copied).is_empty());
     assert_eq!(copied.transfers.len(), 1);
     let Err(error) = execute(&shared, &graph, &weights, &providers, &[], &limits) else {
         panic!("replacing a provider must invalidate the old Host allocator proof");
@@ -4896,8 +4911,10 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let mut executor =
+    let execution =
         HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let mut executor =
+        crate::session_plan::SessionPlan::mixed(execution, &providers[1].provider).unwrap();
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let other = Tensor::from_f32(&[4], &[8., 7., 6., 5.]).unwrap();
     let short = Tensor::from_f32(&[1], &[0.]).unwrap();
@@ -4924,6 +4941,11 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
             .collect::<Vec<_>>();
         let error = executor.run_host_inputs(&views).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
+        let error = executor
+            .run_scoped_host_inputs(&views)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(reason), "{error}");
         assert!(
             executor
                 .native_regions()
@@ -4937,12 +4959,12 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
             let mut padded = feeds[1].1.as_bytes().to_vec();
             padded.extend_from_slice(&[0xab; 16]);
             let view = crate::HostTensorRef::new(DataType::Float32, &[4], &padded).unwrap();
-            let outputs = executor
-                .run_host_inputs(&[
-                    (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
-                    (feeds[1].0, view),
-                ])
-                .unwrap();
+            let views = [
+                (feeds[0].0, feeds[0].1.borrow_host().unwrap()),
+                (feeds[1].0, view),
+            ];
+            assert_byte_identical(&executor.run_host_inputs(&views).unwrap(), &expected);
+            let outputs = executor.run_scoped_host_inputs(&views).unwrap();
             padded.fill(0);
             outputs
         };
@@ -4956,8 +4978,7 @@ fn completed_host_output_moves_its_exact_buffer_and_retires_once() {
     let mut provider = AcceleratorEp::new(vec![]);
     provider.device = DeviceId::cpu();
     let owner = Arc::new(provider);
-    let mut value =
-        ResidentValue::allocate(EpId(0), DataType::Float32, vec![1], owner.clone()).unwrap();
+    let mut value = ResidentValue::allocate(DataType::Float32, vec![1], owner.clone()).unwrap();
     owner
         .copy_from_host(&3.5f32.to_le_bytes(), value.buffer_mut())
         .unwrap();
@@ -4987,6 +5008,7 @@ fn borrowed_host_output_is_copied_before_publication() {
     let value = ResidentValue {
         owner,
         buffer: Some(borrowed),
+        shared: None,
         dtype: DataType::Float32,
         shape: vec![1],
     };
@@ -6529,8 +6551,30 @@ fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
     let limits = OnnxLoadLimits::default();
     let graph = build_chain(&["Relu", "Neg"]);
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let executor =
+    let execution =
         HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let mut executor =
+        crate::session_plan::SessionPlan::mixed(execution, &providers[1].provider).unwrap();
+    let initial = executor
+        .native_regions()
+        .map(|e| e.cache_stats().misses)
+        .collect::<Vec<_>>();
+    let x = Tensor::from_f32(&[4], &[1.; 4]).unwrap();
+    let error = executor
+        .run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("synchronous Host access in every region"),
+        "{error}"
+    );
+    assert!(error.contains("run_host_inputs"), "{error}");
+    assert!(
+        executor
+            .native_regions()
+            .map(|e| e.cache_stats().misses)
+            .eq(initial)
+    );
     let compiled = audit.compiled.lock().unwrap().clone();
     assert_eq!(compiled.len(), 1);
     assert_eq!(
@@ -6824,6 +6868,52 @@ fn guard_enabled_mixed_fails_closed() {
 }
 
 #[test]
+fn session_lanes_validate_and_rebind_without_device_resources_on_host() {
+    let graph = build_chain(&["Relu", "Abs", "Neg"]);
+    let cpu = crate::InferenceSession::from_graph(graph.clone()).unwrap();
+    assert!(cpu.heterogeneous_plan().is_none());
+    let mixed = crate::InferenceSession::from_region_plan(
+        crate::session_build::build_with_heterogeneous_enabled(
+            graph,
+            weights(),
+            accel_slot(0, vec!["Relu", "Neg"]).provider,
+            None,
+            &OnnxLoadLimits::default(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(mixed.heterogeneous_plan().unwrap().partitions.len(), 3);
+    for mut session in [cpu, mixed] {
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        let expected = session.run(&[("x", &input)]).unwrap();
+        {
+            let mut lane = session.execution_lane();
+            assert!(matches!(
+                lane.enable_fixed_pair_capture(),
+                Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+            ));
+            assert!(lane.run(&[]).is_err());
+            assert_byte_identical(&lane.run(&[("x", &input)]).unwrap(), &expected);
+            let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
+            let outputs = lane
+                .run_host_inputs(&[("x", changed.borrow_host().unwrap())])
+                .unwrap();
+            assert_eq!(outputs[0].to_vec_f32(), [-7., -0., -3., -0.]);
+            let scoped = lane
+                .run_scoped_host_inputs(&[("x", input.borrow_host().unwrap())])
+                .unwrap();
+            assert_byte_identical(&scoped, &expected);
+            assert!(lane.device.stream.is_none());
+            assert!(lane.device.fixed_pairs.is_none());
+        }
+        let result = std::thread::spawn(move || session.run(&[("x", &input)]).unwrap())
+            .join()
+            .unwrap();
+        assert_byte_identical(&result, &expected);
+    }
+}
+
+#[test]
 fn mixed_host_views_rebind_without_enabling_capture() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let accelerator: Arc<dyn ExecutionProvider> = Arc::new(AcceleratorEp::new(vec!["Relu", "Neg"]));
@@ -6839,11 +6929,12 @@ fn mixed_host_views_rebind_without_enabling_capture() {
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let view = crate::HostTensorRef::new(DataType::Float32, &[4], input.as_bytes()).unwrap();
     let first = executor.run_host_inputs(&[("x", view)]).unwrap();
-    assert!(executor.run_scoped_host_inputs(&[("x", view)]).is_err());
+    let scoped = executor.run_scoped_host_inputs(&[("x", view)]).unwrap();
+    assert_byte_identical(&scoped, &first);
     let next = {
         let changed = Tensor::from_f32(&[4], &[7., -5., 3., 0.]).unwrap();
         executor
-            .run_host_inputs(&[("x", changed.borrow_host().unwrap())])
+            .run_scoped_host_inputs(&[("x", changed.borrow_host().unwrap())])
             .unwrap()
     };
     assert_eq!(first[0].to_vec_f32(), [-0., -2., -0., -4.]);
@@ -7032,5 +7123,126 @@ fn extracted_partitions_keep_port_order_and_model_metadata() {
         )
         .unwrap(),
         nxrt_ir::packed_arithmetic::ArithmeticPreference::Q8
+    );
+}
+
+#[test]
+fn mixed_host_output_uses_terminal_owner_and_preserves_unbound_order() {
+    use crate::{ExternalTensorBinding, InferenceSession};
+    let mut graph = build_chain(&["Relu", "Neg"]);
+    let x = graph.inputs()[0];
+    let y = graph.outputs()[0];
+    let relu = graph.node(graph.value(y).producer().unwrap()).inputs()[0].unwrap();
+    graph.set_outputs(vec![y, x, relu, x, y, relu]);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let regions = HeterogeneousExecutor::build(
+        plan(&graph, &providers, &limits).unwrap(),
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &limits,
+    )
+    .unwrap();
+    let mut session = InferenceSession::from_region_plan(
+        crate::session_plan::SessionPlan::mixed(regions, &providers[1].provider).unwrap(),
+    );
+    let mut out = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
+    let address = out.as_bytes().as_ptr();
+    let mut second = Tensor::from_f32(&[4], &[77.; 4]).unwrap();
+    let mut wrong = Tensor::from_f32(&[2], &[3.; 2]).unwrap();
+    let input = Tensor::from_f32(&[4], &[-2., 1., 0., 4.]).unwrap();
+    let mut run = |feeds: &[(&str, &Tensor)], bindings: &mut [ExternalTensorBinding<'_>]| {
+        // SAFETY: independent exclusive Host tensors and synchronous CPU kernels.
+        unsafe { session.run_with_external_tensor_bindings(feeds, bindings) }
+    };
+    for (mut rejected, reason) in [
+        (
+            ExternalTensorBinding::output_host("t0", &mut second),
+            "consuming region",
+        ),
+        (
+            ExternalTensorBinding::output_host("t1", &mut wrong),
+            "expects",
+        ),
+    ] {
+        let error = run(&[("x", &input)], std::slice::from_mut(&mut rejected)).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
+    assert_eq!(second.to_vec_f32(), [77.; 4]);
+    let error = run(
+        &[("x", &input)],
+        &mut [
+            ExternalTensorBinding::output_host("t1", &mut out),
+            ExternalTensorBinding::output_host("t1", &mut second),
+        ],
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+    let error = run(
+        &[],
+        &mut [ExternalTensorBinding::output_host("t1", &mut out)],
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("missing required graph input"),
+        "{error}"
+    );
+    assert_eq!(out.to_vec_f32(), [99.; 4]);
+    for values in [[-2., 1., 0., 4.], [5., -7., 3., -1.]] {
+        let input = Tensor::from_f32(&[4], &values).unwrap();
+        let (outputs, stats) = run(
+            &[("x", &input)],
+            &mut [ExternalTensorBinding::output_host("t1", &mut out)],
+        )
+        .unwrap();
+        assert_eq!(stats, [crate::DeviceBindingTransferStats::default()]);
+        assert_eq!(outputs.len(), 6);
+        assert!(outputs[0].is_none() && outputs[4].is_none());
+        assert_eq!(out.as_bytes().as_ptr(), address);
+        assert_eq!(out.to_vec_f32(), values.map(|v| -v.max(0.)));
+        for i in [1, 3] {
+            assert_eq!(outputs[i].as_ref().unwrap().to_vec_f32(), values);
+        }
+        for i in [2, 5] {
+            assert_eq!(
+                outputs[i].as_ref().unwrap().to_vec_f32(),
+                values.map(|v| v.max(0.))
+            );
+        }
+    }
+}
+
+#[test]
+fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
+    let graph = build_chain(&["Relu", "Neg"]);
+    let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
+    let limits = OnnxLoadLimits::default();
+    let mut regions = HeterogeneousExecutor::build(
+        plan(&graph, &providers, &limits).unwrap(),
+        &graph,
+        &weights(),
+        &providers,
+        None,
+        &limits,
+    )
+    .unwrap();
+    let initial = regions
+        .native_regions()
+        .map(|region| region.cache_stats().misses)
+        .collect::<Vec<_>>();
+    let mut state = Tensor::from_f32(&[4], &[3.; 4]).unwrap();
+    let binding = crate::ExternalTensorBinding::alias_host("x", "t1", &mut state);
+    // SAFETY: exclusive synchronous Host state. The requested writer is
+    // distinct from the reader and must be rejected during admission.
+    let error = unsafe { regions.run_external_host(&[], &mut [binding]) }.unwrap_err();
+    assert!(error.to_string().contains("read exclusively"), "{error}");
+    assert_eq!(state.to_vec_f32(), [3.; 4]);
+    assert!(
+        regions
+            .native_regions()
+            .map(|region| region.cache_stats().misses)
+            .eq(initial)
     );
 }

@@ -1735,18 +1735,7 @@ impl Executor {
         &mut self,
         inputs: &[(&str, crate::HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        let result = self.run_scoped_mode(
-            inputs,
-            &HashMap::new(),
-            &ExternalBindings::default(),
-            RunMode::Eager,
-            None,
-            None,
-        );
-        self.release_workspaces()?;
-        let ScopedRunResult::Executed(outputs) = result? else {
-            unreachable!("eager runs execute")
-        };
+        let outputs = self.execute_eager_region(inputs, &ExternalBindings::default(), None)?;
         outputs.into_iter().map(|output| match output {
             Some(SessionOutput::Tensor(tensor)) => Ok(tensor),
             Some(SessionOutput::Sequence(_) | SessionOutput::MapSequence(_) | SessionOutput::Map(_)) => Err(RuntimeError::SequenceOp { op: "<graph output>".into(), reason: "run_host_inputs returns only tensor outputs; use run_outputs with owned Tensor inputs for container graph outputs".into() }),
@@ -1800,9 +1789,7 @@ impl Executor {
             map_inputs: &bound_maps,
             ..Default::default()
         };
-        let result = self.run_scoped(inputs, &HashMap::new(), &external);
-        self.release_workspaces()?;
-        result?
+        self.execute_eager_region(inputs, &external, None)?
             .into_iter()
             .map(|output| {
                 output.ok_or_else(|| {
@@ -1834,8 +1821,12 @@ impl Executor {
     pub fn run_region(
         &mut self,
         inputs: &[(&str, RegionFeed<'_>)],
+        loans: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
+        if !loans.is_empty() {
+            return self.run_scoped_bound_outputs(loans, inputs, bindings, HashMap::new());
+        }
         self.run_device_bindings(inputs, bindings, RunBindingLifetime::Scoped)
     }
 
@@ -1849,21 +1840,18 @@ impl Executor {
             self.begin_device_validation_submission_for_bindings(bindings)?;
         let mut external = self.prepare_external_bindings(bindings)?;
         external.lifetime = lifetime;
-        let result = self.run_scoped_mode(
-            inputs,
-            &HashMap::new(),
-            &external,
-            RunMode::Eager,
-            Some(validation_submission),
-            None,
-        );
+        let result = self.execute_bound_region(inputs, &external, validation_submission);
         self.scratch_external_bindings = external.into_scratch();
-        self.release_workspaces()?;
-        let outputs = match result? {
-            ScopedRunResult::Executed(outputs) => outputs,
-            ScopedRunResult::NotCapturable(_) => unreachable!("eager runs are always executed"),
-        };
-        outputs
+        result
+    }
+
+    pub(super) fn execute_bound_region<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        external: &ExternalBindings<'_>,
+        submission: DeviceValidationSubmission,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        self.execute_eager_region(inputs, external, Some(submission))?
             .into_iter()
             .map(|output| match output {
                 None => Ok(None),
@@ -1926,7 +1914,7 @@ impl Executor {
             &HashMap::new(),
             &external,
             RunMode::Capture,
-            None,
+            run::RunBoundary::Region(None),
             None,
         );
         self.scratch_external_bindings = external.into_scratch();
@@ -2123,7 +2111,7 @@ impl Executor {
             &HashMap::new(),
             &external,
             RunMode::Replay,
-            Some(validation_submission),
+            run::RunBoundary::Region(Some(validation_submission)),
             Some(artifact_requirement),
         );
         self.scratch_external_bindings = external.into_scratch();

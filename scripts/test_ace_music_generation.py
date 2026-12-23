@@ -105,7 +105,6 @@ class CodePolicyTest(FloatWorkflowTest):
     def test_benchmark_retains_completed_songs_on_failure(self):
         from contextlib import nullcontext
         import json
-        from types import SimpleNamespace
         from unittest.mock import patch
         import benchmark_ace_music as bench
 
@@ -113,7 +112,7 @@ class CodePolicyTest(FloatWorkflowTest):
             root = Path(directory)
             data = root / "fixture.json"
             data.write_text("{}")
-            args = SimpleNamespace(package=root, examples=data, suite=data, output=root, mapped_plugin=None, dspark=False, split_stages=False, until_stop=False)
+            args = bench.parse_args([str(root), str(data), str(data), str(root), "--fixed-duration"])
             cases = [dict(id=str(n), caption="piano", lyrics="[Intro]", language=None, seed=n) for n in (1, 2)]
             inputs = {"package.solver_evaluations": {"default": 2},
                       "package.sequence_capacity": {"default": 24576}}
@@ -122,7 +121,8 @@ class CodePolicyTest(FloatWorkflowTest):
                 workflow = {"inputs": inputs, "components": {}}
                 (root / "planned.yaml").write_text(json.dumps({"pipeline": {"workflow": workflow}}))
 
-            def render(path, caption, lyrics, language, seed):
+            def render(path, caption, lyrics, language, seed, *, frozen_score):
+                self.assertIsNone(frozen_score)
                 self.assertEqual(path.name, str(seed))
                 if seed == 2:
                     raise ValueError("bad second score")
@@ -142,10 +142,54 @@ class CodePolicyTest(FloatWorkflowTest):
                 opened.assert_called_once()
             report = json.loads((root / "results.json").read_text())
             self.assertEqual(report["status"], "failed")
+            self.assertEqual(report["timing_scope"], "caption_to_pcm")
             self.assertEqual(len(report["samples"]), 1)
             self.assertEqual(report["samples"][0]["id"], "1")
             self.assertEqual(report["samples"][0]["silent_100ms_blocks"], 0)
             self.assertEqual(report["summary"]["realtime"], 1.5)
+
+    def test_frozen_suite_requires_matching_seeds_and_loads_only_score_inputs(self):
+        import json
+        import benchmark_ace_music as bench
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            case = {"id": "01", "seed": 9}
+            report = {"suite_sha256": bench.SUITE_SHA256, "status": "complete",
+                      "mode": "until_stop", "samples": [case]}
+            (root / "results.json").write_text(json.dumps(report))
+            folder = root / "01"
+            folder.mkdir()
+            (folder / "plan.txt").write_text("plan")
+            (folder / "abc.txt").write_text("score")
+            (folder / "codes.json").write_text('{"prompt_tokens":[2,3],"inputs":["unused"]}')
+            self.assertEqual(bench.frozen_scores(root, [case])["01"], {
+                "plan": "plan", "abc": "score", "prompt_tokens": [2, 3],
+            })
+            with self.assertRaisesRegex(ValueError, "seeds"):
+                bench.frozen_scores(root, [dict(case, seed=10)])
+            case["music_prompt_sha256"] = bench.music_prompt_digest([2, 4])
+            (root / "results.json").write_text(json.dumps(report))
+            with self.assertRaisesRegex(ValueError, "Saved prompt"):
+                bench.frozen_scores(root, [case])
+
+    def test_verification_summary_weights_by_proposals_and_rounds(self):
+        from benchmark_ace_music import summarize
+
+        def row(codes, rounds, proposed, accepted):
+            return dict(generation_seconds=1, audio_seconds=codes / 25, stages_ms={},
+                        tokens={"music": codes}, music_verification=dict(
+                            rounds=rounds, proposed=proposed, accepted=accepted))
+
+        # First song ends on a terminal bonus, second exhausts the code budget.
+        data = [row(3, 1, 2, 2), row(5, 3, 6, 1)]
+        self.assertEqual(summarize(data)["music_verification"], {
+            "rounds": 4, "proposed": 8, "accepted": 3,
+            "acceptance": 3 / 8, "codes_per_round": 6 / 4,
+        })
+        one = summarize([row(1, 0, 0, 0)])["music_verification"]
+        self.assertIsNone(one["acceptance"])
+        self.assertIsNone(one["codes_per_round"])
 
     def test_reference_clock_uses_model_duration_and_aggregate_pcm_time(self):
         from benchmark_ace_music import parse_args, summarize
@@ -252,7 +296,7 @@ class CodePolicyTest(FloatWorkflowTest):
                 programs["sample_until_stop"]["inputs"].update(accept_draws={}, redraws={})
                 workflow["outputs"]["verification_counts"] = {}
             pipeline = {"workflow": workflow, "additional_workflows": programs}
-            worker = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("ok\n" * 4))
+            worker = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO("ok\n" * 6))
             tokenizer = SimpleNamespace(encode=lambda *a, **kw: SimpleNamespace(ids=[1, 2]),
                                         decode=lambda *a, **kw: "<think>duration: 30</think>")
             for stage in ("plan", "abc", "codes", "render"):
@@ -274,6 +318,16 @@ class CodePolicyTest(FloatWorkflowTest):
             with patch.object(runner, "song_inputs", return_value=("prefix", "p", "l", 750)):
                 result = runner.generate(worker, tokenizer, tokenizer, pipeline, root, "piano",
                                          "[Instrumental]", None, 42, until_stop=True)
+                saved = dict(plan="saved plan", abc="saved score", prompt_tokens=[1, 2])
+                replay = runner.generate(worker, tokenizer, tokenizer, pipeline, root, "piano",
+                                         "[Instrumental]", None, 42, until_stop=True, frozen_score=saved)
+                self.assertEqual(set(replay["stages_ms"]), {"codes", "render"})
+                self.assertEqual(replay["music_prompt_sha256"], result["music_prompt_sha256"])
+                self.assertEqual((root / "abc.txt").read_text(), "saved score")
+                with self.assertRaisesRegex(ValueError, "Music prompt differs"):
+                    runner.generate(worker, tokenizer, tokenizer, pipeline, root, "piano",
+                                    "[Instrumental]", None, 42, until_stop=True,
+                                    frozen_score=dict(saved, prompt_tokens=[1, 3]))
             if speculative:
                 self.assertEqual(result["music_verification"]["accepted"], 1)
                 for stream in ("accept_draws", "redraws"):
@@ -770,7 +824,7 @@ class PackageTest(FloatWorkflowTest):
                 _speech_processor(64, ByteTokenizer(), 104, "C major", "en", score)
 
     def publish(
-        self, root, first=None, *, chunk=None, buffered=None, hops=1, startup=0, cache_encoders=False, protect=False, text_variants=None
+        self, root, first=None, *, chunk=None, buffered=None, hops=1, startup=0, reuse_first=False, cache_encoders=False, protect=False, text_variants=None
     ):
         import yaml
         from ace_music_generation import _publish_variants
@@ -805,6 +859,7 @@ class PackageTest(FloatWorkflowTest):
             stream_chunk_frames=chunk,
             stream_denoise_hops=hops,
             stream_startup_hops=startup,
+            stream_reuse_first_window=reuse_first,
             stream_prevent_clipping=protect,
             text_variants=text_variants,
             cache_encoders=cache_encoders,
@@ -860,15 +915,26 @@ class PackageTest(FloatWorkflowTest):
             with self.assertRaisesRegex(ValueError, "stream-startup-hops"):
                 audio.stream_geometry({}, None, denoise_hops=hops, startup=startup)
 
-    def check_stream_windows(self, first, chunk, expected, hops=1, startup=0):
+    def test_stream_reuses_first_window_before_switching_both_stages(self):
+        import ace_music_audio_workflow as audio
+
+        for first, chunk, hops, startup in [(64, 128, 2, 5), (48, 96, 1, 1), (79, 128, 3, 2)]:
+            with self.subTest(first=first, chunk=chunk, hops=hops, startup=startup):
+                self.check_stream_windows(first, chunk, first, hops, startup, reuse_first=True)
+        for first, startup in [(80, 0), (128, 2)]:
+            with self.assertRaisesRegex(ValueError, "stream-reuse-first-window"):
+                audio.stream_geometry({}, first, startup=startup, reuse_first=True)
+
+    def check_stream_windows(self, first, chunk, expected, hops=1, startup=0, reuse_first=False):
         import json
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            self.publish(root, first, chunk=chunk, hops=hops, startup=startup)
+            self.publish(root, first, chunk=chunk, hops=hops, startup=startup, reuse_first=reuse_first)
             chunk = chunk or 128
             first = expected
             stride = chunk - 32
+            early = first - 32 if reuse_first else stride
             denoise_stride = stride * hops
             stream = json.loads((root / "stream.yaml").read_text())["pipeline"][
                 "workflow"
@@ -898,7 +964,11 @@ class PackageTest(FloatWorkflowTest):
 
             self.assertEqual(
                 edges[0].get("startup"),
-                {"advances": startup, "stride": stride} if startup else None,
+                {"advances": startup, "stride": early} if startup else None,
+            )
+            self.assertEqual(
+                edges[1].get("startup"),
+                {"advances": startup, "stride": early} if reuse_first else None,
             )
 
             def graph(step):
@@ -921,10 +991,12 @@ class PackageTest(FloatWorkflowTest):
                 first + stride + 17,
                 first + denoise_stride + 16,
                 first + denoise_stride + 17,
-                first + startup * stride + 16,
-                first + startup * stride + 17,
-                first + startup * stride + denoise_stride + 16,
-                first + startup * stride + denoise_stride + 17,
+                first + startup * early,
+                first + startup * early + 1,
+                first + startup * early + 16,
+                first + startup * early + 17,
+                first + startup * early + denoise_stride + 16,
+                first + startup * early + denoise_stride + 17,
                 1,
                 95,
                 96,
@@ -946,7 +1018,7 @@ class PackageTest(FloatWorkflowTest):
                     _, windows, chunks = count.run(None, {"noise": song})
                     ends = [first + 16]
                     while ends[-1] < size:
-                        ends.append(ends[-1] + (stride if len(ends) <= startup else denoise_stride))
+                        ends.append(ends[-1] + (early if len(ends) <= startup else denoise_stride))
                     self.assertEqual(windows.item(), len(ends))
                     stable = 0
                     for i in range(windows.item()):
@@ -963,6 +1035,8 @@ class PackageTest(FloatWorkflowTest):
                         self.assertEqual(
                             rows[-1] + 1, min(size, ends[i])
                         )
+                        if reuse_first and i <= startup and ends[i] <= size:
+                            self.assertEqual(len(rows), first + 16)
                         self.assertEqual(rows[~mask[:, 0]][0], stable)
                         stable = size if rows[-1] + 1 == size else rows[-1] + 1 - 16
                     self.assertEqual(stable, size)
@@ -972,8 +1046,12 @@ class PackageTest(FloatWorkflowTest):
                             None, {"song": song, "index": np.array([i], np.int64)}
                         )
                         self.assertEqual(
-                            latent[0, -1, 0] + 1, min(size, first + i * stride)
+                            latent[0, -1, 0] + 1,
+                            min(size, first + min(i, startup) * early + max(0, i - startup) * stride),
                         )
+                        if reuse_first:
+                            width = first if i <= startup else chunk
+                            self.assertEqual(latent.shape[1], min(size, width))
                         self.assertEqual(start.item() % 1920, 0)
                         self.assertEqual(end.item() % 1920, 0)
                         self.assertTrue(

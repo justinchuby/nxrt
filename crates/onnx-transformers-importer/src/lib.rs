@@ -1,7 +1,7 @@
-//! A local, data-only Transformers frontend for supported causal decoders.
+//! A local, data-only frontend for supported Transformers checkpoints.
+mod absolute_seq2seq;
 mod affine_decoder;
 mod alibi;
-mod bart;
 mod bloom;
 mod config;
 mod encoder;
@@ -18,7 +18,7 @@ mod registry;
 mod resolver;
 mod t5;
 mod vision;
-mod wav2vec2;
+mod waveform;
 mod whisper;
 
 use anyhow::{Context, Result, ensure};
@@ -53,7 +53,7 @@ use serde::{
 };
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
-pub use bart::{ImportedBartCheckpoint, import_bart_checkpoint};
+pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
 pub use encoder::xlm::{XlmFeaturePorts, import_xlm_feature_checkpoint};
 pub use encoder::{
@@ -70,8 +70,14 @@ pub use vision::{
     ImageFeatureLayout, ImportedImageClassifier, ImportedImageFeatures,
     import_image_classification_checkpoint, import_image_feature_checkpoint,
 };
-pub use wav2vec2::{ImportedWav2Vec2, WaveformGeometry, WaveformMask, import_wav2vec2_checkpoint};
-pub use whisper::{ImportedWhisperEncoder, import_whisper_encoder_checkpoint};
+pub use waveform::{
+    ImportedWaveformCtc, ImportedWaveformFeatures, WaveformGeometry, WaveformMask,
+    import_hubert_checkpoint, import_wav2vec2_checkpoint, import_waveform_ctc_checkpoint,
+};
+pub use whisper::{
+    ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,
+    import_whisper_encoder_checkpoint,
+};
 
 const CONFIG: &str = "config.json";
 const SINGLE: &str = "model.safetensors";

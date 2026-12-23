@@ -9,6 +9,7 @@ use nxrt_ir::{DataType, Node, Shape};
 use super::{Backend, DeviceGraph, bhwc, checked_dims, diagnostic};
 
 mod append;
+pub(crate) mod indexed;
 pub(super) mod lowering;
 
 pub(super) struct Attention<'a> {
@@ -425,8 +426,16 @@ impl AttentionSpec {
                 key_prefix.unwrap_or_else(|| key_layout.into()),
                 mask_limit.clone(),
             )?;
-            let probability =
-                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?;
+            let probability = if metal_subgroup
+                && queries > 1
+                && past > 0
+                && total_keys >= 256
+                && builder.supports_x_workgroup(32)?
+            {
+                lowering::simd_row_softmax(builder, logits)?
+            } else {
+                lowering::softmax_with_bound(builder, logits, None, false, bound, mask_limit)?
+            };
             lowering::values_with_bound(
                 builder,
                 probability,
@@ -793,6 +802,7 @@ impl Attention<'_> {
             past: self.geometry[5] as usize,
             external_cache: self.external_cache,
             cache_length: self.geometry[4],
+            pages: None,
         })
     }
 }
@@ -862,6 +872,7 @@ struct AttentionKernel {
     past: usize,
     external_cache: bool,
     cache_length: i32,
+    pages: Option<indexed::Pages>,
 }
 
 impl Kernel for AttentionKernel {
@@ -925,6 +936,15 @@ impl Kernel for AttentionKernel {
                         .ok_or_else(invalid)?;
                 }
             }
+        }
+        let normalized;
+        if let Some(pages) = self.pages {
+            let table = input(3 + usize::from(self.mask))
+                .filter(|view| view.dtype == DataType::Int32)
+                .ok_or_else(invalid)?;
+            // Gather must reject invalid indices even for fully masked blocks.
+            normalized = pages.indices(table)?;
+            sources.push(normalized.as_ptr().cast());
         }
         let lengths;
         if self.external_cache {

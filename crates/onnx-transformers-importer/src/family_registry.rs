@@ -1,8 +1,9 @@
 use crate::{
-    bart, bloom,
+    absolute_seq2seq, bloom,
     encoder::{
-        EncoderTask, PreparedEncoder, albert, bert, bert_generation, deberta, distilbert, electra,
-        fnet, layoutlm, modernbert, mpnet, roberta, roformer, xlm,
+        EncoderTask, PreparedEncoder, albert, bert, bert_generation, convbert, deberta, distilbert,
+        electra, fnet, layoutlm, longformer, modernbert, mpnet, roberta, roformer, squeezebert,
+        xlm,
     },
     falcon, gpt, gpt_neo, gpt_neox, mpt, openai_gpt, opt, qwen3_5,
     resolver::{PreparedComponentDecoder, PreparedDecoder},
@@ -12,9 +13,10 @@ use crate::{
         efficientnet, levit, mobilenet, mobilevit, poolformer, qwen2_vl_tower, regnet, resnet,
         segformer, siglip_classifier, swin, vit,
     },
-    wav2vec2, whisper,
+    waveform, whisper,
 };
 use anyhow::Result;
+use nxrt_mobius::models::encoder::EmbeddingSumOrder;
 use std::num::NonZeroUsize;
 
 pub(crate) type EncoderPrepare = fn(&[u8], EncoderTask) -> Result<PreparedEncoder>;
@@ -27,6 +29,7 @@ pub(crate) type VisionPrepare = fn(&[u8], VisionKind) -> Result<PreparedVision>;
 pub(crate) struct EncoderProfile {
     pub prepare: EncoderPrepare,
     pub attention_mask: bool,
+    pub embedding_sum_order: EmbeddingSumOrder,
 }
 
 #[derive(Clone, Copy)]
@@ -56,10 +59,24 @@ impl FamilyRegistration {
         }
     }
 
-    pub const fn with_encoder(mut self, prepare: EncoderPrepare, attention_mask: bool) -> Self {
+    pub const fn with_encoder(self, prepare: EncoderPrepare, attention_mask: bool) -> Self {
+        self.with_encoder_order(
+            prepare,
+            attention_mask,
+            EmbeddingSumOrder::SegmentsThenPositions,
+        )
+    }
+
+    pub const fn with_encoder_order(
+        mut self,
+        prepare: EncoderPrepare,
+        attention_mask: bool,
+        embedding_sum_order: EmbeddingSumOrder,
+    ) -> Self {
         self.encoder = Some(EncoderProfile {
             prepare,
             attention_mask,
+            embedding_sum_order,
         });
         self
     }
@@ -92,13 +109,16 @@ impl FamilyRegistration {
 
 pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("albert").with_encoder(albert::prepare, true),
-    bart::REGISTRATION,
+    absolute_seq2seq::BART,
     beit::REGISTRATION,
     FamilyRegistration::new("bert").with_encoder(bert::prepare, true),
     bert_generation::REGISTRATION,
+    absolute_seq2seq::BLENDERBOT,
+    absolute_seq2seq::BLENDERBOT_SMALL,
     FamilyRegistration::new("bloom").with_causal(bloom::prepare),
     FamilyRegistration::new("camembert").with_encoder(roberta::prepare_camembert, true),
     clip_classifier::REGISTRATION,
+    convbert::REGISTRATION,
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),
     FamilyRegistration::new("data2vec-text").with_encoder(roberta::prepare_data2vec_text, true),
@@ -118,9 +138,14 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("gpt_neo").with_causal(|bytes, _| gpt_neo::prepare(bytes)),
     FamilyRegistration::new("gpt_neox").with_causal(|bytes, _| gpt_neox::prepare(bytes)),
     FamilyRegistration::new("gptj").with_causal(|bytes, _| gpt::prepare_gptj(bytes)),
+    waveform::HUBERT,
     FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
     layoutlm::REGISTRATION,
     levit::REGISTRATION,
+    longformer::REGISTRATION,
+    absolute_seq2seq::M2M100,
+    absolute_seq2seq::MARIAN,
+    absolute_seq2seq::MBART,
     FamilyRegistration::new("megatron-bert").with_encoder(bert::prepare_megatron, true),
     FamilyRegistration::new("mobilenet_v2").with_vision(mobilenet::prepare),
     mobilevit::REGISTRATION,
@@ -130,6 +155,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("mt5").with_encoder_decoder(t5::prepare_mt5),
     FamilyRegistration::new("openai-gpt").with_causal(|bytes, _| openai_gpt::prepare(bytes)),
     FamilyRegistration::new("opt").with_causal(|bytes, _| opt::prepare(bytes)),
+    absolute_seq2seq::PEGASUS,
     FamilyRegistration::new("poolformer").with_vision(poolformer::prepare),
     qwen2_vl_tower::REGISTRATION,
     qwen3_5::REGISTRATION,
@@ -143,11 +169,12 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("roformer").with_encoder(roformer::prepare, true),
     segformer::REGISTRATION,
     siglip_classifier::REGISTRATION,
+    squeezebert::REGISTRATION,
     swin::REGISTRATION,
     FamilyRegistration::new("t5").with_encoder_decoder(t5::prepare),
     FamilyRegistration::new("vit").with_vision(vit::prepare),
     FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
-    wav2vec2::REGISTRATION,
+    waveform::WAV2VEC2,
     whisper::REGISTRATION,
     xlm::REGISTRATION,
     FamilyRegistration::new("xlm-roberta").with_encoder(roberta::prepare_xlm, true),

@@ -1,22 +1,31 @@
-//! Eval-only WhisperEncoder from Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
+//! Eval-only Whisper components from Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
 use crate::{
-    CONFIG, ImportOptions, bind_component, config::declared_dtype, open_checkpoint_weights,
-    read_checkpoint_metadata,
+    CONFIG, ImportOptions, Roles,
+    absolute_seq2seq::{attention, check_alias, layer, norm},
+    bind_component,
+    config::declared_dtype,
+    open_checkpoint_weights, read_checkpoint_metadata,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, KeyedTensorMetadata, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    builder::Parameter,
-    component::TensorBinding,
-    models::mel_transformer_encoder::{
-        FeatureConvolution, MelTransformerEncoder, PreNormBlock, Projection,
+    builder::{Limits, Parameter},
+    component::{ComponentArtifact, LinearWeights, TensorBinding},
+    models::{
+        absolute_seq2seq::{
+            AbsolutePositions, AbsoluteSequence, AttentionScale, CrossDecoderLayer, DecoderStack,
+            EncoderMemory, LogitsBias, StackNormalization, TokenInput,
+        },
+        mel_transformer_encoder::{
+            FeatureConvolution, MelTransformerEncoder, PreNormBlock, Projection,
+        },
     },
     nn::{Activation, LayerNorm},
 };
 use serde::{Deserialize, de::IgnoredAny};
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 const INPUT: &str = "input_features";
 const OUTPUT: &str = "last_hidden_state";
@@ -25,6 +34,8 @@ const KERNEL: usize = 3;
 const PADDING: i64 = 1;
 const EPSILON: f32 = 1e-5;
 const FLOAT16_CLIP: f32 = 65_504. - 1_000.;
+const DECODER_EMBEDDING: &str = "model.decoder.embed_tokens.weight";
+const DECODER_OUTPUT: &str = "proj_out.weight";
 
 /// Standalone eval graph with a symbolic batch and fixed mel/frame geometry.
 /// `input_features` is `[batch, mel_bins, mel_frames]` and `last_hidden_state`
@@ -42,7 +53,54 @@ pub struct ImportedWhisperEncoder {
 
 pub(crate) const REGISTRATION: crate::family_registry::FamilyRegistration =
     crate::family_registry::FamilyRegistration::new("whisper")
-        .with_explicit_component("import_whisper_encoder_checkpoint");
+        .with_explicit_component("import_whisper_checkpoint");
+
+pub struct ImportedWhisperCheckpoint {
+    pub encoder: ImportedWhisperEncoder,
+    pub decoder: ComponentArtifact,
+    pub decoder_weights: Arc<WeightStore>,
+    pub vocab_size: usize,
+    pub max_target_positions: usize,
+    pub decoder_start_token_id: u32,
+}
+
+/// Import the original Float32 Whisper audio encoder and cached text decoder.
+///
+/// Pass the encoder's output to `encoder_hidden_states`. The decoder attends
+/// to all encoded audio rows. Its `decoder_input_ids` carry only the new tokens;
+/// `decoder_attention_mask` covers both cached and new tokens. Position IDs
+/// follow append order. The caller supplies language/task prefixes, runs
+/// sampling and timestamp policy, and keeps the prefix within the declared
+/// bound. No long-form position override or audio preprocessing is performed.
+pub fn import_whisper_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedWhisperCheckpoint> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let cfg = read_config(&bytes)?;
+    let decoder = WhisperDecoder::from_config(&cfg, options.context_limit)?;
+    let prepare = prepare_encoder(cfg)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    ensure!(
+        source.tensors().count() <= 16_384,
+        "Whisper checkpoint exceeds the 16384-tensor limit; select a smaller original model"
+    );
+    let encoder = build_encoder(prepare, &source, admission.clone(), options.graph_limits)?;
+    let (sequence, stack) = decoder.bind(&source)?;
+    let component = sequence
+        .build_decoder(&stack, decoder.context, options.graph_limits)
+        .context("build the Whisper cached decoder with standard ONNX opset 29")?;
+    let (component, weights) = bind_component("whisper_decoder", component, &source, admission)?;
+    Ok(ImportedWhisperCheckpoint {
+        encoder,
+        decoder: component,
+        decoder_weights: weights,
+        vocab_size: decoder.vocab,
+        max_target_positions: decoder.context.get(),
+        decoder_start_token_id: decoder.start,
+    })
+}
 
 /// Extract just the encoder from a local Whisper checkpoint. The caller
 /// supplies normalized/padded log-mel features, not raw audio.
@@ -56,13 +114,22 @@ pub fn import_whisper_encoder_checkpoint(
         "Whisper audio encoder does not take a text context_limit; supply the checkpoint's full mel frame length"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let resolve = prepare(&bytes)?;
+    let resolve = prepare_encoder(read_config(&bytes)?)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let encoder = resolve(&source).context("resolve original Whisper encoder tensors")?;
+    build_encoder(resolve, &source, admission, options.graph_limits)
+}
+
+fn build_encoder(
+    resolve: PreparedWhisper,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    limits: Limits,
+) -> Result<ImportedWhisperEncoder> {
+    let encoder = resolve(source).context("resolve original Whisper encoder tensors")?;
     let component = encoder
-        .build(INPUT, OUTPUT, options.graph_limits)
+        .build(INPUT, OUTPUT, limits)
         .context("build the Whisper log-mel encoder with standard ONNX opset 29")?;
-    let (component, weights) = bind_component("whisper_encoder", component, &source, admission)?;
+    let (component, weights) = bind_component("whisper_encoder", component, source, admission)?;
     let shape = &encoder.positions.binding().logical_shape;
     Ok(ImportedWhisperEncoder {
         graph: component.into_parts().0,
@@ -85,6 +152,14 @@ struct Config {
     encoder_layers: usize,
     encoder_attention_heads: usize,
     encoder_ffn_dim: usize,
+    vocab_size: Option<usize>,
+    decoder_layers: Option<usize>,
+    decoder_attention_heads: Option<usize>,
+    decoder_ffn_dim: Option<usize>,
+    decoder_start_token_id: Option<u32>,
+    max_target_positions: Option<usize>,
+    tie_word_embeddings: Option<bool>,
+    is_encoder_decoder: Option<bool>,
     hidden_size: Option<usize>,
     num_hidden_layers: Option<usize>,
     num_attention_heads: Option<usize>,
@@ -106,7 +181,6 @@ fn outside_encoder(field: &str) -> bool {
         field,
         "_name_or_path"
             | "transformers_version"
-            | "is_encoder_decoder"
             | "return_dict"
             | "dropout"
             | "attention_dropout"
@@ -114,18 +188,11 @@ fn outside_encoder(field: &str) -> bool {
             | "encoder_layerdrop"
             | "init_std"
             | "scale_embedding"
-            | "vocab_size"
             | "pad_token_id"
             | "bos_token_id"
             | "eos_token_id"
-            | "decoder_layers"
-            | "decoder_attention_heads"
-            | "decoder_ffn_dim"
             | "decoder_layerdrop"
-            | "decoder_start_token_id"
-            | "max_target_positions"
             | "use_cache"
-            | "tie_word_embeddings"
             | "suppress_tokens"
             | "begin_suppress_tokens"
             | "forced_decoder_ids"
@@ -143,12 +210,14 @@ fn outside_encoder(field: &str) -> bool {
     )
 }
 
-pub(crate) type PreparedWhisper =
-    Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<MelTransformerEncoder>>;
+type PreparedWhisper = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<MelTransformerEncoder>>;
 
-pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedWhisper> {
-    let cfg: Config = serde_json::from_slice(bytes)
-        .context("read Whisper config.json; supply the original data-only encoder configuration")?;
+fn read_config(bytes: &[u8]) -> Result<Config> {
+    serde_json::from_slice(bytes)
+        .context("read Whisper config.json; supply the original data-only Whisper configuration")
+}
+
+fn prepare_encoder(cfg: Config) -> Result<PreparedWhisper> {
     ensure!(
         cfg.model_type == "whisper",
         "Whisper audio encoder requires model_type \"whisper\", got {:?}",
@@ -280,6 +349,168 @@ pub(crate) fn prepare(bytes: &[u8]) -> Result<PreparedWhisper> {
         }
         Ok(encoder)
     }))
+}
+
+struct WhisperDecoder {
+    hidden: usize,
+    layers: usize,
+    heads: usize,
+    inner: usize,
+    vocab: usize,
+    positions: usize,
+    audio_positions: NonZeroUsize,
+    context: NonZeroUsize,
+    start: u32,
+    tied: bool,
+}
+
+impl WhisperDecoder {
+    fn from_config(cfg: &Config, cap: Option<NonZeroUsize>) -> Result<Self> {
+        ensure!(
+            cfg.architectures
+                .as_deref()
+                .is_none_or(|a| a == ["WhisperForConditionalGeneration"])
+                && cfg.is_encoder_decoder != Some(false),
+            "Whisper cached import requires a WhisperForConditionalGeneration encoder-decoder checkpoint; use the standalone encoder API for other checkpoints"
+        );
+        ensure!(
+            declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?
+                == Some(DataType::Float32),
+            "Whisper cached import requires explicitly declared original Float32 weights; narrower checkpoints are only supported by the standalone encoder API"
+        );
+        let hidden = cfg.d_model;
+        let layers = cfg.decoder_layers.context(
+            "Whisper config is missing decoder_layers; restore the original decoder config",
+        )?;
+        let heads = cfg.decoder_attention_heads.context("Whisper config is missing decoder_attention_heads; restore the original decoder config")?;
+        let inner = cfg.decoder_ffn_dim.context(
+            "Whisper config is missing decoder_ffn_dim; restore the original decoder config",
+        )?;
+        let positions = cfg.max_target_positions.context(
+            "Whisper config is missing max_target_positions; restore the original decoder config",
+        )?;
+        let vocab = cfg
+            .vocab_size
+            .context("Whisper config is missing vocab_size; restore the original decoder config")?;
+        let start = cfg.decoder_start_token_id.unwrap_or(50_257);
+        ensure!(
+            (1..=16_384).contains(&hidden)
+                && (1..=16_384).contains(&inner)
+                && (1..=512).contains(&layers)
+                && heads > 0
+                && hidden.is_multiple_of(heads)
+                && vocab > 0
+                && i64::try_from(vocab).is_ok()
+                && (start as usize) < vocab
+                && i64::try_from(positions).is_ok(),
+            "Whisper decoder geometry requires positive widths <= 16384, 1..=512 layers, evenly divided heads, Int64 vocabulary and positions, and an in-vocabulary decoder_start_token_id; got d_model={hidden}, decoder_ffn_dim={inner}, decoder_layers={layers}, decoder_attention_heads={heads}, vocab_size={vocab}, max_target_positions={positions}, decoder_start_token_id={start}"
+        );
+        let context = NonZeroUsize::new(cap.map_or(positions, |cap| cap.get().min(positions)))
+            .context("Whisper max_target_positions must be positive; restore the original decoder context")?;
+        let audio_positions = NonZeroUsize::new(cfg.max_source_positions)
+            .context("Whisper max_source_positions must be positive; restore the original audio frame geometry")?;
+        ensure!(
+            context
+                .get()
+                .checked_mul(audio_positions.get().max(context.get()))
+                .and_then(|n| n.checked_mul(heads))
+                .is_some_and(|n| n <= 64 * 1024 * 1024),
+            "Whisper decoder with {heads} heads, context {context}, and {audio_positions} encoder positions exceeds 64 Mi attention elements per example; reduce context_limit or select a smaller original model"
+        );
+        Ok(Self {
+            hidden,
+            layers,
+            heads,
+            inner,
+            vocab,
+            positions,
+            audio_positions,
+            context,
+            start,
+            tied: cfg.tie_word_embeddings.unwrap_or(true),
+        })
+    }
+
+    fn bind(&self, source: &AdmittedSafeTensors) -> Result<(AbsoluteSequence, DecoderStack)> {
+        let mut roles = Roles::new(source, DECODER_EMBEDDING, Some(DataType::Float32))?;
+        let output_shape = [self.vocab, self.hidden];
+        let embedding = roles.take(DECODER_EMBEDDING, &output_shape)?;
+        let weight = if self.tied {
+            check_alias(
+                &mut roles,
+                source,
+                DECODER_OUTPUT,
+                &embedding,
+                output_shape,
+                "WhisperForConditionalGeneration",
+            )?;
+            embedding.clone()
+        } else {
+            roles.take(DECODER_OUTPUT, &output_shape)?
+        };
+        let input = TokenInput {
+            embedding,
+            positions: AbsolutePositions::Table {
+                weight: roles.take(
+                    "model.decoder.embed_positions.weight",
+                    &[self.positions, self.hidden],
+                )?,
+                offset: 0,
+            },
+            embedding_norm: None,
+            heads: self.heads,
+            stack_norm: StackNormalization::PreResidual {
+                output: norm(&mut roles, "model.decoder.layer_norm", self.hidden)?,
+            },
+        };
+        let layers = (0..self.layers)
+            .map(|i| {
+                let stem = format!("model.decoder.layers.{i}");
+                Ok(CrossDecoderLayer {
+                    core: layer(&mut roles, &stem, self.hidden, self.inner, false)?,
+                    cross_attention: attention(
+                        &mut roles,
+                        &stem,
+                        "encoder_attn",
+                        self.hidden,
+                        false,
+                    )?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(key) = roles
+            .source
+            .keys()
+            .find(|key| !key.starts_with("model.encoder."))
+        {
+            anyhow::bail!(
+                "Whisper tensor {key:?} has no role in this cached decoder; restore the original conditional-generation layout"
+            );
+        }
+        Ok((
+            AbsoluteSequence {
+                hidden: self.hidden,
+                embedding_scale: 1.,
+                norm_epsilon: EPSILON,
+                activation: Activation::GeluErf,
+                tensors: roles.bindings,
+            },
+            DecoderStack {
+                input,
+                layers,
+                output: LinearWeights {
+                    weight,
+                    bias: None,
+                    scale: None,
+                },
+                logits_bias: LogitsBias::None,
+                source: EncoderMemory::Unmasked {
+                    positions: self.audio_positions,
+                },
+                scale: AttentionScale::Query,
+            },
+        ))
+    }
 }
 
 fn parameter(

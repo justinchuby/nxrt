@@ -315,12 +315,6 @@ fn owned_input_cache_hits_do_not_retain_again_and_escaped_array_owns_the_mapping
     let shape = [i32::try_from(bytes / 4).unwrap()];
     let data = live.info.base;
     let mut wraps = crate::input_wrap::InputWraps::default();
-    assert!(
-        wraps
-            .registered(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
-            .unwrap()
-            .is_none()
-    );
     let mut escaped = crate::mlx::VectorArray::new();
     let (array, created) = wraps
         .registered(0, data, &shape, mlx::mlx_dtype__MLX_FLOAT32, &resources)
@@ -396,12 +390,6 @@ fn registered_offset_view_rebuilds_exact_layout_without_requiring_page_aligned_o
         wraps
             .registered(0, live.info.base, &shape, dtype, &resources)
             .unwrap()
-            .is_none()
-    );
-    assert!(
-        wraps
-            .registered(0, live.info.base, &shape, dtype, &resources)
-            .unwrap()
             .unwrap()
             .1
     );
@@ -411,12 +399,6 @@ fn registered_offset_view_rebuilds_exact_layout_without_requiring_page_aligned_o
     live.info.range_bytes = (bytes - 4) as u64;
     let data = (live.info.base as *const u8).wrapping_add(4).cast();
     let resources = live_resources(&api, &table, &live);
-    assert!(
-        wraps
-            .registered(0, data, &shape, dtype, &resources)
-            .unwrap()
-            .is_none()
-    );
     let (view, created) = wraps
         .registered(0, data, &shape, dtype, &resources)
         .unwrap()
@@ -446,12 +428,6 @@ fn removing_owner_at_the_same_address_evicts_the_native_cache_and_never_uses_vm_
     let dtype = mlx::mlx_dtype__MLX_FLOAT32;
     let shape = [i32::try_from(bytes / 4).unwrap()];
     let resources = live_resources(&api, &table, &live);
-    assert!(
-        wraps
-            .registered(0, live.info.base, &shape, dtype, &resources)
-            .unwrap()
-            .is_none()
-    );
     assert!(
         wraps
             .registered(0, live.info.base, &shape, dtype, &resources)

@@ -190,7 +190,7 @@ An explicit mixed plan rejects the following **before execution**:
 - `If`, `Loop`, `Scan`, subgraph bodies, and sequence operators/values;
 - view-producing boundary kernels or strided partition boundaries;
 - EPContext repartitioning;
-- persistent external bindings, KV/state aliases, or other cross-EP state;
+- persistent external bindings and aliases that span regions;
 - mixed-provider CUDA graph capture, replay, or reset;
 - attribute-parameterized model-local functions that still need overload-safe
   identity and call-site attribute binding.
@@ -210,13 +210,67 @@ current tensors again, including any input returned directly as an output.
 the first region executes. Mixed regions borrow the current call's fixed-width
 Host views and retain only argument indices between invocations. Padding stays
 outside the logical span. A forwarded view becomes an owned graph output.
-Ordinary executor staging and planned Device uploads still apply. The separate
-`run_scoped_host_inputs` API and graph capture keep their existing restrictions.
+Ordinary executor staging and planned Device uploads still apply.
+`run_scoped_host_inputs` checks the whole schedule for synchronous Host access
+before dispatch. Each consuming region borrows eligible aligned views through
+the same binding scope as a whole graph, including the original backing proof.
+Ineligible views use owned staging. Device submissions require the ordinary
+input API. Scoped addresses never authorize capture or replay.
+
+Whole graphs and mixed native regions use the same eager completion boundary.
+An independent region owns validation even inside another executor's kernel.
+Lexical control-flow bodies share the parent's submission. A temporary binding
+may disappear before a caller reads it, so validation must succeed before the
+next region can consume that output. Only persistent bindings can defer
+validation to a later read on providers that support it.
+
+### Caller-owned Host state
+
+On an all-Host schedule, `run_with_external_tensor_bindings` can lend an
+exclusive, contiguous tensor to the region producing a terminal graph output.
+An `alias_host` pair requires that same region to be the only reader of the
+past input. A forwarded input, initializer or value still consumed by another
+region cannot be used this way. The session checks the complete binding set
+before dispatch and translates graph port names to the writer's local names.
+Bound positions return `None`, including repeated outputs. Unbound positions
+keep graph order and transfer statistics keep caller binding order.
+
+Only the port map survives the invocation. The caller owns the address and
+must establish alias legality on the actual compiled path. A failed execution
+can leave writes in the supplied storage. For atomic replacement, bind a
+separate next-state tensor with `output_host` and commit it only after success.
+An optimization that copies a smaller interval cannot authorize rollback.
+That requires an explicit write-range guarantee across success and failure.
 
 Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
 the producer's allocation and owner.
+
+For a private, fixed-size value crossing a single Host provider pair,
+the plan can use the plugin's shared tensor allocator in either direction.
+Both endpoints must share the allocating context and the same Host funding
+authority and process manager. The allocator must certify CPU access and
+the dtype. The runtime checks the extent and alignment before binding.
+Graph outputs, transfers and multi-destination values keep their ordinary
+storage. An unavailable optional grant also leaves the ordinary path intact.
+
+A fresh shared allocation holds a step workspace grant through its last
+reader. Explicit session warmup can instead retain a fixed allocation and
+one session workspace grant per eligible value. Repeated warmup preserves
+those owners. A new writer requires exclusive access, and a failed run never
+publishes the private bytes. A shared Host address alone does not guarantee
+direct GPU binding. The backend can still stage an incompatible layout.
+
+When neither side offers a shared allocator, a producer can declare a
+managed Host input granule. Explicit warmup can retain private edges covering
+whole granules under the original allocation's charge. The provider must
+certify stable backing for that exact allocation. The consumer receives the
+original owner with its scoped loan and can revalidate cached imports.
+Retaining the owner grants lifetime only. A failed completion revokes reuse
+before another producer write. Ordinary runs without warmup and partial
+granules keep invocation-local bindings. If admission fails during warmup,
+new owners unwind together and previously prepared slots remain intact.
 
 Each invocation stores values by source value and owning EP. The plan
 records the last consumer of each realization independently. When a region
@@ -247,9 +301,13 @@ the copy path. Caller inputs and initializers retain their original owners.
   the sequence, including non-adjacent producers. Admission checks all links
   before enqueue. Certified single calls follow the same path. Other calls
   retain per-call scratch budgets and fences. The `session.device_sequence`
-  trace records the number of certified calls in `calls`. Ordinary sessions
-  do not capture graphs.
-- An explicit `SelectedDeviceRun` lane can opt into fixed-pair capture.
+  trace records the number of certified calls in `calls`. Ordinary `run` stays eager.
+- Call `InferenceSession::heterogeneous_plan` to inspect mixed placement.
+  Explicit and automatic placement share `InferenceSession::execution_lane`.
+  A lane borrows the session exclusively and retains the Device stream across
+  runs on the same thread. Host-only plans never open a stream. Scoped input
+  loans still require synchronous Host access throughout the plan.
+- A mixed Device lane can opt into `enable_fixed_pair_capture`.
   This slice keeps ingress private to the pair and requires its outputs to
   be graph outputs. Later Host consumers use their planned Device-to-Host
   copies, which also serve public output publication. Pairs with Device

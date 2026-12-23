@@ -26,6 +26,10 @@ pub(super) struct HostCopy {
 
 pub(super) enum Prefix {
     Copy,
+    // Validate the initialized prefix without publishing a dense present.
+    Refresh {
+        populated: usize,
+    },
     // Write the dense present while validating the padded device buffer.
     Mirror {
         output: *mut u8,
@@ -65,11 +69,25 @@ unsafe fn mirror_row(dst: &mut [u8], src: &[u8], output: *mut u8, populated: usi
     src.len() - start
 }
 
+// Histories can be rebound at the same address, shortened, or forked.
+// Compare bytes so signed zeros and NaN payloads are preserved exactly.
+fn refresh_row(dst: &mut [u8], src: &[u8], populated: usize) -> usize {
+    let start = if dst[..populated] == src[..populated] {
+        populated
+    } else {
+        0
+    };
+    dst[start..].copy_from_slice(&src[start..]);
+    src.len() - start
+}
+
 impl HostCopy {
     // SAFETY: each source row and optional delta must be readable and
     // disjoint from its exclusively writable destination. The requested
-    // range must be a subset of 0..self.rows. Packed tails require positive
-    // heads and tokens dividing rows and the per-row tail size respectively.
+    // range must be a subset of 0..self.rows. Refresh and Mirror require
+    // initialized destination rows and populated <= bytes. Packed tails
+    // require positive heads and tokens dividing rows and the per-row
+    // tail size respectively.
     unsafe fn run(&self, rows: std::ops::Range<usize>) {
         for i in rows {
             // SAFETY: the caller checked both row layouts and the delta extent.
@@ -78,6 +96,13 @@ impl HostCopy {
                 let src = self.src.add(i * self.src_stride);
                 match self.prefix {
                     Prefix::Copy => std::ptr::copy_nonoverlapping(src, dst, self.bytes),
+                    Prefix::Refresh { populated } => {
+                        refresh_row(
+                            std::slice::from_raw_parts_mut(dst, self.bytes),
+                            std::slice::from_raw_parts(src, self.bytes),
+                            populated,
+                        );
+                    }
                     Prefix::Published => (),
                     Prefix::Mirror {
                         output,
@@ -167,7 +192,7 @@ fn row_range(rows: usize, parts: usize, part: usize) -> std::ops::Range<usize> {
 }
 
 // SAFETY: source and destination rows and optional tails must have their
-// declared extents and stay live until return. For Mirror the
+// declared extents and stay live until return. For Refresh and Mirror the
 // destination must be initialized, populated <= bytes, and each mirrored
 // output row must be writable and disjoint from every other read or write.
 // All reads must be disjoint from all writes. Overlapping destinations preserve submission order.
@@ -414,6 +439,7 @@ fn resident_history_stages_only_growth_and_revalidates_changed_rows() {
             assert_eq!(output, src);
             written
         };
+        let mut read_only = history.clone();
         let mut previous = 0;
         for length in [4, 5, 8, 8, 3, 6, 11] {
             let end = length * token;
@@ -422,6 +448,11 @@ fn resident_history_stages_only_growth_and_revalidates_changed_rows() {
                 stage_row(&mut history[..end], &input[..end], prefix),
                 end - prefix
             );
+            assert_eq!(
+                refresh_row(&mut read_only[..end], &input[..end], prefix),
+                end - prefix
+            );
+            assert_eq!(read_only[..end], input[..end]);
             assert_eq!(history[..end], input[..end]);
             previous = end;
         }
@@ -430,5 +461,8 @@ fn resident_history_stages_only_growth_and_revalidates_changed_rows() {
         assert_eq!(stage_row(&mut history, &input, previous), previous);
         assert_eq!(history, input);
         assert_eq!(stage_row(&mut history, &input, previous), 0);
+        assert_eq!(refresh_row(&mut read_only, &input, previous), previous);
+        assert_eq!(read_only, input);
+        assert_eq!(refresh_row(&mut read_only, &input, previous), 0);
     }
 }

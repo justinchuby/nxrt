@@ -285,8 +285,8 @@ Published regions can share a caller-opened stream and forward a completed
 resident tensor without copying it between runtimes. This is an opt-in
 contract; strict Device registration alone does not certify repeated Compile.
 
-`SelectedDeviceCover` uses these primitives in the existing heterogeneous
-executor for an explicit static cover: the caller selects compiled Host
+`InferenceSession::from_selected_device_regions` builds a session from
+an explicit static cover. The caller selects compiled Host
 regions and the governed Device plugin offers the remaining closed regions.
 The host validates the complete cover before Compile, orders its partitions,
 and issues only the planned inter-provider transfers. Regions on the one
@@ -295,7 +295,7 @@ keeps the Device stream across runs and budgets scratch for each dispatch
 because a static boundary does not by itself certify stable workspace requests.
 This path is not a change to automatic placement or capture policy.
 
-The opt-in `SelectedDeviceCover::build_automatic` entry point discovers Device
+The opt-in `InferenceSession::try_from_device_regions` entry point discovers Device
 offers first and asks the Host compiler to cover remaining source nodes.
 The Native governed plugin can report partial proposals on a query-only
 registration that refuses Compile; the ordinary ORT publication gate is
@@ -328,9 +328,13 @@ a coverage decline, a supporting image reports the selected ordinal's free
 physical memory through `CAP_PROBE_DEVICE_MEMORY_V1`; the same pinned image
 then uses a governed factory funded by that snapshot for the mixed retry.
 An older ROCm image without the probe keeps its original strict path.
-Heterogeneous placement must be enabled. Ordinary `run` opens its thread-local
-Device stream before any region executes; explicit execution lanes may retain a
-stream across calls. Neither path authorizes mixed device-graph capture.
+Heterogeneous placement must be enabled. Explicit and automatic placement
+produce the same session type. For mixed Device plans, ordinary `run` opens
+a stream after input validation and before the first region executes.
+`InferenceSession::execution_lane` retains that stream on the calling thread
+across invocations. Only `enable_fixed_pair_capture` requests pair capture.
+The plugin must admit the ordered sequence and capture separately. Dropping
+the lane releases its captures and stream before another thread can run the session.
 
 Strict Device shape planning can specialize `Reshape` and input-based
 `Squeeze`/`Unsqueeze` using bounded immutable owned rank-1 `Int64` operands in

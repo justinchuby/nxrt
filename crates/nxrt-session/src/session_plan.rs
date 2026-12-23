@@ -1,7 +1,5 @@
-use crate::executor::{
-    Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
-};
-use crate::hetero::HeterogeneousExecutor;
+use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
+use crate::hetero::{DeviceLane, HeterogeneousExecutor, RegionInputs};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
     HostTensorRef, Result, SessionError, SessionOutput, Tensor,
@@ -203,6 +201,9 @@ impl SessionPlan {
         for region in self.native_regions_mut() {
             region.warmup()?;
         }
+        if let Self::Mixed { execution, .. } = self {
+            execution.warmup_boundaries()?;
+        }
         Ok(())
     }
 
@@ -235,11 +236,23 @@ impl SessionPlan {
         }
     }
 
-    pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+    pub(crate) fn run_inputs(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<Vec<Tensor>> {
         match self {
-            Self::Selected(exec) => Ok(exec.run(inputs)?),
-            Self::Mixed { execution, .. } => execution.run(inputs),
+            Self::Selected(exec) => Ok(match inputs {
+                RegionInputs::Tensors(values) => exec.run(values)?,
+                RegionInputs::Host(values) => exec.run_host_inputs(values)?,
+                RegionInputs::ScopedHost(values) => exec.run_scoped_host_inputs(values)?,
+            }),
+            Self::Mixed { execution, .. } => execution.run_inputs(inputs, lane),
         }
+    }
+
+    pub(crate) fn run(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<Tensor>> {
+        self.run_inputs(RegionInputs::Tensors(inputs), None)
     }
 
     pub(crate) fn run_outputs(&mut self, inputs: &[(&str, &Tensor)]) -> Result<Vec<SessionOutput>> {
@@ -268,18 +281,14 @@ impl SessionPlan {
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        match self {
-            Self::Selected(exec) => Ok(exec.run_host_inputs(inputs)?),
-            Self::Mixed { execution, .. } => execution.run_host_inputs(inputs),
-        }
+        self.run_inputs(RegionInputs::Host(inputs), None)
     }
 
     pub(crate) fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        let exec = self.require_selected_mut(|| scoped_host_graph_error().into())?;
-        Ok(exec.run_scoped_host_inputs(inputs)?)
+        self.run_inputs(RegionInputs::ScopedHost(inputs), None)
     }
 
     pub(crate) fn run_with_device_bindings(

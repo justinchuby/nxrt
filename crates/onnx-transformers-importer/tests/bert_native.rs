@@ -5,16 +5,18 @@ use onnx_transformers_importer::{ImportOptions, import_checkpoint, import_encode
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
+#[path = "support/absolute_seq2seq_native.rs"]
+mod absolute_seq2seq;
 #[path = "support/albert_native.rs"]
 mod albert;
-#[path = "support/bart_native.rs"]
-mod bart;
 #[path = "support/beit_native.rs"]
 mod beit;
 #[path = "support/bert_generation_native.rs"]
 mod bert_generation;
 #[path = "support/clip_classifier_native.rs"]
 mod clip_classifier;
+#[path = "support/convbert_native.rs"]
+mod convbert;
 #[path = "support/convnext_native.rs"]
 mod convnext;
 #[path = "support/deberta_v2_native.rs"]
@@ -33,6 +35,8 @@ mod fnet;
 mod layoutlm;
 #[path = "support/levit_native.rs"]
 mod levit;
+#[path = "support/longformer_native.rs"]
+mod longformer;
 #[path = "support/masked_lm_native.rs"]
 mod masked_lm;
 #[path = "support/mobilenet_native.rs"]
@@ -65,14 +69,16 @@ mod segformer;
 mod sequence_classification;
 #[path = "support/siglip_classifier_native.rs"]
 mod siglip_classifier;
+#[path = "support/squeezebert_native.rs"]
+mod squeezebert;
 #[path = "support/swin_native.rs"]
 mod swin;
 #[path = "support/t5_native.rs"]
 mod t5;
 #[path = "support/vit_native.rs"]
 mod vit;
-#[path = "support/wav2vec2_native.rs"]
-mod wav2vec2;
+#[path = "support/waveform_native.rs"]
+mod waveform;
 #[path = "support/whisper_native.rs"]
 mod whisper;
 #[path = "support/xlm_native.rs"]

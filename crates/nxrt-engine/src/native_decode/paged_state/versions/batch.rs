@@ -3,8 +3,8 @@
 use super::super::{Candidate, geometry};
 use super::{PagedHistory, PagedKvSession};
 use anyhow::{Context, Result, ensure};
-use nxrt_ir::state::BoundKvRows;
-use nxrt_kv::{KvCacheOps, PagedKvCache};
+use nxrt_ir::state::{BoundKvRows, KvRowInputs};
+use nxrt_kv::PagedKvCache;
 use nxrt_session::state::{
     StateConflict, StateHandle, StateVersion, VersionPin, WriteCancellation, WriteTicket,
 };
@@ -15,7 +15,7 @@ use std::{num::NonZeroUsize, sync::Arc};
 pub struct PagedChunk<'a> {
     pub handle: &'a StateHandle<PagedHistory>,
     pub expected: &'a StateVersion,
-    pub steps: &'a [&'a [(&'a str, &'a [f32])]],
+    pub steps: &'a [KvRowInputs<'a>],
 }
 
 struct Member<'a> {
@@ -53,7 +53,7 @@ impl PagedKvSession {
             cache.validate_attention_cut(base.sequence, base.length, 0, 0)?;
             // Grow only as concrete steps pass the region capacity guard.
             let mut rows = Vec::new();
-            for (offset, feeds) in chunk.steps.iter().enumerate() {
+            for (offset, &feeds) in chunk.steps.iter().enumerate() {
                 let prefix = base
                     .length
                     .checked_add(offset)
@@ -186,12 +186,7 @@ impl PendingPagedChunk {
         );
         if accepted.get() < self.contexts.len() {
             let cut = self.ticket.base().get().length + accepted.get();
-            self.next
-                .store
-                .borrow()?
-                .cache()
-                .rewind_to(self.next.sequence, cut)?;
-            self.next.length = cut;
+            self.next.trim(cut)?;
         }
         Ok(self.ticket.publish_pinned(self.next)?)
     }

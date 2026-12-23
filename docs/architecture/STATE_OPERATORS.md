@@ -393,7 +393,7 @@ a separate completion contract. Legacy plugin ABI support remains unchanged.
 Pass `None` for an experimental graph or a declared `KvFeedback` for the
 standard graph. A declined region leaves the tensor path available. The
 probe grants no access to a cache. It accepts only a closed single-layer
-append followed by one or more full reads of its successor. All context
+append followed by one or more reads of its successor. All context
 outputs precede the two state outputs. No extra computation may be skipped.
 
 ```text
@@ -413,7 +413,7 @@ let selection = StateProgram::select(region, &[&provider])?;
 // Inspect selection.declines before choosing a tensor fallback on a miss.
 if let Some(program) = selection.program {
     let step = PagedKvStep::new(program);
-    let staged = step.stage(&mut cache, parent, &feeds)?;
+    let staged = step.stage(&mut cache, parent, KvRowInputs::unmasked(&feeds))?;
     consume(staged.contexts())?;
     let successor = staged.commit();
     // Keep parent alive until its readers finish.
@@ -428,11 +428,39 @@ reads. It excludes COW, storage traffic and explicit export.
 
 At dispatch the caller supplies a compatible sequence, FP32 page store and
 named contiguous rows. Batch, step and query length must be one, with
-default scaling and unrestricted visibility. Under these conditions
-the CPU SDPA kernel at the final position sees exactly the full state.
+default scaling. A reader can see the full history or supply its own
+Boolean visibility mask. Providers that require unrestricted attention
+decline during probing when `region.mask_inputs() != 0`.
 The binding check runs before fork. A partial final page uses copy-on-write.
 Additional readers consume that same successor without appending twice.
 Only the explicit export via `materialize_sequence` gathers a full history.
+
+A mask belongs to a read. It never changes the stored history. For
+example, after two cached rows the next append gives three positions.
+Two readers can share the same query or mask port. Supply each named
+port once, in any order.
+
+```rust
+let inputs = KvRowInputs {
+    rows: &feeds,
+    masks: &[("recent", &[0, 1, 1]), ("prefix", &[1, 1, 0])],
+};
+let staged = step.stage(&mut cache, parent, inputs)?;
+```
+
+```text
+past [A, B] + append C ─── candidate [A, B, C]
+                               ├─ recent reads B, C
+                               └─ prefix reads A, B
+                          commit keeps A, B, C
+```
+
+Each slice is a contiguous Bool [1,1,1,P+1] with bytes 0 or 1 and at
+least one visible key. The mask applies to every head of that reader.
+The CPU scores and reduces only visible positions in logical order,
+reusing score scratch across heads. Hidden positions contribute no
+borrowed KV bytes. The store still requires a complete history because
+a subsequent reader or export may need any position.
 
 Queries and keys contract over width `Dk`, so the default scale is
 `1 / sqrt(Dk)`. Values determine the output width `Dv`. For example, two
@@ -468,11 +496,11 @@ let store = PagedKvStore::new(cache)?;
 let a = store.bind(first_program);
 let b = store.bind(second_program);
 let head = store.start()?;
-let prefix = a.stage(head.reserve(&head.version()?)?, &first_rows)?.publish()?;
+let prefix = a.stage(head.reserve(&head.version()?)?, KvRowInputs::unmasked(&first_rows))?.publish()?;
 drop(a);
 let branch = prefix.state.fork();
-let pending = b.stage(head.reserve(prefix.state.version())?, &next_rows)?;
-let other = b.stage(branch.reserve(&branch.version()?)?, &alternate_rows)?;
+let pending = b.stage(head.reserve(prefix.state.version())?, KvRowInputs::unmasked(&next_rows))?;
+let other = b.stage(branch.reserve(&branch.version()?)?, KvRowInputs::unmasked(&alternate_rows))?;
 drop(other); // discard only the alternate candidate
 let next = pending.publish()?;
 let rows = next.state.get().rows(); // no tensor export
@@ -494,6 +522,57 @@ until execution returns. Retirements that arrive during a loan are drained
 when the cache returns. The last pin may outlive every executor and still
 export its exact K and V with `history.export()`. This materializes the full
 sequence. The governor grant follows the pool until its final owner drops.
+
+### Read a committed batch on a shared-memory device
+
+A page number is local to an allocation. After release that number may
+name completely different bytes. A shorter fork can also share a page
+but expose fewer rows. `PagedReplica` caches a projection of committed
+FP32 histories for synchronous tensor readers, with a fixed physical shape.
+
+```text
+     A = [prefix, tail A]     B = [prefix, tail B]
+                   │            │
+                source page authority
+                         │ validate visible spans
+                         ▼
+    replica slots     0 = prefix    1 = tail A    2 = tail B
+    table for A,B     [0,1] [0,2]   →   B,A     [0,2] [0,1]
+                         │
+                         ▼
+      borrowed K/V slabs and INT32 tensors → synchronous reader
+```
+
+```rust
+let layout = ReplicaLayout {
+    blocks: 3, batch: 2, blocks_per_sequence: 2, queries: 2,
+};
+let mut replica = store.shared_replica(layout, &host, &allocator, &scope)?;
+let view = replica.bind(&[
+    a.get().replica_input(NonZeroUsize::MIN),
+    b.get().replica_input(NonZeroUsize::MIN),
+])?;
+let [keys, values] = &view.layers[0];
+consume(keys, values, view.block_table, view.slot_mapping, view.past_seqlens,
+        view.cumulative_sequence_length)?;
+```
+
+Each layer has separate token-major tensors shaped
+`[blocks, page_size, kv_heads, width]`. The query count selects the last
+committed rows to read. Respect each sequence's length, including when
+another member sees a longer span of the same block. The table contains
+replica-local indices. Never write to the slots or interpret table padding
+as a live block. The source page size must be a power of two of at least 16.
+
+The store checks identity, allocation generation and visible row count
+before skipping a copy. It clears vacated slots and unused tails. Updating
+the replica never publishes model state. The view borrows the replica
+exclusively until its last use. The source may retire after binding because
+the projection owns its backing. No raw buffer may escape for asynchronous
+use. Choose `host_replica` explicitly for ordinary Host tensors. Shared
+allocation requires a plugin certifying Host access and FP32 and INT32
+support. See the [Metal control](../validation/state-kv/README.md#paged-replica-on-metal)
+for the difference between binding writes and backend packing.
 
 ### Independent paged chunks
 
@@ -517,8 +596,8 @@ B at epoch j          32         d                 33
 ```rust
 let av = a.version()?;
 let bv = b.version()?;
-let a_steps = [&fa[..], &fb[..], &fc[..]];
-let b_steps = [&fd[..]];
+let a_steps = [&fa[..], &fb[..], &fc[..]].map(KvRowInputs::unmasked);
+let b_steps = [KvRowInputs::unmasked(&fd)];
 let batch = session.bind_batch(&[
     PagedChunk { handle: &a, expected: &av, steps: &a_steps },
     PagedChunk { handle: &b, expected: &bv, steps: &b_steps },
@@ -539,7 +618,9 @@ invalid binding releases every reservation. The caller can obtain
 attempt-specific cancellation handles from `batch.cancellations()`.
 
 The CPU reference runs successive one-token calls under one exclusive
-cache loan. Every query sees exactly the prefix through its own append.
+cache loan. Token i in a chunk starting at prefix P binds any masks to
+P+i+1 positions, including its own append. Each query sees the visible
+subset of that prefix. Future tokens never participate.
 An execution failure retires that member's fork and returns a typed error
 alongside its base version. Peers have separate outcomes. To reject a
 whole proposal, drop its candidate. To accept a nonempty prefix, trim
@@ -549,6 +630,119 @@ A concurrent cancellation may still win until the commit.
 This API is for independent single-layer FP32 KV histories. It provides
 no fused batch kernel or cross-request atomic commit. Keep coupled groups
 such as recurrence, sampler and KV under a single publication boundary.
+
+### Dependent KV layers and recurrent feedback
+
+Suppose a second attention layer consumes a recurrent graph's output,
+which depends on the first layer's context. Its inputs only exist after
+the first attention has read the new row. Publishing that first row now
+would expose a half-finished token if the graph or the last layer failed.
+
+```text
+committed (KV₀, KV₁, h) at P
+          │ one ticket, one private page-table fork
+          ▼
+  reserve position P once
+  KV₀ append + read ──► feedback(h, context) ──► KV₁ append + read
+          │                     │                         │
+          └─────────────────────┴─────────────────────────┘
+                         seal private token
+                              │ repeat for each proposal
+                              ▼
+       accept k ──► publish (KV₀, KV₁, h) at P+k once
+       abort    ──► keep the entire committed version at P
+```
+
+`PagedKvStore::bind_layers` takes one selected `KvRowRegion` program per
+physical K/V pair in order. Readers sharing one pair stay in that program.
+Each layer binds its own geometry and visibility at dispatch. The example
+below leaves model-specific tensor construction to the caller.
+
+```rust
+let stack = store.bind_layers(vec![first, second])?;
+let head = stack.start(spec.initial(initial)?)?;
+let ticket = head.reserve(&head.version()?)?;
+let pending = stack.stage(ticket, &tokens, |step, carry, token| {
+    let context = step.run(0, first_rows(token))?;
+    let delta = make_delta(&context)?;
+    let feedback = recurrent.stage(carry, &[("delta", &delta)])?;
+    let output = step.run(1, second_rows(token, &feedback.state))?;
+    Ok((feedback.state, output))
+})?;
+let accepted = choose_nonzero_prefix(pending.outputs())?;
+let pin = pending.publish_prefix(accepted)?;
+```
+
+The callback must return a complete, immutable successor and keep external
+effects out of the proposal. Use `()` for pure KV. `FeedbackSession::stage`
+returns owned values without publishing an inner version. A missing,
+reordered or failed layer invalidates the token. Drop the pending value to
+reject all proposals. Fork or restore a whole pin to resume at an older
+boundary. The bundle exposes no independent KV rewind.
+
+This synchronous FP32 page path retains one carry per proposed token, so
+the extra carry storage scales with chunk length. It trims only the private
+KV suffix and selects the matching carry on partial acceptance. It does
+not derive earlier recurrent values from a final value. The sibling-session
+test in `crates/nxrt-engine/tests/state_kv_pages/layers.rs` compares every
+retained row and the next recurrent update with a sequential reference.
+
+### Sparse checkpoints and paid replay
+
+Long proposals can make one recurrent state per token too expensive.
+An engine can choose intermediate snapshots where every group has an
+exact value. A group describes absolute boundaries with `RecoveryCuts`.
+A snapshot after n inputs is `n..=n`. A group with a compressed record
+and a pending tail must include only cuts where it can recover both.
+`RecoveryCuts::attention` derives coverage from actual retained pages,
+sink requirements and the requested lookback. Coverage alone grants no
+right to rewind a sequence. The caller must verify the input match,
+compatible owners and restore capability and keep the versions alive.
+
+```text
+verified input match                     48
+KV coverage         0 ──────────────────────────── 64
+group A             0        32     40             64
+group B             0        32        46          64
+joint snapshots     0        32                    64
+                             └── replay 16 ─► 48
+```
+
+The minimum of 40 and 46 would select a missing snapshot in group B.
+Intersect the intervals first, then query the latest common predecessor.
+An empty intersection has no restart, even at zero. A plan reports the
+match, the direct cut and the half-open input range to reconstruct.
+
+```rust
+let common = kv.intersect(&a).intersect(&b);
+let plan = common.plan(48).expect("verified common prefix");
+assert_eq!(plan.replay(), 32..48);
+
+// Start at zero and propose 64 steps with these checkpoint positions.
+let pending = stack.stage_sparse(ticket, &tokens, &common, advance)?;
+let accepted = NonZeroUsize::new(48).unwrap();
+assert_eq!(pending.plan(accepted)?, plan);
+let recovered = pending.publish_prefix(accepted, 16)?;
+assert_eq!(recovered.pin.get().rows(), 48);
+```
+
+For new proposals `stage_sparse` treats the supplied cuts as a retention
+schedule. It always has the pinned base and retains the complete final
+carry. Partial acceptance selects an actual staged checkpoint or the
+base. The engine checks the explicit replay budget before trimming the
+private suffix, runs only the missing steps with the same inputs and
+callback, and publishes once. A mismatch against a saved output via
+`PartialEq`, a failed step or cancellation discards the entire attempt.
+The base and intermediate cuts never get re-published during replay.
+The result reports replay reads separately from proposal reads.
+
+This mode requires a deterministic transition. Store every relevant input,
+including previous sampling decisions. Output comparison cannot detect
+hidden side effects or prove equality of unobserved state. Use ordinary
+`stage` for no replay. Both paths retain the proposed outputs. Only
+the sparse path borrows the inputs and callback until the decision.
+The checkpoint schedule applies to this proposal, with no automatic
+cross-request lookup or permanent snapshot index.
 
 ## Accepting only part of a candidate
 

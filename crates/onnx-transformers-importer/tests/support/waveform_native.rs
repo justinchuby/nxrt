@@ -1,7 +1,10 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_mapped_checkpoint};
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, WaveformMask, import_wav2vec2_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, WaveformMask, import_hubert_checkpoint, import_wav2vec2_checkpoint,
+    import_waveform_ctc_checkpoint,
+};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
@@ -11,6 +14,7 @@ const HEADS: usize = 2;
 const GROUPS: usize = 2;
 const STEM: [(usize, usize, usize); 2] = [(3, 3, 2), (3, 2, 2)];
 const FEATURES: usize = 3;
+const LABELS: usize = 6;
 // Deliberately differs from the stem normalization epsilon.
 const EPS: f32 = 0.003;
 const POSITION: &str = "encoder.pos_conv_embed.conv";
@@ -176,9 +180,13 @@ fn stem(w: &Weights, samples: &[f32], layer_norm: bool) -> Vec<Vec<f32>> {
             *value = gelu_exact(*value);
         }
     }
-    x.iter()
-        .map(|f| norm(w, "feature_projection.layer_norm", f, EPS))
-        .collect()
+    if w.contains_key("feature_projection.layer_norm.weight") {
+        x.iter()
+            .map(|f| norm(w, "feature_projection.layer_norm", f, EPS))
+            .collect()
+    } else {
+        x
+    }
 }
 
 fn encoder(
@@ -187,6 +195,7 @@ fn encoder(
     valid: usize,
     kernel: usize,
     legacy: bool,
+    pre: bool,
 ) -> Vec<Vec<f32>> {
     let mut x: Vec<_> = features
         .iter()
@@ -230,10 +239,20 @@ fn encoder(
         for (f, p) in frame.iter_mut().zip(pos) {
             *f += gelu_exact(p);
         }
-        *frame = norm(w, "encoder.layer_norm", frame, EPS);
+        if !pre {
+            *frame = norm(w, "encoder.layer_norm", frame, EPS);
+        }
     }
-    let project = |role: &str| -> Vec<Vec<f32>> {
+    let attn_input = if pre {
         x.iter()
+            .map(|f| norm(w, &format!("{LAYER}.layer_norm"), f, EPS))
+            .collect()
+    } else {
+        x.clone()
+    };
+    let project = |role: &str| -> Vec<Vec<f32>> {
+        attn_input
+            .iter()
             .map(|f| linear(w, &format!("{LAYER}.attention.{role}_proj"), f))
             .collect()
     };
@@ -266,7 +285,11 @@ fn encoder(
             }
             let attended = linear(w, &format!("{LAYER}.attention.out_proj"), &attended);
             let residual = super::add(frame, &attended);
-            let input = norm(w, &format!("{LAYER}.layer_norm"), &residual, EPS);
+            let input = if pre {
+                norm(w, &format!("{LAYER}.final_layer_norm"), &residual, EPS)
+            } else {
+                norm(w, &format!("{LAYER}.layer_norm"), &residual, EPS)
+            };
             let intermediate: Vec<_> = linear(
                 w,
                 &format!("{LAYER}.feed_forward.intermediate_dense"),
@@ -280,12 +303,21 @@ fn encoder(
                 &format!("{LAYER}.feed_forward.output_dense"),
                 &intermediate,
             );
-            norm(
-                w,
-                &format!("{LAYER}.final_layer_norm"),
-                &super::add(&input, &output),
-                EPS,
-            )
+            if pre {
+                norm(
+                    w,
+                    "encoder.layer_norm",
+                    &super::add(&residual, &output),
+                    EPS,
+                )
+            } else {
+                norm(
+                    w,
+                    &format!("{LAYER}.final_layer_norm"),
+                    &super::add(&input, &output),
+                    EPS,
+                )
+            }
         })
         .collect()
 }
@@ -385,8 +417,11 @@ fn wav2vec2_waveform_features_and_mask_match_scalar_oracle() {
                     } else {
                         f.len()
                     };
-                    expected_hidden
-                        .extend(encoder(&w, &f, valid, kernel, legacy).into_iter().flatten());
+                    expected_hidden.extend(
+                        encoder(&w, &f, valid, kernel, legacy, false)
+                            .into_iter()
+                            .flatten(),
+                    );
                     expected_features.extend(f.into_iter().flatten());
                 }
                 for (name, actual, expected) in [
@@ -406,6 +441,213 @@ fn wav2vec2_waveform_features_and_mask_match_scalar_oracle() {
 }
 
 #[test]
+fn waveform_ctc_logits_match_scalar_post_and_pre_norm_backbones() {
+    let samples = 17;
+    let wave: Vec<_> = (0..2 * samples)
+        .map(|i| (i as f32 * 0.41).sin() + 0.2 * (i as f32 * 0.13).cos())
+        .collect();
+    let valid_samples = [13, samples];
+    let keep: Vec<i64> = valid_samples
+        .iter()
+        .flat_map(|&n| (0..samples).map(move |i| i64::from(i < n)))
+        .collect();
+    for (family, class, pre) in [
+        ("wav2vec2", "Wav2Vec2ForCTC", false),
+        ("hubert", "HubertForCTC", true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let mut cfg = config(true, 4, true);
+        cfg["model_type"] = json!(family);
+        cfg["architectures"] = json!([class]);
+        cfg["do_stable_layer_norm"] = json!(pre);
+        cfg["vocab_size"] = json!(LABELS);
+        cfg["pad_token_id"] = json!(4);
+        let mut w = fixture(true, 4, true, false);
+        if family == "hubert" {
+            cfg["feat_proj_layer_norm"] = json!(false);
+            w.remove("feature_projection.layer_norm.weight").unwrap();
+            w.remove("feature_projection.layer_norm.bias").unwrap();
+        }
+        w.insert(
+            "lm_head.weight".into(),
+            SourceTensor {
+                shape: vec![LABELS, HIDDEN],
+                values: (0..LABELS * HIDDEN)
+                    .map(|i| ((i * 13 + 19) % 31) as f32 * 0.03 - 0.4)
+                    .collect(),
+            },
+        );
+        w.insert(
+            "lm_head.bias".into(),
+            SourceTensor {
+                shape: vec![LABELS],
+                values: (0..LABELS).map(|i| i as f32 * 0.083 - 0.2).collect(),
+            },
+        );
+        let source_key = |name: &str| {
+            if name.starts_with("lm_head.") {
+                name.to_owned()
+            } else {
+                format!("{family}.{name}")
+            }
+        };
+        write_mapped_checkpoint(root.path(), &w, &cfg, |name| Some(source_key(name)), &[]);
+        let imported = import_waveform_ctc_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            WaveformMask::RightPadded,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!((imported.vocab_size, imported.blank_token_id), (LABELS, 4));
+        assert_eq!(imported.graph.opset_import(""), Some(29));
+        assert!(
+            imported
+                .graph
+                .nodes()
+                .values()
+                .all(|n| n.is_default_domain())
+        );
+        let bytes = fs::read(root.path().join("model.safetensors")).unwrap();
+        let body = 8 + u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header: Value = serde_json::from_slice(&bytes[8..body]).unwrap();
+        for (role, data) in &w {
+            let key = source_key(role);
+            let bound = imported.weights.named_initializer(&key);
+            if role == "masked_spec_embed" {
+                assert!(bound.is_none());
+                continue;
+            }
+            let bound = bound.unwrap_or_else(|| panic!("missing {key}"));
+            let (_, offset, len) = imported
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .unwrap();
+            assert_eq!(
+                offset,
+                body + header[&key]["data_offsets"][0].as_u64().unwrap() as usize
+            );
+            assert_eq!(len, data.values.len() * 4);
+            assert_eq!(bound.weight().dims(), data.shape);
+        }
+        let expected: Vec<_> = wave
+            .chunks_exact(samples)
+            .zip(valid_samples)
+            .flat_map(|(row, valid)| {
+                let features = stem(&w, row, true);
+                let frames = imported.geometry.frames(valid).unwrap();
+                encoder(&w, &features, frames, 4, false, pre)
+                    .iter()
+                    .flat_map(|frame| linear(&w, "lm_head", frame))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let input = Tensor::from_f32(&[2, samples], &wave).unwrap();
+        let mask = Tensor::from_i64(&[2, samples], &keep).unwrap();
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(imported.graph.clone(), imported.weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            assert_eq!(session.outputs().len(), 1);
+            assert_eq!(session.outputs()[0].name, "logits");
+            let actual = session
+                .run(&[("input_values", &input), ("attention_mask", &mask)])
+                .unwrap();
+            assert_eq!(
+                actual[0].shape,
+                [2, imported.geometry.frames(samples).unwrap(), LABELS]
+            );
+            assert_eq!(actual[0].to_vec_f32().len(), expected.len());
+            for (i, (a, b)) in actual[0]
+                .to_vec_f32()
+                .into_iter()
+                .zip(&expected)
+                .enumerate()
+            {
+                assert!(
+                    (a - b).abs() < 5e-4,
+                    "{class} {opt} logits[{i}]: Native={a} scalar={b}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn hubert_base_exposes_only_original_hidden_frames() {
+    let root = tempfile::tempdir().unwrap();
+    let w = fixture(false, 3, false, true);
+    let mut cfg = config(false, 3, false);
+    cfg["model_type"] = json!("hubert");
+    cfg["architectures"] = json!(["HubertModel"]);
+    write(root.path(), &w, &cfg);
+    let imported = import_hubert_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        WaveformMask::Unmasked,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .build()
+        .unwrap();
+    assert_eq!(session.outputs().len(), 1);
+    assert_eq!(session.outputs()[0].name, "last_hidden_state");
+    let wave: Vec<_> = (0..17).map(|i| (i as f32 * 0.38).cos()).collect();
+    let features = stem(&w, &wave, false);
+    let expected: Vec<_> = encoder(&w, &features, features.len(), 3, true, false)
+        .into_iter()
+        .flatten()
+        .collect();
+    let tensor = Tensor::from_f32(&[1, wave.len()], &wave).unwrap();
+    let actual = session.run(&[("input_values", &tensor)]).unwrap();
+    assert_eq!(actual[0].shape, [1, features.len(), HIDDEN]);
+    for (a, b) in actual[0].to_vec_f32().iter().zip(expected) {
+        assert!((a - b).abs() < 5e-4, "Native={a} scalar={b}");
+    }
+}
+
+#[test]
+fn waveform_ctc_rejects_out_of_range_blank_or_missing_head() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config(false, 4, false);
+    cfg["architectures"] = json!(["Wav2Vec2ForCTC"]);
+    cfg["vocab_size"] = json!(LABELS);
+    cfg["pad_token_id"] = json!(LABELS);
+    let w = fixture(false, 4, false, false);
+    let error = || {
+        let Err(err) = import_waveform_ctc_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            WaveformMask::Unmasked,
+        ) else {
+            panic!("must reject invalid CTC profile")
+        };
+        format!("{err:#}")
+    };
+    let write = |cfg: &Value| {
+        write_mapped_checkpoint(
+            root.path(),
+            &w,
+            cfg,
+            |name| Some(format!("wav2vec2.{name}")),
+            &[],
+        )
+    };
+    write(&cfg);
+    assert!(error().contains("CTC blank"));
+    cfg["pad_token_id"] = json!(0);
+    write(&cfg);
+    assert!(error().contains("lm_head.weight"));
+}
+
+#[test]
 fn wav2vec2_rejects_non_base_configs_and_ambiguous_weight_norm() {
     let root = tempfile::tempdir().unwrap();
     let w = fixture(false, 4, false, false);
@@ -421,7 +663,7 @@ fn wav2vec2_rejects_non_base_configs_and_ambiguous_weight_norm() {
     };
     for (field, value) in [
         ("architectures", json!(["Wav2Vec2ForCTC"])),
-        ("do_stable_layer_norm", json!(true)),
+        ("conv_pos_batch_norm", json!(true)),
         ("adapter_attn_dim", json!(2)),
         ("conv_stride", json!([2, 0])),
         ("dtype", json!("float16")),

@@ -1,0 +1,519 @@
+use super::*;
+use nxrt_engine::native_decode::{
+    PagedHistory, PagedKvSession, PagedKvStore, PagedReplica, ReplicaLayout, ReplicaView,
+    ReplicaWrites,
+};
+use nxrt_ir::{Graph, Node, NodeId, static_shape};
+use nxrt_session::{
+    HostTensorAllocator, PluginExecutionProvider,
+    plugin_interop::{NativePluginSpec, PluginPlacement, is_plugin_fused_node},
+    state::{StateConflict, StateHandle, VersionPin},
+};
+
+fn setup() -> anyhow::Result<(PagedKvStore, PagedKvSession)> {
+    let cache = PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 16,
+            dtype: KvDType::F32,
+        },
+        12,
+    );
+    let store = PagedKvStore::new(cache)?;
+    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?;
+    let proof = KvRowRegion::probe(&graph, None)
+        .map_err(anyhow::Error::msg)?
+        .unwrap();
+    let program = StateProgram::select(proof, &[&CpuExecutionProvider::new()?])?
+        .program
+        .unwrap();
+    let session = store.bind(program);
+    Ok((store, session))
+}
+
+fn append(
+    session: &PagedKvSession,
+    head: &StateHandle<PagedHistory>,
+    x: f32,
+) -> anyhow::Result<VersionPin<PagedHistory>> {
+    let rows = [
+        ("q", &[0.; 4][..]),
+        ("q2", &[0.; 4]),
+        ("k", &[x, 1.]),
+        ("v", &[x, -x]),
+    ];
+    Ok(session
+        .stage(
+            head.reserve(&head.version()?)?,
+            KvRowInputs::unmasked(&rows),
+        )?
+        .publish()?
+        .state)
+}
+
+const LAYOUT: ReplicaLayout = ReplicaLayout {
+    blocks: 3,
+    batch: 2,
+    blocks_per_sequence: 2,
+    queries: 2,
+};
+fn indices(value: &Tensor) -> Vec<i32> {
+    value
+        .as_bytes()
+        .chunks_exact(4)
+        .map(|x| i32::from_ne_bytes(x.try_into().unwrap()))
+        .collect()
+}
+
+// Standard ops only. Read the last query from its physical slot and use
+// block-table order for the two logical histories consumed by Attention.
+fn gather() -> Graph {
+    use nxrt_ir::{Attribute, TensorData, ValueId, WeightRef};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [keys, values] = ["keys", "values"]
+        .map(|n| g.create_named_value(n, DataType::Float32, static_shape([3, 16, 1, 2])));
+    let blocks = g.create_named_value("blocks", DataType::Int32, static_shape([2, 2]));
+    let slots = g.create_named_value("slots", DataType::Int32, static_shape([2]));
+    let mask = g.create_named_value("mask", DataType::Float32, static_shape([2, 1, 1, 32]));
+    for id in [keys, values, blocks, slots, mask] {
+        g.add_input(id);
+    }
+    fn reshape(g: &mut Graph, x: ValueId, shape: &[usize]) -> ValueId {
+        let dims = g.create_value(DataType::Int64, static_shape([shape.len()]));
+        let bytes = shape
+            .iter()
+            .flat_map(|&d| (d as i64).to_le_bytes())
+            .collect();
+        g.set_initializer(
+            dims,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![shape.len()],
+                bytes,
+            ))),
+        );
+        let y = g.create_value(DataType::Float32, static_shape(shape.iter().copied()));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(x), Some(dims)],
+            vec![y],
+        ));
+        y
+    }
+    let [k, v] = [keys, values].map(|id| {
+        let gathered = g.create_value(DataType::Float32, static_shape([2, 2, 16, 1, 2]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Gather",
+            vec![Some(id), Some(blocks)],
+            vec![gathered],
+        ));
+        reshape(&mut g, gathered, &[2, 1, 32, 2])
+    });
+    let rows = reshape(&mut g, keys, &[48, 2]);
+    let last = g.create_value(DataType::Float32, static_shape([2, 2]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(rows), Some(slots)],
+        vec![last],
+    ));
+    let q = reshape(&mut g, last, &[2, 1, 1, 2]);
+    let y = g.create_named_value("context", DataType::Float32, static_shape([2, 1, 1, 2]));
+    let mut node = Node::new(
+        NodeId(0),
+        "Attention",
+        vec![Some(q), Some(k), Some(v), Some(mask)],
+        vec![y],
+    );
+    node.attributes
+        .insert("scale".into(), Attribute::Float(0.001));
+    g.insert_node(node);
+    g.add_output(y);
+    g
+}
+
+fn check_graph(
+    session: &mut InferenceSession,
+    view: &ReplicaView<'_>,
+    tails: [&[f32]; 2],
+) -> anyhow::Result<()> {
+    let mut mask = vec![f32::NEG_INFINITY; 64];
+    let mut expected = Vec::new();
+    for (i, (&past, tail)) in indices(view.past_seqlens).iter().zip(tails).enumerate() {
+        let n = past as usize + 1;
+        assert_eq!(n, 16 + tail.len());
+        mask[32 * i..32 * i + n].fill(0.);
+        let q = *tail.last().unwrap() as f64;
+        let mut sum = 0.;
+        let mut denom = 0.;
+        for x in (1..=16)
+            .map(f64::from)
+            .chain(tail.iter().map(|&v| v as f64))
+        {
+            let w = (q * x * 0.001).exp();
+            sum += x * w;
+            denom += w;
+        }
+        let mean = (sum / denom) as f32;
+        expected.extend([mean, -mean]);
+    }
+    let mask = Tensor::from_f32(&[2, 1, 1, 32], &mask)?;
+    let outputs = session.run(&[
+        ("keys", &view.layers[0][0]),
+        ("values", &view.layers[0][1]),
+        ("blocks", view.block_table),
+        ("slots", view.slot_mapping),
+        ("mask", &mask),
+    ])?;
+    let actual = outputs[0].to_vec_f32();
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(&expected) {
+        assert!((a - b).abs() < 3e-5, "{actual:?} vs {expected:?}");
+    }
+    Ok(())
+}
+
+fn exercise(
+    store: &PagedKvStore,
+    cpu: &PagedKvSession,
+    replica: &mut PagedReplica,
+    session: &mut InferenceSession,
+) -> anyhow::Result<()> {
+    let head = store.start()?;
+    for i in 1..=16 {
+        append(cpu, &head, i as f32)?;
+    }
+    let fork = head.pin()?.fork();
+    let a = append(cpu, &head, 17.)?;
+    let b = append(cpu, &fork, 100.)?;
+    assert_eq!(a.get().rows(), 17);
+    let a = a.get().replica_input(NonZeroUsize::MIN);
+    let b = b.get().replica_input(NonZeroUsize::MIN);
+    let first = replica.bind(&[a, b])?;
+    assert_eq!(indices(first.block_table), [0, 1, 0, 2]);
+    assert_eq!(indices(first.slot_mapping), [16, 32]);
+    assert_eq!(indices(first.past_seqlens), [16, 16]);
+    assert_eq!(indices(first.cumulative_sequence_length), [0, 1, 2]);
+    assert_eq!(first.writes.pages, 3);
+    assert_eq!(first.writes.kv_bytes, 18 * 4 * 4);
+    assert_eq!(first.writes.cleared_bytes, 30 * 4 * 4);
+    let addr = first.layers[0][1].as_bytes().as_ptr();
+    let table_addr = first.block_table.as_bytes().as_ptr();
+    check_graph(session, &first, [&[17.], &[100.]])?;
+    let same = replica.bind(&[a, b])?;
+    assert_eq!(same.writes, ReplicaWrites::default());
+    check_graph(session, &same, [&[17.], &[100.]])?;
+    let reversed = replica.bind(&[b, a])?;
+    assert_eq!(
+        reversed.writes,
+        ReplicaWrites {
+            index_bytes: 16,
+            ..Default::default()
+        }
+    );
+    assert_eq!(indices(reversed.slot_mapping), [32, 16]);
+    assert_eq!(addr, reversed.layers[0][1].as_bytes().as_ptr());
+    assert_eq!(table_addr, reversed.block_table.as_bytes().as_ptr());
+    check_graph(session, &reversed, [&[100.], &[17.]])?;
+    let next = append(cpu, &head, 18.)?;
+    let new = replica.bind(&[next.get().replica_input(NonZeroUsize::MIN), b])?;
+    assert_eq!(new.writes.pages, 1);
+    assert_eq!(new.writes.kv_bytes, 2 * 4 * 4);
+    assert_eq!(indices(new.past_seqlens), [17, 16]);
+    assert_eq!(indices(new.slot_mapping), [17, 32]);
+    check_graph(session, &new, [&[17., 18.], &[100.]])?;
+    let restored = replica.bind(&[a, b])?;
+    assert_eq!(restored.writes.pages, 1);
+    check_graph(session, &restored, [&[17.], &[100.]])?;
+    Ok(())
+}
+
+#[test]
+fn token_major_gather_and_reordered_index_reuse() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let mut session = InferenceSession::builder()
+        .device(nxrt_session::DevicePreference::Cpu)
+        .model_graph(gather(), Arc::new(nxrt_loader::WeightStore::new()))
+        .build()?;
+    let mut replica = store.host_replica(LAYOUT, &session.host_tensor_allocator()?)?;
+    assert_eq!(replica.payload_bytes(), 812);
+    exercise(&store, &cpu, &mut replica, &mut session)?;
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a trusted Host-accessible plugin with FP32 and INT32 shared storage"]
+fn shared_page_gather() -> anyhow::Result<()> {
+    let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH").expect("set NXRT_TEST_PLUGIN_PATH");
+    let spec = NativePluginSpec::host(
+        path.into(),
+        Some("ml_drift:metal".into()),
+        "ml_drift",
+        "metal",
+        Default::default(),
+        PluginPlacement::Exclusive,
+    )?;
+    let ep = Arc::new(PluginExecutionProvider::new(
+        spec,
+        Arc::new(CpuExecutionProvider::new()?),
+    )?);
+    let shared = ep
+        .shared_tensor_allocator()?
+        .expect("requires shared storage");
+    let mut session = InferenceSession::builder()
+        .execution_provider(ep)
+        .model_graph(gather(), Arc::new(nxrt_loader::WeightStore::new()))
+        .build()?;
+    assert!(
+        session.graph().num_nodes() > 0
+            && session.graph().nodes().values().all(is_plugin_fused_node)
+    );
+    let host = session.host_tensor_allocator()?;
+    let (store, cpu) = setup()?;
+    eprintln!("paged replica control, ordinary Host storage");
+    let mut control = store.host_replica(LAYOUT, &host)?;
+    exercise(&store, &cpu, &mut control, &mut session)?;
+    drop(control);
+    let tight = nxrt_engine::ProcessorAllocationScope::standalone(811);
+    assert!(
+        store
+            .shared_replica(LAYOUT, &host, &shared, &tight)
+            .is_err()
+    );
+    // A late refusal after both KV slabs must release all preceding credits.
+    let small = ReplicaLayout {
+        blocks: 2,
+        ..LAYOUT
+    };
+    drop(store.shared_replica(small, &host, &shared, &tight)?);
+    eprintln!("paged replica candidate, plugin shared storage");
+    let budget = nxrt_engine::ProcessorAllocationScope::standalone(812);
+    let mut replica = store.shared_replica(LAYOUT, &host, &shared, &budget)?;
+    assert!(
+        store
+            .shared_replica(LAYOUT, &host, &shared, &budget)
+            .is_err()
+    );
+    exercise(&store, &cpu, &mut replica, &mut session)?;
+    drop(replica);
+    let _retry = store.shared_replica(LAYOUT, &host, &shared, &budget)?;
+    Ok(())
+}
+
+#[test]
+fn recycled_ids_and_shorter_forks_cannot_expose_previous_data() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let layout = ReplicaLayout {
+        blocks: 2,
+        batch: 1,
+        blocks_per_sequence: 2,
+        queries: 1,
+    };
+    let host = HostTensorAllocator::standalone();
+    let mut replica = store.host_replica(layout, &host)?;
+    // The last freed page is immediately reused for the same logical extent.
+    for x in [11., 12., 13.] {
+        let head = store.start()?;
+        let first = append(&cpu, &head, x)?;
+        let view = replica.bind(&[first.get().replica_input(NonZeroUsize::MIN)])?;
+        assert_eq!(view.writes.pages, 1);
+        assert_eq!(view.layers[0][1].to_vec_f32()[..2], [x, -x]);
+    }
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    let head = store.start()?;
+    for i in 1..=19 {
+        append(&cpu, &head, i as f32)?;
+    }
+    let full = head.pin()?;
+    let cut = full.get().fork_at(7)?.pin()?;
+    let full_input = full.get().replica_input(NonZeroUsize::MIN);
+    let short_input = cut.get().replica_input(NonZeroUsize::MIN);
+    assert_eq!(replica.bind(&[full_input])?.writes.pages, 2);
+    let short = replica.bind(&[short_input])?;
+    assert_eq!(short.writes.kv_bytes, 7 * 16);
+    assert_eq!(short.writes.cleared_bytes, (32 - 7) * 16);
+    // Physical slots are intentionally independent of logical page order.
+    let start = indices(short.block_table)[0] as usize * 32;
+    for tensor in &short.layers[0] {
+        let data = tensor.to_vec_f32();
+        assert!(
+            data[..start]
+                .iter()
+                .chain(&data[start + 14..])
+                .all(|&x| x == 0.)
+        );
+    }
+    let restored = replica.bind(&[full_input])?;
+    assert_eq!(restored.writes.pages, 2);
+    let data = restored.layers[0][1].to_vec_f32();
+    let expected = full.get().export()?;
+    for (block, reference) in indices(restored.block_table)
+        .iter()
+        .zip(expected.layers[0].value.chunks(32))
+    {
+        let offset = *block as usize * 32;
+        assert_eq!(&data[offset..offset + reference.len()], reference);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_authority_or_capacity_is_rejected_before_refilling() -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let host = HostTensorAllocator::standalone();
+    let layout = ReplicaLayout {
+        blocks: 2,
+        ..LAYOUT
+    };
+    assert!(
+        store
+            .host_replica(
+                ReplicaLayout {
+                    blocks: usize::MAX,
+                    ..layout
+                },
+                &host
+            )
+            .is_err()
+    );
+    let mut replica = store.host_replica(layout, &host)?;
+    let a = store.start()?;
+    for i in 1..=16 {
+        append(&cpu, &a, i as f32)?;
+    }
+    let b = a.pin()?.fork();
+    let x = append(&cpu, &a, 17.)?;
+    let y = append(&cpu, &b, 18.)?;
+    let first = x.get().replica_input(NonZeroUsize::MIN);
+    let second = y.get().replica_input(NonZeroUsize::MIN);
+    replica.bind(&[first, first])?;
+    assert!(replica.bind(&[first]).is_err());
+    let error = replica.bind(&[first, second]).err().unwrap();
+    assert!(format!("{error:#}").contains("3 distinct pages"));
+    assert!(
+        replica
+            .bind(&[first, x.get().replica_input(2.try_into()?)])
+            .is_err()
+    );
+    let (other, other_cpu) = setup()?;
+    let alien = append(&other_cpu, &other.start()?, 99.)?;
+    let error = replica
+        .bind(&[first, alien.get().replica_input(NonZeroUsize::MIN)])
+        .err()
+        .unwrap();
+    assert_eq!(
+        error.downcast_ref::<StateConflict>(),
+        Some(&StateConflict::Foreign)
+    );
+    assert_eq!(
+        replica.bind(&[first, first])?.writes,
+        ReplicaWrites::default()
+    );
+    Ok(())
+}
+
+#[test]
+fn hybrid_replica_projects_each_layer_and_ragged_suffix() -> anyhow::Result<()> {
+    use nxrt_kv::LayerTensorConfig;
+    let store = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+        16,
+        KvDType::F32,
+        vec![
+            LayerTensorConfig::new(1, 2),
+            LayerTensorConfig::with_widths(1, 2, 3),
+        ],
+        6,
+    ))?;
+    let stack = super::layers::stack_with_capacity(&store, StateEncoding::Portable, 64)?;
+    let head = stack.start(0u32)?;
+    let values: Vec<_> = (1..=19).map(|x| x as f32).collect();
+    let pin = stack
+        .stage(
+            head.reserve(&head.version()?)?,
+            &values,
+            |step, carry, &x| {
+                super::layers::read(step, 0, &[x, -x])?;
+                super::layers::read(step, 1, &[x, x + 1., x + 2.])?;
+                Ok((carry + 1, ()))
+            },
+        )?
+        .publish_prefix(19.try_into()?)?;
+    let mut replica = store.host_replica(
+        ReplicaLayout {
+            queries: 5,
+            ..LAYOUT
+        },
+        &HostTensorAllocator::standalone(),
+    )?;
+    let view = replica.bind(&[
+        pin.get().replica_input(4.try_into()?),
+        pin.get().replica_input(NonZeroUsize::MIN),
+    ])?;
+    assert_eq!(view.writes.pages, 2);
+    assert_eq!(view.writes.kv_bytes, 19 * (4 + 5) * 4);
+    assert_eq!(indices(view.slot_mapping), [15, 16, 17, 18, 18]);
+    assert_eq!(indices(view.cumulative_sequence_length), [0, 4, 5]);
+    assert_eq!(indices(view.past_seqlens), [15, 18]);
+    assert_eq!(indices(view.block_table), [0, 1, 0, 1]);
+    let expected = pin.get().export()?;
+    for (layer, reference) in view.layers.iter().zip(&expected.layers) {
+        for (tensor, rows) in layer.iter().zip([&reference.key, &reference.value]) {
+            assert_eq!(&tensor.to_vec_f32()[..rows.len()], rows);
+        }
+    }
+    assert_eq!(*pin.get().carry(), 19);
+    Ok(())
+}
+
+#[test]
+fn completed_replica_outlives_the_source_without_holding_its_grant() -> anyhow::Result<()> {
+    use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    let layers = vec![LayerTensorConfig::new(1, 2)];
+    let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
+    let bytes = PageTable::planned_pool_bytes(16, 1, &layers, Some(&quant));
+    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let store = PagedKvStore::new(PagedKvCache::new_leased(
+        16,
+        KvDType::F32,
+        layers,
+        1,
+        &governor,
+        Tier::Host,
+        HolderId::new(1),
+    )?)?;
+    let program = store.bind(super::versions::program(StateEncoding::Portable)?);
+    let head = store.start()?;
+    let saved = append(&program, &head, 73.)?;
+    let layout = ReplicaLayout {
+        blocks: 1,
+        batch: 1,
+        blocks_per_sequence: 1,
+        queries: 1,
+    };
+    let mut replica = store.host_replica(layout, &HostTensorAllocator::standalone())?;
+    drop((program, head, store));
+    let view = replica.bind(&[saved.get().replica_input(NonZeroUsize::MIN)])?;
+    assert_eq!(governor.used(Tier::Host), bytes);
+    drop(saved);
+    assert_eq!(governor.used(Tier::Host), 0);
+    assert_eq!(view.layers[0][1].to_vec_f32()[..2], [73., -73.]);
+    let (other, cpu) = setup()?;
+    let pin = append(&cpu, &other.start()?, 1.)?;
+    assert_eq!(
+        replica
+            .bind(&[pin.get().replica_input(NonZeroUsize::MIN)])
+            .err()
+            .unwrap()
+            .downcast_ref::<StateConflict>(),
+        Some(&StateConflict::Foreign)
+    );
+    Ok(())
+}

@@ -20395,7 +20395,8 @@ fn strict_arg_reduction_dynamic_rows_and_wide_ties() -> anyhow::Result<()> {
             }
             graph.insert_node(node);
             let mut session = build(graph)?;
-            for rows in [3, 1, 4] {
+            // Cross the shared-memory scan limit in both directions.
+            for rows in [3, 1, 2049, 4] {
                 let values = if dtype == DataType::Int64 {
                     Tensor::from_i64(
                         &[rows, 5],
@@ -23102,6 +23103,170 @@ fn strict_tensor_scatter() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_rotary_position_lowering() -> anyhow::Result<()> {
     check_rotary(strict_test_builder()?)
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native Metal backend libraries"]
+fn mixed_shared_boundary_runs() -> anyhow::Result<()> {
+    for (width, funded) in [(4096, false), (128, true), (4096, true)] {
+        check_shared_boundary(width, funded)?;
+    }
+    Ok(())
+}
+
+fn check_shared_boundary(width: usize, funded: bool) -> anyhow::Result<()> {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
+    let plugin = PathBuf::from(
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
+    );
+    let manager = ProcessMemoryManager::new()?;
+    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        DeviceKey::HOST,
+        0,
+        64 << 20,
+        0,
+    )));
+    let memory = CpuBufferMemory::governed(&manager, books)?;
+    let mut resources = CpuMemoryResources::default();
+    if funded {
+        resources = resources.with_buffer_memory(memory.clone())?;
+    }
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(resources)?);
+    let provider = Arc::new(PluginExecutionProvider::new(
+        NativePluginSpec::host(
+            plugin,
+            Some("ml_drift:metal".into()),
+            "ml_drift",
+            "metal",
+            Default::default(),
+            PluginPlacement::AllowCpuFallback,
+        )?,
+        cpu,
+    )?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let shape = [1, width];
+    let x = graph.create_named_value("x", DataType::Uint8, static_shape(shape));
+    let f = graph.create_named_value("f", DataType::Float32, static_shape(shape));
+    let sq = graph.create_named_value("square", DataType::Float32, static_shape(shape));
+    let out = graph.create_named_value("neg", DataType::Float32, static_shape(shape));
+    let y = graph.create_named_value("y", DataType::Int32, static_shape(shape));
+    graph.add_input(x);
+    graph.add_output(y);
+    for (src, dst, dtype) in [(x, f, DataType::Float32), (out, y, DataType::Int32)] {
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
+        graph.insert_node(cast);
+    }
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(f), Some(f)],
+        vec![sq],
+    ));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sq)], vec![out]));
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .execution_provider(provider)
+        .build()?;
+    let report = session
+        .heterogeneous_placement_report()
+        .context("expected CPU / Drift / CPU")?;
+    assert!(
+        report.contains("3 partition(s)") && report.contains("borrowing shared Host boundaries"),
+        "{report}"
+    );
+    assert!(
+        report.contains("2 node(s) on ml_drift") && report.contains("2 node(s) on cpu_ep"),
+        "{report}"
+    );
+    let reservations = || -> anyhow::Result<Vec<_>> {
+        let mut ids = manager
+            .snapshot()?
+            .external_capacities
+            .into_iter()
+            .filter(|c| c.bytes == (width * 4) as u64 && c.tier == Tier::Host)
+            .map(|c| c.id)
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        Ok(ids)
+    };
+    let mut prepared = Vec::new();
+    for start in [0_u8, 32, 64] {
+        if start == 32 {
+            session.warmup(&[])?;
+            prepared = reservations()?;
+            assert_eq!(prepared.len(), if funded { 2 } else { 0 });
+            session.warmup(&[])?;
+            let short = Tensor::from_raw(DataType::Uint8, vec![1, 1], &[42])?;
+            assert!(session.run(&[("x", &short)]).is_err());
+        }
+        let values = (start..start + 128)
+            .cycle()
+            .take(shape[1])
+            .collect::<Vec<_>>();
+        let x = Tensor::from_raw(DataType::Uint8, shape.to_vec(), &values)?;
+        let y = session.run_host_inputs(&[("x", x.borrow_host()?)])?;
+        let expected = values
+            .into_iter()
+            .flat_map(|v| (-i32::from(v).pow(2)).to_le_bytes())
+            .collect::<Vec<_>>();
+        assert_eq!(y[0].as_bytes(), expected);
+        assert_eq!(reservations()?, prepared);
+    }
+    drop(session);
+    memory.trim_idle(u64::MAX)?;
+    assert_eq!(manager.process_used(Tier::Host), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native Metal backend libraries"]
+fn mixed_shared_boundaries() -> anyhow::Result<()> {
+    // Metal reads its timing switch once per process. Isolate the trace and
+    // check the backend's real port bindings independently of placement.
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "mixed_shared_boundary_runs",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("NXRT_DRIFT_METAL_TIMING", "1")
+        .output()?;
+    let trace = String::from_utf8_lossy(&result.stderr);
+    anyhow::ensure!(result.status.success(), "mixed Metal runs failed: {trace}");
+    let calls = trace
+        .lines()
+        .filter(|line| line.starts_with("drift-metal inputs="))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 9, "{trace}");
+    for (index, call) in calls.iter().enumerate() {
+        let has = |field| call.split_ascii_whitespace().any(|value| value == field);
+        if index < 3 {
+            // An ordinary Host allocation is accessible to both providers
+            // but lacks an admitted shared Metal owner.
+            assert!(
+                has("shared_inputs=0") && has("shared_outputs=0") && has("host_input_bytes=16384"),
+                "{call}"
+            );
+        } else {
+            assert!(
+                has("shared_inputs=1") && has("host_input_bytes=0") && has("in_copies=0/0"),
+                "{call}"
+            );
+            if index >= 6 {
+                // A small output can use a Host copy. The larger flat port
+                // must bind the actual shared output buffer as well.
+                assert!(has("shared_outputs=1") && has("out_copies=0/0"), "{call}");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]

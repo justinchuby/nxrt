@@ -1354,6 +1354,16 @@ pub trait HostRegionCompiler: Send + Sync {
         false
     }
 
+    /// Offer storage for private fixed-width boundaries with this exact peer.
+    /// Called only for plans admitting shared Host buffers. The session owns
+    /// admission and retains one Host capacity grant per live allocation.
+    fn shared_host_allocator(
+        &self,
+        _peer: &Arc<dyn ExecutionProvider>,
+    ) -> Result<Option<Arc<dyn SharedHostAllocator>>> {
+        Ok(None)
+    }
+
     /// Apply the provider's configured selection preference after discovery.
     /// This does not change which offers are executable.
     fn prefers_automatic_host_offer(&self, _graph: &Graph, _claim: &SourceRegionClaim) -> bool {
@@ -1788,6 +1798,23 @@ pub struct RawDeviceAllocationSiteStats {
 pub unsafe trait ExternalDeviceAllocation {
     fn address(&self) -> NonNull<c_void>;
     fn byte_len(&self) -> usize;
+}
+
+/// An optional source of dense shared backing for synchronous Host regions.
+///
+/// # Safety
+/// Every successful allocation must be independent and directly readable
+/// and writable by the CPU and both participating providers. Its address
+/// and extent must stay valid through drop. Release must be synchronous.
+/// The allocation must not issue a second charge against the Host domain.
+pub unsafe trait SharedHostAllocator: Send + Sync {
+    fn supports_dtype(&self, dtype: DataType) -> bool;
+
+    fn allocate(
+        &self,
+        dtype: DataType,
+        shape: &[usize],
+    ) -> Result<Box<dyn ExternalDeviceAllocation + Send + Sync>>;
 }
 
 /// Immutable, provider-owned device allocation prepared from graph-constant
@@ -2380,6 +2407,13 @@ pub trait ExecutionProvider: Send + Sync {
 
     /// Allocate device memory.
     fn allocate(&self, size: usize, alignment: usize) -> Result<DeviceBuffer>;
+
+    /// Allocation granule for prepared, managed Host inputs. Offer only on
+    /// contexts that can export complete granules through stable_input_backing.
+    /// The caller still needs the proof for the exact allocation.
+    fn host_input_granularity(&self) -> Option<usize> {
+        None
+    }
 
     /// Certify physical backing stability for a persistent input export.
     /// Providers opt in per actual allocation, never merely by device type.

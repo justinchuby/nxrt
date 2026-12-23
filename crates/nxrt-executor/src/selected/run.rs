@@ -1,6 +1,13 @@
 use super::*;
 use smallvec::SmallVec;
 
+/// A control-flow body shares its parent's submission. An independent
+/// region owns completion even if invoked from another executor's kernel.
+pub(super) enum RunBoundary {
+    ControlFlow,
+    Region(Option<DeviceValidationSubmission>),
+}
+
 struct Stage2RunState {
     plan: Option<DecodeViewPlan>,
     candidate: Option<DecodeViewPlan>,
@@ -79,6 +86,29 @@ impl Executor {
         Ok(submission)
     }
 
+    /// Complete one eager region before publishing outputs. Keep lexical
+    /// child execution on the parent workspace and validation boundary.
+    pub(super) fn execute_eager_region<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        external: &ExternalBindings<'_>,
+        submission: Option<DeviceValidationSubmission>,
+    ) -> Result<ScopedOutputs> {
+        let result = self.run_scoped_mode(
+            inputs,
+            &HashMap::new(),
+            external,
+            RunMode::Eager,
+            RunBoundary::Region(submission),
+            None,
+        );
+        self.release_workspaces()?;
+        let ScopedRunResult::Executed(outputs) = result? else {
+            unreachable!("eager runs always execute")
+        };
+        Ok(outputs)
+    }
+
     /// Execute the graph with `inputs` bound by name, plus an `outer_scope` of
     /// enclosing named values a nested control-flow subgraph body may capture.
     /// The top-level session `run` passes an empty scope; a control-flow body's
@@ -90,7 +120,14 @@ impl Executor {
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
     ) -> Result<ScopedOutputs> {
-        match self.run_scoped_mode(inputs, outer_scope, external, RunMode::Eager, None, None)? {
+        match self.run_scoped_mode(
+            inputs,
+            outer_scope,
+            external,
+            RunMode::Eager,
+            RunBoundary::ControlFlow,
+            None,
+        )? {
             ScopedRunResult::Executed(outputs) => Ok(outputs),
             ScopedRunResult::NotCapturable(_) => unreachable!("eager runs are always executed"),
         }
@@ -102,7 +139,7 @@ impl Executor {
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
         mode: RunMode,
-        validation_submission: Option<DeviceValidationSubmission>,
+        boundary: RunBoundary,
         artifact_requirement: Option<CapturedProviderArtifactRequirement>,
     ) -> Result<ScopedRunResult> {
         let mut scope = RunInputScope {
@@ -115,7 +152,7 @@ impl Executor {
             outer_scope,
             external,
             mode,
-            validation_submission,
+            boundary,
             artifact_requirement,
         );
         scope.returned = true;
@@ -128,7 +165,7 @@ impl Executor {
         outer_scope: &HashMap<String, Tensor>,
         external: &ExternalBindings<'_>,
         mode: RunMode,
-        validation_submission: Option<DeviceValidationSubmission>,
+        boundary: RunBoundary,
         artifact_requirement: Option<CapturedProviderArtifactRequirement>,
     ) -> Result<ScopedRunResult> {
         self.ensure_arena_execution_access()?;
@@ -180,12 +217,11 @@ impl Executor {
         // Reject missing/invalid inputs before issuing a default validation
         // receipt: no kernel work exists to validate on this early failure.
         // Binding callers retain their already-issued submission unchanged.
-        let mut validation_submission = if nested {
-            None
-        } else {
-            match validation_submission {
-                Some(submission) => Some(submission),
-                None => Some(self.begin_device_validation_submission()?),
+        let mut validation_submission = match boundary {
+            RunBoundary::ControlFlow if nested => None,
+            RunBoundary::Region(Some(submission)) => Some(submission),
+            RunBoundary::ControlFlow | RunBoundary::Region(None) => {
+                Some(self.begin_device_validation_submission()?)
             }
         };
         // Resolve shapes, restore the memoized view plan, then size and populate
@@ -311,11 +347,14 @@ impl Executor {
         );
         let capture_unsettled =
             matches!(&outcome, Err(RuntimeError::DeviceGraphCleanupFailed { .. }));
-        let validation = if nested || capture_unsettled {
+        let validation = if validation_submission.is_none() || capture_unsettled {
             drop(artifact_use);
             Ok(())
         } else {
-            let defer_until_binding_read = !self.graph.outputs().is_empty()
+            // A scoped output may go straight to the next region. Its
+            // temporary binding can disappear without any caller read.
+            let defer_until_binding_read = external.lifetime == RunBindingLifetime::Persistent
+                && !self.graph.outputs().is_empty()
                 && mode != RunMode::Capture
                 && outcome.is_ok()
                 && self

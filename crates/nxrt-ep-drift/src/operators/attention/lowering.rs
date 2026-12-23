@@ -583,8 +583,16 @@ fn flat_cache_read(
 // use the same row addressing and see the full logical sequence length.
 pub(super) enum CacheLayout<P> {
     Dense,
+    Indexed {
+        table: P,
+        pages: super::indexed::Pages,
+        batches: i32,
+    },
     Flat([i32; 4], super::FlatCache),
-    Append { prefix: P, tokens: i32 },
+    Append {
+        prefix: P,
+        tokens: i32,
+    },
 }
 
 impl<P> From<Option<([i32; 4], super::FlatCache)>> for CacheLayout<P> {
@@ -607,6 +615,19 @@ impl<P> CacheLayout<P> {
     ) -> ([i32; 4], Option<String>) {
         let (source, length, storage) = match self {
             Self::Dense => return (shape, None),
+            Self::Indexed {
+                table,
+                pages,
+                batches,
+            } => {
+                inputs.push((c"blocks", table));
+                let size = pages.size;
+                let cols = pages.columns;
+                let index = format!("({head} * {cols} + {position} / {size})");
+                let page = format!("args.blocks.Read(0, 0, {index} / 4, 0)[{index} % 4]");
+                let read = format!("args.{tensor}.Read({position} % {size}, {page}, {slice}, 0)");
+                return ([1, batches, cols * size, shape[3]], Some(read));
+            }
             Self::Flat(full, kind) => {
                 shape = full;
                 (tensor, full[2], kind)
@@ -870,6 +891,82 @@ pub(crate) fn softmax<B: AttentionBuilder>(
     exporter: bool,
 ) -> Result<B::Port> {
     softmax_with_bound(builder, scores, sink, exporter, false, None)
+}
+
+/// Use one SIMD group per row to scan and normalize long attention rows.
+/// Broadcast exponentials in key order to keep the scalar FP32 sum.
+pub(crate) fn simd_row_softmax(
+    builder: &mut crate::drift::builder::Builder,
+    scores: crate::drift::builder::Value,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let shape @ [_, heads, queries, _] = scores.shape();
+    let source = r#"
+MAIN_FUNCTION($0) {
+  int x = ucl::GetGroupId<1>();
+  int y = ucl::GetGroupId<2>();
+  int lane = ucl::GetLocalId<0>();
+  int blocks = args.scores.Slices();
+  int keys = args.scores.Channels();
+  float peak = -INFINITY;
+  int last_nan = -1;
+  for (int i = lane; i < blocks; i += 32) {
+    float4 s = args.scores.Read(x, y, i, 0);
+    for (int j = 0; j < 4; ++j) {
+      if (i * 4 + j >= keys) break;
+      uint bits = as_type<uint>(s[j]);
+      if ((bits & 0x7fffffffu) > 0x7f800000u) last_nan = i * 4 + j;
+      else peak = max(peak, s[j]);
+    }
+  }
+  peak = simd_max(peak);
+  last_nan = simd_max(last_nan);
+  if (last_nan >= 0 || as_type<uint>(peak) == 0xff800000u) {
+    float fill = last_nan < 0 ? 0.0f : args.scores.Read(x, y, last_nan >> 2, 0)[last_nan & 3];
+    for (int i = lane; i < blocks; i += 32)
+      args.output.Write(float4(fill), x, y, i, 0);
+    return;
+  }
+  bool infinite = as_type<uint>(peak) == 0x7f800000u;
+  float total = 0.0f;
+  for (int base = 0; base < blocks; base += 32) {
+    int n = min(32, blocks - base);
+    float4 p = float4(0.0f);
+    if (lane < n) {
+      float4 s = args.scores.Read(x, y, base + lane, 0);
+      p = infinite ? select(float4(0.0f), float4(1.0f), s == peak) : exp(s - peak);
+      if (base + lane == blocks - 1)
+        for (int j = keys - (blocks - 1) * 4; j < 4; ++j) p[j] = 0.0f;
+    }
+    for (int j = 0; j < n; ++j) {
+      float4 w = simd_shuffle(p, ushort(j));
+      total += w.x;
+      total += w.y;
+      total += w.z;
+      total += w.w;
+    }
+  }
+  for (int i = lane; i < blocks; i += 32) {
+    float4 s = args.scores.Read(x, y, i, 0);
+    float4 p = infinite ? select(float4(0.0f), float4(1.0f), s == peak) : exp(s - peak);
+    if (i == blocks - 1)
+      for (int j = keys - (blocks - 1) * 4; j < 4; ++j) p[j] = 0.0f;
+    args.output.Write(p / total, x, y, i, 0);
+  }
+}
+"#;
+    // SAFETY: one complete SIMD group per head and query. Every lane
+    // addresses a distinct in-bounds vector, including the padded tail.
+    let output = unsafe {
+        builder.shader(
+            source,
+            &[(c"scores", &scores)],
+            &[(c"output", Tensor::new(shape, Scalar::F32)?)],
+            Some([32, queries as u32, heads as u32]),
+            Some([32, 1, 1]),
+        )?
+    };
+    Ok(output[0].clone())
 }
 
 pub(crate) fn softmax_with_bound<B: AttentionBuilder>(
@@ -2900,6 +2997,15 @@ pub(crate) fn compile(
     d: [i32; 16],
     mask_shape: Option<[i32; 4]>,
 ) -> Result<crate::drift::HostExecutable> {
+    compile_with_pages(api, d, mask_shape, None)
+}
+
+pub(super) fn compile_with_pages(
+    api: &Api,
+    d: [i32; 16],
+    mask_shape: Option<[i32; 4]>,
+    pages: Option<super::indexed::Pages>,
+) -> Result<crate::drift::HostExecutable> {
     let [
         batch,
         qh,
@@ -2928,7 +3034,8 @@ pub(crate) fn compile(
     // `matmul2d`) for standalone unmasked Attention nodes without O(S^2) score
     // matrix DRAM materialization.
     let total_keys = keys + past;
-    if api.supports_subgroup()
+    if pages.is_none()
+        && api.supports_subgroup()
         && !contrib
         && !external
         && !packed
@@ -3022,7 +3129,13 @@ pub(crate) fn compile(
             builder.float_input([1, batch * heads, seq, channels])
         }
     };
-    let (q, mut k, mut v) = if packed {
+    let (q, mut k, mut v) = if let Some(pages) = pages {
+        (
+            bind(&mut builder, qh, queries, depth)?,
+            builder.float_input([1, pages.count, pages.size, depth])?,
+            builder.float_input([1, pages.count, pages.size, value_depth])?,
+        )
+    } else if packed {
         let input =
             builder.float_input([batch, queries, 1, qh * depth + kh * (depth + value_depth)])?;
         let mut select = |offset, heads, channels| {
@@ -3078,7 +3191,22 @@ pub(crate) fn compile(
         k = builder.concat(&[past_k, k], [1, batch * kh, keys + past, depth], 2)?;
         v = builder.concat(&[past_v, v], [1, batch * kh, keys + past, value_depth], 2)?;
     }
-    let logits = scores(
+    let table = pages
+        .map(|p| {
+            builder
+                .word_input([1, 1, 1, batch * p.columns])
+                .map(|t| (p, t))
+        })
+        .transpose()?;
+    let layout = || match table {
+        Some((pages, table)) => CacheLayout::Indexed {
+            table,
+            pages,
+            batches: batch,
+        },
+        None => CacheLayout::Dense,
+    };
+    let logits = scores_with_cache(
         &mut builder,
         q,
         k,
@@ -3098,9 +3226,11 @@ pub(crate) fn compile(
             exporter_bias: false,
             empty_external_bias: false,
         },
+        layout(),
+        None,
     )?;
     let probability = softmax(&mut builder, logits, None, false)?;
-    let mut output = values(&mut builder, probability, v, false, None)?;
+    let mut output = values_with_bound(&mut builder, probability, v, false, None, false, layout())?;
     if sequence_first && queries > 1 && qh > 1 {
         output = builder.reshape(output, [batch, qh, queries, value_depth])?;
         output = builder.transpose(output, [0, 2, 1, 3], [batch, queries, qh, value_depth])?;

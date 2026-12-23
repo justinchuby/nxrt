@@ -37,7 +37,16 @@ fn bind(
     encoding: StateEncoding,
     value_width: usize,
 ) -> anyhow::Result<PagedKvSession> {
-    let graph = fixture_with_geometry(encoding, 64, value_width)?;
+    bind_visibility(store, encoding, value_width, [None, None])
+}
+
+fn bind_visibility(
+    store: &PagedKvStore,
+    encoding: StateEncoding,
+    value_width: usize,
+    masks: [Option<&str>; 2],
+) -> anyhow::Result<PagedKvSession> {
+    let graph = fixture_with_masks(encoding, 64, value_width, masks)?;
     let feedback = graph
         .opset_import(nxrt_ir::state::DOMAIN)
         .is_none()
@@ -49,6 +58,14 @@ fn bind(
     let proof = KvRowRegion::probe(&graph, feedback)
         .map_err(anyhow::Error::msg)?
         .unwrap();
+    assert_eq!(
+        proof.mask_inputs(),
+        masks
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+    );
     Ok(store.bind(
         StateProgram::select(proof, &[&CpuExecutionProvider::new()?])?
             .program
@@ -56,12 +73,10 @@ fn bind(
     ))
 }
 
-type Feeds<'a> = &'a [(&'a str, &'a [f32])];
-
 fn chunk<'a>(
     handle: &'a StateHandle<PagedHistory>,
     expected: &'a StateVersion,
-    steps: &'a [Feeds<'a>],
+    steps: &'a [KvRowInputs<'a>],
 ) -> PagedChunk<'a> {
     PagedChunk {
         handle,
@@ -83,19 +98,30 @@ fn feeds(v: &[f32]) -> [(&str, &[f32]); 4] {
 fn ragged_cuts_follow_versions_across_reordering_and_match_explicit_tensors() -> anyhow::Result<()>
 {
     for value_width in [1, 2, 3] {
-        compare_ragged(value_width)?;
+        compare_ragged(value_width, false)?;
     }
     Ok(())
 }
 
-fn compare_ragged(dv: usize) -> anyhow::Result<()> {
+#[test]
+fn each_mask_tracks_its_reader_across_page_cuts_and_batch_reordering() -> anyhow::Result<()> {
+    compare_ragged(3, true)
+}
+
+fn compare_ragged(dv: usize, masked: bool) -> anyhow::Result<()> {
+    let masks = if masked {
+        [Some("odd"), Some("ends")]
+    } else {
+        [None, None]
+    };
     let store = store(16, 8, 2, dv)?;
-    let first = bind(&store, StateEncoding::Portable, dv)?;
-    let next = bind(&store, StateEncoding::ExperimentalV1, dv)?;
+    let seed = bind(&store, StateEncoding::Portable, dv)?;
+    let first = bind_visibility(&store, StateEncoding::Portable, dv, masks)?;
+    let next = bind_visibility(&store, StateEncoding::ExperimentalV1, dv, masks)?;
     let mut oracle = InferenceSession::builder()
         .execution_provider(Arc::new(CpuExecutionProvider::for_ort_plugin()?))
         .build_state_graph(
-            fixture_with_geometry(StateEncoding::ExperimentalV1, 64, dv)?,
+            fixture_with_masks(StateEncoding::ExperimentalV1, 64, dv, masks)?,
             Arc::new(nxrt_loader::WeightStore::new()),
         )?;
     let a = store.start()?;
@@ -103,9 +129,11 @@ fn compare_ragged(dv: usize) -> anyhow::Result<()> {
     for (head, count, sign) in [(&a, 15, 1.), (&b, 32, -1.)] {
         for i in 0..count {
             let value = [sign * i as f32 / 16., sign, i as f32 / 8.];
-            first
-                .stage(head.reserve(&head.version()?)?, &feeds(&value[..dv]))?
-                .publish()?;
+            seed.stage(
+                head.reserve(&head.version()?)?,
+                KvRowInputs::unmasked(&feeds(&value[..dv])),
+            )?
+            .publish()?;
         }
     }
     let pins = [a.pin()?, b.pin()?];
@@ -120,6 +148,15 @@ fn compare_ragged(dv: usize) -> anyhow::Result<()> {
     let f2 = feeds(&[3., -3., 1.][..dv]);
     let f3 = feeds(&[-1., 1., 0.25][..dv]);
     let heads = [&a, &b];
+    // The first reader sees odd absolute positions only. The second
+    // sees the sink and current token. Feed masks in reverse port order.
+    let odd: [u8; 64] = std::array::from_fn(|i| (i % 2) as u8);
+    let ends: [[u8; 64]; 64] = std::array::from_fn(|i| {
+        let mut mask = [0; 64];
+        mask[0] = 1;
+        mask[i] = 1;
+        mask
+    });
     // [15,32] + [3,1] -> [16,33]. Next call swaps members and
     // overwrites rejected rows, including a cut within a partial page.
     for (session, order, inputs, cuts) in [
@@ -138,7 +175,26 @@ fn compare_ragged(dv: usize) -> anyhow::Result<()> {
         (&first, [0, 1], [vec![&f2[..]], vec![&f0[..]]], [1, 1]),
     ] {
         let before = [a.version()?, b.version()?];
-        let batch = session.bind_batch(&order.map(|i| chunk(heads[i], &before[i], &inputs[i])))?;
+        let bindings = [0, 1].map(|i| {
+            let start = reference[i].0.len() / 2;
+            (0..inputs[i].len())
+                .map(|j| {
+                    let n = start + j + 1;
+                    [("ends", &ends[n - 1][..n]), ("odd", &odd[..n])]
+                })
+                .collect::<Vec<_>>()
+        });
+        let steps = [0, 1].map(|i| {
+            inputs[i]
+                .iter()
+                .zip(&bindings[i])
+                .map(|(rows, masks)| KvRowInputs {
+                    rows,
+                    masks: if masked { masks } else { &[] },
+                })
+                .collect::<Vec<_>>()
+        });
+        let batch = session.bind_batch(&order.map(|i| chunk(heads[i], &before[i], &steps[i])))?;
         let staged = batch.stage()?;
         assert_eq!(staged.len(), 2);
         assert_eq!([a.version()?, b.version()?], before);
@@ -151,25 +207,42 @@ fn compare_ragged(dv: usize) -> anyhow::Result<()> {
             assert_eq!(
                 candidate.bytes_read(),
                 (1..=n)
-                    .map(|k| (start + k) * 2 * 2 * (2 + dv) * size_of::<f32>())
+                    .map(|k| {
+                        let len = start + k;
+                        let visible = if masked { len / 2 + 2 } else { len * 2 };
+                        visible * 2 * (2 + dv) * size_of::<f32>()
+                    })
                     .sum::<usize>()
             );
             let (mut keys, mut values) = reference[i].clone();
-            for (step, got) in inputs[i].iter().zip(candidate.contexts()) {
+            for (feed, got) in steps[i].iter().zip(candidate.contexts()) {
+                let step = feed.rows;
                 let past_k = Tensor::from_f32(&[1, 1, keys.len() / 2, 2], &keys)?;
                 let past_v = Tensor::from_f32(&[1, 1, values.len() / dv, dv], &values)?;
                 let q = Tensor::from_f32(&[1, 2, 1, 2], step[0].1)?;
                 let q2 = Tensor::from_f32(&[1, 2, 1, 2], step[1].1)?;
                 let key = Tensor::from_f32(&[1, 1, 1, 2], step[2].1)?;
                 let value = Tensor::from_f32(&[1, 1, 1, dv], step[3].1)?;
-                let want = oracle.run(&[
+                let mut arguments = vec![
                     ("past_key_values.0.key", &past_k),
                     ("past_key_values.0.value", &past_v),
                     ("q", &q),
                     ("q2", &q2),
                     ("k", &key),
                     ("v", &value),
-                ])?;
+                ];
+                let masks = feed
+                    .masks
+                    .iter()
+                    .map(|&(name, bytes)| {
+                        Ok((
+                            name,
+                            Tensor::from_raw(DataType::Bool, vec![1, 1, 1, bytes.len()], bytes)?,
+                        ))
+                    })
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                arguments.extend(masks.iter().map(|(name, tensor)| (*name, tensor)));
+                let want = oracle.run(&arguments)?;
                 assert_eq!(got.len(), 2);
                 for (actual, expected) in got.iter().zip(&want[..2]) {
                     assert_eq!(actual.len(), 2 * dv);
@@ -215,10 +288,10 @@ fn invalid_late_binding_or_alias_aborts_all_reservations_before_staging() -> any
     let foreign = store(4, 1, 0, 2)?.start()?;
     let (av, bv, fv) = (a.version()?, b.version()?, foreign.version()?);
     let f = feeds(&[1., 2.]);
-    let one = [&f[..]];
-    let bad = [&f[..], &f[..3]];
+    let one = [KvRowInputs::unmasked(&f)];
+    let bad = [KvRowInputs::unmasked(&f), KvRowInputs::unmasked(&f[..3])];
     let alias = a.clone();
-    let too_many = [&f[..]; 65];
+    let too_many = [KvRowInputs::unmasked(&f); 65];
     for other in [
         chunk(&b, &bv, &bad),
         chunk(&b, &bv, &[]),
@@ -258,8 +331,8 @@ fn failed_late_append_frees_pages_for_sibling_and_cancelled_retry_cannot_publish
     let b = a.pin()?.fork();
     let (av, bv) = (a.version()?, b.version()?);
     let f = feeds(&[1., 2.]);
-    let three = [&f[..]; 3];
-    let one = [&f[..]];
+    let three = [KvRowInputs::unmasked(&f); 3];
+    let one = [KvRowInputs::unmasked(&f)];
     let batch = session.bind_batch(&[chunk(&a, &av, &three), chunk(&b, &bv, &one)])?;
     let cancel = batch.cancellations().find(|(v, _)| *v == &bv).unwrap().1;
     let mut results = batch.stage()?.into_iter();
@@ -295,7 +368,7 @@ fn failed_late_append_frees_pages_for_sibling_and_cancelled_retry_cannot_publish
         Some(&StateConflict::Cancelled)
     );
     assert_eq!(pool.live_page_counts()?, (0, 0));
-    session.stage(retry, &f)?.publish()?;
+    session.stage(retry, KvRowInputs::unmasked(&f))?.publish()?;
     assert_eq!(a.version()?, av);
     assert_eq!(b.pin()?.get().rows(), 1);
     Ok(())
@@ -310,14 +383,149 @@ fn value_width_mismatch_rejects_before_fork_and_returns_the_writer() -> anyhow::
     let wide = bind(&pool, StateEncoding::ExperimentalV1, 3)?;
     let correct = feeds(&[1., 2., 3.]);
     let wrong = feeds(&[1., 2.]);
-    assert!(narrow.stage(head.reserve(&base)?, &correct).is_err());
-    assert!(wide.stage(head.reserve(&base)?, &wrong).is_err());
     assert!(
-        wide.bind_batch(&[chunk(&head, &base, &[&correct, &wrong])])
+        narrow
+            .stage(head.reserve(&base)?, KvRowInputs::unmasked(&correct))
             .is_err()
     );
+    assert!(
+        wide.stage(head.reserve(&base)?, KvRowInputs::unmasked(&wrong))
+            .is_err()
+    );
+    assert!(
+        wide.bind_batch(&[chunk(
+            &head,
+            &base,
+            &[
+                KvRowInputs::unmasked(&correct),
+                KvRowInputs::unmasked(&wrong)
+            ]
+        )])
+        .is_err()
+    );
     assert_eq!(pool.live_page_counts()?, (0, 0));
-    let result = wide.stage(head.reserve(&base)?, &correct)?.publish()?;
+    let result = wide
+        .stage(head.reserve(&base)?, KvRowInputs::unmasked(&correct))?
+        .publish()?;
     assert_eq!(result.contexts[0], [1., 2., 3., 1., 2., 3.]);
+    Ok(())
+}
+
+#[test]
+fn shared_and_optional_masks_hide_reads_without_truncating_history() -> anyhow::Result<()> {
+    let pool = store(2, 5, 2, 2)?;
+    let head = pool.start()?;
+    let mask = Some("visible");
+    let shared = bind_visibility(&pool, StateEncoding::Portable, 2, [mask, mask])?;
+    let mixed = bind_visibility(&pool, StateEncoding::ExperimentalV1, 2, [None, mask])?;
+    let first = shared
+        .stage(
+            head.reserve(&head.version()?)?,
+            KvRowInputs {
+                rows: &feeds(&[2., 4.]),
+                masks: &[("visible", &[1])],
+            },
+        )?
+        .publish()?;
+    let rows = feeds(&[6., 8.]);
+    let hidden_tail = KvRowInputs {
+        rows: &rows,
+        masks: &[("visible", &[1, 0])],
+    };
+    let fork = first.state.fork();
+    let child = shared
+        .stage(fork.reserve(&fork.version()?)?, hidden_tail)?
+        .publish()?;
+    let parent = mixed
+        .stage(head.reserve(first.state.version())?, hidden_tail)?
+        .publish()?;
+    // Each reader uses two query heads. Identical keys give a uniform mean.
+    assert_eq!(child.contexts, [vec![2., 4., 2., 4.], vec![2., 4., 2., 4.]]);
+    assert_eq!(
+        parent.contexts,
+        [vec![4., 6., 4., 6.], vec![2., 4., 2., 4.]]
+    );
+    let bytes_per_position = 2 * (2 + 2) * size_of::<f32>();
+    assert_eq!(child.bytes_read, 2 * bytes_per_position);
+    assert_eq!(parent.bytes_read, 3 * bytes_per_position);
+    assert_eq!(child.state.get().export()?, parent.state.get().export()?);
+    let reveal = shared
+        .stage(
+            head.reserve(parent.state.version())?,
+            KvRowInputs {
+                rows: &feeds(&[10., 12.]),
+                masks: &[("visible", &[0, 1, 0])],
+            },
+        )?
+        .publish()?;
+    assert_eq!(
+        reveal.contexts,
+        [vec![6., 8., 6., 8.], vec![6., 8., 6., 8.]]
+    );
+    assert_eq!(first.state.get().export()?.layers[0].value, [2., 4.]);
+    Ok(())
+}
+
+#[test]
+fn invalid_late_masks_release_all_writers_before_dispatch() -> anyhow::Result<()> {
+    let pool = store(2, 4, 1, 2)?;
+    let session = bind_visibility(
+        &pool,
+        StateEncoding::ExperimentalV1,
+        2,
+        [Some("a"), Some("b")],
+    )?;
+    let left = pool.start()?;
+    let right = pool.start()?;
+    let (lv, rv) = (left.version()?, right.version()?);
+    let rows = feeds(&[1., 3.]);
+    let first = KvRowInputs {
+        rows: &rows,
+        masks: &[("a", &[1]), ("b", &[1])],
+    };
+    let valid = &[1, 0][..];
+    for masks in [
+        &[][..],
+        &[("a", valid), ("a", valid)],
+        &[("a", valid), ("q", valid)],
+        &[("a", valid), ("b", &[1])],
+        &[("a", valid), ("b", &[1, 0, 0])],
+        &[("a", valid), ("b", &[0, 0])],
+        &[("a", valid), ("b", &[1, 2])],
+    ] {
+        let bad = KvRowInputs { rows: &rows, masks };
+        let error = session
+            .bind_batch(&[
+                chunk(&left, &lv, &[first]),
+                chunk(&right, &rv, &[first, bad]),
+            ])
+            .err()
+            .expect("invalid mask admitted");
+        assert!(error.to_string().contains("chunk 1 token 1"), "{error:#}");
+        if masks.get(1).is_some_and(|(name, _)| *name == "b") {
+            let reason = format!("{error:#}");
+            assert!(
+                reason.contains("mask \"b\"") && reason.contains("L=2"),
+                "{reason}"
+            );
+        }
+        assert_eq!(
+            (left.version()?, right.version()?),
+            (lv.clone(), rv.clone())
+        );
+        assert_eq!(pool.live_page_counts()?, (0, 0));
+    }
+    assert!(
+        session
+            .stage(left.reserve(&lv)?, KvRowInputs::unmasked(&rows))
+            .is_err()
+    );
+    let retry = session
+        .bind_batch(&[chunk(&right, &rv, &[first]), chunk(&left, &lv, &[first])])?
+        .stage()?;
+    for outcome in retry {
+        outcome.staged?.publish_prefix(NonZeroUsize::MIN)?;
+    }
+    assert_eq!(pool.live_page_counts()?, (2, 0));
     Ok(())
 }

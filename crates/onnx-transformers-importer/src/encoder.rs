@@ -3,16 +3,19 @@ pub(crate) mod albert;
 pub(crate) mod bert;
 pub(crate) mod bert_generation;
 mod classification;
+pub(crate) mod convbert;
 pub(crate) mod deberta;
 pub(crate) mod distilbert;
 pub(crate) mod electra;
 pub(crate) mod fnet;
 pub(crate) mod layoutlm;
+pub(crate) mod longformer;
 mod masked_lm;
 pub(crate) mod modernbert;
 pub(crate) mod mpnet;
 pub(crate) mod roberta;
 pub(crate) mod roformer;
+pub(crate) mod squeezebert;
 pub(crate) mod xlm;
 
 use crate::{
@@ -250,7 +253,8 @@ fn import_encoder_task(
     let (definition, positions) = resolve(&source)?;
     let token_type_ids = definition.token_types.is_some();
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
-        .context("construct the Mobius encoder; verify source weights and graph limits")?;
+        .context("construct the Mobius encoder; verify source weights and graph limits")?
+        .with_embedding_sum_order(profile.embedding_sum_order);
     let mut model = module
         .build_with_token_ports(
             EncoderRequestPorts {

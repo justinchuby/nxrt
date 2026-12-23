@@ -283,3 +283,98 @@ This evidence is limited to the tested profiles. GPU-native paged execution,
 GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
 assembly and decoder fixtures are deliberately small.
+
+## Paged replica on Metal
+
+The [replica test](../../../crates/nxrt-engine/tests/state_kv_pages/replica.rs)
+executes an ordinary ONNX 29 graph. Gather reads K and V by block table
+and Q by the last committed slot. Reshape supplies the attention geometry.
+A mask excludes padding. Each context is checked against an independent
+FP64 calculation with absolute tolerance 0.00003. The CPU stages the KV
+rows. The hardware test requires every prepared graph node to be claimed
+by the plugin.
+
+Two histories have 16 common rows and distinct tails, one KV head of
+width two, FP32 K and V, three physical slots of 16 rows each. The four
+INT32 index tensors occupy 44 bytes. The shared payload is 812 bytes
+including 768 bytes of KV. The allocation test refuses a budget of 811
+bytes, admits a smaller configuration immediately afterwards, and
+checks that dropping the full replica returns its credits.
+
+|Bind operation|Live KV bytes written|Other writes checked|
+|---|---:|---|
+|First pair|288|480 bytes of unused rows cleared|
+|Same pair|0|0|
+|Reverse pair|0|16 index bytes|
+|Advance one branch|32|Rewrite one two-row page|
+|Restore old pair|16|Rewrite one one-row page|
+
+The baseline at `9473d90fc` used Apple M5 Ultra, macOS 27.2.1, debug build with
+ORT unavailable and the Darwin host lock. It ran the same five calls
+first with ordinary Host storage and then with shared plugin storage in
+one session. The numbers below are the Metal backend's `repacked_bytes`
+on each call, summed over the four executions shown. They exclude replica
+construction, other CPU work and GPU memory reads.
+
+|Backing|Two block gathers|Query gather|Attention|Total bytes per call|
+|---|---:|---:|---:|---:|
+|Host|400 + 400|392|1,296|2,488|
+|Plugin shared|16 + 16|392|1,296|1,720|
+
+The difference equals the two KV slabs. The block indices still incurred
+packing, as did the query gather and attention inputs. This graph materializes
+the gathered inputs internally. It demonstrates a synchronous device reader
+of a versioned replica. It establishes neither zero-copy execution nor a
+latency improvement, fused paged attention, capture or asynchronous retirement.
+
+### Reading pages inside Attention
+
+Drift can lower both private Gather → Reshape chains into the score and
+value shaders. The exported graph stays unchanged. For a single KV head
+each query head maps to a batch row. The entry at
+`blocks[batch, token / page_size]` selects the physical page and
+`token % page_size` selects the row. The logical length still comes from
+the number of columns and the page size. The mask hides unused rows.
+
+The pass requires whole partition compilation enabled, a static single
+query per head, FP32 pools, one shared INT32 table, immutable exact shapes
+and an optional FP32 mask. Any visible intermediate or unproven shape
+preserves the source operators. Each call checks every index before
+dispatch. Negative indices use the ordinary Gather normalization rule.
+
+|Backing|Query gather|Indexed attention|Total repacked bytes per call|
+|---|---:|---:|---:|
+|Host|392|1,040|1,432|
+|Plugin shared|392|272|664|
+
+All five calls per backing now use two Metal graph executions. The second
+has five inputs and three graph nodes for scores, softmax and reduction.
+The shared case still packs the separate query gather and 272 bytes of
+query and mask. This measures input packing on a tiny synchronous fixture.
+It gives no estimate of model throughput or GPU bandwidth. A separate
+Metal test exercises two query heads, different K and V widths, repeated
+pages, invalid indices and recovery with a negative index.
+
+Reproduce both revisions with the trusted ML Drift v5 Metal backend. The measured backend
+SHA-256 was `a21b9ace21a33f507b22b9d7ddc22b1183ce8a27197209ee2e44f84c56d6753d`
+and the baseline debug plugin was
+`ed47360ac3e78dbe80f5850414c8103b127e0ec680eccffb91f00532c192b623`.
+The indexed build on `ed3710086` used debug plugin
+`8445001ff70291e30478292cadb736ad1ee24bcea0e0aa48dca284f230593704`.
+Serialize GPU comparisons with the Darwin lock. Omit both timing variables
+for correctness-only runs.
+
+```sh
+export NXRT_ORT_LIB=/nonexistent/nxrt-no-ort
+cargo build --locked -p nxrt-ep-drift --no-default-features
+export NXRT_TEST_PLUGIN_PATH="$PWD/target/debug/libnxrt_ep_drift.dylib"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT/libnxrt_drift_metal.dylib"
+export NXRT_DRIFT_COMPILE_PARTITION=1
+NXRT_DRIFT_METAL_TIMING=1 NXRT_DRIFT_METAL_TRANSFER_TIMING=1 \
+cargo test --locked -p nxrt-engine --test state_kv_pages -- \
+    --ignored --exact replica::shared_page_gather --nocapture
+
+# Indexed build only
+cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
+    --ignored --exact attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
+```

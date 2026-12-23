@@ -1983,7 +1983,6 @@ fn check_mixed_capture_host_consumer(
     use nxrt_ep_api::abi::PluginDeviceGeometry;
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::LeaseLedger;
-    use nxrt_session::hetero::SelectedDeviceCover;
 
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -2049,7 +2048,7 @@ fn check_mixed_capture_host_consumer(
     // SAFETY: this test runs the first-party CUDA plugin with independent
     // ComputeInfo ownership for each Compile on the governed runtime.
     let mut cover = unsafe {
-        SelectedDeviceCover::build(
+        InferenceSession::from_selected_device_regions(
             &graph,
             &weights,
             host,
@@ -2059,24 +2058,30 @@ fn check_mixed_capture_host_consumer(
             &limits,
         )
     }?;
-    let transfers = &cover.plan().transfers;
+    let plan = cover.heterogeneous_plan().expect("mixed Device placement");
+    let transfers = &plan.transfers;
     assert_eq!(transfers.len(), 1 + usize::from(later_device_consumer));
     let transfer = transfers
         .iter()
         .find(|transfer| transfer.value == relu)
         .expect("one planned transfer from CUDA Relu to Host Softplus");
-    assert_eq!(transfer.from_ep, cover.plan().node_placement[&second[0]]);
-    assert_eq!(transfer.to_ep, cover.plan().node_placement[&consumer]);
-    let mut lane = cover.execution_lane()?;
+    assert_eq!(transfer.from_ep, plan.node_placement[&second[0]]);
+    assert_eq!(transfer.to_ep, plan.node_placement[&consumer]);
+    let mut lane = cover.execution_lane();
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
     for (run, values) in [[-1_f32, 1.], [2., -2.], [0., 4.]].into_iter().enumerate() {
         if run == 1 {
-            lane.enable_fixed_pair_capture();
+            lane.enable_fixed_pair_capture()?;
         }
         let _span = trace.span("test.mixed_capture", "test");
         let x = Tensor::from_f32(&[2], &values)?;
-        let outputs = lane.run(&[("x", &x)])?;
+        let outputs = if run == 2 {
+            assert!(lane.run(&[]).is_err());
+            lane.run_host_inputs(&[("x", x.borrow_host()?)])?
+        } else {
+            lane.run(&[("x", &x)])?
+        };
         assert_eq!(
             lane.captured_device_pair_count(),
             usize::from(run > 0 && !later_device_consumer)

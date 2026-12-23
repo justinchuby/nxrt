@@ -367,6 +367,11 @@ Talking-head projections are not supported.
 `BertGenerationEncoder` SafeTensors are supported for bidirectional features.
 The encoder uses sequence-order learned positions and has no token-type input.
 
+SqueezeBERT and ConvBERT support Float32 feature extraction with their
+original grouped and content-dependent projections, respectively. The
+Float32 Longformer feature profile uses the original local attention windows
+and a binary mask; it does not select global-attention tokens.
+
 XLM-RoBERTa-XL and RoBERTa-PreLayerNorm normalize before attention and
 feed-forward branches and after the last encoder layer. RoBERTa-PreLayerNorm
 also preserves its original embedding LayerNorm.
@@ -469,16 +474,51 @@ substituting a text or image-classifier graph:
 | LayoutLM v1 | `import_layoutlm_checkpoint` | Text IDs, bounding boxes, mask, token types, and positions |
 | Whisper encoder | `import_whisper_encoder_checkpoint` | Checkpoint-sized log-mel features |
 | Wav2Vec2 | `import_wav2vec2_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
+| HuBERT | `import_hubert_checkpoint` | Preprocessed mono waveform, optionally with a right-padding mask |
 | Qwen2-VL visual tower | `import_qwen2_vl_tower_checkpoint` | Packed patches and the matching temporal/spatial grid |
 
-These are feature graphs, not audio transcription, CTC, or multimodal
+These entry points expose features, not audio transcription or multimodal
 generation interfaces. Use the component's documented geometry and input
 validation before dispatch.
 
+`import_waveform_ctc_checkpoint` accepts adapter-free Float32 Wav2Vec2 and
+HuBERT CTC checkpoints, including stable-pre-norm variants. It returns raw
+frame logits, the original blank token ID, and the convolution geometry.
+Use the valid waveform length to determine the output frame count before
+CTC collapse or beam search. HuBERT's positional BatchNorm variant is not
+supported; the imported profiles use weight-normalized positional convolution.
+
 ## Encoder-decoder generation
 
-`import_bart_checkpoint` imports tied `BartForConditionalGeneration` Float32
-checkpoints as an encoder and cached decoder. Pass the original encoder
+`import_whisper_checkpoint` imports a Float32 `WhisperForConditionalGeneration`
+checkpoint as a log-mel encoder and a cached text decoder. Pass
+`last_hidden_state` from the encoder to `encoder_hidden_states`; the decoder
+reads all encoded audio rows and returns logits for the new target tokens.
+Supply a decoder mask for the full cached prefix and new tokens, and feed
+back the declared self-attention K/V tensors. The caller handles audio
+preprocessing, language/task prompts, timestamp policy, and token selection.
+Explicit position overrides for long-form decoding are not supported.
+
+`import_absolute_seq2seq_checkpoint` imports tied Float32 conditional-generation
+checkpoints for BART, mBART, BlenderBot, BlenderBot Small, and Pegasus as an
+encoder and cached decoder. It retains each family's embedding normalization
+order and original position tables, including the frozen sinusoidal tables
+in Pegasus. The same API accepts tied Float32 `M2M100ForConditionalGeneration`
+checkpoints, including dense NLLB with `model_type: "m2m_100"`. M2M100 has
+no stored position table: the graph generates sinusoidal positions from
+non-padding token IDs in each chunk and the physical length of the cached
+prefix, independently of the attention mask. The caller supplies language
+control tokens; NLLB-MoE is not supported by this profile.
+
+`MarianMTModel` supports shared tied vocabularies and separate source/target
+vocabularies with a tied or independent output head. Use `vocab_size` for
+encoder inputs and `decoder_vocab_size` for decoder inputs and logits.
+The importer retains any saved sinusoidal position table and generates it
+with standard ONNX only when the checkpoint omits it.
+
+If a config does not specify a decoder start token and the
+architecture has no default, the caller supplies the start sequence.
+Pass the original encoder
 attention mask alongside its hidden states. The target mask spans the cached
 prefix and new tokens; the decoder exposes typed self-attention K/V feedback
 and emits logits only for the new tokens. Cross-attention reads the encoder

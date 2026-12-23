@@ -1,7 +1,6 @@
 use super::*;
 use crate::hetero::{
     HeterogeneousExecutor, HeterogeneousPlan, PlacementDecision, ProviderPlacement,
-    SelectedDeviceCover,
 };
 use crate::plugin_provider::MixedDeviceMemory;
 use nxrt_ep_api::EpId;
@@ -325,7 +324,7 @@ fn build_exclusive(
     // SAFETY: both governed registrations use the exact image that certified
     // independent Compile batches. No allocation from the whole attempt is reused.
     let cover = unsafe {
-        SelectedDeviceCover::build_automatic_for_session(
+        HeterogeneousExecutor::build_automatic_for_session(
             &graph,
             &weights,
             compiler,
@@ -340,7 +339,7 @@ fn build_exclusive(
     let Some(cover) = cover else {
         return Err(decline);
     };
-    SessionPlan::mixed(cover.into_executor(), cpu)
+    SessionPlan::mixed(cover, cpu)
 }
 
 fn automatic_host_fallback(
