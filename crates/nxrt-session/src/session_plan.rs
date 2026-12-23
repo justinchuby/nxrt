@@ -1,68 +1,66 @@
 use crate::RegionInputs;
 use crate::executor::RegionOutputs;
 use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
-use crate::hetero::{DeviceLane, HeterogeneousExecutor};
+use crate::hetero::{DeviceLane, RegionRouting};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
     HostTensorRef, Result, SessionError, SessionOutput, Tensor,
 };
 
 use nxrt_ep_api::{ExecutionProvider, executor_artifacts::ExecutorInstanceId};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "Keep the single-region executor inline without another allocation or indirection."
-)]
-pub(crate) enum SessionPlan {
-    Selected(Executor),
-    Mixed {
-        execution: Box<HeterogeneousExecutor>,
-        instance: ExecutorInstanceId,
-        memory_owner: Arc<dyn ExecutionProvider>,
-        workspace_locations: OnceLock<Box<[String]>>,
-    },
+/// One store for every Native region, in execution order. Direct ports need
+/// neither a routing table nor a second allocation for the sole executor.
+/// A routed cover may have zero Native regions when all calls are opaque.
+pub(crate) struct SessionPlan {
+    routes: Option<Box<RegionRouting>>,
+    native: smallvec::SmallVec<[Executor; 1]>,
 }
 
 impl SessionPlan {
-    pub(crate) fn mixed(
-        execution: HeterogeneousExecutor,
-        memory_owner: &Arc<dyn ExecutionProvider>,
-    ) -> Result<Self> {
-        let instance = nxrt_executor::issue_executor_instance_id()?;
-        eprintln!(
-            "[onnx-genai-info] heterogeneous placement: {}",
-            execution.placement_report()
-        );
-        Ok(Self::Mixed {
-            execution: Box::new(execution),
-            instance,
-            memory_owner: Arc::clone(memory_owner),
-            workspace_locations: OnceLock::new(),
-        })
+    pub(crate) fn direct(exec: Executor) -> Self {
+        Self {
+            native: smallvec::smallvec![exec],
+            routes: None,
+        }
+    }
+
+    pub(crate) fn routed(native: smallvec::SmallVec<[Executor; 1]>, routes: RegionRouting) -> Self {
+        Self {
+            native,
+            routes: Some(Box::new(routes)),
+        }
+    }
+
+    pub(crate) fn routing(&self) -> Option<&RegionRouting> {
+        self.routes.as_deref()
+    }
+
+    // Borrow the store together with the table that issued its indices.
+    // No caller may resize or replace the store after construction.
+    pub(crate) fn routed_mut(&mut self) -> Option<(&mut RegionRouting, &mut [Executor])> {
+        Some((self.routes.as_deref_mut()?, &mut self.native))
     }
 
     pub(crate) fn instance_id(&self) -> ExecutorInstanceId {
-        match self {
-            Self::Selected(exec) => exec.instance_id(),
-            Self::Mixed { instance, .. } => *instance,
-        }
+        self.routes
+            .as_ref()
+            .map_or_else(|| self.native[0].instance_id(), |r| r.instance)
     }
 
     pub(crate) fn weights(&self) -> &Arc<nxrt_loader::WeightStore> {
-        match self {
-            Self::Selected(exec) => exec.weights(),
-            Self::Mixed { execution, .. } => execution.weights(),
-        }
+        self.routes
+            .as_ref()
+            .map_or_else(|| self.native[0].weights(), |r| r.weights())
     }
 
-    // Session-level grants belong to the original allocation domain. A region
-    // may use a different provider or a fork with a different allocation pool.
+    // Session grants belong to the original allocation domain. A routed
+    // region may use a provider fork with its own allocation pool.
     pub(crate) fn allocation_provider(&self) -> &Arc<dyn ExecutionProvider> {
-        match self {
-            Self::Selected(exec) => exec.provider(),
-            Self::Mixed { memory_owner, .. } => memory_owner,
-        }
+        self.routes
+            .as_ref()
+            .map_or_else(|| self.native[0].provider(), |r| &r.memory_owner)
     }
 
     pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
@@ -70,33 +68,36 @@ impl SessionPlan {
     }
 
     pub(crate) fn workspace_node_locations(&self) -> &[String] {
-        match self {
-            Self::Selected(exec) => exec.workspace_node_locations(),
-            Self::Mixed {
-                execution,
-                workspace_locations,
-                ..
-            } => workspace_locations.get_or_init(|| {
-                execution
-                    .native_regions()
-                    .flat_map(|region| {
-                        region
-                            .workspace_node_locations()
-                            .iter()
-                            .map(move |location| {
-                                format!("executor {}: {location}", region.instance_id().get())
-                            })
-                    })
-                    .collect()
-            }),
-        }
+        let Some(routes) = &self.routes else {
+            return self.native[0].workspace_node_locations();
+        };
+        routes.workspace_locations.get_or_init(|| {
+            self.native_regions()
+                .flat_map(|region| {
+                    region
+                        .workspace_node_locations()
+                        .iter()
+                        .map(move |location| {
+                            format!("executor {}: {location}", region.instance_id().get())
+                        })
+                })
+                .collect()
+        })
     }
 
+    // A one-partition cover can still remap ports or need publication work.
+    // Only a direct program can hand its executor to a standalone caller.
     pub(crate) fn single(&self) -> Option<&Executor> {
-        match self {
-            Self::Selected(exec) => Some(exec),
-            Self::Mixed { .. } => None,
-        }
+        self.routes.is_none().then(|| &self.native[0])
+    }
+
+    pub(crate) fn single_mut(&mut self) -> Option<&mut Executor> {
+        self.routes.is_none().then(|| &mut self.native[0])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn native_regions_inline(&self) -> bool {
+        !self.native.spilled()
     }
 
     #[cfg(test)]
@@ -108,18 +109,23 @@ impl SessionPlan {
     /// Independent Device invocations require a complete stateless inventory
     /// at preparation. There can be no other participants on this boundary.
     pub(crate) fn is_stateless_device_program(&self) -> bool {
-        matches!(self, Self::Mixed { execution, .. } if execution.whole_device_kernel().is_some())
+        self.routes
+            .as_ref()
+            .is_some_and(|r| r.whole_device_kernel().is_some())
     }
 
     pub(crate) fn has_host_partitions(&self) -> bool {
-        matches!(self, Self::Mixed { execution, .. } if execution.native_regions().next().is_some())
+        self.routes.is_some() && !self.native.is_empty()
     }
 
-    pub(crate) fn into_selected(self, error: impl FnOnce() -> SessionError) -> Result<Executor> {
-        match self {
-            Self::Selected(exec) => Ok(exec),
-            Self::Mixed { .. } => Err(error()),
+    pub(crate) fn into_selected(
+        mut self,
+        error: impl FnOnce() -> SessionError,
+    ) -> Result<Executor> {
+        if self.routes.is_some() {
+            return Err(error());
         }
+        self.native.pop().ok_or_else(error)
     }
 
     pub(crate) fn into_control_flow_child(self) -> Result<Executor> {
@@ -137,10 +143,7 @@ impl SessionPlan {
         &mut self,
         error: impl FnOnce() -> SessionError,
     ) -> Result<&mut Executor> {
-        match self {
-            Self::Selected(exec) => Ok(exec),
-            Self::Mixed { .. } => Err(error()),
-        }
+        self.single_mut().ok_or_else(error)
     }
 
     fn persistent_error(operation: &str) -> SessionError {
@@ -160,60 +163,39 @@ impl SessionPlan {
     }
 
     pub(crate) fn graph(&self) -> &nxrt_ir::Graph {
-        match self {
-            Self::Selected(exec) => exec.graph(),
-            Self::Mixed { execution, .. } => execution.graph(),
-        }
+        self.routes
+            .as_ref()
+            .map_or_else(|| self.native[0].graph(), |r| r.graph())
     }
 
     pub(crate) fn pin_fixed_capacity_kv_capture_symbols(&mut self) -> usize {
-        match self {
-            Self::Selected(exec) => exec.pin_fixed_capacity_kv_capture_symbols(),
-            // Static region boundaries need no symbol pins for lane capture.
-            Self::Mixed { .. } => 0,
-        }
+        self.single_mut()
+            .map_or(0, Executor::pin_fixed_capacity_kv_capture_symbols)
     }
 
     pub(crate) fn heterogeneous_placement_report(&self) -> Option<&str> {
-        match self {
-            Self::Selected(_) => None,
-            Self::Mixed { execution, .. } => Some(execution.placement_report()),
-        }
+        self.routes.as_deref().map(RegionRouting::placement_report)
     }
 
     pub(crate) fn device_id(&self) -> nxrt_ir::DeviceId {
-        match self {
-            Self::Selected(exec) => exec.device_id(),
-            Self::Mixed { execution, .. } => execution.primary_device(),
-        }
+        self.routes
+            .as_ref()
+            .map_or_else(|| self.native[0].device_id(), |r| r.primary_device())
     }
 
-    // A selected executor contributes exactly one Native region. Mixed
-    // plans contribute one per Native partition.
-    // Opaque dispatches have private caches and no Native kernel counters.
-    pub(crate) fn native_regions(&self) -> impl Iterator<Item = &Executor> {
-        let (one, many) = match self {
-            Self::Selected(exec) => (Some(exec), None),
-            Self::Mixed { execution, .. } => (None, Some(execution)),
-        };
-        one.into_iter()
-            .chain(many.into_iter().flat_map(|plan| plan.native_regions()))
+    pub(crate) fn native_regions(&self) -> std::slice::Iter<'_, Executor> {
+        self.native.iter()
     }
 
-    pub(crate) fn native_regions_mut(&mut self) -> impl Iterator<Item = &mut Executor> {
-        let (one, many) = match self {
-            Self::Selected(exec) => (Some(exec), None),
-            Self::Mixed { execution, .. } => (None, Some(execution)),
-        };
-        one.into_iter()
-            .chain(many.into_iter().flat_map(|plan| plan.native_regions_mut()))
+    pub(crate) fn native_regions_mut(&mut self) -> std::slice::IterMut<'_, Executor> {
+        self.native.iter_mut()
     }
 
     pub(crate) fn warmup(&mut self) -> Result<()> {
         for region in self.native_regions_mut() {
             region.warmup()?;
         }
-        if let Self::Mixed { execution, .. } = self {
+        if let Some(execution) = &mut self.routes {
             execution.warmup_boundaries()?;
         }
         Ok(())
@@ -254,9 +236,9 @@ impl SessionPlan {
         lane: Option<&mut DeviceLane>,
         outputs: RegionOutputs<'_>,
     ) -> Result<()> {
-        match self {
-            Self::Selected(exec) => Ok(exec.execute_inputs(inputs, outputs)?),
-            Self::Mixed { execution, .. } => execution.execute_inputs(inputs, lane, outputs),
+        match &mut self.routes {
+            None => Ok(self.native[0].execute_inputs(inputs, outputs)?),
+            Some(routes) => routes.execute_inputs(&mut self.native, inputs, lane, outputs),
         }
     }
 
@@ -339,15 +321,15 @@ impl SessionPlan {
         positions: &str,
         require_retained: bool,
     ) -> Result<DeviceBindingOutputs> {
-        match self {
-            Self::Selected(exec) => Ok(exec.run_with_caller_sized_kv_tails(
+        match &mut self.routes {
+            None => Ok(self.native[0].run_with_caller_sized_kv_tails(
                 inputs,
                 bindings,
                 pairs,
                 positions,
                 require_retained,
             )?),
-            Self::Mixed { execution, .. } => {
+            Some(execution) => {
                 caller_sized_kv_tail_shapes(
                     execution.graph(),
                     None,
@@ -387,19 +369,13 @@ impl std::ops::Deref for SessionPlan {
     type Target = Executor;
 
     fn deref(&self) -> &Self::Target {
-        let Self::Selected(exec) = self else {
-            panic!("test must inspect mixed execution through the session plan");
-        };
-        exec
+        self.single().expect("test requires direct ports")
     }
 }
 
 #[cfg(test)]
 impl std::ops::DerefMut for SessionPlan {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        let Self::Selected(exec) = self else {
-            panic!("test must inspect mixed execution through the session plan");
-        };
-        exec
+        self.single_mut().expect("test requires direct ports")
     }
 }

@@ -3864,22 +3864,19 @@ impl InferenceSession {
             .set_graph_slot(slot)?)
     }
 
-    /// Whether the main executor's workspace lane is pinned across runs.
+    /// Whether all Native regions of this session retain their workspace
+    /// across runs. An opaque Device-only plan has no Native workspace.
     pub fn main_exec_workspace_lane_pinned(&self) -> bool {
-        self.exec
-            .single()
-            .is_some_and(|exec| exec.workspace_lane_pinned())
+        let mut regions = self.exec.native_regions();
+        !regions.as_slice().is_empty() && regions.all(|region| region.workspace_lane_pinned())
     }
 
-    /// Pin (or unpin) both **main** executor workspace lifetime peaks across runs.
-    /// Native MTP verify capture pins it so the captured fixed-M verify graph
-    /// replays against a stable scratch pointer even though the M=1 decode step
-    /// (on the sibling executor) reserves a smaller scratch in between (#1647).
-    /// Inert by default; leaving it unpinned keeps every non-verify path
-    /// byte-identical.
+    /// Pin or unpin the Native workspace lanes across runs. Pinning keeps the
+    /// workspace peaks available between calls and can increase live memory.
+    /// It does not pin sibling sessions or opaque Device captures.
     pub fn set_main_exec_pin_workspace_lane(&mut self, pin: bool) {
-        if let session_plan::SessionPlan::Selected(exec) = &mut self.exec {
-            exec.set_pin_workspace_lane(pin);
+        for region in self.exec.native_regions_mut() {
+            region.set_pin_workspace_lane(pin);
         }
     }
 

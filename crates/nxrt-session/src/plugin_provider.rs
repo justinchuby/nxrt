@@ -40,12 +40,10 @@ impl crate::InferenceSession {
         &self,
         dispositions: &[PluginOutputDisposition],
     ) -> nxrt_ep_api::Result<PreparedDeviceInvocation> {
-        use crate::session_plan::SessionPlan;
-        let owner = match &self.exec {
-            SessionPlan::Selected(exec) => exec.provider().as_any()
+        let owner = match self.exec.routing() {
+            Some(routes) => routes.whole_device_kernel().map(|(owner, _)| owner),
+            None => self.exec.allocation_provider().as_any()
                 .and_then(|provider| provider.downcast_ref::<PluginExecutionProvider>()),
-            SessionPlan::Mixed { execution, .. } =>
-                execution.whole_device_kernel().map(|(owner, _)| owner),
         }.ok_or_else(|| EpError::KernelFailed(
             "resident invocation requires one complete Device plugin region. Use the session execution lane for routed ports or multiple regions".into(),
         ))?;
@@ -851,13 +849,12 @@ impl PluginExecutionProvider {
         &self,
         session: &'a crate::InferenceSession,
     ) -> nxrt_ep_api::Result<(&'a PluginCompiledKernel, &'a Graph)> {
-        use crate::session_plan::SessionPlan;
-        let (kernel, compiled) = match &session.exec {
-            SessionPlan::Selected(_) => {
+        let (kernel, compiled) = match session.exec.routing() {
+            None => {
                 let artifact = self.resident_partition_artifact(session.graph())?;
                 (artifact.kernel(), artifact.shape_graph())
             }
-            SessionPlan::Mixed { execution, .. } => {
+            Some(execution) => {
                 let (owner, kernel) = execution.whole_device_kernel().ok_or_else(|| {
                     EpError::KernelFailed("resident invocation requires one complete Device region in session port order. Use the session execution lane for routed ports or multiple regions".into())
                 })?;
@@ -3759,7 +3756,7 @@ pub(crate) mod domain_tests {
             .unwrap()
         };
         let mut plan = build(source.clone());
-        let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+        let Some(execution) = plan.routing() else {
             panic!("the Host plugin Add and linked CPU Relu should form a complete mixed cover");
         };
         assert_eq!(execution.compiled_host_partition_count(), 2);
@@ -3780,7 +3777,7 @@ pub(crate) mod domain_tests {
         // discovery decline, so the existing mixed leaf path stays available.
         source.node_mut(cpu_node).set_op_type("RandomUniformLike");
         let mut plan = build(source);
-        let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+        let Some(execution) = plan.routing() else {
             panic!(
                 "a declined CPU offer must preserve the admitted Host plugin and CPU leaf split"
             );

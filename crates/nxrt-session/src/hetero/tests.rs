@@ -917,8 +917,16 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
     assert!(matches!(encoded, Err(error) if error.to_string().contains("runtime-only artifact")));
     assert!(nxrt_loader::encode_model_proto(&nxrt_loader::Model::new(&graph)).is_ok());
 
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights, &providers, None, &limits).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights,
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     for (input, expected) in [
         ([-1., 2., -3., 4.], [2., 4., 6., 8.]),
         ([5., -4., 3., -2.], [6., 6., 6., 6.]),
@@ -2768,11 +2776,12 @@ fn selected_linked_cpu_publishes_constant_outputs_used_inside_region() {
         provider: linked_compile_only_cpu(&weights, limits),
     }];
     let plan = plan_with_host_region_discovery(&graph, &providers, &weights, &limits).unwrap();
-    let mut wrapped = HeterogeneousExecutor::build_with_logging(
+    let mut wrapped = SessionPlan::build_with_logging(
         plan,
         &graph,
         &weights,
         &providers,
+        &providers[0].provider,
         None,
         false,
         crate::PreparationOptions {
@@ -3000,11 +3009,12 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
     ));
     let wrong =
         Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), Vec::new()).unwrap());
-    let Err(error) = HeterogeneousExecutor::build(
+    let Err(error) = SessionPlan::build(
         plan.clone(),
         &graph,
         &weights,
         &providers,
+        &providers[0].provider,
         Some(wrong),
         &limits,
     ) else {
@@ -3012,11 +3022,12 @@ fn linked_cpu_host_body_uses_the_callers_governed_resource_envelope() {
     };
     assert!(error.to_string().contains("different model domains"));
 
-    let mut executor = HeterogeneousExecutor::build(
+    let mut executor = SessionPlan::build(
         plan,
         &graph,
         &weights,
         &providers,
+        &providers[0].provider,
         Some(scopes.clone()),
         &limits,
     )
@@ -4727,11 +4738,12 @@ fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
     let plan = plan_automatic_host_split(&graph, &providers, &weights, &limits, Some(&model_path))
         .unwrap()
         .expect("a compiled Add followed by a CPU Relu must split");
-    let Err(error) = HeterogeneousExecutor::build_with_logging(
+    let Err(error) = SessionPlan::build_with_logging(
         plan,
         &graph,
         &weights,
         &providers,
+        &providers[0].provider,
         None,
         false,
         crate::PreparationOptions {
@@ -4834,8 +4846,16 @@ fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.transfers.len(), 1);
     assert_eq!(plan.transfers[0].value, dimensions);
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights, &providers, None, &limits).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights,
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     for (input, expected) in [([1., 0., 3., 0.], [-1_i64, -2]), ([1.; 4], [-1, -4])] {
         let x = Tensor::from_f32(&[4], &input).unwrap();
         let outputs = executor.run(&[("x", &x)]).unwrap();
@@ -5656,7 +5676,6 @@ fn nested_kept_functions_legalize_to_fixpoint() {
 
 #[test]
 fn mixed_session_owns_its_identity_and_borrows_no_region_for_bookkeeping() {
-    use crate::session_plan::SessionPlan;
     use nxrt_ep_api::executor_artifacts::ExecutorInstanceId;
 
     let graph = build_chain(&["Relu", "Abs"]);
@@ -5665,16 +5684,16 @@ fn mixed_session_owns_its_identity_and_borrows_no_region_for_bookkeeping() {
     let owner = cpu_slot(2).provider;
     let limits = OnnxLoadLimits::default();
     let build = || {
-        let regions = HeterogeneousExecutor::build(
+        SessionPlan::build(
             plan(&graph, &providers, &limits).unwrap(),
             &graph,
             &weights,
             &providers,
+            &owner,
             None,
             &limits,
         )
-        .unwrap();
-        SessionPlan::mixed(regions, &owner).unwrap()
+        .unwrap()
     };
     let mut first = build();
     let second = build();
@@ -5688,7 +5707,24 @@ fn mixed_session_owns_its_identity_and_borrows_no_region_for_bookkeeping() {
     }
     assert!(Arc::ptr_eq(first.weights(), &weights));
     assert!(std::ptr::addr_eq(first.memory_owner(), owner.as_ref()));
-    let session = crate::InferenceSession::from_region_plan(second);
+    let mut session = crate::InferenceSession::from_region_plan(second);
+    assert!(!session.main_exec_workspace_lane_pinned());
+    session.set_main_exec_pin_workspace_lane(true);
+    assert!(session.main_exec_workspace_lane_pinned());
+    assert!(
+        session
+            .exec
+            .native_regions()
+            .all(|r| r.workspace_lane_pinned())
+    );
+    assert!(first.native_regions().all(|r| !r.workspace_lane_pinned()));
+    session.set_main_exec_pin_workspace_lane(false);
+    assert!(
+        session
+            .exec
+            .native_regions()
+            .all(|r| !r.workspace_lane_pinned())
+    );
     let owners = Arc::strong_count(&owner);
     let allocator = session.host_tensor_allocator().unwrap();
     assert_eq!(Arc::strong_count(&owner), owners + 1);
@@ -5717,7 +5753,7 @@ fn mixed_plan_uses_one_legalized_graph_for_metadata_and_binding_diagnostics() {
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+    let Some(execution) = plan.routing() else {
         panic!("Add should stay on Host while Relu runs on the other provider");
     };
     assert!(std::ptr::eq(plan.graph(), execution.graph()));
@@ -5988,11 +6024,12 @@ fn fan_out_boundary_transfer_is_deduplicated() {
         (missing_transfer, "missing planned transfer"),
         (missing_owner, "has no selected provider"),
     ] {
-        let error = HeterogeneousExecutor::build(
+        let error = SessionPlan::build(
             invalid,
             &graph,
             &weights(),
             &providers,
+            &providers[0].provider,
             None,
             &OnnxLoadLimits::default(),
         )
@@ -6000,24 +6037,31 @@ fn fan_out_boundary_transfer_is_deduplicated() {
         .expect("invalid boundary rejected at preparation");
         assert!(error.to_string().contains(problem), "{error}");
     }
-    let mut executor = HeterogeneousExecutor::build(
+    let mut executor = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    assert_eq!(executor.partitions[1].release_after, [(y, EpId(0))]);
-    assert_eq!(executor.partitions[2].release_after, [(y, EpId(1))]);
+    assert_eq!(
+        executor.routing().unwrap().partitions[1].release_after,
+        [(y, EpId(0))]
+    );
+    assert_eq!(
+        executor.routing().unwrap().partitions[2].release_after,
+        [(y, EpId(1))]
+    );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
         let x_val = Tensor::from_f32(&[4], &data).unwrap();
         let out = executor.run(&[("x", &x_val)]).unwrap();
         assert_byte_identical(&out, &reference(&graph, &[("x", &x_val)]));
-        assert_eq!(executor.last_transfer_count(), 1);
+        assert_eq!(executor.routing().unwrap().last_transfer_count(), 1);
         for owner in [EpId(0), EpId(1)] {
-            assert_eq!(executor.last_release_count(y, owner), 1);
+            assert_eq!(executor.routing().unwrap().last_release_count(y, owner), 1);
         }
     }
 }
@@ -6086,10 +6130,16 @@ fn mixed_inputs_fail_before_first_dispatch_and_remain_replaceable() {
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let execution =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
-    let mut executor =
-        crate::session_plan::SessionPlan::mixed(execution, &providers[1].provider).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[1].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
     let other = Tensor::from_f32(&[4], &[8., 7., 6., 5.]).unwrap();
     let short = Tensor::from_f32(&[1], &[0.]).unwrap();
@@ -6202,16 +6252,17 @@ fn repeated_string_results_match_across_whole_and_mixed_plans() {
     let mut whole = crate::InferenceSession::from_graph(graph.clone()).unwrap();
     let providers = [accel_slot(0, vec!["Neg"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
-    let mixed = HeterogeneousExecutor::build(
+    let mut mixed = SessionPlan::build(
         plan(&graph, &providers, &limits).unwrap(),
         &graph,
         &weights(),
         &providers,
+        &providers[1].provider,
         None,
         &limits,
     )
     .unwrap();
-    let mut mixed = crate::session_plan::SessionPlan::mixed(mixed, &providers[1].provider).unwrap();
+
     for (value, word) in [(3., "a"), (-2., "b")] {
         let x = Tensor::from_f32(&[4], &[value; 4]).unwrap();
         let strings = Tensor::from_strings(vec![4], vec![word.to_owned(); 4]).unwrap();
@@ -6427,10 +6478,18 @@ fn repeated_results_are_independent_and_keep_the_first_output_position() {
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     assert_eq!(
-        &*executor.outputs,
+        &*executor.routing().unwrap().outputs,
         &[
             OutputSlot::Resident(y, EpId(1)),
             OutputSlot::Forward(x),
@@ -6465,13 +6524,34 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     // Only the original result is published. Its CPU copy can be
     // released as soon as the consuming region has completed.
-    assert!(executor.outputs.contains(&OutputSlot::Resident(y, EpId(0))));
-    assert!(executor.partitions[0].release_after.is_empty());
-    assert_eq!(executor.partitions[1].release_after, [(y, EpId(1))]);
+    assert!(
+        executor
+            .routing()
+            .unwrap()
+            .outputs
+            .contains(&OutputSlot::Resident(y, EpId(0)))
+    );
+    assert!(
+        executor.routing().unwrap().partitions[0]
+            .release_after
+            .is_empty()
+    );
+    assert_eq!(
+        executor.routing().unwrap().partitions[1].release_after,
+        [(y, EpId(1))]
+    );
     for data in [[-1., 2., -3., 4.], [7., -5., 3., 0.]] {
         let missing = executor.run(&[]).unwrap_err();
         assert!(
@@ -6482,7 +6562,7 @@ fn returned_boundary_survives_its_last_consumer_and_failed_invocations() {
         let feeds = [("x", &x)];
         assert_byte_identical(&executor.run(&feeds).unwrap(), &reference(&graph, &feeds));
         for owner in [EpId(0), EpId(1)] {
-            assert_eq!(executor.last_release_count(y, owner), 1);
+            assert_eq!(executor.routing().unwrap().last_release_count(y, owner), 1);
         }
     }
 }
@@ -6618,11 +6698,12 @@ fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() 
             .to_string()
             .contains(&format!("external value #{}", bias.0))
     );
-    let mut executor = HeterogeneousExecutor::build(
+    let mut executor = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -6637,11 +6718,20 @@ fn initializer_consumed_by_partition_and_returned_as_output_is_not_a_transfer() 
     assert_eq!(outputs[0].as_bytes(), bias_bytes);
     assert_eq!(outputs[0].device(), DeviceId::cpu());
     assert_eq!(outputs[1].to_vec_f32(), vec![3.0, 1.0, 5.0, 12.0]);
-    assert_eq!(executor.last_transfer_count(), 1);
-    assert_eq!(executor.last_release_count(sum, EpId(0)), 1);
-    assert_eq!(executor.last_release_count(sum, EpId(1)), 1);
+    assert_eq!(executor.routing().unwrap().last_transfer_count(), 1);
     assert_eq!(
-        executor.last_release_count(bias, EpId(0)),
+        executor.routing().unwrap().last_release_count(sum, EpId(0)),
+        1
+    );
+    assert_eq!(
+        executor.routing().unwrap().last_release_count(sum, EpId(1)),
+        1
+    );
+    assert_eq!(
+        executor
+            .routing()
+            .unwrap()
+            .last_release_count(bias, EpId(0)),
         0,
         "canonical initializer storage is owned by the child executor/WeightStore, not duplicated \
          as a heterogeneous resident"
@@ -7158,10 +7248,8 @@ fn check_ordered_host_offers(
         &limits,
     )
     .unwrap();
-    assert!(matches!(
-        whole,
-        crate::session_plan::SessionPlan::Selected(_)
-    ));
+    assert!(whole.single().is_some());
+    assert!(whole.native_regions_inline());
     assert!(
         compiles
             .iter()
@@ -7177,7 +7265,7 @@ fn check_ordered_host_offers(
             ));
         }
     }
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+    let Some(execution) = plan.routing() else {
         panic!("ordered Host offers should form a complete compiled mix");
     };
     assert_eq!(execution.plan.partitions.len(), 2);
@@ -7235,7 +7323,7 @@ fn check_ordered_host_offers(
     )
     .unwrap();
     assert_eq!(forks.load(Ordering::Relaxed), 1);
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &plan else {
+    let Some(execution) = plan.routing() else {
         panic!("a wrapped fallback should supply a compiled Host region");
     };
     assert_eq!(execution.plan.partitions.len(), 2);
@@ -7550,7 +7638,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
     assert!(report.contains("1 node(s) on async_accel_ep"));
     assert!(report.contains("1 node(s) on cpu_ep"));
     assert!(report.contains("2 cross-provider transfer(s)"));
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &mixed else {
+    let Some(execution) = mixed.routing() else {
         panic!("ordered providers and CPU fallback should form a mixed plan");
     };
     let [first, second, fallback] = execution.plan.partitions.as_slice() else {
@@ -7580,7 +7668,7 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
         &OnnxLoadLimits::default(),
     )
     .unwrap();
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &legacy_fallback else {
+    let Some(execution) = legacy_fallback.routing() else {
         panic!("a fallback without a compiled context should retain ordinary mixed placement");
     };
     let fallback = execution
@@ -7782,9 +7870,20 @@ fn classified_heterogeneous_plan_still_executes_byte_identically() {
         other => panic!("expected Heterogeneous, got {other:?}"),
     };
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
-    assert_eq!(executor.primary_device(), providers[0].provider.device_id());
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(
+        executor.routing().unwrap().primary_device(),
+        providers[0].provider.device_id()
+    );
     let hetero = executor.run(&[("x", &x)]).unwrap();
     assert_byte_identical(&hetero, &reference(&graph, &[("x", &x)]));
 }
@@ -7820,11 +7919,12 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
     };
     let first_boundary = boundary("t0");
     let second_boundary = boundary("t1");
-    let mut executor = HeterogeneousExecutor::build(
+    let mut executor = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -7832,23 +7932,42 @@ fn accel_cpu_accel_executes_with_two_planned_transfers_and_owned_lifetimes() {
     let x = Tensor::from_f32(&[4], &[-1.0, 2.0, -3.0, 4.0]).unwrap();
     let output = executor.run(&[("x", &x)]).unwrap();
     assert_eq!(output[0].to_vec_f32(), vec![-0.0, -2.0, -0.0, -4.0]);
-    assert_eq!(executor.last_transfer_count(), 2);
+    assert_eq!(executor.routing().unwrap().last_transfer_count(), 2);
     for (value, source, destination) in [
         (first_boundary, EpId(0), EpId(1)),
         (second_boundary, EpId(1), EpId(0)),
     ] {
-        assert_eq!(executor.last_release_count(value, source), 1);
-        assert_eq!(executor.last_release_count(value, destination), 1);
+        assert_eq!(
+            executor
+                .routing()
+                .unwrap()
+                .last_release_count(value, source),
+            1
+        );
+        assert_eq!(
+            executor
+                .routing()
+                .unwrap()
+                .last_release_count(value, destination),
+            1
+        );
     }
     assert!(
         executor
-            .placement_report()
+            .heterogeneous_placement_report()
+            .unwrap()
             .contains("2 node(s) on accel_ep")
     );
-    assert!(executor.placement_report().contains("1 node(s) on cpu_ep"));
     assert!(
         executor
-            .placement_report()
+            .heterogeneous_placement_report()
+            .unwrap()
+            .contains("1 node(s) on cpu_ep")
+    );
+    assert!(
+        executor
+            .heterogeneous_placement_report()
+            .unwrap()
             .contains("2 cross-provider transfer(s)")
     );
 }
@@ -8153,11 +8272,12 @@ fn mixed_string_outputs_stay_host_owned_and_keep_graph_order() {
         },
     ];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let mut executor = HeterogeneousExecutor::build(
+    let mut executor = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -8169,7 +8289,7 @@ fn mixed_string_outputs_stay_host_owned_and_keep_graph_order() {
     )
     .unwrap();
     let outputs = executor.run(&[("x", &x), ("text", &text)]).unwrap();
-    assert_eq!(executor.last_transfer_count(), 1);
+    assert_eq!(executor.routing().unwrap().last_transfer_count(), 1);
     assert_eq!(outputs[0].to_vec_f32(), vec![-1.0, -2.0, -3.0, -4.0]);
     assert_eq!(outputs[1].to_vec_f32(), vec![1.0, 0.0, 1.0, 0.0]);
     assert_eq!(outputs[2].as_strings().unwrap(), &["aa", "bb", "aa", ""]);
@@ -8177,13 +8297,7 @@ fn mixed_string_outputs_stay_host_owned_and_keep_graph_order() {
     assert!(outputs[2].device_ptr().is_null());
 }
 
-fn transfer_fixture(
-    graph: &Graph,
-) -> (
-    HeterogeneousExecutor,
-    Arc<AcceleratorEp>,
-    Arc<AsyncAcceleratorEp>,
-) {
+fn transfer_fixture(graph: &Graph) -> (SessionPlan, Arc<AcceleratorEp>, Arc<AsyncAcceleratorEp>) {
     let mut source = AcceleratorEp::new(vec!["Relu", "Abs"]);
     source.device = DeviceId::cpu();
     let source = Arc::new(source);
@@ -8201,9 +8315,16 @@ fn transfer_fixture(
     let limits = OnnxLoadLimits::default();
     let placement = plan(graph, &providers, &limits).unwrap();
     assert_eq!(placement.partitions.len(), 2);
-    let executor =
-        HeterogeneousExecutor::build(placement, graph, &weights(), &providers, None, &limits)
-            .unwrap();
+    let executor = SessionPlan::build(
+        placement,
+        graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     (executor, source, dest)
 }
 
@@ -8292,7 +8413,7 @@ fn async_transfer_batch_keeps_earlier_copies_on_partial_submission() {
     ));
     graph.set_outputs(vec![sum]);
     let (mut executor, source, dest) = transfer_fixture(&graph);
-    assert_eq!(executor.plan.transfers.len(), 2);
+    assert_eq!(executor.routing().unwrap().plan.transfers.len(), 2);
     let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
     *dest.fault.lock().unwrap() = Some(CopyFault::SecondSubmission);
     let error = executor.run(&[("x", &input)]).unwrap_err();
@@ -8364,11 +8485,12 @@ fn async_destination_waits_for_transfer_before_consumer_runs() {
         cpu_slot(1),
     ];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let mut executor = HeterogeneousExecutor::build(
+    let mut executor = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -8419,7 +8541,15 @@ fn mixed_region_uses_one_live_generation_and_rolls_back_only_the_rejected_build(
     let build = |op| {
         let graph = build_chain(&[op, "Neg"]);
         let plan = plan(&graph, &providers, &limits).unwrap();
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits)
+        SessionPlan::build(
+            plan,
+            &graph,
+            &weights(),
+            &providers,
+            &providers[0].provider,
+            None,
+            &limits,
+        )
     };
     let mut live = build("Relu").unwrap();
     let original = audit.compiled.lock().unwrap()[0];
@@ -8469,10 +8599,16 @@ fn assigned_region_does_not_probe_a_second_cuda_factory_before_compilation() {
     let limits = OnnxLoadLimits::default();
     let graph = build_chain(&["Relu", "Neg"]);
     let plan = plan(&graph, &providers, &limits).unwrap();
-    let execution =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
-    let mut executor =
-        crate::session_plan::SessionPlan::mixed(execution, &providers[1].provider).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[1].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     let initial = executor
         .native_regions()
         .map(|e| e.cache_stats().misses)
@@ -8526,8 +8662,16 @@ fn a_private_view_uses_the_region_executor_without_escaping_its_binding() {
     let plan = plan(&graph, &providers, &limits).unwrap();
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].outputs, [negated]);
-    let mut executor =
-        HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits).unwrap();
+    let mut executor = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .unwrap();
     for values in [[-1., 2., 3., -4., 5., -6.], [7., -8., -9., 10., -11., 12.]] {
         let input = Tensor::from_f32(&[2, 3], &values).unwrap();
         let feeds = [("x", &input)];
@@ -8535,9 +8679,17 @@ fn a_private_view_uses_the_region_executor_without_escaping_its_binding() {
     }
     graph.add_output(transposed);
     let plan = super::plan(&graph, &providers, &limits).unwrap();
-    let error = HeterogeneousExecutor::build(plan, &graph, &weights(), &providers, None, &limits)
-        .err()
-        .expect("an escaping view requires a materializing kernel");
+    let error = SessionPlan::build(
+        plan,
+        &graph,
+        &weights(),
+        &providers,
+        &providers[0].provider,
+        None,
+        &limits,
+    )
+    .err()
+    .expect("an escaping view requires a materializing kernel");
     assert!(error.to_string().contains("aliased/view output"), "{error}");
 }
 
@@ -8546,11 +8698,12 @@ fn view_producing_kernel_is_rejected_before_partition_execution() {
     let graph = build_chain(&["Transpose"]);
     let providers = vec![cpu_slot(0)];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let error = HeterogeneousExecutor::build(
+    let error = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -8597,11 +8750,12 @@ fn host_kernel_sized_unique_is_rejected_before_partition_execution() {
             .collect::<HashSet<_>>(),
         HashSet::from([EpId(0), EpId(1)])
     );
-    let error = HeterogeneousExecutor::build(
+    let error = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -8631,11 +8785,12 @@ fn real_cuda_device_workspace_unique_hits_the_generic_gate() {
         },
     ];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let error = HeterogeneousExecutor::build(
+    let error = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -8676,11 +8831,12 @@ fn host_kernel_sized_nms_is_rejected_despite_static_declared_output() {
 
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let error = HeterogeneousExecutor::build(
+    let error = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -8714,11 +8870,12 @@ fn device_workspace_kernel_sized_policy_hits_the_same_capability_gate() {
 
     let providers = vec![accel_slot(0, vec!["Relu"]), device_sized_slot(1)];
     let plan = plan(&graph, &providers, &OnnxLoadLimits::default()).unwrap();
-    let error = HeterogeneousExecutor::build(
+    let error = SessionPlan::build(
         plan,
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &OnnxLoadLimits::default(),
     )
@@ -8971,11 +9128,12 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         crate::OpsetConversionPolicy::None,
     ] {
         let plan = plan(&graph, &providers, &limits).unwrap();
-        let mut exec = HeterogeneousExecutor::build_with_logging(
+        let mut exec = SessionPlan::build_with_logging(
             plan,
             &graph,
             &weights(),
             &providers,
+            &providers[0].provider,
             None,
             false,
             crate::PreparationOptions {
@@ -8988,12 +9146,12 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
         )
         .unwrap();
         assert_eq!(exec.graph().opset_import(""), Some(17));
-        assert_eq!(exec.partitions.len(), 3);
-        for partition in &exec.partitions {
-            let PartitionRunner::Native(executor) = &partition.runner else {
+        assert_eq!(exec.routing().unwrap().partitions.len(), 3);
+        for partition in &exec.routing().unwrap().partitions {
+            let PartitionRunner::Native(index) = &partition.runner else {
                 panic!("expected an ordinary partition executor");
             };
-            let candidate = executor.graph();
+            let candidate = exec.native_regions().as_slice()[index.0].graph();
             let version = if partition.partition.ep == EpId(1) {
                 29
             } else {
@@ -9003,7 +9161,7 @@ fn private_partition_upgrades_keep_transfer_ids_and_source_versions() {
             assert_eq!(candidate.ir_version, Some(9));
         }
         assert_byte_identical(&exec.run(&feeds).unwrap(), &expected);
-        assert_eq!(exec.last_transfer_count, 2);
+        assert_eq!(exec.routing().unwrap().last_transfer_count, 2);
     }
 }
 
@@ -9056,18 +9214,17 @@ fn mixed_host_output_uses_terminal_owner_and_preserves_unbound_order() {
     graph.set_outputs(vec![y, x, relu, x, y, relu]);
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
-    let regions = HeterogeneousExecutor::build(
+    let regions = SessionPlan::build(
         plan(&graph, &providers, &limits).unwrap(),
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &limits,
     )
     .unwrap();
-    let mut session = InferenceSession::from_region_plan(
-        crate::session_plan::SessionPlan::mixed(regions, &providers[1].provider).unwrap(),
-    );
+    let mut session = InferenceSession::from_region_plan(regions);
     let mut out = Tensor::from_f32(&[4], &[99.; 4]).unwrap();
     let address = out.as_bytes().as_ptr();
     let mut second = Tensor::from_f32(&[4], &[77.; 4]).unwrap();
@@ -9141,11 +9298,12 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
     let graph = build_chain(&["Relu", "Neg"]);
     let providers = vec![accel_slot(0, vec!["Relu"]), cpu_slot(1)];
     let limits = OnnxLoadLimits::default();
-    let mut regions = HeterogeneousExecutor::build(
+    let mut regions = SessionPlan::build(
         plan(&graph, &providers, &limits).unwrap(),
         &graph,
         &weights(),
         &providers,
+        &providers[0].provider,
         None,
         &limits,
     )
@@ -9155,13 +9313,18 @@ fn mixed_host_alias_rejects_cross_region_mutation_before_dispatch() {
         .map(|region| region.cache_stats().misses)
         .collect::<Vec<_>>();
     let mut state = Tensor::from_f32(&[4], &[3.; 4]).unwrap();
-    assert!(regions.host_alias_writer("x", "t1", "x").is_none());
+    assert!(
+        regions
+            .routing()
+            .unwrap()
+            .host_alias_writer(regions.native_regions().as_slice(), "x", "t1", "x")
+            .is_none()
+    );
     let binding = crate::ExternalTensorBinding::alias_host("x", "t1", &mut state);
     // SAFETY: exclusive synchronous Host state. The requested writer is
     // distinct from the reader and must be rejected during admission.
-    let error =
-        unsafe { regions.run_external_host(RegionInputs::Tensors(&[]), &mut [binding], None) }
-            .unwrap_err();
+    let error = unsafe { regions.run_external(RegionInputs::Tensors(&[]), &mut [binding], None) }
+        .unwrap_err();
     assert!(error.to_string().contains("read exclusively"), "{error}");
     assert_eq!(state.to_vec_f32(), [3.; 4]);
     assert!(
@@ -9323,7 +9486,7 @@ fn deferred_region_session(
             .collect::<Vec<_>>(),
         [writer, independent, dependent]
     );
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = &session.exec else {
+    let Some(execution) = session.exec.routing() else {
         panic!("expected the Device writer and two Host regions");
     };
     let device = plan.partitions[0].ep;
@@ -9754,6 +9917,10 @@ fn ordinary_governed_session_records_one_complete_device_region() {
         .execution_provider(device)
         .build()
         .unwrap();
+    assert!(session.exec.single().is_none());
+    assert_eq!(session.exec.native_regions().len(), 0);
+    session.set_main_exec_pin_workspace_lane(true);
+    assert!(!session.main_exec_workspace_lane_pinned());
     let plan = session
         .heterogeneous_plan()
         .expect("ordinary whole Device placement");
@@ -9924,7 +10091,8 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
         )
     };
     let (graph, writer) = deferred_device_graph();
-    let crate::session_plan::SessionPlan::Mixed { execution, .. } = build(graph).unwrap() else {
+    let compiled = build(graph).unwrap();
+    let Some(execution) = compiled.routing() else {
         panic!("assigned slot must use the region plan");
     };
     assert_eq!(execution.plan.node_placement[&writer], EpId(0));
@@ -10011,9 +10179,10 @@ fn ordinary_governed_session_compiles_only_the_uncovered_suffix_on_host() {
         "plugin_ordered_regions.c",
     );
     let (fixture, _, stats) = deferred_region_provider(path, "ordered");
-    let host = CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap();
+    let host: Arc<dyn ExecutionProvider> =
+        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
     let provider =
-        crate::PluginExecutionProvider::new(fixture.spec().clone(), Arc::new(host)).unwrap();
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone()).unwrap();
     let (mut graph, writer) = deferred_device_graph();
     let middle = graph.outputs()[0];
     let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
@@ -10034,6 +10203,10 @@ fn ordinary_governed_session_compiles_only_the_uncovered_suffix_on_host() {
         return;
     }
     let mut session = built.unwrap();
+    assert!(
+        Arc::ptr_eq(session.exec.allocation_provider(), &host),
+        "the compiler fork must not replace the original session allocation owner"
+    );
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].nodes, [writer]);
@@ -10903,6 +11076,24 @@ fn ordered_device_fence_follows_independent_cpu_and_precedes_dependent_cpu() {
     );
     let address = crate::plugin_provider::domain_tests::readback_address(&path);
     let (mut session, ledger, stats) = deferred_region_session(path, "ordered", true);
+    let routes = session.exec.routing().unwrap();
+    let native_ids: Vec<_> = routes
+        .partitions
+        .iter()
+        .filter_map(|part| match part.runner {
+            PartitionRunner::Native(index) => Some(index.0),
+            PartitionRunner::Device(_) => None,
+        })
+        .collect();
+    assert!(matches!(
+        routes.partitions[0].runner,
+        PartitionRunner::Device(_)
+    ));
+    assert_eq!(
+        native_ids,
+        (0..session.exec.native_regions().len()).collect::<Vec<_>>()
+    );
+    assert!(!native_ids.is_empty());
     let mut lane = session.execution_lane();
     let mut run = |x: f32, idx: i64| {
         let x = Tensor::from_f32(&[1], &[x]).unwrap();
