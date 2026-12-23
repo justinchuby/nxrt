@@ -251,6 +251,13 @@ standard ONNX `SAME_UPPER` for symbolic image sizes. `MobileNetV2Model` and
 classifier backbones can also return the unpooled NCHW feature map. The
 initial profile supports `output_stride=32` with no dilated stage overrides.
 
+`PoolFormerModel` and `PoolFormerForImageClassification` support symbolic
+image height and width. Patch convolutions, single-group normalization, and
+optional LayerScale retain their original weights. Pooling excludes padding
+from the token-mixing average. Feature extraction returns the unnormalized
+NCHW backbone map; the classifier alone applies final GroupNorm and spatial
+mean before the affine head. Input sizes must remain valid at each patch stage.
+
 `ConvNextForImageClassification` and `ConvNextV2ForImageClassification`
 also admit symbolic image height and width. They retain the original
 depthwise and pointwise weights, with LayerScale for V1 or Global Response

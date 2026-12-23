@@ -19,6 +19,8 @@ mod mobilenet;
 mod modernbert;
 #[path = "support/mpnet_native.rs"]
 mod mpnet;
+#[path = "support/poolformer_native.rs"]
+mod poolformer;
 #[path = "support/resnet_native.rs"]
 mod resnet;
 #[path = "support/sequence_classification_native.rs"]

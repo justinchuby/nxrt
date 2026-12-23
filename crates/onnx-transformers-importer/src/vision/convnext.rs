@@ -1,4 +1,4 @@
-use super::{PreparedVision, VisionDefinition, VisionKind, label_rows};
+use super::{PreparedVision, VisionDefinition, VisionKind, label_rows, spatial_projection};
 use crate::{Roles, config::declared_dtype};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
@@ -6,7 +6,6 @@ use nxrt_loader::AdmittedSafeTensors;
 use nxrt_mobius::{
     models::convnext::{
         ChannelNorm, ConvNext, ConvNextBlock, ConvNextHead, ConvNextStage, Response,
-        SpatialProjection,
     },
     nn::Activation,
 };
@@ -179,23 +178,6 @@ fn norm(roles: &mut Roles<'_>, stem: &str, width: usize, epsilon: f32) -> Result
     })
 }
 
-fn spatial(
-    roles: &mut Roles<'_>,
-    stem: &str,
-    shape: [usize; 4],
-    stride: usize,
-    padding: usize,
-    groups: usize,
-) -> Result<SpatialProjection> {
-    Ok(SpatialProjection {
-        weight: roles.take(&format!("{stem}.weight"), &shape)?,
-        bias: roles.take(&format!("{stem}.bias"), &[shape[0]])?,
-        stride,
-        padding,
-        groups,
-    })
-}
-
 fn definition(
     c: Config,
     g: Geometry,
@@ -222,7 +204,7 @@ fn definition(
     let patch_name = format!("{prefix}{PATCH}");
     let mut roles = Roles::new(source, &format!("{patch_name}.weight"), dtype)?;
     let mut width = c.hidden_sizes[0];
-    let stem = spatial(
+    let stem = spatial_projection(
         &mut roles,
         &patch_name,
         [width, g.channels, g.patch, g.patch],
@@ -249,7 +231,7 @@ fn definition(
                     width,
                     STAGE_EPSILON,
                 )?,
-                spatial(
+                spatial_projection(
                     &mut roles,
                     &format!("{root}.downsampling_layer.1"),
                     [out, width, 2, 2],
@@ -275,7 +257,14 @@ fn definition(
                 Response::None
             };
             blocks.push(ConvNextBlock {
-                spatial: spatial(&mut roles, &path("dwconv"), [width, 1, 7, 7], 1, 3, width)?,
+                spatial: spatial_projection(
+                    &mut roles,
+                    &path("dwconv"),
+                    [width, 1, 7, 7],
+                    1,
+                    3,
+                    width,
+                )?,
                 norm: norm(&mut roles, &path("layernorm"), width, STAGE_EPSILON)?,
                 expand: roles.linear(&path("pwconv1"), inner, width, true)?,
                 contract: roles.linear(&path("pwconv2"), width, inner, true)?,

@@ -1,20 +1,13 @@
 //! Source-neutral ConvNeXt-class image classification with channel-last block math.
+use super::spatial_conv::{SpatialProjection, parameter, shaped_parameter};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
     nn::{Activation, LayerNorm, Linear, read_parameter},
 };
-use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{DataType, Graph};
 use std::collections::BTreeMap;
-
-pub struct SpatialProjection {
-    pub weight: String,
-    pub bias: String,
-    pub stride: usize,
-    pub padding: usize,
-    pub groups: usize,
-}
 
 pub struct ChannelNorm {
     pub scale: String,
@@ -62,22 +55,11 @@ fn invalid(message: impl std::fmt::Display) -> MobiusError {
 
 impl ConvNext {
     fn parameter(&self, name: &str) -> Result<Parameter> {
-        self.tensors
-            .get(name)
-            .cloned()
-            .map(Parameter::new)
-            .ok_or_else(|| invalid(format!("missing original parameter {name:?}")))
+        parameter(&self.tensors, name)
     }
 
     fn shaped_parameter(&self, name: &str, dims: &[usize]) -> Result<Parameter> {
-        let p = self.parameter(name)?;
-        if p.binding().logical_shape != dims {
-            return Err(invalid(format!(
-                "{name:?} has shape {:?}, expected {dims:?}; restore the matching model weights",
-                p.binding().logical_shape
-            )));
-        }
-        Ok(p)
+        shaped_parameter(&self.tensors, name, dims)
     }
 
     fn conv(
@@ -87,51 +69,7 @@ impl ConvNext {
         channels: usize,
         projection: &SpatialProjection,
     ) -> Result<(Value, usize)> {
-        let weight = self.parameter(&projection.weight)?;
-        let [out, inp, h, w] = *weight.binding().logical_shape.as_slice() else {
-            return Err(invalid(format!(
-                "{:?} requires original rank-four convolution storage",
-                projection.weight
-            )));
-        };
-        let groups = projection.groups;
-        if groups == 0
-            || !channels.is_multiple_of(groups)
-            || !out.is_multiple_of(groups)
-            || out == 0
-            || channels / groups != inp
-            || h == 0
-            || w == 0
-        {
-            return Err(invalid(format!(
-                "{:?} cannot map {channels} channels with {groups} groups; restore the original convolution geometry",
-                projection.weight
-            )));
-        }
-        let stride = i64::try_from(projection.stride)
-            .ok()
-            .filter(|&n| n > 0)
-            .ok_or_else(|| invalid("convolution stride must be positive and fit ONNX Int64"))?;
-        let pad = i64::try_from(projection.padding)
-            .map_err(|_| invalid("convolution padding exceeds ONNX Int64"))?;
-        let group =
-            i64::try_from(groups).map_err(|_| invalid("convolution groups exceed ONNX Int64"))?;
-        let weight = read_parameter(op, &weight, DataType::Float32)?;
-        let bias = read_parameter(
-            op,
-            &self.shaped_parameter(&projection.bias, &[out])?,
-            DataType::Float32,
-        )?;
-        let y = op.onnx(
-            "Conv",
-            &[x.into(), (&weight).into(), (&bias).into()],
-            &[
-                ("strides", Attribute::Ints(vec![stride; 2])),
-                ("pads", Attribute::Ints(vec![pad; 4])),
-                ("group", Attribute::Int(group)),
-            ],
-        )?;
-        Ok((y, out))
+        projection.forward(op, &self.tensors, x, channels)
     }
 
     fn norm(

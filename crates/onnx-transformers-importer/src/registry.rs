@@ -9,7 +9,7 @@ use crate::{
     bloom, falcon, gpt, gpt_neo, gpt_neox, mpt, opt,
     resolver::PreparedDecoder,
     t5::{self, PreparedEncoderDecoder},
-    vision::{PreparedVision, VisionKind, convnext, dinov2, mobilenet, resnet, vit},
+    vision::{PreparedVision, VisionKind, convnext, dinov2, mobilenet, poolformer, resnet, vit},
 };
 use anyhow::Result;
 use nxrt_mobius::models::dense::RotaryLayout;
@@ -461,6 +461,7 @@ const VISION_PREPARERS: &[(&str, VisionPrepare)] = &[
     ("vit_msn", vit::prepare_msn),
     ("resnet", resnet::prepare),
     ("mobilenet_v2", mobilenet::prepare),
+    ("poolformer", poolformer::prepare),
     ("dinov2", dinov2::prepare),
     ("dinov2_with_registers", dinov2::prepare_with_registers),
 ];

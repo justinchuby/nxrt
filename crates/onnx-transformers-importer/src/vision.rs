@@ -1,6 +1,7 @@
 pub(crate) mod convnext;
 pub(crate) mod dinov2;
 pub(crate) mod mobilenet;
+pub(crate) mod poolformer;
 pub(crate) mod resnet;
 pub(crate) mod vit;
 
@@ -16,7 +17,9 @@ use nxrt_mobius::models::{
     conv_norm::{ConvActivation, ConvBatchNorm, ConvPadding},
     convnext::ConvNext,
     mobilenet::MobileNet,
+    poolformer::PoolFormer,
     resnet::ResNet,
+    spatial_conv::SpatialProjection,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
@@ -26,6 +29,7 @@ pub(crate) enum VisionDefinition {
     Residual(Box<ResNet>),
     ConvNext(Box<ConvNext>),
     MobileNet(Box<MobileNet>),
+    PoolFormer(Box<PoolFormer>),
 }
 
 pub(crate) type PreparedVision = Box<dyn FnOnce(&AdmittedSafeTensors) -> Result<VisionDefinition>>;
@@ -145,6 +149,23 @@ pub(super) fn normalized_conv(
     })
 }
 
+pub(super) fn spatial_projection(
+    roles: &mut crate::Roles<'_>,
+    stem: &str,
+    shape: [usize; 4],
+    stride: usize,
+    padding: usize,
+    groups: usize,
+) -> Result<SpatialProjection> {
+    Ok(SpatialProjection {
+        weight: roles.take(&format!("{stem}.weight"), &shape)?,
+        bias: roles.take(&format!("{stem}.bias"), &[shape[0]])?,
+        stride,
+        padding,
+        groups,
+    })
+}
+
 /// A batch-one image classifier with Float32 `pixel_values` and raw `logits`.
 pub struct ImportedImageClassifier {
     pub graph: Graph,
@@ -221,6 +242,19 @@ struct VisionGeometry {
     projected_width: usize,
 }
 
+impl VisionGeometry {
+    fn spatial((graph, channels): (Graph, usize)) -> (Self, Graph) {
+        (
+            Self {
+                pixel_dimensions: None,
+                tokens: None,
+                projected_width: channels,
+            },
+            graph,
+        )
+    }
+}
+
 fn import_vision(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -256,37 +290,16 @@ fn import_vision(
             )
         }
         VisionDefinition::Residual(definition) => {
-            let (graph, width) = definition.build(options.graph_limits)?;
-            (
-                VisionGeometry {
-                    pixel_dimensions: None,
-                    tokens: None,
-                    projected_width: width,
-                },
-                graph,
-            )
+            VisionGeometry::spatial(definition.build(options.graph_limits)?)
         }
         VisionDefinition::ConvNext(definition) => {
-            let (graph, width) = definition.build(options.graph_limits)?;
-            (
-                VisionGeometry {
-                    pixel_dimensions: None,
-                    tokens: None,
-                    projected_width: width,
-                },
-                graph,
-            )
+            VisionGeometry::spatial(definition.build(options.graph_limits)?)
         }
         VisionDefinition::MobileNet(definition) => {
-            let (graph, width) = definition.build(options.graph_limits)?;
-            (
-                VisionGeometry {
-                    pixel_dimensions: None,
-                    tokens: None,
-                    projected_width: width,
-                },
-                graph,
-            )
+            VisionGeometry::spatial(definition.build(options.graph_limits)?)
+        }
+        VisionDefinition::PoolFormer(definition) => {
+            VisionGeometry::spatial(definition.build(options.graph_limits)?)
         }
     };
     let (graph, weights) = bind_graph_keyed_weights(

@@ -17,7 +17,9 @@ pub mod encoder;
 mod fixed_attention;
 pub mod hybrid;
 pub mod mobilenet;
+pub mod poolformer;
 pub mod resnet;
+pub mod spatial_conv;
 
 pub mod decoder;
 pub mod hybrid_causal;
