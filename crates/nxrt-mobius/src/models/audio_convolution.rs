@@ -72,6 +72,17 @@ impl AudioConvolution {
                 self.weight.binding().name,
             )));
         }
+        self.apply(op, value, 1, dilation as i64, padding as i64)
+    }
+
+    pub(super) fn apply(
+        &self,
+        op: &mut OpBuilder<'_>,
+        value: &Value,
+        stride: i64,
+        dilation: i64,
+        padding: i64,
+    ) -> Result<Value> {
         let weight = read_parameter(op, &self.weight, FLOAT)?;
         let bias = read_parameter(op, &self.bias, FLOAT)?;
         conv(
@@ -80,10 +91,10 @@ impl AudioConvolution {
             &weight,
             Some(&bias),
             ConvGeometry {
-                strides: &[1],
-                dilations: &[dilation as i64],
-                pads_begin: &[padding as i64],
-                pads_end: &[padding as i64],
+                strides: &[stride],
+                dilations: &[dilation],
+                pads_begin: &[padding],
+                pads_end: &[padding],
                 groups: 1,
             },
         )

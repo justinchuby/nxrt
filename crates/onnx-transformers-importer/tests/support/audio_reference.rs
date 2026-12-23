@@ -3,18 +3,30 @@ use super::Weights;
 pub(super) type Rows = Vec<Vec<f32>>;
 
 pub(super) fn filter(w: &Weights, name: &str, x: &[Vec<f32>], dilation: usize) -> Rows {
+    let taps = w[&format!("{name}.weight")].shape[2];
+    filter_strided(w, name, x, dilation, 1, (taps - 1) * dilation / 2)
+}
+
+pub(super) fn filter_strided(
+    w: &Weights,
+    name: &str,
+    x: &[Vec<f32>],
+    dilation: usize,
+    stride: usize,
+    padding: usize,
+) -> Rows {
     let kernel = &w[&format!("{name}.weight")];
     let bias = &w[&format!("{name}.bias")].values;
     let [out, input, taps]: [usize; 3] = kernel.shape.as_slice().try_into().unwrap();
-    let padding = (taps - 1) * dilation / 2;
-    (0..x.len())
+    let frames = (x.len() + 2 * padding - 1 - (taps - 1) * dilation) / stride + 1;
+    (0..frames)
         .map(|t| {
             (0..out)
                 .map(|o| {
                     let mut value = bias[o];
                     for c in 0..input {
                         for k in 0..taps {
-                            if let Some(frame) = (t + k * dilation)
+                            if let Some(frame) = (t * stride + k * dilation)
                                 .checked_sub(padding)
                                 .and_then(|n| x.get(n))
                             {

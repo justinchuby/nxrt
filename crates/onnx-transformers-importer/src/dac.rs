@@ -1,4 +1,4 @@
-//! DAC waveform synthesis at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
+//! DAC waveform coding at Transformers 7c10499824af65dad91c0f7e0122ab6282d5994c.
 
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
@@ -11,7 +11,9 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     audio_convolution::AudioConvolution,
-    dac::{DacCodebook, DacDecoder, DacResidual, DacUpsample},
+    dac::{
+        DacCodebook, DacDecoder, DacDownsample, DacEncoder, DacQuantizer, DacResidual, DacUpsample,
+    },
 };
 use serde::{Deserialize, de::IgnoredAny};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
@@ -35,6 +37,53 @@ pub struct ImportedDacDecoder {
     pub sampling_rate: u32,
 }
 
+pub struct ImportedDacEncoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub sampling_rate: u32,
+    /// Smallest input length that gives every downsampling stage a nonempty output.
+    pub minimum_samples: usize,
+}
+
+/// Import inference-only DAC encoding from original dense Float32 SafeTensors.
+/// Supply Float32 `input_values` `[batch, 1, samples]` of at least
+/// `minimum_samples`. Select a nonempty prefix or omit it to use every
+/// configured codebook. The outputs are Float32 `quantized_representation`
+/// `[batch, hidden_size, frames]`, Int64 `audio_codes` `[batch, codebooks, frames]`,
+/// and Float32 `projected_latents` `[batch, codebooks * codebook_dim, frames]`.
+pub fn import_dac_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    codebooks: Option<NonZeroUsize>,
+) -> Result<ImportedDacEncoder> {
+    let config = read_config(directory, options)?;
+    let (width, minimum_samples) = config.validate(codebooks)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = config
+        .bind_encoder(
+            &source,
+            width,
+            codebooks.map_or(config.n_codebooks, NonZeroUsize::get),
+        )?
+        .build(options.graph_limits)
+        .context(
+            "build the standard ONNX DAC encoder; check original waveform and codebook geometry",
+        )?;
+    let (artifact, weights) = bind_component(
+        "dac_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedDacEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        sampling_rate: config.sampling_rate,
+        minimum_samples,
+    })
+}
+
 /// Import inference-only waveform decoding from original dense Float32 DAC
 /// SafeTensors. The selected input has a nonempty frame axis. `audio_values`
 /// is Float32 `[batch, samples]`; each upsampling stage of stride `s`
@@ -45,22 +94,22 @@ pub fn import_dac_decoder_checkpoint(
     options: ImportOptions,
     input: DacDecoderInput,
 ) -> Result<ImportedDacDecoder> {
-    ensure!(
-        options.context_limit.is_none(),
-        "DAC waveform decoding does not take a text context_limit; supply audio codes or quantized frames"
-    );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let identity = checkpoint_identity(&bytes)?;
-    ensure!(
-        identity.model_type == "dac",
-        "DAC decoding requires model_type=\"dac\", got {:?}; use the original DAC config",
-        identity.model_type
-    );
-    let config: Config = serde_json::from_slice(&bytes)
-        .context("read DAC config.json; supply the original dense codec config")?;
-    let width = config.validate(input)?;
+    let config = read_config(directory, options)?;
+    let count = match input {
+        DacDecoderInput::Codes(count) => Some(count),
+        DacDecoderInput::QuantizedRepresentation => None,
+    };
+    let (width, _) = config.validate(count)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let (decoder, codebooks) = config.bind(&source, width, input)?;
+    let mut roles = roles(&source)?;
+    let decoder = config.bind_decoder(&mut roles, width)?;
+    let codebooks = count
+        .map(|count| {
+            (0..count.get())
+                .map(|i| config.bind_codebook(&mut roles, i, width))
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
     let graph = decoder
         .build(options.graph_limits, codebooks.as_deref())
         .context(
@@ -77,6 +126,22 @@ pub fn import_dac_decoder_checkpoint(
         weights,
         sampling_rate: config.sampling_rate,
     })
+}
+
+fn read_config(directory: &Path, options: ImportOptions) -> Result<Config> {
+    ensure!(
+        options.context_limit.is_none(),
+        "DAC waveform coding does not take a text context_limit; supply waveform samples, audio codes, or quantized frames"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let identity = checkpoint_identity(&bytes)?;
+    ensure!(
+        identity.model_type == "dac",
+        "DAC requires model_type=\"dac\", got {:?}; use the original DAC config",
+        identity.model_type
+    );
+    serde_json::from_slice(&bytes)
+        .context("read DAC config.json; supply the original dense codec config")
 }
 
 #[derive(Deserialize)]
@@ -100,8 +165,7 @@ struct Config {
     _name_or_path: Option<IgnoredAny>,
     #[serde(rename = "transformers_version")]
     _transformers_version: Option<IgnoredAny>,
-    // Some original configs serialize a stale hop length. Decode geometry is
-    // determined by the actual transpose convolutions and their padding.
+    // Some original configs serialize a stale hop length. Use convolution geometry.
     #[serde(rename = "hop_length")]
     _hop_length: Option<IgnoredAny>,
     #[serde(rename = "quantizer_dropout")]
@@ -143,20 +207,20 @@ impl Config {
         self.downsampling_ratios.iter().rev().copied()
     }
 
-    fn validate(&self, input: DacDecoderInput) -> Result<usize> {
+    fn validate(&self, count: Option<NonZeroUsize>) -> Result<(usize, usize)> {
         ensure!(
             self.architectures
                 .as_deref()
                 .is_none_or(|a| a == ["DacModel"]),
-            "DAC decoding expects DacModel, got {:?}; restore the original codec config",
+            "DAC expects DacModel, got {:?}; restore the original codec config",
             self.architectures
         );
         let dtype = declared_dtype(self.dtype.as_deref(), self.torch_dtype.as_deref())?;
         ensure!(
             dtype == Some(FLOAT),
-            "DAC decoding requires explicitly declared original Float32 weights, got {dtype:?}; do not retype model tensors"
+            "DAC requires explicitly declared original Float32 weights, got {dtype:?}; do not retype model tensors"
         );
-        if let DacDecoderInput::Codes(count) = input {
+        if let Some(count) = count {
             ensure!(
                 count.get() <= self.n_codebooks,
                 "DAC selected {count} codebooks but the config declares {}; select a nonempty original prefix",
@@ -207,26 +271,15 @@ impl Config {
             self.downsampling_ratios,
             self.upsampling_ratios
         );
-        Ok(width)
+        let minimum_samples = self
+            .upsampling()
+            .fold(1, |frames, stride| frames * stride - (stride % 2));
+        Ok((width, minimum_samples))
     }
 
-    fn bind(
-        &self,
-        source: &AdmittedSafeTensors,
-        width: usize,
-        input: DacDecoderInput,
-    ) -> Result<(DacDecoder, Option<Vec<DacCodebook>>)> {
-        ensure!(
-            source.tensors().count() <= 16_384,
-            "DAC checkpoint exceeds 16384 tensors; supply a smaller original codec"
-        );
-        let mut roles = Roles {
-            source: source.tensors().collect(),
-            bindings: Default::default(),
-            dtype: FLOAT,
-        };
+    fn bind_decoder(&self, roles: &mut Roles<'_>, width: usize) -> Result<DacDecoder> {
         let mut channels = self.decoder_hidden_size;
-        let stem = convolution(&mut roles, "decoder.conv1", [channels, width, 7], channels)?;
+        let stem = convolution(roles, "decoder.conv1", [channels, width, 7], channels)?;
         let mut upsample = Vec::new();
         for (i, stride) in self.upsampling().enumerate() {
             let prefix = format!("decoder.block.{i}");
@@ -234,29 +287,12 @@ impl Config {
             let alpha =
                 roles.take_parameter(&format!("{prefix}.snake1.alpha"), &[1, channels, 1])?;
             let transposed = convolution(
-                &mut roles,
+                roles,
                 &format!("{prefix}.conv_t1"),
                 [channels, out, 2 * stride],
                 out,
             )?;
-            let mut residuals = Vec::new();
-            for (i, dilation) in [1, 3, 9].into_iter().enumerate() {
-                let stem = format!("{prefix}.res_unit{}", i + 1);
-                residuals.push(DacResidual {
-                    first_alpha: roles
-                        .take_parameter(&format!("{stem}.snake1.alpha"), &[1, out, 1])?,
-                    dilated: convolution(&mut roles, &format!("{stem}.conv1"), [out, out, 7], out)?,
-                    second_alpha: roles
-                        .take_parameter(&format!("{stem}.snake2.alpha"), &[1, out, 1])?,
-                    pointwise: convolution(
-                        &mut roles,
-                        &format!("{stem}.conv2"),
-                        [out, out, 1],
-                        out,
-                    )?,
-                    dilation,
-                });
-            }
+            let residuals = bind_residuals(roles, &prefix, out)?;
             upsample.push(DacUpsample {
                 alpha,
                 convolution: transposed,
@@ -266,44 +302,127 @@ impl Config {
             channels = out;
         }
         let output_alpha = roles.take_parameter("decoder.snake1.alpha", &[1, channels, 1])?;
-        let output = convolution(&mut roles, "decoder.conv2", [1, channels, 7], 1)?;
-        if let Some(key) = roles.source.keys().find(|key| key.starts_with("decoder.")) {
-            anyhow::bail!(
-                "unexpected DAC decoder tensor {key:?}; restore the original dense decoder layout"
-            );
-        }
-        let codebooks = match input {
-            DacDecoderInput::Codes(count) => {
-                let mut codebooks = Vec::new();
-                for i in 0..count.get() {
-                    let prefix = format!("quantizer.quantizers.{i}");
-                    codebooks.push(DacCodebook {
-                        table: roles.take_parameter(
-                            &format!("{prefix}.codebook.weight"),
-                            &[self.codebook_size, self.codebook_dim],
-                        )?,
-                        projection: convolution(
-                            &mut roles,
-                            &format!("{prefix}.out_proj"),
-                            [width, self.codebook_dim, 1],
-                            width,
-                        )?,
-                    });
-                }
-                Some(codebooks)
-            }
-            DacDecoderInput::QuantizedRepresentation => None,
-        };
-        Ok((
-            DacDecoder {
-                input: stem,
-                upsample,
-                output_alpha,
-                output,
-            },
-            codebooks,
-        ))
+        let output = convolution(roles, "decoder.conv2", [1, channels, 7], 1)?;
+        reject_leftover(roles, "decoder.")?;
+        Ok(DacDecoder {
+            input: stem,
+            upsample,
+            output_alpha,
+            output,
+        })
     }
+
+    fn bind_encoder(
+        &self,
+        source: &AdmittedSafeTensors,
+        width: usize,
+        codebooks: usize,
+    ) -> Result<DacEncoder> {
+        let mut roles = roles(source)?;
+        let mut channels = self.encoder_hidden_size;
+        let input = convolution(&mut roles, "encoder.conv1", [channels, 1, 7], channels)?;
+        let mut downsample = Vec::new();
+        for (i, &stride) in self.downsampling_ratios.iter().enumerate() {
+            let prefix = format!("encoder.block.{i}");
+            let out = channels * 2;
+            let residuals = bind_residuals(&mut roles, &prefix, channels)?;
+            let alpha =
+                roles.take_parameter(&format!("{prefix}.snake1.alpha"), &[1, channels, 1])?;
+            let convolution = convolution(
+                &mut roles,
+                &format!("{prefix}.conv1"),
+                [out, channels, 2 * stride],
+                out,
+            )?;
+            downsample.push(DacDownsample {
+                residuals,
+                alpha,
+                convolution,
+                stride,
+            });
+            channels = out;
+        }
+        let output_alpha = roles.take_parameter("encoder.snake1.alpha", &[1, channels, 1])?;
+        let output = convolution(&mut roles, "encoder.conv2", [width, channels, 3], width)?;
+        reject_leftover(&roles, "encoder.")?;
+        let mut quantizers = Vec::new();
+        for i in 0..codebooks {
+            let quantizer_input = convolution(
+                &mut roles,
+                &format!("quantizer.quantizers.{i}.in_proj"),
+                [self.codebook_dim, width, 1],
+                self.codebook_dim,
+            )?;
+            let codebook = self.bind_codebook(&mut roles, i, width)?;
+            quantizers.push(DacQuantizer {
+                input: quantizer_input,
+                codebook,
+            });
+        }
+        Ok(DacEncoder {
+            input,
+            downsample,
+            output_alpha,
+            output,
+            quantizers,
+        })
+    }
+
+    fn bind_codebook(&self, roles: &mut Roles<'_>, i: usize, width: usize) -> Result<DacCodebook> {
+        let prefix = format!("quantizer.quantizers.{i}");
+        Ok(DacCodebook {
+            table: roles.take_parameter(
+                &format!("{prefix}.codebook.weight"),
+                &[self.codebook_size, self.codebook_dim],
+            )?,
+            projection: convolution(
+                roles,
+                &format!("{prefix}.out_proj"),
+                [width, self.codebook_dim, 1],
+                width,
+            )?,
+        })
+    }
+}
+
+fn roles(source: &AdmittedSafeTensors) -> Result<Roles<'_>> {
+    ensure!(
+        source.tensors().count() <= 16_384,
+        "DAC checkpoint exceeds 16384 tensors; supply a smaller original codec"
+    );
+    Ok(Roles {
+        source: source.tensors().collect(),
+        bindings: Default::default(),
+        dtype: FLOAT,
+    })
+}
+
+fn bind_residuals(roles: &mut Roles<'_>, prefix: &str, width: usize) -> Result<Vec<DacResidual>> {
+    [1, 3, 9]
+        .into_iter()
+        .enumerate()
+        .map(|(i, dilation)| {
+            let stem = format!("{prefix}.res_unit{}", i + 1);
+            Ok(DacResidual {
+                first_alpha: roles
+                    .take_parameter(&format!("{stem}.snake1.alpha"), &[1, width, 1])?,
+                dilated: convolution(roles, &format!("{stem}.conv1"), [width, width, 7], width)?,
+                second_alpha: roles
+                    .take_parameter(&format!("{stem}.snake2.alpha"), &[1, width, 1])?,
+                pointwise: convolution(roles, &format!("{stem}.conv2"), [width, width, 1], width)?,
+                dilation,
+            })
+        })
+        .collect()
+}
+
+fn reject_leftover(roles: &Roles<'_>, namespace: &str) -> Result<()> {
+    if let Some(key) = roles.source.keys().find(|key| key.starts_with(namespace)) {
+        anyhow::bail!(
+            "unexpected DAC tensor {key:?}; restore the original dense {namespace} layout"
+        );
+    }
+    Ok(())
 }
 
 fn convolution(
