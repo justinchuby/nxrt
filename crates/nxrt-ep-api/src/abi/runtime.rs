@@ -779,13 +779,47 @@ impl PreparedDeviceInvocation {
         bytes: &[u8],
         extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
     ) -> Result<super::PluginDeviceTensor> {
+        self.upload_input_with_storage(
+            slot,
+            bytes,
+            super::device::ResidentUploadStorage::Allocate,
+            extents,
+        )
+    }
+
+    /// Synchronously upload a nonempty input into exact caller-owned Device
+    /// backing without allocating a new Device buffer. Validation or busy
+    /// rejection keeps the loan. Once a transfer starts, a failed completion
+    /// quarantines the backing instead of making it writable again.
+    pub fn upload_input_into(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        allocation: &mut Option<super::PluginDeviceAllocation>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
+        self.upload_input_with_storage(
+            slot,
+            bytes,
+            super::device::ResidentUploadStorage::Caller(allocation),
+            extents,
+        )
+    }
+
+    fn upload_input_with_storage(
+        &self,
+        slot: usize,
+        bytes: &[u8],
+        storage: super::device::ResidentUploadStorage<'_>,
+        extents: Option<&HashMap<nxrt_ir::SymbolId, usize>>,
+    ) -> Result<super::PluginDeviceTensor> {
         let shared = &self.kernel.shared;
         let contract = shared
             .device_contract
             .as_ref()
             .expect("prepared Device invocation")
             .invocation_partition(extents)?;
-        super::device::upload_resident_input(shared, &contract, slot, bytes)
+        super::device::upload_resident_input(shared, &contract, slot, bytes, storage)
     }
 
     /// Run with Host seeds or read-only residents in compiled input order.

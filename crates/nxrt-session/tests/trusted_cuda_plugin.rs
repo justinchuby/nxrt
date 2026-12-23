@@ -1942,11 +1942,17 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
         let cold = stream.readback(&warmed.outputs[0])?;
         let sizes: Vec<_> = warmed.scratch.iter().map(|loan| loan.byte_len()).collect();
         for _ in 0..2 {
+            let output = warmed
+                .outputs
+                .pop()
+                .expect("one completed output")
+                .try_into_allocation()
+                .unwrap_or_else(|_| panic!("the fenced output has no outstanding readers"));
             warmed = invocation
                 .prepare_bound_dispatch(
                     &stream,
                     inputs,
-                    &mut vec![stream.allocate(8)?],
+                    &mut vec![output],
                     &mut warmed.scratch,
                     None,
                 )?
@@ -1964,12 +1970,19 @@ fn governed_cuda_selected_regions_share_one_device_runtime()
         assert_eq!(stream.readback(&warmed.outputs[0])?, cold);
         Ok::<_, nxrt_ep_api::EpError>(warmed.outputs.pop().expect("one completed output"))
     };
-    let before = first.upload_input(
+    let before = first.upload_input(0, &[0; 8], None)?;
+    let mut input_loan = Some(
+        before
+            .try_into_allocation()
+            .unwrap_or_else(|_| panic!("the untouched input has no outstanding readers")),
+    );
+    let before = first.upload_input_into(
         0,
         &[-4_f32, 4.]
             .into_iter()
             .flat_map(f32::to_ne_bytes)
             .collect::<Vec<_>>(),
+        &mut input_loan,
         None,
     )?;
     let device_a = run(&first, &[&before])?;

@@ -224,6 +224,11 @@ the actual scratch requests and keep the resulting loans. After fencing each
 subsequent dispatch, it can reuse those same loans without guessing scratch
 sizes from source operators. The observed workspace is not guaranteed for
 different geometry or value-dependent requests.
+The caller can also recover an output's original allocation after completion.
+Recovery fails without consuming the resident if a prepared or submitted
+reader still owns it. A completed input can likewise be reclaimed and
+refilled on the exact runtime without changing its Device address. Refill
+is a synchronous Host upload outside capture, not part of graph replay.
 Enqueue does not allocate Device backing, stage tensors, or flush the stream
 in the Native bridge; the caller explicitly finishes the submission before
 using any output. An undersized workspace fails rather than falling back to
