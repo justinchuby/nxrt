@@ -81,18 +81,23 @@ impl Engine {
                 self.ensure_native_session_dispatchable(id)?;
                 self.resolve_native_speculation_options(&mut job.request.options);
                 job.request.options.validate()?;
-                let supplied = self.tokenize_prompt(&job.request.prompt)?;
-                let prompt = normalize_session_prompt(
-                    &self.native_sessions[&id].tokens,
+                // Scheduling only needs a length. Build the actual conversation
+                // once, when the job wins admission and starts running.
+                let supplied = match &job.request.prompt {
+                    GeneratePrompt::TokenIds(tokens) => tokens.len(),
+                    prompt => self.tokenize_prompt(prompt)?.len(),
+                };
+                let prompt_len = sessions::session_prompt_len(
+                    self.native_sessions[&id].tokens.len(),
                     supplied,
                     job.request.options.session_prompt_mode,
                 )?;
                 job.request.options.max_context =
                     self.max_context_for_request(&job.request.options);
-                self.apply_generation_context_limit(prompt.len(), &mut job.request.options)?;
+                self.apply_generation_context_limit(prompt_len, &mut job.request.options)?;
                 tickets.push(self.scheduler.enqueue_generate_request(
                     id,
-                    prompt.len(),
+                    prompt_len,
                     job.request.options.max_new_tokens,
                     job.priority,
                 ));
