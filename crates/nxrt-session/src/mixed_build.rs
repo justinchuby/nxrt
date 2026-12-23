@@ -28,6 +28,70 @@ fn compiled_cpu_fallback(
         .map(|provider| -> Arc<dyn ExecutionProvider> { provider }))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Cold ordered construction reuses the caller's preparation, model path, and load limits"
+)]
+pub(super) fn try_build_ordered_host_split(
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    slots: &[ProviderPlacement],
+    cpu: &Arc<dyn ExecutionProvider>,
+    preparation: crate::PreparationOptions,
+    log_growing_symbols: bool,
+    model_path: Option<&std::path::Path>,
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> Result<Option<SessionPlan>> {
+    let Some((fallback, requested)) = slots.split_last() else {
+        return Ok(None);
+    };
+    if requested.iter().any(|slot| {
+        !slot.provider.device_id().is_host_accessible()
+            || slot.provider.host_region_compiler().is_none()
+    }) || graph
+        .nodes()
+        .values()
+        .any(|node| node.has_runtime_artifact())
+        || nxrt_executor::contains_model_function_calls(graph)
+    {
+        return Ok(None);
+    }
+    let Some(compiler) = compiled_cpu_fallback(cpu, weights, limits)? else {
+        return Ok(None);
+    };
+    let mut providers = requested.to_vec();
+    providers.push(ProviderPlacement {
+        ep: fallback.ep,
+        provider: compiler,
+    });
+    let plan = match crate::hetero::plan_ordered_host_split(
+        graph, &providers, weights, limits, model_path,
+    ) {
+        Ok(Some(plan)) => plan,
+        Ok(None)
+        | Err(
+            SessionError::UnsupportedOp { .. }
+            | SessionError::HeterogeneousExecutionUnsupported { .. },
+        ) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    build(
+        plan,
+        graph,
+        weights,
+        &providers,
+        cpu,
+        None,
+        log_growing_symbols,
+        preparation,
+        limits,
+        None,
+    )
+    .map(Some)
+}
+
 pub(super) fn authorize_cuda_fallback(
     request: FallbackRequest<'_>,
     placement: BuildPlacement,

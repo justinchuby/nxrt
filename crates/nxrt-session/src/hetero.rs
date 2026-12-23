@@ -524,6 +524,28 @@ pub(crate) fn plan_automatic_host_split(
     Ok(Some(plan))
 }
 
+pub(crate) fn plan_ordered_host_split(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    weights: &WeightStore,
+    limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
+) -> Result<Option<HeterogeneousPlan>> {
+    let regions = discover_host_region_cover(graph, providers, weights, limits, model_path, false)?;
+    if regions
+        .iter()
+        .any(|region| !matches!(region.execution, PartitionExecution::CompiledHost(_)))
+        || regions
+            .first()
+            .is_none_or(|first| regions.iter().all(|region| region.ep == first.ep))
+    {
+        return Ok(None);
+    }
+    let mut plan = plan_selected_regions(graph.clone(), true, regions)?;
+    plan.host_model_path = model_path.map(Path::to_path_buf);
+    Ok(Some(plan))
+}
+
 fn discover_host_region_cover(
     graph: &Graph,
     providers: &[ProviderPlacement],

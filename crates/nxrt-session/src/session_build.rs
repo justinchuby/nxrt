@@ -577,6 +577,22 @@ fn build_ordered_with_policy(
                 provider,
             })
             .collect::<Vec<_>>();
+        if !preserve_single_opset
+            && execution_resources.is_none()
+            && shared_weights.is_none()
+            && let Some(exec) = mixed::try_build_ordered_host_split(
+                &graph,
+                &weights,
+                &slots,
+                &cpu,
+                preparation,
+                log_growing_symbols,
+                model_path.as_deref(),
+                limits,
+            )?
+        {
+            return Ok(exec);
+        }
         let mixed = match crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits) {
             Ok(PlacementDecision::Heterogeneous(plan))
                 if plan.transfers.iter().all(|transfer| {
