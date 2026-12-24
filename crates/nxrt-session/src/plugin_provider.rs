@@ -1092,7 +1092,7 @@ impl PluginExecutionProvider {
         }
     }
 
-    fn is_governed_static_device(&self) -> bool {
+    pub(crate) fn is_governed_static_device(&self) -> bool {
         matches!(
             self.spec().contract().resident_binding(),
             Some((

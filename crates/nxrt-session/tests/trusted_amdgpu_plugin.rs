@@ -319,13 +319,19 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_mixed_cover(false)
+    check_governed_rocm_mixed_cover(mixed_device_cover::CoverDiscovery::Selected)
 }
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_discovers_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_rocm_mixed_cover(true)
+    for discovery in [
+        mixed_device_cover::CoverDiscovery::Automatic,
+        mixed_device_cover::CoverDiscovery::AutomaticWithPrivateSymbol,
+    ] {
+        check_governed_rocm_mixed_cover(discovery)?;
+    }
+    Ok(())
 }
 
 fn governed_rocm_cover_provider(
@@ -355,7 +361,9 @@ fn governed_rocm_cover_provider(
     Ok((PluginExecutionProvider::new(spec, cpu)?, ledger))
 }
 
-fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn check_governed_rocm_mixed_cover(
+    discovery: mixed_device_cover::CoverDiscovery,
+) -> Result<(), Box<dyn std::error::Error>> {
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
@@ -369,11 +377,6 @@ fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::e
     assert!(info.total_bytes > 0);
     let error = library.probe_device_memory(u32::MAX).unwrap_err();
     assert!(error.to_string().contains("HIP ordinal range"), "{error}");
-    let discovery = if automatic {
-        mixed_device_cover::CoverDiscovery::Automatic
-    } else {
-        mixed_device_cover::CoverDiscovery::Selected
-    };
     // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
     unsafe { mixed_device_cover::check(provider, ledger, discovery) }
 }

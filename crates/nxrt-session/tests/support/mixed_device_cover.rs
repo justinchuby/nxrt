@@ -19,6 +19,7 @@ pub enum CoverDiscovery {
     Selected,
     SelectedWithPrivateSymbol,
     Automatic,
+    AutomaticWithPrivateSymbol,
 }
 
 /// # Safety
@@ -29,7 +30,10 @@ pub unsafe fn check(
     ledger: Arc<LeaseLedger>,
     discovery: CoverDiscovery,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let automatic = matches!(discovery, CoverDiscovery::Automatic);
+    let automatic = matches!(
+        discovery,
+        CoverDiscovery::Automatic | CoverDiscovery::AutomaticWithPrivateSymbol
+    );
     let device_type = provider.spec().device_type();
     let mut source = Graph::new();
     source.set_opset_import("", 11);
@@ -94,30 +98,41 @@ pub unsafe fn check(
     );
     let mut symbolic = source.clone();
     let extent = symbolic.intern_symbol("dynamic_width");
-    // Keep the automatic private-geometry decline check, but exercise a
-    // genuinely exposed cut in the caller-selected cover.
+    // An exposed symbolic value cannot be transferred. Automatic discovery
+    // can still admit a different cut that keeps the value private.
     symbolic
-        .value_mut(if automatic { expanded } else { a })
+        .value_mut(a)
         .set_shape(vec![Dim::Static(1), Dim::Symbolic(extent)]);
     if automatic {
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
-        assert!(
-            unsafe {
-                InferenceSession::try_from_device_regions(
-                    &source,
-                    &weights,
-                    host.clone(),
-                    provider.clone(),
-                    64 << 10,
-                    &limits,
-                )
-            }?
-            .is_none()
-        );
+        if let Some(mut alternative) = unsafe {
+            InferenceSession::try_from_device_regions(
+                &symbolic,
+                &weights,
+                host.clone(),
+                provider.clone(),
+                64 << 10,
+                &limits,
+            )
+        }? {
+            let plan = alternative.heterogeneous_plan().unwrap();
+            let owner = plan
+                .partitions
+                .iter()
+                .find(|region| region.nodes.contains(&first[1]))
+                .unwrap();
+            assert!(owner.nodes.contains(&retained) && owner.nodes.contains(&second[0]));
+            assert!(!plan.transfers.iter().any(|edge| edge.value == a));
+            let input = Tensor::from_f32(&[2], &[-1., 4.])?;
+            let outputs = alternative.run(&[("x", &input)])?;
+            assert_eq!(outputs[0].to_vec_f32(), [6., 16.]);
+            assert_eq!(outputs[1].to_vec_f32(), [-1., -4.]);
+            assert_eq!(outputs[2].to_vec_f32(), input.to_vec_f32());
+        }
     } else {
         let host_offers = SourceRegionClaim::query_with_retained_regions(
             host.as_ref(),
-            &symbolic,
+            &source,
             &resolver,
             None,
             &[&first, &second],
@@ -143,7 +158,10 @@ pub unsafe fn check(
         ));
     }
 
-    let private_extent = if matches!(discovery, CoverDiscovery::SelectedWithPrivateSymbol) {
+    let private_extent = if matches!(
+        discovery,
+        CoverDiscovery::SelectedWithPrivateSymbol | CoverDiscovery::AutomaticWithPrivateSymbol
+    ) {
         let extent = Dim::Symbolic(source.intern_symbol("private_expanded_width"));
         source
             .value_mut(expanded)
@@ -225,12 +243,27 @@ pub unsafe fn check(
             [Dim::Static(1), extent]
         );
     }
-    assert_eq!(plan.partitions.len(), 3);
     assert_eq!(plan.node_placement[&retained], nxrt_ep_api::EpId(0));
+    let prefix_on_host = plan.node_placement[&first[0]] == nxrt_ep_api::EpId(0);
+    if automatic && private_extent.is_some() {
+        let prefix = plan
+            .partitions
+            .iter()
+            .find(|region| region.nodes.contains(&first[0]))
+            .unwrap();
+        assert!(prefix.nodes.contains(&first[1]));
+        assert!(!plan.transfers.iter().any(|edge| edge.value == expanded));
+    } else {
+        assert_eq!(plan.partitions.len(), 3);
+        assert!(
+            first
+                .into_iter()
+                .all(|id| plan.node_placement[&id] == nxrt_ep_api::EpId(1))
+        );
+    }
     assert!(
-        first
+        second
             .into_iter()
-            .chain(second)
             .all(|id| plan.node_placement[&id] == nxrt_ep_api::EpId(1))
     );
     assert_eq!(plan.transfers.len(), 2);
@@ -238,9 +271,14 @@ pub unsafe fn check(
         ledger.used(Tier::Device) > 0,
         "the governor owns the compiled Device weights"
     );
+    let (a_from, a_to) = if prefix_on_host {
+        (DeviceType::Cpu, device_type)
+    } else {
+        (device_type, DeviceType::Cpu)
+    };
     assert!(plan.transfers.iter().any(|edge| edge.value == a
-        && edge.from.device_type == device_type
-        && edge.to.device_type == DeviceType::Cpu));
+        && edge.from.device_type == a_from
+        && edge.to.device_type == a_to));
     assert!(plan.transfers.iter().any(|edge| edge.value == root
         && edge.from.device_type == DeviceType::Cpu
         && edge.to.device_type == device_type));
@@ -283,6 +321,7 @@ pub unsafe fn check(
             "a strict registration alone must not permit Host fallback"
         );
         for preference in [Some(certified), None] {
+            let needs_replacement_factory = preference.is_none();
             let ordinary = match preference {
                 Some(certified) => builder(certified).build(),
                 None => InferenceSession::builder()
@@ -295,6 +334,13 @@ pub unsafe fn check(
             };
             if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
                 assert!(ordinary.is_err(), "opt-out must keep strict placement");
+                continue;
+            }
+            if needs_replacement_factory && private_extent.is_some() {
+                assert!(
+                    ordinary.is_err(),
+                    "private symbols cannot authorize a replacement factory"
+                );
                 continue;
             }
             let mut mixed = ordinary?;
