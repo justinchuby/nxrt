@@ -3929,40 +3929,117 @@ fn wait_for_device_charge(ledger: &nxrt_memory_governor::LeaseLedger, expected: 
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_cuda_pinned_q8_cover(false)
+    check_governed_cuda_q8_cover(Q8Cover::PinnedDevice)
 }
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_charges_only_portable_host_calls_in_a_pinned_q8_cover()
 -> Result<(), Box<dyn std::error::Error>> {
-    check_governed_cuda_pinned_q8_cover(true)
+    check_governed_cuda_q8_cover(Q8Cover::PinnedDeviceAndHost)
 }
 
-fn check_governed_cuda_pinned_q8_cover(
-    portable_host_calls: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_q8_cover(Q8Cover::Unpinned)
+}
+
+enum Q8Cover {
+    PinnedDevice,
+    PinnedDeviceAndHost,
+    Unpinned,
+}
+
+struct RetainedQ8Tail {
+    native: nxrt_executor::NativeGraphCompiler,
+    projection: NodeId,
+}
+
+impl nxrt_ep_api::GraphKernelCompiler for RetainedQ8Tail {
+    fn claim_graph(
+        &self,
+        _: &Graph,
+        _: &dyn nxrt_ep_api::ExecutionProvider,
+    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+        Ok(Vec::new())
+    }
+
+    fn claim_host_regions(
+        &self,
+        graph: &Graph,
+        leaf: &dyn nxrt_ep_api::ExecutionProvider,
+        retained: &[&[NodeId]],
+        storage: nxrt_ep_api::TensorBodyOutputStorage,
+        scope: nxrt_ep_api::GraphKernelScope,
+        search: nxrt_ep_api::HostRegionSearch,
+    ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
+        if !retained
+            .iter()
+            .any(|nodes| nodes.contains(&self.projection))
+        {
+            return Ok(Vec::new());
+        }
+        self.native
+            .claim_host_regions(graph, leaf, retained, storage, scope, search)
+    }
+
+    fn compile_host_region(
+        &self,
+        request: nxrt_ep_api::TensorBodyRequest<'_>,
+        leaf: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        self.native.compile_host_region(request, leaf, context)
+    }
+
+    fn compile(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        leaf: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        self.native.compile(request, leaf, shapes, opset)
+    }
+}
+
+fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::{EpId, abi::GovernedDeviceMemory};
     use nxrt_ir::{DeviceId, Dim, dequantize_packed::Format, gguf_functions};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use nxrt_session::{ExecutionProviderOrder, OnnxLoadLimits, PlacementControl, RegionSelector};
 
+    let portable_host_calls = matches!(cover, Q8Cover::PinnedDeviceAndHost);
+    let unpinned = matches!(cover, Q8Cover::Unpinned);
+    let host_call_count = if unpinned {
+        1
+    } else {
+        2 * usize::from(portable_host_calls)
+    };
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
     let w = graph.create_named_value("packed", DataType::Uint8, static_shape([68]));
     let projected = graph.create_named_value("projected", DataType::Float32, static_shape([2, 2]));
-    let count = graph.intern_symbol("nonzeros");
-    let coords = graph.create_named_value(
-        "coordinates",
-        DataType::Int64,
-        vec![Dim::Static(2), Dim::Symbolic(count)],
-    );
-    let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
     graph.add_input(x);
-    graph.set_outputs(vec![projected, shape]);
+    graph.add_output(projected);
+    let shape_tail = if unpinned {
+        None
+    } else {
+        let count = graph.intern_symbol("nonzeros");
+        let coords = graph.create_named_value(
+            "coordinates",
+            DataType::Int64,
+            vec![Dim::Static(2), Dim::Symbolic(count)],
+        );
+        let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+        graph.add_output(shape);
+        Some((count, coords, shape))
+    };
     let mut bytes = Vec::new();
     for code in [1, 2] {
         bytes.extend_from_slice(&0x3c00_u16.to_le_bytes());
@@ -3989,7 +4066,7 @@ fn check_governed_cuda_pinned_q8_cover(
     let projection = graph.insert_node(call);
     let mut host_nodes = Vec::new();
     let mut tail = projected;
-    if portable_host_calls {
+    if host_call_count > 0 {
         use nxrt_ir::onnx::{FunctionProto, NodeProto, OperatorSetIdProto};
         let declaration = FunctionProto {
             name: "LocalNeg".into(),
@@ -4011,7 +4088,7 @@ fn check_governed_cuda_pinned_q8_cover(
         let function = nxrt_loader::build_model_function(&declaration, Some(12), Arc::from([]))?;
         graph.set_opset_import("test.local", 1);
         graph.model_functions.insert(function.key(), function);
-        for name in ["negated", "restored"] {
+        for name in ["negated", "restored"].into_iter().take(host_call_count) {
             let value = graph.create_named_value(name, DataType::Float32, static_shape([2, 2]));
             let mut call = Node::new(NodeId(0), "LocalNeg", vec![Some(tail)], vec![value]);
             call.set_domain("test.local");
@@ -4020,18 +4097,23 @@ fn check_governed_cuda_pinned_q8_cover(
             graph.add_output(value);
         }
     }
-    let nonzero = graph.insert_node(Node::new(
-        NodeId(0),
-        "NonZero",
-        vec![Some(tail)],
-        vec![coords],
-    ));
-    let shape_node = graph.insert_node(Node::new(
-        NodeId(0),
-        "Shape",
-        vec![Some(coords)],
-        vec![shape],
-    ));
+    let tail_nodes = if let Some((_, coords, shape)) = shape_tail {
+        let nonzero = graph.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(tail)],
+            vec![coords],
+        ));
+        let shape_node = graph.insert_node(Node::new(
+            NodeId(0),
+            "Shape",
+            vec![Some(coords)],
+            vec![shape],
+        ));
+        vec![nonzero, shape_node]
+    } else {
+        Vec::new()
+    };
     let function = nxrt_loader::build_model_function(&declaration, Some(12), Arc::from([]))?;
     graph.model_functions.insert(function.key(), function);
     let source_nodes = graph.num_nodes()
@@ -4040,8 +4122,10 @@ fn check_governed_cuda_pinned_q8_cover(
             .values()
             .map(|f| f.declaration.node.len() + f.body.num_nodes())
             .sum::<usize>();
-    let mut control =
-        PlacementControl::new().pin_region(RegionSelector::Nodes([projection].into()), EpId(1));
+    let mut control = PlacementControl::new();
+    if !unpinned {
+        control = control.pin_region(RegionSelector::Nodes([projection].into()), EpId(1));
+    }
     if portable_host_calls {
         control = control.pin_region(
             RegionSelector::Nodes(host_nodes.iter().copied().collect()),
@@ -4049,26 +4133,31 @@ fn check_governed_cuda_pinned_q8_cover(
         );
     }
     // Each one-node Host expansion costs five nodes; the Q8 call stays native.
-    let max_nodes = source_nodes + 5 * host_nodes.len();
+    // The unpinned audit also budgets the original packed call, its
+    // declaration and body snapshots, and its two inlined body nodes.
+    let max_nodes = source_nodes + 5 * host_call_count + if unpinned { 9 } else { 0 };
     let mut cpu_source = graph.clone();
     for &id in &host_nodes {
         let mut node = cpu_source.node_mut(id);
         node.set_domain("");
         node.set_op_type("Neg");
     }
-    host_nodes.extend([nonzero, shape_node]);
+    host_nodes.extend(tail_nodes);
     let limits = OnnxLoadLimits {
         expanded_nodes: std::num::NonZeroUsize::new(max_nodes).unwrap(),
         ..OnnxLoadLimits::default()
     };
 
     let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let native = nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits);
+    let compiler: Arc<dyn nxrt_ep_api::GraphKernelCompiler> = if unpinned {
+        Arc::new(RetainedQ8Tail { native, projection })
+    } else {
+        Arc::new(native)
+    };
     let host = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())?
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                limits,
-            ))),
+            .with_host_region_compiler(compiler),
     );
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
     let memory = GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?;
@@ -4096,12 +4185,12 @@ fn check_governed_cuda_pinned_q8_cover(
             .placement_control(control.clone())
             .build()
     };
-    if portable_host_calls {
+    if portable_host_calls || unpinned {
         let Err(error) = build(OnnxLoadLimits {
             expanded_nodes: std::num::NonZeroUsize::new(max_nodes - 1).unwrap(),
             ..limits
         }) else {
-            panic!("two portable Host calls must not fit one node below their cumulative budget");
+            panic!("portable expansion must not fit one node below its cumulative budget");
         };
         assert!(
             matches!(
@@ -4158,10 +4247,12 @@ fn check_governed_cuda_pinned_q8_cover(
         session.graph().node(projection).domain(),
         gguf_functions::DOMAIN
     );
-    assert_eq!(
-        session.graph().value(coords).shape(),
-        [Dim::Static(2), Dim::Symbolic(count)]
-    );
+    if let Some((count, coords, _)) = shape_tail {
+        assert_eq!(
+            session.graph().value(coords).shape(),
+            [Dim::Static(2), Dim::Symbolic(count)]
+        );
+    }
 
     let before_runs = ledger.used(Tier::Device);
     let mut lane = session.execution_lane();
@@ -4169,7 +4260,9 @@ fn check_governed_cuda_pinned_q8_cover(
         let x = Tensor::from_f32(&[2, 32], &rows.map(|value| [value; 32]).concat())?;
         let actual = lane.run(&[("x", &x)])?;
         let expected = reference.run(&[("x", &x)])?;
-        assert_eq!(actual[1].to_vec_i64(), [2, expected_count]);
+        if !unpinned {
+            assert_eq!(actual[1].to_vec_i64(), [2, expected_count]);
+        }
         assert_eq!(actual.len(), expected.len());
         for (device, cpu) in actual.iter().zip(&expected) {
             assert_eq!(device.shape, cpu.shape);

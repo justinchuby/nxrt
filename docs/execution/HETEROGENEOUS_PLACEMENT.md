@@ -291,6 +291,10 @@ this boundary with two Host calls on a physical CUDA/CPU cover.
 With no pins, a compile-only cohort can search closed covers of a flat live
 function source after the full portable expansion audit. Whole and Host-first
 priority remain unchanged; no unassigned call is exempted from the audit.
+Verified packed calls with ownable initializer metadata can appear in raw
+Device proposals. These proposals still need exact region confirmation.
+`governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
+this recovery on hardware with a retained-only portable Native CPU call.
 For unprepared sources without live function calls, legacy priority and scored
 discovery skip compile-only leaf queries, including for custom-domain operators
 and when reporting the first uncovered node. Runtime artifacts and markers
