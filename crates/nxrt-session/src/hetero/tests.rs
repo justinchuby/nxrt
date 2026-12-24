@@ -22082,6 +22082,56 @@ fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn automatic_device_coalescing_does_not_repeat_a_declined_raw_pair() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-declined-pair",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: the per-test fixture image supplies both synchronous callbacks.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let confirmations = unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_neg_pair_only_on_source\0")
+            .unwrap()();
+        image
+            .get::<unsafe extern "C" fn() -> usize>(b"fixture_neg_pair_confirmations\0")
+            .unwrap()
+    };
+    let graph = build_chain(&["Neg", "Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = plugin
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("the fixture must decline whole Device coverage");
+    };
+    assert_eq!(
+        offers
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect::<Vec<_>>(),
+        [&nodes[..1], &nodes[1..2]],
+    );
+    // SAFETY: the image and its counter symbol stay live through the call.
+    assert_eq!(
+        unsafe { confirmations() },
+        1,
+        "coalescing must not repeat the same declined pair"
+    );
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "device-first-clean-decline",
