@@ -4631,7 +4631,7 @@ fn governed_cuda_plugin_lowers_legacy_non_last_axis_softmax()
     source.insert_node(softmax);
     source.add_input(x);
     source.add_output(y);
-    let input = Tensor::from_f32(&[2, 2, 2], &[0., 1., 2., 3., 3., 0., -1., 1.])?;
+    let input = Tensor::from_f32(&[2, 2, 2], &[0., 1., 2., 3., 3., 0., -200., 1.])?;
     let actual = check_legacy_cuda_region_against_cpu(source, input, 1.0e-6)?;
     // Softmax-11 normalizes all four trailing elements together, not just
     // the two elements along axis 1. Check independently of conversion.
@@ -4662,7 +4662,8 @@ fn check_legacy_cuda_region_against_cpu(
     let output_shape = source.value(source.outputs()[0]).shape().to_vec();
     let mut cpu = InferenceSession::from_graph(source.clone())?;
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
-    let session = governed_legacy_session(source, ledger.clone(), PluginDeviceGeometry::Static)?;
+    let session =
+        governed_legacy_session(source.clone(), ledger.clone(), PluginDeviceGeometry::Static)?;
     assert!(session.execution_provider_fallback_report().is_none());
     assert_eq!(session.graph().opset_import(""), opset);
     assert_eq!(session.graph().inputs(), ports);
@@ -4692,12 +4693,141 @@ fn check_legacy_cuda_region_against_cpu(
     drop(resident);
     drop(invocation);
     drop(session);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    while ledger.used(Tier::Device) != 0 && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(ledger.used(Tier::Device), 0);
+    wait_for_device_charge(&ledger, 0);
+    check_legacy_cuda_mixed_offer(source, &input, &expected, tolerance, ledger)?;
     Ok(actual)
+}
+
+fn check_legacy_cuda_mixed_offer(
+    mut source: Graph,
+    input: &Tensor,
+    expected: &Tensor,
+    tolerance: f32,
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::{OrtGraphView, StrictDeviceProbe};
+    use nxrt_ir::Dim;
+    use nxrt_memory_api::Tier;
+
+    let original = source.topological_order()?;
+    let public = source.outputs()[0];
+    let rank = source.value(public).shape().len();
+    let count = source.intern_symbol("count");
+    let coordinates = source.create_value(
+        DataType::Int64,
+        vec![Dim::Static(rank), Dim::Symbolic(count)],
+    );
+    let shape = source.create_named_value("coordinate_shape", DataType::Int64, static_shape([2]));
+    let nonzero = source.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(public)],
+        vec![coordinates],
+    ));
+    let shape_node = source.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(coordinates)],
+        vec![shape],
+    ));
+    source.set_outputs(vec![public, shape]);
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let device = governed_legacy_provider_with_host(
+        ledger.clone(),
+        PluginDeviceGeometry::Static,
+        host.clone(),
+    )?;
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let proposals = StrictDeviceProbe::source_candidates(
+        &source,
+        Some(&resolver),
+        device.library()?,
+        device.spec().registration(),
+        None,
+        None,
+    )?;
+    let cache = nxrt_ir::GraphViewCache::build(&source)?;
+    let view = nxrt_ir::GraphView::new(&source, &cache);
+    let ports = OrtGraphView::new(&view);
+    for node in &original {
+        let offer = proposals
+            .iter()
+            .find(|claim| claim.node_ids.contains(node))
+            .unwrap_or_else(|| {
+                panic!(
+                    "provider discovery omitted legacy {}",
+                    source.node(*node).op_type
+                )
+            });
+        assert!(ports.exact_source_ports(&offer.clone().into()));
+    }
+    assert!(
+        !proposals
+            .iter()
+            .any(|claim| claim.node_ids.contains(&nonzero))
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
+    let mut session = unsafe {
+        InferenceSession::try_from_device_regions(
+            &source,
+            &weights,
+            host,
+            device,
+            64 << 10,
+            &limits,
+        )
+    }?
+    .expect("the converted source has a fixed cut before the Host tail");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(session.graph().opset_import(""), source.opset_import(""));
+    assert_eq!(session.graph().outputs(), source.outputs());
+    let [cuda, host_tail] = plan.partitions.as_slice() else {
+        panic!("one CUDA region feeds one Native CPU region");
+    };
+    assert_eq!(cuda.device.device_type, DeviceType::Cuda);
+    assert_eq!(cuda.nodes, original);
+    assert_eq!(cuda.outputs, [public]);
+    assert_eq!(host_tail.device.device_type, DeviceType::Cpu);
+    assert_eq!(host_tail.nodes, [nonzero, shape_node]);
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("only the fixed Device output crosses to the Host tail");
+    };
+    assert_eq!(edge.value, public);
+    assert_eq!((edge.from_ep, edge.to_ep), (cuda.ep, host_tail.ep));
+    assert!(
+        ledger.used(Tier::Device) > 0,
+        "private CUDA operands must be governed"
+    );
+    let outputs = session.run(&[("x", input)])?;
+    let expected = expected.to_vec_f32();
+    let actual = outputs[0].to_vec_f32();
+    assert_eq!(actual.len(), expected.len());
+    for (actual, expected) in actual.iter().zip(&expected) {
+        assert!(
+            (actual - expected).abs() <= tolerance,
+            "{actual} != {expected} within {tolerance}"
+        );
+    }
+    let count = actual.iter().filter(|&&value| value != 0.0).count();
+    assert_eq!(
+        count,
+        expected.iter().filter(|&&value| value != 0.0).count()
+    );
+    assert_eq!(outputs[1].to_vec_i64(), [rank as i64, count as i64]);
+    drop(session);
+    wait_for_device_charge(&ledger, 0);
+    Ok(())
 }
 
 fn governed_legacy_session(
