@@ -17053,30 +17053,42 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
         assert_eq!(stats()[3] - compiled_before, usize::from(on_device));
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     if crate::session_build::hetero_placement_env_enabled(true) {
-        for (optimization, calibration) in [("none", None), ("all", Some(model))] {
+        for (optimization, calibration, device_first) in [
+            ("none", None, false),
+            ("all", Some(model), false),
+            ("all", None, true),
+        ] {
             let before_caps = capability_calls();
             let before_compile = stats()[3];
+            let order = if device_first {
+                crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone())
+            } else {
+                crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone())
+            };
             let mut builder = crate::InferenceSession::builder()
                 .model_graph(graph.clone(), weights.clone())
-                .execution_providers(
-                    crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone()),
-                )
+                .execution_providers(order)
                 .option("optimization", optimization)
                 .placement_control(PlacementControl::new());
             if let Some(model) = calibration {
                 builder = builder.placement_cost_model(model);
             }
-            match builder.build() {
-                Ok(session) => assert!(!session.placement_plan().unwrap().selected_by_region_cost),
-                Err(SessionError::UnsupportedOp { .. }) => {}
-                Err(error) => panic!("unexpected failure outside the comparison path: {error}"),
+            let session = builder
+                .build()
+                .expect("without cost comparison, the first valid closed cover still runs");
+            let plan = session.heterogeneous_plan().unwrap();
+            assert_eq!(plan.has_compiled_device_regions(), device_first);
+            assert_eq!(plan.is_compiled_host_cover(), !device_first);
+            assert!(!session.placement_plan().unwrap().selected_by_region_cost);
+            if !device_first {
+                assert_eq!(capability_calls(), before_caps);
             }
-            assert_eq!(capability_calls(), before_caps);
-            assert_eq!(stats()[3], before_compile);
+            assert_eq!(stats()[3] - before_compile, usize::from(device_first));
         }
     }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -17766,8 +17778,6 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
             )
         } else {
             builder(PlacementControl::new())
-                .option("optimization", "none")
-                .placement_cost_model(PlacementCostModel::new())
         };
         let mut session = builder
             .build()

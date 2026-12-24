@@ -804,6 +804,37 @@ fn resident_device_plugin(
         .filter(|plugin| plugin.spec().contract().resident_binding().is_some())
 }
 
+fn governed_device_host_pair<'a>(
+    first: &'a ProviderPlacement,
+    second: &'a ProviderPlacement,
+) -> Option<(&'a ProviderPlacement, &'a ProviderPlacement)> {
+    let (device, host, plugin) =
+        if let Some(plugin) = resident_device_plugin(first.provider.as_ref()) {
+            (first, second, plugin)
+        } else {
+            (
+                second,
+                first,
+                resident_device_plugin(second.provider.as_ref())?,
+            )
+        };
+    (plugin.is_governed_static_device()
+        && implicit_host_compiler(host.provider.as_ref())
+        && !host.provider.requires_exclusive_graph_claim()
+        && Arc::ptr_eq(plugin.host_context(), &host.provider))
+    .then_some((device, host))
+}
+
+fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
+    providers
+        .iter()
+        .all(|slot| crate::hetero::requires_closed_source_regions(slot.provider.as_ref()))
+        && (providers
+            .iter()
+            .all(|slot| implicit_host_compiler(slot.provider.as_ref()))
+            || matches!(providers, [first, second] if governed_device_host_pair(first, second).is_some()))
+}
+
 fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
     provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
 }
@@ -1105,10 +1136,7 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
-        if can_compete
-            && !source.nodes().is_empty()
-            && (!unpinned || context.compare_unpinned_covers)
-        {
+        if can_compete && !source.nodes().is_empty() {
             // Unpinned work may choose an owner only if neither of the
             // remaining providers has a standalone placement alternative.
             let assigned: Vec<_> = providers
@@ -1128,129 +1156,121 @@ impl PlacementPlanner {
                         && assigned.iter().all(|slot| {
                             crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
                         })))
+                && let Some((device, host)) = governed_device_host_pair(first, second)
+                && [host, device]
+                    .iter()
+                    .all(|slot| !restricted_resources(slot.ep, slot.provider.as_ref()))
             {
-                let (device, host) = if resident_device_plugin(first.provider.as_ref()).is_some() {
-                    (*first, *second)
+                nxrt_loader::validate_native_source(&source)?;
+                let source_analyses = &*analyses
+                    .get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes);
+                let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
+                let assignment = if fully_pinned {
+                    Some(assignment)
                 } else {
-                    (*second, *first)
+                    crate::hetero::propagate_fixed_cut_pins(&source, assignment)
                 };
-                if resident_device_plugin(device.provider.as_ref()).is_some()
-                    && implicit_host_compiler(host.provider.as_ref())
-                    && [host, device]
-                        .iter()
-                        .all(|slot| !restricted_resources(slot.ep, slot.provider.as_ref()))
-                {
-                    nxrt_loader::validate_native_source(&source)?;
-                    let source_analyses = &*analyses
-                        .get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes);
-                    let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
-                    let assignment = if fully_pinned {
-                        Some(assignment)
+                if let Some(mut assignment) = assignment {
+                    let unassigned: Vec<_> = if assignment.len() == source.num_nodes() {
+                        Vec::new()
                     } else {
-                        crate::hetero::propagate_fixed_cut_pins(&source, assignment)
+                        source
+                            .nodes()
+                            .keys()
+                            .filter(|id| !assignment.contains_key(id))
+                            .collect()
                     };
-                    if let Some(mut assignment) = assignment {
-                        let unassigned: Vec<_> = if assignment.len() == source.num_nodes() {
-                            Vec::new()
-                        } else {
-                            source
-                                .nodes()
-                                .keys()
-                                .filter(|id| !assignment.contains_key(id))
-                                .collect()
-                        };
-                        let source = Arc::new(source.clone());
-                        let build = DeviceBuild {
-                            shared_weights: None,
-                            limits,
-                            model_path: context.model_path,
-                            preparation: context.preparation,
-                            log_growing_symbols: false,
-                            resources: None,
-                        };
-                        let admits_hardware = |node, ep| {
-                            self.candidates
-                                .iter()
-                                .find(|candidate| candidate.ep == ep)
-                                .is_some_and(|candidate| {
-                                    hardware_rejection(
-                                        &source_analyses[&node],
-                                        &candidate.hardware_profile,
-                                        ShapeAdmission::StaticRegionPorts,
-                                    )
-                                    .is_none()
-                                })
-                        };
-                        // Try each owner in priority order before the bounded split
-                        // search. A priority-only winner stops discovery immediately.
-                        let proposals = [Some(first.ep), Some(second.ep), None];
-                        let compare = context.compare_unpinned_covers && !unassigned.is_empty();
-                        let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
-                        let mut selected_by_cost = false;
-                        let mut host_work = MixedHostWorkCache::default();
-                        for remainder in
-                            proposals
-                                .into_iter()
-                                .take(if unassigned.is_empty() { 1 } else { 3 })
+                    let source = Arc::new(source.clone());
+                    let build = DeviceBuild {
+                        shared_weights: None,
+                        limits,
+                        model_path: context.model_path,
+                        preparation: context.preparation,
+                        log_growing_symbols: false,
+                        resources: None,
+                    };
+                    let admits_hardware = |node, ep| {
+                        self.candidates
+                            .iter()
+                            .find(|candidate| candidate.ep == ep)
+                            .is_some_and(|candidate| {
+                                hardware_rejection(
+                                    &source_analyses[&node],
+                                    &candidate.hardware_profile,
+                                    ShapeAdmission::StaticRegionPorts,
+                                )
+                                .is_none()
+                            })
+                    };
+                    // Try each owner in priority order before the bounded split
+                    // search. A priority-only winner stops discovery immediately.
+                    let proposals = [Some(first.ep), Some(second.ep), None];
+                    let compare = context.compare_unpinned_covers && !unassigned.is_empty();
+                    let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
+                    let mut selected_by_cost = false;
+                    let mut host_work = MixedHostWorkCache::default();
+                    for remainder in
+                        proposals
+                            .into_iter()
+                            .take(if unassigned.is_empty() { 1 } else { 3 })
+                    {
+                        for &node in &unassigned {
+                            if let Some(owner) = remainder {
+                                assignment.insert(node, owner);
+                            } else {
+                                assignment.remove(&node);
+                            }
+                        }
+                        if !assignment
+                            .iter()
+                            .all(|(&node, &ep)| admits_hardware(node, ep))
                         {
-                            for &node in &unassigned {
-                                if let Some(owner) = remainder {
-                                    assignment.insert(node, owner);
-                                } else {
-                                    assignment.remove(&node);
+                            continue;
+                        }
+                        let mut admitted = false;
+                        let keep_searching = SessionPlan::visit_pinned_device_host_covers(
+                            &source,
+                            context.weights,
+                            [host, device],
+                            &assignment,
+                            &build,
+                            admits_hardware,
+                            |mut plan| {
+                                admitted = true;
+                                let mut cost = self.lowered_cover_cost(&source, &plan)?;
+                                if compare && Self::can_complete_mixed_cost(&plan, &cost) {
+                                    plan.collect_mixed_host_work(&source, &mut host_work)?;
+                                    cost = self.lowered_cover_cost(&source, &plan)?;
                                 }
-                            }
-                            if !assignment
-                                .iter()
-                                .all(|(&node, &ep)| admits_hardware(node, ep))
-                            {
-                                continue;
-                            }
-                            let mut admitted = false;
-                            let keep_searching = SessionPlan::visit_pinned_device_host_covers(
-                                &source,
-                                context.weights,
-                                [host, device],
-                                &assignment,
-                                &build,
-                                admits_hardware,
-                                |mut plan| {
-                                    admitted = true;
-                                    let mut cost = self.lowered_cover_cost(&source, &plan)?;
-                                    if compare && Self::can_complete_mixed_cost(&plan, &cost) {
-                                        plan.collect_mixed_host_work(&source, &mut host_work)?;
-                                        cost = self.lowered_cover_cost(&source, &plan)?;
-                                    }
-                                    if best.as_ref().is_none_or(|(_, winner)| {
-                                        compare && cost.is_cheaper_than(winner)
-                                    }) {
-                                        selected_by_cost = best.is_some();
-                                        best = Some((plan, cost));
-                                    }
-                                    Ok(compare
-                                        && best.as_ref().is_some_and(|(_, winner)| {
-                                            winner.comparable_time().is_some()
-                                        }))
-                                },
-                            )?;
-                            if !admitted {
-                                tracing::trace!(
-                                    ep = ?remainder,
-                                    "no closed Device/Host cover for the pinned remainder"
-                                );
-                            }
-                            if !keep_searching {
-                                break;
-                            }
+                                if best.as_ref().is_none_or(|(_, winner)| {
+                                    compare && cost.is_cheaper_than(winner)
+                                }) {
+                                    selected_by_cost = best.is_some();
+                                    best = Some((plan, cost));
+                                }
+                                Ok(compare
+                                    && best.as_ref().is_some_and(|(_, winner)| {
+                                        winner.comparable_time().is_some()
+                                    }))
+                            },
+                        )?;
+                        if !admitted {
+                            tracing::trace!(
+                                ep = ?remainder,
+                                "no closed Device/Host cover for the pinned remainder"
+                            );
                         }
-                        if let Some((plan, cost)) = best {
-                            return Ok(Some(PricedRegionCover {
-                                plan,
-                                cost,
-                                analyses: source_analyses.clone(),
-                                selected_by_cost,
-                            }));
+                        if !keep_searching {
+                            break;
                         }
+                    }
+                    if let Some((plan, cost)) = best {
+                        return Ok(Some(PricedRegionCover {
+                            plan,
+                            cost,
+                            analyses: source_analyses.clone(),
+                            selected_by_cost,
+                        }));
                     }
                 }
             }
@@ -1779,10 +1799,8 @@ impl PlacementPlanner {
                 || !hard.pins.is_empty()
                 || !hard.excluded.is_empty()
                 || context.compare_unpinned_covers
-                || provider_slots.iter().all(|slot| {
-                    implicit_host_compiler(slot.provider.as_ref())
-                        && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                })) {
+                || supports_closed_cover_priority(&provider_slots))
+        {
             if let Some(ep) = hard.exclusive {
                 if effective_budgets[&ep].is_none()
                     && let Some(slot) = provider_slots.iter().find(|slot| {
