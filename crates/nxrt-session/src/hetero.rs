@@ -107,6 +107,22 @@ struct SelectedSourceOffer {
     claim: Arc<SourceRegionClaim>,
 }
 
+impl SelectedSourceOffer {
+    fn required_host_work(&self, source: &Graph) -> Result<Option<Arc<[KernelStructure]>>> {
+        let provider = self.provider.upgrade().ok_or_else(|| {
+            SessionError::Internal(format!(
+                "the Host compiler for EpId({}) was dropped after discovery; query a new offer snapshot",
+                self.ep.0,
+            ))
+        })?;
+        let slot = ProviderPlacement {
+            ep: self.ep,
+            provider,
+        };
+        Ok(require_host_region_compiler(&slot)?.required_host_work(source, &self.claim)?)
+    }
+}
+
 impl PartialEq for SelectedSourceOffer {
     fn eq(&self, other: &Self) -> bool {
         let same_source = match (&self.source, &other.source) {
@@ -284,6 +300,58 @@ impl HeterogeneousPlan {
 
     pub(crate) fn has_compiled_device_regions(&self) -> bool {
         self.partitions.iter().any(Partition::is_compiled_device)
+    }
+
+    pub(crate) fn has_same_public_device_copies(&self, source: &Graph, other: &Self) -> bool {
+        let inputs: HashSet<_> = source.inputs().iter().copied().collect();
+        let outputs: HashSet<_> = source.outputs().iter().copied().collect();
+        let copies = |plan: &Self| {
+            // The routed runner uploads a public input once per Device owner.
+            // A Device result with an existing Host mirror needs no extra
+            // readback at publication (see plan_outputs).
+            let mut uploads = HashSet::new();
+            let mut readbacks = HashSet::new();
+            let mirrors: HashSet<_> = plan
+                .transfers
+                .iter()
+                .filter(|edge| edge.to.is_host_accessible())
+                .map(|edge| (edge.value, edge.from_ep))
+                .collect();
+            for part in plan
+                .partitions
+                .iter()
+                .filter(|part| part.is_compiled_device())
+            {
+                uploads.extend(
+                    part.inputs
+                        .iter()
+                        .filter(|&&value| inputs.contains(&value))
+                        .map(|&value| (value, part.ep, part.device)),
+                );
+                readbacks.extend(
+                    part.outputs
+                        .iter()
+                        .filter(|&&value| {
+                            outputs.contains(&value) && !mirrors.contains(&(value, part.ep))
+                        })
+                        .map(|&value| (value, part.ep, part.device)),
+                );
+            }
+            (uploads, readbacks)
+        };
+        copies(self) == copies(other)
+    }
+
+    pub(crate) fn collect_mixed_host_work(&mut self, source: &Graph) -> Result<()> {
+        for region in &mut self.partitions {
+            if let PartitionExecution::CompiledHost(offer) = &mut region.execution
+                && offer.claim.lowered_work.is_none()
+                && let Some(work) = offer.required_host_work(source)?
+            {
+                Arc::make_mut(&mut offer.claim).lowered_work = Some(work);
+            }
+        }
+        Ok(())
     }
 
     fn retain_host_discovery_context(
@@ -2377,10 +2445,7 @@ struct RankedHostCover {
 
 impl RankedHostCover {
     fn comparable_time(&self) -> Option<std::time::Duration> {
-        self.cost
-            .total
-            .filter(|cost| !cost.is_lower_bound)
-            .map(|cost| cost.time)
+        self.cost.comparable_time()
     }
 }
 
@@ -3124,18 +3189,7 @@ impl HostRegionOffers {
             let work = match cache.entry(key) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let provider = offer.provider.upgrade().ok_or_else(|| {
-                        SessionError::Internal(format!(
-                            "the Host compiler for EpId({}) was dropped after discovery; query a new offer snapshot",
-                            offer.ep.0,
-                        ))
-                    })?;
-                    let slot = ProviderPlacement {
-                        ep: offer.ep,
-                        provider,
-                    };
-                    let compiler = require_host_region_compiler(&slot)?;
-                    entry.insert(compiler.required_host_work(&self.source, &offer.claim)?)
+                    entry.insert(offer.required_host_work(&self.source)?)
                 }
             };
             if let Some(work) = work {
@@ -3176,12 +3230,10 @@ impl HostRegionOffers {
             cost: planner.lowered_cover_cost(&self.source, &candidate)?,
             plan: candidate,
         };
-        if best.as_ref().is_none_or(|winner| {
-            candidate
-                .comparable_time()
-                .zip(winner.comparable_time())
-                .is_some_and(|(new, current)| new < current)
-        }) {
+        if best
+            .as_ref()
+            .is_none_or(|winner| candidate.cost.is_cheaper_than(&winner.cost))
+        {
             *best = Some(candidate);
         }
         Ok(())

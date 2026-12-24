@@ -345,6 +345,8 @@ pub enum PlacementRationale {
     ExclusiveRequirement,
     /// Assigned as part of a complete declared Host cover.
     DeclaredHostCover,
+    /// Assigned as part of a cheaper complete calibrated region cover.
+    CheaperRegionCover,
     /// Selected by calibrated cost model (compute + transfer + dispatch).
     BestCostModel {
         estimated_time_us: f64,
@@ -383,6 +385,9 @@ impl fmt::Display for PlacementRationale {
             Self::PinnedByCaller { selector } => write!(f, "pinned by caller ({selector})"),
             Self::ExclusiveRequirement => write!(f, "exclusive EP requirement"),
             Self::DeclaredHostCover => write!(f, "complete declared Host cover"),
+            Self::CheaperRegionCover => {
+                write!(f, "lower estimated cost for the complete region cover")
+            }
             Self::BestCostModel {
                 estimated_time_us,
                 regime,
@@ -493,6 +498,8 @@ pub struct PlacementPlan {
     /// `true` if any partition or transfer estimate was an optimistic lower
     /// bound ([`Cost::is_lower_bound`]).
     pub has_lower_bound_estimates: bool,
+    /// A complete calibrated cover replaced the highest-priority admitted cover.
+    pub selected_by_region_cost: bool,
     /// Execution phase this plan was generated for.
     pub phase: ExecutionPhase,
     /// Effective KV placement preference applied.
@@ -510,6 +517,20 @@ pub struct LoweredCoverCost {
     /// `None` if any component or the sum is unknown. A known lower bound
     /// is flagged and must not decide placement.
     pub total: Option<Cost>,
+}
+
+impl LoweredCoverCost {
+    pub(crate) fn comparable_time(&self) -> Option<Duration> {
+        self.total
+            .filter(|cost| !cost.is_lower_bound)
+            .map(|cost| cost.time)
+    }
+
+    pub(crate) fn is_cheaper_than(&self, other: &Self) -> bool {
+        self.comparable_time()
+            .zip(other.comparable_time())
+            .is_some_and(|(new, current)| new < current)
+    }
 }
 
 impl PlacementPlan {
@@ -557,6 +578,9 @@ impl PlacementPlan {
             self.partitions.len(),
             self.heterogeneous.transfers.len()
         );
+        if self.selected_by_region_cost {
+            let _ = writeln!(out, "  selection: lower calibrated region-cover cost");
+        }
         for rec in &self.partitions {
             let time_str = rec
                 .estimated_compute_cost
@@ -673,6 +697,7 @@ struct PricedRegionCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
     analyses: HashMap<NodeId, NodeWorkloadAnalysis>,
+    selected_by_cost: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1130,11 +1155,17 @@ impl PlacementPlanner {
                         // Try each owner in priority order, then search compatible
                         // Host offers if neither can take the entire remainder.
                         let proposals = [Some(first.ep), Some(second.ep), None];
+                        let compare = context.compare_unpinned_covers && !unassigned.is_empty();
+                        let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
+                        let mut selected_by_cost = false;
                         for remainder in
                             proposals
                                 .into_iter()
                                 .take(if unassigned.is_empty() { 1 } else { 3 })
                         {
+                            if remainder.is_none() && best.is_some() {
+                                break;
+                            }
                             for &node in &unassigned {
                                 if let Some(owner) = remainder {
                                     assignment.insert(node, owner);
@@ -1148,7 +1179,7 @@ impl PlacementPlanner {
                             {
                                 continue;
                             }
-                            let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
+                            let Some(mut plan) = SessionPlan::plan_pinned_device_host_cover(
                                 &source,
                                 context.weights,
                                 host,
@@ -1164,13 +1195,36 @@ impl PlacementPlanner {
                                 );
                                 continue;
                             };
-                            // Price known components for the report. This route
-                            // keeps priority rather than ranking partial estimates.
-                            let cost = self.lowered_cover_cost(&source, &plan)?;
+                            let mut cost = self.lowered_cover_cost(&source, &plan)?;
+                            // Region totals exclude public Device I/O. Compare
+                            // only when those uploads and readbacks cancel.
+                            let compare = compare
+                                && remainder.is_some()
+                                && best.as_ref().is_none_or(|(winner, _)| {
+                                    plan.has_same_public_device_copies(&source, winner)
+                                });
+                            if compare && Self::can_complete_mixed_cost(&plan, &cost) {
+                                plan.collect_mixed_host_work(&source)?;
+                                cost = self.lowered_cover_cost(&source, &plan)?;
+                            }
+                            let comparable = cost.comparable_time().is_some();
+                            if best
+                                .as_ref()
+                                .is_none_or(|(_, winner)| compare && cost.is_cheaper_than(winner))
+                            {
+                                selected_by_cost = best.is_some();
+                                best = Some((plan, cost));
+                            }
+                            if !compare || !comparable {
+                                break;
+                            }
+                        }
+                        if let Some((plan, cost)) = best {
                             return Ok(Some(PricedRegionCover {
                                 plan,
                                 cost,
                                 analyses: source_analyses.clone(),
+                                selected_by_cost,
                             }));
                         }
                     }
@@ -1402,6 +1456,7 @@ impl PlacementPlanner {
                     plan,
                     cost,
                     analyses,
+                    selected_by_cost: false,
                 }))
             }
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
@@ -1422,6 +1477,20 @@ impl PlacementPlanner {
         cover: &HeterogeneousPlan,
     ) -> Result<Option<Cost>> {
         Ok(self.lowered_cover_cost(graph, cover)?.total)
+    }
+
+    fn can_complete_mixed_cost(cover: &HeterogeneousPlan, cost: &LoweredCoverCost) -> bool {
+        let complete = |cost: &Option<Cost>| cost.is_some_and(|cost| !cost.is_lower_bound);
+        cost.total.is_none()
+            && cost.transfers.iter().all(complete)
+            && cover
+                .partitions
+                .iter()
+                .zip(&cost.regions)
+                .all(|(region, price)| match price {
+                    Some(price) => !price.is_lower_bound,
+                    None => !region.is_compiled_device(),
+                })
     }
 
     /// Price a finalized cover and retain each modeled component in plan order.
@@ -1474,7 +1543,11 @@ impl PlacementPlanner {
                     kernels,
                     self.effective_device_profile(candidate, partition.device),
                     candidate.hardware_profile.effective_parallelism(),
-                    candidate.hardware_profile.dispatch_overhead,
+                    candidate.hardware_profile.dispatch_overhead.or_else(|| {
+                        self.cost_model
+                            .hardware_profile(&DeviceKey::from(partition.device))
+                            .and_then(|profile| profile.dispatch_overhead)
+                    }),
                 )
             });
             regions.push(price);
@@ -1706,7 +1779,10 @@ impl PlacementPlanner {
                 &provider_slots,
                 context,
             )? {
-                (Some(cover.plan), Some((cover.cost, cover.analyses)))
+                (
+                    Some(cover.plan),
+                    Some((cover.cost, cover.analyses, cover.selected_by_cost)),
+                )
             } else {
                 (None, None)
             }
@@ -1761,11 +1837,18 @@ impl PlacementPlanner {
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
-        let (selected_cost, analyses, mut resolved_pins) = match priced_analysis {
-            Some((cost, analyses)) => (Some(cost), analyses, None),
+        let (selected_cost, analyses, mut resolved_pins, selected_by_cost) = match priced_analysis {
+            Some((cost, analyses, selected_by_cost)) => {
+                (Some(cost), analyses, None, selected_by_cost)
+            }
             None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
-                Some((analyses, pinned)) => (None, analyses, Some(pinned)),
-                None => (None, analyze_graph(&planned_graph, phase).nodes, None),
+                Some((analyses, pinned)) => (None, analyses, Some(pinned), false),
+                None => (
+                    None,
+                    analyze_graph(&planned_graph, phase).nodes,
+                    None,
+                    false,
+                ),
             },
         };
         let mut init_weight_ids: HashMap<ValueId, WeightId> = HashMap::new();
@@ -1825,6 +1908,8 @@ impl PlacementPlanner {
                         excluded_ep: excluded.ep,
                     }
                 })
+        } else if selected_by_cost {
+            PlacementRationale::CheaperRegionCover
         } else if declared_cover
             .as_ref()
             .is_some_and(HeterogeneousPlan::has_compiled_device_regions)
@@ -2562,7 +2647,8 @@ impl PlacementPlanner {
                             Some(
                                 PlacementRationale::ExclusiveRequirement
                                     | PlacementRationale::DeclaredHostCover
-                                    | PlacementRationale::PriorityFallback,
+                                    | PlacementRationale::PriorityFallback
+                                    | PlacementRationale::CheaperRegionCover
                             )
                         )
                         && matches!(dec.rationale, PlacementRationale::PinnedByCaller { .. }))
@@ -2723,6 +2809,7 @@ impl PlacementPlanner {
                 None => all_partitions_timed.then_some(total_time),
             },
             has_lower_bound_estimates: has_lower_bound,
+            selected_by_region_cost: selected_by_cost,
             phase,
             kv_placement: kv_pref,
         })
@@ -2883,6 +2970,20 @@ mod tests {
     };
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
 
+    #[test]
+    fn cover_cost_comparison_keeps_priority_for_ties_and_lower_bounds() {
+        let cover = |total| LoweredCoverCost {
+            regions: Vec::new(),
+            transfers: Vec::new(),
+            total,
+        };
+        let priority = cover(Some(Cost::estimate(Duration::from_micros(20), 8)));
+        let tied = cover(Some(Cost::estimate(Duration::from_micros(20), 4)));
+        let optimistic = cover(Some(Cost::lower_bound(Duration::from_micros(1), 4)));
+        assert!(!tied.is_cheaper_than(&priority));
+        assert!(!optimistic.is_cheaper_than(&priority));
+        assert!(!priority.is_cheaper_than(&optimistic));
+    }
     struct MockEp {
         name: String,
         device: DeviceId,

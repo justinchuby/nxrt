@@ -234,8 +234,13 @@ does not spill pinned work, enlist another provider, or open a replacement
 factory. When those are the only eligible providers and both require closed
 regions, partial pins keep non-fixed tensor edges together. For work still
 unassigned, the planner tries the entire remainder with each provider in
-order and keeps the first admitted cover. Known lowered work and calibrated
-transfers are reported, but incomplete estimates do not decide ownership.
+order. With an explicit cost model and `optimization=none`, it can prefer
+the second admitted whole-remainder assignment when both complete lowered
+region and transfer totals are comparable and the second is cheaper.
+Public Device uploads and readbacks are not included in those totals, so
+comparison requires the same public Device copies in both covers. Missing
+or lower-bound estimates cannot replace the priority winner. The plan
+reports a cost-selected cover separately from its partition pin rationale.
 If neither provider can take the entire remainder, the planner covers Host
 pins before adding optional Host offers, then asks Device to confirm the exact
 complement. Device pins reserve nodes without forcing them into one region.

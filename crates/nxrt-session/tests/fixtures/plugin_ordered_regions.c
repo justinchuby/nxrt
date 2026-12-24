@@ -6,7 +6,7 @@ static bool allow_record;
 static uint8_t independent(void) { return 1; }
 
 static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
-    return mode == 20 && !dynamic_scratch && !deferred_negates && actual == &info && stream;
+    return mode == 20 && !dynamic_scratch && !deferred_negates && !deferred_relu && actual == &info && stream;
 }
 
 // Only the explicit queues fixture offers the optional cross-stream tail.
@@ -115,15 +115,17 @@ static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
     bool queues = name && !strcmp(name, "queues");
     dynamic_scratch = name && !strcmp(name, "dynamic");
-    priced_negating = name && !strcmp(name, "priced-negating");
+    bool priced_negating = name && !strcmp(name, "priced-negating");
     deferred_negates = priced_negating || (name && !strcmp(name, "negating"));
+    deferred_relu = name && !strcmp(name, "priced-relu");
+    reports_device_work = priced_negating || deferred_relu;
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
     bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(
-        memory, queues || dynamic_scratch || deferred_negates || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
+        memory, queues || dynamic_scratch || deferred_negates || deferred_relu || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
     if (stream_change && factory_calls == 3) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;

@@ -21,7 +21,8 @@ static size_t staged_compute_calls;
 static size_t deferred_compiles;
 static bool synchronous_deferred;
 static bool deferred_negates;
-static bool priced_negating;
+static bool deferred_relu;
+static bool reports_device_work;
 static bool duplicate_deferred_claim;
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
@@ -101,8 +102,8 @@ static OrtStatus *stream_flush(OrtSyncStreamImpl *stream) {
         *pending = *current->scratch;
         current->scratch = NULL;
     }
-    if (mode == 22 || (mode == 20 && deferred_negates)) {
-        *pending = -*pending;
+    if (mode == 22 || (mode == 20 && (deferred_negates || deferred_relu))) {
+        *pending = deferred_relu ? (*pending > 0.0f ? *pending : 0.0f) : -*pending;
         current->pending = NULL;
         return NULL;
     }
@@ -178,9 +179,9 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
                     support, &nodes[i], 1, &owns_weights);
             }
             const char *supported = mode == 19 ? "TestAppend" :
-                mode == 20 ? (deferred_negates ? "Neg" : "Deferred") : "Add";
+                mode == 20 ? (deferred_relu ? "Relu" : deferred_negates ? "Neg" : "Deferred") : "Add";
             if (!strcmp(op, supported)) {
-                if (priced_negating) {
+                if (reports_device_work) {
                     const void *table = NULL;
                     CHECK(api->GetExecutionProviderApi("nxrt.device_region_work",
                                                        NXRT_DEVICE_REGION_WORK_API_VERSION, &table));
@@ -322,8 +323,8 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
         }
         if (!bytes || bytes % sizeof(float))
             return api->CreateStatus(ORT_FAIL, "expected a nonempty float vector");
-        if (deferred_negates && bytes != sizeof(float))
-            return api->CreateStatus(ORT_FAIL, "expected one float for deferred Neg");
+        if ((deferred_negates || deferred_relu) && bytes != sizeof(float))
+            return api->CreateStatus(ORT_FAIL, "expected one float for deferred unary dispatch");
         const int64_t shape[] = {(int64_t)(bytes / sizeof(float))};
         if (synchronous_deferred) {
             if (stream) return api->CreateStatus(ORT_FAIL, "unexpected stream for synchronous Compute");
@@ -357,8 +358,8 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             *queue->scratch = *(const float *)x;
             *(float *)y = -99; // Flush must read the live scratch first.
         }
-        queue->fail_flush = !deferred_negates && *(const float *)x == -2;
-        if (!deferred_negates && *(const float *)x == -1)
+        queue->fail_flush = !deferred_negates && !deferred_relu && *(const float *)x == -2;
+        if (!deferred_negates && !deferred_relu && *(const float *)x == -1)
             return api->CreateStatus(ORT_FAIL, "ordered fixture failed after enqueue");
         return NULL;
     }
