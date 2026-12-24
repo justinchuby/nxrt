@@ -15089,8 +15089,11 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
                 let mut session = built.unwrap();
                 let plan = session.heterogeneous_plan().unwrap();
                 assert_eq!(plan.partitions.len(), 2);
-                assert!(plan.partitions.iter().all(|region| region.ep == EpId(3)
-                    && region.execution == PartitionExecution::CompiledDevice));
+                assert!(
+                    plan.partitions
+                        .iter()
+                        .all(|region| region.ep == EpId(3) && region.is_compiled_device())
+                );
                 let input = Tensor::from_f32(&[1], &[5.]).unwrap();
                 assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [7.]);
             } else {
@@ -15148,11 +15151,7 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
             );
             if suffix == Some("Deferred") {
                 assert_eq!(counts[2], 2);
-                assert!(
-                    plan.partitions
-                        .iter()
-                        .all(|region| region.execution == PartitionExecution::CompiledDevice)
-                );
+                assert!(plan.partitions.iter().all(Partition::is_compiled_device));
                 assert!(plan.transfers.is_empty());
             }
             if ordered_selection {
@@ -15508,10 +15507,7 @@ fn ordinary_governed_session_records_one_complete_device_region() {
         .expect("ordinary whole Device placement");
     assert_eq!(plan.partitions.len(), 1);
     assert_eq!(plan.partitions[0].nodes, [writer]);
-    assert_eq!(
-        plan.partitions[0].execution,
-        PartitionExecution::CompiledDevice
-    );
+    assert!(plan.partitions[0].is_compiled_device());
     assert_eq!(
         plan.partitions[0].device,
         DeviceId::new(DeviceType::Custom(42), 7)
@@ -15625,10 +15621,7 @@ fn ordered_device_region_keeps_the_winning_slot_and_replays() {
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.node_placement[&writer], EpId(2));
     assert_eq!(plan.partitions.len(), 1);
-    assert_eq!(
-        plan.partitions[0].execution,
-        PartitionExecution::CompiledDevice
-    );
+    assert!(plan.partitions[0].is_compiled_device());
     assert_eq!(
         plan.partitions[0].device,
         DeviceId::new(DeviceType::Custom(42), 7)
@@ -15741,10 +15734,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
         panic!("assigned slot must use the region plan");
     };
     assert_eq!(execution.program.plan.node_placement[&writer], EpId(0));
-    assert_eq!(
-        execution.program.plan.partitions[0].execution,
-        PartitionExecution::CompiledDevice
-    );
+    assert!(execution.program.plan.partitions[0].is_compiled_device());
     assert_eq!(stats()[3], 1);
     drop(compiled);
 
@@ -15782,7 +15772,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
         assert_eq!(region.ep, EpId(0));
         assert_eq!(region.nodes, [id]);
         assert_eq!(region.device, DeviceId::new(DeviceType::Custom(42), 7));
-        assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+        assert!(region.is_compiled_device());
     }
     assert!(plan.transfers.is_empty());
     for value in [-4., 7.] {
@@ -15946,8 +15936,10 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
         let cover = session.heterogeneous_plan().unwrap();
         assert_eq!(cover.partitions.len(), 2);
         assert!(
-            cover.partitions.iter().all(|region| region.ep == slot
-                && region.execution == PartitionExecution::CompiledDevice)
+            cover
+                .partitions
+                .iter()
+                .all(|region| region.ep == slot && region.is_compiled_device())
         );
         assert!(cover.transfers.is_empty());
         let x = Tensor::from_f32(&[1], &[3.]).unwrap();
@@ -16336,7 +16328,7 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
             for (region, id) in [(first, head), (last, tail)] {
                 assert_eq!(region.ep, EpId(2));
                 assert_eq!(region.nodes, [id]);
-                assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+                assert!(region.is_compiled_device());
             }
             assert_eq!(middle.ep, host_slot);
             assert_eq!(middle.nodes, [bridge]);
@@ -16373,6 +16365,92 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
         }
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn selected_device_cover_prices_physical_transfers_without_inventing_work() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "physical-device-cover-cost",
+        "plugin_ordered_regions.c",
+    );
+    let (session, _, stats) = deferred_region_session(path, "ordered", true);
+    let routing = session.exec.routing().unwrap();
+    let plan = &routing.program.plan;
+    let graph = &routing.program.graph;
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("one Device-to-Host copy should appear in the cover");
+    };
+    assert_eq!(edge.from, DeviceId::new(DeviceType::Custom(42), 7));
+    assert_eq!(edge.to, DeviceId::cpu());
+    let device = &routing.program.providers[&edge.from_ep];
+    assert_eq!(device.device_id(), DeviceId::cpu());
+    let candidates = || {
+        routing
+            .program
+            .providers
+            .iter()
+            .map(|(&ep, provider)| EpCandidate::from_provider(ep, provider.clone()))
+            .collect::<Vec<_>>()
+    };
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::from(edge.from),
+        DeviceKey::from(edge.to),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pinned_bandwidth: Some(2.0e6),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let planner = PlacementPlanner::new(candidates()).with_cost_model(model);
+    let breakdown = planner.lowered_cover_cost(graph, plan).unwrap();
+    assert_eq!(breakdown.regions, [None, None, None]);
+    assert_eq!(
+        breakdown.transfers,
+        [Some(PlacementCost::estimate(Duration::from_micros(7), 4))]
+    );
+    assert_eq!(breakdown.total, None);
+
+    let mut wrong_device = plan.clone();
+    wrong_device
+        .partitions
+        .iter_mut()
+        .find(|region| region.ep == edge.from_ep)
+        .unwrap()
+        .device = DeviceId::new(DeviceType::Custom(42), 8);
+    assert!(planner.lowered_cover_cost(graph, &wrong_device).is_err());
+
+    let mut wrong_transfer = plan.clone();
+    wrong_transfer.transfers[0].from = DeviceId::new(DeviceType::Custom(42), 8);
+    let error = planner
+        .lowered_cover_cost(graph, &wrong_transfer)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match the selected device")
+    );
+
+    let replacement = device
+        .as_any()
+        .unwrap()
+        .downcast_ref::<crate::PluginExecutionProvider>()
+        .unwrap()
+        .with_mixed_device_placement(0)
+        .unwrap();
+    let mut replaced = candidates();
+    replaced
+        .iter_mut()
+        .find(|candidate| candidate.ep == edge.from_ep)
+        .unwrap()
+        .provider = Arc::new(replacement);
+    let error = PlacementPlanner::new(replaced)
+        .lowered_cover_cost(graph, plan)
+        .unwrap_err();
+    assert!(error.to_string().contains("offering provider"), "{error}");
+    assert_eq!(stats()[3], 1, "pricing must not recompile a region");
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -16669,7 +16747,7 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
                         PartitionExecution::CompiledHost(_)
                     ));
                 } else {
-                    assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+                    assert!(region.is_compiled_device());
                 }
             }
             assert_eq!(
@@ -16748,10 +16826,7 @@ fn region_inventory_compiles_only_uncovered_host_suffix_and_publishes_feedback()
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].nodes, [writer]);
-    assert_eq!(
-        plan.partitions[0].execution,
-        PartitionExecution::CompiledDevice
-    );
+    assert!(plan.partitions[0].is_compiled_device());
     assert_eq!(plan.partitions[1].nodes, [suffix]);
     assert!(matches!(
         plan.partitions[1].execution,
@@ -17335,10 +17410,7 @@ fn whole_device_cover_uses_the_same_fenced_lane_without_a_host_compiler() {
         );
         let plan = session.heterogeneous_plan().unwrap();
         assert_eq!(plan.partitions.len(), 1);
-        assert_eq!(
-            plan.partitions[0].execution,
-            PartitionExecution::CompiledDevice
-        );
+        assert!(plan.partitions[0].is_compiled_device());
         assert_eq!(
             plan.partitions[0].device,
             DeviceId::new(DeviceType::Custom(42), 7)
@@ -17707,7 +17779,7 @@ fn governed_device_cuts_cover_a_graph_without_host_placement() {
         for (region, node) in routes.program.plan.partitions.iter().zip(&nodes) {
             assert_eq!(region.ep, EpId(1 + u32::from(ordered)));
             assert_eq!(region.nodes, [*node]);
-            assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+            assert!(region.is_compiled_device());
         }
         assert_eq!(stats()[3] - before[3], 2);
         let x = Tensor::from_f32(&[1], &[5.]).unwrap();
