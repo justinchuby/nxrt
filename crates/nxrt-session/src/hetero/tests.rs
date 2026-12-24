@@ -2700,6 +2700,151 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
 }
 
 #[test]
+fn partial_pins_respect_exclusive_host_ownership() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let hardware =
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO);
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let pin = |index| crate::RegionSelector::Nodes([nodes[index]].into());
+    let ordinary_pin = PlacementControl::new().pin_region(pin(0), EpId(0));
+    let exclusive_pin = ordinary_pin.clone().phase_override(
+        crate::PhaseKind::General,
+        crate::PhasePlacementOverride {
+            pinned_regions: vec![(pin(0), EpId(2))],
+            ..Default::default()
+        },
+    );
+    let conflicting = ordinary_pin.clone().pin_region(pin(1), EpId(2));
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    for (control, priced, budgeted, expected) in [
+        (
+            ordinary_pin.clone(),
+            true,
+            None,
+            mixed.then_some([EpId(0), EpId(1)]),
+        ),
+        (exclusive_pin.clone(), true, None, Some([EpId(2), EpId(2)])),
+        (conflicting, true, None, None),
+        (ordinary_pin.clone(), false, None, None),
+        (exclusive_pin, true, Some(EpId(0)), None),
+        (ordinary_pin.exclude_ep(EpId(1)), true, Some(EpId(2)), None),
+    ] {
+        let provider = |ep, bytes: [u64; 2], exclusive| {
+            let mut provider = AcceleratorEp::new(vec![]);
+            provider.device = DeviceId::cpu();
+            provider.hardware_profile = Some(if budgeted == Some(ep) {
+                hardware.clone().with_memory_capacity_bytes(1 << 20)
+            } else {
+                hardware.clone()
+            });
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.return_host_artifact = true;
+            provider.exclusive_host = exclusive;
+            provider.host_offers = Some(
+                nodes
+                    .iter()
+                    .zip(bytes)
+                    .map(|(&id, bytes)| {
+                        let node = graph.node(id);
+                        SourceRegionClaim {
+                            node_ids: vec![id],
+                            input_values: node.input_values().collect(),
+                            output_values: node.output_values().collect(),
+                            lowered_work: priced.then(|| {
+                                Arc::from([KernelStructure::from_bytes(bytes)
+                                    .with_flops(0)
+                                    .with_launch_count(0)])
+                            }),
+                        }
+                    })
+                    .collect(),
+            );
+            Arc::new(provider)
+        };
+        let first = provider(EpId(0), [40, 300], false);
+        let second = provider(EpId(1), [300, 20], false);
+        let exclusive = provider(EpId(2), [5, 5], true);
+        let built = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(first.clone())
+                    .then(second.clone())
+                    .then(exclusive.clone()),
+            )
+            .option("optimization", "none")
+            .placement_cost_model(model.clone())
+            .placement_control(control)
+            .build();
+        if let Some(expected) = expected {
+            let mut session = built.expect("effective pins determine legal Host cover owners");
+            let plan = session.heterogeneous_plan().unwrap();
+            assert!(plan.is_compiled_host_cover());
+            assert_eq!(
+                nodes
+                    .iter()
+                    .map(|id| plan.node_placement[id])
+                    .collect::<Vec<_>>(),
+                expected
+            );
+            assert_eq!(
+                plan.transfers.len(),
+                usize::from(expected[0] != expected[1])
+            );
+            for (index, provider) in [first, second, exclusive].into_iter().enumerate() {
+                let ep = EpId(index as u32);
+                assert_eq!(
+                    provider.compiled_host_claims.lock().unwrap().len(),
+                    expected.iter().filter(|&&owner| owner == ep).count()
+                );
+                if !expected.contains(&ep) {
+                    assert!(
+                        provider
+                            .host_model_paths
+                            .as_ref()
+                            .unwrap()
+                            .lock()
+                            .unwrap()
+                            .is_empty()
+                    );
+                }
+            }
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [1., 0., 3., 0.]
+            );
+        } else {
+            assert!(matches!(built, Err(SessionError::UnsupportedOp { .. })));
+            for (index, provider) in [first, second, exclusive].into_iter().enumerate() {
+                assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+                assert_eq!(
+                    provider
+                        .host_model_paths
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .len(),
+                    usize::from(!priced && mixed && index < 2)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn unpinned_host_placement_keeps_required_provider_preparation_for_ineligible_candidates() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
