@@ -18612,6 +18612,70 @@ fn retained_device_projection_source(tamper: bool) -> (Graph, NodeId) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn device_projection_checks_repeated_function_bodies_once_per_opset() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-projection-retention-cache",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, _, _) = deferred_region_provider(path.clone(), "ordered");
+    // SAFETY: the test owns this image, and the hook only reads its counter.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let checks = unsafe {
+        image
+            .get::<unsafe extern "C" fn() -> usize>(b"fixture_retained_function_checks\0")
+            .unwrap()
+    };
+    let (mut source, first) = retained_device_projection_source(false);
+    let original = source.node(first).clone();
+    let mut call = |label, version, has_attributes| {
+        let output = source.create_named_value(label, DataType::Float32, static_shape([1, 1]));
+        let mut node = Node::new(
+            NodeId(0),
+            &original.op_type,
+            original.inputs().to_vec(),
+            vec![output],
+        );
+        node.set_domain(original.domain());
+        node.overload.clone_from(&original.overload);
+        node.version = version;
+        if has_attributes {
+            node.attributes
+                .insert("unverified".into(), Attribute::Int(1));
+        }
+        node.set_verified_function_specialization(std::num::NonZeroU8::new(14));
+        source.add_output(output);
+        source.insert_node(node)
+    };
+    let second = call("second", original.version, false);
+    let other_opset = call("other_opset", Some(2), false);
+    let attributed = call("attributed", original.version, true);
+    let before = unsafe { checks() };
+    let projection = provider.device_proposal_projection(&source);
+    let after = unsafe { checks() };
+    for id in [first, second] {
+        assert_eq!(
+            projection.node(id).verified_function_specialization(),
+            std::num::NonZeroU8::new(14)
+        );
+    }
+    for id in [other_opset, attributed] {
+        assert!(
+            projection
+                .node(id)
+                .verified_function_specialization()
+                .is_none()
+        );
+        assert!(source.node(id).verified_function_specialization().is_some());
+    }
+    assert_eq!(
+        after - before,
+        3,
+        "check the declaration and body once for the repeated calls, and decline the other opset"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn strict_device_verifies_retained_functions_before_compiling_a_source_region() {
     use crate::plugin_interop::PluginOutputDisposition;
     use nxrt_ir::gguf_functions;

@@ -2329,6 +2329,15 @@ fn verified_model_function(
         return None;
     }
     let opset = graph.effective_opset(node).unwrap_or(0);
+    verify_function_definition(function, catalog, matcher, opset)
+}
+
+fn verify_function_definition(
+    function: &nxrt_ir::ModelFunction,
+    catalog: &Graph,
+    matcher: &PluginFunctionMatcher,
+    opset: u64,
+) -> Option<u8> {
     let classify = |declaration: &nxrt_ir::onnx::FunctionProto| {
         let local = nxrt_ir::function_has_local_calls(declaration, |domain, name, overload| {
             catalog
@@ -2436,11 +2445,21 @@ fn plugin_tag_changes(
 ) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
     // A tag stamped at ingress is not the pinned plugin's authorization.
     // A missing matcher clears any retained tags on the private projection.
+    let mut proofs = std::collections::HashMap::new();
     graph
         .nodes()
         .iter()
         .filter_map(|(id, node)| {
-            let tag = verified_model_function(graph, catalog, id, matcher)
+            let tag = matcher
+                .filter(|_| node.attributes.is_empty())
+                .and_then(|matcher| {
+                    let key = nxrt_ir::ModelFunctionKey::from_node(node);
+                    let (key, function) = catalog.model_functions.get_key_value(&key)?;
+                    let opset = graph.effective_opset(node).unwrap_or(0);
+                    *proofs.entry((key, opset)).or_insert_with(|| {
+                        verify_function_definition(function, catalog, matcher, opset)
+                    })
+                })
                 .filter(|&tag| tag > 1)
                 .and_then(std::num::NonZeroU8::new);
             (tag != node.verified_function_specialization()).then_some((id, tag))
