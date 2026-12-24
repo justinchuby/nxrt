@@ -1094,7 +1094,7 @@ impl PlacementPlanner {
         // Compare its complete covers even when an EP only offers fused
         // regions or cannot report comparable work.
         let region_only_comparison = fixed_owner.is_none()
-            && unpinned
+            && !excluded_exclusive
             && crate::hetero::is_plain_region_source(&source)
             && owners.iter().all(|ep| {
                 crate::hetero::requires_closed_source_regions(candidates[ep].provider.as_ref())

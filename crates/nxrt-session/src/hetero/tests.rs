@@ -2482,12 +2482,15 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let order = crate::ExecutionProviderOrder::new(preferred.clone())
         .then(alternate.clone())
         .then(tail.clone());
-    let build = |order, control| {
+    let builder = |order, control| {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
             .option("optimization", "none")
             .placement_control(control)
+    };
+    let build = |order, control| {
+        builder(order, control)
             .placement_cost_model(PlacementCostModel::new())
             .build()
     };
@@ -2530,17 +2533,55 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     );
     assert_eq!(counts(), [1, 1, 2]);
 
-    let before = counts();
-    let budgeted = build(
-        order.clone(),
-        PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
+    let pin = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
+    let mut pinned = builder(order.clone(), pin.clone())
+        .build()
+        .expect("the whole unpriced offer can satisfy a partial pin");
+    let plan = pinned.placement_plan().unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(plan.heterogeneous.partitions[0].nodes, nodes[..2]);
+    assert_eq!(plan.heterogeneous.partitions[0].ep, EpId(1));
+    assert!(matches!(
+        plan.partitions[0].rationale,
+        crate::PlacementRationale::PinnedByCaller { .. }
+    ));
+    assert_eq!(plan.total_estimated_time, None);
+    assert_eq!(counts(), [1, 2, 3]);
+    assert_eq!(
+        pinned.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
     );
-    assert!(matches!(budgeted, Err(SessionError::UnsupportedOp { .. })));
+
+    let before = counts();
+    let split_pin = pin
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0));
+    assert!(matches!(
+        build(order.clone(), split_pin),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    for control in [
+        PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
+        pin.clone().max_device_bytes(EpId(1), 1 << 20),
+    ] {
+        assert!(matches!(
+            build(order.clone(), control),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+    }
 
     let mut legacy = AcceleratorEp::new(vec!["Relu", "Neg"]);
     legacy.device = DeviceId::cpu();
     legacy.host_model_paths = Some(ModelPathLog::default());
-    let fallback = build(order.then(Arc::new(legacy)), PlacementControl::new()).unwrap();
+    let order = order.then(Arc::new(legacy));
+    let pinned_error = build(order.clone(), pin).err().unwrap();
+    assert!(
+        pinned_error
+            .to_string()
+            .contains("cannot satisfy PlacementControl::pin_region")
+    );
+    let fallback = build(order, PlacementControl::new()).unwrap();
     let plan = fallback.placement_plan().unwrap();
     assert!(!plan.heterogeneous.is_compiled_host_cover());
     assert!(

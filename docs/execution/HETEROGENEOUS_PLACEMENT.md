@@ -184,7 +184,9 @@ Complete closed covers can compete without independent singleton offers. If the
 first admitted cover in discovery order has unknown or lower-bound cost, it
 keeps priority even over a later priced cover; missing work is not estimated
 from the source nodes. Resource, geometry, and graph-ownership checks still
-apply.
+apply. A partial pin filters incompatible offers; unpinned nodes in the selected
+fused region stay with the pinned node. Pruning an exclusive candidate keeps
+the existing comparison safeguards.
 This keeps both original provider slots and requires mixed placement without
 shared weights. An already governed Device may complete a cover under the
 caller's resource scope: its original Host context and all compiled regions
