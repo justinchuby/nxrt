@@ -2634,23 +2634,43 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
 
     let pin = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
-    let mut pinned = builder(order.clone(), pin.clone())
-        .build()
-        .expect("the whole unpriced offer can satisfy a partial pin");
-    let plan = pinned.placement_plan().unwrap();
-    assert!(plan.heterogeneous.is_compiled_host_cover());
-    assert_eq!(plan.heterogeneous.partitions[0].nodes, nodes[..2]);
-    assert_eq!(plan.heterogeneous.partitions[0].ep, EpId(1));
-    assert!(matches!(
-        plan.partitions[0].rationale,
-        crate::PlacementRationale::PinnedByCaller { .. }
-    ));
-    assert_eq!(plan.total_estimated_time, None);
-    assert_eq!(counts(), [1, 3, 4]);
-    assert_eq!(
-        pinned.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-        [0., -2., 0., -4.]
-    );
+    let full_pin = pin
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([nodes[2]].into()), EpId(2));
+    for (control, compare) in [(pin.clone(), false), (full_pin, false), (pin.clone(), true)] {
+        let requests_before = work_requests.load(Ordering::SeqCst);
+        let before = counts();
+        let result = if compare {
+            build(order.clone(), control)
+        } else {
+            builder(order.clone(), control).build()
+        };
+        let mut pinned = result.expect("the closed offer can satisfy the pins");
+        let plan = pinned.placement_plan().unwrap();
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        assert_eq!(plan.heterogeneous.partitions[0].nodes, nodes[..2]);
+        assert_eq!(plan.heterogeneous.partitions[0].ep, EpId(1));
+        assert!(matches!(
+            plan.partitions[0].rationale,
+            crate::PlacementRationale::PinnedByCaller { .. }
+        ));
+        assert_eq!(plan.total_estimated_time, None);
+        assert_eq!(counts(), [before[0], before[1] + 1, before[2] + 1]);
+        let requests = work_requests.load(Ordering::SeqCst);
+        if compare {
+            assert!(requests > requests_before);
+        } else {
+            assert_eq!(
+                requests, requests_before,
+                "priority does not need lowered work"
+            );
+        }
+        assert_eq!(
+            pinned.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., -2., 0., -4.]
+        );
+    }
 
     let before = counts();
     let split_pin = pin

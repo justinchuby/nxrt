@@ -198,11 +198,12 @@ Complete closed covers can compete without independent singleton offers.
 An intermediate with symbolic extents does not force whole-graph placement:
 it can stay private to a selected region with fixed ports. A symbolic port
 or a shape symbol or relation spanning regions still prevents that cut.
-Without an explicit lowered-cost comparison, an unpinned list keeps its first
-admitted cover and does not request optional work estimates. During cost
-comparison, if the first admitted cover has unknown or lower-bound cost, it
-keeps priority even over a later priced cover; missing work is not estimated
-from the source nodes. Resource, geometry, and graph-ownership checks still
+Without an explicit lowered-cost comparison, a compile-only cohort keeps
+its first admitted cover and does not request optional work estimates, even
+when pins constrain the cover. During cost comparison, if the first admitted
+cover has unknown or lower-bound cost, it keeps priority even over a later
+priced cover; missing work is not estimated from the source nodes.
+Resource, geometry, and graph-ownership checks still
 apply. A partial pin filters incompatible offers; unpinned nodes in the
 selected fused region stay with the pinned node. If a partial pin rules out
 an exclusive provider, a compile-only cohort can still choose a closed

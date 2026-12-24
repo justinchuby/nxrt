@@ -1407,9 +1407,7 @@ impl PlacementPlanner {
         {
             return Ok(None);
         }
-        let priority_only = (region_only_comparison || sole_compile_only)
-            && unpinned
-            && !context.compare_unpinned_covers;
+        let priority_only = region_only_cohort && !context.compare_unpinned_covers;
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
