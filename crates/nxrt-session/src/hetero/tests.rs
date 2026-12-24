@@ -2533,6 +2533,172 @@ fn default_explicit_placement_keeps_a_sole_compile_only_host_on_closed_regions()
     ));
 }
 
+fn ml_scaler(input: ValueId, output: ValueId) -> Node {
+    let mut scaler = Node::new(NodeId(0), "Scaler", vec![Some(input)], vec![output]);
+    scaler.set_domain("ai.onnx.ml");
+    scaler
+        .attributes
+        .insert("offset".into(), nxrt_ir::Attribute::Floats(vec![1.]));
+    scaler
+        .attributes
+        .insert("scale".into(), nxrt_ir::Attribute::Floats(vec![2.]));
+    scaler
+}
+
+#[test]
+fn default_explicit_placement_prefers_closed_regions_for_standard_onnx_ml() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let [x, scaled, y] = ["x", "scaled", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1, 4])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let scale = graph.insert_node(ml_scaler(x, scaled));
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(scaled)], vec![y]));
+
+    let input = Tensor::from_f32(&[1, 4], &[-1., 1., 2., 4.]).unwrap();
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for candidate_count in [1, 2] {
+        let mut order =
+            crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits));
+        if candidate_count == 2 {
+            order = order.then(linked_compile_only_cpu(&weights, limits));
+        }
+        let built = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(PlacementControl::new())
+            .build();
+        if candidate_count == 2 && !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(matches!(built, Err(SessionError::UnsupportedOp { .. })));
+            continue;
+        }
+        let mut session =
+            built.expect("standard ONNX-ML should use the first complete closed cover");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(plan.node_placement[&scale], EpId(0));
+        assert_eq!(plan.node_placement[&relu], EpId(0));
+        assert!(plan.transfers.is_empty());
+        assert_eq!(session.graph().opset_import("ai.onnx.ml"), Some(1));
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 0., 2., 6.]
+        );
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
+fn standard_onnx_ml_keeps_the_ordered_managed_output_path() {
+    let weights = weights();
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 5);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 2]));
+    let scores = graph.create_named_value("scores", DataType::Float32, static_shape([1, 2]));
+    let maps = graph.create_named_value("maps", DataType::Undefined, vec![]);
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![maps]);
+    graph.insert_node(ml_scaler(x, scores));
+    let mut zip = Node::new(NodeId(0), "ZipMap", vec![Some(scores)], vec![maps]);
+    zip.set_domain("ai.onnx.ml");
+    zip.attributes.insert(
+        "classlabels_int64s".into(),
+        nxrt_ir::Attribute::Ints(vec![0, 1]),
+    );
+    graph.insert_node(zip);
+
+    let legacy = cpu_slot(1).provider;
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(linked_compile_only_cpu(
+                &weights,
+                OnnxLoadLimits::default(),
+            ))
+            .then(legacy.clone()),
+        )
+        .build()
+        .expect("the ordinary CPU alternative must retain the managed output");
+    assert!(session.heterogeneous_plan().is_none());
+    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &legacy));
+    let input = Tensor::from_f32(&[1, 2], &[0., 4.]).unwrap();
+    let outputs = session.run_outputs(&[("x", &input)]).unwrap();
+    let maps = outputs[0].as_map_sequence().unwrap();
+    assert_eq!(maps.values_at(0).unwrap(), [-2., 6.]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn partially_pinned_device_cover_allows_a_standard_onnx_ml_host_region() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-device-onnx-ml-host",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    graph.set_opset_import("ai.onnx.ml", 1);
+    let [x, negated, y] = ["x", "negated", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![negated]));
+    let scale = graph.insert_node(ml_scaler(negated, y));
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(crate::ExecutionProviderOrder::new(device).then(host))
+        .placement_control(
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(0)),
+        )
+        .build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(result.is_err(), "opting out still forbids mixed execution");
+        assert_eq!(stats()[3], 0);
+        return;
+    }
+
+    let mut session = result.expect("the unpinned Scaler should use the compiled Host remainder");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [first, second] = plan.partitions.as_slice() else {
+        panic!("expected exactly one Device and one Host region");
+    };
+    assert_eq!((first.ep, first.nodes.as_slice()), (EpId(0), &[neg][..]));
+    assert!(first.is_compiled_device());
+    assert_eq!(
+        (second.ep, second.nodes.as_slice()),
+        (EpId(1), &[scale][..])
+    );
+    assert!(matches!(
+        second.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, negated);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let input = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-8.]
+    );
+    assert_eq!(stats()[3], 1);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
 #[test]
 fn legacy_placement_keeps_executor_owned_ops_for_a_sole_compile_only_provider() {
     let weights = weights();
