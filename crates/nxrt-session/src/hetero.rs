@@ -2184,11 +2184,12 @@ impl SessionPlan {
                 Ok(*remaining != 0)
             })?;
         }
-        if keep_searching
-            && !matches!(trial_order, DeviceHostTrialOrder::HostFirst)
-            && ((placement.is_empty() && !admitted_host_first) || reuse_device_offers)
-            && *remaining > usize::from(!reuse_device_offers)
-        {
+        let probe_device_first = match trial_order {
+            DeviceHostTrialOrder::HostFirst => false,
+            DeviceHostTrialOrder::HostThenDevice => !admitted_host_first || reuse_device_offers,
+            DeviceHostTrialOrder::DeviceFirstOnly => true,
+        };
+        if keep_searching && probe_device_first && *remaining > usize::from(!reuse_device_offers) {
             // Pins constrain ownership, not the extent of the Device
             // proposal. A Host-only pin can leave an unpinned Host tail.
             *remaining -= 1;

@@ -15763,6 +15763,7 @@ fn compile_only_host_covers_opt_out_child() {
         unpinned_governed_devices_keep_whole_cover_priority();
         unpinned_device_host_placement_compares_splits_with_whole_covers();
         unpinned_priority_device_cover_recovers_only_after_a_host_first_miss();
+        partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss();
     }
 }
 
@@ -20370,7 +20371,173 @@ fn unpinned_priority_device_cover_recovers_only_after_a_host_first_miss() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn unpinned_priority_device_recovery_waits_for_later_host_first_offers() {
+fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() {
+    struct RetainedPair {
+        inner: SubsetCompiler,
+        writers: [NodeId; 2],
+    }
+
+    impl nxrt_ep_api::GraphKernelCompiler for RetainedPair {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: nxrt_ep_api::TensorBodyOutputStorage,
+            scope: nxrt_ep_api::GraphKernelScope,
+            search: nxrt_ep_api::HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            if !self
+                .writers
+                .iter()
+                .all(|id| retained.iter().any(|region| region.contains(id)))
+            {
+                return Ok(Vec::new());
+            }
+            self.inner
+                .claim_host_regions(graph, leaf, retained, storage, scope, search)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: nxrt_ep_api::TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.inner.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: nxrt_ep_api::GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.inner.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "partially-pinned-priority-device-first-recovery",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture and the callback only sets its offer flag.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_deferred\0")
+            .unwrap()();
+    }
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (mut graph, [first, relu]) = deferred_device_host_relu_graph();
+    let first_output = graph.node(first).outputs()[0].unwrap();
+    let second_output = graph.create_named_value("second", DataType::Float32, static_shape([1]));
+    let mut second = Node::new(
+        NodeId(0),
+        "Deferred",
+        vec![Some(first_output)],
+        vec![second_output],
+    );
+    second.set_domain("fixture");
+    let second = graph.insert_node(second);
+    graph.replace_input(relu, 0, Some(second_output));
+    let weights = weights();
+    let compiles = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(RetainedPair {
+                inner: SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(
+                        weights.clone(),
+                        Default::default(),
+                    ),
+                    op: "Relu",
+                    requires_retained: false,
+                    compiled: compiles.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                },
+                writers: [first, second],
+            })),
+    );
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let order = crate::ExecutionProviderOrder::new(host).then(device);
+    let pin = |node, ep| {
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([node].into()), ep)
+    };
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .option("optimization", "none")
+            .placement_control(control)
+            .build()
+    };
+    let enabled = crate::session_build::hetero_placement_env_enabled(true);
+    let before_raw = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    let before_host = HOST_FIRST_SPLIT_QUERIES.get();
+    for (run, control) in [pin(relu, EpId(0)), pin(first, EpId(1))]
+        .into_iter()
+        .enumerate()
+    {
+        let built = build(control);
+        if !enabled {
+            assert!(
+                built.is_err(),
+                "opt-out cannot split a partially pinned graph"
+            );
+            assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before_raw);
+            assert_eq!(HOST_FIRST_SPLIT_QUERIES.get(), before_host);
+            assert_eq!(compiles.load(Ordering::SeqCst), 0);
+            assert_eq!(stats()[3], 0);
+            continue;
+        }
+        let mut session =
+            built.expect("priority recovery can complete the pinned Host or Device remainder");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement[&first], EpId(1));
+        assert_eq!(plan.node_placement[&second], EpId(1));
+        assert_eq!(plan.node_placement[&relu], EpId(0));
+        let [edge] = plan.transfers.as_slice() else {
+            panic!("only the completed Device prefix output crosses to Host");
+        };
+        assert_eq!(
+            (edge.value, edge.from_ep, edge.to_ep),
+            (second_output, EpId(1), EpId(0))
+        );
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [5.]);
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert_eq!(compiles.load(Ordering::SeqCst), run + 1);
+        assert_eq!(stats()[3], 2 * (run + 1));
+    }
+    if enabled {
+        assert!(
+            build(pin(second, EpId(0))).is_err(),
+            "the Device proposal cannot absorb a Host pin"
+        );
+        assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before_raw + 3);
+        assert_eq!(HOST_FIRST_SPLIT_QUERIES.get(), before_host + 3);
+        assert_eq!(compiles.load(Ordering::SeqCst), 2);
+        assert_eq!(stats()[3], 4);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn priority_device_recovery_waits_for_later_host_first_offers() {
     if !crate::session_build::hetero_placement_env_enabled(true) {
         return;
     }
@@ -20459,25 +20626,33 @@ fn unpinned_priority_device_recovery_waits_for_later_host_first_offers() {
     let order = crate::ExecutionProviderOrder::new(host.clone())
         .then(device(&release))
         .then(device(&negating));
-    let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
-    let mut session = crate::InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(order)
-        .option("optimization", "none")
-        .placement_control(PlacementControl::new())
-        .build()
-        .expect("the later Device admits the Host-first remainder");
-    assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before);
-    let plan = session.heterogeneous_plan().unwrap();
-    assert_eq!(plan.node_placement[&relu], EpId(0));
-    assert_eq!(plan.node_placement[&neg], EpId(2));
-    assert_eq!(plan.node_placement[&abs], EpId(0));
-    assert_eq!((release_stats()[3], neg_stats()[3]), (0, 1));
     let x = Tensor::from_f32(&[1], &[3.]).unwrap();
-    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [3.]);
-    drop(session);
-    assert_eq!(release_ledger.used(nxrt_memory_api::Tier::Device), 0);
-    assert_eq!(neg_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    for (run, control) in [
+        PlacementControl::new(),
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([abs].into()), EpId(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .option("optimization", "none")
+            .placement_control(control)
+            .build()
+            .expect("the later Device admits the Host-first remainder");
+        assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before);
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement[&relu], EpId(0));
+        assert_eq!(plan.node_placement[&neg], EpId(2));
+        assert_eq!(plan.node_placement[&abs], EpId(0));
+        assert_eq!((release_stats()[3], neg_stats()[3]), (0, run + 1));
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [3.]);
+        drop(session);
+        assert_eq!(release_ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert_eq!(neg_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
