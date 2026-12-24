@@ -17009,9 +17009,20 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         "fully-pinned-device-host-cover",
         "plugin_ordered_regions.c",
     );
+    // SAFETY: this test owns the fixture and the callback writes exactly
+    // three counters during the call.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut stats = [0; 3];
+        unsafe { counters(stats.as_mut_ptr()) };
+        stats
+    };
     let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
     let weights = weights();
-    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
     let device = Arc::new(
         crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
             .unwrap()
@@ -17043,6 +17054,39 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         assert_eq!(stats()[3], 0);
         return;
     }
+    let before_rejection = counts();
+    let restricted = PlacementPlanner::new(vec![
+        EpCandidate::from_provider(EpId(0), cpu.clone()),
+        EpCandidate::new(
+            EpId(1),
+            device.clone(),
+            EpHardwareProfile::new("scalar-only Device").with_max_tensor_rank(0),
+        ),
+    ])
+    .with_control(control.clone())
+    .plan_for_session(
+        &graph,
+        Some(&weights),
+        &limits,
+        Some(crate::placement::SessionRegionPlanning {
+            model_path: None,
+            weights: &weights,
+            preparation: crate::PreparationOptions::DISABLED,
+            compare_unpinned_covers: false,
+        }),
+    )
+    .expect_err("the pinned Device cannot bind rank-one tensors");
+    assert!(
+        matches!(&restricted, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("Neg") && placement_summary.contains("EpId(1)")
+                && placement_summary.contains("tensor rank 1") && placement_summary.contains("limit of 0")),
+        "{restricted}"
+    );
+    assert_eq!(
+        counts(),
+        before_rejection,
+        "hardware rejection precedes discovery"
+    );
     let mut session = result.expect("hard pins can be satisfied by closed Device and Host offers");
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     let report = session.placement_plan().unwrap();
