@@ -265,7 +265,12 @@ fn clip_vision_normalizes_only_the_class_row_and_projects_with_original_weights(
         .map(|i| ((i * 13 + 19) % 31) as f32 * 0.079 - 0.9)
         .collect();
     let input = Tensor::from_f32(&shape, &pixels).unwrap();
-    for (projected, paired) in [(false, false), (true, false), (true, true)] {
+    for (projected, paired, chinese) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let root = tempfile::tempdir().unwrap();
         let mut w = fixture();
         w.remove("classifier.weight").unwrap();
@@ -279,11 +284,16 @@ fn clip_vision_normalizes_only_the_class_row_and_projects_with_original_weights(
                 "torch_dtype":"float32", "projection_dim":PROJECTION
             });
         } else {
-            cfg["architectures"] = json!([if projected {
+            let architecture = if projected {
                 "CLIPVisionModelWithProjection"
+            } else if chinese {
+                cfg["model_type"] = json!("chinese_clip_vision_model");
+                cfg["dropout"] = json!(0.1);
+                "ChineseCLIPVisionModel"
             } else {
                 "CLIPVisionModel"
-            }]);
+            };
+            cfg["architectures"] = json!([architecture]);
             cfg["dtype"] = json!("float32");
             cfg["projection_dim"] = json!(PROJECTION);
         }
@@ -419,6 +429,22 @@ fn clip_vision_normalizes_only_the_class_row_and_projects_with_original_weights(
             }
         }
     }
+}
+
+#[test]
+fn chinese_clip_vision_rejects_paired_architecture() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = config()["vision_config"].clone();
+    cfg["model_type"] = json!("chinese_clip_vision_model");
+    cfg["architectures"] = json!(["ChineseCLIPModel"]);
+    cfg["dtype"] = json!("float32");
+    fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+    let Err(err) =
+        import_clip_vision_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+    else {
+        panic!("standalone ChineseCLIP route accepted a paired architecture");
+    };
+    assert!(format!("{err:#}").contains("requires ChineseCLIPVisionModel"));
 }
 
 #[test]
