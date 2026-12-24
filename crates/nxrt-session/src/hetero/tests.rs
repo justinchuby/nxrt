@@ -20537,6 +20537,188 @@ fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() 
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn partially_pinned_priority_recovery_uses_the_remaining_device_budget() {
+    struct BudgetedHostOffers {
+        native: nxrt_executor::NativeGraphCompiler,
+        offer_count: usize,
+    }
+
+    fn offer_input_orders(
+        claim: &mut SourceRegionClaim,
+        start: usize,
+        count: usize,
+        offers: &mut Vec<SourceRegionClaim>,
+    ) {
+        if offers.len() == count {
+            return;
+        }
+        if start == claim.input_values.len() {
+            offers.push(claim.clone());
+            return;
+        }
+        for i in start..claim.input_values.len() {
+            claim.input_values.swap(start, i);
+            offer_input_orders(claim, start + 1, count, offers);
+            claim.input_values.swap(start, i);
+        }
+    }
+
+    impl nxrt_ep_api::GraphKernelCompiler for BudgetedHostOffers {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: nxrt_ep_api::TensorBodyOutputStorage,
+            scope: nxrt_ep_api::GraphKernelScope,
+            search: nxrt_ep_api::HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            if !retained.is_empty() {
+                return self
+                    .native
+                    .claim_host_regions(graph, leaf, retained, storage, scope, search);
+            }
+            let concat = graph
+                .nodes()
+                .values()
+                .find(|node| node.op_type == "Concat")
+                .unwrap();
+            let mut claim = SourceRegionClaim {
+                node_ids: vec![concat.id()],
+                input_values: concat.input_values().collect(),
+                output_values: concat.output_values().collect(),
+                lowered_work: None,
+            };
+            let mut offers = Vec::new();
+            // Distinct ordered boundaries force separate trials of the same
+            // unexecutable Device complement without a large source graph.
+            offer_input_orders(&mut claim, 0, self.offer_count, &mut offers);
+            assert_eq!(offers.len(), self.offer_count);
+            Ok(offers)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: nxrt_ep_api::TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: nxrt_ep_api::GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "partially-pinned-priority-device-budget",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (mut graph, writer) = deferred_device_graph();
+    let deferred = graph.outputs()[0];
+    let magnitude = graph.create_named_value("magnitude", DataType::Float32, static_shape([1]));
+    let abs = graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(deferred)],
+        vec![magnitude],
+    ));
+    let mut inputs = vec![Some(magnitude)];
+    for name in ["a", "b", "c", "d"] {
+        let value = graph.create_named_value(name, DataType::Float32, static_shape([1]));
+        graph.add_input(value);
+        inputs.push(Some(value));
+    }
+    let output = graph.create_named_value("joined", DataType::Float32, static_shape([5]));
+    let mut concat = Node::new(NodeId(0), "Concat", inputs, vec![output]);
+    concat.attributes.insert("axis".into(), Attribute::Int(0));
+    let concat = graph.insert_node(concat);
+    graph.set_outputs(vec![output]);
+    let weights = weights();
+
+    let before_raw = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    let before_host = HOST_FIRST_SPLIT_QUERIES.get();
+    for probes_left in [1, 2] {
+        let host = Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(BudgetedHostOffers {
+                    native: nxrt_executor::NativeGraphCompiler::new(
+                        weights.clone(),
+                        Default::default(),
+                    ),
+                    offer_count: crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES
+                        - probes_left,
+                })),
+        );
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(host).then(device))
+            .option("optimization", "none")
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([concat].into()), EpId(0)),
+            )
+            .build();
+        if probes_left == 1 {
+            let Err(error) = result else {
+                panic!("recovery must not start with one Device probe remaining");
+            };
+            assert!(matches!(
+                error,
+                SessionError::UnsupportedOp { domain, op_type, .. }
+                    if domain == "fixture" && op_type == "Deferred"
+            ));
+            assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before_raw);
+            assert_eq!(stats()[3], 0);
+            continue;
+        }
+
+        let mut session =
+            result.expect("one raw query and one exact confirmation fit the remaining budget");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement[&writer], EpId(1));
+        assert_eq!(plan.node_placement[&abs], EpId(0));
+        assert_eq!(plan.node_placement[&concat], EpId(0));
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(plan.transfers[0].value, deferred);
+        let feeds = [-5., 10., 20., 30., 40.].map(|v| Tensor::from_f32(&[1], &[v]).unwrap());
+        let inputs: Vec<_> = ["x", "a", "b", "c", "d"].into_iter().zip(&feeds).collect();
+        assert_eq!(
+            session.run(&inputs).unwrap()[0].to_vec_f32(),
+            [4., 10., 20., 30., 40.]
+        );
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert_eq!(stats()[3], 1);
+    }
+    assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before_raw + 1);
+    assert_eq!(HOST_FIRST_SPLIT_QUERIES.get(), before_host + 2);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn priority_device_recovery_waits_for_later_host_first_offers() {
     if !crate::session_build::hetero_placement_env_enabled(true) {
         return;
