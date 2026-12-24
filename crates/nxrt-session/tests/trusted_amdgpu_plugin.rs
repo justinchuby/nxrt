@@ -427,7 +427,7 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         .placement_control(
             PlacementControl::new()
                 .pin_region(RegionSelector::Nodes([device_node].into()), EpId(1))
-                .pin_region(RegionSelector::Nodes(host_nodes.into()), EpId(0)),
+                .pin_region(RegionSelector::Nodes([host_nodes[1]].into()), EpId(0)),
         )
         .build()?;
     let plan = session.heterogeneous_plan().unwrap();

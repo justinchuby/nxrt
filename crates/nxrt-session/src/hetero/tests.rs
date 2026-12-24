@@ -16588,7 +16588,14 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
     let partial = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([first, last].into()), EpId(1));
     assert!(matches!(
-        build(cpu, partial),
+        build(cpu.clone(), partial),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    let unresolved = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0));
+    assert!(matches!(
+        build(cpu, unresolved),
         Err(SessionError::UnsupportedOp { .. })
     ));
     assert_eq!(stats()[3], 2, "rejected assignments must not compile");
@@ -16670,7 +16677,37 @@ fn fully_pinned_device_host_placement_keeps_private_symbolic_geometry() {
     }
     drop(session);
     assert_eq!(stats()[2], 1);
+    for pinned_host in [nonzero, shape] {
+        let partial = PlacementControl::new()
+            .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1))
+            .pin_region(crate::RegionSelector::Nodes([pinned_host].into()), EpId(0));
+        let mut session = build(graph.clone(), partial)
+            .expect("a symbolic edge must keep its producer and consumer on the same provider");
+        let report = &session.placement_plan().unwrap().heterogeneous;
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement, report.node_placement);
+        assert_eq!(plan.node_placement[&neg], EpId(1));
+        assert_eq!(plan.node_placement[&nonzero], EpId(0));
+        assert_eq!(plan.node_placement[&shape], EpId(0));
+        assert_eq!(plan.transfers.len(), 1);
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(), [1, 1]);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(stats()[2], 3);
     let before = stats();
+    let conflicting = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([nonzero].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(0));
+    assert!(matches!(
+        build(graph.clone(), conflicting),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(
+        stats(),
+        before,
+        "conflicting pins must not query the factory"
+    );
     let exposed = control
         .clone()
         .pin_region(crate::RegionSelector::Nodes([nonzero].into()), EpId(1));
