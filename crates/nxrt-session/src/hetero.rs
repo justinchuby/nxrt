@@ -94,19 +94,20 @@ enum ProducerlessSource<'input, 'weight> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PartitionExecution {
     Extracted,
-    CompiledHost(SelectedHostOffer),
-    CompiledDevice,
+    CompiledHost(SelectedSourceOffer),
+    CompiledDevice(SelectedSourceOffer),
 }
 
 #[derive(Clone, Debug)]
-struct SelectedHostOffer {
+struct SelectedSourceOffer {
     ep: EpId,
     provider: Weak<dyn ExecutionProvider>,
     source: Option<Weak<Graph>>,
+    device: DeviceId,
     claim: Arc<SourceRegionClaim>,
 }
 
-impl PartialEq for SelectedHostOffer {
+impl PartialEq for SelectedSourceOffer {
     fn eq(&self, other: &Self) -> bool {
         let same_source = match (&self.source, &other.source) {
             (None, None) => true,
@@ -116,11 +117,12 @@ impl PartialEq for SelectedHostOffer {
         self.ep == other.ep
             && self.provider.ptr_eq(&other.provider)
             && same_source
+            && self.device == other.device
             && self.claim == other.claim
     }
 }
 
-impl Eq for SelectedHostOffer {}
+impl Eq for SelectedSourceOffer {}
 
 /// A selected region executed as one unit.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,6 +143,10 @@ pub struct Partition {
 }
 
 impl Partition {
+    pub(crate) fn is_compiled_device(&self) -> bool {
+        matches!(self.execution, PartitionExecution::CompiledDevice(_))
+    }
+
     fn build_error(&self, graph: &Graph, provider: &str, error: SessionError) -> SessionError {
         // Private conversion can change every node ID and opset. Report the
         // source region separately instead of guessing a one-to-one mapping.
@@ -183,8 +189,10 @@ impl Partition {
         graph: &Graph,
         provider: &Arc<dyn ExecutionProvider>,
     ) -> Result<Option<&SourceRegionClaim>> {
-        let PartitionExecution::CompiledHost(offer) = &self.execution else {
-            return Ok(None);
+        let (kind, offer) = match &self.execution {
+            PartitionExecution::Extracted => return Ok(None),
+            PartitionExecution::CompiledHost(offer) => ("Host", offer),
+            PartitionExecution::CompiledDevice(offer) => ("Device", offer),
         };
         if offer
             .source
@@ -192,16 +200,17 @@ impl Partition {
             .is_some_and(|source| !std::ptr::eq(source.as_ptr(), graph))
         {
             return Err(SessionError::Internal(format!(
-                "selected Host region on EpId({}) no longer uses its discovery source; query new offers before changing the graph",
+                "selected {kind} region on EpId({}) no longer uses its discovery source; query new offers before changing the graph",
                 offer.ep.0,
             )));
         }
         if self.ep != offer.ep
-            || self.device != provider.device_id()
+            || self.device != offer.device
+            || (!self.is_compiled_device() && self.device != provider.device_id())
             || !offer.provider.ptr_eq(&Arc::downgrade(provider))
         {
             return Err(SessionError::Internal(format!(
-                "selected Host region on EpId({}) no longer uses its offering provider; rebuild the placement cover for '{}'",
+                "selected {kind} region on EpId({}) no longer uses its offering provider or device; rebuild the placement cover for '{}'",
                 offer.ep.0,
                 provider.name(),
             )));
@@ -213,7 +222,7 @@ impl Partition {
             || self.outputs != offer.claim.output_values
         {
             return Err(SessionError::Internal(format!(
-                "selected Host region on EpId({}) no longer matches its offered members or ordered ports; rebuild the placement cover",
+                "selected {kind} region on EpId({}) no longer matches its offered members or ordered ports; rebuild the placement cover",
                 offer.ep.0,
             )));
         }
@@ -349,12 +358,30 @@ fn compiled_host_partition(
     claim: impl Into<Arc<SourceRegionClaim>>,
     source: Option<&Arc<Graph>>,
 ) -> Partition {
+    compiled_partition(
+        slot,
+        claim,
+        source,
+        slot.provider.device_id(),
+        PartitionExecution::CompiledHost,
+    )
+}
+
+fn compiled_partition(
+    slot: &ProviderPlacement,
+    claim: impl Into<Arc<SourceRegionClaim>>,
+    source: Option<&Arc<Graph>>,
+    device: DeviceId,
+    execution: impl FnOnce(SelectedSourceOffer) -> PartitionExecution,
+) -> Partition {
     let claim = claim.into();
     let mut partition = partition_from_offer(slot, claim.as_ref().clone());
-    partition.execution = PartitionExecution::CompiledHost(SelectedHostOffer {
+    partition.device = device;
+    partition.execution = execution(SelectedSourceOffer {
         ep: slot.ep,
         provider: Arc::downgrade(&slot.provider),
         source: source.map(Arc::downgrade),
+        device,
         claim,
     });
     partition
@@ -1695,11 +1722,16 @@ impl SessionPlan {
                 "a split Device cover requires an assigned ordinal. Select a governed factory".into(),
             )),
         };
+        let source = Arc::new(graph.clone());
         let mut bindings = Vec::new();
         let mut bind = |claim: &SourceRegionClaim, runtime_inputs: &[ValueId]| {
-            let mut partition = partition_from_offer(&providers[1], claim.clone());
-            partition.execution = PartitionExecution::CompiledDevice;
-            partition.device = device_id;
+            let partition = compiled_partition(
+                &providers[1],
+                claim.clone(),
+                Some(&source),
+                device_id,
+                PartitionExecution::CompiledDevice,
+            );
             bindings.push((partition.nodes[0], runtime_inputs.to_vec()));
             partitions.push(partition);
         };
@@ -1711,8 +1743,9 @@ impl SessionPlan {
                 }
             }
         }
-        let mut plan = plan_selected_regions(graph.clone(), true, partitions)?;
+        let mut plan = plan_selected_regions(source, true, partitions)?;
         plan.host_model_path = build.model_path.map(Path::to_path_buf);
+        plan.host_preparation = Some(build.preparation);
         let kernels = match selection {
             DeviceSelection::Complete(_, kernel) => vec![kernel],
             // SAFETY: the caller certifies repeated Compile on this exact provider.
@@ -3819,22 +3852,32 @@ pub fn classify_placement(
     )))
 }
 
+#[derive(Debug)]
+pub(crate) enum OrderedMixedPlacement {
+    Admitted(PlacementDecision),
+    GraphClaimConflict { placement_summary: String },
+}
+
 /// Extracted partitions use per-op kernels, not graph-backed claim artifacts.
+/// A selected graph claim makes the extracted plan unusable, but does not
+/// reject an independent cover of closed compiled offers on the same source.
 pub(crate) fn classify_ordered_mixed_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
-) -> Result<PlacementDecision> {
+) -> Result<OrderedMixedPlacement> {
     validate_execution_subset(graph)?;
     let decision = classify_placement(graph, providers, limits)?;
-    if let PlacementDecision::Heterogeneous(plan) = &decision {
-        validate_extracted_graph_claims(
+    if let PlacementDecision::Heterogeneous(plan) = &decision
+        && let Some(placement_summary) = extracted_graph_claim_conflict(
             plan.legalized_graph.as_deref().unwrap_or(graph),
             &plan.partitions,
             |ep| host_provider(providers, ep),
-        )?;
+        )?
+    {
+        return Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary });
     }
-    Ok(decision)
+    Ok(OrderedMixedPlacement::Admitted(decision))
 }
 
 fn validate_extracted_graph_claims<'a>(
@@ -3842,6 +3885,17 @@ fn validate_extracted_graph_claims<'a>(
     regions: &[Partition],
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<()> {
+    if let Some(placement_summary) = extracted_graph_claim_conflict(graph, regions, provider)? {
+        return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
+    }
+    Ok(())
+}
+
+fn extracted_graph_claim_conflict<'a>(
+    graph: &Graph,
+    regions: &[Partition],
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Result<Option<String>> {
     let mut claims = HashMap::new();
     for region in regions {
         if region.execution != PartitionExecution::Extracted {
@@ -3864,17 +3918,15 @@ fn validate_extracted_graph_claims<'a>(
             .iter()
             .find(|&&node| provider_claims.contains(node))
         {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: format!(
-                    "provider '{}' has a graph-backed claim for selected source node #{} ({}); assign the node elsewhere, use a closed compiled offer, or keep the graph on one provider",
-                    provider.name(),
-                    node.0,
-                    graph.node(node).op_type,
-                ),
-            });
+            return Ok(Some(format!(
+                "provider '{}' has a graph-backed claim for selected source node #{} ({}); assign the node elsewhere, use a closed compiled offer, or keep the graph on one provider",
+                provider.name(),
+                node.0,
+                graph.node(node).op_type,
+            )));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Human-readable, per-op placement summary for diagnostics and fail-closed
@@ -3893,7 +3945,7 @@ pub fn placement_summary(
     let compiled_device = plan
         .partitions
         .iter()
-        .find(|part| matches!(part.execution, PartitionExecution::CompiledDevice));
+        .find(|part| part.is_compiled_device());
     let primary = compiled_device
         .map(|part| part.ep)
         .or_else(|| providers.first().map(|slot| slot.ep));
@@ -4363,9 +4415,7 @@ impl RegionInput {
     ) -> Result<Self> {
         let destination = partition.ep;
         let Some(node) = graph.value(value).producer() else {
-            let source = if partition.execution == PartitionExecution::CompiledDevice
-                && !copies.insert((value, destination))
-            {
+            let source = if partition.is_compiled_device() && !copies.insert((value, destination)) {
                 InputSource::Resident
             } else {
                 InputSource::External
@@ -4432,7 +4482,7 @@ fn synchronous_device_cut_resident_input(
     for partition in plan
         .partitions
         .iter()
-        .filter(|part| part.execution == PartitionExecution::CompiledDevice)
+        .filter(|part| part.is_compiled_device())
     {
         let inputs = inputs_by_region.get(&partition.nodes[0]).ok_or_else(|| {
             SessionError::Internal(format!(
@@ -5307,8 +5357,7 @@ impl SessionPlan {
                 if let Some(resources) = &execution_resources {
                     resources.validate_provider(provider.as_ref())?;
                 }
-                if part.execution == PartitionExecution::CompiledDevice
-                    && !device_kernels.contains_key(&part.nodes[0])
+                if part.is_compiled_device() && !device_kernels.contains_key(&part.nodes[0])
                 {
                     return Err(SessionError::Internal(
                         "selected Device regions need their compiled runtime; run the original InferenceSession instead of rebuilding from plan metadata".into(),
@@ -5375,7 +5424,7 @@ impl SessionPlan {
         for (index, (partition, (provider, offer))) in
             plan.partitions.iter().zip(bound_partitions).enumerate()
         {
-            if partition.execution == PartitionExecution::CompiledDevice {
+            if partition.is_compiled_device() {
                 let (inputs, kernel) = device_kernels
                     .remove(&partition.nodes[0])
                     .expect("validated Device region");

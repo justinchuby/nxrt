@@ -182,7 +182,7 @@ fn ordered_governed_cover_keeps_the_caller_resource_envelope() {
     for (region, node) in [(head, first), (tail, last)] {
         assert_eq!(region.ep, EpId(1));
         assert_eq!(region.nodes, [node]);
-        assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+        assert!(region.is_compiled_device());
     }
     assert_eq!(middle.ep, EpId(0));
     assert_eq!(middle.nodes, [bridge]);

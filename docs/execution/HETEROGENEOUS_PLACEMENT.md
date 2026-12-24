@@ -158,8 +158,9 @@ cover cannot enlist Host regions during the ordered
 probe. After all whole candidates decline, an opted-in governed Device can
 retry with closed Host regions if legacy discovery cannot cover the graph.
 The same retry is allowed when legacy discovery only finds the implicit
-completion CPU or proposes a split requiring an unsupported transfer, provided
-there is neither a configured whole fallback nor a CUDA primary. It does not
+completion CPU or proposes an unusable split: one that requires an unsupported
+transfer or assigns a graph-backed claim to a standalone kernel. These
+recoveries require no configured whole fallback or CUDA primary and do not
 supplant an executable legacy split.
 The retry uses the Device provider's original CPU context. If a fallback is
 configured, it must be that exact context; otherwise the context must be a
@@ -279,11 +280,14 @@ transfer-cost and end-to-end measurements across representative graphs and devic
 the sequential lowered work attached to each selected offer, one separately
 calibrated dispatch per region, and the actual boundary copies in the plan.
 Compilation and pricing use the original offer and its provider instance.
+For strict Device regions, calibration and transfer pricing use the physical
+device bound to the cover, not the plugin's Host-facing tensor binding device.
 The host does not substitute source-node estimates for missing work; the
 current ORT plugin ABI does not report it. A copy needs a link profile
 even when both providers report the same device; only a borrowed
-boundary has no copy to price for nonempty tensors. Host-to-host copies use
-pageable calibration. Missing work or link rates leave the total unknown.
+boundary has no copy to price for nonempty tensors. Host-to-host copies and
+strict Device edges with ordinary Host storage use pageable calibration.
+Missing work or link rates leave the total unknown.
 An unmeasured dispatch or launch cost yields a lower bound, not a point
 estimate for choosing a cover. Legacy leaf ranking is unchanged; finalized
 placement summaries price the physical copies that were actually selected.

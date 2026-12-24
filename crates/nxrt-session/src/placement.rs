@@ -819,6 +819,7 @@ impl PlacementPlanner {
     fn effective_device_profile<'a>(
         &'a self,
         cand: &'a EpCandidate,
+        device: DeviceId,
     ) -> &'a nxrt_cost_model::DeviceProfile {
         if cand
             .hardware_profile
@@ -832,10 +833,7 @@ impl PlacementPlanner {
                 .is_known()
         {
             &cand.hardware_profile.device_profile
-        } else if let Some(dev_prof) = self
-            .cost_model
-            .device_profile(&DeviceKey::from(cand.provider.device_id()))
-        {
+        } else if let Some(dev_prof) = self.cost_model.device_profile(&DeviceKey::from(device)) {
             dev_prof
         } else {
             &cand.hardware_profile.device_profile
@@ -1255,21 +1253,42 @@ impl PlacementPlanner {
             .host_preparation
             .is_none_or(|preparation| preparation.level == crate::OptimizationLevel::None);
         let mut regions = Vec::with_capacity(cover.partitions.len());
+        let mut selected_devices = HashMap::new();
         for partition in &cover.partitions {
-            let candidate = self.candidates.iter().find(|candidate| candidate.ep == partition.ep && candidate.provider.device_id() == partition.device).ok_or_else(|| {
+            let missing_candidate = || {
                 SessionError::Internal(format!(
                     "no calibrated candidate matches EpId({}) on {:?}; replan against the current providers before pricing the cover",
                     partition.ep.0, partition.device,
                 ))
-            })?;
-            let kernels = partition
-                .selected_source_offer(graph, &candidate.provider)?
+            };
+            let candidate = self
+                .candidates
+                .iter()
+                .find(|candidate| candidate.ep == partition.ep)
+                .ok_or_else(missing_candidate)?;
+            // A compiled offer binds its own execution device. The plugin
+            // may expose a different device for ordinary tensor bindings.
+            let offer = partition.selected_source_offer(graph, &candidate.provider)?;
+            if offer.is_none() && candidate.provider.device_id() != partition.device {
+                return Err(missing_candidate());
+            }
+            let binding = (partition.device, partition.is_compiled_device());
+            if selected_devices
+                .insert(partition.ep, binding)
+                .is_some_and(|previous| previous != binding)
+            {
+                return Err(SessionError::Internal(format!(
+                    "EpId({}) has inconsistent execution devices or region kinds; rebuild the placement cover before pricing it",
+                    partition.ep.0,
+                )));
+            }
+            let kernels = offer
                 .filter(|_| work_is_priced)
                 .and_then(|offer| offer.lowered_work.as_deref());
             let price = kernels.and_then(|kernels| {
                 PlacementCostModel::lowered_region_cost_with_profile(
                     kernels,
-                    self.effective_device_profile(candidate),
+                    self.effective_device_profile(candidate, partition.device),
                     candidate.hardware_profile.effective_parallelism(),
                     candidate.hardware_profile.dispatch_overhead,
                 )
@@ -1284,7 +1303,25 @@ impl PlacementPlanner {
                     transfer.value.0,
                 ))
             })?;
-            transfers.push(self.estimate_realized_copy(value, transfer.from, transfer.to));
+            let compiled_device_boundary = |ep: EpId, device: DeviceId| match selected_devices
+                .get(&ep)
+            {
+                Some(&(selected, compiled_device)) if selected == device => Ok(compiled_device),
+                _ => Err(SessionError::Internal(format!(
+                    "transfer for value #{} on EpId({}) does not match the selected device {:?}; rebuild the placement cover before pricing it",
+                    transfer.value.0, ep.0, device,
+                ))),
+            };
+            let from_device_region = compiled_device_boundary(transfer.from_ep, transfer.from)?;
+            let to_device_region = compiled_device_boundary(transfer.to_ep, transfer.to)?;
+            // Strict Device edges exchange ordinary caller-owned Host
+            // spans; the current cover does not prove pinned storage.
+            let host = if from_device_region || to_device_region {
+                HostMemoryKind::Pageable
+            } else {
+                Self::legacy_copy_memory_kind(transfer.from, transfer.to)
+            };
+            transfers.push(self.estimate_realized_copy(value, transfer.from, transfer.to, host));
         }
         let total = regions
             .iter()
@@ -1763,7 +1800,7 @@ impl PlacementPlanner {
                     all_calibrated = false;
                 }
                 let ridge = analysis.structure.compute_dtype.and_then(|dt| {
-                    let eff = self.effective_device_profile(cand);
+                    let eff = self.effective_device_profile(cand, cand.provider.device_id());
                     let bw = eff
                         .memory_bandwidth
                         .at_parallelism(cand.hardware_profile.effective_parallelism())?;
@@ -2358,7 +2395,12 @@ impl PlacementPlanner {
                     cost.transfers[index]
                 } else {
                     let xfer = &heterogeneous.transfers[index];
-                    self.estimate_realized_copy(final_graph.value(xfer.value), xfer.from, xfer.to)
+                    self.estimate_realized_copy(
+                        final_graph.value(xfer.value),
+                        xfer.from,
+                        xfer.to,
+                        Self::legacy_copy_memory_kind(xfer.from, xfer.to),
+                    )
                 };
                 if let Some(cost) = copy_cost {
                     xfer_time += cost.time;
@@ -2469,7 +2511,7 @@ impl PlacementPlanner {
         value_producer_ep: &HashMap<ValueId, EpId>,
     ) -> (Option<Cost>, Option<Cost>, RooflineRegime) {
         let par = cand.hardware_profile.effective_parallelism();
-        let eff_profile = self.effective_device_profile(cand);
+        let eff_profile = self.effective_device_profile(cand, cand.provider.device_id());
         let detailed = PlacementCostModel::op_cost_detailed_with_profile(
             &analysis.structure,
             eff_profile,
@@ -2563,17 +2605,21 @@ impl PlacementPlanner {
         )
     }
 
+    fn legacy_copy_memory_kind(src_device: DeviceId, dst_device: DeviceId) -> HostMemoryKind {
+        if src_device.is_host_accessible() && dst_device.is_host_accessible() {
+            HostMemoryKind::Pageable
+        } else {
+            HostMemoryKind::Pinned
+        }
+    }
+
     fn estimate_realized_copy(
         &self,
         value: &nxrt_ir::Value,
         src_device: DeviceId,
         dst_device: DeviceId,
+        host: HostMemoryKind,
     ) -> Option<Cost> {
-        let host = if src_device.is_host_accessible() && dst_device.is_host_accessible() {
-            HostMemoryKind::Pageable
-        } else {
-            HostMemoryKind::Pinned
-        };
         let bytes = Self::transfer_bytes(value)?;
         if bytes == 0 {
             return Some(Cost::zero());
