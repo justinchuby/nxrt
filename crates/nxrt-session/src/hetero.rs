@@ -3262,6 +3262,7 @@ impl HostRegionOffers {
             |selected| {
                 if let [offer] = selected
                     && reserved_whole_owners.contains(&offer.ep())
+                    && is_exact_whole_host_offer(&ports, nodes.len(), &offer.claim)
                 {
                     reached_whole_owners.insert(offer.ep());
                 }
@@ -3273,16 +3274,18 @@ impl HostRegionOffers {
                 source_nodes = nodes.len(),
                 "Host cover search reached its trial limit"
             );
-            // A large mixed subtree must not use up the opportunity to price
-            // at least one exact offer per whole-only owner. Keep the existing
-            // cost and priority rules by evaluating only unreached owners.
+            // A large subtree must not use up the opportunity to price at
+            // least one reserved exact whole offer per owner.
             if let Some(first) = nodes.first() {
                 for &offer in &by_node[first] {
-                    if offer.claim.node_ids.len() == nodes.len()
-                        && reserved_whole_owners.contains(&offer.ep())
-                        && reached_whole_owners.insert(offer.ep())
-                        && !evaluate(&[offer])?
+                    if !reserved_whole_owners.contains(&offer.ep())
+                        || reached_whole_owners.contains(&offer.ep())
+                        || !is_exact_whole_host_offer(&ports, nodes.len(), &offer.claim)
                     {
+                        continue;
+                    }
+                    reached_whole_owners.insert(offer.ep());
+                    if !evaluate(&[offer])? {
                         break;
                     }
                 }

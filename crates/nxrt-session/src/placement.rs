@@ -1127,8 +1127,8 @@ impl PlacementPlanner {
         };
         let restricted_allocator = crate::session_build::explicit_mixed_cpu_owner(providers)
             .is_some_and(|owner| restricted_resources(owner.ep, owner.provider.as_ref()));
-        let can_compete =
-            crate::session_build::hetero_placement_env_enabled(true) && !restricted_allocator;
+        let hetero_enabled = crate::session_build::hetero_placement_env_enabled(true);
+        let can_compete = hetero_enabled && !restricted_allocator;
         if let Err(error) = hard.validate_source(&source) {
             if can_compete {
                 return Err(error);
@@ -1412,6 +1412,11 @@ impl PlacementPlanner {
         // A compile-only cohort has no legacy leaf assignment to preserve.
         // Compare its complete covers even without singleton offers or prices.
         let region_only_comparison = fixed_owner.is_none() && region_only_cohort;
+        // Opting out forbids cross-provider covers, not a choice between
+        // single-provider covers in an otherwise unpinned compile-only cohort.
+        let compare_homogeneous =
+            !hetero_enabled && !restricted_allocator && unpinned && region_only_comparison;
+        let search_host_regions = can_compete || compare_homogeneous;
         let region_only_admission =
             region_only_cohort && !self.has_executor_placement_fallback(&source);
         // The private-edge shortcut avoids rebuilding a standalone baseline
@@ -1421,7 +1426,7 @@ impl PlacementPlanner {
             || (unpinned
                 && context.compare_unpinned_covers
                 && !restricted_allocator
-                && !(can_compete && region_only_comparison)
+                && !(search_host_regions && region_only_comparison)
                 && !nxrt_executor::contains_model_function_calls(&source)
                 && !owners
                     .iter()
@@ -1430,7 +1435,7 @@ impl PlacementPlanner {
         let can_compare_covers = if compare_whole_programs {
             unpinned
         } else {
-            can_compete
+            search_host_regions
         };
         if fixed_owner.is_none()
             && (!can_compare_covers
@@ -1561,11 +1566,18 @@ impl PlacementPlanner {
                 }
             }
         }
+        // Keep exact whole offers reachable if a homogeneous search spends
+        // its trial budget on an earlier provider's incomplete alternatives.
+        let reserved_whole_owners = if compare_homogeneous {
+            &owners
+        } else {
+            &whole_program_owners
+        };
         match offers.search_with_constraints(
             self,
             &constraints,
-            fixed_owner.is_none() && !compare_whole_programs,
-            &whole_program_owners,
+            can_compete && fixed_owner.is_none() && !compare_whole_programs,
+            reserved_whole_owners,
             priority_only,
             |_| Ok(true),
         ) {
