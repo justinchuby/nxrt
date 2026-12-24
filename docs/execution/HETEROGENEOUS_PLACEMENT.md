@@ -299,7 +299,9 @@ constraint. It still checks the complete cut and never splits a provider offer.
 Raw Device proposals that are not schedulable as indivisible regions fail
 with an error before any offer is filtered out or confirmed.
 First-party exporters group ordinary proposals around existing packed offers
-so the two sets remain schedulable together.
+so the two sets remain schedulable together. In this proposal-only mode, an
+ordinary node that fails dtype or shape admission does not discard a
+supported neighbor. Ordinary ORT claims keep their existing admission rules.
 An optional Host-first trial skips the entire Device complement before
 reserving confirmations if a port is unbindable or a live call cannot be
 retained on Device. Another Host cut can still be tried.
