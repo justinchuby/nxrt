@@ -187,11 +187,12 @@ transfers and lease retirement. A GPU-free fixture checks the same placement
 trigger and preserves the mixed opt-out, exact context matching, and explicit
 whole fallback. Its Device regions use ordinary compute and flush, not batching.
 
-In plain-source legacy mixed discovery with multiple providers, compile-only
-providers are not queried for leaf coverage, even when reporting the first
-uncovered node. Both legacy planners explain the rejection from the
-compile-only contract rather than invoking a leaf probe. This does not change
-compiled-cover pricing.
+For plain sources, legacy discovery skips compile-only leaf queries, including
+when reporting the first uncovered node. With one provider and no preselected
+regions, executor-owned structural operators still work, but do not grant the
+provider standalone coverage of adjacent tensor operators. The legacy adapter
+still validates retained regions when only one fallback provider remains.
+Compiled-cover pricing is unchanged.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.

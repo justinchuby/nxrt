@@ -2014,7 +2014,6 @@ impl PlacementPlanner {
         let topo_order = planned_graph.topological_order()?;
         let closed_only_rejections = if declared_cover.is_none()
             && assigned_device.is_none()
-            && self.candidates.len() > 1
             && crate::hetero::is_plain_region_source(&planned_graph)
         {
             self.candidates
@@ -3328,9 +3327,10 @@ mod tests {
         let single = PlacementPlanner::new(vec![candidates[0].clone()]);
         assert!(matches!(
             single.plan(&graph, None, &limits),
-            Err(SessionError::UnsupportedOp { .. })
+            Err(SessionError::UnsupportedOp { reason, .. })
+                if reason.contains("requires a closed source region")
         ));
-        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get() - before, 1);
+        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get(), before);
 
         graph.set_opset_import("fixture", 1);
         graph.node_mut(first).set_domain("fixture");
