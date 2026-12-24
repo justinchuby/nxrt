@@ -21414,8 +21414,6 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
             .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
             .unwrap()
     };
-    unsafe { set_decline(0) };
-
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let [x, z, left, right, clamped] = ["x", "z", "left", "right", "clamped"]
@@ -21460,42 +21458,73 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
         log_growing_symbols: false,
         resources: None,
     };
-    let search = |owners: &HashMap<NodeId, EpId>, remaining: &mut usize| -> Result<_> {
-        let mut selected = None;
-        SessionPlan::visit_pinned_device_host_covers(
-            &graph,
-            &weights,
-            [&providers[0], &providers[1]],
-            PinnedDeviceHostAssignment::Trial {
-                owners,
-                order: DeviceHostTrialOrder::DeviceFirstOnly,
-            },
-            &build,
-            remaining,
-            |_, _| true,
-            |plan| {
-                selected = Some(plan);
-                Ok(false)
-            },
-        )?;
-        Ok(selected)
+    let search =
+        |graph: &Arc<Graph>, owners: &HashMap<NodeId, EpId>, remaining: &mut usize| -> Result<_> {
+            let mut selected = None;
+            SessionPlan::visit_pinned_device_host_covers(
+                graph,
+                &weights,
+                [&providers[0], &providers[1]],
+                PinnedDeviceHostAssignment::Trial {
+                    owners,
+                    order: DeviceHostTrialOrder::DeviceFirstOnly,
+                },
+                &build,
+                remaining,
+                |_, _| true,
+                |plan| {
+                    selected = Some(plan);
+                    Ok(false)
+                },
+            )?;
+            Ok(selected)
+        };
+    let mut full = build_chain(&["Neg", "Neg"]);
+    full.set_opset_import("", 29);
+    let order = full.topological_order().unwrap();
+    full.node_mut(order[0]).set_name("raw_only");
+    let full = Arc::new(full);
+    let unpinned = HashMap::new();
+    let mut remaining = 3;
+    assert!(search(&full, &unpinned, &mut remaining).unwrap().is_none());
+    assert_eq!(
+        remaining, 0,
+        "both offers confirm, but there is no Host remainder"
+    );
+
+    unsafe { set_decline(0) };
+    let mut remaining = 3;
+    let recovered = search(&full, &unpinned, &mut remaining)
+        .unwrap()
+        .expect("one exact decline in a full raw union leaves a Host remainder");
+    assert_eq!(remaining, 0);
+    assert_eq!(recovered.node_placement[&order[0]], EpId(0));
+    assert_eq!(recovered.node_placement[&order[1]], EpId(1));
+    let [edge] = recovered.transfers.as_slice() else {
+        panic!("one declined Device region's output feeds the confirmed region");
     };
+    assert_eq!((edge.from_ep, edge.to_ep), (EpId(0), EpId(1)));
+
     let mut remaining = 2;
-    assert!(search(&HashMap::new(), &mut remaining).unwrap().is_none());
+    assert!(search(&graph, &unpinned, &mut remaining).unwrap().is_none());
     assert_eq!(
         remaining, 1,
         "the entire exact batch must fit before confirmation"
     );
     let mut remaining = 3;
     assert!(
-        search(&HashMap::from([(declined, EpId(1))]), &mut remaining)
-            .unwrap()
-            .is_none()
+        search(
+            &graph,
+            &HashMap::from([(declined, EpId(1))]),
+            &mut remaining
+        )
+        .unwrap()
+        .is_none()
     );
     assert_eq!(remaining, 0);
 
     let mut remaining = 3;
-    let plan = search(&HashMap::new(), &mut remaining)
+    let plan = search(&graph, &unpinned, &mut remaining)
         .unwrap()
         .expect("a clean decline of one exact offer must not discard the other offer");
     assert_eq!(remaining, 0);
@@ -21510,7 +21539,7 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
         (right, EpId(1), EpId(0))
     );
     unsafe { set_decline(1) };
-    let Err(error) = search(&HashMap::new(), &mut 3) else {
+    let Err(error) = search(&graph, &unpinned, &mut 3) else {
         panic!("an explicitly empty confirmation claim must not be a clean decline");
     };
     assert!(
