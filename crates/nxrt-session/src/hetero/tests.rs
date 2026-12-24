@@ -18489,56 +18489,59 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn retained_device_projection_source(tamper: bool) -> (Graph, NodeId) {
+    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    g.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
+    let x = g.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+    let w = g.create_named_value("packed", DataType::Uint8, static_shape([34]));
+    let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+    g.add_input(x);
+    g.add_output(y);
+    let mut bytes = vec![0, 0x3c];
+    bytes.extend([2; 32]);
+    g.set_initializer(
+        w,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![34],
+            bytes,
+        ))),
+    );
+    let f = gguf_functions::packed_mul_mat(Format::Q8_0, 1, 32).unwrap();
+    let mut node = Node::new(NodeId(0), &f.name, vec![Some(x), Some(w)], vec![y]);
+    node.set_domain(&f.domain);
+    node.overload.clone_from(&f.overload);
+    node.version = Some(gguf_functions::VERSION);
+    let id = g.insert_node(node);
+    let mut body = f.clone();
+    if tamper {
+        body.node.last_mut().unwrap().output[0] = "product".into();
+        body.node.push(onnx::NodeProto {
+            op_type: "Identity".into(),
+            input: vec!["product".into()],
+            output: vec!["Y".into()],
+            ..Default::default()
+        });
+    }
+    let mut function = nxrt_loader::build_model_function(&body, Some(12), Arc::from([])).unwrap();
+    function.declaration = f;
+    g.model_functions.insert(function.key(), function);
+    (g, id)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn strict_device_verifies_retained_functions_before_compiling_a_source_region() {
     use crate::plugin_interop::PluginOutputDisposition;
-    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
-    let graph = |tamper: bool| {
-        let mut g = Graph::new();
-        g.set_opset_import("", 29);
-        g.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
-        let x = g.create_named_value("x", DataType::Float32, static_shape([1, 32]));
-        let w = g.create_named_value("packed", DataType::Uint8, static_shape([34]));
-        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1]));
-        g.add_input(x);
-        g.add_output(y);
-        let mut bytes = vec![0, 0x3c];
-        bytes.extend([2; 32]);
-        g.set_initializer(
-            w,
-            WeightRef::Inline(Arc::new(TensorData::from_raw(
-                DataType::Uint8,
-                vec![34],
-                bytes,
-            ))),
-        );
-        let f = gguf_functions::packed_mul_mat(Format::Q8_0, 1, 32).unwrap();
-        let mut node = Node::new(NodeId(0), &f.name, vec![Some(x), Some(w)], vec![y]);
-        node.set_domain(&f.domain);
-        node.overload.clone_from(&f.overload);
-        node.version = Some(gguf_functions::VERSION);
-        let id = g.insert_node(node);
-        let mut body = f.clone();
-        if tamper {
-            body.node.last_mut().unwrap().output[0] = "product".into();
-            body.node.push(onnx::NodeProto {
-                op_type: "Identity".into(),
-                input: vec!["product".into()],
-                output: vec!["Y".into()],
-                ..Default::default()
-            });
-        }
-        let mut function =
-            nxrt_loader::build_model_function(&body, Some(12), Arc::from([])).unwrap();
-        function.declaration = f;
-        g.model_functions.insert(function.key(), function);
-        (g, id)
-    };
+    use nxrt_ir::gguf_functions;
+
     // The base image has the same capability and Compile callbacks but
     // no retention hook. A loader-verified tag must not grant permission.
     let (_dir, path) = crate::plugin_provider::domain_tests::device_fixture("no-retention");
     let (provider, _, stats) = deferred_region_provider(path, "ordered");
-    let (mut source, id) = graph(false);
+    let (mut source, id) = retained_device_projection_source(false);
     source.refresh_model_function_specializations();
     assert!(source.node(id).verified_function_specialization().is_some());
     let error = crate::InferenceSession::builder()
@@ -18567,7 +18570,7 @@ fn strict_device_verifies_retained_functions_before_compiling_a_source_region() 
                 .execution_provider(provider.clone())
                 .build()
         };
-        let error = build(graph(true).0)
+        let error = build(retained_device_projection_source(true).0)
             .err()
             .expect("mismatched function body");
         assert!(
@@ -18577,7 +18580,7 @@ fn strict_device_verifies_retained_functions_before_compiling_a_source_region() 
             "{error}"
         );
         assert_eq!(stats()[3], 0);
-        let (g, id) = graph(false);
+        let (g, id) = retained_device_projection_source(false);
         let mut session = build(g).unwrap();
         let plan = session.heterogeneous_plan().unwrap();
         assert_eq!(plan.partitions.len(), 1);
@@ -18602,6 +18605,92 @@ fn strict_device_verifies_retained_functions_before_compiling_a_source_region() 
         }
         assert_eq!(&stats()[1..], &[256, 8, 1]);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn fixed_device_placement_retains_verified_functions_without_leaf_discovery() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "fixed-device-function-retention",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (source, call) = retained_device_projection_source(false);
+    let weights = weights();
+    let device_ep = EpId(1);
+    let build = |source: Graph, control, tight_limit: bool| {
+        let function = source.model_functions.values().next().unwrap();
+        let source_nodes =
+            source.num_nodes() + function.declaration.node.len() + function.body.num_nodes();
+        let mut limits = OnnxLoadLimits::default();
+        if tight_limit {
+            limits.expanded_nodes = std::num::NonZeroUsize::new(source_nodes).unwrap();
+        }
+        crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
+                    .then(provider.clone()),
+            )
+            .load_limits(limits)
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for (run, control) in [
+        PlacementControl::new().require_exclusive(device_ep),
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([call].into()), device_ep),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session = build(source.clone(), control.clone(), true)
+            .expect("the fixed Device may retain the verified original call");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [region] = plan.partitions.as_slice() else {
+            panic!("expected one closed Device offer");
+        };
+        assert_eq!(
+            (region.ep, region.nodes.as_slice()),
+            (device_ep, &[call][..])
+        );
+        assert!(region.is_compiled_device());
+        assert!(plan.transfers.is_empty());
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        let input = Tensor::from_f32(&[1, 32], &[-2.; 32]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-128.]
+        );
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert_eq!(stats()[3], run + 1);
+        let Err(error) = build(retained_device_projection_source(true).0, control, true) else {
+            panic!("a mismatched function body must not enter the fixed Device cover");
+        };
+        assert!(
+            matches!(
+                &error,
+                SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        assert_eq!(stats()[3], run + 1);
+    }
+    let stale = PlacementControl::new()
+        .require_exclusive(device_ep)
+        .pin_region(
+            crate::RegionSelector::Nodes([NodeId(u32::MAX)].into()),
+            device_ep,
+        );
+    assert!(matches!(
+        build(source, stale, false),
+        Err(SessionError::Internal(reason)) if reason.contains("references stale or missing node")
+    ));
+    assert_eq!(stats()[3], 2);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

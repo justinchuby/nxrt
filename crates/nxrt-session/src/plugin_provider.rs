@@ -435,6 +435,26 @@ pub(crate) fn resident_device_plugin(
 }
 
 impl PluginExecutionProvider {
+    pub(crate) fn verifies_live_device_functions(&self, graph: &Graph) -> bool {
+        if !graph.subgraphs().is_empty() {
+            return false;
+        }
+        let matcher = self
+            .function_matcher
+            .get_or_init(|| self.identity.function_matcher());
+        graph.nodes().iter().all(|(id, node)| {
+            let key = nxrt_ir::ModelFunctionKey::from_node(node);
+            if !graph.model_functions.contains_key(&key) {
+                return true;
+            }
+            // A permissive matcher is not proof of the canonical Device body.
+            nxrt_ir::gguf_functions::verify_model_function_in_catalog(&graph.model_functions, &key)
+                .is_some_and(|(_, tag)| {
+                    verified_model_function(graph, graph, id, matcher.as_ref()) == Some(tag.get())
+                })
+        })
+    }
+
     /// Discover compilation-ready strict Device regions. Already retained
     /// regions are indivisible and excluded from the returned offers. With
     /// none retained, only a complete source claim is considered.
