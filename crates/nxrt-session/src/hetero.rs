@@ -2323,6 +2323,39 @@ impl SessionPlan {
                     true
                 }
             });
+            if claims.len() > *remaining {
+                let required_on_device = |claim: &SourceRegionClaim| {
+                    claim.node_ids.iter().any(|node| {
+                        placement.get(node) == Some(&device.ep) || !admits_hardware(*node, host.ep)
+                    })
+                };
+                let required = claims
+                    .iter()
+                    .filter(|claim| required_on_device(claim))
+                    .count();
+                let Some(mut optional) = remaining.checked_sub(required) else {
+                    tracing::trace!(
+                        required,
+                        "required Device offers exceed remaining probe budget"
+                    );
+                    return Ok(keep_searching);
+                };
+                // Preserve provider order among admitted offers, but reserve
+                // enough confirmations for every forced Device assignment.
+                claims.retain(|claim| {
+                    if required_on_device(claim) {
+                        return true;
+                    }
+                    if optional > 0 {
+                        optional -= 1;
+                        return true;
+                    }
+                    for node in &claim.node_ids {
+                        device_nodes.remove(node);
+                    }
+                    false
+                });
+            }
             // A full union can leave a Host remainder only when it contains
             // independent offers and at least one declines confirmation.
             if !claims.is_empty()
