@@ -209,6 +209,8 @@ restrict the entire cover to that slot, even if the pins name only part of
 the graph. If the bounded search hits its limit, an exact whole offer can
 still win from a provider allowed by the ownership rules. The opt-out does
 not make individually offered pieces into a cross-provider cover.
+The session test suite runs these opt-out cases in a separate process so the
+rest of the suite retains its normal placement settings.
 For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work
 from both the CPU Host compiler and a governed CUDA registration. For CPU
 and ROCm, comparable work includes dense FP32 `Abs` and `Sqrt`, plus dense, equal-shape
