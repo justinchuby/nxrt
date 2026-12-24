@@ -22599,6 +22599,43 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn automatic_device_discovery_rejects_a_cyclic_raw_cut_before_geometry() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-cyclic-raw-cut",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: the matching fixture owns this synchronous no-argument hook.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_neg_pair\0")
+            .unwrap()();
+    }
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let intermediate = graph.node(nodes[0]).output_values().next().unwrap();
+    let extent = graph.intern_symbol("private_width");
+    graph.value_mut(intermediate).set_shape(vec![extent.into()]);
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let result = plugin.automatic_device_offers(
+        &graph,
+        &resolver,
+        None,
+        DeviceCoverPolicy::SuppliedHostCompiler,
+        true,
+    );
+    assert!(
+        matches!(&result, Err(EpError::KernelFailed(reason))
+            if reason.contains("Device source proposals form a cycle")),
+        "an invalid raw cut must fail even when its symbolic port would be filtered out"
+    );
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn device_first_proposals_distinguish_no_claim_from_a_malformed_empty_claim() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "device-first-empty-claim",
