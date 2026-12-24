@@ -220,6 +220,9 @@ then checks the expanded body against the same storage and state rules.
 Explicit placement can compare closed Host covers for unprepared custom-domain
 source when all eligible providers are compile-only. Owners and pins still
 apply to the original source nodes; a declined cover keeps existing diagnostics.
+An unpinned governed Device and its exact compile-only Host context can also
+compete for such a cover, using the Device's confirmed claims. Existing Device
+pin admission and propagation rules are unchanged.
 Under explicit placement control with no pins, compile-only Host providers
 can select closed offers for a flat graph with model-local calls before
 compatibility legalization. A budget-only expansion check charges the

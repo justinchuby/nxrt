@@ -18941,6 +18941,85 @@ fn private_symbolic_host_graph_with_negation() -> (Graph, [NodeId; 3]) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn controlled_unpinned_device_host_cover_accepts_custom_source_offers() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "unpinned-device-host-custom-source",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (mut graph, writer) = deferred_device_graph();
+    let deferred = graph.outputs()[0];
+    let y = graph.create_named_value("relu", DataType::Float32, static_shape([1]));
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(deferred)], vec![y]));
+    graph.set_outputs(vec![y]);
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
+            )
+            .option("optimization", "none")
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let built = build(PlacementControl::new());
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(matches!(
+            built,
+            Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
+                if domain == "fixture" && op_type == "Deferred"
+                    && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
+        ));
+        assert_eq!(stats()[3], 0);
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        return;
+    }
+
+    let mut session = built.expect("the exact Device offer can cover the custom source node");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [prefix, tail] = plan.partitions.as_slice() else {
+        panic!("expected closed Device and Host regions");
+    };
+    assert_eq!(
+        (prefix.ep, prefix.nodes.as_slice()),
+        (EpId(1), &[writer][..])
+    );
+    assert_eq!(prefix.device, DeviceId::new(DeviceType::Custom(42), 7));
+    assert!(prefix.is_compiled_device());
+    assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(0), &[relu][..]));
+    assert_eq!(tail.device, DeviceId::cpu());
+    assert_eq!(session.graph().node(writer).domain(), "fixture");
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("expected one fixed Device-to-Host transfer");
+    };
+    assert_eq!(
+        (edge.value, edge.from_ep, edge.to_ep),
+        (deferred, EpId(1), EpId(0))
+    );
+    assert_eq!(stats()[3], 1);
+    for (value, expected) in [(-3., 0.), (3., 4.)] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [expected]
+        );
+    }
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_governed_cover_keeps_private_symbols_and_rejects_unproved_relations() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-private-symbolic-host",

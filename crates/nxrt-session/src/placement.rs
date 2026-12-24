@@ -1158,6 +1158,8 @@ impl PlacementPlanner {
         // session ingress and the selected provider still validate semantics.
         source.normalize_domains();
         let plain_source = crate::hetero::is_plain_region_source(&source);
+        let unprepared_source =
+            plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
         // Only a competing cover can use a separate Host allocation owner.
         // Without a configured CPU slot that owner would be the ordinary CPU.
         let restricted_resources = |ep, provider: &dyn ExecutionProvider| {
@@ -1205,8 +1207,10 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
+            // Unpinned custom source can compete on confirmed closed offers
+            // without changing the existing pin propagation/decline policy.
             let region_only = !whole_only
-                && plain_source
+                && (plain_source || (unpinned && unprepared_source))
                 && assigned.iter().all(|slot| {
                     crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
                 });
@@ -1461,11 +1465,10 @@ impl PlacementPlanner {
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
-        let host_region_source = crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
         let host_function_source = hard.pins.is_empty()
-            && !host_region_source
+            && !unprepared_source
             && crate::hetero::is_flat_host_region_source(&source);
-        let region_only_cohort = (host_region_source || host_function_source)
+        let region_only_cohort = (unprepared_source || host_function_source)
             && self
                 .candidates
                 .iter()
@@ -1478,7 +1481,7 @@ impl PlacementPlanner {
                 })
                 .all(|candidate| {
                     let provider = candidate.provider.as_ref();
-                    if host_region_source {
+                    if unprepared_source {
                         crate::hetero::requires_closed_source_regions(provider)
                     } else {
                         compile_only_host_compiler(provider)
