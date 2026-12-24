@@ -1800,6 +1800,41 @@ fn checked_device_proposal_members(
     Ok(members)
 }
 
+type DeviceCutKey = Vec<(Vec<NodeId>, Vec<ValueId>, Vec<ValueId>)>;
+
+fn device_cut_key(claims: &[SourceRegionClaim]) -> DeviceCutKey {
+    let mut key: Vec<_> = claims
+        .iter()
+        .map(|claim| {
+            let mut members = claim.node_ids.clone();
+            members.sort_unstable();
+            (
+                members,
+                claim.input_values.clone(),
+                claim.output_values.clone(),
+            )
+        })
+        .collect();
+    key.sort_unstable();
+    key
+}
+
+type MixedCoverKey = Vec<(EpId, Vec<NodeId>, Vec<ValueId>, Vec<ValueId>)>;
+
+fn mixed_cover_key(plan: &HeterogeneousPlan) -> MixedCoverKey {
+    plan.partitions
+        .iter()
+        .map(|part| {
+            (
+                part.ep,
+                part.nodes.clone(),
+                part.inputs.clone(),
+                part.outputs.clone(),
+            )
+        })
+        .collect()
+}
+
 struct AutomaticDeviceCoverDecline {
     whole_decline: EpError,
     allow_no_cover: bool,
@@ -1911,10 +1946,9 @@ impl SessionPlan {
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let ports = OrtGraphView::new(&view);
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let mut confirm = |claims: Vec<SourceRegionClaim>,
-                           host_regions: Option<Vec<Partition>>,
-                           budget: Option<&mut usize>|
-         -> Result<Option<HeterogeneousPlan>> {
+        let discover = |claims: Vec<SourceRegionClaim>,
+                        budget: Option<&mut usize>|
+         -> Result<Option<Vec<_>>> {
             if geometry.needs_cut_proof()
                 && assignment
                     .admit_geometry(validate_static_values(
@@ -1950,6 +1984,33 @@ impl SessionPlan {
             if offers.len() != expected {
                 return Ok(None);
             }
+            Ok(Some(offers))
+        };
+        let reuse_device_offers =
+            probe_device_first && placement.values().any(|&ep| ep == device.ep);
+        let mut confirmed_cuts = HashMap::new();
+        let mut confirm = |claims: Vec<SourceRegionClaim>,
+                           host_regions: Option<Vec<Partition>>,
+                           budget: Option<&mut usize>|
+         -> Result<Option<HeterogeneousPlan>> {
+            let fresh;
+            let offers = if reuse_device_offers {
+                match confirmed_cuts.entry(device_cut_key(&claims)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let Some(offers) = discover(claims, budget)? else {
+                            return Ok(None);
+                        };
+                        entry.insert(offers)
+                    }
+                }
+            } else {
+                let Some(offers) = discover(claims, budget)? else {
+                    return Ok(None);
+                };
+                fresh = offers;
+                &fresh
+            };
             let mut partitions = if let Some(regions) = host_regions {
                 regions
             } else {
@@ -1957,7 +2018,7 @@ impl SessionPlan {
                     graph,
                     weights,
                     &mut providers,
-                    &offers,
+                    offers,
                     build,
                     DeviceCoverPolicy::SuppliedHostCompiler,
                 )?
@@ -2004,7 +2065,7 @@ impl SessionPlan {
                     "selected Device/Host offers changed a pinned source assignment; supply closed offers that respect every pin".into(),
                 ));
             }
-            if !crate::plugin_interop::StrictDeviceRegionOffer::batch_stream_support(&offers)? {
+            if !crate::plugin_interop::StrictDeviceRegionOffer::batch_stream_support(offers)? {
                 let bindings = offers
                     .iter()
                     .map(|offer| {
@@ -2069,6 +2130,7 @@ impl SessionPlan {
         let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
         let mut keep_searching = true;
         let mut admitted_host_first = false;
+        let mut admitted_covers = HashSet::new();
         visit_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers, |regions| {
             if regions.is_empty() {
                 // Empty Host selection would repeat the all-Device proposal.
@@ -2095,6 +2157,9 @@ impl SessionPlan {
             }
             if let Some(plan) = confirm(claims, Some(regions), Some(&mut remaining))? {
                 admitted_host_first = true;
+                if reuse_device_offers {
+                    admitted_covers.insert(mixed_cover_key(&plan));
+                }
                 keep_searching = visit(plan)?;
                 if !keep_searching {
                     return Ok(false);
@@ -2105,25 +2170,34 @@ impl SessionPlan {
             }
             Ok(remaining != 0)
         })?;
-        if keep_searching && !admitted_host_first && probe_device_first && remaining > 1 {
-            // A whole-only Host offer may expose a closed remainder once
-            // the Device declares what it can own. Use the same probe budget.
+        if keep_searching
+            && probe_device_first
+            && ((placement.is_empty() && !admitted_host_first) || reuse_device_offers)
+            && remaining > usize::from(!reuse_device_offers)
+        {
+            // Host-first discovery reserves the pinned Device members, but
+            // they need not delimit the Device's own proposed region.
             remaining -= 1;
             let claims = plugin.source_device_candidates(graph, &resolver, build.model_path)?;
             let device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
+            let proposed_owner = |node| {
+                if device_nodes.contains(&node) {
+                    device.ep
+                } else {
+                    host.ep
+                }
+            };
             if !device_nodes.is_empty()
                 && device_nodes.len() < graph.num_nodes()
-                && graph.nodes().keys().all(|node| {
-                    admits_hardware(
-                        node,
-                        if device_nodes.contains(&node) {
-                            device.ep
-                        } else {
-                            host.ep
-                        },
-                    )
-                })
+                && placement
+                    .iter()
+                    .all(|(&node, &ep)| proposed_owner(node) == ep)
+                && graph
+                    .nodes()
+                    .keys()
+                    .all(|node| admits_hardware(node, proposed_owner(node)))
                 && let Some(plan) = confirm(claims, None, Some(&mut remaining))?
+                && !admitted_covers.contains(&mixed_cover_key(&plan))
             {
                 return visit(plan);
             }

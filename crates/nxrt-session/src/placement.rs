@@ -1304,7 +1304,7 @@ impl PlacementPlanner {
                     } else {
                         crate::hetero::PinnedDeviceHostAssignment::Trial {
                             owners: &assignment,
-                            probe_device_first: compare && unpinned && remainder.is_none(),
+                            probe_device_first: compare && remainder.is_none(),
                         }
                     };
                     let keep_searching = SessionPlan::visit_pinned_device_host_covers(
