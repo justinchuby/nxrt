@@ -20,7 +20,6 @@ pub struct ProviderPlacement {
     pub provider: Arc<dyn ExecutionProvider>,
 }
 
-use nxrt_ep_api::capability::node_capability_inputs;
 pub use nxrt_ep_api::capability::{
     MANAGED_STRING_DEVICE_DECLINE, node_capability, node_capability_at_opset, uses_managed_strings,
 };
@@ -77,10 +76,6 @@ pub fn assign_nodes(
     Ok(placement)
 }
 
-fn provider_by_id(providers: &[ProviderPlacement], ep: EpId) -> Option<&ProviderPlacement> {
-    providers.iter().find(|slot| slot.ep == ep)
-}
-
 fn model_function_key(node: &Node) -> ModelFunctionKey {
     ModelFunctionKey::from_node(node)
 }
@@ -125,76 +120,31 @@ fn function_legalization_bound(graph: &Graph) -> usize {
     bound(graph, graph)
 }
 
-fn unsupported_function_nodes(
+fn declined_function_calls(
     graph: &Graph,
     providers: &[ProviderPlacement],
     executor_owns_node: fn(&Node) -> bool,
-) -> Result<Vec<NodeId>> {
-    let mut out = Vec::new();
-    for (node_id, node) in graph.nodes().iter() {
-        if providers.len() == 1 && executor_owns_node(node) {
-            continue;
-        }
-        let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-        let (shapes, dtypes, layouts) = node_capability_inputs(graph, node);
-        if providers.iter().any(|slot| {
-            slot.provider
-                .supports_op(node, opset, &shapes, &dtypes, &layouts)
-                .is_supported()
-        }) {
-            continue;
-        }
-        let key = model_function_key(node);
-        if graph.model_functions.contains_key(&key) {
-            out.push(node_id);
-        } else {
-            let reason = providers
+) -> Vec<NodeId> {
+    if graph.model_functions.is_empty() {
+        return Vec::new();
+    }
+    graph
+        .nodes()
+        .iter()
+        .filter_map(|(id, node)| {
+            if (providers.len() == 1 && executor_owns_node(node))
+                || !graph
+                    .model_functions
+                    .contains_key(&model_function_key(node))
+            {
+                return None;
+            }
+            (!providers
                 .iter()
-                .map(|slot| slot.provider.name())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(UnsupportedOperator::new(
-                node,
-                node_id,
-                opset,
-                reason,
-                "no registered provider supports this operator at this opset/shape",
-            )
-            .into());
-        }
-    }
-    Ok(out)
-}
-
-fn assigned_function_mismatches(
-    graph: &Graph,
-    providers: &[ProviderPlacement],
-    placement: &HashMap<NodeId, EpId>,
-) -> Result<Vec<NodeId>> {
-    let mut out = Vec::new();
-    for (&node_id, &ep) in placement {
-        let node = graph.node(node_id);
-        let key = model_function_key(node);
-        if !graph.model_functions.contains_key(&key) {
-            continue;
-        }
-        let Some(slot) = provider_by_id(providers, ep) else {
-            return Err(PreparationError::Internal(format!(
-                "no execution provider registered for EpId({})",
-                ep.0
-            )));
-        };
-        let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-        let (shapes, dtypes, layouts) = node_capability_inputs(graph, node);
-        if !slot
-            .provider
-            .supports_op(node, opset, &shapes, &dtypes, &layouts)
-            .is_supported()
-        {
-            out.push(node_id);
-        }
-    }
-    Ok(out)
+                .any(|slot| node_capability(graph, node, slot.provider.as_ref()).is_supported()))
+            .then_some(id)
+        })
+        .collect()
 }
 
 fn value_by_name(graph: &Graph, name: &str) -> Option<ValueId> {
@@ -482,30 +432,8 @@ fn legalize_function_fallbacks(
     let mut changed = false;
     let mut expansion_depths = HashMap::new();
     for iteration in 0..=max_iterations {
-        let placement = match assign_nodes(graph, providers, executor_owns_node) {
-            Ok(placement) => placement,
-            Err(_) => {
-                let unsupported = unsupported_function_nodes(graph, providers, executor_owns_node)?;
-                if unsupported.is_empty() {
-                    return assign_nodes(graph, providers, executor_owns_node).map(|_| false);
-                }
-                for node in unsupported {
-                    let node_depth = expansion_depths.remove(&node).unwrap_or(depth);
-                    inline_model_function_node(
-                        graph,
-                        node,
-                        budget,
-                        node_depth,
-                        &mut expansion_depths,
-                    )?;
-                }
-                refresh_shapes(graph)?;
-                changed = true;
-                continue;
-            }
-        };
-        let mismatches = assigned_function_mismatches(graph, providers, &placement)?;
-        if mismatches.is_empty() {
+        let declined = declined_function_calls(graph, providers, executor_owns_node);
+        if declined.is_empty() {
             for function in graph.model_functions.values() {
                 budget.function(function, depth + 1)?;
             }
@@ -533,7 +461,7 @@ fn legalize_function_fallbacks(
                 "unstable/recursive function legalization after {max_iterations} iterations"
             )));
         }
-        for node in mismatches {
+        for node in declined {
             let node_depth = expansion_depths.remove(&node).unwrap_or(depth);
             inline_model_function_node(graph, node, budget, node_depth, &mut expansion_depths)?;
         }
