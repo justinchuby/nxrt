@@ -659,59 +659,40 @@ impl PluginExecutionProvider {
             }
         };
 
-        // Explicit cover discovery permits cutting around a source whose
-        // whole boundary is not representable. Ordinary sessions must surface
-        // malformed claims and never retry a failed Compile.
-        let declined = if matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler) {
-            let mut probe = StrictDeviceProbe::open(&library, spec.registration(), geometry)?;
-            match probe.confirm(
-                &projection,
-                Some(initializers),
-                model_path.as_deref(),
-                domain,
-            )? {
-                StrictDeviceRegionDiscovery::Complete { .. } => None,
-                StrictDeviceRegionDiscovery::Declined(error) => Some(error),
-            }
-        } else {
-            None
-        };
-        let whole_decline = if let Some(error) = declined {
-            error
-        } else {
-            match self.compile_device_region(
-                &projection,
-                initializers,
-                &spec,
-                &library,
-                model_path.as_deref(),
-            ) {
-                Ok(compilation) => {
-                    let [claim] = compilation.claims() else {
-                        return Err(EpError::KernelFailed(format!(
-                            "provider '{}' must compile exactly one complete Device claim. Check the strict plugin registration",
-                            self.name(),
-                        )));
-                    };
-                    let kernel = compilation.plan().kernel(0).ok_or_else(|| EpError::KernelFailed(format!(
+        // Whole compilation checks geometry and GetCapability before Compile.
+        // Only its pre-Compile decline can authorize searching for cuts.
+        let whole_decline = match self.compile_device_region(
+            &projection,
+            initializers,
+            &spec,
+            &library,
+            model_path.as_deref(),
+        ) {
+            Ok(compilation) => {
+                let [claim] = compilation.claims() else {
+                    return Err(EpError::KernelFailed(format!(
+                        "provider '{}' must compile exactly one complete Device claim. Check the strict plugin registration",
+                        self.name(),
+                    )));
+                };
+                let kernel = compilation.plan().kernel(0).ok_or_else(|| EpError::KernelFailed(format!(
                         "provider '{}' omitted the complete Device kernel. Check the plugin Compile callback", self.name(),
                     )))?;
-                    // The strict compiler has canonicalized the runtime ports.
-                    // Only the source plan also needs Compile-owned weights.
-                    let members: Vec<_> = view.nodes().collect();
-                    let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
-                    let mut claim = SourceRegionClaim::from(claim.clone());
-                    claim.input_values.extend(
-                        source
-                            .input_values
-                            .into_iter()
-                            .filter(|&id| graph.is_initializer(id)),
-                    );
-                    return Ok(DeviceOffers::Whole(claim, kernel));
-                }
-                Err(error @ EpError::DeviceClaimDeclined(_)) => error,
-                Err(error) => return Err(error),
+                // The strict compiler has canonicalized the runtime ports.
+                // Only the source plan also needs Compile-owned weights.
+                let members: Vec<_> = view.nodes().collect();
+                let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
+                let mut claim = SourceRegionClaim::from(claim.clone());
+                claim.input_values.extend(
+                    source
+                        .input_values
+                        .into_iter()
+                        .filter(|&id| graph.is_initializer(id)),
+                );
+                return Ok(DeviceOffers::Whole(claim, kernel));
             }
+            Err(error @ EpError::DeviceClaimDeclined(_)) => error,
+            Err(error) => return Err(error),
         };
         if !permit_cuts || matches!(policy, DeviceCoverPolicy::WholeDevice(_)) {
             return Ok(DeviceOffers::Cuts {

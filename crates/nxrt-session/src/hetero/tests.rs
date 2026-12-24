@@ -26522,7 +26522,19 @@ fn resident_ports_reuse_the_whole_device_region_after_session_drop() {
         "plugin_device_profile.c",
     );
     let (graph, _) = deferred_device_graph();
-    let (provider, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (provider, ledger, stats) = deferred_region_provider(path.clone(), "ordered");
+    // SAFETY: this test owns the fixture and the synchronous counter writes three values.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let probe_counts = || {
+        let mut counts = [0; 3];
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+                .unwrap()(counts.as_mut_ptr());
+        }
+        counts
+    };
+    let before = probe_counts();
     let host = provider.host_context().clone();
     let foreign =
         crate::PluginExecutionProvider::new(provider.spec().clone(), host.clone()).unwrap();
@@ -26539,6 +26551,13 @@ fn resident_ports_reuse_the_whole_device_region_after_session_drop() {
     }
     .unwrap()
     .unwrap();
+    let after = probe_counts();
+    assert_eq!(
+        after[1] - before[1],
+        1,
+        "the accepted whole Device graph needs only one capability callback"
+    );
+    assert_eq!(after[2] - before[2], 1);
     let before = stats();
     let policy = [PluginOutputDisposition::Resident];
     assert!(
