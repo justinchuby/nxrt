@@ -1353,22 +1353,34 @@ impl PlacementPlanner {
             .iter()
             .map(|candidate| (candidate.ep, candidate))
             .collect();
-        let region_only_owners = !excluded_exclusive
-            && crate::hetero::is_plain_region_source(&source)
-            && owners.iter().all(|ep| {
-                crate::hetero::requires_closed_source_regions(candidates[ep].provider.as_ref())
-            });
+        // Fixed ownership makes other providers irrelevant. Otherwise include
+        // exclusive candidates pruned by a partial pin: only caller exclusions
+        // can remove a candidate from the standalone baseline.
+        let region_only_cohort = crate::hetero::is_plain_region_source(&source)
+            && self
+                .candidates
+                .iter()
+                .filter(|candidate| {
+                    if ownership_pinned {
+                        owners.contains(&candidate.ep)
+                    } else {
+                        !hard.excluded.contains(&candidate.ep)
+                    }
+                })
+                .all(|candidate| {
+                    crate::hetero::requires_closed_source_regions(candidate.provider.as_ref())
+                });
         // A sole compile-only provider already fixes ownership without a
         // pin. Its complete cover can still contain several closed regions.
         let sole_compile_only =
-            self.candidates.len() == 1 && region_only_owners && !source.nodes().is_empty();
+            self.candidates.len() == 1 && region_only_cohort && !source.nodes().is_empty();
         let fixed_owner = owners.first().copied().filter(|_| {
             owners.len() == 1
                 && (ownership_pinned || self.candidates.len() > 1 || sole_compile_only)
         });
         // A compile-only cohort has no legacy leaf assignment to preserve.
         // Compare its complete covers even without singleton offers or prices.
-        let region_only_comparison = fixed_owner.is_none() && region_only_owners;
+        let region_only_comparison = fixed_owner.is_none() && region_only_cohort;
         // The private-edge shortcut avoids rebuilding a standalone baseline
         // for legacy candidates. It must not forbid closed split offers when
         // the compile-only cohort already checks its region boundaries.

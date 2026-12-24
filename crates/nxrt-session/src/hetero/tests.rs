@@ -2957,7 +2957,7 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn compile_only_host_placement_preserves_covers_after_exclusive_decline() {
+fn compile_only_host_placement_preserves_covers_without_exclusive_offers() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "exclusive-host-declines-whole",
         "plugin_device_profile.c",
@@ -3043,6 +3043,60 @@ fn compile_only_host_placement_preserves_covers_after_exclusive_decline() {
             "never compile partial exclusive claims"
         );
     }
+
+    let graph = primitive_add_relu_graph();
+    let [add, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    let compiled_add = Arc::new(AtomicUsize::new(0));
+    let add_host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                op: "Add",
+                requires_retained: false,
+                compiled: compiled_add.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let counts_before_pin = counts();
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(exclusive)
+                .then(add_host)
+                .then(cpu),
+        )
+        .placement_control(
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([add].into()), EpId(1)),
+        )
+        .build();
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut session = result.expect("a pin rules out the exclusive provider, not the cover");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            [(add, EpId(1)), (relu, EpId(2))].into()
+        );
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 0., 7., 0.]
+        );
+        assert_eq!(compiled_add.load(Ordering::SeqCst), 1);
+    } else {
+        assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+        assert_eq!(compiled_add.load(Ordering::SeqCst), 0);
+    }
+    assert_eq!(
+        counts(),
+        counts_before_pin,
+        "the pin excludes the whole-only EP"
+    );
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
 }
 
@@ -7998,25 +8052,39 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
     if crate::session_build::hetero_placement_env_enabled(true) {
         let fixed_ports = EpHardwareProfile::new("fixed Host region ports")
             .with_dynamic_shape_support(crate::DynamicShapeSupport::FixedOnly);
-        let plan = PlacementPlanner::new(vec![
-            EpCandidate::new(EpId(0), prefix.clone(), fixed_ports.clone()),
-            EpCandidate::new(EpId(1), full.clone(), fixed_ports),
-        ])
-        .plan_for_session(
-            &graph,
-            Some(&weights),
-            &limits,
-            Some(crate::placement::SessionRegionPlanning {
-                model_path: None,
-                preparation: crate::PreparationOptions::DISABLED,
-                weights: &weights,
-                compare_unpinned_covers: false,
-            }),
-        )
-        .expect("fixed shape applies to region ports, not a private tensor");
-        assert!(plan.heterogeneous.is_compiled_host_cover());
-        assert_eq!(plan.heterogeneous.node_placement[&neg], EpId(0));
-        assert_eq!(plan.heterogeneous.node_placement[&nonzero], EpId(1));
+        for fully_pinned in [false, true] {
+            let mut candidates = vec![
+                EpCandidate::new(EpId(0), prefix.clone(), fixed_ports.clone()),
+                EpCandidate::new(EpId(1), full.clone(), fixed_ports.clone()),
+            ];
+            let mut control = PlacementControl::new();
+            if fully_pinned {
+                candidates.push(EpCandidate::from_provider(EpId(2), cpu_slot(2).provider));
+                control = control
+                    .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(0))
+                    .pin_region(
+                        crate::RegionSelector::Nodes([nonzero, shape].into()),
+                        EpId(1),
+                    );
+            }
+            let plan = PlacementPlanner::new(candidates)
+                .with_control(control)
+                .plan_for_session(
+                    &graph,
+                    Some(&weights),
+                    &limits,
+                    Some(crate::placement::SessionRegionPlanning {
+                        model_path: None,
+                        preparation: crate::PreparationOptions::DISABLED,
+                        weights: &weights,
+                        compare_unpinned_covers: false,
+                    }),
+                )
+                .expect("fixed shape applies to region ports, not a private tensor");
+            assert!(plan.heterogeneous.is_compiled_host_cover());
+            assert_eq!(plan.heterogeneous.node_placement[&neg], EpId(0));
+            assert_eq!(plan.heterogeneous.node_placement[&nonzero], EpId(1));
+        }
     }
     for (optimization, pin, exposed, related) in [
         ("all", false, false, false),
@@ -8053,7 +8121,20 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             .placement_cost_model(PlacementCostModel::new())
             .placement_control(control)
             .build();
-        if exposed || related || !crate::session_build::hetero_placement_env_enabled(true) {
+        let mixed = crate::session_build::hetero_placement_env_enabled(true);
+        if !mixed && optimization == "none" && !pin && !exposed && !related {
+            let session = result.expect("opting out of mixed placement still allows a whole cover");
+            let plan = session.heterogeneous_plan().unwrap();
+            let [region] = plan.partitions.as_slice() else {
+                panic!("opt-out requires one whole region for the private dynamic edge");
+            };
+            assert_eq!(region.ep, EpId(1));
+            assert!(plan.is_compiled_host_cover());
+            assert!(plan.transfers.is_empty());
+            assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
+            continue;
+        }
+        if exposed || related || !mixed {
             assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
             assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
             continue;
