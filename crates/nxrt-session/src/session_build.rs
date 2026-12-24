@@ -245,6 +245,37 @@ pub(super) fn explicit_mixed_cpu_owner(
         .find(|slot| slot.provider.device_type() == DeviceType::Cpu)
 }
 
+fn ordered_source_requires_closed_regions(graph: &Graph, slots: &[ProviderPlacement]) -> bool {
+    let Some((_, requested)) = slots.split_last() else {
+        return false;
+    };
+    // Private artifacts and model-local functions need the compatibility
+    // path. A non-Host binding could also trigger a separate Host retry.
+    !requested.is_empty()
+        && !graph.nodes().is_empty()
+        && graph.model_functions.is_empty()
+        && slots
+            .iter()
+            .all(|slot| slot.provider.device_id().is_host_accessible())
+        && graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain() && !node.has_runtime_artifact())
+        && requested.iter().all(|slot| {
+            slot.provider.as_any().is_some_and(|provider| {
+                if let Some(plugin) = provider.downcast_ref::<crate::PluginExecutionProvider>() {
+                    !plugin.spec().contract().allows_cpu_fallback()
+                } else if let Some(cpu) =
+                    provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>()
+                {
+                    cpu.registry().is_none()
+                } else {
+                    false
+                }
+            })
+        })
+}
+
 #[cfg(test)]
 fn heterogeneous_api_error_for_test() -> SessionError {
     SessionError::Internal(
@@ -681,6 +712,23 @@ fn build_ordered_with_policy(
         if compiled_host_eligible && let Some(exec) = try_host_cover(&slots)? {
             return Ok(exec);
         }
+        let try_device_cover = || {
+            mixed::try_build_ordered_device_host_cover(
+                &graph,
+                &weights,
+                &slots,
+                placement_mode,
+                &selected,
+            )
+        };
+        // If none of the listed providers can offer source leaves, only
+        // the implicit CPU could win legacy discovery. It is not authorized
+        // to execute alone, so try a closed cover before legacy discovery.
+        let tried_device_cover =
+            no_terminal_whole_fallback && ordered_source_requires_closed_regions(&graph, &slots);
+        if tried_device_cover && let Some(exec) = try_device_cover()? {
+            return Ok(exec);
+        }
         let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
         let only_implicit_cpu = no_terminal_whole_fallback
             && matches!(
@@ -723,16 +771,11 @@ fn build_ordered_with_policy(
             );
         // A legacy assignment does not block a closed cover when its
         // placement or transfer contract cannot be executed.
-        if (only_implicit_cpu
-            || (legacy_split_unusable && no_terminal_whole_fallback)
-            || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
-            && let Some(exec) = mixed::try_build_ordered_device_host_cover(
-                &graph,
-                &weights,
-                &slots,
-                placement_mode,
-                &selected,
-            )?
+        if !tried_device_cover
+            && (only_implicit_cpu
+                || (legacy_split_unusable && no_terminal_whole_fallback)
+                || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
+            && let Some(exec) = try_device_cover()?
         {
             return Ok(exec);
         }

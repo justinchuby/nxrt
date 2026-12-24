@@ -166,6 +166,12 @@ The retry uses the Device provider's original CPU context. If a fallback is
 configured, it must be that exact context; otherwise the context must be a
 provider in the caller's ordered list. The implicit completion CPU is not
 eligible as the Host context.
+After the Host cover search, a plain-source ordered list made entirely of
+compile-only providers with Host-facing bindings can try the governed
+Device/Host cover before legacy mixed discovery. Such a list cannot form an
+extracted split, and its implicit completion CPU is not authorized to execute
+alone. This shortcut requires no terminal whole fallback; a clean decline
+still uses legacy discovery for diagnostics.
 This keeps both original provider slots and requires mixed placement without
 shared weights. An already governed Device may complete a cover under the
 caller's resource scope: its original Host context and all compiled regions

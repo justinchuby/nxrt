@@ -3858,6 +3858,11 @@ pub(crate) enum OrderedMixedPlacement {
     GraphClaimConflict { placement_summary: String },
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static ORDERED_LEGACY_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Extracted partitions use per-op kernels, not graph-backed claim artifacts.
 /// A selected graph claim makes the extracted plan unusable, but does not
 /// reject an independent cover of closed compiled offers on the same source.
@@ -3866,6 +3871,8 @@ pub(crate) fn classify_ordered_mixed_placement(
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
 ) -> Result<OrderedMixedPlacement> {
+    #[cfg(test)]
+    ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
     validate_execution_subset(graph)?;
     let decision = classify_placement(graph, providers, limits)?;
     if let PlacementDecision::Heterogeneous(plan) = &decision
