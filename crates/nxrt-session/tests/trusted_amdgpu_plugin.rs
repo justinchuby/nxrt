@@ -3015,6 +3015,98 @@ fn packed_projection_model(
 
 #[test]
 #[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn exclusive_rocm_cover_retains_q8_projection_within_source_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_rocm_q8_source_budget(
+        nxrt_session::PlacementControl::new().require_exclusive(nxrt_ep_api::EpId(0)),
+    )
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn pinned_rocm_cover_retains_q8_projection_within_source_budget()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_fixed_rocm_q8_source_budget(nxrt_session::PlacementControl::new().pin_region(
+        nxrt_session::RegionSelector::Nodes([NodeId(0)].into()),
+        nxrt_ep_api::EpId(0),
+    ))
+}
+
+fn check_fixed_rocm_q8_source_budget(
+    control: nxrt_session::PlacementControl,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+    use nxrt_session::OnnxLoadLimits;
+
+    let mut packed = Vec::new();
+    for column in 0..Q8_WIDTH {
+        for _ in 0..(Q8_DEPTH / 32) {
+            packed.extend_from_slice(&0x3c00_u16.to_le_bytes());
+            packed.extend([(column + 1) as u8; 32]);
+        }
+    }
+    let model = packed_projection_model(
+        Format::Q8_0,
+        [Q8_ROWS, Q8_WIDTH, Q8_DEPTH],
+        false,
+        packed.len(),
+        Some(&packed),
+    );
+    let (graph, weights) =
+        nxrt_loader::load_model_ir_bytes_with_weights(&model, ".", &OnnxLoadLimits::default())?;
+    let source_nodes = graph.num_nodes()
+        + graph
+            .model_functions
+            .values()
+            .map(|f| f.declaration.node.len() + f.body.num_nodes())
+            .sum::<usize>();
+    let limits = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
+        ..OnnxLoadLimits::default()
+    };
+    let mut reference = InferenceSession::builder()
+        .model_bytes(model)
+        .device(DevicePreference::Cpu)
+        .build()?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .load_limits(limits)
+        .placement_control(control)
+        .option("optimization", "none")
+        .build()?;
+    assert_whole_rocm(&session);
+    assert_eq!(
+        session.heterogeneous_plan().unwrap().partitions[0].ep,
+        nxrt_ep_api::EpId(0)
+    );
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(session.inputs().len(), 1);
+    assert_eq!(session.graph().num_nodes(), 1);
+    assert_eq!(
+        session.graph().node(NodeId(0)).domain(),
+        gguf_functions::DOMAIN
+    );
+    for rows in [[1., -2., 0.5], [3., 1., -0.5]] {
+        let expected: Vec<_> = rows
+            .into_iter()
+            .flat_map(|x| (1..=Q8_WIDTH).map(move |column| x * (Q8_DEPTH * column) as f32))
+            .collect();
+        let values = rows.map(|row| [row; Q8_DEPTH]).concat();
+        let x = Tensor::from_f32(&[Q8_ROWS, Q8_DEPTH], &values)?;
+        let output = session.run(&[("x", &x)])?;
+        let reference = reference.run(&[("x", &x)])?;
+        assert_eq!(output[0].to_vec_f32(), expected);
+        assert_eq!(output[0].as_bytes(), reference[0].as_bytes());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn verified_q8_projection_reuses_packed_device_weights() -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ir::dequantize_packed::Format;
 
