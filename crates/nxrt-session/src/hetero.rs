@@ -520,12 +520,21 @@ pub(crate) fn has_private_dynamic_host_edge(graph: &Graph) -> bool {
 
 pub(crate) enum DeviceSourceGeometry {
     Fixed,
-    WholeOnly,
+    PrivateSymbols,
+    ExplicitExtents,
 }
 
 impl DeviceSourceGeometry {
-    pub(crate) fn permits_cuts(&self) -> bool {
-        matches!(self, Self::Fixed)
+    pub(crate) fn permits_cuts(&self, governed: bool) -> bool {
+        match self {
+            Self::Fixed => true,
+            Self::PrivateSymbols => governed,
+            Self::ExplicitExtents => false,
+        }
+    }
+
+    fn needs_cut_proof(&self) -> bool {
+        matches!(self, Self::PrivateSymbols)
     }
 }
 
@@ -536,7 +545,7 @@ pub(crate) fn validate_device_source(
     validate_mixed_tensor_graph(graph)?;
     if plugin.spec().contract().uses_symbolic_geometry() {
         // Explicit extents are currently certified only for whole programs.
-        return Ok(DeviceSourceGeometry::WholeOnly);
+        return Ok(DeviceSourceGeometry::ExplicitExtents);
     }
     // The strict ABI binds only the public ports of a whole program. Its
     // provider owns the private geometry, but splitting would need a new
@@ -562,7 +571,7 @@ pub(crate) fn validate_device_source(
             });
         };
         if !nxrt_ir::is_fully_static(shape) {
-            geometry = DeviceSourceGeometry::WholeOnly;
+            geometry = DeviceSourceGeometry::PrivateSymbols;
         }
     }
     Ok(geometry)
@@ -1314,7 +1323,7 @@ impl crate::InferenceSession {
         let needs_cut_geometry_proof = if (device_regions.is_some() || !host_offers.is_empty())
             && !device.spec().contract().uses_symbolic_geometry()
         {
-            !validate_device_source(graph, &device)?.permits_cuts()
+            validate_device_source(graph, &device)?.needs_cut_proof()
         } else {
             validate_execution_subset(graph)?;
             false
@@ -1357,7 +1366,7 @@ impl crate::InferenceSession {
             None => device.strict_device_cover_offers(graph, &resolver, &retained)?,
             Some(claims) => {
                 if needs_cut_geometry_proof {
-                    validate_device_host_cut_shapes(graph, &partitions, &claims)?;
+                    validate_device_host_cut_shapes(graph, &partitions, claims.iter())?;
                 }
                 device.strict_exact_device_offers(graph, &resolver, claims)?
             }
@@ -1560,6 +1569,23 @@ struct AutomaticDeviceCoverDecline {
     allow_no_cover: bool,
 }
 
+impl AutomaticDeviceCoverDecline {
+    fn reject<T>(&self, provider: &str, detail: &str) -> Result<Option<T>> {
+        let reason = format!("{}; {detail}", self.whole_decline);
+        if self.allow_no_cover {
+            tracing::trace!(%reason, "declining automatic Device cover");
+            Ok(None)
+        } else {
+            Err(SessionError::Optimize(
+                nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                    provider: provider.to_owned(),
+                    reason,
+                },
+            ))
+        }
+    }
+}
+
 impl SessionPlan {
     #[allow(
         clippy::too_many_arguments,
@@ -1597,13 +1623,14 @@ impl SessionPlan {
             Err(error) => return Err(error),
         };
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let permit_cuts = geometry.permits_cuts(plugin.is_governed_static_device());
         use crate::plugin_provider::DeviceOffers;
         let (offers, partitions) = match plugin.automatic_device_offers(
             graph,
             &resolver,
             model_path,
             policy,
-            geometry.permits_cuts(),
+            permit_cuts,
         )? {
             DeviceOffers::Whole(claim, kernel) => {
                 (DeviceSelection::Complete(claim, kernel), Vec::new())
@@ -1612,6 +1639,10 @@ impl SessionPlan {
                 offers,
                 whole_decline,
             } => {
+                let decline = AutomaticDeviceCoverDecline {
+                    whole_decline,
+                    allow_no_cover: matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler),
+                };
                 let Some(partitions) = Self::complete_device_cuts(
                     graph,
                     weights,
@@ -1621,35 +1652,39 @@ impl SessionPlan {
                     policy,
                 )?
                 else {
-                    if matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler) {
-                        return Ok(None);
-                    }
-                    let recovery = if !geometry.permits_cuts() {
+                    let recovery = if !permit_cuts {
                         "This geometry requires a complete Device program; specialize the source dimensions before selecting cuts or use a compatible whole provider"
+                    } else if geometry.needs_cut_proof() {
+                        "Keep symbolic extents private behind fixed cut ports or select a whole provider"
                     } else if matches!(policy, DeviceCoverPolicy::DeviceOnly(_)) {
                         "This candidate cannot use Host completion; select a provider or profile that covers the graph on Device"
                     } else {
                         "Select a provider that covers the graph or configure a compatible Host compiler"
                     };
-                    return Err(SessionError::Optimize(
-                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
-                            provider: plugin.name().to_owned(),
-                            reason: format!(
-                                "{whole_decline}. No permitted region cover was found. {recovery}"
-                            ),
-                        },
-                    ));
+                    return decline.reject(
+                        plugin.name(),
+                        &format!("No permitted region cover was found. {recovery}"),
+                    );
                 };
+                if geometry.needs_cut_proof() {
+                    match validate_device_host_cut_shapes(
+                        graph,
+                        &partitions,
+                        offers.iter().map(|offer| offer.claim()),
+                    ) {
+                        Ok(()) => {}
+                        Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary,
+                        }) => {
+                            return decline.reject(plugin.name(), &placement_summary);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
                 (
                     DeviceSelection::Batch {
                         offers,
-                        automatic: Some(AutomaticDeviceCoverDecline {
-                            whole_decline,
-                            allow_no_cover: matches!(
-                                policy,
-                                DeviceCoverPolicy::SuppliedHostCompiler
-                            ),
-                        }),
+                        automatic: Some(decline),
                     },
                     partitions,
                 )
@@ -1833,17 +1868,7 @@ impl SessionPlan {
                             placement_summary: reason,
                         });
                     };
-                    let reason = format!("{}; {reason}", automatic.whole_decline);
-                    if automatic.allow_no_cover {
-                        tracing::trace!(%reason, "declining automatic Device cover");
-                        return Ok(None);
-                    }
-                    return Err(SessionError::Optimize(
-                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
-                            provider: provider.to_owned(),
-                            reason,
-                        },
-                    ));
+                    return automatic.reject(provider, &reason);
                 }
                 unsafe { crate::plugin_interop::StrictDeviceRegionOffer::compile_together(offers) }?
             }
@@ -3765,10 +3790,10 @@ fn finalize_host_cover<'a>(
     Ok(plan)
 }
 
-fn validate_device_host_cut_shapes(
+fn validate_device_host_cut_shapes<'a>(
     graph: &Graph,
     host: &[Partition],
-    device: &[SourceRegionClaim],
+    device: impl Iterator<Item = &'a SourceRegionClaim> + Clone,
 ) -> Result<()> {
     validate_host_region_ports(
         graph,
@@ -3779,14 +3804,14 @@ fn validate_device_host_cut_shapes(
     validate_static_values(
         graph,
         device
-            .iter()
+            .clone()
             .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
             .copied(),
     )?;
     let members = host
         .iter()
         .map(|part| part.nodes.as_slice())
-        .chain(device.iter().map(|offer| offer.node_ids.as_slice()));
+        .chain(device.map(|offer| offer.node_ids.as_slice()));
     validate_region_shape_relations(graph, members, "selected")
 }
 

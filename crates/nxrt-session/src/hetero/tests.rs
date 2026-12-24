@@ -16235,6 +16235,109 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn private_symbolic_device_host_graph() -> (Graph, [NodeId; 3]) {
+    let mut graph = private_symbolic_host_graph();
+    let input = graph.inputs()[0];
+    graph.value_mut(input).set_shape(static_shape([1]));
+    let [nonzero, shape] = graph.topological_order().unwrap().try_into().unwrap();
+    let negated = graph.create_named_value("negated", DataType::Float32, static_shape([1]));
+    let neg = graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(input)],
+        vec![negated],
+    ));
+    graph.replace_input(nonzero, 0, Some(negated));
+    (graph, [neg, nonzero, shape])
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn automatic_governed_cover_keeps_private_symbols_and_rejects_unproved_relations() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-private-symbolic-host",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let host = cpu_slot(0).provider;
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let (graph, [neg, nonzero, shape]) = private_symbolic_device_host_graph();
+    let build = |source| {
+        crate::InferenceSession::builder()
+            .model_graph(source, weights())
+            .execution_provider(device.clone())
+            .build()
+    };
+    let built = build(graph.clone());
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(built.is_err(), "opting out still forbids Host completion");
+        assert_eq!(stats()[3], 0);
+        return;
+    }
+    let mut session = built.expect("the visible Device/Host cut is fixed");
+    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &host));
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device_region, host_region] = plan.partitions.as_slice() else {
+        panic!("expected one Device and one Host region");
+    };
+    assert_eq!(device_region.nodes, [neg]);
+    assert!(device_region.is_compiled_device());
+    assert_eq!(host_region.nodes, [nonzero, shape]);
+    assert_eq!(plan.transfers.len(), 1);
+    for (value, count) in [(0., 0), (3., 1)] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+            [1, count]
+        );
+    }
+    assert_eq!(stats()[3], 1);
+    drop(session);
+
+    let mut related = graph;
+    let coords = related.node(nonzero).outputs()[0].unwrap();
+    let nxrt_ir::Dim::Symbolic(count) = related.value(coords).shape()[1] else {
+        panic!("the Host coordinates must have a private symbol");
+    };
+    let unowned = related.intern_symbol("unowned");
+    related.symbol_unifications.push((count, unowned));
+    let error = build(related.clone())
+        .err()
+        .expect("fixed ports do not prove that the private relation is local");
+    assert!(
+        matches!(
+            &error,
+            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. })
+                if reason.contains("shape relation") && reason.contains("is not private")
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        stats()[3],
+        1,
+        "reject the mixed cover before a second Device Compile"
+    );
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiler = linked_compile_only_cpu(&weights, limits);
+    // SAFETY: this test owns the governed fixture that certifies independent ComputeInfos.
+    let declined = unsafe {
+        crate::InferenceSession::try_from_device_regions(
+            &related, &weights, compiler, device, 0, &limits,
+        )
+    }
+    .expect("an optional cover treats the failed cut proof as a clean decline");
+    assert!(declined.is_none());
+    assert_eq!(stats()[3], 1);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -16252,20 +16355,11 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
         result
     };
     let (device, ledger, _) = deferred_region_provider(path, "negating");
-    let mut graph = private_symbolic_host_graph();
+    let (graph, [neg, nonzero, shape]) = private_symbolic_device_host_graph();
     let input = graph.inputs()[0];
-    graph.value_mut(input).set_shape(static_shape([1]));
-    let [nonzero, shape] = graph.topological_order().unwrap().try_into().unwrap();
     let coords = graph.node(nonzero).outputs()[0].unwrap();
+    let negated = graph.node(neg).outputs()[0].unwrap();
     let output = graph.outputs()[0];
-    let negated = graph.create_named_value("negated", DataType::Float32, static_shape([1]));
-    let neg = graph.insert_node(Node::new(
-        NodeId(0),
-        "Neg",
-        vec![Some(input)],
-        vec![negated],
-    ));
-    graph.replace_input(nonzero, 0, Some(negated));
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let host = linked_compile_only_cpu(&weights, limits);
@@ -16547,12 +16641,12 @@ fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports(
         assert!(matches!(
             &error,
             SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. })
-                if reason.contains("geometry requires a complete Device program")
+                if reason.contains("No permitted region cover was found")
         ));
         assert_eq!(
-            stats(&image),
-            [before[0] + 1, before[1] + 1, before[2]],
-            "only ask whether the whole program is admitted"
+            stats(&image)[2],
+            before[2],
+            "never compile across an unproved cut"
         );
     }
     partial.value_mut(private).set_shape(static_shape([1]));

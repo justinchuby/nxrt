@@ -587,7 +587,7 @@ fn certified_device_settings<'a>(
     }
     match crate::hetero::validate_device_source(graph, plugin) {
         Ok(geometry) => {
-            if !geometry.permits_cuts() {
+            if !geometry.permits_cuts(plugin.is_governed_static_device()) {
                 policy = DeviceCoverPolicy::WholeDevice(policy.device_slot());
             }
         }

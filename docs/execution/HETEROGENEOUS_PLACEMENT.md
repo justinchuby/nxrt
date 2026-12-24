@@ -219,11 +219,12 @@ Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
 A strict static Device may admit a whole program with fixed public ports,
 static initializers, and known-rank private tensors with symbolic extents.
-The plugin owns that internal geometry; a declined whole program cannot expose
-those values as new automatic Device cuts. A caller-selected exact mixed cover
-may keep symbols private to a region when all its cut ports are fixed and no
-source shape symbol or relationship spans regions. The same proof applies to
-the Device remainder derived around caller-selected Host regions.
+The plugin owns that internal geometry. If the whole program declines, an
+already governed static registration can look for cuts, but compiles only a
+complete cover with fixed ports and no source shape symbol or relationship
+spanning regions. The same proof applies to caller-selected exact cuts and
+to the Device remainder derived around selected Host regions. A private symbol
+does not authorize a replacement factory.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured
