@@ -107,6 +107,7 @@ enum StrictDeviceRegions<'a> {
         claims: Vec<SourceRegionClaim>,
         required: bool,
     },
+    RawCandidates(Vec<SourceRegionClaim>),
 }
 
 pub(crate) fn propose_remaining_device_regions(
@@ -529,6 +530,21 @@ impl PluginExecutionProvider {
         )
     }
 
+    pub(crate) fn confirm_raw_device_candidates<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        claims: Vec<SourceRegionClaim>,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        self.discover_strict_device_regions(
+            graph,
+            initializers,
+            model_path,
+            StrictDeviceRegions::RawCandidates(claims),
+        )
+    }
+
     pub(crate) fn source_device_candidates(
         &self,
         graph: &Graph,
@@ -841,6 +857,7 @@ impl PluginExecutionProvider {
         let require_complete_cover = match &selection {
             StrictDeviceRegions::Remaining { required, .. }
             | StrictDeviceRegions::Exact { required, .. } => *required,
+            StrictDeviceRegions::RawCandidates(_) => false,
         };
         let exact = matches!(&selection, StrictDeviceRegions::Exact { .. });
         let discover = |candidate: &Graph,
@@ -926,6 +943,7 @@ impl PluginExecutionProvider {
                 retained,
             )?,
             StrictDeviceRegions::Exact { claims, .. } => claims,
+            StrictDeviceRegions::RawCandidates(claims) => claims,
         };
         let mut offers = Vec::new();
         for (index, mut claim) in claims.into_iter().enumerate() {

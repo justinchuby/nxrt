@@ -1063,14 +1063,17 @@ impl StrictDeviceProbe {
     ) -> Result<StrictDeviceRegionDiscovery> {
         let support = self.support(graph, resolver, model_path, resource_domain)?;
         let lowered_work = support.complete_lowered_work();
-        Ok(match strict_device_claim(graph, support) {
-            Ok(claim) => StrictDeviceRegionDiscovery::Complete {
+        match strict_device_claim(graph, support) {
+            Ok(claim) => Ok(StrictDeviceRegionDiscovery::Complete {
                 claim,
                 lowered_work,
                 stream_aware: self.runtime.supports_device_stream(),
-            },
-            Err(reason) => StrictDeviceRegionDiscovery::Declined(reason),
-        })
+            }),
+            Err(reason @ EpError::DeviceClaimDeclined(_)) => {
+                Ok(StrictDeviceRegionDiscovery::Declined(reason))
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
