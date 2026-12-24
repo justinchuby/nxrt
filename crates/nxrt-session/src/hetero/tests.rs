@@ -18706,6 +18706,40 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn device_first_proposals_distinguish_no_claim_from_a_malformed_empty_claim() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-first-empty-claim",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, _, stats) = deferred_region_provider(path.clone(), "negating");
+    let graph = build_chain(&["Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let discover = || {
+        let claims = plugin.source_device_candidates(&graph, &resolver, None)?;
+        checked_device_proposal_members(&ports, plugin.name(), &claims)
+    };
+    assert!(discover().unwrap().is_empty());
+    // SAFETY: this test owns the image and enables its synchronous fixture mode.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_empty_claim\0")
+            .unwrap()();
+    }
+    assert!(matches!(
+        discover(),
+        Err(SessionError::Ep(EpError::KernelFailed(reason)))
+            if reason.contains("inexact source boundary for Device nodes []")
+    ));
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn unpinned_governed_devices_keep_whole_cover_priority() {
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());

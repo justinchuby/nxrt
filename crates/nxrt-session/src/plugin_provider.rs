@@ -498,6 +498,33 @@ impl PluginExecutionProvider {
         )
     }
 
+    pub(crate) fn source_device_candidates(
+        &self,
+        graph: &Graph,
+        initializers: &dyn InitializerResolver,
+        model_path: Option<&Path>,
+    ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
+        let model_path = resolve_device_model_path(model_path)?;
+        let (spec, library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())?;
+        let matcher = self
+            .function_matcher
+            .get_or_init(|| self.identity.function_matcher());
+        let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
+        Ok(StrictDeviceProbe::source_candidates(
+            &projection,
+            Some(initializers),
+            &library,
+            spec.registration(),
+            model_path.as_deref(),
+            self.cpu.resource_domain(),
+        )?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+    }
+
     fn compile_device_region<'g>(
         &self,
         graph: &'g Graph,

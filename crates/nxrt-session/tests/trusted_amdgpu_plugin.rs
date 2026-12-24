@@ -122,7 +122,6 @@ fn governed_rocm_orders_device_regions_around_a_listed_host()
 struct HostGapCompiler {
     native: nxrt_executor::NativeGraphCompiler,
     only_neg: bool,
-    offer_whole: bool,
 }
 
 impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
@@ -143,15 +142,11 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         scope: nxrt_ep_api::GraphKernelScope,
         search: nxrt_ep_api::HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
-        if retained.is_empty() && !self.offer_whole {
+        // Make the listed CPU decline the whole probe, but compile genuine
+        // Native CPU regions when the Device provider needs completion.
+        if retained.is_empty() {
             return Ok(Vec::new());
         }
-        let mut whole = if retained.is_empty() {
-            self.native
-                .claim_host_regions(graph, leaf, retained, storage, scope, search)?
-        } else {
-            Vec::new()
-        };
         let reserved: Vec<_> = if self.only_neg {
             graph
                 .nodes()
@@ -185,16 +180,7 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
             });
             offers.insert(0, prefix);
         }
-        whole.extend(offers);
-        Ok(whole)
-    }
-
-    fn prepare_required_host_work(
-        &self,
-        request: nxrt_ep_api::TensorBodyRequest<'_>,
-        leaf: &dyn nxrt_ep_api::ExecutionProvider,
-    ) -> nxrt_ep_api::Result<Option<Graph>> {
-        self.native.prepare_required_host_work(request, leaf)
+        Ok(offers)
     }
 
     fn compile_host_region(
@@ -205,7 +191,6 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
     ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
         assert!(
             !self.only_neg
-                || (self.offer_whole && request.nodes.len() == request.graph.num_nodes())
                 || request
                     .nodes
                     .iter()
@@ -268,7 +253,6 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
                         Default::default(),
                     ),
                     only_neg: false,
-                    offer_whole: false,
                 })),
         );
         let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
@@ -651,7 +635,6 @@ fn check_rocm_partially_pinned_remainder(
                     Default::default(),
                 ),
                 only_neg: true,
-                offer_whole: false,
             })),
     );
     let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
@@ -1031,19 +1014,12 @@ fn check_rocm_unpinned_covers(
     use std::time::Duration;
 
     let weights = Arc::new(nxrt_loader::WeightStore::new());
-    let native = nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default());
-    let compiler: Arc<dyn nxrt_ep_api::GraphKernelCompiler> = if with_host_tail {
-        Arc::new(HostGapCompiler {
-            native,
-            only_neg: true,
-            offer_whole: true,
-        })
-    } else {
-        Arc::new(native)
-    };
     let host = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())?
-            .with_host_region_compiler(compiler),
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
     );
     let mut order = ExecutionProviderOrder::new(host.clone());
     let mut ledgers = Vec::new();
