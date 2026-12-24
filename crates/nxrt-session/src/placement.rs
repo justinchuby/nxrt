@@ -1307,7 +1307,7 @@ impl PlacementPlanner {
                 let compare = context.compare_unpinned_covers && !unassigned.is_empty();
                 // Preserve priority over all existing Host-first covers, not
                 // just the current Device's alternatives.
-                let recover_priority = can_compete && unpinned && !compare;
+                let recover_priority = can_compete && !unassigned.is_empty() && !compare;
                 let recovery = devices
                     .filter(|_| recover_priority)
                     .map(|device| (None, device, DeviceHostTrialOrder::DeviceFirstOnly));

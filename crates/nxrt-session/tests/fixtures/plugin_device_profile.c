@@ -27,6 +27,8 @@ static bool offer_neg_pair;
 static size_t neg_pair_confirmations;
 void fixture_offer_neg_pair(void) { offer_neg_pair = true; }
 size_t fixture_neg_pair_confirmations(void) { return neg_pair_confirmations; }
+static bool offer_all_deferred;
+void fixture_offer_all_deferred(void) { offer_all_deferred = true; }
 static bool deferred_relu;
 static bool reports_device_work;
 static bool fail_priced_split;
@@ -219,6 +221,10 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
             const char *supported = mode == 19 ? "TestAppend" :
                 mode == 20 ? (deferred_relu ? "Relu" : deferred_negates ? "Neg" : "Deferred") : "Add";
             if (!strcmp(op, supported)) {
+                if (offer_all_deferred && !strcmp(op, "Deferred")) {
+                    CHECK(api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL));
+                    continue;
+                }
                 if (reports_device_work) {
                     const void *table = NULL;
                     CHECK(api->GetExecutionProviderApi("nxrt.device_region_work",
