@@ -1078,7 +1078,7 @@ impl PlacementPlanner {
             tracing::trace!(%error, "leaving pin validation to legacy placement");
             return Ok(None);
         }
-        let analyses =
+        let mut analyses =
             (!hard.pins.is_empty()).then(|| analyze_graph(&source, self.control.phase).nodes);
         let pinned = if let Some(analyses) = &analyses {
             hard.resolve_pins(&source, analyses)?
@@ -1106,8 +1106,8 @@ impl PlacementPlanner {
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
         if can_compete
-            && !unpinned
-            && let Some(source_analyses) = &analyses
+            && !source.nodes().is_empty()
+            && (!unpinned || context.compare_unpinned_covers)
         {
             // Unpinned work may choose an owner only if neither of the
             // remaining providers has a standalone placement alternative.
@@ -1141,6 +1141,8 @@ impl PlacementPlanner {
                         .all(|slot| !restricted_resources(slot.ep, slot.provider.as_ref()))
                 {
                     nxrt_loader::validate_native_source(&source)?;
+                    let source_analyses = &*analyses
+                        .get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes);
                     let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
                     let assignment = if fully_pinned {
                         Some(assignment)

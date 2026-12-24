@@ -240,6 +240,8 @@ unassigned, the planner tries the entire remainder with each provider in
 order. With an explicit cost model and `optimization=none`, it compares
 complete lowered region and transfer totals for both whole-remainder
 assignments and bounded split alternatives when those totals are known.
+In that calibrated placement mode, the same two-provider cohort can
+compare closed covers without any pins. Ordinary provider order is unchanged.
 The totals include pageable uploads and readbacks for ordinary Host-facing
 Device I/O. A public result already materialized for a Host consumer uses
 that mirror; it does not incur another readback. Missing or lower-bound
