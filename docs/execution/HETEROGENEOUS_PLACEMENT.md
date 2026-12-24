@@ -246,7 +246,9 @@ factory. When those are the only eligible providers and both require closed
 regions, partial pins need not name both owners. An all-Host cover needs
 no Device capability query. In an all-Device cover, the exact Host context
 supplies allocation and transfer authority without executing any regions.
-Partial pins keep non-fixed tensor edges together. For work still
+Pins keep non-fixed tensor edges together. If pins in a compile-only cohort
+would cut one of these edges, placement names the value and conflicting
+providers before querying region coverage. For work still
 unassigned, the planner tries the entire remainder with each provider in
 order. With an explicit cost model and `optimization=none`, it compares
 complete lowered region and transfer totals for both whole-remainder

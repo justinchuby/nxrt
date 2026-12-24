@@ -1166,12 +1166,12 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
-            if (fully_pinned
-                || (!whole_only
-                    && crate::hetero::is_plain_region_source(&source)
-                    && assigned.iter().all(|slot| {
-                        crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                    })))
+            let region_only = !whole_only
+                && crate::hetero::is_plain_region_source(&source)
+                && assigned.iter().all(|slot| {
+                    crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
+                });
+            if (fully_pinned || region_only)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
                 && assigned
                     .iter()
@@ -1187,120 +1187,119 @@ impl PlacementPlanner {
                 let source_analyses = &*analyses
                     .get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes);
                 let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
-                let assignment = if fully_pinned {
-                    Some(assignment)
+                let mut assignment = if region_only {
+                    crate::hetero::propagate_fixed_cut_pins(&source, assignment)?
                 } else {
-                    crate::hetero::propagate_fixed_cut_pins(&source, assignment)
+                    assignment
                 };
-                if let Some(mut assignment) = assignment {
-                    let unassigned: Vec<_> = if assignment.len() == source.num_nodes() {
-                        Vec::new()
+                let unassigned: Vec<_> = if assignment.len() == source.num_nodes() {
+                    Vec::new()
+                } else {
+                    source
+                        .nodes()
+                        .keys()
+                        .filter(|id| !assignment.contains_key(id))
+                        .collect()
+                };
+                let source = Arc::new(source.clone());
+                let build = DeviceBuild {
+                    shared_weights: None,
+                    limits,
+                    model_path: context.model_path,
+                    preparation: context.preparation,
+                    log_growing_symbols: false,
+                    resources: None,
+                };
+                let admits_hardware = |node, ep| {
+                    self.candidates
+                        .iter()
+                        .find(|candidate| candidate.ep == ep)
+                        .is_some_and(|candidate| {
+                            hardware_rejection(
+                                &source_analyses[&node],
+                                &candidate.hardware_profile,
+                                ShapeAdmission::StaticRegionPorts,
+                            )
+                            .is_none()
+                        })
+                };
+                // Visit whole-remainder owners in order, then search each
+                // eligible Device's split alternatives with its exact Host.
+                // No proposal needs transfers between Device registrations.
+                let whole = assigned.iter().copied().filter_map(|slot| {
+                    if slot.ep == host.ep {
+                        Some((Some(host.ep), first_device))
                     } else {
-                        source
-                            .nodes()
-                            .keys()
-                            .filter(|id| !assignment.contains_key(id))
-                            .collect()
-                    };
-                    let source = Arc::new(source.clone());
-                    let build = DeviceBuild {
-                        shared_weights: None,
-                        limits,
-                        model_path: context.model_path,
-                        preparation: context.preparation,
-                        log_growing_symbols: false,
-                        resources: None,
-                    };
-                    let admits_hardware = |node, ep| {
-                        self.candidates
-                            .iter()
-                            .find(|candidate| candidate.ep == ep)
-                            .is_some_and(|candidate| {
-                                hardware_rejection(
-                                    &source_analyses[&node],
-                                    &candidate.hardware_profile,
-                                    ShapeAdmission::StaticRegionPorts,
-                                )
-                                .is_none()
-                            })
-                    };
-                    // Visit whole-remainder owners in order, then search each
-                    // eligible Device's split alternatives with its exact Host.
-                    // No proposal needs transfers between Device registrations.
-                    let whole = assigned.iter().copied().filter_map(|slot| {
-                        if slot.ep == host.ep {
-                            Some((Some(host.ep), first_device))
+                        fits_pins(host.ep, slot.ep).then_some((Some(slot.ep), slot))
+                    }
+                });
+                let proposals = whole.chain(devices.map(|device| (None, device)));
+                let compare = context.compare_unpinned_covers && !unassigned.is_empty();
+                let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
+                let mut selected_by_cost = false;
+                let mut host_work = MixedHostWorkCache::default();
+                for (remainder, device) in
+                    proposals.take(if unassigned.is_empty() { 1 } else { usize::MAX })
+                {
+                    for &node in &unassigned {
+                        if let Some(owner) = remainder {
+                            assignment.insert(node, owner);
                         } else {
-                            fits_pins(host.ep, slot.ep).then_some((Some(slot.ep), slot))
+                            assignment.remove(&node);
                         }
-                    });
-                    let proposals = whole.chain(devices.map(|device| (None, device)));
-                    let compare = context.compare_unpinned_covers && !unassigned.is_empty();
-                    let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
-                    let mut selected_by_cost = false;
-                    let mut host_work = MixedHostWorkCache::default();
-                    for (remainder, device) in
-                        proposals.take(if unassigned.is_empty() { 1 } else { usize::MAX })
+                    }
+                    if !assignment
+                        .iter()
+                        .all(|(&node, &ep)| admits_hardware(node, ep))
                     {
-                        for &node in &unassigned {
-                            if let Some(owner) = remainder {
-                                assignment.insert(node, owner);
-                            } else {
-                                assignment.remove(&node);
+                        continue;
+                    }
+                    let mut admitted = false;
+                    let keep_searching = SessionPlan::visit_pinned_device_host_covers(
+                        &source,
+                        context.weights,
+                        [host, device],
+                        &assignment,
+                        &build,
+                        admits_hardware,
+                        |mut plan| {
+                            admitted = true;
+                            let mut cost = self.lowered_cover_cost(&source, &plan)?;
+                            if compare && Self::can_complete_mixed_cost(&plan, &cost) {
+                                plan.collect_mixed_host_work(&source, &mut host_work)?;
+                                cost = self.lowered_cover_cost(&source, &plan)?;
                             }
-                        }
-                        if !assignment
-                            .iter()
-                            .all(|(&node, &ep)| admits_hardware(node, ep))
-                        {
-                            continue;
-                        }
-                        let mut admitted = false;
-                        let keep_searching = SessionPlan::visit_pinned_device_host_covers(
-                            &source,
-                            context.weights,
-                            [host, device],
-                            &assignment,
-                            &build,
-                            admits_hardware,
-                            |mut plan| {
-                                admitted = true;
-                                let mut cost = self.lowered_cover_cost(&source, &plan)?;
-                                if compare && Self::can_complete_mixed_cost(&plan, &cost) {
-                                    plan.collect_mixed_host_work(&source, &mut host_work)?;
-                                    cost = self.lowered_cover_cost(&source, &plan)?;
-                                }
-                                if best.as_ref().is_none_or(|(_, winner)| {
-                                    compare && cost.is_cheaper_than(winner)
-                                }) {
-                                    selected_by_cost = best.is_some();
-                                    best = Some((plan, cost));
-                                }
-                                Ok(compare
-                                    && best.as_ref().is_some_and(|(_, winner)| {
-                                        winner.comparable_time().is_some()
-                                    }))
-                            },
-                        )?;
-                        if !admitted {
-                            tracing::trace!(
-                                ep = ?remainder,
-                                device_ep = device.ep.0,
-                                "no closed Device/Host cover for the current remainder"
-                            );
-                        }
-                        if !keep_searching {
-                            break;
-                        }
+                            if best
+                                .as_ref()
+                                .is_none_or(|(_, winner)| compare && cost.is_cheaper_than(winner))
+                            {
+                                selected_by_cost = best.is_some();
+                                best = Some((plan, cost));
+                            }
+                            Ok(compare
+                                && best
+                                    .as_ref()
+                                    .is_some_and(|(_, winner)| winner.comparable_time().is_some()))
+                        },
+                    )?;
+                    if !admitted {
+                        tracing::trace!(
+                            ep = ?remainder,
+                            device_ep = device.ep.0,
+                            "no closed Device/Host cover for the current remainder"
+                        );
                     }
-                    if let Some((plan, cost)) = best {
-                        return Ok(Some(PricedRegionCover {
-                            plan,
-                            cost,
-                            analyses: source_analyses.clone(),
-                            selected_by_cost,
-                        }));
+                    if !keep_searching {
+                        break;
                     }
+                }
+                if let Some((plan, cost)) = best {
+                    return Ok(Some(PricedRegionCover {
+                        plan,
+                        cost,
+                        analyses: source_analyses.clone(),
+                        selected_by_cost,
+                    }));
                 }
             }
         }
