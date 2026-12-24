@@ -587,6 +587,94 @@ fn resolve_attribute_binding<'a, T>(
     Ok(Some(binding))
 }
 
+fn resolve_ir_attribute_binding<'a>(
+    call: &'a Node,
+    function: &'a nxrt_ir::ModelFunction,
+    name: &str,
+    expected: attribute_proto::AttributeType,
+) -> Result<Option<AttributeBinding<'a, Attribute>>, LoaderError> {
+    resolve_attribute_binding(
+        name,
+        call.attributes.get(name),
+        &function.declaration,
+        fmt_key(&fn_key_of_function(&function.declaration)),
+        if call.name.is_empty() {
+            format!("{}::{}", call.domain(), call.op_type)
+        } else {
+            call.name.clone()
+        },
+        expected,
+        |value| value.kind() as i32,
+    )
+}
+
+/// Check whether binding a function body would introduce a graph attribute,
+/// without decoding or traversing that graph.
+pub fn ir_function_has_graph_attributes(
+    call: &Node,
+    function: &nxrt_ir::ModelFunction,
+) -> Result<bool, LoaderError> {
+    use attribute_proto::AttributeType as AT;
+
+    for node in function.body.nodes().values() {
+        for attr in node.attributes.values() {
+            if matches!(attr.kind(), AT::Graph | AT::Graphs) {
+                return Ok(true);
+            }
+            if let Attribute::Ref {
+                name,
+                kind: AT::Undefined,
+            } = attr
+            {
+                let graph_attribute =
+                    match resolve_ir_attribute_binding(call, function, name, AT::Undefined)? {
+                        Some(AttributeBinding::Supplied(value)) => {
+                            matches!(value.kind(), AT::Graph | AT::Graphs)
+                        }
+                        Some(AttributeBinding::Default(value)) => {
+                            match AT::try_from(value.r#type) {
+                                Ok(AT::Graph | AT::Graphs) => true,
+                                Ok(AT::Undefined) => value.g.is_some() || !value.graphs.is_empty(),
+                                _ => false,
+                            }
+                        }
+                        None => false,
+                    };
+                if graph_attribute {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Validate call slots before expansion. Missing trailing actuals represent
+/// omitted optionals; excess actuals cannot be bound to any formal.
+pub fn validate_function_call_arity(
+    function: &FunctionProto,
+    inputs: usize,
+    outputs: usize,
+    label: impl FnOnce() -> String,
+) -> Result<(), LoaderError> {
+    if let Some((kind, actual, formal)) = [
+        ("input", inputs, function.input.len()),
+        ("output", outputs, function.output.len()),
+    ]
+    .into_iter()
+    .find(|&(_, actual, formal)| actual > formal)
+    {
+        return Err(LoaderError::FunctionArityMismatch {
+            function: fmt_key(&fn_key_of_function(function)),
+            node: label(),
+            kind,
+            formal,
+            actual,
+        });
+    }
+    Ok(())
+}
+
 /// Resolve formal/default function attributes into a cloned IR body.
 ///
 /// The binding rule is shared with protobuf inlining: call-site values win,
@@ -628,19 +716,7 @@ pub fn bind_ir_function_attributes_with_budget(
                 let replacement =
                     match current {
                         Attribute::Ref { name, kind } => {
-                            match resolve_attribute_binding(
-                                &name,
-                                call.attributes.get(&name),
-                                &function.declaration,
-                                fmt_key(&fn_key_of_function(&function.declaration)),
-                                if call.name.is_empty() {
-                                    format!("{}::{}", call.domain(), call.op_type)
-                                } else {
-                                    call.name.clone()
-                                },
-                                kind,
-                                |value| value.kind() as i32,
-                            )? {
+                            match resolve_ir_attribute_binding(call, function, &name, kind)? {
                                 Some(AttributeBinding::Supplied(value)) => {
                                     budget.attribute(value, depth)?;
                                     Some(value.clone())
@@ -1325,26 +1401,9 @@ fn instantiate(
         });
     }
 
-    // Arity: passing *more* actuals than the function declares is illegal;
-    // passing fewer is allowed (trailing optionals omitted, mapped to absent).
-    if call.input.len() > func.input.len() {
-        return Err(LoaderError::FunctionArityMismatch {
-            function: fmt_key(&key),
-            node: node_label(call),
-            kind: "input",
-            formal: func.input.len(),
-            actual: call.input.len(),
-        });
-    }
-    if call.output.len() > func.output.len() {
-        return Err(LoaderError::FunctionArityMismatch {
-            function: fmt_key(&key),
-            node: node_label(call),
-            kind: "output",
-            formal: func.output.len(),
-            actual: call.output.len(),
-        });
-    }
+    validate_function_call_arity(func, call.input.len(), call.output.len(), || {
+        node_label(call)
+    })?;
 
     // Only an actually expanded declaration is inspected; a claimed function
     // remains opaque and does not spend budget on its unused body.

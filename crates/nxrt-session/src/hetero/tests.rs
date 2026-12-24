@@ -1252,6 +1252,179 @@ fn selected_device_rejects_symbolic_strings_introduced_by_function_expansion() {
 }
 
 #[test]
+fn closed_host_regions_expand_portable_functions_privately() {
+    let graph = kept_fused_add_relu_graph(true);
+    let call = graph.nodes().keys().next().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let candidates = || {
+        vec![EpCandidate::from_provider(
+            EpId(0),
+            linked_compile_only_cpu(&weights, limits),
+        )]
+    };
+    let offers =
+        HostRegionOffers::query(&graph, weights.clone(), None, candidates(), &limits).unwrap();
+    let [offer] = offers.offers() else {
+        panic!("one closed CPU offer should own the original function call");
+    };
+    assert_eq!(offer.claim().node_ids, [call]);
+    assert_eq!(offer.claim().output_values, graph.outputs());
+    let selected = offers
+        .search(PlacementCostModel::new(), PlacementControl::new(), |_| {
+            Ok(true)
+        })
+        .unwrap();
+    let mut session = selected.into_session().unwrap();
+    assert_eq!(op_count(session.graph(), "OuterFusedAddRelu"), 1);
+    assert_eq!(session.graph().opset_import(""), Some(17));
+    let input = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., 1., 5., 80.]
+    );
+
+    let mut random = kept_fused_add_relu_graph(false);
+    let function = random.model_functions.values_mut().next().unwrap();
+    let relu = function.body.topological_order().unwrap()[1];
+    function
+        .body
+        .node_mut(relu)
+        .set_op_type("RandomUniformLike");
+    let offers =
+        HostRegionOffers::query(&random, weights.clone(), None, candidates(), &limits).unwrap();
+    assert!(
+        offers.offers().is_empty(),
+        "function expansion must not hide stateful random work in a stateless region"
+    );
+}
+
+#[test]
+fn closed_host_regions_reject_malformed_calls_and_decline_graph_bodies() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let query = |graph: &Graph| {
+        HostRegionOffers::query(
+            graph,
+            weights.clone(),
+            None,
+            vec![EpCandidate::from_provider(
+                EpId(0),
+                linked_compile_only_cpu(&weights, limits),
+            )],
+            &limits,
+        )
+    };
+    for kind in ["input", "output"] {
+        let mut graph = kept_fused_add_relu_graph(false);
+        let call = graph.nodes().keys().next().unwrap();
+        let extra = graph.create_named_value("extra", DataType::Float32, static_shape([4]));
+        if kind == "input" {
+            graph.add_input(extra);
+            graph.push_input(call, Some(extra));
+        } else {
+            graph.add_output(extra);
+            graph.push_output(call, Some(extra));
+        }
+        let error = query(&graph)
+            .err()
+            .expect("excess actuals must not produce an offer");
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("remove the extra {kind}(s)")),
+            "{error}"
+        );
+    }
+
+    let mut nested = kept_fused_add_relu_graph(false);
+    let body = &mut nested.model_functions.values_mut().next().unwrap().body;
+    let [add, relu] = body.topological_order().unwrap().try_into().unwrap();
+    let captured = body.node(add).outputs()[0].unwrap();
+    let captured_name = body.value(captured).name.clone().unwrap();
+    let bias_name = body.value(body.inputs()[1]).name.clone().unwrap();
+    let result = body.outputs()[0];
+    body.remove_node(relu);
+    let condition = body.create_named_value("condition", DataType::Bool, static_shape([]));
+    body.set_initializer(
+        condition,
+        WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+            DataType::Bool,
+            vec![],
+            vec![1],
+        ))),
+    );
+    let owner = body.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![result],
+    ));
+    for attribute in ["then_branch", "else_branch"] {
+        let mut branch = Graph::new();
+        branch.set_opset_import("", 17);
+        branch.set_opset_import("custom.domain", 1);
+        let x =
+            branch.create_named_value(captured_name.clone(), DataType::Float32, static_shape([4]));
+        let y = branch.create_named_value("branch_result", DataType::Float32, static_shape([4]));
+        branch.set_outputs(vec![y]);
+        let mut node = if attribute == "then_branch" {
+            let bias =
+                branch.create_named_value(bias_name.clone(), DataType::Float32, static_shape([4]));
+            Node::new(
+                NodeId(0),
+                "FusedAddRelu",
+                vec![Some(x), Some(bias), Some(x)],
+                vec![y],
+            )
+        } else {
+            Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y])
+        };
+        if attribute == "then_branch" {
+            node.set_domain("custom.domain");
+        }
+        branch.insert_node(node);
+        body.set_subgraph(owner, attribute, branch);
+    }
+    let offers = query(&nested).expect("decline before trying the unsupported graph body");
+    assert!(offers.offers().is_empty());
+
+    use onnx::attribute_proto::AttributeType;
+    for default_kind in [AttributeType::Graph, AttributeType::Undefined] {
+        let mut graph = kept_fused_add_relu_graph(false);
+        let function = graph.model_functions.values_mut().next().unwrap();
+        let relu = function.body.topological_order().unwrap()[1];
+        function.body.node_mut(relu).attributes_mut().insert(
+            "body".into(),
+            Attribute::Ref {
+                name: "body".into(),
+                kind: AttributeType::Undefined,
+            },
+        );
+        function
+            .declaration
+            .attribute_proto
+            .push(onnx::AttributeProto {
+                name: "body".into(),
+                r#type: default_kind as i32,
+                g: Some(onnx::GraphProto {
+                    node: vec![onnx::NodeProto {
+                        op_type: "FusedAddRelu".into(),
+                        domain: "custom.domain".into(),
+                        input: vec!["X".into(), "B".into(), "X".into()],
+                        output: vec!["branch_result".into()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        let offers = query(&graph).expect("decline before binding a graph-valued default");
+        assert!(offers.offers().is_empty());
+    }
+}
+
+#[test]
 fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();

@@ -122,7 +122,7 @@ fn function_legalization_bound(graph: &Graph) -> usize {
 
 fn declined_function_calls(
     graph: &Graph,
-    providers: &[ProviderPlacement],
+    providers: &[&dyn ExecutionProvider],
     executor_owns_node: fn(&Node) -> bool,
 ) -> Vec<NodeId> {
     if graph.model_functions.is_empty() {
@@ -141,7 +141,7 @@ fn declined_function_calls(
             }
             (!providers
                 .iter()
-                .any(|slot| node_capability(graph, node, slot.provider.as_ref()).is_supported()))
+                .any(|&provider| node_capability(graph, node, provider).is_supported()))
             .then_some(id)
         })
         .collect()
@@ -233,12 +233,19 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FunctionBodyScope<'a> {
+    WithSubgraphs,
+    StraightLineHost(&'a str),
+}
+
 fn inline_model_function_node(
     graph: &mut Graph,
     node_id: NodeId,
     budget: &mut IrFunctionExpansionBudget<'_>,
     depth: usize,
     expansion_depths: &mut HashMap<NodeId, usize>,
+    scope: FunctionBodyScope<'_>,
 ) -> Result<()> {
     budget.node(graph.node(node_id), depth)?;
     let call = graph.node(node_id).clone();
@@ -252,6 +259,30 @@ fn inline_model_function_node(
             node_id.0
         ))
     })?;
+    nxrt_loader::function_inline::validate_function_call_arity(
+        &function.declaration,
+        call.inputs().len(),
+        call.outputs().len(),
+        || format!("{}::{} (node #{})", call.domain(), call.op_type, node_id.0),
+    )?;
+    if let FunctionBodyScope::StraightLineHost(provider) = scope
+        && (!function.body.subgraphs().is_empty()
+            || function.body.nodes().values().any(|node| {
+                nxrt_ep_api::capability::is_control_flow_op(&node.op_type, node.domain())
+            })
+            || nxrt_loader::function_inline::ir_function_has_graph_attributes(&call, function)?)
+    {
+        return Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+            provider: provider.into(),
+            reason: format!(
+                "model-local call {}::{} (node #{}) has a graph body; keep control flow outside the straight-line Host region",
+                call.domain(),
+                call.op_type,
+                node_id.0,
+            ),
+        }
+        .into());
+    }
     budget.function(function, depth + 1)?;
     let function = function.clone();
     budget.graph(&function.body, depth + 1)?;
@@ -423,11 +454,12 @@ fn refresh_shapes(graph: &mut Graph) -> Result<()> {
 
 fn legalize_function_fallbacks(
     graph: &mut Graph,
-    providers: &[ProviderPlacement],
+    providers: &[&dyn ExecutionProvider],
     max_iterations: usize,
     budget: &mut IrFunctionExpansionBudget<'_>,
     depth: usize,
     executor_owns_node: fn(&Node) -> bool,
+    scope: FunctionBodyScope<'_>,
 ) -> Result<bool> {
     let mut changed = false;
     let mut expansion_depths = HashMap::new();
@@ -452,6 +484,7 @@ fn legalize_function_fallbacks(
                     budget,
                     depth + 1,
                     executor_owns_node,
+                    scope,
                 )?;
             }
             return Ok(changed);
@@ -463,7 +496,14 @@ fn legalize_function_fallbacks(
         }
         for node in declined {
             let node_depth = expansion_depths.remove(&node).unwrap_or(depth);
-            inline_model_function_node(graph, node, budget, node_depth, &mut expansion_depths)?;
+            inline_model_function_node(
+                graph,
+                node,
+                budget,
+                node_depth,
+                &mut expansion_depths,
+                scope,
+            )?;
         }
         refresh_shapes(graph)?;
         changed = true;
@@ -516,7 +556,14 @@ pub fn expand_model_function_nodes(
         {
             continue;
         }
-        inline_model_function_node(graph, node_id, &mut budget, 0, &mut expansion_depths)?;
+        inline_model_function_node(
+            graph,
+            node_id,
+            &mut budget,
+            0,
+            &mut expansion_depths,
+            FunctionBodyScope::WithSubgraphs,
+        )?;
         changed = true;
     }
     if changed {
@@ -534,17 +581,52 @@ pub fn legalize_declined_model_functions(
     limits: &OnnxLoadLimits,
     executor_owns_node: fn(&Node) -> bool,
 ) -> Result<bool> {
+    legalize_functions_for_provider(
+        graph,
+        provider.as_ref(),
+        limits,
+        executor_owns_node,
+        FunctionBodyScope::WithSubgraphs,
+    )
+}
+
+pub(crate) fn legalize_straight_line_host_functions(
+    graph: &mut Graph,
+    provider: &dyn ExecutionProvider,
+    limits: &OnnxLoadLimits,
+    executor_owns_node: fn(&Node) -> bool,
+) -> Result<bool> {
+    legalize_functions_for_provider(
+        graph,
+        provider,
+        limits,
+        executor_owns_node,
+        FunctionBodyScope::StraightLineHost(provider.name()),
+    )
+}
+
+fn legalize_functions_for_provider(
+    graph: &mut Graph,
+    provider: &dyn ExecutionProvider,
+    limits: &OnnxLoadLimits,
+    executor_owns_node: fn(&Node) -> bool,
+    scope: FunctionBodyScope<'_>,
+) -> Result<bool> {
     if !contains_model_function_calls(graph) {
         return Ok(false);
     }
-    let providers = [ProviderPlacement {
-        ep: EpId(0),
-        provider: Arc::clone(provider),
-    }];
     let mut budget = IrFunctionExpansionBudget::new(limits);
     budget.graph(graph, 0)?;
     let bound = function_legalization_bound(graph);
-    legalize_function_fallbacks(graph, &providers, bound, &mut budget, 0, executor_owns_node)
+    legalize_function_fallbacks(
+        graph,
+        &[provider],
+        bound,
+        &mut budget,
+        0,
+        executor_owns_node,
+        scope,
+    )
 }
 
 pub fn legalize_for_placement(
@@ -563,13 +645,18 @@ pub fn legalize_for_placement(
     let mut planned_graph = graph.clone();
     let legalized = if contains_model_function_calls(&planned_graph) {
         let bound = function_legalization_bound(&planned_graph);
+        let providers: Vec<_> = providers
+            .iter()
+            .map(|slot| slot.provider.as_ref())
+            .collect();
         legalize_function_fallbacks(
             &mut planned_graph,
-            providers,
+            &providers,
             bound,
             &mut budget,
             0,
             executor_owns_node,
+            FunctionBodyScope::WithSubgraphs,
         )?
     } else {
         false

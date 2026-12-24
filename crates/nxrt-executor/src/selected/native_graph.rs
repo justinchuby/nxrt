@@ -885,6 +885,33 @@ impl NativeGraphCompiler {
             {
                 return Ok(PreparedGraph::Declined(reason.to_string()));
             }
+            if graph.subgraphs().is_empty() && crate::contains_model_function_calls(&graph) {
+                let mut expanded = graph.clone();
+                match crate::functions::legalize_straight_line_host_functions(
+                    &mut expanded,
+                    leaf,
+                    &self.load_limits,
+                    super::executor_owns_node,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::PreparationError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. },
+                    )) => return Ok(PreparedGraph::Declined(reason)),
+                    Err(source) => {
+                        return Err(EpError::Backend {
+                            operation: "expand model-local functions in a private Host region",
+                            source: Box::new(source),
+                        });
+                    }
+                }
+                if !Self::preserves_source_ports(&graph, &expanded, output) {
+                    return Ok(PreparedGraph::Declined(
+                        "private function expansion changed the source port order, dtype, shape, or layout"
+                            .into(),
+                    ));
+                }
+                graph = expanded;
+            }
             let lowered = match leaf.lower_closed_region(&graph) {
                 Ok(lowered) => lowered,
                 Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {

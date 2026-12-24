@@ -208,6 +208,9 @@ legalization queries only live call sites to decide which functions to expand.
 Placement and selected-execution admission check ordinary operator coverage.
 Exposed managed strings introduced by expansion still require Host storage,
 even when their shapes are symbolic.
+The Native Host compiler can expand declined straight-line calls inside
+an isolated offer. It preserves the original claim and ordered ports,
+then checks the expanded body against the same storage and state rules.
 For plain sources, legacy discovery skips compile-only leaf queries, including
 when reporting the first uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
