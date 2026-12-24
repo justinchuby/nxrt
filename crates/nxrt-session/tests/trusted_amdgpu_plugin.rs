@@ -639,6 +639,89 @@ fn check_rocm_partially_pinned_remainder(
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_reports_work_for_its_lowered_arithmetic_region()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let mut source = Graph::new();
+    source.set_opset_import("", 17);
+    let [x, doubled, squared, y] = ["x", "doubled", "squared", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    let add = source.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(x)],
+        vec![doubled],
+    ));
+    let mul = source.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(doubled), Some(doubled)],
+        vec![squared],
+    ));
+    let neg = source.insert_node(Node::new(NodeId(0), "Neg", vec![Some(squared)], vec![y]));
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = device.strict_device_region_offers(&source, &resolver, None, &[&[neg]])?;
+    let [offer] = offers.as_slice() else {
+        panic!("one closed ROCm region for the two arithmetic nodes");
+    };
+    assert_eq!(offer.claim().node_ids, [add, mul]);
+    let work = offer
+        .claim()
+        .lowered_work
+        .as_deref()
+        .expect("AMD reports its lowered recipe");
+    assert_eq!(work.len(), 2);
+    for kernel in work {
+        assert_eq!(kernel.bytes_moved, 24);
+        assert_eq!(kernel.flops, Some(2));
+        assert_eq!(kernel.compute_dtype, Some(DataType::Float32));
+        assert_eq!(kernel.launch_count, 1);
+    }
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    drop(offers);
+
+    let mut session = InferenceSession::builder()
+        .model_graph(source, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(device))
+        .option("optimization", "none")
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(RegionSelector::Nodes([add, mul].into()), EpId(1))
+                .pin_region(RegionSelector::Nodes([neg].into()), EpId(0)),
+        )
+        .build()?;
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected the reported Device region and the pinned Host complement");
+    };
+    assert_eq!(device.nodes, [add, mul]);
+    assert_eq!(device.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
+    assert_eq!(host.nodes, [neg]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(session.graph().opset_import(""), Some(17));
+    let x = Tensor::from_f32(&[2], &[-3., 2.])?;
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-36., -16.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
 -> Result<(), Box<dyn std::error::Error>> {
     check_governed_rocm_pointwise(GovernedFixture::Pointwise)

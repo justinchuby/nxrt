@@ -2125,6 +2125,7 @@ fn device_region_work_is_atomic_and_stays_with_its_claim() {
             api.struct_size as usize,
             size_of::<NxrtDeviceRegionWorkApiV1>()
         );
+        let add_nodes_with_work = api.add_nodes_with_work.unwrap();
         let valid = NxrtDeviceKernelWorkV1 {
             bytes_moved: 32,
             flops: 1,
@@ -2144,7 +2145,7 @@ fn device_region_work_is_atomic_and_stays_with_its_claim() {
             ..valid
         };
         let mixed = [valid, invalid];
-        let rejected = (api.add_nodes_with_work)(
+        let rejected = add_nodes_with_work(
             ptr::from_mut(&mut previous).cast(),
             nodes.as_ptr(),
             1,
@@ -2160,15 +2161,31 @@ fn device_region_work_is_atomic_and_stays_with_its_claim() {
         );
         assert_eq!(previous.fused_groups, [unpriced_group(vec![second], false)]);
         {
-            let work = valid;
-            let accepted = (api.add_nodes_with_work)(
+            let work = [crate::KernelStructure::from_bytes(32)
+                .with_flops(1)
+                .with_compute_dtype(DataType::Float32)
+                .with_launch_count(2)];
+            assert!(
+                crate::abi::device_region_work::try_publish(
+                    &ort::OrtApi::default(),
+                    ptr::from_mut(&mut support).cast(),
+                    &nodes[..1],
+                    ptr::null(),
+                    &work,
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(support.fused_groups.is_empty());
+            let accepted = crate::abi::device_region_work::try_publish(
+                &*ort_api(),
                 ptr::from_mut(&mut support).cast(),
-                nodes.as_ptr(),
-                1,
+                &nodes[..1],
                 ptr::null(),
                 &work,
-                1,
-            );
+            )
+            .unwrap()
+            .expect("Native host supports Device work reporting");
             check_status(path, "add_nodes_with_work", accepted).unwrap();
         }
         let copied = support.complete_lowered_work().unwrap();

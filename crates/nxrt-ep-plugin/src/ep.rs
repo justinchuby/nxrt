@@ -655,16 +655,16 @@ fn ep_get_capability_inner(
     // A closed rewrite can own source operators that are not independently
     // executable. Keep the existing Device profile and boundary gates.
     let lowered_device = if owns_initializers || exported.device_region_proposals_only {
-        false
+        None
     } else {
         match exported.lower_device_region(ir_graph, &[]) {
-            Ok(candidate) => candidate.is_some(),
+            Ok(candidate) => candidate,
             Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
         }
     };
     let rewritten = if exported.device_region_proposals_only {
         None
-    } else if lowered_device {
+    } else if lowered_device.is_some() {
         match crate::compile_optimizer::whole_graph_claim(ir_graph) {
             Ok(claim) => claim,
             Err(reason) => return fail_status(&format!("GetCapability: Device region: {reason}")),
@@ -1033,6 +1033,14 @@ fn ep_get_capability_inner(
         }
     };
 
+    let lowered_work = lowered_device
+        .as_ref()
+        .filter(|_| claims.len() == 1 && claims[0].node_ids.len() == ir_graph.num_nodes())
+        .and_then(|lowered| {
+            exported
+                .ep
+                .with(|ep| ep.lowered_device_region_work(lowered))
+        });
     // Map our NodeId claims back to ORT node pointers.
     for claim in &claims {
         let owns_claim_initializers = if (exported.staged_device_partitions
@@ -1056,20 +1064,37 @@ fn ep_get_capability_inner(
             continue;
         }
 
-        // SAFETY: add_nodes is a function pointer from ORT's EpApi, the support
-        // pointer is valid, and node pointers are from the same graph.
-        let status = unsafe {
+        let options = if owns_claim_initializers {
+            std::ptr::from_ref(&initializer_fusion)
+        } else {
+            ptr::null()
+        };
+        // SAFETY: The host table, support and graph nodes all belong to this
+        // GetCapability invocation. A priced publication replaces add_nodes.
+        let priced = if let Some(work) = &lowered_work {
+            match unsafe {
+                nxrt_ep_api::abi::device_region_work::try_publish(
+                    &*api,
+                    support,
+                    &ort_node_ptrs,
+                    options,
+                    work,
+                )
+            } {
+                Ok(status) => status,
+                Err(reason) => return fail_status(&format!("GetCapability: {reason}")),
+            }
+        } else {
+            None
+        };
+        let status = priced.unwrap_or_else(|| unsafe {
             add_nodes(
                 support,
                 ort_node_ptrs.as_ptr(),
                 ort_node_ptrs.len(),
-                if owns_claim_initializers {
-                    &initializer_fusion
-                } else {
-                    ptr::null()
-                },
+                options,
             )
-        };
+        });
 
         if !status.is_null() {
             return status;

@@ -3694,6 +3694,14 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(None)
     }
 
+    /// Describe the complete Device work of an admitted private lowering, in
+    /// execution order, without compiling kernels or allocating Device resources.
+    /// Report only the recipe that Compile will use, excluding transfers at the
+    /// outer region boundary. Return `None` if any lowered work is unknown.
+    fn lowered_device_region_work(&self, _lowered: &Graph) -> Option<Vec<crate::KernelStructure>> {
+        None
+    }
+
     /// Optionally compile a claimed partition as one kernel with the graph's
     /// exact input/output order. Dynamic outputs require metadata-only shape
     /// resolution. Returning `None`

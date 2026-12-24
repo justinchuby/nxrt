@@ -234,6 +234,10 @@ compute and launches, excluding host-planned transfers. If lowering work is
 unknown or the host lacks the extension, use the standard unpriced claim.
 This is cost metadata, not permission to compile, allocate, or execute.
 The ORT ABI and ordinary claim callback are unchanged.
+ROCm reports same-shape floating-point `Add`, `Sub`, and `Mul` when its
+admitted private lowering consists entirely of those kernels and has no
+initializers. Its report describes each single-launch dispatch, not the
+unlowered graph. Other ROCm recipes remain unpriced.
 
 Compiling a selected offer validates that same complete region
 again and never substitutes another offer or provider. The resulting kernel
