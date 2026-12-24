@@ -477,27 +477,33 @@ impl Op {
 
 pub(crate) fn lowered_arithmetic_work(graph: &Graph, node: &Node) -> Option<KernelStructure> {
     let op = Op::parse(node, graph.effective_opset(node)?).ok()?;
-    // These arithmetic branches read both operands and write one result per
-    // element in one launch. Do not equate casts or device math with one FLOP.
-    if !matches!(op, Op::Add | Op::Sub | Op::Mul) {
+    // These recipes issue one launch and one modeled arithmetic operation
+    // per element. Other device math and casts have no report here.
+    let arity = match op {
+        Op::Add | Op::Sub | Op::Mul => 2,
+        Op::Sqrt => 1,
+        _ => return None,
+    };
+    if node.inputs().len() != arity {
         return None;
     }
-    let ([Some(left), Some(right)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+    let [Some(output)] = node.outputs() else {
         return None;
     };
-    let left = graph.values().get(*left)?;
-    let right = graph.values().get(*right)?;
     let output = graph.values().get(*output)?;
     let shape = output.tensor_shape()?;
-    if [left, right, output]
-        .iter()
-        .any(|value| value.layout.strides.is_some() || value.tensor_shape() != Some(shape))
-    {
+    if output.layout.strides.is_some() {
         return None;
     }
-    let (_, dtype) = op
-        .kind(&[left.tensor_dtype()?, right.tensor_dtype()?])
-        .ok()?;
+    let mut inputs = [DataType::Undefined; 2];
+    for (dtype, id) in inputs.iter_mut().zip(node.inputs().iter().copied()) {
+        let value = graph.values().get(id?)?;
+        if value.layout.strides.is_some() || value.tensor_shape() != Some(shape) {
+            return None;
+        }
+        *dtype = value.tensor_dtype()?;
+    }
+    let (_, dtype) = op.kind(&inputs[..arity]).ok()?;
     if output.tensor_dtype() != Some(dtype) {
         return None;
     }
@@ -509,7 +515,7 @@ pub(crate) fn lowered_arithmetic_work(graph: &Graph, node: &Node) -> Option<Kern
     }
     let bytes = elements
         .checked_mul(u64::try_from(dtype.byte_size()).ok()?)?
-        .checked_mul(3)?;
+        .checked_mul(arity as u64 + 1)?;
     Some(
         KernelStructure::from_bytes(bytes)
             .with_flops(elements)
@@ -835,6 +841,31 @@ impl Pointwise {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lowered_sqrt_reports_one_unary_dispatch() {
+        use nxrt_ir::{NodeId, static_shape};
+
+        for dtype in [DataType::Float32, DataType::Float64] {
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let input = graph.create_value(dtype, static_shape([2, 3]));
+            let output = graph.create_value(dtype, static_shape([2, 3]));
+            let node = graph.insert_node(Node::new(
+                NodeId(0),
+                "Sqrt",
+                vec![Some(input)],
+                vec![output],
+            ));
+            let work = lowered_arithmetic_work(&graph, graph.node(node)).unwrap();
+            assert_eq!(work.bytes_moved, 12 * dtype.byte_size() as u64);
+            assert_eq!(work.flops, Some(6));
+            assert_eq!(work.compute_dtype, Some(dtype));
+            assert_eq!(work.launch_count, 1);
+            graph.node_mut(node).set_op_type("Log");
+            assert!(lowered_arithmetic_work(&graph, graph.node(node)).is_none());
+        }
+    }
 
     #[test]
     fn lowered_work_requires_dense_fixed_arithmetic() {
