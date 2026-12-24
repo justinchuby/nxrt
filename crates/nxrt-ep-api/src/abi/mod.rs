@@ -1008,8 +1008,8 @@ impl StrictDeviceProbe {
         device::validate_retained_functions(graph, members)
     }
 
-    /// Ask for candidate regions without the normal whole-graph publication
-    /// gate. This query-only registration is never passed to Compile.
+    /// Ask for disjoint, schedulable candidate regions without the normal
+    /// whole-graph publication gate. This registration never reaches Compile.
     pub fn source_candidates(
         graph: &Graph,
         resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
@@ -1063,9 +1063,22 @@ impl StrictDeviceProbe {
         model_path: Option<&Path>,
         resource_domain: Option<&crate::resources::ResourceDomain>,
     ) -> Result<Vec<SubgraphClaim>> {
-        Ok(self
+        let claims = self
             .support(graph, resolver, model_path, resource_domain)?
-            .into_claims(graph, EpId(0)))
+            .into_claims(graph, EpId(0));
+        // Membership validation already establishes the singleton case.
+        if claims.iter().any(|claim| claim.node_ids.len() > 1) {
+            let cache = nxrt_ir::GraphViewCache::build(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            if !OrtGraphView::new(&view).source_regions_are_schedulable(
+                claims.iter().map(|claim| claim.node_ids.as_slice()),
+            ) {
+                return Err(device::kernel_error(
+                    "Device source proposals form a cycle when treated as indivisible regions; return disjoint convex cuts that can execute in dependency order",
+                ));
+            }
+        }
+        Ok(claims)
     }
 
     /// Prove this complete region can be offered at the configured geometry.
