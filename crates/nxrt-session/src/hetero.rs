@@ -284,6 +284,9 @@ pub struct HeterogeneousPlan {
     // The absolute source model path seen during Host capability discovery.
     host_model_path: Option<PathBuf>,
     host_offer_weights: Option<Weak<WeightStore>>,
+    // The exact Host allocation owner for a selected pinned Device cover,
+    // including covers with no executing Host regions.
+    pinned_device_host_owner: Option<EpId>,
     // Keep pricing and compilation on the same rewrite policy.
     pub(crate) host_preparation: Option<crate::PreparationOptions>,
     shared_host_boundaries: Box<[(EpId, EpId)]>,
@@ -1900,6 +1903,7 @@ impl SessionPlan {
             }
             plan.host_model_path = build.model_path.map(Path::to_path_buf);
             plan.retain_host_discovery_context(weights, build.preparation)?;
+            plan.pinned_device_host_owner = Some(host.ep);
             Ok(Some(plan))
         };
         if placement.len() == graph.num_nodes() {
@@ -1933,6 +1937,10 @@ impl SessionPlan {
         let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
         let mut keep_searching = true;
         visit_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers, |regions| {
+            if regions.is_empty() {
+                // Empty Host selection would repeat the all-Device proposal.
+                return Ok(true);
+            }
             let retained: Vec<_> = regions.iter().map(|part| part.nodes.as_slice()).collect();
             let claims =
                 crate::plugin_provider::propose_remaining_device_regions(&ports, &retained)?;
@@ -1998,16 +2006,15 @@ impl SessionPlan {
         {
             return Err(stale());
         }
-        let slot_for = |compiled_device| {
-            let ep = plan
-                .partitions
-                .iter()
-                .find(|part| part.is_compiled_device() == compiled_device)?
-                .ep;
-            slots.iter().find(|slot| slot.ep == ep).cloned()
-        };
-        let host = slot_for(false).ok_or_else(stale)?;
-        let device = slot_for(true).ok_or_else(stale)?;
+        let slot_for = |ep| slots.iter().find(|slot| slot.ep == ep).cloned();
+        let device_ep = plan
+            .partitions
+            .iter()
+            .find(|part| part.is_compiled_device())
+            .ok_or_else(stale)?
+            .ep;
+        let device = slot_for(device_ep).ok_or_else(stale)?;
+        let host = slot_for(plan.pinned_device_host_owner.ok_or_else(stale)?).ok_or_else(stale)?;
         let (plugin, device_id, scratch) =
             Self::pinned_device_registration(&device)?.ok_or_else(stale)?;
         if !Arc::ptr_eq(plugin.host_context(), &host.provider) {
@@ -4337,6 +4344,7 @@ fn plan_selected_regions(
         legalized_graph: retain_source.then_some(planned_graph),
         host_model_path: None,
         host_offer_weights: None,
+        pinned_device_host_owner: None,
         host_preparation: None,
         shared_host_boundaries: Box::default(),
     })

@@ -1105,33 +1105,34 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
-        let can_choose_fixed_cut_owners = || {
-            !whole_only
-                && crate::hetero::is_plain_region_source(&source)
-                && providers
-                    .iter()
-                    .filter(|slot| !hard.excluded.contains(&slot.ep))
-                    .all(|slot| {
-                        pinned_owners.contains(&slot.ep)
-                            && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                    })
-        };
-        if can_compete
-            && pinned_owners.len() == 2
-            && let Some(source_analyses) = &analyses
-            && (fully_pinned || can_choose_fixed_cut_owners())
-        {
+        if can_compete && let Some(source_analyses) = &analyses {
+            // Unpinned work may choose an owner only if neither of the
+            // remaining providers has a standalone placement alternative.
             let assigned: Vec<_> = providers
                 .iter()
-                .filter(|slot| pinned_owners.contains(&slot.ep))
+                .filter(|slot| {
+                    if fully_pinned {
+                        pinned_owners.contains(&slot.ep)
+                    } else {
+                        !hard.excluded.contains(&slot.ep)
+                    }
+                })
                 .collect();
-            if let [first, second] = assigned.as_slice() {
+            if let [first, second] = assigned.as_slice()
+                && (fully_pinned
+                    || (!whole_only
+                        && crate::hetero::is_plain_region_source(&source)
+                        && assigned.iter().all(|slot| {
+                            crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
+                        })))
+            {
                 let (device, host) = if resident_device_plugin(first.provider.as_ref()).is_some() {
                     (*first, *second)
                 } else {
                     (*second, *first)
                 };
-                if resident_device_plugin(device.provider.as_ref()).is_some()
+                if pinned_owners.contains(&device.ep)
+                    && resident_device_plugin(device.provider.as_ref()).is_some()
                     && implicit_host_compiler(host.provider.as_ref())
                     && [host, device]
                         .iter()
