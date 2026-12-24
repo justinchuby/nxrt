@@ -7,6 +7,7 @@ pub(crate) mod efficientnet;
 pub(crate) mod levit;
 pub(crate) mod mgp_str;
 pub(crate) mod mobilenet;
+pub(crate) mod mobilenet_v1;
 pub(crate) mod mobilevit;
 pub(crate) mod poolformer;
 pub(crate) mod qwen2_vl_tower;
