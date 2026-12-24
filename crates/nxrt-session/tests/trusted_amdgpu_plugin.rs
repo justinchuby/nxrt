@@ -1007,9 +1007,11 @@ fn check_rocm_unpinned_covers(
     with_host_tail: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_cost_model::{Cost, DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
+    use nxrt_ep_api::EpId;
     use nxrt_ir::DeviceId;
     use nxrt_session::{
         EpHardwareProfile, ExecutionProviderOrder, PlacementControl, PlacementCostModel,
+        RegionSelector,
     };
     use std::time::Duration;
 
@@ -1057,6 +1059,7 @@ fn check_rocm_unpinned_covers(
     model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
     let incomplete = model.clone();
     model.set_transfer_profile(host_key.clone(), device_key.clone(), link.clone());
+    let cheap = model.clone();
     let mut cases = vec![
         (None, false),
         (Some(incomplete), false),
@@ -1089,7 +1092,7 @@ fn check_rocm_unpinned_covers(
             .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
-    source.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![magnitude]));
+    let head = source.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![magnitude]));
     for (op, inputs, output) in [
         ("Add", [magnitude, magnitude], doubled),
         ("Sub", [doubled, x], difference),
@@ -1102,7 +1105,7 @@ fn check_rocm_unpinned_covers(
             vec![output],
         ));
     }
-    source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(product)], vec![y]));
+    let root = source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(product)], vec![y]));
     let tail = with_host_tail.then(|| {
         let negative = source.create_named_value("negative", DataType::Float32, static_shape([2]));
         source.set_outputs(vec![negative]);
@@ -1192,6 +1195,55 @@ fn check_rocm_unpinned_covers(
                 .iter()
                 .all(|ledger| ledger.used(nxrt_memory_api::Tier::Device) == 0)
         );
+    }
+    if let Some(tail) = tail {
+        for (calibrated, pin_host_root, device_nodes) in [
+            (false, false, Some(1)),
+            (true, false, Some(5)),
+            (true, true, None),
+        ] {
+            let mut control =
+                PlacementControl::new().pin_region(RegionSelector::Nodes([head].into()), EpId(1));
+            if pin_host_root {
+                control = control.pin_region(RegionSelector::Nodes([root].into()), EpId(0));
+            }
+            let mut builder = InferenceSession::builder()
+                .model_graph(source.clone(), weights.clone())
+                .execution_providers(order.clone())
+                .option("optimization", "none")
+                .placement_control(control);
+            if calibrated {
+                builder = builder.placement_cost_model(cheap.clone());
+            }
+            let mut session = builder.build()?;
+            let plan = session.heterogeneous_plan().unwrap();
+            assert_eq!(plan.node_placement[&head], EpId(1));
+            assert_eq!(plan.node_placement[&tail], EpId(0));
+            if pin_host_root {
+                assert_eq!(plan.node_placement[&root], EpId(0));
+            }
+            if let Some(device_nodes) = device_nodes {
+                let [device, host] = plan.partitions.as_slice() else {
+                    panic!("expected a Device prefix followed by a Host tail");
+                };
+                assert_eq!(device.device, priced_device);
+                assert_eq!(device.nodes.len(), device_nodes);
+                assert_eq!(host.device, DeviceId::cpu());
+                assert_eq!(plan.transfers.len(), 1);
+                assert_eq!(
+                    session.placement_plan().unwrap().selected_by_region_cost,
+                    calibrated
+                );
+            }
+            let x = Tensor::from_f32(&[2], &[-3., 2.])?;
+            let output = session.run(&[("x", &x)])?[0].to_vec_f32();
+            assert_eq!(output.len(), 2);
+            for (actual, expected) in output.iter().zip([-54_f32.sqrt(), -8_f32.sqrt()]) {
+                assert!((actual - expected).abs() <= 2e-6);
+            }
+            drop(session);
+            assert_eq!(ledgers[0].used(nxrt_memory_api::Tier::Device), 0);
+        }
     }
     Ok(())
 }

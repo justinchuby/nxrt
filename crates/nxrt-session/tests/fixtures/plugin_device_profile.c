@@ -23,6 +23,10 @@ static bool synchronous_deferred;
 static bool deferred_negates;
 static bool offer_empty_claim;
 void fixture_offer_empty_claim(void) { offer_empty_claim = true; }
+static bool offer_neg_pair;
+static size_t neg_pair_confirmations;
+void fixture_offer_neg_pair(void) { offer_neg_pair = true; }
+size_t fixture_neg_pair_confirmations(void) { return neg_pair_confirmations; }
 static bool deferred_relu;
 static bool reports_device_work;
 static bool fail_priced_split;
@@ -175,6 +179,21 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
         return status;
     if (offer_empty_claim)
         return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, NULL, 0, NULL);
+    if (offer_neg_pair) {
+        const OrtNode *pair[2];
+        size_t used = 0;
+        for (size_t i = 0; i < count && used < 2; ++i) {
+            const char *op = NULL;
+            CHECK(api->Node_GetOperatorType(nodes[i], &op));
+            if (!strcmp(op, "Neg"))
+                pair[used++] = nodes[i];
+        }
+        if (used != 2)
+            return NULL;
+        if (count == 2)
+            ++neg_pair_confirmations;
+        return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, pair, 2, NULL);
+    }
     if (reports_device_work && deferred_relu && count == 1) {
         const char *name;
         CHECK(api->Node_GetName(nodes[0], &name));

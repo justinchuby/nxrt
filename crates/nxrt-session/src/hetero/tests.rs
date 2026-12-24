@@ -18740,6 +18740,127 @@ fn device_first_proposals_distinguish_no_claim_from_a_malformed_empty_claim() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
+    struct HostOffers;
+
+    impl nxrt_ep_api::GraphKernelCompiler for HostOffers {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            _: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            _: nxrt_ep_api::TensorBodyOutputStorage,
+            _: nxrt_ep_api::GraphKernelScope,
+            _: nxrt_ep_api::HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            let cache = GraphViewCache::build(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            let nodes: Vec<_> = view.nodes().collect();
+            let members = |range: &[nxrt_ir::NodeIndex]| {
+                SourceRegionClaim::from_membership(&view, range, |node| range.contains(&node))
+            };
+            Ok(match retained {
+                [[_]] => vec![members(&nodes[2..3]), members(&nodes[3..])],
+                [[_, _]] => vec![members(&nodes[2..])],
+                _ => panic!("expected the Device pin or the confirmed Device cut"),
+            })
+        }
+
+        fn compile(
+            &self,
+            _: nxrt_ep_api::GraphKernelRequest<'_>,
+            _: Arc<dyn ExecutionProvider>,
+            _: &[Vec<usize>],
+            _: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            panic!("offer discovery must not compile")
+        }
+    }
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-device-confirmation-reuse",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the image, and these callbacks access only fixture counters.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_neg_pair\0")
+            .unwrap()();
+    }
+    let confirmations = unsafe {
+        image.get::<unsafe extern "C" fn() -> usize>(b"fixture_neg_pair_confirmations\0")
+    }
+    .unwrap();
+    let cpu: Arc<dyn ExecutionProvider> = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(HostOffers)),
+    );
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: cpu.clone(),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu)
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let graph = Arc::new(build_chain(&["Neg", "Neg", "Relu", "Abs"]));
+    let [a, b, c, d] = graph.topological_order().unwrap().try_into().unwrap();
+    let owners = HashMap::from([(a, device.ep), (c, host.ep), (d, host.ep)]);
+    let mut covers = Vec::new();
+    let limits = OnnxLoadLimits::default();
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &owners,
+            probe_device_first: true,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &limits,
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        |_, _| true,
+        |plan| {
+            covers.push(
+                plan.partitions
+                    .into_iter()
+                    .map(|part| part.nodes)
+                    .collect::<Vec<_>>(),
+            );
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        covers,
+        [
+            vec![vec![a, b], vec![c], vec![d]],
+            vec![vec![a, b], vec![c, d]]
+        ]
+    );
+    assert_eq!(unsafe { confirmations() }, 1);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn unpinned_governed_devices_keep_whole_cover_priority() {
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
