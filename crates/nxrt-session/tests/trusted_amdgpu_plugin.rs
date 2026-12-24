@@ -475,7 +475,12 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         )),
         graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(coords)], vec![y])),
     ];
-    for (device_first, pin_host) in [(false, true), (true, true), (false, false)] {
+    for (device_first, pin_device, pin_host) in [
+        (false, true, true),
+        (true, true, true),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let host_ep = EpId(u32::from(device_first));
         let device_ep = EpId(u32::from(!device_first));
         let order = if device_first {
@@ -483,8 +488,10 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         } else {
             ExecutionProviderOrder::new(host.clone()).then(device.clone())
         };
-        let mut control = PlacementControl::new()
-            .pin_region(RegionSelector::Nodes([device_node].into()), device_ep);
+        let mut control = PlacementControl::new();
+        if pin_device {
+            control = control.pin_region(RegionSelector::Nodes([device_node].into()), device_ep);
+        }
         if pin_host {
             control = control.pin_region(RegionSelector::Nodes([host_nodes[1]].into()), host_ep);
         }

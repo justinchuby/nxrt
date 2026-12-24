@@ -16714,6 +16714,148 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "partial-host-pins",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture; the callback writes exactly three
+    // counters during the call without retaining the pointer.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let capability_calls = || {
+        let mut result = [0; 3];
+        unsafe { counts(result.as_mut_ptr()) };
+        result[1]
+    };
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [first, bridge, last] = graph.topological_order().unwrap().try_into().unwrap();
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for device_first in [false, true] {
+        let host_ep = EpId(u32::from(device_first));
+        let device_ep = EpId(u32::from(!device_first));
+        let order = if device_first {
+            crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone())
+        };
+        let before_caps = capability_calls();
+        let before_compile = stats()[3];
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([bridge].into()), host_ep),
+            )
+            .build();
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(result.is_err());
+            assert_eq!(stats()[3], before_compile);
+            continue;
+        }
+        let mut session = result.expect("Host pins preserve both valid closed placements");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(
+            plan.node_placement,
+            session
+                .placement_plan()
+                .unwrap()
+                .heterogeneous
+                .node_placement
+        );
+        assert_eq!(plan.node_placement[&bridge], host_ep);
+        for node in [first, last] {
+            assert_eq!(
+                plan.node_placement[&node],
+                if device_first { device_ep } else { host_ep }
+            );
+        }
+        assert_eq!(plan.transfers.len(), if device_first { 2 } else { 0 });
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
+        drop(session);
+        if !device_first {
+            assert_eq!(
+                capability_calls(),
+                before_caps,
+                "a winning Host cover needs no Device probe"
+            );
+        }
+        assert_eq!(
+            stats()[3] - before_compile,
+            if device_first { 2 } else { 0 }
+        );
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, positive, doubled, y] = ["x", "positive", "doubled", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![positive]));
+        let add = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(positive), Some(positive)],
+            vec![doubled],
+        ));
+        graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(doubled)], vec![y]));
+        let mut profile = DeviceProfile::new("fixture-calibrated CPU");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e6);
+        profile.launch_overhead = Some(Duration::ZERO);
+        let mut model = PlacementCostModel::new();
+        model.set_hardware_profile(
+            DeviceKey::cpu(),
+            EpHardwareProfile::from_device_profile(profile)
+                .with_dispatch_overhead(Duration::from_micros(3)),
+        );
+        let before_caps = capability_calls();
+        let before_compile = stats()[3];
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, weights)
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu).then(device))
+            .option("optimization", "none")
+            .placement_cost_model(model)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([add].into()), EpId(0)),
+            )
+            .build()
+            .expect("an empty split complement must leave the calibrated Host cover intact");
+        let report = session.placement_plan().unwrap();
+        assert_eq!(report.total_estimated_time, Some(Duration::from_micros(31)));
+        assert!(!report.selected_by_region_cost);
+        assert_eq!(
+            capability_calls() - before_caps,
+            1,
+            "only the proposed Device remainder is probed"
+        );
+        assert_eq!(stats()[3], before_compile);
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [6.]);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn partially_pinned_device_host_placement_selects_a_complete_remainder() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "partial-pins-competing-remainder",
@@ -17372,8 +17514,23 @@ fn check_calibrated_split_covers(require_split: bool) {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn partially_pinned_device_host_placement_can_split_the_remainder() {
+    check_one_sided_split_recovery(true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn partially_pinned_host_placement_can_split_the_remainder_without_device_hints() {
+    check_one_sided_split_recovery(false);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_one_sided_split_recovery(requires_retained: bool) {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "partial-pins-split-remainder",
+        if requires_retained {
+            "split-remainder-with-retained"
+        } else {
+            "split-remainder-host-only"
+        },
         "plugin_ordered_regions.c",
     );
     let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
@@ -17386,7 +17543,7 @@ fn partially_pinned_device_host_placement_can_split_the_remainder() {
             .with_host_region_compiler(Arc::new(SubsetCompiler {
                 native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
                 op: "Relu",
-                requires_retained: true,
+                requires_retained,
                 compiled: host_compiles.clone(),
                 fail_compile: Arc::new(Default::default()),
                 work_requests: None,
@@ -17453,10 +17610,15 @@ fn partially_pinned_device_host_placement_can_split_the_remainder() {
     ));
     assert_eq!(stats()[3], 2, "cannot move pinned work to Host");
     assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    let (pinned, owner) = if requires_retained {
+        (first, EpId(1))
+    } else {
+        (bridge, EpId(0))
+    };
     let mut session = build(
-        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), EpId(1)),
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([pinned].into()), owner),
     )
-    .expect("split recovery can discover the Host complement without a Host pin");
+    .expect("split recovery can discover the complement from either side's pins");
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(
         plan.node_placement,
