@@ -21300,6 +21300,99 @@ fn synchronous_automatic_mixed_covers_require_host_boundaries_before_compile() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn pinned_synchronous_device_covers_report_required_resident_inputs() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-synchronous-resident-input",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "synchronous-relu");
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [input, a, b] = ["x", "a", "b"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![input]);
+    graph.set_outputs(vec![a, b]);
+    let first = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(input)], vec![a]));
+    let second = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(input)], vec![b]));
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(device.clone()).then(host.clone()),
+            )
+            .placement_control(control)
+            .build()
+    };
+    let one_pin =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0));
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(build(one_pin).is_err());
+        assert_eq!(stats()[3], 0);
+        return;
+    }
+
+    // Both Device offers would share the upload in the first trial. The
+    // unpinned second region can instead run on Host.
+    let mut session = build(one_pin).expect("a trial can decline in favor of a Host remainder");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(
+        plan.node_placement,
+        [(first, EpId(0)), (second, EpId(1))].into()
+    );
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    let outputs = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [0.]);
+    assert_eq!(outputs[1].to_vec_f32(), [0.]);
+    drop(session);
+    assert_eq!(stats()[3], 1);
+
+    // Keep an actual Host assignment so the explicit Device/Host path,
+    // not the whole-Device path, must reject the shared upload.
+    let host_out = graph.create_named_value("host_out", DataType::Float32, static_shape([1]));
+    let host_node = graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(input)],
+        vec![host_out],
+    ));
+    graph.add_output(host_out);
+    let control = PlacementControl::new()
+        .pin_region(
+            crate::RegionSelector::Nodes([first, second].into()),
+            EpId(0),
+        )
+        .pin_region(crate::RegionSelector::Nodes([host_node].into()), EpId(1));
+    let error = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(crate::ExecutionProviderOrder::new(device).then(host))
+        .placement_control(control)
+        .build()
+        .err()
+        .expect("the fixed cover cannot share a Device upload without a stream");
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("'x'") && placement_summary.contains("requires a resident Device value")
+                && placement_summary.contains("stream-aware registration")),
+        "{error}"
+    );
+    assert_eq!(
+        stats()[3],
+        1,
+        "reject the fixed cover before Device Compile"
+    );
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fixed_sequence_refills_from_the_current_host_region_before_replay() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(

@@ -1963,6 +1963,11 @@ impl SessionPlan {
                     .collect::<Vec<_>>();
                 if let Some(value) = synchronous_device_cut_resident_input(&plan, graph, &bindings)?
                 {
+                    if require_complete_cover {
+                        return Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: resident_device_stream_requirement(graph, value),
+                        });
+                    }
                     tracing::trace!(
                         value = value.0,
                         "declining pinned cover without a Device stream"
@@ -2406,11 +2411,7 @@ impl SessionPlan {
                     && let Some(value) =
                         synchronous_device_cut_resident_input(&plan, graph, &bindings)?
                 {
-                    let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
-                    let reason = format!(
-                        "Device input #{} ('{name}') requires a resident Device value. Select a stream-aware registration",
-                        value.0,
-                    );
+                    let reason = resident_device_stream_requirement(graph, value);
                     let Some(automatic) = automatic else {
                         return Err(SessionError::HeterogeneousExecutionUnsupported {
                             placement_summary: reason,
@@ -5351,6 +5352,14 @@ impl RegionInput {
             source,
         })
     }
+}
+
+fn resident_device_stream_requirement(graph: &Graph, value: ValueId) -> String {
+    let name = graph.value(value).name.as_deref().unwrap_or("<unnamed>");
+    format!(
+        "Device input #{} ('{name}') requires a resident Device value. Select a stream-aware registration",
+        value.0,
+    )
 }
 
 fn synchronous_device_cut_resident_input(
