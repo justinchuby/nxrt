@@ -220,9 +220,10 @@ then checks the expanded body against the same storage and state rules.
 Explicit placement can compare closed Host covers for unprepared custom-domain
 source when all eligible providers are compile-only. Owners and pins still
 apply to the original source nodes; a declined cover keeps existing diagnostics.
-An unpinned governed Device and its exact compile-only Host context can also
-compete for such a cover, using the Device's confirmed claims. Existing Device
-pin admission and propagation rules are unchanged.
+An unpinned or partially pinned governed Device and its exact compile-only
+Host context can also compete for such a cover, using the Device's confirmed
+claims. Partial pins propagate across non-fixed edges that cannot be cut;
+conflicting owners on such an edge still decline before compilation.
 The `governed_rocm_selects_unpinned_custom_source_cover` hardware test checks
 this path with ROCm `Abs` feeding Native CPU `pkg.torch.aten::linalg_inv`.
 Under explicit placement control with no pins, compile-only Host providers
