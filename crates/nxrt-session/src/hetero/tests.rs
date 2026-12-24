@@ -22441,6 +22441,14 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
         "both offers confirm, but there is no Host remainder"
     );
 
+    let mut remaining = 2;
+    let prefix = search(&graph, &unpinned, &mut remaining)
+        .unwrap()
+        .expect("an extra offer must not crowd out the original affordable Device cut");
+    assert_eq!(remaining, 0);
+    assert_eq!(prefix.node_placement[&declined], EpId(1));
+    assert_eq!(prefix.node_placement[&accepted], EpId(0));
+
     unsafe { set_decline(0) };
     let mut remaining = 3;
     let recovered = search(&full, &unpinned, &mut remaining)
@@ -22455,11 +22463,16 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
     assert_eq!((edge.from_ep, edge.to_ep), (EpId(0), EpId(1)));
 
     let mut remaining = 2;
-    assert!(search(&graph, &unpinned, &mut remaining).unwrap().is_none());
-    assert_eq!(
-        remaining, 1,
-        "the entire exact batch must fit before confirmation"
-    );
+    let pinned = search(
+        &graph,
+        &HashMap::from([(accepted, EpId(1))]),
+        &mut remaining,
+    )
+    .unwrap()
+    .expect("a required Device offer gets the probe before an earlier optional offer");
+    assert_eq!(remaining, 0);
+    assert_eq!(pinned.node_placement[&declined], EpId(0));
+    assert_eq!(pinned.node_placement[&accepted], EpId(1));
     let mut remaining = 3;
     assert!(
         search(

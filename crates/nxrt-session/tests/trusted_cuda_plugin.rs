@@ -4712,7 +4712,7 @@ fn governed_cuda_plugin_lowers_legacy_reduce_mean() -> Result<(), Box<dyn std::e
     source.add_input(x);
     source.add_output(y);
     let input = Tensor::from_f32(&[2, 3], &[-6., -2., 2., 1., 2., 6.])?;
-    check_legacy_cuda_region_against_cpu(source, input, 0.0).map(|_| ())
+    check_governed_cuda_region_against_cpu(source, input, 0.0).map(|_| ())
 }
 
 #[test]
@@ -4731,7 +4731,7 @@ fn governed_cuda_plugin_lowers_legacy_non_last_axis_softmax()
     source.add_input(x);
     source.add_output(y);
     let input = Tensor::from_f32(&[2, 2, 2], &[0., 1., 2., 3., 3., 0., -200., 1.])?;
-    let actual = check_legacy_cuda_region_against_cpu(source, input, 1.0e-6)?;
+    let actual = check_governed_cuda_region_against_cpu(source, input, 1.0e-6)?;
     // Softmax-11 normalizes all four trailing elements together, not just
     // the two elements along axis 1. Check independently of conversion.
     for (actual, expected) in
@@ -4747,7 +4747,36 @@ fn governed_cuda_plugin_lowers_legacy_non_last_axis_softmax()
     Ok(())
 }
 
-fn check_legacy_cuda_region_against_cpu(
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_plugin_offers_unsqueeze_with_owned_axes() -> Result<(), Box<dyn std::error::Error>>
+{
+    let mut source = Graph::new();
+    source.set_opset_import("", 29);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2, 3]));
+    let axes = source.create_named_value("axes", DataType::Int64, static_shape([1]));
+    let y = source.create_named_value("y", DataType::Float32, static_shape([2, 1, 3]));
+    source.set_initializer(
+        axes,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Int64,
+            vec![1],
+            1_i64.to_le_bytes().to_vec(),
+        ))),
+    );
+    source.add_input(x);
+    source.add_output(y);
+    source.insert_node(Node::new(
+        NodeId(0),
+        "Unsqueeze",
+        vec![Some(x), Some(axes)],
+        vec![y],
+    ));
+    let input = Tensor::from_f32(&[2, 3], &[-2., 0., 4., 1., 0., 5.])?;
+    check_governed_cuda_region_against_cpu(source, input, 0.0).map(|_| ())
+}
+
+fn check_governed_cuda_region_against_cpu(
     source: Graph,
     input: Tensor,
     tolerance: f32,
@@ -4771,10 +4800,7 @@ fn check_legacy_cuda_region_against_cpu(
         output_shape
     );
     assert_whole_cuda(&session);
-    assert!(
-        ledger.used(Tier::Device) > 0,
-        "private shape operands are governed"
-    );
+    assert!(ledger.used(Tier::Device) > 0, "shape operands are governed");
     let invocation = session.prepare_resident_invocation(&[PluginOutputDisposition::Host])?;
     let resident = invocation.upload_input(0, input.as_bytes(), None)?;
     let output = invocation.run(vec![PluginDeviceInput::Resident(&resident)], None)?;
@@ -4793,11 +4819,11 @@ fn check_legacy_cuda_region_against_cpu(
     drop(invocation);
     drop(session);
     wait_for_device_charge(&ledger, 0);
-    check_legacy_cuda_mixed_offer(source, &input, &expected, tolerance, ledger)?;
+    check_governed_cuda_mixed_offer(source, &input, &expected, tolerance, ledger)?;
     Ok(actual)
 }
 
-fn check_legacy_cuda_mixed_offer(
+fn check_governed_cuda_mixed_offer(
     mut source: Graph,
     input: &Tensor,
     expected: &Tensor,
@@ -4861,12 +4887,7 @@ fn check_legacy_cuda_mixed_offer(
         let offer = proposals
             .iter()
             .find(|claim| claim.node_ids.contains(node))
-            .unwrap_or_else(|| {
-                panic!(
-                    "provider discovery omitted legacy {}",
-                    source.node(*node).op_type
-                )
-            });
+            .unwrap_or_else(|| panic!("provider discovery omitted {}", source.node(*node).op_type));
         assert!(ports.exact_source_ports(&offer.clone().into()));
     }
     assert!(

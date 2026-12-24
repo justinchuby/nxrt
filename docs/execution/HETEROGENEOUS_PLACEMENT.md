@@ -311,7 +311,9 @@ if its ports or private shape relations are invalid, or if a live call cannot
 be retained on Device. Another Host cut can still be tried.
 A clean exact decline can likewise leave that raw offer to Host while
 confirming the rest, provided the batch fits the remaining probe budget and
-the resulting cover still honors every pin. A single whole-source offer is not
+the resulting cover still honors every pin. When there are more raw offers
+than confirmation slots, keep those required by pins or hardware constraints
+and fill the remaining slots in provider order. A single whole-source offer is not
 reprobed here. Several disjoint offers may cover the entire source and spend
 one confirmation probe per offer even if all confirm and leave no Host remainder.
 Automatic Device discovery retains the legacy singleton probe for unadvertised
@@ -332,7 +334,9 @@ spending exact confirmation probes.
 Governed first-party Device adapters also try private lowering for up to eight
 older standard ONNX singletons not already claimed, in source order. This
 check uses only the declarations of owned source initializers, not their
-payloads. Offers still need exact confirmation.
+payloads. A supported node that needs a bounded immutable shape operand
+can be offered separately from its neighbors. Exact confirmation reads and
+validates the operand before Compile.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
 After whole providers decline in an ordered cohort of compile-only providers

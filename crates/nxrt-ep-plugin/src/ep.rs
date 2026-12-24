@@ -736,6 +736,7 @@ fn ep_get_capability_inner(
         .into_iter()
         .flat_map(|claim| claim.node_ids.iter().copied())
         .collect();
+    let mut deferred_shape_nodes = Vec::new();
     let claims = if let Some(claim) = rewritten {
         Ok(vec![claim])
     } else {
@@ -880,6 +881,21 @@ fn ep_get_capability_inner(
                                             != crate::factory::DeviceInitializerOwnership::None
                                         && invalid_device_unsqueeze(ir_node, ir_graph, &strategy))))
                         {
+                            if exported.device_region_proposals_only
+                                && owns_initializers
+                                && !exported.host_accessible
+                                && !exported.staged_device_partitions
+                                && reader.owned_shape_operand(ir_node).is_some()
+                                && ep
+                                    .supports_node(
+                                        &view,
+                                        node,
+                                        ir_graph.effective_opset(ir_node).unwrap_or(0),
+                                    )
+                                    .is_supported()
+                            {
+                                deferred_shape_nodes.push(node);
+                            }
                             return false;
                         }
                     }
@@ -991,7 +1007,13 @@ fn ep_get_capability_inner(
         .collect();
 
     if exported.device_region_proposals_only
-        && let Err(reason) = append_legacy_device_proposals(exported, &view, &reader, &mut claims)
+        && let Err(reason) = append_singleton_device_proposals(
+            exported,
+            &view,
+            &reader,
+            &deferred_shape_nodes,
+            &mut claims,
+        )
     {
         return fail_status(&format!("GetCapability: Device source proposals: {reason}"));
     }
@@ -1229,10 +1251,11 @@ fn is_standard_bitshift(node: &nxrt_ir::Node) -> bool {
     node.op_type == "BitShift" && nxrt_ir::normalize_domain(node.domain()).is_empty()
 }
 
-fn append_legacy_device_proposals(
+fn append_singleton_device_proposals(
     exported: &ExportedEp,
     view: &nxrt_ir::GraphView<'_>,
     reader: &OutboundGraphReader,
+    deferred_shape_nodes: &[NodeIndex],
     claims: &mut Vec<nxrt_ep_api::abi::SubgraphClaim>,
 ) -> Result<(), String> {
     let graph = view.graph();
@@ -1253,13 +1276,14 @@ fn append_legacy_device_proposals(
                     .is_some_and(|opset| opset < nxrt_ir::TARGET_ONNX_OPSET)
         })
         .peekable();
-    if older.peek().is_none() {
+    if older.peek().is_none() && deferred_shape_nodes.is_empty() {
         return Ok(());
     }
-    let claimed: std::collections::HashSet<_> = claims
+    let mut claimed: std::collections::HashSet<_> = claims
         .iter()
         .flat_map(|claim| claim.node_ids.iter().copied())
         .collect();
+    let existing_claims = claims.len();
     let candidates = older
         .filter(|&index| {
             !claimed.contains(&view.node_id(index))
@@ -1270,9 +1294,7 @@ fn append_legacy_device_proposals(
                     exported.operator_exclusions,
                 )
         })
-        .map(|index| {
-            nxrt_ep_api::SourceRegionClaim::from_membership(view, &[index], |n| n == index)
-        })
+        .map(|index| singleton_source_proposal(view, index))
         .filter_map(|claim| {
             if claim.output_values.is_empty() {
                 return None;
@@ -1310,16 +1332,41 @@ fn append_legacy_device_proposals(
             );
         }
         if exported.lower_device_region(&region, &owned)?.is_some() {
-            claims.push(nxrt_ep_api::abi::SubgraphClaim {
-                ep_id: nxrt_ep_api::EpId(0),
-                node_ids: candidate.node_ids,
-                input_values: candidate.input_values,
-                output_values: candidate.output_values,
-                meta_def: None,
-            });
+            claims.push(candidate);
         }
     }
+    // Unchecked shape contents can decline at exact confirmation. Keep these
+    // hints separate from independently executable neighbors.
+    if !deferred_shape_nodes.is_empty() {
+        claimed.extend(
+            claims[existing_claims..]
+                .iter()
+                .flat_map(|claim| claim.node_ids.iter().copied()),
+        );
+        claims.extend(
+            deferred_shape_nodes
+                .iter()
+                .copied()
+                .filter(|&index| !claimed.contains(&view.node_id(index)))
+                .map(|index| singleton_source_proposal(view, index))
+                .filter(|claim| !claim.output_values.is_empty()),
+        );
+    }
     Ok(())
+}
+
+fn singleton_source_proposal(
+    view: &nxrt_ir::GraphView<'_>,
+    index: NodeIndex,
+) -> nxrt_ep_api::abi::SubgraphClaim {
+    let source = nxrt_ep_api::SourceRegionClaim::from_membership(view, &[index], |n| n == index);
+    nxrt_ep_api::abi::SubgraphClaim {
+        ep_id: nxrt_ep_api::EpId(0),
+        node_ids: source.node_ids,
+        input_values: source.input_values,
+        output_values: source.output_values,
+        meta_def: None,
+    }
 }
 
 pub(crate) fn query_plugin_capabilities(
@@ -4017,6 +4064,28 @@ mod tests {
             ignore = "isolates the process-global callback API in a test child"
         )]
         fn strict_owned_unsqueeze_axes_reach_capability_and_compile() {
+            unsafe extern "C" fn record_shape_claim(
+                support: *mut ort::OrtEpGraphSupportInfo,
+                _: *const *const ort::OrtNode,
+                count: usize,
+                options: *const ort::OrtNodeFusionOptions,
+            ) -> ort::OrtStatusPtr {
+                // SAFETY: the child supplies the precise Vec type and live API options.
+                unsafe {
+                    let owns = options
+                        .as_ref()
+                        .is_some_and(|o| o.drop_constant_initializers);
+                    (*support.cast::<Vec<(usize, bool)>>()).push((count, owns));
+                }
+                ptr::null_mut()
+            }
+            unsafe extern "C" fn proposals_api() -> *const ort::OrtEpApi {
+                static API: std::sync::OnceLock<ort::OrtEpApi> = std::sync::OnceLock::new();
+                API.get_or_init(|| ort::OrtEpApi {
+                    EpGraphSupportInfo_AddNodesToFuse: Some(record_shape_claim),
+                    ..Default::default()
+                })
+            }
             // Other unit tests intentionally reset the process-global API.
             if std::env::var_os("OWNED_AXES_TEST_CHILD").is_none() {
                 let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -4031,15 +4100,15 @@ mod tests {
                 );
                 return;
             }
-            for (axes, dtype, runtime, initializer, valid) in [
-                (vec![1_i64, 2], DataType::Int64, false, true, true),
-                (vec![-1], DataType::Int64, false, true, true),
-                (vec![1, -3], DataType::Int64, false, true, false),
-                (vec![-4], DataType::Int64, false, true, false),
-                (vec![0; 65], DataType::Int64, false, true, false),
-                (vec![-1], DataType::Int32, false, true, false),
-                (vec![-1], DataType::Int64, true, false, false),
-                (vec![-1], DataType::Int64, true, true, false),
+            for (axes, dtype, runtime, initializer, proposed, valid) in [
+                (vec![1_i64, 2], DataType::Int64, false, true, true, true),
+                (vec![-1], DataType::Int64, false, true, true, true),
+                (vec![1, -3], DataType::Int64, false, true, true, false),
+                (vec![-4], DataType::Int64, false, true, true, false),
+                (vec![0; 65], DataType::Int64, false, true, false, false),
+                (vec![-1], DataType::Int32, false, true, false, false),
+                (vec![-1], DataType::Int64, true, false, false, false),
+                (vec![-1], DataType::Int64, true, true, false, false),
             ] {
                 let mut graph = Graph::new();
                 graph.set_opset_import("", 29);
@@ -4089,14 +4158,63 @@ mod tests {
                     vec![y],
                 );
                 node.version = Some(29);
-                graph.insert_node(node);
+                let unsqueeze = graph.insert_node(node);
+                let mut mixed = graph.clone();
+                let copied = mixed.create_value(data_dtype, static_shape([1, 4]));
+                mixed.insert_node(Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(x)],
+                    vec![copied],
+                ));
+                mixed.set_node_inputs(unsqueeze, vec![Some(copied), Some(axes_id)]);
+                let mut ep = ExportedEp::new(Box::new(DeviceProbe(
+                    nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                    None,
+                )));
+                nxrt_ep_api::abi::with_ort_graph(&mixed, |host, raw| {
+                    let proposal_api = Box::leak(Box::new(ort::OrtApi {
+                        GetEpApi: Some(proposals_api),
+                        ValueInfo_GetInitializerValue: None,
+                        GetTensorData: None,
+                        ..*host
+                    }));
+                    ep.device_initializer_ownership =
+                        crate::factory::DeviceInitializerOwnership::Governed;
+                    ep.inventories_node_run_state = true;
+                    ep.device_region_proposals_only = true;
+                    let mut claims: Vec<(usize, bool)> = Vec::new();
+                    unsafe {
+                        crate::status::set_host_api(proposal_api);
+                        let status = ep_get_capability(
+                            ptr::from_mut(&mut ep).cast(),
+                            raw,
+                            ptr::from_mut(&mut claims).cast(),
+                        );
+                        nxrt_ep_api::abi::check_host_status(
+                            std::path::Path::new("owned axes"),
+                            "source proposals",
+                            status,
+                        )
+                        .unwrap();
+                    }
+                    let expected: &[(usize, bool)] = if proposed {
+                        &[(1, false), (1, true)]
+                    } else {
+                        &[(1, false)]
+                    };
+                    assert_eq!(
+                        claims, expected,
+                        "source proposals: {axes:?} {dtype:?} runtime={runtime}"
+                    );
+                })
+                .unwrap();
+
                 nxrt_ep_api::abi::with_ort_graph(&graph, |host, raw| {
                     let api = Box::leak(Box::new(ort::OrtApi { GetEpApi: Some(get_ep_api), ..*host }));
                     unsafe { crate::status::set_host_api(api) };
-                    let mut ep = ExportedEp::new(Box::new(DeviceProbe(
-                        nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
-                        None,
-                    )));
+                    ep.device_region_proposals_only = false;
+                    ep.inventories_node_run_state = false;
                     ep.device_initializer_ownership = crate::factory::DeviceInitializerOwnership::Provider;
                     let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
                     let mut claim = (0usize, false);
