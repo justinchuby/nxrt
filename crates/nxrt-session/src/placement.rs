@@ -1164,8 +1164,8 @@ impl PlacementPlanner {
                                 );
                                 continue;
                             };
-                            // Device offers do not yet report lowered work. Price
-                            // known components for the report, not for ranking.
+                            // Price known components for the report. This route
+                            // keeps priority rather than ranking partial estimates.
                             let cost = self.lowered_cover_cost(&source, &plan)?;
                             return Ok(Some(PricedRegionCover {
                                 plan,

@@ -27,6 +27,7 @@ use crate::provider::{DeviceBuffer, EpConfig, EpId, ExecutionProvider, Fence};
 mod code;
 mod device;
 #[doc(hidden)]
+pub mod device_region_work;
 pub mod device_submission;
 pub mod extensions;
 mod ffi_helpers;
@@ -949,6 +950,8 @@ pub enum PluginClaimRequirement {
 pub enum StrictDeviceRegionDiscovery {
     Complete {
         claim: SubgraphClaim,
+        /// Owned work supplied by the backend for precisely this claim.
+        lowered_work: Option<Arc<[crate::KernelStructure]>>,
         /// Stream capability advertised by the factory that made the offer.
         stream_aware: bool,
     },
@@ -1059,9 +1062,11 @@ impl StrictDeviceProbe {
         resource_domain: Option<&crate::resources::ResourceDomain>,
     ) -> Result<StrictDeviceRegionDiscovery> {
         let support = self.support(graph, resolver, model_path, resource_domain)?;
+        let lowered_work = support.complete_lowered_work();
         Ok(match strict_device_claim(graph, support) {
             Ok(claim) => StrictDeviceRegionDiscovery::Complete {
                 claim,
+                lowered_work,
                 stream_aware: self.runtime.supports_device_stream(),
             },
             Err(reason) => StrictDeviceRegionDiscovery::Declined(reason),

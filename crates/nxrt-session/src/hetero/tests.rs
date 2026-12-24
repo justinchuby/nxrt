@@ -17766,6 +17766,79 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn selected_device_cover_prices_only_reported_lowered_work() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "lowered-device-work",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "priced-negating");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut profile = DeviceProfile::new("fixture Device calibration");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    profile.launch_overhead = Some(Duration::from_micros(2));
+    let hardware = EpHardwareProfile::from_device_profile(profile)
+        .with_dispatch_overhead(Duration::from_micros(3));
+    let mut graph = build_chain(&["Neg", "Relu"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [neg, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    let planner = PlacementPlanner::new(vec![
+        EpCandidate::from_provider(EpId(0), cpu),
+        EpCandidate::new(EpId(1), device, hardware),
+    ])
+    .with_control(
+        PlacementControl::new()
+            .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1))
+            .pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(0)),
+    );
+    for (level, expected) in [
+        (
+            crate::OptimizationLevel::None,
+            Some(PlacementCost::estimate(Duration::from_micros(37), 28)),
+        ),
+        (crate::OptimizationLevel::All, None),
+    ] {
+        let report = planner.plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                preparation: crate::PreparationOptions {
+                    level,
+                    ..crate::PreparationOptions::DISABLED
+                },
+                weights: &weights,
+                compare_unpinned_covers: true,
+            }),
+        );
+        if crate::session_build::hetero_placement_env_enabled(true) {
+            let report = report.unwrap();
+            let [device, host] = report.partitions.as_slice() else {
+                panic!("expected the original pinned Device and Host claims");
+            };
+            assert_eq!(device.ep, EpId(1));
+            assert_eq!(device.estimated_compute_cost, expected);
+            assert_eq!(host.estimated_compute_cost, None);
+            assert_eq!(report.total_estimated_time, None);
+        } else {
+            assert!(report.is_err());
+        }
+        assert_eq!(stats()[3], 0, "work reporting must not call Compile");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn selected_device_cover_prices_physical_transfers_without_inventing_work() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "physical-device-cover-cost",

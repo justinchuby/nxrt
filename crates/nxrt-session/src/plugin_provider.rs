@@ -649,7 +649,7 @@ impl PluginExecutionProvider {
                 return Ok(None);
             }
             remaining_probes -= 1;
-            let claim = SourceRegionClaim::from(candidate.clone());
+            let mut claim = SourceRegionClaim::from(candidate.clone());
             if !partition.exact_source_ports(&claim) {
                 return Err(EpError::KernelFailed(format!(
                     "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
@@ -661,14 +661,18 @@ impl PluginExecutionProvider {
             match probe.confirm(&region, Some(initializers), model_path.as_deref(), domain)? {
                 StrictDeviceRegionDiscovery::Complete {
                     claim: accepted,
+                    lowered_work,
                     stream_aware,
-                } => Ok(Some(offer(
-                    &region,
-                    claim,
-                    accepted.input_values,
-                    false,
-                    stream_aware,
-                ))),
+                } => {
+                    claim.lowered_work = lowered_work;
+                    Ok(Some(offer(
+                        &region,
+                        claim,
+                        accepted.input_values,
+                        false,
+                        stream_aware,
+                    )))
+                }
                 StrictDeviceRegionDiscovery::Declined(reason) => {
                     tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining Device placement candidate");
                     Ok(None)
@@ -786,8 +790,9 @@ impl PluginExecutionProvider {
             )? {
                 StrictDeviceRegionDiscovery::Complete {
                     claim,
+                    lowered_work,
                     stream_aware,
-                } => Ok(Some((claim, stream_aware))),
+                } => Ok(Some((claim, lowered_work, stream_aware))),
                 StrictDeviceRegionDiscovery::Declined(reason) => {
                     if require_complete_cover {
                         let label = if let Some((index, nodes)) = proposed {
@@ -826,10 +831,12 @@ impl PluginExecutionProvider {
         if matches!(&selection, StrictDeviceRegions::Remaining { retained, .. } if retained.is_empty())
         {
             let region = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
-            let Some((mut claim, stream_aware)) = discover(&region, None)? else {
+            let Some((claim, lowered_work, stream_aware)) = discover(&region, None)? else {
                 return Ok(Vec::new());
             };
             let runtime_inputs = claim.input_values.clone();
+            let mut claim = SourceRegionClaim::from(claim);
+            claim.lowered_work = lowered_work;
             let members: Vec<_> = view.nodes().collect();
             let source = SourceRegionClaim::from_membership(&view, &members, |_| true);
             claim.input_values.extend(
@@ -840,7 +847,7 @@ impl PluginExecutionProvider {
             );
             return Ok(vec![offer(
                 &region,
-                claim.into(),
+                claim,
                 runtime_inputs,
                 true,
                 stream_aware,
@@ -854,12 +861,13 @@ impl PluginExecutionProvider {
             StrictDeviceRegions::Exact { claims, .. } => claims,
         };
         let mut offers = Vec::new();
-        for (index, claim) in claims.into_iter().enumerate() {
+        for (index, mut claim) in claims.into_iter().enumerate() {
             let region = isolate_strict_device_region(graph, &claim)?;
             let region = verified_plugin_projection(Cow::Owned(region), matcher.as_ref());
-            if let Some((discovery, stream_aware)) =
+            if let Some((discovery, lowered_work, stream_aware)) =
                 discover(&region, exact.then_some((index, claim.node_ids.as_slice())))?
             {
+                claim.lowered_work = lowered_work;
                 offers.push(offer(
                     &region,
                     claim,
