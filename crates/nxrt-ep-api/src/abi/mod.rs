@@ -2078,11 +2078,20 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         ))
     }
 
+    /// Validate retained node membership and scheduling before extending a cover.
+    /// This does not check boundary ports, shapes, or coverage.
+    pub fn validate_retained_source_regions<'regions>(
+        &self,
+        retained: impl IntoIterator<Item = &'regions [NodeId]>,
+    ) -> Result<()> {
+        self.retained_source_regions(retained).map(|_| ())
+    }
+
     fn retained_source_regions<'regions>(
         &self,
         retained: impl IntoIterator<Item = &'regions [NodeId]>,
     ) -> Result<(Option<Vec<bool>>, Option<CondensedDag>)> {
-        let invalid = |reason: &str| {
+        let invalid = |reason: std::fmt::Arguments<'_>| {
             EpError::KernelFailed(format!(
                 "retained source regions {reason}; select disjoint schedulable regions on the current graph",
             ))
@@ -2090,19 +2099,27 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         let total = self.view.nodes().len();
         let mut covered = None;
         let mut retained_groups = None;
-        for region in retained {
+        for (region_index, region) in retained.into_iter().enumerate() {
             let covered = covered.get_or_insert_with(|| vec![false; total]);
             let (first, rest) = region
                 .split_first()
-                .ok_or_else(|| invalid("include an empty claim"))?;
-            let mut include = |id| {
+                .ok_or_else(|| invalid(format_args!("include empty claim #{region_index}")))?;
+            let mut include = |id: NodeId| {
                 let index = self
                     .view
                     .node_index(id)
-                    .ok_or_else(|| invalid("name an absent source node"))?
+                    .ok_or_else(|| {
+                        invalid(format_args!(
+                            "name absent source node #{} in claim #{region_index}",
+                            id.0,
+                        ))
+                    })?
                     .as_usize();
                 if std::mem::replace(&mut covered[index], true) {
-                    return Err(invalid("overlap"));
+                    return Err(invalid(format_args!(
+                        "overlap at source node #{} in claim #{region_index}",
+                        id.0,
+                    )));
                 }
                 Ok(index)
             };
@@ -2115,7 +2132,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         let dag = retained_groups
             .map(|partitions| {
                 CondensedDag::from_partitions(self.view, partitions)
-                    .ok_or_else(|| invalid("form a cyclic partition graph"))
+                    .ok_or_else(|| invalid(format_args!("form a cyclic partition graph")))
             })
             .transpose()?;
         Ok((covered, dag))

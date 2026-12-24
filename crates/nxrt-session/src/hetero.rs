@@ -1130,6 +1130,15 @@ pub fn plan_with_selected_host_regions(
         regions
     } else {
         let cache = source_view_cache(&source)?;
+        let view = nxrt_ir::GraphView::new(&source, &cache);
+        OrtGraphView::new(&view)
+            .validate_retained_source_regions(regions.iter().map(|region| region.nodes.as_slice()))
+            .map_err(|error| match error {
+                EpError::KernelFailed(placement_summary) => {
+                    SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                }
+                other => SessionError::from(other),
+            })?;
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         select_priority_regions(
             &source,
@@ -4087,13 +4096,10 @@ fn select_priority_regions<'a>(
             continue;
         }
         recovery_batches = None;
-        // A sole remaining provider with seeded regions still goes through
-        // the adapter, which validates the retained region DAG.
         if requires_closed_source_regions(slot.provider.as_ref())
             && *plain_source.get_or_init(|| is_plain_region_source(graph))
-            && (providers.len() > 1 || regions.is_empty())
         {
-            if providers.len() == 1 {
+            if providers.len() == 1 && regions.is_empty() {
                 // A sole provider can use executor-owned structural nodes
                 // without granting it any authority over the other nodes.
                 covered.extend(

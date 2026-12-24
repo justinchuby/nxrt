@@ -190,9 +190,11 @@ whole fallback. Its Device regions use ordinary compute and flush, not batching.
 For plain sources, legacy discovery skips compile-only leaf queries, including
 when reporting the first uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
-provider standalone coverage of adjacent tensor operators. The legacy adapter
-still validates retained regions when only one fallback provider remains.
-Compiled-cover pricing is unchanged.
+provider standalone coverage of adjacent tensor operators. Preselected Host
+regions must be disjoint and schedulable before any fallback provider is
+queried. That validation does not require the legacy leaf adapter, including
+when the only remaining provider is compile-only. Compiled-cover pricing is
+unchanged.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.
