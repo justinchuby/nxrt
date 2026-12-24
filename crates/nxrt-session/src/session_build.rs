@@ -757,16 +757,37 @@ fn build_ordered_with_policy(
                 // The implicit CPU cannot run the graph alone.
                 return try_device_cover()?.ok_or(primary_decline);
             }
-            if compiled_host_eligible
-                && requested.iter().all(|slot| {
+            if compiled_host_eligible {
+                let fallback_is_compile_only = selected
+                    .fallback_ep
+                    .as_deref()
+                    .is_some_and(crate::hetero::requires_closed_source_regions);
+                if fallback_is_compile_only {
+                    // This cohort has no standalone assignment. Preserve the
+                    // eligibility of the optional Device retry, not the probe.
+                    match crate::hetero::validate_execution_subset(&graph) {
+                        Ok(()) => {
+                            nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
+                                .graph(&graph, 0)?;
+                            if let Some(exec) = try_device_cover()? {
+                                return Ok(exec);
+                            }
+                        }
+                        Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+                            tracing::trace!(%error, "keeping the configured whole fallback without an eligible ordered Device retry");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    return build_terminal_fallback(graph, weights, selected, primary_decline);
+                }
+                if requested.iter().all(|slot| {
                     let provider = slot.provider.as_ref();
                     provider.host_region_compiler().is_some()
                         && crate::plugin_provider::resident_device_plugin(provider).is_none()
-                })
-            {
-                // Only the terminal fallback could offer standalone kernels.
-                // Host cover discovery already checked source limits and cuts.
-                return build_terminal_fallback(graph, weights, selected, primary_decline);
+                }) {
+                    // No requested standalone region can join the fallback.
+                    return build_terminal_fallback(graph, weights, selected, primary_decline);
+                }
             }
         }
         let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);

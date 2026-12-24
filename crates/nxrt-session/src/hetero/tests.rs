@@ -21171,19 +21171,35 @@ fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
             fail_compile: Arc::new(Default::default()),
             work_requests: None,
         }));
+    let order = crate::ExecutionProviderOrder::new(Arc::new(wrapper)).then(Arc::new(other));
+    let build = |source| {
+        crate::session_build::build_ordered_with_mode(
+            source,
+            weights.clone(),
+            order.clone(),
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            &limits,
+        )
+    };
     let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
-    let mut session = crate::session_build::build_ordered_with_mode(
-        graph,
-        weights,
-        crate::ExecutionProviderOrder::new(Arc::new(wrapper)).then(Arc::new(other)),
-        false,
-        true,
-        Some(fallback.clone()),
-        None,
-        &limits,
-    )
-    .unwrap();
-    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get() - before, 1);
+    let (private, _) = private_symbolic_host_graph_with_negation();
+    let mut session = build(private).unwrap();
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    assert!(session.single().is_some());
+    for (value, count) in [(0., 0), (3., 1)] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+            [1, count]
+        );
+    }
+    assert_eq!(stats()[3], 0);
+    drop(session);
+
+    let mut session = build(graph).unwrap();
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
     let plan = &session.routing().unwrap().program.plan;
     assert_eq!(
@@ -21198,6 +21214,65 @@ fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
     assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_compile_only_retry_checks_source_budget_after_whole_only_probes() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-whole-only-source-budget",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "negating");
+    let mut context = AcceleratorEp::new(vec![]);
+    context.device = DeviceId::new(DeviceType::Custom(42), 7);
+    context.reported_device_type = Some(DeviceType::Cpu);
+    let context = Arc::new(context);
+    let wrapper = || {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.resident_plugin = Some(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), context.clone()).unwrap(),
+        );
+        Arc::new(provider)
+    };
+    let order = crate::ExecutionProviderOrder::new(wrapper()).then(wrapper());
+    let fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let build = |limits| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.clone(),
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            limits,
+        )
+    };
+
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
+        ..limits
+    };
+    assert!(matches!(
+        build(&limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            requested: 2,
+            maximum: 1,
+        }))
+    ));
+    let session = build(&limits).unwrap();
+    assert!(session.single().is_some());
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    assert_eq!(stats()[3], 0);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
