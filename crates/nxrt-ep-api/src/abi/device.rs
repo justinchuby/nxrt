@@ -930,6 +930,36 @@ impl Partition {
     }
 }
 
+pub(super) fn validate_retained_functions(
+    graph: &Graph,
+    members: impl IntoIterator<Item = nxrt_ir::NodeId>,
+) -> Result<()> {
+    let catalog = &graph.model_functions;
+    for id in members {
+        let node = graph.try_node(id).ok_or_else(|| kernel_error(format!(
+            "Device region member #{} is absent from the source graph; validate the source claim first", id.0
+        )))?;
+        if catalog.is_empty() {
+            continue;
+        }
+        let key = nxrt_ir::ModelFunctionKey::from_node(node);
+        if catalog.contains_key(&key)
+            && !nxrt_ir::gguf_functions::verify_model_function_in_catalog(catalog, &key)
+                .is_some_and(|(_, tag)| {
+                    node.verified_function_specialization() == Some(tag)
+                        && nxrt_ir::gguf_functions::parse_verified(node).is_some()
+                })
+        {
+            return Err(kernel_error(format!(
+                "Device local function {}::{} is not a verified canonical packed operation; inline the function or use a plugin that verifies the canonical declaration and executable body",
+                node.domain(),
+                node.op_type,
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl PartitionTemplate {
     pub(super) fn new(graph: &Graph) -> Result<Self> {
         let inputs: HashSet<_> = graph.inputs().iter().copied().collect();
@@ -947,24 +977,8 @@ impl PartitionTemplate {
                 "a nonempty graph with distinct explicit inputs and separate outputs is required; use the Host profile for sparse initializers, control flow, or aliases",
             ));
         }
-        for node in graph.nodes().values() {
-            let key = nxrt_ir::ModelFunctionKey::from_node(node);
-            if graph.model_functions.contains_key(&key)
-                && !nxrt_ir::gguf_functions::verify_model_function_in_catalog(
-                    &graph.model_functions,
-                    &key,
-                )
-                .is_some_and(|(_, tag)| {
-                    node.verified_function_specialization() == Some(tag)
-                        && nxrt_ir::gguf_functions::parse_verified(node).is_some()
-                })
-            {
-                return Err(kernel_error(format!(
-                    "Device local function {}::{} is not a verified canonical packed operation; inline the function or use a plugin that verifies the canonical declaration and executable body",
-                    node.domain(),
-                    node.op_type,
-                )));
-            }
+        if !graph.model_functions.is_empty() {
+            validate_retained_functions(graph, graph.nodes().keys())?;
         }
         let constants: HashSet<_> = graph.initializers().keys().copied().collect();
         for (&id, weight) in graph.initializers() {
