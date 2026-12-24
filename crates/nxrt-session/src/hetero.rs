@@ -3852,22 +3852,32 @@ pub fn classify_placement(
     )))
 }
 
+#[derive(Debug)]
+pub(crate) enum OrderedMixedPlacement {
+    Admitted(PlacementDecision),
+    GraphClaimConflict { placement_summary: String },
+}
+
 /// Extracted partitions use per-op kernels, not graph-backed claim artifacts.
+/// A selected graph claim makes the extracted plan unusable, but does not
+/// reject an independent cover of closed compiled offers on the same source.
 pub(crate) fn classify_ordered_mixed_placement(
     graph: &Graph,
     providers: &[ProviderPlacement],
     limits: &OnnxLoadLimits,
-) -> Result<PlacementDecision> {
+) -> Result<OrderedMixedPlacement> {
     validate_execution_subset(graph)?;
     let decision = classify_placement(graph, providers, limits)?;
-    if let PlacementDecision::Heterogeneous(plan) = &decision {
-        validate_extracted_graph_claims(
+    if let PlacementDecision::Heterogeneous(plan) = &decision
+        && let Some(placement_summary) = extracted_graph_claim_conflict(
             plan.legalized_graph.as_deref().unwrap_or(graph),
             &plan.partitions,
             |ep| host_provider(providers, ep),
-        )?;
+        )?
+    {
+        return Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary });
     }
-    Ok(decision)
+    Ok(OrderedMixedPlacement::Admitted(decision))
 }
 
 fn validate_extracted_graph_claims<'a>(
@@ -3875,6 +3885,17 @@ fn validate_extracted_graph_claims<'a>(
     regions: &[Partition],
     provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
 ) -> Result<()> {
+    if let Some(placement_summary) = extracted_graph_claim_conflict(graph, regions, provider)? {
+        return Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary });
+    }
+    Ok(())
+}
+
+fn extracted_graph_claim_conflict<'a>(
+    graph: &Graph,
+    regions: &[Partition],
+    provider: impl Fn(EpId) -> Option<&'a Arc<dyn ExecutionProvider>>,
+) -> Result<Option<String>> {
     let mut claims = HashMap::new();
     for region in regions {
         if region.execution != PartitionExecution::Extracted {
@@ -3897,17 +3918,15 @@ fn validate_extracted_graph_claims<'a>(
             .iter()
             .find(|&&node| provider_claims.contains(node))
         {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: format!(
-                    "provider '{}' has a graph-backed claim for selected source node #{} ({}); assign the node elsewhere, use a closed compiled offer, or keep the graph on one provider",
-                    provider.name(),
-                    node.0,
-                    graph.node(node).op_type,
-                ),
-            });
+            return Ok(Some(format!(
+                "provider '{}' has a graph-backed claim for selected source node #{} ({}); assign the node elsewhere, use a closed compiled offer, or keep the graph on one provider",
+                provider.name(),
+                node.0,
+                graph.node(node).op_type,
+            )));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Human-readable, per-op placement summary for diagnostics and fail-closed

@@ -399,7 +399,7 @@ fn build_ordered_with_policy(
     explicit_plan: Option<crate::hetero::HeterogeneousPlan>,
     try_host_root: bool,
 ) -> Result<SessionPlan> {
-    use crate::hetero::PlacementDecision;
+    use crate::hetero::{OrderedMixedPlacement, PlacementDecision};
 
     // Export constrains every extracted partition, including automatic
     // heterogeneous placement. Any explicit strict upgrade already ran.
@@ -685,12 +685,12 @@ fn build_ordered_with_policy(
         let only_implicit_cpu = no_terminal_whole_fallback
             && matches!(
                 &discovery,
-                Ok(PlacementDecision::SingleProvider(ep))
+                Ok(OrderedMixedPlacement::Admitted(PlacementDecision::SingleProvider(ep)))
                     if slots.last().is_some_and(|completion| completion.ep == *ep)
             );
         let unsupported_legacy_transfers = matches!(
             &discovery,
-            Ok(PlacementDecision::Heterogeneous(plan))
+            Ok(OrderedMixedPlacement::Admitted(PlacementDecision::Heterogeneous(plan)))
                 if plan.transfers.iter().any(|transfer| {
                     !(transfer.from.is_host_accessible() && transfer.to.is_host_accessible())
                         && transfer.from.device_type != DeviceType::Cpu
@@ -716,10 +716,15 @@ fn build_ordered_with_policy(
                 return Ok(exec);
             }
         }
-        // A legacy assignment is not an executable cover if it nominates
-        // the implicit CPU alone or requires an unavailable transfer.
+        let legacy_split_unusable = unsupported_legacy_transfers
+            || matches!(
+                &discovery,
+                Ok(OrderedMixedPlacement::GraphClaimConflict { .. })
+            );
+        // A legacy assignment does not block a closed cover when its
+        // placement or transfer contract cannot be executed.
         if (only_implicit_cpu
-            || (unsupported_legacy_transfers && no_terminal_whole_fallback)
+            || (legacy_split_unusable && no_terminal_whole_fallback)
             || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
             && let Some(exec) = mixed::try_build_ordered_device_host_cover(
                 &graph,
@@ -732,7 +737,9 @@ fn build_ordered_with_policy(
             return Ok(exec);
         }
         let mixed = match discovery {
-            Ok(PlacementDecision::Heterogeneous(plan)) if !unsupported_legacy_transfers => {
+            Ok(OrderedMixedPlacement::Admitted(PlacementDecision::Heterogeneous(plan)))
+                if !unsupported_legacy_transfers =>
+            {
                 mixed::build(
                     *plan,
                     &graph,
@@ -746,6 +753,9 @@ fn build_ordered_with_policy(
                     selected.shared_weights.clone(),
                 )
                 .map(Some)
+            }
+            Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary }) => {
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
             }
             Err(error @ SessionError::UnsupportedOp { .. }) => {
                 if selected.fallback_ep.is_some() {

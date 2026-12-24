@@ -16455,7 +16455,7 @@ fn selected_device_cover_prices_physical_transfers_without_inventing_work() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
+fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
     let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
     for id in graph.values().keys().collect::<Vec<_>>() {
         graph.value_mut(id).set_shape(static_shape([1]));
@@ -16468,14 +16468,18 @@ fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
         output_values: bridge.output_values().collect(),
         lowered_work: None,
     };
-    for (device_peer, fallback, governed_cuts) in [
-        (true, false, true),
-        (false, false, true),
-        (true, true, true),
-        (true, false, false),
+    for (device_peer, graph_claim, fallback, governed_cuts) in [
+        (true, false, false, true),
+        (false, true, false, true),
+        (false, false, false, true),
+        (true, false, true, true),
+        (false, true, true, true),
+        (true, false, false, false),
+        (false, true, false, false),
     ] {
-        let label =
-            format!("ordered-unavailable-transfer-{device_peer}-{fallback}-{governed_cuts}");
+        let label = format!(
+            "ordered-ineligible-split-{device_peer}-{graph_claim}-{fallback}-{governed_cuts}"
+        );
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
             &label,
             "plugin_ordered_regions.c",
@@ -16501,6 +16505,9 @@ fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
             device
         });
         let mut head = AcceleratorEp::new(vec!["Neg"]);
+        if graph_claim {
+            head.graph_claims.push("Neg");
+        }
         head.device = DeviceId::new(
             if device_peer {
                 DeviceType::Custom(24)
@@ -16530,7 +16537,7 @@ fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
             .chain(std::iter::once(completion.clone()))
             .collect();
         let PlacementDecision::Heterogeneous(legacy) =
-            classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap()
+            classify_placement(&graph, &slots, &limits).unwrap()
         else {
             panic!("the legacy providers must cover the source");
         };
@@ -16542,6 +16549,14 @@ fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
                 .all(|edge| !edge.from.is_host_accessible() && !edge.to.is_host_accessible()),
             device_peer
         );
+        if graph_claim {
+            let discovery = classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap();
+            assert!(
+                matches!(discovery, OrderedMixedPlacement::GraphClaimConflict { placement_summary }
+                    if placement_summary.contains("graph-backed claim")),
+                "{label}: a standalone kernel cannot execute the selected graph claim"
+            );
+        }
         let built = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights(),
@@ -16577,7 +16592,7 @@ fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
             let [first, middle, last] = plan.partitions.as_slice() else {
                 panic!("{label}: expected three regions");
             };
-            let owners = if device_peer {
+            let owners = if device_peer || graph_claim {
                 [EpId(2), EpId(3), EpId(2)]
             } else {
                 [EpId(0), EpId(1), EpId(0)]
@@ -16585,7 +16600,7 @@ fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
             assert_eq!([first.ep, middle.ep, last.ep], owners);
             assert_eq!(plan.transfers.len(), 2);
         }
-        let expect_device_cover = device_peer && !fallback;
+        let expect_device_cover = (device_peer || graph_claim) && !fallback;
         assert_eq!(stats()[3], if expect_device_cover { 2 } else { 0 });
         assert_eq!(
             host.compiled_host_claims.lock().unwrap().len(),
@@ -16702,7 +16717,9 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
             ];
             assert!(matches!(
                 classify_ordered_mixed_placement(&graph, &slots, &OnnxLoadLimits::default()),
-                Ok(PlacementDecision::SingleProvider(EpId(2)))
+                Ok(OrderedMixedPlacement::Admitted(
+                    PlacementDecision::SingleProvider(EpId(2))
+                ))
             ));
         }
         let built = crate::session_build::build_ordered_with_mode(
