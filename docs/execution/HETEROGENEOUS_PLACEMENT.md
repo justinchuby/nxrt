@@ -185,8 +185,10 @@ not-yet-valid source pins do not fix the whole-graph owner by themselves.
 The planner records a fixed owner without asking for standalone kernels
 or estimating work from source nodes. An incomplete assigned cover
 declines before compilation, without falling back to another provider.
-A bound standard factory still has to claim the whole graph and is not
-probed or replaced to recover a partial claim.
+A standard factory with a caller-supplied hardware candidate already has
+a bound ordinal and does not authorize a probed replacement. Under an
+explicit whole-graph assignment, a standard factory must claim the whole
+graph on its original registration.
 An eligible exclusive Host assignment without a finite budget can keep a
 complete set of declared regions instead of probing standalone ops. Pins must
 name the assigned provider. The planner validates their source references

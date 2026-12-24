@@ -57,6 +57,11 @@ impl PluginHardwareDevice {
         }
     }
 
+    /// Ordinal of the caller-supplied hardware candidate.
+    pub const fn ordinal(&self) -> u32 {
+        self.id
+    }
+
     fn hardware(self) -> Hardware {
         Hardware {
             kind: self.kind,
