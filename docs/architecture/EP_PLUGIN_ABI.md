@@ -241,11 +241,14 @@ recipe. Each record describes one actual launch, logical tensor traffic, and
 modeled arithmetic, not measured bandwidth or hardware FLOPs. Other ROCm
 recipes remain unpriced.
 CUDA reports dense, fixed-shape `Relu` and `Sqrt` when the entire admitted
-private lowering consists of those unary kernels and has no initializers.
+private lowering consists of those attribute-free standard unary calls
+without overloads or initializers.
 Each dispatch reports a read and write at its FP32, FP16, or BF16 storage
 width, FP32 arithmetic, and one launch. Half storage requires both CUDA
 half headers. The same validated recipe applies to eligible current-opset
-source; partial proposals and other CUDA recipes remain unpriced.
+source; partial proposals and other CUDA recipes remain unpriced. For example,
+ordinary governed `Abs` dispatch includes a stream drain, which the launch-only
+report cannot express.
 
 Compiling a selected offer validates that same complete region
 again and never substitutes another offer or provider. The resulting kernel
