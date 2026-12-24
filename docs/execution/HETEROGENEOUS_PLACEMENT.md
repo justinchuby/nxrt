@@ -228,7 +228,8 @@ whole-provider probes decline, when all requested providers are compile-only
 Host compilers and mixed placement is enabled.
 With mixed placement disabled, the ordered retry can still select multiple
 closed offers from one compile-only Host provider. The same cumulative
-expansion limit applies, and offers from different providers never combine.
+expansion proof is reused across provider trials on that source, but offers
+from different providers never combine.
 A sole compile-only Host provider with no configured fallback can also retry
 its original flat source with live calls after a clean whole-provider decline.
 A successful ordinary program still wins; a failed accepted compile does not retry.
