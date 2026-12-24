@@ -762,6 +762,17 @@ fn build_ordered_with_policy(
             && let Some((requested, plain_source)) =
                 ordered_closed_region_candidates(&graph, &slots)
         {
+            let has_resident_device = || {
+                requested.iter().any(|slot| {
+                    crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_some()
+                })
+            };
+            let known_rank_tensors = || {
+                graph
+                    .values()
+                    .values()
+                    .all(|value| value.tensor_shape().is_some())
+            };
             if no_terminal_whole_fallback && plain_source {
                 if !graph.model_functions.is_empty() {
                     // This shortcut no longer enters legalization for dormant catalogs.
@@ -771,20 +782,9 @@ fn build_ordered_with_policy(
                 // The implicit CPU cannot run the graph alone.
                 return try_device_cover()?.ok_or(primary_decline);
             }
-            if no_terminal_whole_fallback
-                && compiled_host_eligible
-                && requested.iter().any(|slot| {
-                    crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_some()
-                })
-            {
+            if no_terminal_whole_fallback && compiled_host_eligible && has_resident_device() {
                 match crate::hetero::ordered_legacy_shape_refusal(&graph) {
-                    Ok(shape_refusal)
-                        if shape_refusal.is_none()
-                            || graph
-                                .values()
-                                .values()
-                                .all(|value| value.tensor_shape().is_some()) =>
-                    {
+                    Ok(shape_refusal) if shape_refusal.is_none() || known_rank_tensors() => {
                         // Only legacy-eligible geometry used to reach
                         // legalization. Device admission still checks the
                         // source budget before discovery for all geometry.
@@ -813,13 +813,47 @@ fn build_ordered_with_policy(
                 if fallback_is_compile_only {
                     // This cohort has no standalone assignment. Preserve the
                     // eligibility of the optional Device retry, not the probe.
-                    match crate::hetero::validate_execution_subset(&graph) {
-                        Ok(()) => {
+                    match crate::hetero::ordered_legacy_shape_refusal(&graph) {
+                        Ok(None) => {
                             nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                                 .graph(&graph, 0)?;
                             if let Some(exec) = try_device_cover()? {
                                 return Ok(exec);
                             }
+                        }
+                        Ok(Some(_))
+                            if has_resident_device()
+                                && known_rank_tensors()
+                                && crate::placement::compile_only_host_compiler(cpu.as_ref()) =>
+                        {
+                            // A working whole fallback still wins for symbolic
+                            // sources. Only its preparation can authorize retry.
+                            let decline = match mixed::probe_ordinary_host_candidate(
+                                &graph,
+                                &weights,
+                                &cpu,
+                                whole(Selection::Automatic),
+                                &selected,
+                                None,
+                            ) {
+                                Ok(executor) => return Ok(SessionPlan::direct(executor)),
+                                Err(SelectedBuildFailure::ProviderPreparation(error)) => {
+                                    SessionError::from(error)
+                                }
+                                Err(failure) => return Err(failure.into_error().into()),
+                            };
+                            if !matches!(
+                                decline,
+                                SessionError::Optimize(
+                                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                                )
+                            ) {
+                                return Err(decline);
+                            }
+                            return try_device_cover()?.ok_or(decline);
+                        }
+                        Ok(Some(placement_summary)) => {
+                            tracing::trace!(%placement_summary, "keeping the configured whole fallback without an eligible ordered Device retry");
                         }
                         Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
                             tracing::trace!(%error, "keeping the configured whole fallback without an eligible ordered Device retry");
