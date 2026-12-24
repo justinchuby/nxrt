@@ -64,7 +64,7 @@ pub(super) fn try_build_ordered_host_cover(
 ) -> Result<Option<SessionPlan>> {
     let limits = &selected.load_limits;
     let model_path = selected.model_path.as_deref();
-    let Some((_, requested)) = slots.split_last() else {
+    let Some((completion, requested)) = slots.split_last() else {
         return Ok(None);
     };
     if requested
@@ -78,7 +78,26 @@ pub(super) fn try_build_ordered_host_cover(
     {
         return Ok(None);
     }
-    let mut providers = slots.to_vec();
+    // A whole-only strict Device already declined and cannot offer Host
+    // regions or source kernels. A Device that can still offer cuts keeps
+    // its place in discovery so Host recovery cannot displace those cuts.
+    let mut providers = Vec::with_capacity(slots.len());
+    for slot in requested {
+        if let Some(plugin) = slot
+            .provider
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
+            && !plugin.spec().contract().allows_cpu_fallback()
+            && matches!(plugin.device_placement()?, Some(DevicePlacement::Whole))
+        {
+            continue;
+        }
+        providers.push(slot.clone());
+    }
+    if providers.is_empty() {
+        return Ok(None);
+    }
+    providers.push(completion.clone());
     let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
     let plan = match crate::hetero::plan_ordered_host_cover(
         graph,
