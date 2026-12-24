@@ -19172,7 +19172,7 @@ fn unpinned_live_function_cover_keeps_whole_host_and_device_recovery_priority() 
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn ordered_closed_device_cover_keeps_a_live_function_and_host_tail() {
+fn ordered_closed_device_cover_keeps_native_and_portable_live_calls() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "ordered-live-function-cover",
         "plugin_ordered_regions.c",
@@ -19182,7 +19182,33 @@ fn ordered_closed_device_cover_keeps_a_live_function_and_host_tail() {
         let (mut graph, projection) = retained_device_projection_source(tamper);
         let projected = graph.outputs()[0];
         let y = graph.create_named_value("negative", DataType::Float32, static_shape([1, 1]));
-        let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(projected)], vec![y]));
+        let function = nxrt_loader::build_model_function(
+            &onnx::FunctionProto {
+                domain: "test.local".into(),
+                name: "LocalNeg".into(),
+                input: vec!["x".into()],
+                output: vec!["y".into()],
+                opset_import: vec![onnx::OperatorSetIdProto {
+                    domain: String::new(),
+                    version: 29,
+                }],
+                node: vec![onnx::NodeProto {
+                    op_type: "Neg".into(),
+                    input: vec!["x".into()],
+                    output: vec!["y".into()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            Some(12),
+            Arc::from([]),
+        )
+        .unwrap();
+        graph.set_opset_import("test.local", 1);
+        graph.model_functions.insert(function.key(), function);
+        let mut neg = Node::new(NodeId(0), "LocalNeg", vec![Some(projected)], vec![y]);
+        neg.set_domain("test.local");
+        let neg = graph.insert_node(neg);
         graph.set_outputs(vec![y]);
         (graph, projection, projected, neg)
     };
@@ -19195,7 +19221,7 @@ fn ordered_closed_device_cover_keeps_a_live_function_and_host_tail() {
             .unwrap()
             .with_host_region_compiler(Arc::new(SubsetCompiler {
                 native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-                op: "Neg",
+                op: "LocalNeg",
                 requires_retained: true,
                 compiled: compiles.clone(),
                 fail_compile: Arc::new(Default::default()),
@@ -19224,7 +19250,7 @@ fn ordered_closed_device_cover_keeps_a_live_function_and_host_tail() {
     let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
     let mut session = build(graph.clone(), &limits)
-        .expect("audited ordered recovery should keep the live Device source call");
+        .expect("ordered recovery should keep the portable call on Host, not decline the Device");
     let plan = &session.routing().unwrap().program.plan;
     let [device, host] = plan.partitions.as_slice() else {
         panic!("the Device call must feed one closed Host region");
@@ -19243,7 +19269,7 @@ fn ordered_closed_device_cover_keeps_a_live_function_and_host_tail() {
         (projected, device.ep, host.ep)
     );
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
-    assert!(PORTABLE_HOST_SOURCE_AUDITS.get() > audits);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
     assert_eq!(stats()[3], 1);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
     let x = Tensor::from_f32(&[1, 32], &[-2.; 32]).unwrap();
@@ -19252,9 +19278,12 @@ fn ordered_closed_device_cover_keeps_a_live_function_and_host_tail() {
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 
     assert!(build(source(true).0, &limits).is_err());
-    let function = graph.model_functions.values().next().unwrap();
-    let source_nodes =
-        graph.num_nodes() + function.declaration.node.len() + function.body.num_nodes();
+    let source_nodes = graph.num_nodes()
+        + graph
+            .model_functions
+            .values()
+            .map(|function| function.declaration.node.len() + function.body.num_nodes())
+            .sum::<usize>();
     let tight = OnnxLoadLimits {
         expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
         ..limits
