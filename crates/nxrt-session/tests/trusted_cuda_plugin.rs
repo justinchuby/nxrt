@@ -2508,25 +2508,86 @@ fn mixed_cuda_replay_refills_from_published_host_output() -> Result<(), Box<dyn 
     assert_eq!(plan.partitions[1].device.device_type, DeviceType::Cuda);
     assert_eq!(plan.transfers.len(), 1);
     assert_eq!(plan.transfers[0].value, a);
-    let baseline = ledger.used(nxrt_memory_api::Tier::Device);
+    let device_bytes = || ledger.used(nxrt_memory_api::Tier::Device);
+    let baseline = device_bytes();
+    let verify_release = || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while device_bytes() != baseline && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(
+            device_bytes(),
+            baseline,
+            "CUDA must release retired bindings"
+        );
+    };
     let mut lane = session.execution_lane();
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
     let mut snapshots = Vec::new();
-    for (round, values) in [[-3., 1.], [2., -4.], [-7., -2.]].into_iter().enumerate() {
+    for (round, (values, dispatch)) in [
+        ([-3., 1.], "session.fixed_device_sequence_run"),
+        ([2., -4.], "session.fixed_device_sequence_prepare"),
+        ([-7., -2.], "session.device_sequence_replay"),
+        ([-5., 6.], "session.device_sequence"),
+        ([8., -9.], "session.fixed_device_sequence_prepare"),
+        ([10., -11.], "session.device_sequence_replay"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if round == 3 {
+            assert!(device_bytes() > baseline);
+            lane.disable_fixed_sequences();
+            assert_eq!(lane.captured_device_sequence_count(), 0);
+            verify_release();
+        } else if round == 4 {
+            lane.enable_fixed_sequence_capture()?;
+        }
         let x = Tensor::from_f32(&[2], &values)?;
         let feeds = [("x", &x)];
         let expected = cpu.run(&feeds)?;
+        let before = events.events().len();
+        let span = trace.span("test.mixed_cuda_rebind_host_ingress", "test");
         let outputs = lane.run(&feeds)?;
+        drop(span);
+        let observed: Vec<_> = events
+            .events()
+            .into_iter()
+            .skip(before)
+            .filter(|event| {
+                matches!(
+                    event.name.as_str(),
+                    "session.device_sequence"
+                        | "session.fixed_device_sequence_run"
+                        | "session.fixed_device_sequence_prepare"
+                        | "session.device_sequence_replay"
+                )
+            })
+            .collect();
+        let [event] = observed.as_slice() else {
+            panic!("expected one Device dispatch on round {round}, got {observed:?}");
+        };
+        assert_eq!(event.name, dispatch);
+        if dispatch == "session.fixed_device_sequence_prepare" {
+            let args = event.args.as_ref().unwrap();
+            assert_eq!(args["captured"].as_bool(), Some(true));
+            assert_eq!(args["recapture"].as_bool(), Some(false));
+        }
         assert_eq!(
             lane.captured_device_sequence_count(),
-            usize::from(round > 0)
+            usize::from(round != 0 && round != 3)
         );
         assert_eq!(outputs[0].to_vec_f32(), expected[0].to_vec_f32());
         assert_eq!(outputs[1].to_vec_f32(), expected[1].to_vec_f32());
         snapshots.push(outputs);
     }
     drop(lane);
-    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), baseline);
+    verify_release();
+    assert_eq!(snapshots[0][0].to_vec_f32(), [3., 0.]);
     assert_eq!(snapshots[0][1].to_vec_f32(), [3., -1.]);
+    assert_eq!(snapshots[2][0].to_vec_f32(), [7., 2.]);
+    assert_eq!(snapshots[2][1].to_vec_f32(), [7., 2.]);
     Ok(())
 }
 
