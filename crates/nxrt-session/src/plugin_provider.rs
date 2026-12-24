@@ -1056,14 +1056,21 @@ impl PluginExecutionProvider {
         policy: crate::hetero::DeviceCoverPolicy,
     ) -> crate::Result<Option<DeviceId>> {
         use crate::hetero::DeviceCoverPolicy;
-        use nxrt_ep_api::abi::PluginDeviceFactory;
+        use nxrt_ep_api::abi::{PluginDeviceEnumeration, PluginDeviceFactory};
         let assigned = |index| DeviceId::new(self.spec().device_type(), index);
         let binding = self.spec().contract().resident_binding();
         match (binding, policy) {
             (Some((PluginDeviceFactory::Governed(memory), PluginDeviceGeometry::Static)), _)
             | (Some((PluginDeviceFactory::Governed(memory), _)), DeviceCoverPolicy::WholeDevice(_)) =>
                 Ok(Some(assigned(memory.ordinal()))),
-            (Some((PluginDeviceFactory::Standard(_), _)), DeviceCoverPolicy::WholeDevice(_)) => {
+            (
+                Some((PluginDeviceFactory::Standard(PluginDeviceEnumeration::Explicit(candidate)), _)),
+                DeviceCoverPolicy::WholeDevice(_),
+            ) => Ok(Some(assigned(candidate.ordinal()))),
+            (
+                Some((PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin), _)),
+                DeviceCoverPolicy::WholeDevice(_),
+            ) => {
                 #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
                 if let Some(DevicePlacement::Probe { ordinal }) = self.device_placement {
                     return Ok(Some(assigned(ordinal)));
@@ -1121,13 +1128,13 @@ impl PluginExecutionProvider {
             DevicePlacement::Governed(_) => self.is_governed_static_device(),
             #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
             DevicePlacement::Probe { .. } => {
-                use nxrt_ep_api::abi::{PluginDeviceFactory, extensions};
+                use nxrt_ep_api::abi::{PluginDeviceEnumeration, PluginDeviceFactory, extensions};
                 let required = extensions::CAP_PROBE_DEVICE_MEMORY_V1
                     | extensions::CAP_CREATE_CONFIGURED_FACTORY_V1;
                 matches!(
                     self.spec().contract().resident_binding(),
                     Some((
-                        PluginDeviceFactory::Standard(_),
+                        PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
                         PluginDeviceGeometry::Static
                     ))
                 ) && library.extension_capabilities() & required == required

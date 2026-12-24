@@ -15774,6 +15774,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     use crate::plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
     };
+    use nxrt_ep_api::abi::PluginHardwareDevice;
 
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "exclusive-standard-device",
@@ -15798,28 +15799,31 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
         unsafe { counts(result.as_mut_ptr()) };
         result
     };
-    // SAFETY: the fixture allocates its own ports and completes stream writes on Flush.
-    let spec = unsafe {
-        StrictDevicePluginSpec::new(
-            path,
-            Some("ordered".into()),
-            "fixture",
-            DeviceType::Custom(42),
-            Default::default(),
-            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
-            PluginDeviceGeometry::Static,
-        )
-    }
-    .unwrap();
     let cpu =
         Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
-    let plugin = |ordinal| {
-        let ep = crate::PluginExecutionProvider::new(spec.clone(), cpu.clone()).unwrap();
+    let plugin_with_geometry = |enumeration, geometry, ordinal| {
+        // SAFETY: the fixture allocates its own ports and completes writes on Flush.
+        let spec = unsafe {
+            StrictDevicePluginSpec::new(
+                path.clone(),
+                Some("ordered".into()),
+                "fixture",
+                DeviceType::Custom(42),
+                Default::default(),
+                PluginDeviceFactory::Standard(enumeration),
+                geometry,
+            )
+        }
+        .unwrap();
+        let ep = crate::PluginExecutionProvider::new(spec, cpu.clone()).unwrap();
         Arc::new(if let Some(ordinal) = ordinal {
             ep.prefer_probed_mixed_device_placement(ordinal)
         } else {
             ep
         })
+    };
+    let plugin = |enumeration, ordinal| {
+        plugin_with_geometry(enumeration, PluginDeviceGeometry::Static, ordinal)
     };
     let slot = EpId(1);
     let build = |graph, plugin| {
@@ -15831,8 +15835,9 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     };
 
     let (graph, writer) = deferred_device_graph();
+    let self_enumerated = PluginDeviceEnumeration::Plugin;
     assert!(matches!(
-        build(graph.clone(), plugin(None)),
+        build(graph.clone(), plugin(self_enumerated, None)),
         Err(SessionError::UnsupportedOp { .. })
     ));
     assert_eq!(
@@ -15840,7 +15845,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
         [0; 3],
         "a registration without a bound ordinal stays on the legacy route"
     );
-    let bound = plugin(Some(7));
+    let bound = plugin(self_enumerated, Some(7));
     let mut session = build(graph.clone(), bound.clone())
         .expect("a bound standard Device provider owns whole-program admission");
     let device = DeviceId::new(DeviceType::Custom(42), 7);
@@ -15856,14 +15861,14 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     drop(session);
     assert_eq!(stats(), [1, 1, 1]);
 
-    let mut chain = graph;
+    let mut chain = graph.clone();
     let y = chain.outputs()[0];
     let z = chain.create_named_value("z", DataType::Float32, static_shape([1]));
     let mut tail = Node::new(NodeId(0), "Deferred", vec![Some(y)], vec![z]);
     tail.set_domain("fixture");
     chain.insert_node(tail);
     chain.set_outputs(vec![z]);
-    let decline = build(chain, bound)
+    let decline = build(chain.clone(), bound)
         .err()
         .expect("assignment does not authorize a new factory");
     assert!(
@@ -15875,7 +15880,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     );
     assert_eq!(stats(), [2, 2, 1], "the partial claim must not Compile");
 
-    let wrong = build(deferred_device_graph().0, plugin(Some(6)))
+    let wrong = build(graph.clone(), plugin(self_enumerated, Some(6)))
         .err()
         .expect("a compile on a different ordinal cannot satisfy the assignment");
     assert!(
@@ -15883,6 +15888,94 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
         "{wrong}"
     );
     assert_eq!(stats(), [3, 3, 2]);
+
+    let hardware = |ordinal| {
+        PluginDeviceEnumeration::Explicit(PluginHardwareDevice::new(
+            nxrt_api::OrtHardwareDeviceType_GPU,
+            42,
+            ordinal,
+        ))
+    };
+    let explicit = |ordinal| plugin(hardware(ordinal), None);
+    let mut session = build(graph.clone(), explicit(7))
+        .expect("an explicit hardware candidate authorizes whole-region admission");
+    let report = session.placement_plan().unwrap();
+    assert_eq!(report.heterogeneous.node_placement[&writer], slot);
+    assert_eq!(report.partitions[0].device, device);
+    let cover = session.heterogeneous_plan().unwrap();
+    assert_eq!(cover.partitions[0].device, device);
+    assert_eq!(cover.partitions.len(), 1);
+    assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [5.]);
+    drop(session);
+    assert_eq!(stats(), [4, 4, 3]);
+    assert!(matches!(
+        build(chain.clone(), explicit(7)),
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+        ))
+    ));
+    assert_eq!(
+        stats(),
+        [5, 5, 3],
+        "an explicit candidate cannot Compile a partial claim"
+    );
+    let tagged = plugin(hardware(7), Some(7));
+    let strict = crate::session_build::build_ordered_with_mode(
+        chain,
+        weights(),
+        crate::ExecutionProviderOrder::new(tagged),
+        false,
+        true,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    );
+    assert!(matches!(
+        strict,
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+        ))
+    ));
+    assert_eq!(
+        stats(),
+        [6, 6, 3],
+        "an explicit candidate does not opt into a replacement factory"
+    );
+    let error = build(graph.clone(), explicit(6))
+        .err()
+        .expect("the factory must reject the wrong explicit candidate");
+    assert!(
+        error
+            .to_string()
+            .contains("explicit GPU candidate for vendor 42 at ordinal 7"),
+        "{error}"
+    );
+    assert_eq!(
+        stats(),
+        [7, 6, 3],
+        "a rejected candidate cannot reach GetCapability or Compile"
+    );
+    let mut symbolic = graph;
+    let extent = nxrt_ir::Dim::Symbolic(symbolic.intern_symbol("rows"));
+    for id in [symbolic.inputs()[0], symbolic.outputs()[0]] {
+        symbolic.value_mut(id).set_shape(vec![extent]);
+    }
+    let symbolic_plugin =
+        plugin_with_geometry(hardware(7), PluginDeviceGeometry::Symbolic, Some(6));
+    let mut session = build(symbolic, symbolic_plugin)
+        .expect("symbolic geometry must preserve the explicit ordinal, not the probe hint");
+    assert_eq!(
+        session.heterogeneous_plan().unwrap().partitions[0].device,
+        device
+    );
+    for values in [&[2., 4.][..], &[5.][..]] {
+        let input = Tensor::from_f32(&[values.len()], values).unwrap();
+        let output = session.run(&[("x", &input)]).unwrap();
+        let mut expected = values.to_vec();
+        expected[0] += 1.;
+        assert_eq!(output[0].shape, [values.len()]);
+        assert_eq!(output[0].to_vec_f32(), expected);
+    }
     // SAFETY: this callback only reads a fixture-global counter.
     assert_eq!(
         unsafe { probes() },
