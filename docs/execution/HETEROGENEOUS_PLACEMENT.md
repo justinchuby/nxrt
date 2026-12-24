@@ -237,6 +237,9 @@ With mixed placement disabled, one effective compile-only owner pin can
 instead require that provider to prove a complete custom-source cover.
 The `governed_rocm_selects_unpinned_custom_source_cover` hardware test checks
 this path with ROCm `Abs` feeding Native CPU `pkg.torch.aten::linalg_inv`.
+The `governed_cuda_completes_partially_pinned_custom_source_cover` test checks
+partial CUDA/Host pins with a private symbolic coordinate tensor on Host.
+Run it with mixed placement enabled.
 Under explicit placement control with no pins, compile-only Host providers
 can select closed offers for a flat graph with model-local calls before
 compatibility legalization. A budget-only expansion check charges the
