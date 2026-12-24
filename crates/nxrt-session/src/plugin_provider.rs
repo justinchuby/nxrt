@@ -727,11 +727,12 @@ impl PluginExecutionProvider {
         // Isolating a proposal currently clones source arenas; bound this
         // optional search rather than probing every leaf of a large miss.
         let mut remaining_probes = MAX_OPTIONAL_DEVICE_REGION_PROBES;
-        let mut confirm = |candidate: &SubgraphClaim| -> nxrt_ep_api::Result<_> {
-            if remaining_probes == 0 {
+        let mut confirm = |candidate: &SubgraphClaim,
+                           remaining_probes: &mut usize|
+         -> nxrt_ep_api::Result<_> {
+            if *remaining_probes == 0 {
                 return Ok(None);
             }
-            remaining_probes -= 1;
             let mut claim = SourceRegionClaim::from(candidate.clone());
             if !partition.exact_source_ports(&claim) {
                 return Err(EpError::KernelFailed(format!(
@@ -740,6 +741,23 @@ impl PluginExecutionProvider {
                     claim.node_ids,
                 )));
             }
+            if geometry == PluginDeviceGeometry::Static
+                && let Some(id) =
+                    claim
+                        .input_values
+                        .iter()
+                        .chain(&claim.output_values)
+                        .find(|&&id| {
+                            projection
+                                .value(id)
+                                .tensor_shape()
+                                .is_none_or(|shape| !nxrt_ir::is_fully_static(shape))
+                        })
+            {
+                tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, value = id.0, "declining non-fixed Device cut before exact probing");
+                return Ok(None);
+            }
+            *remaining_probes -= 1;
             let region = isolate_strict_device_region(&projection, &claim)?;
             match probe.confirm(&region, Some(initializers), model_path.as_deref(), domain)? {
                 StrictDeviceRegionDiscovery::Complete {
@@ -767,10 +785,13 @@ impl PluginExecutionProvider {
         let mut members = std::collections::HashMap::new();
         let mut declined_singletons = std::collections::HashMap::new();
         for candidate in candidates {
+            if remaining_probes == 0 {
+                break;
+            }
             if candidate.node_ids.iter().any(|id| members.contains_key(id)) {
                 continue;
             }
-            if let Some(offer) = confirm(&candidate)? {
+            if let Some(offer) = confirm(&candidate, &mut remaining_probes)? {
                 members.extend(candidate.node_ids.iter().map(|&id| (id, offers.len())));
                 claims.push(candidate);
                 offers.push(Some(offer));
@@ -779,6 +800,9 @@ impl PluginExecutionProvider {
             }
         }
         for index in view.nodes() {
+            if remaining_probes == 0 {
+                break;
+            }
             let id = view.node_id(index);
             if members.contains_key(&id) {
                 continue;
@@ -802,7 +826,7 @@ impl PluginExecutionProvider {
                 output_values: singleton.output_values,
                 meta_def: None,
             };
-            if let Some(offer) = confirm(&candidate)? {
+            if let Some(offer) = confirm(&candidate, &mut remaining_probes)? {
                 members.insert(id, offers.len());
                 claims.push(candidate);
                 offers.push(Some(offer));
@@ -826,7 +850,7 @@ impl PluginExecutionProvider {
             components.sort_unstable();
             components.dedup();
             if components.len() > 1
-                && let Some(offer) = confirm(&candidate)?
+                && let Some(offer) = confirm(&candidate, &mut remaining_probes)?
             {
                 result.push(offer);
             } else {

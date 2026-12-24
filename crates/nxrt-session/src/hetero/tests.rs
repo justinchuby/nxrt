@@ -21474,6 +21474,77 @@ fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn automatic_device_cuts_keep_budget_for_fixed_offers() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-fixed-offer-budget",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: the matching fixture image owns this synchronous no-argument hook.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    graph.add_input(x);
+    let count = graph.intern_symbol("count");
+    let coordinate_shape = vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)];
+    let mut coordinate = graph.create_value(DataType::Int64, coordinate_shape.clone());
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(x)],
+        vec![coordinate],
+    ));
+    for _ in 0..crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES {
+        let next = graph.create_value(DataType::Int64, coordinate_shape.clone());
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(coordinate)],
+            vec![next],
+        ));
+        coordinate = next;
+    }
+    let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(coordinate)],
+        vec![shape],
+    ));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    let fixed = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+    graph.set_outputs(vec![shape, y]);
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = plugin
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("the plugin cannot own the whole source");
+    };
+    let [accepted] = offers.as_slice() else {
+        panic!("non-fixed raw cuts must not exhaust the fixed offer's probe budget");
+    };
+    assert_eq!(accepted.claim().node_ids, [fixed]);
+    assert_eq!(accepted.claim().input_values, [x]);
+    assert_eq!(accepted.claim().output_values, [y]);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-declined-singleton",

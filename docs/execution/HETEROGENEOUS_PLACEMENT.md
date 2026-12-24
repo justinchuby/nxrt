@@ -302,7 +302,9 @@ the resulting cover still honors every pin. A single whole-source offer is not
 reprobed here. Several disjoint offers may cover the entire source and spend
 one confirmation probe per offer even if all confirm and leave no Host remainder.
 Automatic Device discovery retains the legacy singleton probe for unadvertised
-regions but does not repeat a clean decline on identical ordered ports.
+regions but does not repeat a clean decline on identical ordered ports. For
+static Device registrations, a non-fixed boundary does not spend an exact
+confirmation probe; private symbolic interiors can still be part of a fixed cut.
 Governed first-party Device adapters also try private lowering for up to eight
 older standard ONNX singletons not already claimed, in source order. This check
 skips source initializer inputs; the offers still need exact confirmation.
