@@ -293,6 +293,9 @@ function source after the full portable expansion audit. Whole and Host-first
 priority remain unchanged; no unassigned call is exempted from the audit.
 Verified packed calls with ownable initializer metadata can appear in raw
 Device proposals. These proposals still need exact region confirmation.
+Device-first recovery can leave an entire raw offer to Host when its boundary
+isn't fixed or its members violate a pin or hardware constraint. It still
+checks the complete cut and never splits a provider offer.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
 For unprepared sources without live function calls, legacy priority and scored
