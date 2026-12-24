@@ -2020,9 +2020,7 @@ impl PlacementPlanner {
                                     && crate::hetero::requires_closed_source_regions(
                                         slot.provider.as_ref(),
                                     )
-                                    && crate::hetero::can_skip_closed_provider_leaf_discovery(
-                                        graph,
-                                    )
+                                    && crate::hetero::is_unprepared_region_source(graph)
                                     && effective_budgets.iter().all(|(ep, budget)| {
                                         excluded.contains(ep) || budget.is_none()
                                     }))

@@ -4008,13 +4008,17 @@ pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
 }
 
 pub(crate) fn can_skip_closed_provider_leaf_discovery(graph: &Graph) -> bool {
+    is_unprepared_region_source(graph) && !nxrt_executor::contains_model_function_calls(graph)
+}
+
+pub(crate) fn is_unprepared_region_source(graph: &Graph) -> bool {
     // A runtime marker still needs its provider's missing-artifact diagnosis
     // even if the source carries no in-process artifact.
     graph.nodes().values().all(|node| {
         !node.has_runtime_artifact()
             && node.domain() != nxrt_ir::RUNTIME_DOMAIN
             && !nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
-    }) && !nxrt_executor::contains_model_function_calls(graph)
+    })
 }
 
 pub(crate) fn is_flat_host_region_source(graph: &Graph) -> bool {
