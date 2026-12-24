@@ -21626,6 +21626,109 @@ fn device_first_drops_an_unbindable_offer_with_only_one_confirmation_left() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn device_first_host_completion_recovers_a_private_symbolic_cover() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-first-private-symbolic-host-completion",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "negating");
+    let (mut graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let dimensions = graph.outputs()[0];
+    let output = graph.create_named_value("absolute_shape", DataType::Int64, static_shape([2]));
+    let abs = graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(dimensions)],
+        vec![output],
+    ));
+    graph.set_outputs(vec![output]);
+    let graph = Arc::new(graph);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |nodes: &[NodeId]| {
+        let members: Vec<_> = nodes
+            .iter()
+            .map(|&node| view.node_index(node).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
+    };
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    for (prefix, failure) in [
+        (
+            &[nonzero][..],
+            "a symbolic Host port must not displace a closed alternative",
+        ),
+        (
+            &[nonzero, shape][..],
+            "Host completion must backtrack without requiring static interiors",
+        ),
+    ] {
+        let mut host = AcceleratorEp::new(vec![]);
+        host.device = DeviceId::cpu();
+        host.host_model_paths = Some(ModelPathLog::default());
+        host.host_retained_offers = Some(vec![offer(prefix), offer(&[nonzero, shape, abs])]);
+        let host = Arc::new(host);
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let host = ProviderPlacement {
+            ep: EpId(0),
+            provider: host,
+        };
+        let device = ProviderPlacement {
+            ep: EpId(1),
+            provider: device,
+        };
+        let mut remaining = 2;
+        let mut selected = None;
+        SessionPlan::visit_pinned_device_host_covers(
+            &graph,
+            &weights,
+            [&host, &device],
+            PinnedDeviceHostAssignment::Trial {
+                owners: &HashMap::new(),
+                order: DeviceHostTrialOrder::DeviceFirstOnly,
+            },
+            &build,
+            &mut remaining,
+            |_, _| true,
+            |plan| {
+                selected = Some(plan);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        let plan = selected.expect(failure);
+        let [device, host] = plan.partitions.as_slice() else {
+            panic!("one fixed Device result must feed the closed Host remainder");
+        };
+        assert_eq!(device.nodes, [neg]);
+        assert!(device.is_compiled_device());
+        assert_eq!(host.nodes, [nonzero, shape, abs]);
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(
+            plan.transfers[0].value,
+            graph.node(neg).output_values().next().unwrap()
+        );
+        assert_eq!(remaining, 0);
+    }
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn host_first_saves_the_last_probe_for_a_bindable_complement() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "host-first-bindable-complement",

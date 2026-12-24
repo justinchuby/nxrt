@@ -296,6 +296,9 @@ Device proposals. These proposals still need exact region confirmation.
 Device-first recovery can leave an entire raw offer to Host when its ports
 cannot bind static Device tensors or its members violate a pin or hardware
 constraint. It still checks the complete cut and never splits a provider offer.
+Host completion filters out offers that expose symbolic ports or split
+private shape relations. It can retry overlapping Host offers without
+requiring every interior value to have a fixed shape.
 Raw Device proposals that are not schedulable as indivisible regions fail
 with an error before any offer is filtered out or confirmed.
 First-party exporters group ordinary proposals around existing packed offers
