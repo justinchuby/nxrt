@@ -186,6 +186,20 @@ pub unsafe fn check(
                 .any(|claim| second.iter().all(|id| claim.node_ids.contains(id))),
             "proposal discovery should expose the weighted Device group"
         );
+        if private_extent.is_none() {
+            let proposal = proposals
+                .iter()
+                .find(|claim| claim.node_ids == [first[0]])
+                .expect("provider discovery should offer the source Unsqueeze-11 before compatibility probing");
+            assert_eq!(proposal.input_values, [x]);
+            assert_eq!(proposal.output_values, [expanded]);
+            assert!(
+                !proposals
+                    .iter()
+                    .any(|claim| claim.node_ids.contains(&retained))
+            );
+            assert_eq!(ledger.used(Tier::Device), 0);
+        }
         let cache = nxrt_ir::GraphViewCache::build(&source)?;
         let view = nxrt_ir::GraphView::new(&source, &cache);
         assert!(

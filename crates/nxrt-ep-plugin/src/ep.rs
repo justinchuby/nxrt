@@ -876,7 +876,7 @@ fn ep_get_capability_inner(
         }
     };
 
-    if claims.is_empty() {
+    if claims.is_empty() && !exported.device_region_proposals_only {
         return ok_status();
     }
 
@@ -918,7 +918,7 @@ fn ep_get_capability_inner(
         })
         .collect();
 
-    if claims.is_empty() {
+    if claims.is_empty() && !exported.device_region_proposals_only {
         return ok_status();
     }
 
@@ -933,7 +933,7 @@ fn ep_get_capability_inner(
     // independent of the registry filter: even when no registry entries
     // exist, we refuse to claim nodes whose output types are unknown.
     // Absent optional slots have no SSA value and are skipped.
-    let claims: Vec<_> = claims
+    let mut claims: Vec<_> = claims
         .into_iter()
         .filter(|claim| {
             claim.node_ids.iter().all(|&nid| {
@@ -969,6 +969,17 @@ fn ep_get_capability_inner(
             })
         })
         .collect();
+
+    if exported.device_region_proposals_only
+        && let Err(reason) = append_legacy_device_proposals(
+            exported,
+            &view,
+            reader.constant_initializer_names(),
+            &mut claims,
+        )
+    {
+        return fail_status(&format!("GetCapability: Device source proposals: {reason}"));
+    }
 
     if claims.is_empty() {
         return ok_status();
@@ -1201,6 +1212,85 @@ fn ort_descriptor_end_version(entry: &KernelRegistryEntry) -> i32 {
 
 fn is_standard_bitshift(node: &nxrt_ir::Node) -> bool {
     node.op_type == "BitShift" && nxrt_ir::normalize_domain(node.domain()).is_empty()
+}
+
+fn append_legacy_device_proposals(
+    exported: &ExportedEp,
+    view: &nxrt_ir::GraphView<'_>,
+    initializer_names: &std::collections::HashSet<String>,
+    claims: &mut Vec<nxrt_ep_api::abi::SubgraphClaim>,
+) -> Result<(), String> {
+    let graph = view.graph();
+    if !graph.subgraphs().is_empty()
+        || exported.device_initializer_ownership
+            != crate::factory::DeviceInitializerOwnership::Governed
+        || !exported.inventories_node_run_state
+    {
+        return Ok(());
+    }
+    let mut older = view
+        .nodes()
+        .filter(|&index| {
+            let node = view.node(index);
+            node.is_default_domain()
+                && graph
+                    .effective_opset(node)
+                    .is_some_and(|opset| opset < nxrt_ir::TARGET_ONNX_OPSET)
+        })
+        .peekable();
+    if older.peek().is_none() {
+        return Ok(());
+    }
+    let claimed: std::collections::HashSet<_> = claims
+        .iter()
+        .flat_map(|claim| claim.node_ids.iter().copied())
+        .collect();
+    let candidates = older
+        .filter(|&index| {
+            !claimed.contains(&view.node_id(index))
+                && !crate::compile_optimizer::excludes_source(
+                    view.node(index),
+                    graph,
+                    &exported.registry_entries,
+                    exported.operator_exclusions,
+                )
+        })
+        .map(|index| {
+            nxrt_ep_api::SourceRegionClaim::from_membership(view, &[index], |n| n == index)
+        })
+        .filter(|claim| {
+            !claim.output_values.is_empty()
+                && claim.input_values.iter().all(|&id| {
+                    !graph.is_initializer(id)
+                        && graph
+                            .value(id)
+                            .name
+                            .as_ref()
+                            .is_none_or(|name| !initializer_names.contains(name))
+                })
+        });
+    // Each private proof clones source arenas. Older graphs with many misses
+    // still have the ordinary bounded singleton compatibility search.
+    const MAX_METADATA_ONLY_DEVICE_PROBES: usize = 8;
+    for candidate in candidates.take(MAX_METADATA_ONLY_DEVICE_PROBES) {
+        let region = graph
+            .isolate_region(
+                &candidate.node_ids,
+                &candidate.input_values,
+                &candidate.output_values,
+            )
+            .map_err(|error| error.to_string())?;
+        if exported.lower_device_region(&region, &[])?.is_some() {
+            claims.push(nxrt_ep_api::abi::SubgraphClaim {
+                ep_id: nxrt_ep_api::EpId(0),
+                node_ids: candidate.node_ids,
+                input_values: candidate.input_values,
+                output_values: candidate.output_values,
+                meta_def: None,
+            });
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn query_plugin_capabilities(
