@@ -3548,8 +3548,7 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
     }
 }
 
-#[test]
-fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
+fn custom_inverse_negation_graph() -> (Graph, [NodeId; 2]) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     graph.set_opset_import(nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, 1);
@@ -3562,6 +3561,13 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
     inv.set_domain(nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN);
     let inv = graph.insert_node(inv);
     let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(inverse)], vec![y]));
+    (graph, [inv, neg])
+}
+
+#[test]
+fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
+    let (graph, [inv, neg]) = custom_inverse_negation_graph();
+    let inverse = graph.node(inv).outputs()[0].unwrap();
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let compiled = Arc::new(AtomicUsize::new(0));
@@ -14961,6 +14967,70 @@ fn ordered_compile_only_hosts_keep_the_configured_fallback_without_leaf_discover
             [1., 0., 3., 0.]
         );
     }
+}
+
+#[test]
+fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
+    let (graph, _) = custom_inverse_negation_graph();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let make_host = || {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op: "Neg",
+                    requires_retained: true,
+                    compiled: compiled.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                })),
+        )
+    };
+    let order = crate::ExecutionProviderOrder::new(make_host()).then(make_host());
+    let build = |fallback, limits| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.clone(),
+            false,
+            true,
+            Some(fallback),
+            None,
+            limits,
+        )
+    };
+    let x = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let compiling_fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    for fallback in [cpu_slot(2).provider, compiling_fallback] {
+        let mut session = build(fallback.clone(), &limits).unwrap();
+        assert!(
+            session.single().is_some(),
+            "the fallback owns the entire source"
+        );
+        assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [-0.5, 0., 0., -0.25]
+        );
+        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    }
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
+        ..limits
+    };
+    assert!(matches!(
+        build(cpu_slot(2).provider, &limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            ..
+        }))
+    ));
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
 }
 
 #[test]
