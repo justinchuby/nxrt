@@ -296,8 +296,9 @@ Device proposals. These proposals still need exact region confirmation.
 Device-first recovery can leave an entire raw offer to Host when its ports
 cannot bind static Device tensors or its members violate a pin or hardware
 constraint. It still checks the complete cut and never splits a provider offer.
-An optional Host-first trial skips an unbindable Device complement as a whole
-before reserving confirmations, so another Host cut can still be tried.
+An optional Host-first trial skips the entire Device complement before
+reserving confirmations if a port is unbindable or a live call cannot be
+retained on Device. Another Host cut can still be tried.
 A clean exact decline can likewise leave that raw offer to Host while
 confirming the rest, provided the batch fits the remaining probe budget and
 the resulting cover still honors every pin. A single whole-source offer is not

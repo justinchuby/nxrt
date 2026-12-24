@@ -21718,6 +21718,63 @@ fn host_first_saves_the_last_probe_for_a_bindable_complement() {
         "{error:?}"
     );
     assert_eq!(remaining, 0);
+    let mut portable = graph.as_ref().clone();
+    portable
+        .value_mut(coordinates)
+        .set_shape(static_shape([1, 1]));
+    let mut call = portable.node_mut(nonzero);
+    call.set_domain("test.local");
+    call.set_op_type("LocalNonZero");
+    let function = nxrt_loader::build_model_function(
+        &onnx::FunctionProto {
+            domain: "test.local".into(),
+            name: "LocalNonZero".into(),
+            input: vec!["x".into()],
+            output: vec!["y".into()],
+            opset_import: vec![onnx::OperatorSetIdProto {
+                domain: String::new(),
+                version: 29,
+            }],
+            node: vec![onnx::NodeProto {
+                op_type: "NonZero".into(),
+                input: vec!["x".into()],
+                output: vec!["y".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        Some(12),
+        Arc::from([]),
+    )
+    .unwrap();
+    portable.set_opset_import("test.local", 1);
+    portable.model_functions.insert(function.key(), function);
+    let mut remaining = 1;
+    let mut selected = None;
+    SessionPlan::visit_pinned_device_host_covers(
+        &Arc::new(portable),
+        &weights,
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &owners,
+            order: DeviceHostTrialOrder::HostFirst,
+        },
+        &build,
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        selected
+            .expect("a portable call must not spend the last Device probe")
+            .node_placement,
+        plan.node_placement,
+    );
+    assert_eq!(remaining, 0);
     assert_eq!(stats()[3], 0);
 }
 
