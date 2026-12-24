@@ -3989,6 +3989,16 @@ pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
         && !nxrt_executor::contains_model_function_calls(graph)
 }
 
+fn can_skip_closed_provider_leaf_discovery(graph: &Graph) -> bool {
+    // A runtime marker still needs its provider's missing-artifact diagnosis
+    // even if the source carries no in-process artifact.
+    graph.nodes().values().all(|node| {
+        !node.has_runtime_artifact()
+            && node.domain() != nxrt_ir::RUNTIME_DOMAIN
+            && !nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
+    }) && !nxrt_executor::contains_model_function_calls(graph)
+}
+
 pub(crate) fn is_flat_host_region_source(graph: &Graph) -> bool {
     graph.subgraphs().is_empty()
         && graph.nodes().values().all(|node| {
@@ -4161,7 +4171,7 @@ fn select_priority_regions<'a>(
     covered.extend(regions.iter().flat_map(|part| part.nodes.iter().copied()));
     let mut declines: HashMap<NodeId, Vec<LeafDecline<'_>>> = HashMap::new();
     let mut closed_only = Vec::new();
-    let plain_source = std::cell::OnceCell::new();
+    let skip_closed_leaf_discovery = std::cell::OnceCell::new();
     let shape_cuts = std::cell::OnceCell::new();
     for (index, region) in regions.iter().enumerate() {
         if let PartitionExecution::CompiledHost(offer) = &region.execution {
@@ -4288,7 +4298,8 @@ fn select_priority_regions<'a>(
         }
         recovery_batches = None;
         if requires_closed_source_regions(slot.provider.as_ref())
-            && *plain_source.get_or_init(|| is_plain_region_source(graph))
+            && *skip_closed_leaf_discovery
+                .get_or_init(|| can_skip_closed_provider_leaf_discovery(graph))
         {
             if providers.len() == 1 && regions.is_empty() {
                 // A sole provider can use executor-owned structural nodes
