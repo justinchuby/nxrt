@@ -733,7 +733,7 @@ impl PluginExecutionProvider {
         // Isolating a proposal currently clones source arenas; bound this
         // optional search rather than probing every leaf of a large miss.
         let mut remaining_probes = MAX_OPTIONAL_DEVICE_REGION_PROBES;
-        let mut probe = None;
+        let mut probe = StrictDeviceProbe::new(&library, spec.registration(), geometry)?;
         let mut confirm = |candidate: &SubgraphClaim,
                            remaining_probes: &mut usize|
          -> nxrt_ep_api::Result<_> {
@@ -772,14 +772,6 @@ impl PluginExecutionProvider {
             }
             *remaining_probes -= 1;
             let region = isolate_strict_device_region(&projection, &claim)?;
-            let probe = match &mut probe {
-                Some(probe) => probe,
-                slot @ None => slot.insert(StrictDeviceProbe::open(
-                    &library,
-                    spec.registration(),
-                    geometry,
-                )?),
-            };
             match probe.confirm(&region, Some(initializers), model_path.as_deref(), domain)? {
                 StrictDeviceRegionDiscovery::Complete {
                     claim: accepted,
@@ -940,18 +932,30 @@ impl PluginExecutionProvider {
             StrictDeviceRegions::RawCandidates(_) => false,
         };
         let exact = matches!(&selection, StrictDeviceRegions::Exact { .. });
-        let discover = |candidate: &Graph,
-                        proposed: Option<(usize, &[NodeId])>|
+        let mut raw_probe = matches!(&selection, StrictDeviceRegions::RawCandidates(_))
+            .then(|| StrictDeviceProbe::new(&library, spec.registration(), geometry))
+            .transpose()?;
+        let mut discover = |candidate: &Graph,
+                            proposed: Option<(usize, &[NodeId])>|
          -> nxrt_ep_api::Result<_> {
-            match PluginExecutionPlan::discover_strict_device_claim(
-                candidate,
-                Some(initializers),
-                &library,
-                spec.registration(),
-                geometry,
-                model_path.as_deref(),
-                self.cpu.resource_domain(),
-            )? {
+            let result = match &mut raw_probe {
+                Some(probe) => probe.confirm(
+                    candidate,
+                    Some(initializers),
+                    model_path.as_deref(),
+                    self.cpu.resource_domain(),
+                )?,
+                None => PluginExecutionPlan::discover_strict_device_claim(
+                    candidate,
+                    Some(initializers),
+                    &library,
+                    spec.registration(),
+                    geometry,
+                    model_path.as_deref(),
+                    self.cpu.resource_domain(),
+                )?,
+            };
+            match result {
                 StrictDeviceRegionDiscovery::Complete {
                     claim,
                     lowered_work,
