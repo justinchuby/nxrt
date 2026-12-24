@@ -283,12 +283,13 @@ fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironmen
         && selected.shared_weights.is_none()
 }
 
-fn probe_ordinary_host_candidate(
+pub(super) fn probe_ordinary_host_candidate(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     provider: &Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
+    fallback: Option<&Arc<dyn ExecutionProvider>>,
 ) -> std::result::Result<Executor, SelectedBuildFailure> {
     // Let ordinary preparation mutate a private copy without changing the
     // original coordinates needed for closed Host offers.
@@ -300,7 +301,7 @@ fn probe_ordinary_host_candidate(
         BuildEnvironment {
             load_limits: selected.load_limits,
             node_state_scope: selected.node_state_scope.clone(),
-            fallback_ep: selected.fallback_ep.clone(),
+            fallback_ep: fallback.cloned(),
             execution_resources: selected.execution_resources.clone(),
             model_path: selected.model_path.clone(),
             shared_weights: selected.shared_weights.clone(),
@@ -316,8 +317,14 @@ fn build_whole_host_with_offer(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> Result<SessionPlan> {
-    let ordinary =
-        probe_ordinary_host_candidate(graph, weights, &provider.provider, mode, selected);
+    let ordinary = probe_ordinary_host_candidate(
+        graph,
+        weights,
+        &provider.provider,
+        mode,
+        selected,
+        selected.fallback_ep.as_ref(),
+    );
     match ordinary {
         Ok(executor) => Ok(SessionPlan::direct(executor)),
         Err(SelectedBuildFailure::ProviderPreparation(error)) => {
@@ -591,8 +598,14 @@ pub(super) fn build_with_placement(
         && nxrt_executor::contains_model_function_calls(&graph)
         && crate::hetero::is_flat_host_region_source(&graph)
     {
-        return match probe_ordinary_host_candidate(&graph, &weights, &ep, placement_mode, &selected)
-        {
+        return match probe_ordinary_host_candidate(
+            &graph,
+            &weights,
+            &ep,
+            placement_mode,
+            &selected,
+            None,
+        ) {
             Ok(executor) => Ok(SessionPlan::direct(executor)),
             Err(SelectedBuildFailure::ProviderPreparation(error)) => {
                 let decline = SessionError::from(error);

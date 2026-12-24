@@ -196,9 +196,11 @@ function calls.
 When both the requested providers and the configured fallback are compile-only,
 an eligible governed Device can retry with its exact Host context before
 whole fallback without running legacy per-node discovery. This applies to
-unprepared custom-domain source as well as standard source. The same static
-source check still applies; unsupported geometry goes to the configured
-whole fallback.
+unprepared custom-domain source as well as standard source. For known-rank
+symbolic tensors, a compile-only Host fallback still tries the whole graph
+first. Only a clean preparation decline permits a governed Device retry
+with proved fixed cuts; if no cover is admitted, the original decline is
+returned. Other unsupported geometry keeps the whole-fallback path.
 Ordered Device/Host recovery keeps both original provider slots and requires
 mixed placement without shared weights. An already governed Device may
 complete a cover under the caller's resource scope: its original Host context

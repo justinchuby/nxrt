@@ -23774,20 +23774,63 @@ fn ordered_compile_only_fallback_completes_custom_device_cover_without_leaf_disc
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
 
     // The Device/Host cut is fixed; only the Host's NonZero output is symbolic.
-    let (mut symbolic, [writer, ..]) = private_symbolic_host_graph_with_negation();
+    let (mut symbolic, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let before_attempt = ORDERED_DEVICE_COVER_ATTEMPTS.get();
+    let mut whole = build(symbolic.clone()).unwrap();
+    assert!(whole.single().is_some(), "the working whole fallback wins");
+    assert!(Arc::ptr_eq(whole.allocation_provider(), &fallback));
+    assert_eq!(whole.run(&[("x", &x)]).unwrap()[0].to_vec_i64(), [1, 1]);
+    drop(whole);
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), before_attempt);
+
     symbolic.set_opset_import("fixture", 1);
     symbolic.node_mut(writer).set_op_type("Deferred");
     symbolic.node_mut(writer).set_domain("fixture");
+    let edge = symbolic.node(writer).output_values().next().unwrap();
+    let input = symbolic.inputs()[0];
+    symbolic.value_mut(input).set_shape(static_shape([2]));
+    symbolic.value_mut(edge).set_shape(static_shape([2]));
+    let mut symbolic_cut = symbolic.clone();
+    let rows = symbolic_cut.intern_symbol("rows");
+    symbolic_cut
+        .value_mut(edge)
+        .set_shape(vec![nxrt_ir::Dim::Symbolic(rows)]);
     assert!(matches!(
-        build(symbolic),
+        build(symbolic_cut),
         Err(SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { provider, reason }))
             if provider == "cpu_ep" && reason.contains("Deferred")
     ));
     assert_eq!(
         stats()[3],
         1,
-        "symbolic geometry must not add another Device Compile"
+        "an unproved cut never reaches Device Compile"
     );
+
+    let mut session = build(symbolic).unwrap();
+    let plan = &session.routing().unwrap().program.plan;
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected Device and terminal Host fallback regions");
+    };
+    assert_eq!(device.nodes.as_slice(), &[writer]);
+    assert!(device.is_compiled_device());
+    assert_eq!(
+        (host.ep, host.nodes.as_slice()),
+        (EpId(2), &[nonzero, shape][..])
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("expected one fixed Device-to-Host transfer");
+    };
+    assert_eq!(transfer.value, edge);
+    for (input, count) in [([3., 0.], 1), ([3., 3.], 2)] {
+        let x = Tensor::from_f32(&[2], &input).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+            [1, count]
+        );
+    }
+    drop(session);
+    assert_eq!(stats()[3], 2);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
 }
 
