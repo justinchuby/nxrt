@@ -128,6 +128,18 @@ macro_rules! binary_factory {
         /// Factory (no attributes).
         pub struct $factory;
         impl KernelFactory for $factory {
+            fn lowered_host_work(
+                &self,
+                graph: &nxrt_ir::Graph,
+                node: &Node,
+            ) -> Option<nxrt_ep_api::KernelStructure> {
+                if matches!($variant, BinOp::Sub | BinOp::Mul) {
+                    super::flops::dense_f32_pointwise_work(graph, node, 2)
+                } else {
+                    None
+                }
+            }
+
             fn create(&self, _node: &Node, shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
                 Ok(Box::new(BinaryKernel {
                     op: $variant,

@@ -7257,6 +7257,55 @@ fn linked_cpu_host_work_prices_dense_sqrt() {
 }
 
 #[test]
+fn linked_cpu_host_work_prices_dense_binary_arithmetic() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, doubled, difference, y] = ["x", "doubled", "difference", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    for (op, inputs, output) in [
+        ("Add", [x, x], doubled),
+        ("Sub", [doubled, x], difference),
+        ("Mul", [difference, doubled], y),
+    ] {
+        graph.insert_node(Node::new(
+            NodeId(0),
+            op,
+            inputs.map(Some).to_vec(),
+            vec![output],
+        ));
+    }
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let offers = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![EpCandidate::from_provider(
+            EpId(0),
+            linked_compile_only_cpu(&weights, limits),
+        )],
+        &limits,
+    )
+    .unwrap();
+    let [offer] = offers.offers() else {
+        panic!("one closed CPU offer should cover Add, Sub, and Mul");
+    };
+    let work = offer
+        .claim()
+        .lowered_work
+        .as_deref()
+        .expect("all CPU binary kernels report work");
+    assert_eq!(work.len(), 3);
+    for kernel in work {
+        assert_eq!(kernel.bytes_moved, 48);
+        assert_eq!(kernel.flops, Some(4));
+        assert_eq!(kernel.launch_count, 0);
+    }
+}
+
+#[test]
 fn linked_cpu_host_work_prices_only_supported_private_bodies() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);
