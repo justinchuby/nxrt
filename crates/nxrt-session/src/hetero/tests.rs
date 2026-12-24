@@ -2582,6 +2582,112 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
 }
 
 #[test]
+fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let nodes = graph.topological_order().unwrap();
+    let offer = |members: &[nxrt_ir::NodeIndex], bytes| {
+        let mut offer =
+            SourceRegionClaim::from_membership(&view, members, |n| members.contains(&n));
+        offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)]));
+        offer
+    };
+    let provider = |offers, exclusive| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        provider.exclusive_host = exclusive;
+        Arc::new(provider)
+    };
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let hardware =
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO);
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for (whole_bytes, expected) in [
+        (Some(10), Some(([EpId(2), EpId(2)], 10))),
+        (Some(300), Some(([EpId(0), EpId(1)], 79))),
+        (None, None),
+    ] {
+        let first = provider(
+            vec![offer(&members[..1], 30), offer(&members[1..], 200)],
+            false,
+        );
+        let second = provider(
+            vec![offer(&members[..1], 200), offer(&members[1..], 30)],
+            false,
+        );
+        let mut extra_output = offer(&members, 2);
+        extra_output
+            .output_values
+            .extend(graph.node(nodes[0]).output_values());
+        let mut exclusive_offers = vec![offer(&members[1..], 1), extra_output];
+        if let Some(bytes) = whole_bytes {
+            exclusive_offers.push(offer(&members, bytes));
+        }
+        let exclusive = provider(exclusive_offers, true);
+        let candidates = [first, second, exclusive]
+            .into_iter()
+            .enumerate()
+            .map(|(i, provider)| EpCandidate::new(EpId(i as u32), provider, hardware.clone()))
+            .collect();
+        let plan = PlacementPlanner::new(candidates)
+            .with_cost_model(model.clone())
+            .plan_for_session(
+                &graph,
+                Some(&weights),
+                &limits,
+                Some(crate::placement::SessionRegionPlanning {
+                    model_path: None,
+                    preparation: crate::PreparationOptions::DISABLED,
+                    weights: &weights,
+                    compare_unpinned_covers: true,
+                }),
+            );
+        if let Some((owners, micros)) =
+            expected.filter(|_| crate::session_build::hetero_placement_env_enabled(true))
+        {
+            let plan =
+                plan.expect("the complete exclusive program can compete without leaf probes");
+            assert!(plan.heterogeneous.is_compiled_host_cover());
+            assert_eq!(
+                nodes
+                    .iter()
+                    .map(|node| plan.heterogeneous.node_placement[node])
+                    .collect::<Vec<_>>(),
+                owners
+            );
+            assert_eq!(
+                plan.total_estimated_time,
+                Some(Duration::from_micros(micros))
+            );
+            assert_eq!(
+                plan.heterogeneous.transfers.len(),
+                usize::from(owners[0] != owners[1])
+            );
+        } else {
+            assert!(matches!(plan, Err(SessionError::UnsupportedOp { .. })));
+        }
+    }
+}
+
+#[test]
 fn unpinned_host_placement_keeps_required_provider_preparation_for_ineligible_candidates() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);

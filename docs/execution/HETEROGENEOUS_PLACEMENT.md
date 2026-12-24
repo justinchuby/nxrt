@@ -213,6 +213,9 @@ existing planner remains in charge. For a graph with private control-flow bodies
 the comparison requires an exact whole offer from every eligible owner instead
 of independent node offers. It compares the declared whole programs without cuts
 or transfers, even when mixed placement is disabled.
+On an unpinned graph that can split, providers requiring exclusive ownership
+can also compete with exact whole offers. Their partial offers never enter a
+mixed cover, and the other providers still require independent coverage.
 Assignments with EPContext cache or export configuration keep their existing
 placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate

@@ -1032,14 +1032,22 @@ impl PlacementPlanner {
             .iter()
             .map(|candidate| (candidate.ep, candidate))
             .collect();
+        let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
             if effective_budgets[&ep].is_some()
-                || (fixed_owner.is_none() && candidate.provider.requires_exclusive_graph_claim())
                 || !implicit_host_compiler(candidate.provider.as_ref())
                 || has_governed_host_resources(candidate.provider.as_ref())
             {
                 return Ok(None);
+            }
+            if fixed_owner.is_none()
+                && (whole_only || candidate.provider.requires_exclusive_graph_claim())
+            {
+                if !unpinned {
+                    return Ok(None);
+                }
+                whole_program_owners.insert(ep);
             }
         }
         nxrt_loader::validate_native_source(&source)?;
@@ -1089,7 +1097,7 @@ impl PlacementPlanner {
                     })
             },
         );
-        let offers = match result {
+        let mut offers = match result {
             Ok(offers) => offers,
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
                 tracing::trace!(%error, "declining Host offer discovery");
@@ -1098,16 +1106,15 @@ impl PlacementPlanner {
             Err(error) => return Err(error),
         };
         let mut requires_priced_cover = unpinned && fixed_owner.is_none();
-        if whole_only && fixed_owner.is_none() {
-            // A private-body program has no independent assignments. Keep
-            // the candidate set intact by requiring one exact whole offer
-            // from each eligible owner before pricing any alternative.
-            let offered: BTreeSet<_> = offers.offers().iter().map(|offer| offer.ep()).collect();
-            if !owners.is_subset(&offered) {
-                tracing::trace!("keeping legacy placement for incomplete whole Host offers");
-                return Ok(None);
-            }
-        } else if !ownership_pinned && owners.len() > 1 {
+        // Exclusive providers cannot donate independent work. Compare their
+        // whole programs without dropping any eligible owner from the baseline.
+        if !whole_program_owners.is_empty()
+            && !offers.retain_exact_whole_offers(&whole_program_owners)?
+        {
+            tracing::trace!("keeping legacy placement for incomplete whole Host offers");
+            return Ok(None);
+        }
+        if !ownership_pinned && owners.len() > 1 && !owners.is_subset(&whole_program_owners) {
             // Prove the region search can represent the existing independent
             // assignments without asking providers about standalone kernels.
             let Some(basis) = offers.independent_node_offers(&constraints.pinned_nodes)? else {
@@ -1120,7 +1127,8 @@ impl PlacementPlanner {
                     continue;
                 }
                 if owners.iter().any(|&ep| {
-                    constraints.region_violation(ep, &[node]).is_none()
+                    !whole_program_owners.contains(&ep)
+                        && constraints.region_violation(ep, &[node]).is_none()
                         && hardware_rejection(
                             analysis,
                             &candidates[&ep].hardware_profile,

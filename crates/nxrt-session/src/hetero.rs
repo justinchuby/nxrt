@@ -2209,6 +2209,28 @@ impl HostRegionOffers {
         &self.offers
     }
 
+    pub(crate) fn retain_exact_whole_offers(&mut self, owners: &BTreeSet<EpId>) -> Result<bool> {
+        let cache = source_view_cache(&self.source)?;
+        let view = nxrt_ir::GraphView::new(&self.source, &cache);
+        let ports = OrtGraphView::new(&view);
+        let shape_cuts = HostShapeCuts::new(&self.source);
+        let mut missing = owners.clone();
+        self.offers.retain(|offer| {
+            let ep = offer.ep();
+            if !owners.contains(&ep) {
+                return true;
+            }
+            let admitted = offer.closed
+                && is_exact_whole_host_offer(&ports, self.source.num_nodes(), &offer.claim)
+                && shape_cuts.validate(&offer.claim).is_ok();
+            if admitted {
+                missing.remove(&ep);
+            }
+            admitted
+        });
+        Ok(missing.is_empty())
+    }
+
     /// Keep a schedulable baseline for pinned nodes while allowing every
     /// unpinned node to be assigned independently. Pinned offers may be fused
     /// but must not consume any work whose owner is still open.
