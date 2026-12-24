@@ -14111,6 +14111,7 @@ fn compile_only_host_covers_opt_out_child() {
         compile_only_host_placement_preserves_covers_without_exclusive_offers();
         partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover();
         partially_pinned_device_cover_allows_a_standard_onnx_ml_host_region();
+        partially_pinned_device_placement_does_not_require_a_host_pin();
     }
 }
 
@@ -17890,23 +17891,24 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
         .pin_region(crate::RegionSelector::Nodes([first, last].into()), EpId(0));
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let built = build(mixed.clone(), mixed_control.clone());
-    if !crate::session_build::hetero_placement_env_enabled(true) {
+    let mixed_enabled = crate::session_build::hetero_placement_env_enabled(true);
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    if mixed_enabled {
+        let mut session = built.expect("the exact compiling Host can cover the unpinned bridge");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement[&first], EpId(0));
+        assert_eq!(plan.node_placement[&bridge], EpId(1));
+        assert_eq!(plan.node_placement[&last], EpId(0));
+        assert_eq!(plan.transfers.len(), 2);
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
+        drop(session);
+        assert_eq!(stats()[3], 2);
+        assert!(build(mixed.clone(), mixed_control.clone().exclude_ep(EpId(1))).is_err());
+        assert_eq!(stats()[3], 2, "an excluded Host cannot complete the pins");
+    } else {
         assert!(built.is_err());
         assert_eq!(stats()[3], 0);
-        return;
     }
-    let mut session = built.expect("the exact compiling Host can cover the unpinned bridge");
-    let plan = session.heterogeneous_plan().unwrap();
-    assert_eq!(plan.node_placement[&first], EpId(0));
-    assert_eq!(plan.node_placement[&bridge], EpId(1));
-    assert_eq!(plan.node_placement[&last], EpId(0));
-    assert_eq!(plan.transfers.len(), 2);
-    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
-    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
-    drop(session);
-    assert_eq!(stats()[3], 2);
-    assert!(build(mixed.clone(), mixed_control.clone().exclude_ep(EpId(1))).is_err());
-    assert_eq!(stats()[3], 2, "an excluded Host cannot complete the pins");
 
     let mut all_device = Graph::new();
     all_device.set_opset_import("", 29);
@@ -17917,11 +17919,24 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
         all_device.add_output(output);
         all_device.insert_node(Node::new(NodeId(0), "Neg", vec![Some(input)], vec![output]))
     });
-    let mut session = build(
-        all_device,
-        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0)),
-    )
-    .expect("an all-Device closed cover does not need a Host region");
+    let before_compile = stats()[3];
+    let selector = crate::RegionSelector::Nodes([first].into());
+    let device_pin = PlacementControl::new().pin_region(selector.clone(), EpId(0));
+    let control = if mixed_enabled {
+        device_pin.clone()
+    } else {
+        PlacementControl::new()
+            .pin_region(selector.clone(), EpId(1))
+            .phase_override(
+                crate::PhaseKind::General,
+                crate::PhasePlacementOverride {
+                    pinned_regions: vec![(selector, EpId(0))],
+                    ..Default::default()
+                },
+            )
+    };
+    let mut session = build(all_device.clone(), control)
+        .expect("an all-Device closed cover does not need a Host region");
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.node_placement[&first], EpId(0));
     assert_eq!(plan.node_placement[&second], EpId(0));
@@ -17940,8 +17955,37 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
     assert_eq!(outputs[0].to_vec_f32(), [3.]);
     assert_eq!(outputs[1].to_vec_f32(), [3.]);
     drop(session);
-    assert_eq!(stats()[3], 4);
+    assert_eq!(stats()[3] - before_compile, 2);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    if !mixed_enabled {
+        let before_compile = stats()[3];
+        let conflicting = device_pin
+            .clone()
+            .pin_region(crate::RegionSelector::Nodes([second].into()), EpId(1));
+        assert!(build(all_device.clone(), conflicting).is_err());
+        let limits = OnnxLoadLimits::default();
+        let profiled = PlacementPlanner::new(vec![
+            EpCandidate::from_provider(EpId(0), device.clone()),
+            EpCandidate::from_provider(EpId(1), cpu.clone()).with_remaining_device_bytes(1 << 20),
+        ])
+        .with_control(device_pin.clone())
+        .plan_for_session(
+            &all_device,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                weights: &weights,
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                compare_unpinned_covers: false,
+            }),
+        );
+        assert!(matches!(profiled, Err(SessionError::UnsupportedOp { .. })));
+        assert!(build(all_device, device_pin.max_device_bytes(EpId(0), 1 << 20)).is_err());
+        assert_eq!(stats()[3], before_compile);
+        return;
+    }
 
     let competitor = Arc::new(AcceleratorEp::new(vec!["Relu"]));
     let build_with_competitor = |control| {
