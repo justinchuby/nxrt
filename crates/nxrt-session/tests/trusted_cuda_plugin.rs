@@ -3789,6 +3789,142 @@ fn governed_cuda_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_completes_partially_pinned_custom_source_cover()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_ir::{DeviceId, Dim, linalg_ops::TORCH_ATEN_DOMAIN};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+    use nxrt_session::{
+        DevicePreference, ExecutionProviderOrder, PlacementControl, RegionSelector,
+    };
+    use std::time::{Duration, Instant};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let cuda = Arc::new(
+        governed_legacy_provider_with_host(
+            ledger.clone(),
+            PluginDeviceGeometry::Static,
+            host.clone(),
+        )?
+        .with_mixed_device_placement(64 << 10)?,
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import(TORCH_ATEN_DOMAIN, 1);
+    let count = graph.intern_symbol("count");
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let clamped = graph.create_named_value("clamped", DataType::Float32, static_shape([2, 2]));
+    let inverse = graph.create_named_value("inverse", DataType::Float32, static_shape([2, 2]));
+    let coords = graph.create_named_value(
+        "coords",
+        DataType::Int64,
+        vec![Dim::Static(2), count.into()],
+    );
+    let y = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, inverse, clamped]);
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![clamped]));
+    let mut inv = Node::new(NodeId(0), "linalg_inv", vec![Some(clamped)], vec![inverse]);
+    inv.set_domain(TORCH_ATEN_DOMAIN);
+    let inv = graph.insert_node(inv);
+    let nonzero = graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(inverse)],
+        vec![coords],
+    ));
+    let shape = graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(coords)], vec![y]));
+
+    let mut reference = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Cpu,
+            index: 0,
+        })
+        .build()?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(cuda))
+        .option("optimization", "none")
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(RegionSelector::Nodes([relu].into()), EpId(1))
+                .pin_region(RegionSelector::Nodes([shape].into()), EpId(0)),
+        )
+        .build()?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("expected the partially pinned Device/Host cover");
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected a CUDA region and private Host coordinates");
+    };
+    assert_eq!(
+        (device.ep, device.device, device.nodes.as_slice()),
+        (EpId(1), DeviceId::new(DeviceType::Cuda, 0), &[relu][..])
+    );
+    assert_eq!(
+        (host.ep, host.device, host.nodes.as_slice()),
+        (EpId(0), DeviceId::cpu(), &[inv, nonzero, shape][..])
+    );
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("only the fixed ReLU result may cross from CUDA to Host");
+    };
+    assert_eq!(
+        (edge.value, edge.from_ep, edge.to_ep),
+        (clamped, EpId(1), EpId(0))
+    );
+    assert_eq!(session.graph().node(inv).domain(), TORCH_ATEN_DOMAIN);
+    assert_eq!(
+        session.graph().value(coords).shape(),
+        [Dim::Static(2), count.into()]
+    );
+
+    let before_runs = ledger.used(Tier::Device);
+    let mut lane = session.execution_lane();
+    for (input, expected_shape, expected_inverse) in [
+        ([2., 0., -1., 4.], [2, 2], [0.5, 0., 0., 0.25]),
+        ([4., 2., -3., 2.], [2, 3], [0.25, -0.25, 0., 0.5]),
+        ([8., -3., 0., 2.], [2, 2], [0.125, 0., 0., 0.5]),
+    ] {
+        let x = Tensor::from_f32(&[2, 2], &input)?;
+        let actual = lane.run(&[("x", &x)])?;
+        let expected = reference.run(&[("x", &x)])?;
+        assert_eq!(actual.len(), 3);
+        assert_eq!(actual.len(), expected.len());
+        assert_eq!(actual[0].to_vec_i64(), expected_shape);
+        assert_eq!(actual[1].to_vec_f32(), expected_inverse);
+        assert_eq!(actual[2].to_vec_f32(), input.map(|v| v.max(0.)));
+        for (device, cpu) in actual.iter().zip(&expected) {
+            assert_eq!(device.shape, cpu.shape);
+            assert_eq!(device.as_bytes(), cpu.as_bytes());
+        }
+    }
+    assert!(ledger.used(Tier::Device) > before_runs);
+    let wait_for_charge = |expected| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ledger.used(Tier::Device) != expected && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(ledger.used(Tier::Device), expected);
+    };
+    drop(lane);
+    wait_for_charge(before_runs);
+    drop(session);
+    wait_for_charge(0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_reports_lowered_relu_work() -> Result<(), Box<dyn std::error::Error>> {
     for (opset, dtype) in [
         (17, DataType::Float32),
