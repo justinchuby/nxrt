@@ -259,7 +259,9 @@ tq run bash scripts/hostlock.sh run --owner "$USER" --reason "mixed CUDA capture
 For a correctness check on the same setup, replace the test filter with
 `mixed_cuda_replay_refills_from_published_host_output`. It checks the
 Host-to-Device edge, captured execution on changed inputs, parity with Native
-CPU and the first Host output's lifetime after dropping the lane.
+CPU, and release of the original Device bindings when fixed sequences are
+disabled. The lane then runs eagerly, records a fresh capture, and replays
+with changed inputs while the first Device and Host results remain live.
 
 The eight balanced steady batches per arm time synchronous calls through
 output publication and drop, not individual GPU kernels. A final repeat
