@@ -1,7 +1,11 @@
 #![cfg(target_os = "linux")]
 
+use std::sync::Arc;
+
 use nxrt_ep_api::abi::{PluginDeviceInput, PluginDeviceOutput, PluginOutputDisposition};
+use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{Attribute, DataType, DeviceType, Graph, Node, NodeId, static_shape};
+use nxrt_memory_governor::LeaseLedger;
 use nxrt_session::{DevicePreference, InferenceSession, SessionBuilder, SessionError, Tensor};
 use prost::Message;
 
@@ -105,6 +109,66 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 #[ignore = "requires ROCm, default mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn built_in_rocm_discovers_and_executes_a_mixed_device_cover()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_device_host_device(false)
+}
+
+#[test]
+#[ignore = "requires ROCm, default mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_orders_device_regions_around_a_listed_host()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_device_host_device(true)
+}
+
+struct HostGapCompiler(nxrt_executor::NativeGraphCompiler);
+
+impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
+    fn claim_graph(
+        &self,
+        graph: &Graph,
+        leaf: &dyn nxrt_ep_api::ExecutionProvider,
+    ) -> nxrt_ep_api::Result<Vec<NodeId>> {
+        self.0.claim_graph(graph, leaf)
+    }
+
+    fn claim_host_regions(
+        &self,
+        graph: &Graph,
+        leaf: &dyn nxrt_ep_api::ExecutionProvider,
+        retained: &[&[NodeId]],
+        storage: nxrt_ep_api::TensorBodyOutputStorage,
+        scope: nxrt_ep_api::GraphKernelScope,
+        search: nxrt_ep_api::HostRegionSearch,
+    ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
+        // Make the listed CPU decline the whole probe, but compile genuine
+        // Native CPU regions when the Device provider needs completion.
+        if retained.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.0
+            .claim_host_regions(graph, leaf, retained, storage, scope, search)
+    }
+
+    fn compile_host_region(
+        &self,
+        request: nxrt_ep_api::TensorBodyRequest<'_>,
+        leaf: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        self.0.compile_host_region(request, leaf, context)
+    }
+
+    fn compile(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        leaf: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
+        self.0.compile(request, leaf, shapes, opset)
+    }
+}
+
+fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut source = Graph::new();
     source.set_opset_import("", 11);
     let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -136,16 +200,41 @@ fn built_in_rocm_discovers_and_executes_a_mixed_device_cover()
         vec![Some(magnitude), Some(negative)],
         vec![y],
     ));
-    let mut session = InferenceSession::builder()
-        .model_graph(source, Default::default())
-        .device(DevicePreference::Explicit {
-            device_type: DeviceType::Rocm,
-            index: 0,
-        })
-        .build()?;
+    let (mut session, mut reference, ledger) = if ordered {
+        let weights = Arc::new(nxrt_loader::WeightStore::new());
+        let host = Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())?
+                .with_host_region_compiler(Arc::new(HostGapCompiler(
+                    nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default()),
+                ))),
+        );
+        let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+        let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+        let session = InferenceSession::builder()
+            .model_graph(source.clone(), weights.clone())
+            .execution_providers(nxrt_session::ExecutionProviderOrder::new(host).then(device))
+            .build()?;
+        let reference = InferenceSession::builder()
+            .model_graph(source, weights)
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Cpu,
+                index: 0,
+            })
+            .build()?;
+        (session, Some(reference), Some(ledger))
+    } else {
+        let session = InferenceSession::builder()
+            .model_graph(source, Default::default())
+            .device(DevicePreference::Explicit {
+                device_type: DeviceType::Rocm,
+                index: 0,
+            })
+            .build()?;
+        (session, None, None)
+    };
     let plan = session
         .heterogeneous_plan()
-        .expect("ordinary ROCm selection must choose a mixed cover");
+        .expect("ROCm selection must choose a mixed cover");
     let [head, bridge, tail] = plan.partitions.as_slice() else {
         panic!("expected Device/Host/Device regions: {:?}", plan.partitions);
     };
@@ -155,6 +244,11 @@ fn built_in_rocm_discovers_and_executes_a_mixed_device_cover()
     assert_eq!(bridge.device, nxrt_ir::DeviceId::cpu());
     assert_eq!(bridge.nodes, [neg]);
     assert_eq!(tail.nodes, [mul]);
+    if ordered {
+        assert_eq!(head.ep, nxrt_ep_api::EpId(1));
+        assert_eq!(bridge.ep, nxrt_ep_api::EpId(0));
+        assert_eq!(tail.ep, head.ep);
+    }
     assert_eq!(plan.transfers.len(), 2);
     assert!(
         plan.transfers.iter().any(|edge| edge.value == magnitude
@@ -188,6 +282,14 @@ fn built_in_rocm_discovers_and_executes_a_mixed_device_cover()
         assert_eq!(outputs[1].shape, [1, 2]);
         assert_eq!(outputs[1].to_vec_f32(), values.map(|x| -x.abs()));
         assert_eq!(outputs[2].to_vec_f32(), values);
+        if let Some(reference) = &mut reference {
+            let expected = reference.run(&[("x", &input)])?;
+            assert_eq!(outputs.len(), expected.len());
+            for (device, cpu) in outputs.iter().zip(&expected) {
+                assert_eq!(device.shape, cpu.shape);
+                assert_eq!(device.as_bytes(), cpu.as_bytes());
+            }
+        }
         assert_eq!(
             lane.captured_device_sequence_count(),
             0,
@@ -206,6 +308,11 @@ fn built_in_rocm_discovers_and_executes_a_mixed_device_cover()
         0,
         "this automatic mixed route never attempts recording or replay",
     );
+    drop(lane);
+    drop(session);
+    if let Some(ledger) = ledger {
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
     Ok(())
 }
 
@@ -221,11 +328,10 @@ fn governed_rocm_discovers_mixed_device_cover() -> Result<(), Box<dyn std::error
     check_governed_rocm_mixed_cover(true)
 }
 
-fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::error::Error>> {
-    use std::sync::Arc;
-
+fn governed_rocm_cover_provider(
+    cpu: Arc<CpuExecutionProvider>,
+) -> Result<(nxrt_session::PluginExecutionProvider, Arc<LeaseLedger>), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
-    use nxrt_ep_cpu::CpuExecutionProvider;
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
     use nxrt_session::PluginExecutionProvider;
@@ -246,10 +352,15 @@ fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::e
             PluginDeviceGeometry::Static,
         )
     }?;
+    Ok((PluginExecutionProvider::new(spec, cpu)?, ledger))
+}
+
+fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::error::Error>> {
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
-    let provider = Arc::new(PluginExecutionProvider::new(spec, cpu)?);
+    let (provider, ledger) = governed_rocm_cover_provider(cpu)?;
+    let provider = Arc::new(provider);
     let library = provider.library()?;
     let info = library
         .probe_device_memory(0)?

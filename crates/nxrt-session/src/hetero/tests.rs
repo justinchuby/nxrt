@@ -16080,6 +16080,142 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    let values: Vec<_> = graph.values().keys().collect();
+    for id in values {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let nodes = graph.topological_order().unwrap();
+    let bridge = graph.node(nodes[1]);
+    let bridge_offer = SourceRegionClaim {
+        node_ids: vec![bridge.id()],
+        input_values: bridge.input_values().collect(),
+        output_values: bridge.output_values().collect(),
+        lowered_work: None,
+    };
+    let make_host = || {
+        let mut host = AcceleratorEp::new(vec![]);
+        host.device = DeviceId::cpu();
+        host.host_model_paths = Some(ModelPathLog::default());
+        host.host_offers = Some(Vec::new());
+        host.host_retained_offers = Some(vec![bridge_offer.clone()]);
+        host.return_host_artifact = true;
+        Arc::new(host)
+    };
+    for (hetero, same_host, whole_fallback) in [
+        (true, true, false),
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let label = format!("ordered-implicit-cpu-{hetero}-{same_host}-{whole_fallback}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+        let context = make_host();
+        let listed = if same_host {
+            context.clone()
+        } else {
+            make_host()
+        };
+        let plugin = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), context.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let fallback = whole_fallback.then(|| cpu_slot(2).provider);
+        if hetero && same_host && !whole_fallback {
+            let slots = [
+                ProviderPlacement {
+                    ep: EpId(0),
+                    provider: listed.clone(),
+                },
+                ProviderPlacement {
+                    ep: EpId(1),
+                    provider: plugin.clone(),
+                },
+                cpu_slot(2),
+            ];
+            assert!(matches!(
+                classify_ordered_mixed_placement(&graph, &slots, &OnnxLoadLimits::default()),
+                Ok(PlacementDecision::SingleProvider(EpId(2)))
+            ));
+        }
+        let built = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(listed).then(plugin),
+            false,
+            hetero,
+            fallback.clone(),
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        if hetero && same_host && !whole_fallback {
+            let mut session = built.expect("the implicit CPU cannot mask a listed closed cover");
+            let owner: Arc<dyn ExecutionProvider> = context.clone();
+            assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+            let plan = &session.routing().unwrap().program.plan;
+            assert_eq!(plan.partitions.len(), 3);
+            assert_eq!(
+                plan.transfers
+                    .iter()
+                    .map(|edge| (edge.value, edge.from_ep, edge.to_ep))
+                    .collect::<Vec<_>>(),
+                [
+                    (bridge_offer.input_values[0], EpId(1), EpId(0)),
+                    (bridge_offer.output_values[0], EpId(0), EpId(1)),
+                ]
+            );
+            for (index, region) in plan.partitions.iter().enumerate() {
+                assert_eq!(region.nodes, [nodes[index]]);
+                assert_eq!(region.ep, EpId(u32::from(index != 1)));
+                if index == 1 {
+                    assert!(matches!(
+                        region.execution,
+                        PartitionExecution::CompiledHost(_)
+                    ));
+                } else {
+                    assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+                }
+            }
+            assert_eq!(
+                context.compiled_host_claims.lock().unwrap().as_slice(),
+                std::slice::from_ref(&bridge_offer)
+            );
+            for (value, expected) in [(3., 0.), (-1., -1.), (-2., -2.)] {
+                let input = Tensor::from_f32(&[1], &[value]).unwrap();
+                assert_eq!(
+                    session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                    [expected]
+                );
+            }
+            drop(session);
+            assert_eq!(stats()[3], 2);
+        } else {
+            if let Some(fallback) = &fallback {
+                let session = built.expect("the explicit whole fallback keeps its priority");
+                assert!(Arc::ptr_eq(session.allocation_provider(), fallback));
+                assert!(session.routing().is_none());
+            } else {
+                assert!(
+                    matches!(built, Err(SessionError::OrderedProviderDeclined { .. })),
+                    "{label}"
+                );
+            }
+            assert!(context.compiled_host_claims.lock().unwrap().is_empty());
+            assert_eq!(stats()[3], 0);
+        }
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn region_inventory_compiles_only_uncovered_host_suffix_and_publishes_feedback() {
     use crate::state::{
         GraphStateBinding, StateDecision, StateExtent, TensorSlot, TensorStateSpec,

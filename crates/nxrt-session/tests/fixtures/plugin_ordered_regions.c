@@ -6,7 +6,7 @@ static bool allow_record;
 static uint8_t independent(void) { return 1; }
 
 static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
-    return mode == 20 && !dynamic_scratch && actual == &info && stream;
+    return mode == 20 && !dynamic_scratch && !deferred_negates && actual == &info && stream;
 }
 
 // Only the explicit queues fixture offers the optional cross-stream tail.
@@ -115,13 +115,14 @@ static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
     bool queues = name && !strcmp(name, "queues");
     dynamic_scratch = name && !strcmp(name, "dynamic");
+    deferred_negates = name && !strcmp(name, "negating");
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
     bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(
-        memory, queues || dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
+        memory, queues || dynamic_scratch || deferred_negates || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
     if (stream_change && factory_calls == 3) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
@@ -152,6 +153,7 @@ static OrtStatus *configured(const void *memory, const char *name,
     size_t factories = 0;
     CHECK(CreateEpFactories(name, base, NULL, out, 1, &factories));
     mode = 20;
+    deferred_negates = false;
     no_free_device_memory = name && !strcmp(name, "no-free-memory");
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     duplicate_deferred_claim = name && !strcmp(name, "duplicate-claim");

@@ -679,13 +679,14 @@ fn build_ordered_with_policy(
             return Ok(exec);
         }
         let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
-        if compiled_host_eligible
-            && can_recover_cover
+        let only_implicit_cpu = can_recover_cover
             && matches!(
                 &discovery,
                 Ok(PlacementDecision::SingleProvider(ep))
                     if slots.last().is_some_and(|completion| completion.ep == *ep)
-            )
+            );
+        if compiled_host_eligible
+            && only_implicit_cpu
             && slots
                 .iter()
                 .any(|slot| !slot.provider.device_id().is_host_accessible())
@@ -701,6 +702,19 @@ fn build_ordered_with_policy(
             if let Some(exec) = try_host_cover(&hosts)? {
                 return Ok(exec);
             }
+        }
+        // The implicit completion CPU is not an ordered whole candidate.
+        // Its leaf coverage does not rule out a closed Device/Host cover.
+        if (only_implicit_cpu || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
+            && let Some(exec) = mixed::try_build_ordered_device_host_cover(
+                &graph,
+                &weights,
+                &slots,
+                placement_mode,
+                &selected,
+            )?
+        {
+            return Ok(exec);
         }
         let mixed = match discovery {
             Ok(PlacementDecision::Heterogeneous(plan))
@@ -725,15 +739,6 @@ fn build_ordered_with_policy(
                 .map(Some)
             }
             Err(error @ SessionError::UnsupportedOp { .. }) => {
-                if let Some(exec) = mixed::try_build_ordered_device_host_cover(
-                    &graph,
-                    &weights,
-                    &slots,
-                    placement_mode,
-                    &selected,
-                )? {
-                    return Ok(exec);
-                }
                 if selected.fallback_ep.is_some() {
                     tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");
                     use_configured_whole_fallback = true;
