@@ -534,6 +534,13 @@ GELU before its head LayerNorm. The sequence classifier also uses exact GELU.
 as raw `[1, sequence]` `logits`, one score per token, without sigmoid. Feature
 extraction omits these task heads.
 
+GTE, Jina Embeddings V3, and NomicBERT import token features, masked-language
+logits, and sequence or token classification from original Float32 checkpoints.
+Jina Embeddings V3 also supports extractive question answering. These use the
+shared post-norm encoder with default or linear RoPE and accept original
+separate or fused projection layouts without rewriting checkpoint weights. They do not apply
+embedding-task adapters or sentence-level pooling in the feature route.
+
 ModernBERT preserves fused Q/K/V and GeGLU weights, with separate rotary bases
 for its global and bidirectional local layers. The local mask includes both
 boundaries at distance `local_attention / 2` and combines with the padding

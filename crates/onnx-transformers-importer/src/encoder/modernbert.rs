@@ -15,7 +15,7 @@ use nxrt_mobius::{
         encoder::{
             ClassificationHead, ClassificationTask, EncoderDefinition, EncoderFfn, EncoderHead,
             EncoderLayerDefinition, EncoderNormPlacement, EncoderPooling, EncoderPosEncoding,
-            EncoderPositions, EncoderQkNorm, NormSpec,
+            EncoderPositions, EncoderQkNorm, NormSpec, SplitGateOrder,
         },
     },
     nn::Activation,
@@ -392,7 +392,8 @@ fn definition(
                 ffn_post_norm: None,
                 ffn_pre_dwconv: None,
                 ffn: EncoderFfn::SplitGated {
-                    gate_up: roles.linear(&path("mlp.Wi"), g.gate_up_rows, hidden, mlp_bias)?,
+                    projection: roles.linear(&path("mlp.Wi"), g.gate_up_rows, hidden, mlp_bias)?,
+                    order: SplitGateOrder::GateUp,
                     down: roles.linear(&path("mlp.Wo"), hidden, c.intermediate_size, mlp_bias)?,
                     activation: g.ffn_activation,
                 },
