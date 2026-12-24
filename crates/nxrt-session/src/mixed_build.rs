@@ -905,13 +905,6 @@ pub(super) fn try_build_ordered_device_host_cover(
         else {
             continue;
         };
-        if audit_function_cuts && !plugin.verifies_live_device_functions(graph) {
-            tracing::trace!(
-                provider = plugin.name(),
-                "leaving unverified live functions to ordered compatibility placement"
-            );
-            continue;
-        }
         let Some(completion) = hosts
             .iter()
             .find(|host| Arc::ptr_eq(plugin.host_context(), &host.provider))
@@ -934,7 +927,8 @@ pub(super) fn try_build_ordered_device_host_cover(
         };
         nxrt_loader::validate_native_operators(graph)?;
         // Rediscover after the whole declines; their temporary offers do not
-        // outlive the probes.
+        // outlive the probes. Strict Device geometry verifies live functions
+        // on each isolated candidate against its canonical body and image tag.
         // SAFETY: the Governed arm excludes standard factories and certifies
         // independent Compile batches on this exact pinned image.
         let cover = unsafe {
