@@ -337,11 +337,23 @@ pub struct UnaryMathKernel {
 }
 
 macro_rules! math_factory {
-    ($factory:ident, $variant:expr $(, $work:item)?) => {
+    ($factory:ident, $variant:expr) => {
         /// Factory (no attributes).
         pub struct $factory;
         impl KernelFactory for $factory {
-            $($work)?
+            fn lowered_host_work(
+                &self,
+                graph: &nxrt_ir::Graph,
+                node: &Node,
+            ) -> Option<nxrt_ep_api::KernelStructure> {
+                if !matches!($variant, MathOp::Abs | MathOp::Neg)
+                    || !node.attributes.is_empty()
+                    || !node.overload.is_empty()
+                {
+                    return None;
+                }
+                super::flops::dense_f32_pointwise_work(graph, node, 1)
+            }
 
             fn create(&self, node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
                 Ok(Box::new(UnaryMathKernel {
@@ -353,17 +365,7 @@ macro_rules! math_factory {
     };
 }
 
-math_factory!(
-    AbsFactory,
-    MathOp::Abs,
-    fn lowered_host_work(
-        &self,
-        graph: &nxrt_ir::Graph,
-        node: &Node,
-    ) -> Option<nxrt_ep_api::KernelStructure> {
-        super::flops::dense_f32_pointwise_work(graph, node, 1)
-    }
-);
+math_factory!(AbsFactory, MathOp::Abs);
 math_factory!(NegFactory, MathOp::Neg);
 math_factory!(ReciprocalFactory, MathOp::Reciprocal);
 math_factory!(ExpFactory, MathOp::Exp);

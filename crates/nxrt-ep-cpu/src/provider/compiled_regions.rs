@@ -616,7 +616,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
                     || !node.is_default_domain()
                     || !matches!(
                         node.op_type.as_str(),
-                        "Add" | "Sub" | "Mul" | "Abs" | "Relu" | "Sqrt"
+                        "Add" | "Sub" | "Mul" | "Abs" | "Neg" | "Relu" | "Sqrt"
                     )
                 {
                     return None;
