@@ -234,7 +234,11 @@ Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
 A strict static Device may admit a whole program with fixed public ports,
 static initializers, and known-rank private tensors with symbolic extents.
-The plugin owns that internal geometry. If the whole program declines, an
+The plugin owns that internal geometry.
+If the caller fixes a strict Device owner for a plain tensor graph without
+budget or soft placement controls, an incompatible public boundary is
+reported before querying region coverage.
+If the whole program declines, an
 already governed static registration can look for cuts, but compiles only a
 complete cover with fixed ports and no source shape symbol or relationship
 spanning regions. The same proof applies to caller-selected exact cuts and
