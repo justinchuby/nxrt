@@ -17,7 +17,7 @@ use crate::models::encoder::{
     EmbeddingProjectionOrder, EncoderDefinition, EncoderEmbeddingProjection, EncoderFfn,
     EncoderHead, EncoderLayerDefinition, EncoderNormPlacement, EncoderPooling, EncoderPosEncoding,
     EncoderQkNorm, NonCausalEncoder, NormSpec, PerLayerEmbedInput, PerLayerEmbedLayer,
-    T5CrossDecoderLayer, T5DecoderDefinition,
+    SplitGateOrder, T5CrossDecoderLayer, T5DecoderDefinition,
 };
 use crate::nn::Activation;
 use nxrt_loader::{GgufIndex, GgufMetadataValue as M};
@@ -594,13 +594,15 @@ pub(crate) fn resolve(
             }
         } else if arch == "modern-bert" {
             EncoderFfn::SplitGated {
-                gate_up: req_linear(&tensors, &format!("{stem}.ffn_up"))?,
+                projection: req_linear(&tensors, &format!("{stem}.ffn_up"))?,
+                order: SplitGateOrder::GateUp,
                 down: req_linear(&tensors, &format!("{stem}.ffn_down"))?,
                 activation: modern_bert_act,
             }
         } else if arch == "neo-bert" {
             EncoderFfn::SplitGated {
-                gate_up: req_linear(&tensors, &format!("{stem}.ffn_up"))?,
+                projection: req_linear(&tensors, &format!("{stem}.ffn_up"))?,
+                order: SplitGateOrder::GateUp,
                 down: req_linear(&tensors, &format!("{stem}.ffn_down"))?,
                 activation: Activation::Silu,
             }
@@ -619,7 +621,8 @@ pub(crate) fn resolve(
                 let down_cols = tensors[&down.weight].logical_shape[1];
                 if up_rows == 2 * down_cols {
                     EncoderFfn::SplitGated {
-                        gate_up: up,
+                        projection: up,
+                        order: SplitGateOrder::GateUp,
                         down,
                         activation: Activation::GeluTanh,
                     }
