@@ -2019,7 +2019,7 @@ impl PlacementPlanner {
                     plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(slot.ep))?,
                 )),
                 Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
-                    if crate::hetero::is_plain_region_source(graph)
+                    if crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
                         && crate::hetero::requires_closed_source_regions(
                             slot.provider.as_ref(),
                         )
