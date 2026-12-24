@@ -1723,6 +1723,28 @@ enum DeviceSelection<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PinnedDeviceHostAssignment<'a> {
+    /// Pins fix every owner and there is no standalone alternative.
+    Required(&'a HashMap<NodeId, EpId>),
+    Trial(&'a HashMap<NodeId, EpId>),
+}
+
+impl PinnedDeviceHostAssignment<'_> {
+    fn admit_geometry<T>(self, result: Result<T>) -> Result<Option<T>> {
+        match result {
+            Ok(value) => Ok(Some(value)),
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                if matches!(self, Self::Trial(_)) =>
+            {
+                tracing::trace!(%placement_summary, "declining trial Device/Host geometry");
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
 struct AutomaticDeviceCoverDecline {
     whole_decline: EpError,
     allow_no_cover: bool,
@@ -1776,11 +1798,15 @@ impl SessionPlan {
         graph: &Arc<Graph>,
         weights: &Arc<WeightStore>,
         [host, device]: [&ProviderPlacement; 2],
-        placement: &HashMap<NodeId, EpId>,
+        assignment: PinnedDeviceHostAssignment<'_>,
         build: &DeviceBuild<'_>,
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
         mut visit: impl FnMut(HeterogeneousPlan) -> Result<bool>,
     ) -> Result<bool> {
+        let placement = match assignment {
+            PinnedDeviceHostAssignment::Required(owners)
+            | PinnedDeviceHostAssignment::Trial(owners) => owners,
+        };
         if host.provider.requires_exclusive_graph_claim() {
             return Ok(true);
         }
@@ -1815,15 +1841,12 @@ impl SessionPlan {
         }
         let mut providers = [host.clone(), device.clone()];
         validate_region_source(graph, &providers, build.limits)?;
-        let geometry = match Self::validate_device_cover_owners(host.provider.as_ref(), plugin)
-            .and_then(|()| validate_device_source(graph, plugin))
-        {
-            Ok(geometry) => geometry,
-            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
-                tracing::trace!(%placement_summary, "declining pinned Device/Host geometry");
-                return Ok(true);
-            }
-            Err(error) => return Err(error),
+        let Some(geometry) = assignment.admit_geometry(
+            Self::validate_device_cover_owners(host.provider.as_ref(), plugin)
+                .and_then(|()| validate_device_source(graph, plugin)),
+        )?
+        else {
+            return Ok(true);
         };
         nxrt_loader::validate_native_operators(graph)?;
         let cache = source_view_cache(graph)?;
@@ -1835,13 +1858,15 @@ impl SessionPlan {
                            budget: Option<&mut usize>|
          -> Result<Option<HeterogeneousPlan>> {
             if geometry.needs_cut_proof()
-                && !Self::accept_pinned_geometry(validate_static_values(
-                    graph,
-                    claims
-                        .iter()
-                        .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
-                        .copied(),
-                ))?
+                && assignment
+                    .admit_geometry(validate_static_values(
+                        graph,
+                        claims
+                            .iter()
+                            .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
+                            .copied(),
+                    ))?
+                    .is_none()
             {
                 return Ok(None);
             }
@@ -1879,11 +1904,13 @@ impl SessionPlan {
                 regions
             };
             if geometry.needs_cut_proof()
-                && !Self::accept_pinned_geometry(validate_device_host_cut_shapes(
-                    graph,
-                    &partitions,
-                    offers.iter().map(|offer| offer.claim()),
-                ))?
+                && assignment
+                    .admit_geometry(validate_device_host_cut_shapes(
+                        graph,
+                        &partitions,
+                        offers.iter().map(|offer| offer.claim()),
+                    ))?
+                    .is_none()
             {
                 return Ok(None);
             }
@@ -2000,17 +2027,6 @@ impl SessionPlan {
             Ok(remaining != 0)
         })?;
         Ok(keep_searching)
-    }
-
-    fn accept_pinned_geometry(result: Result<()>) -> Result<bool> {
-        match result {
-            Ok(()) => Ok(true),
-            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
-                tracing::trace!(%placement_summary, "declining pinned Device/Host cuts");
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
     }
 
     pub(crate) fn compile_pinned_device_host_cover(
