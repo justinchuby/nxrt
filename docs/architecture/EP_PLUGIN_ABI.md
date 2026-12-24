@@ -236,8 +236,9 @@ This is cost metadata, not permission to compile, allocate, or execute.
 The ORT ABI and ordinary claim callback are unchanged.
 ROCm reports same-shape floating-point `Add`, `Sub`, and `Mul` when its
 admitted private lowering consists entirely of those kernels and has no
-initializers. Its report describes each single-launch dispatch, not the
-unlowered graph. Other ROCm recipes remain unpriced.
+initializers. Eligible current-opset source uses the same validated recipe.
+Its report describes each single-launch dispatch, not the unlowered graph.
+Other ROCm recipes remain unpriced.
 CUDA reports dense, fixed-shape FP32 `Relu` when the entire admitted
 private lowering consists of those unary kernels and has no initializers.
 CUDA uses that same validated recipe for eligible current-opset source.

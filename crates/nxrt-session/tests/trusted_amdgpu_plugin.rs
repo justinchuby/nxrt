@@ -736,6 +736,13 @@ fn check_rocm_partially_pinned_remainder(
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_reports_work_for_its_lowered_arithmetic_region()
 -> Result<(), Box<dyn std::error::Error>> {
+    for opset in [17, 29] {
+        check_governed_rocm_arithmetic_work(opset)?;
+    }
+    Ok(())
+}
+
+fn check_governed_rocm_arithmetic_work(opset: u64) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
 
@@ -750,7 +757,7 @@ fn governed_rocm_reports_work_for_its_lowered_arithmetic_region()
     let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
     let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
     let mut source = Graph::new();
-    source.set_opset_import("", 17);
+    source.set_opset_import("", opset);
     let [x, doubled, squared, y] = ["x", "doubled", "squared", "y"]
         .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
     source.set_inputs(vec![x]);
@@ -778,7 +785,7 @@ fn governed_rocm_reports_work_for_its_lowered_arithmetic_region()
         .claim()
         .lowered_work
         .as_deref()
-        .expect("AMD reports its lowered recipe");
+        .unwrap_or_else(|| panic!("AMD reports its lowered recipe at source opset {opset}"));
     assert_eq!(work.len(), 2);
     for kernel in work {
         assert_eq!(kernel.bytes_moved, 24);
@@ -786,6 +793,17 @@ fn governed_rocm_reports_work_for_its_lowered_arithmetic_region()
         assert_eq!(kernel.compute_dtype, Some(DataType::Float32));
         assert_eq!(kernel.launch_count, 1);
     }
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    drop(offers);
+
+    let mut other = source.clone();
+    other.node_mut(neg).set_op_type("Abs");
+    let offers = device.strict_device_region_offers(&other, &resolver, None, &[])?;
+    let [offer] = offers.as_slice() else {
+        panic!("the mixed ROCm recipe must still be admitted");
+    };
+    assert_eq!(offer.claim().node_ids.len(), 3);
+    assert!(offer.claim().lowered_work.is_none());
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     drop(offers);
 
@@ -807,7 +825,7 @@ fn governed_rocm_reports_work_for_its_lowered_arithmetic_region()
     assert_eq!(device.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
     assert_eq!(host.nodes, [neg]);
     assert_eq!(plan.transfers.len(), 1);
-    assert_eq!(session.graph().opset_import(""), Some(17));
+    assert_eq!(session.graph().opset_import(""), Some(opset));
     let x = Tensor::from_f32(&[2], &[-3., 2.])?;
     assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-36., -16.]);
     drop(session);
@@ -950,16 +968,19 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::error::Error>> {
-    check_rocm_unpinned_whole_covers(&[0])
+    check_rocm_unpinned_whole_covers(&[0], 17)
 }
 
 #[test]
 #[ignore = "requires two visible ROCm devices and the AMD GPU plugin cdylib"]
 fn governed_rocm_compares_covers_on_distinct_devices() -> Result<(), Box<dyn std::error::Error>> {
-    check_rocm_unpinned_whole_covers(&[0, 1])
+    check_rocm_unpinned_whole_covers(&[0, 1], 29)
 }
 
-fn check_rocm_unpinned_whole_covers(ordinals: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
+fn check_rocm_unpinned_whole_covers(
+    ordinals: &[u32],
+    opset: u64,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_cost_model::{DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
     use nxrt_ir::DeviceId;
     use nxrt_session::{
@@ -1025,7 +1046,7 @@ fn check_rocm_unpinned_whole_covers(ordinals: &[u32]) -> Result<(), Box<dyn std:
     }
 
     let mut source = Graph::new();
-    source.set_opset_import("", 17);
+    source.set_opset_import("", opset);
     let [x, y] = ["x", "y"]
         .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
     source.set_inputs(vec![x]);
