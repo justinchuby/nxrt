@@ -3845,10 +3845,10 @@ struct LeafDecline<'a> {
 
 pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
     graph.model_functions.is_empty()
-        && graph
-            .nodes()
-            .values()
-            .all(|node| node.is_default_domain() && !node.has_runtime_artifact())
+        && graph.nodes().values().all(|node| {
+            (node.is_default_domain() || node.domain() == "ai.onnx.ml")
+                && !node.has_runtime_artifact()
+        })
 }
 
 pub(crate) fn requires_closed_source_regions(provider: &dyn ExecutionProvider) -> bool {

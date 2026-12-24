@@ -187,8 +187,10 @@ transfers and lease retirement. A GPU-free fixture checks the same placement
 trigger and preserves the mixed opt-out, exact context matching, and explicit
 whole fallback. Its Device regions use ordinary compute and flush, not batching.
 
-For plain sources, legacy discovery skips compile-only leaf queries, including
-when reporting the first uncovered node. With one provider and no preselected
+Plain sources can use the default ONNX and `ai.onnx.ml` domains without
+model-local functions or runtime artifacts. For these sources, legacy
+discovery skips compile-only leaf queries, including when reporting the first
+uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
 provider standalone coverage of adjacent tensor operators. Preselected Host
 regions must be disjoint and schedulable and declare a closed, addressable
