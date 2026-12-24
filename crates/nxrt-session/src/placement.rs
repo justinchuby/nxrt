@@ -1098,6 +1098,11 @@ impl PlacementPlanner {
         Ok(HostCoverConstraints { hard, pinned_nodes })
     }
 
+    fn has_executor_placement_fallback(&self, graph: &Graph) -> bool {
+        graph.nodes().is_empty()
+            || (self.candidates.len() == 1 && graph.nodes().values().any(executor_owns_node))
+    }
+
     fn try_plan_controlled_region_cover(
         &self,
         graph: &Graph,
@@ -1381,10 +1386,8 @@ impl PlacementPlanner {
         // A compile-only cohort has no legacy leaf assignment to preserve.
         // Compare its complete covers even without singleton offers or prices.
         let region_only_comparison = fixed_owner.is_none() && region_only_cohort;
-        // A sole provider can still enter the executor's built-in structural
-        // path, independently of whether it offers a compiled tensor cover.
-        let region_only_admission = region_only_cohort
-            && (self.candidates.len() > 1 || !source.nodes().values().any(executor_owns_node));
+        let region_only_admission =
+            region_only_cohort && !self.has_executor_placement_fallback(&source);
         // The private-edge shortcut avoids rebuilding a standalone baseline
         // for legacy candidates. It must not forbid closed split offers when
         // the compile-only cohort already checks its region boundaries.
@@ -1869,6 +1872,19 @@ impl PlacementPlanner {
                         .normalize_validate_source(&mut source, false)?;
                     // A complete cover by the exclusive EP satisfies every valid pin.
                     hard.validate_source(&source)?;
+                    let region_only_admission = crate::hetero::is_plain_region_source(&source)
+                        && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
+                        && !self.has_executor_placement_fallback(&source);
+                    let whole_only = !source.subgraphs().is_empty();
+                    let cover_failure = |detail: &str| {
+                        SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: format!(
+                                "exclusive Host provider '{}' (EpId({})) could not admit the graph: {detail}; select a provider with a complete closed cover or relax require_exclusive",
+                                slot.provider.name(),
+                                ep.0,
+                            ),
+                        }
+                    };
                     let mut candidates = [slot.clone()];
                     let cover = match crate::hetero::plan_ordered_host_cover(
                         &Arc::new(source),
@@ -1880,6 +1896,31 @@ impl PlacementPlanner {
                         None,
                     ) {
                         Ok(Some(plan)) if plan.is_compiled_host_cover() => Some(plan),
+                        Ok(_) if region_only_admission => {
+                            let detail = if whole_only {
+                                "no exact whole Host offer covers the private control-flow bodies"
+                            } else {
+                                "no complete closed Host cover was offered"
+                            };
+                            return Err(cover_failure(detail));
+                        }
+                        Err(SessionError::UnsupportedOp {
+                            domain,
+                            op_type,
+                            node,
+                            opset,
+                            reason,
+                            ..
+                        }) if region_only_admission => {
+                            return Err(cover_failure(&format!(
+                                "{domain}::{op_type} at node {node} (opset {opset}) has no compatible Host offer: {reason}"
+                            )));
+                        }
+                        Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
+                            if region_only_admission =>
+                        {
+                            return Err(error);
+                        }
                         Ok(_)
                         | Err(
                             SessionError::UnsupportedOp { .. }
