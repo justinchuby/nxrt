@@ -250,6 +250,8 @@ compatibility legalization. A budget-only expansion check charges the
 live calls cumulatively against the session's limits without changing the
 source or querying providers. A clean decline or an unproven budget leaves
 the compatibility path available.
+An exclusive Native CPU cover can retain a verified GGUF call without
+charging its unused portable body expansion.
 Explicit node-ID pins can constrain these Host covers in the original source
 coordinates. Pins based on structure retain their compatibility path because
 they may match nodes introduced by expansion. With mixed placement disabled,

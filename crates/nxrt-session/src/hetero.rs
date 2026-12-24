@@ -4028,6 +4028,22 @@ pub(crate) fn is_flat_host_region_source(graph: &Graph) -> bool {
         })
 }
 
+pub(crate) fn host_source_fits_function_expansion_budget(
+    graph: &Graph,
+    limits: &OnnxLoadLimits,
+) -> bool {
+    if !nxrt_executor::contains_model_function_calls(graph) {
+        return true;
+    }
+    #[cfg(test)]
+    PORTABLE_HOST_SOURCE_AUDITS.set(PORTABLE_HOST_SOURCE_AUDITS.get() + 1);
+    if let Err(error) = nxrt_executor::validate_portable_function_expansion(graph, limits) {
+        tracing::trace!(%error, "leaving live function expansion to compatibility placement");
+        return false;
+    }
+    true
+}
+
 pub(crate) fn requires_closed_source_regions(provider: &dyn ExecutionProvider) -> bool {
     provider.as_any().is_some_and(|provider| {
         if let Some(plugin) = provider.downcast_ref::<crate::PluginExecutionProvider>() {
@@ -5033,7 +5049,7 @@ std::thread_local! {
     pub(crate) static ORDERED_DEVICE_COVER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOURCE_LEAF_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(crate) static PORTABLE_HOST_SOURCE_AUDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PORTABLE_HOST_SOURCE_AUDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

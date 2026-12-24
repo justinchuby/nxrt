@@ -1592,9 +1592,8 @@ impl PlacementPlanner {
         nxrt_loader::validate_native_source(&source)?;
         if host_function_source
             && region_only_cohort
-            && let Err(error) = nxrt_executor::validate_portable_function_expansion(&source, limits)
+            && !crate::hetero::host_source_fits_function_expansion_budget(&source, limits)
         {
-            tracing::trace!(%error, "leaving live function expansion to compatibility placement");
             return Ok(None);
         }
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
