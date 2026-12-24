@@ -485,7 +485,9 @@ pub(crate) fn lowered_arithmetic_work(graph: &Graph, node: &Node) -> Option<Kern
     let ([Some(left), Some(right)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
-    let [left, right, output] = [*left, *right, *output].map(|id| graph.value(id));
+    let left = graph.values().get(*left)?;
+    let right = graph.values().get(*right)?;
+    let output = graph.values().get(*output)?;
     let shape = output.tensor_shape()?;
     if [left, right, output]
         .iter()
