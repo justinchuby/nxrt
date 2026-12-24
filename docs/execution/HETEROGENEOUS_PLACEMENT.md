@@ -308,10 +308,11 @@ older standard ONNX singletons not already claimed, in source order. This check
 skips source initializer inputs; the offers still need exact confirmation.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
-For unprepared sources without live function calls, legacy priority and scored
-discovery skip compile-only leaf queries, including for custom-domain operators
-and when reporting the first uncovered node. Runtime artifacts and markers
-still use provider admission so missing or invalid artifacts retain their diagnostics.
+After function legalization, legacy priority and scored discovery skip
+compile-only leaf queries for ordinary source nodes. Only runtime
+artifacts and markers, including `EPContext`, use provider leaf admission so
+missing or invalid artifacts retain their diagnostics. The artifact does not
+enable leaf probing for its source neighbors.
 With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
 provider standalone coverage of adjacent tensor operators. Preselected Host

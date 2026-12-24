@@ -2026,12 +2026,13 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
 
     /// Adapt native leaf support into closed source offers for the existing
     /// mixed executor. Keep previously selected regions indivisible and inspect
-    /// only uncovered nodes. Graph-backed claims are not included.
+    /// only uncovered nodes. The caller supplies the compatibility admission
+    /// rule; graph-backed claims are not included.
     pub fn offer_native_leaf_regions<'regions>(
         &self,
         ep: &dyn ExecutionProvider,
         retained: impl IntoIterator<Item = &'regions [NodeId]>,
-        mut host_owned: impl FnMut(&Node) -> bool,
+        mut rejection: impl FnMut(&Node) -> Option<std::borrow::Cow<'static, str>>,
         mut decline: impl FnMut(NodeId, std::borrow::Cow<'static, str>),
     ) -> Result<NativeLeafRegionOffers> {
         let total = self.view.nodes().len();
@@ -2046,10 +2047,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             {
                 continue;
             }
-            if !host_owned(node)
-                && let crate::KernelMatch::Unsupported { reason } =
-                    crate::capability::node_capability(self.view.graph(), node, ep)
-            {
+            if let Some(reason) = rejection(node) {
                 decline(node.id(), reason);
                 continue;
             }
