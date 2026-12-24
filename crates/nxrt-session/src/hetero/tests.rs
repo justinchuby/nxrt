@@ -15618,17 +15618,18 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
             "plugin_ordered_regions.c",
         );
         let (fixture, ledger, stats) = deferred_region_provider(path, profile);
-        let host = cpu_slot(3).provider;
+        let host = cpu_slot(4).provider;
         let provider =
             crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone()).unwrap();
         let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
         let order = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
             .then(Arc::new(AcceleratorEp::new(vec![])))
-            .then(device);
+            .then(device)
+            .then(Arc::new(AcceleratorEp::new(vec![])));
         let fallback = if matching_host {
             host.clone()
         } else {
-            cpu_slot(3).provider
+            cpu_slot(4).provider
         };
         let built = crate::session_build::build_ordered_with_mode(
             graph.clone(),
@@ -15641,7 +15642,14 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
             &OnnxLoadLimits::default(),
         );
         if !hetero_enabled || !matching_host {
-            assert!(built.is_err(), "{label}");
+            let error = built
+                .err()
+                .expect("retain the configured whole CPU fallback");
+            assert!(
+                matches!(&error, SessionError::UnsupportedOp { op_type, .. }
+                if op_type == "Deferred"),
+                "{label}: {error}"
+            );
             assert_eq!(stats()[3], 0, "{label}");
         } else if profile == "fail-compile" {
             let error = built
@@ -15667,7 +15675,7 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
                 assert_eq!(region.nodes, [id]);
                 assert_eq!(region.execution, PartitionExecution::CompiledDevice);
             }
-            assert_eq!(middle.ep, EpId(3));
+            assert_eq!(middle.ep, EpId(4));
             assert_eq!(middle.nodes, [bridge]);
             assert!(matches!(
                 middle.execution,
@@ -15678,7 +15686,7 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
                     .iter()
                     .map(|edge| (edge.value, edge.from_ep, edge.to_ep))
                     .collect::<Vec<_>>(),
-                [(y, EpId(2), EpId(3)), (z, EpId(3), EpId(2))]
+                [(y, EpId(2), EpId(4)), (z, EpId(4), EpId(2))]
             );
             for (value, expected) in [(-4., 1.), (3., 5.)] {
                 let input = Tensor::from_f32(&[1], &[value]).unwrap();

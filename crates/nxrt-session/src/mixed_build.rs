@@ -761,8 +761,10 @@ pub(super) fn try_build_ordered_device_host_cover(
             continue;
         }
         nxrt_loader::validate_native_operators(graph)?;
-        // SAFETY: certification checked independent Compile batches on this
-        // exact governed image; no standard factory can enter this retry.
+        // Rediscover after the whole declines; their temporary offers do not
+        // outlive the probes.
+        // SAFETY: the Governed arm excludes standard factories and certifies
+        // independent Compile batches on this exact pinned image.
         let cover = unsafe {
             SessionPlan::build_automatic_for_session(
                 graph,
