@@ -18806,6 +18806,20 @@ fn mixed_partial_pin_keeps_verified_functions_on_device_and_completes_the_host_t
             "{error:?}"
         );
     }
+    let full_after_propagation =
+        pin(EpId(1)).pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(0));
+    let mut conflicting = source.clone();
+    let extent = conflicting.intern_symbol("projection_extent");
+    conflicting.value_mut(projection).set_shape(vec![
+        nxrt_ir::Dim::Static(1),
+        nxrt_ir::Dim::Symbolic(extent),
+    ]);
+    assert!(matches!(
+        build(conflicting, full_after_propagation.clone()),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("pins would split non-fixed source value")
+    ));
+
     // SAFETY: this test owns the matching fixture image and the hook has no arguments.
     unsafe {
         let image = libloading::Library::new(&path).unwrap();
@@ -18814,8 +18828,6 @@ fn mixed_partial_pin_keeps_verified_functions_on_device_and_completes_the_host_t
             .unwrap();
         decline_projection();
     }
-    let full_after_propagation =
-        pin(EpId(1)).pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(0));
     let Err(error) = build(source, full_after_propagation) else {
         panic!("a clean Device decline must leave the compatibility diagnostic");
     };
@@ -18830,6 +18842,157 @@ fn mixed_partial_pin_keeps_verified_functions_on_device_and_completes_the_host_t
         "{error:?}"
     );
     assert_eq!(stats()[3], 1);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls() {
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "mixed-device-native-host-portable-functions",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (mut source, projection) = retained_device_projection_source(false);
+    let projected = source.outputs()[0];
+    let negated = source.create_named_value("negated", DataType::Float32, static_shape([1, 1]));
+    let restored = source.create_named_value("restored", DataType::Float32, static_shape([1, 1]));
+    let y = source.create_named_value("y_abs", DataType::Float32, static_shape([1, 1]));
+    let declaration = onnx::FunctionProto {
+        name: "LocalNeg".into(),
+        domain: "test.local".into(),
+        input: vec!["x".into()],
+        output: vec!["y".into()],
+        opset_import: vec![onnx::OperatorSetIdProto {
+            domain: String::new(),
+            version: 29,
+        }],
+        node: vec![onnx::NodeProto {
+            op_type: "Neg".into(),
+            input: vec!["x".into()],
+            output: vec!["y".into()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let function =
+        nxrt_loader::build_model_function(&declaration, Some(12), Arc::from([])).unwrap();
+    source.set_opset_import("test.local", 1);
+    source.model_functions.insert(function.key(), function);
+    let mut local = Node::new(NodeId(0), "LocalNeg", vec![Some(projected)], vec![negated]);
+    local.set_domain("test.local");
+    let local = source.insert_node(local);
+    let mut second = Node::new(NodeId(0), "LocalNeg", vec![Some(negated)], vec![restored]);
+    second.set_domain("test.local");
+    let second = source.insert_node(second);
+    let abs = source.insert_node(Node::new(NodeId(0), "Abs", vec![Some(restored)], vec![y]));
+    source.set_outputs(vec![negated, y]);
+
+    // Each one-node expansion adds five nodes: the call snapshot,
+    // declaration and body snapshot, isolated body, and inlined node.
+    let max_nodes = source.num_nodes()
+        + source
+            .model_functions
+            .values()
+            .map(|f| f.declaration.node.len() + f.body.num_nodes())
+            .sum::<usize>()
+        + 2 * 5;
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let pinned_device = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([projection].into()), EpId(1));
+    let pinned_both = pinned_device.clone().pin_region(
+        crate::RegionSelector::Nodes([local, second].into()),
+        EpId(0),
+    );
+    let build = |graph, control, max_nodes| {
+        crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
+            )
+            .load_limits(OnnxLoadLimits {
+                expanded_nodes: std::num::NonZeroUsize::new(max_nodes).unwrap(),
+                ..OnnxLoadLimits::default()
+            })
+            .placement_control(control)
+            .build()
+    };
+    for (control, limit) in [
+        (pinned_device, max_nodes),
+        (pinned_both.clone(), max_nodes - 1),
+    ] {
+        let Err(error) = build(source.clone(), control, limit) else {
+            panic!("the portable Host calls must be pinned and their expansions funded");
+        };
+        assert!(
+            matches!(
+                error,
+                SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    maximum,
+                    ..
+                }) if maximum == limit
+            ),
+            "{error:?}"
+        );
+    }
+    let mut conflict = source.clone();
+    let extent = conflict.intern_symbol("projection_extent");
+    conflict.value_mut(projected).set_shape(vec![
+        nxrt_ir::Dim::Static(1),
+        nxrt_ir::Dim::Symbolic(extent),
+    ]);
+    let Err(error) = build(conflict, pinned_both.clone(), max_nodes) else {
+        panic!("opposite pins cannot split a non-fixed projection");
+    };
+    assert!(
+        matches!(
+            error,
+            SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                maximum,
+                ..
+            }) if maximum == max_nodes
+        ),
+        "{error:?}"
+    );
+    assert_eq!(stats()[3], 0);
+
+    let mut session = build(source, pinned_both, max_nodes)
+        .expect("only the pinned portable Host calls need expansion funding");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected the retained Device call and privately expanded Host tail");
+    };
+    assert_eq!(
+        (device.ep, device.nodes.as_slice()),
+        (EpId(1), &[projection][..])
+    );
+    assert!(device.is_compiled_device());
+    assert_eq!(
+        (host.ep, host.nodes.as_slice()),
+        (EpId(0), &[local, second, abs][..])
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("only the fixed projection can cross the cut");
+    };
+    assert_eq!(transfer.value, projected);
+    let x = Tensor::from_f32(&[1, 32], &[1.; 32]).unwrap();
+    let output = session.run(&[("x", &x)]).unwrap();
+    assert_eq!(output[0].to_vec_f32(), [-64.]);
+    assert_eq!(output[1].to_vec_f32(), [64.]);
+    drop(session);
+    assert_eq!(stats()[3], 1);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

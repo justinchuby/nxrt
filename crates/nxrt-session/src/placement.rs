@@ -21,7 +21,7 @@
 //! Convex partitioning and transfer deduplication reuse [`crate::hetero`]
 //! directly so there is one single partitioning mechanism across the runtime.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -856,14 +856,14 @@ fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
             || governed_device_cohort_host(providers.iter()).is_some())
 }
 
-fn pinned_live_function_owner(
+fn pinned_live_functions(
     source: &Graph,
     pinned: &HashMap<NodeId, (EpId, String)>,
-) -> Option<EpId> {
+) -> Option<Vec<(NodeId, EpId)>> {
     if !crate::hetero::is_unprepared_region_source(source) {
         return None;
     }
-    let mut owners = source
+    let calls = source
         .nodes()
         .iter()
         .filter(|(_, node)| {
@@ -871,9 +871,9 @@ fn pinned_live_function_owner(
                 .model_functions
                 .contains_key(&nxrt_ir::ModelFunctionKey::from_node(node))
         })
-        .map(|(id, _)| pinned.get(&id).map(|(ep, _)| *ep));
-    let owner = owners.next()??;
-    owners.all(|ep| ep == Some(owner)).then_some(owner)
+        .map(|(id, _)| pinned.get(&id).map(|(ep, _)| (id, *ep)))
+        .collect::<Option<Vec<_>>>()?;
+    (!calls.is_empty()).then_some(calls)
 }
 
 fn certify_governed_cover_devices<'a>(
@@ -1233,19 +1233,19 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
-            // Every live call must stay in a verified Device offer so the
-            // unassigned Host remainder needs no portable expansion.
-            let pinned_call_owner = (!whole_only
+            // Pin every live call before deciding which calls need portable
+            // expansion and which must be retained by the Device.
+            let pinned_calls = (!whole_only
                 && !unprepared_source
                 && !fully_pinned
                 && hard.pins_use_source_node_ids())
-            .then(|| pinned_live_function_owner(&source, &pinned))
+            .then(|| pinned_live_functions(&source, &pinned))
             .flatten();
             let region_only = !whole_only
                 && assigned.iter().all(|slot| {
                     crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
                 })
-                && (unprepared_source || pinned_call_owner.is_some());
+                && (unprepared_source || pinned_calls.is_some());
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
             if (fully_pinned || region_only)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
@@ -1257,12 +1257,35 @@ impl PlacementPlanner {
                     .copied()
                     .filter(|slot| slot.ep != host.ep && fits_pins(host.ep, slot.ep))
                 && let Some(first_device) = devices.clone().next()
-                && if let Some(owner) = pinned_call_owner {
+                && if let Some(calls) = &pinned_calls {
                     nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                         .graph(&source, 0)?;
-                    owner == first_device.ep
-                        && resident_device_plugin(first_device.provider.as_ref())
-                            .is_some_and(|plugin| plugin.verifies_live_device_functions(&source))
+                    let retained: HashSet<_> = calls
+                        .iter()
+                        .filter_map(|&(id, ep)| (ep == first_device.ep).then_some(id))
+                        .collect();
+                    let portable_fits = !retained.is_empty()
+                        && (retained.len() == calls.len()
+                            || {
+                                match nxrt_executor::validate_portable_function_expansion_with_retained(
+                            &source, limits, &retained,
+                        ) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::trace!(%error, "leaving live function expansion to compatibility placement");
+                                false
+                            }
+                        }
+                            });
+                    portable_fits
+                        && resident_device_plugin(first_device.provider.as_ref()).is_some_and(
+                            |plugin| {
+                                plugin.verifies_device_function_members(
+                                    &source,
+                                    retained.iter().copied(),
+                                )
+                            },
+                        )
                 } else {
                     true
                 }
@@ -1276,7 +1299,17 @@ impl PlacementPlanner {
                 // complete custom assignment keeps the existing exact trial.
                 let infer_owners = region_only && (!fully_pinned || plain_source);
                 let mut assignment = if infer_owners {
-                    crate::hetero::propagate_fixed_cut_pins(&source, assignment)?
+                    match crate::hetero::propagate_fixed_cut_pins(&source, assignment) {
+                        Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
+                            if pinned_calls.as_ref().is_some_and(|calls| {
+                                calls.iter().any(|&(_, ep)| ep == host.ep)
+                            }) =>
+                        {
+                            tracing::trace!(%error, "leaving live function placement to compatibility placement");
+                            return Ok(None);
+                        }
+                        result => result?,
+                    }
                 } else {
                     assignment
                 };
