@@ -1302,20 +1302,12 @@ impl PlacementPlanner {
                 .find(|slot| slot.ep == ep)
                 .and_then(|slot| slot.provider.as_any())
                 .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
-            && matches!(
-                plugin.device_placement()?,
-                Some(crate::plugin_provider::DevicePlacement::Governed(_))
-            ) {
+            && plugin.device_placement()?.is_some()
+            && let Some(device) =
+                plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(ep))?
+        {
             match crate::hetero::validate_device_source(graph, plugin) {
-                Ok(()) => {
-                    let device = plugin
-                        .region_device(crate::hetero::DeviceCoverPolicy::DeviceOnly(ep))?
-                        .ok_or_else(|| SessionError::Internal(format!(
-                            "governed Device assignment to EpId({}) has no registered ordinal; select a provider with a fixed Device binding",
-                            ep.0,
-                        )))?;
-                    Some((ep, device))
-                }
+                Ok(()) => Some((ep, device)),
                 Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                     tracing::trace!(%placement_summary, "keeping legacy placement for this Device assignment");
                     None

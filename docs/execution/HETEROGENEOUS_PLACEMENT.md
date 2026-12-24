@@ -160,10 +160,12 @@ provider may offer a private Host root or compile the graph. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
-For an eligible exclusive assignment with no separate planning budget or resource
-scope, the governed Device provider proves coverage directly during session
-construction. The planner records the assigned owner without asking for
-standalone kernels or estimating work from the source nodes.
+For an eligible exclusive assignment with no separate planning budget or
+resource scope, a Device provider with a bound ordinal proves coverage during
+session construction. The planner records the assigned owner without asking
+for standalone kernels or estimating work from the source nodes. A bound
+standard factory still has to claim the whole graph and is not probed or
+replaced to recover a partial claim.
 An eligible exclusive Host assignment without a finite budget can keep a
 complete set of declared regions instead of probing standalone ops. Pins must
 name the assigned provider. The planner validates their source references
