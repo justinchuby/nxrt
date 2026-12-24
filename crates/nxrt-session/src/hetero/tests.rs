@@ -16600,6 +16600,105 @@ fn routed_verify_retiring_one_recording_keeps_the_other_lane_replaying() {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
+fn declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry() {
+    use nxrt_memory_api::Tier;
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "verify-recording-decline",
+        "plugin_ordered_regions.c",
+    );
+    let (mut session, ledger, stats) = deferred_region_session(path.clone(), "record", true);
+    // SAFETY: this test owns the fixture image. The synchronous callback
+    // only changes whether the next recording is admitted.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let allow_recording = |allowed| unsafe {
+        image
+            .get::<unsafe extern "C" fn(u8)>(b"fixture_allow_recording\0")
+            .unwrap()(u8::from(allowed));
+    };
+    let recording_stats = || {
+        let mut counts = [0; 2];
+        // SAFETY: the fixture writes exactly two size_t counts without retaining the slice.
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_recording_stats\0")
+                .unwrap()(counts.as_mut_ptr());
+        }
+        counts
+    };
+
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let _span = trace.span("test.verify_recording_decline", "test");
+    let (mut primary, mut verify) = session.execution_lanes_with_verify().unwrap();
+    for lane in [&mut primary, &mut verify] {
+        lane.enable_fixed_sequence_capture().unwrap();
+    }
+    let a = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let idx = Tensor::from_i64(&[1], &[0]).unwrap();
+    let step = |lane: &mut SessionExecutionLane<'_>, value: f32| {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let outputs = lane.run(&[("x", &x), ("a", &a), ("idx", &idx)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [value + 5.]);
+        assert_eq!(outputs[1].to_vec_f32(), [value + 1.]);
+        outputs
+    };
+
+    let primary_snapshot = step(&mut primary, 1.);
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    allow_recording(false);
+    let verify_snapshot = step(&mut verify, 8.);
+    assert_eq!(verify.captured_device_sequence_count(), 0);
+    assert_eq!(recording_stats(), [1, 1]);
+    step(&mut primary, 2.);
+    assert_eq!(recording_stats(), [1, 2]);
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    assert_eq!(ledger.used(Tier::Device), 16);
+    let warm = stats();
+
+    allow_recording(true);
+    step(&mut verify, 3.);
+    assert_eq!(verify.captured_device_sequence_count(), 0);
+    assert_eq!(recording_stats(), [1, 2]);
+    assert!(verify.request_fixed_sequence_recapture(0).unwrap());
+    step(&mut verify, 4.);
+    assert_eq!(verify.captured_device_sequence_count(), 1);
+    assert_eq!(recording_stats(), [1, 3]);
+    step(&mut primary, 5.);
+    assert_eq!(primary.captured_device_sequence_count(), 1);
+    assert_eq!(stats()[0], warm[0], "retry must reuse the prepared ports");
+    assert_eq!(stats()[3], warm[3], "retry must not recompile either lane");
+    assert_eq!(
+        events
+            .events()
+            .iter()
+            .filter(|event| event.name == "session.fixed_device_sequence_prepare")
+            .map(|event| {
+                let args = event.args.as_ref().unwrap();
+                (
+                    args["captured"].as_bool().unwrap(),
+                    args["recapture"].as_bool().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>(),
+        [(true, false), (false, false), (true, true)]
+    );
+    assert!(verify.retire_fixed_sequence_capture(0).unwrap());
+    assert_eq!(verify.captured_device_sequence_count(), 0);
+    assert_eq!(ledger.used(Tier::Device), 16);
+    drop(verify);
+    assert_eq!(ledger.used(Tier::Device), 8);
+    step(&mut primary, 6.);
+    assert_eq!(recording_stats(), [1, 5]);
+    drop(primary);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    assert_eq!(primary_snapshot[0].to_vec_f32(), [6.]);
+    assert_eq!(primary_snapshot[1].to_vec_f32(), [2.]);
+    assert_eq!(verify_snapshot[0].to_vec_f32(), [13.]);
+    assert_eq!(verify_snapshot[1].to_vec_f32(), [9.]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
 fn routed_verify_shares_device_program_and_isolates_execution_resources() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(

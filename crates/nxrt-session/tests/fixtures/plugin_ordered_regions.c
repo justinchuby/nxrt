@@ -3,7 +3,13 @@
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
 static bool allow_record;
+static size_t declined_recordings, graph_replays;
 static bool independent_enabled = true;
+void fixture_allow_recording(uint8_t allowed) { allow_record = allowed != 0; }
+void fixture_recording_stats(size_t *out) {
+    out[0] = declined_recordings;
+    out[1] = graph_replays;
+}
 void fixture_disable_independent_compute_infos(void) { independent_enabled = false; }
 static uint8_t independent(void) { return independent_enabled ? 1 : 0; }
 
@@ -79,8 +85,12 @@ static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
                                   const OrtNodeComputeInfo *const *infos, size_t count,
                                   void *context, NxrtRecordBoundDeviceCallsV1 record, void **out) {
     *out = NULL;
-    if (!allow_record || count != 1 || !ordered(infos[0], handle))
+    if (count != 1 || !ordered(infos[0], handle))
         return NULL;
+    if (!allow_record) {
+        ++declined_recordings;
+        return NULL;
+    }
     struct ResidentStream *stream = (struct ResidentStream *)handle;
     struct DeferredCall *call = calloc(1, sizeof(*call));
     if (!call) return api->CreateStatus(ORT_FAIL, "fixture record allocation failed");
@@ -98,6 +108,7 @@ static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
 
 static OrtStatus *replay_deferred(const void *executable) {
     const struct DeferredCall *call = executable;
+    ++graph_replays;
     *call->y = *call->x;
     call->stream->pending = call->y;
     call->stream->fail_flush = *call->x == -2;
