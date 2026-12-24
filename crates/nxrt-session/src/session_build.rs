@@ -245,13 +245,14 @@ pub(super) fn explicit_mixed_cpu_owner(
         .find(|slot| slot.provider.device_type() == DeviceType::Cpu)
 }
 
-fn ordered_source_requires_closed_regions(graph: &Graph, slots: &[ProviderPlacement]) -> bool {
-    let Some((_, requested)) = slots.split_last() else {
-        return false;
-    };
+fn ordered_closed_region_candidates<'a>(
+    graph: &Graph,
+    slots: &'a [ProviderPlacement],
+) -> Option<&'a [ProviderPlacement]> {
+    let (_, requested) = slots.split_last()?;
     // Private artifacts and model-local functions need the compatibility
     // path. A non-Host binding could also trigger a separate Host retry.
-    !requested.is_empty()
+    (!requested.is_empty()
         && !graph.nodes().is_empty()
         && crate::hetero::is_plain_region_source(graph)
         && slots
@@ -259,7 +260,8 @@ fn ordered_source_requires_closed_regions(graph: &Graph, slots: &[ProviderPlacem
             .all(|slot| slot.provider.device_id().is_host_accessible())
         && requested
             .iter()
-            .all(|slot| crate::hetero::requires_closed_source_regions(slot.provider.as_ref()))
+            .all(|slot| crate::hetero::requires_closed_source_regions(slot.provider.as_ref())))
+    .then_some(requested)
 }
 
 #[cfg(test)]
@@ -449,7 +451,7 @@ fn build_ordered_with_policy(
         hetero_enabled: false,
         ..placement_mode
     };
-    let mut selected = BuildEnvironment {
+    let selected = BuildEnvironment {
         load_limits: *limits,
         fallback_ep,
         node_state_scope: None,
@@ -672,6 +674,20 @@ fn build_ordered_with_policy(
         );
     }
     let graph = Arc::new(graph);
+    // The configured terminal fallback runs whole, without reopening placement.
+    let build_terminal_fallback =
+        |graph, weights, mut selected: BuildEnvironment, primary_decline| {
+            let cpu = selected.fallback_ep.take().ok_or(primary_decline)?;
+            mixed::build_whole_candidate(
+                Arc::unwrap_or_clone(graph),
+                weights,
+                cpu,
+                SessionBuildEnvironment {
+                    placement_mode: whole(Selection::Automatic),
+                    selected,
+                },
+            )
+        };
     let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
     let no_terminal_whole_fallback =
         !primary_has_legacy_whole_fallback && selected.fallback_ep.is_none();
@@ -734,11 +750,24 @@ fn build_ordered_with_policy(
                 &selected,
             )
         };
-        // A compile-only list cannot form an extracted split, and the implicit
-        // CPU has no authority to run the graph alone. Once closed offers
-        // decline, report the original provider decline instead of probing it.
-        if no_terminal_whole_fallback && ordered_source_requires_closed_regions(&graph, &slots) {
-            return try_device_cover()?.ok_or(primary_decline);
+        if !primary_has_legacy_whole_fallback
+            && let Some(requested) = ordered_closed_region_candidates(&graph, &slots)
+        {
+            if no_terminal_whole_fallback {
+                // The implicit CPU cannot run the graph alone.
+                return try_device_cover()?.ok_or(primary_decline);
+            }
+            if compiled_host_eligible
+                && requested.iter().all(|slot| {
+                    let provider = slot.provider.as_ref();
+                    provider.host_region_compiler().is_some()
+                        && crate::plugin_provider::resident_device_plugin(provider).is_none()
+                })
+            {
+                // Only the terminal fallback could offer standalone kernels.
+                // Host cover discovery already checked source limits and cuts.
+                return build_terminal_fallback(graph, weights, selected, primary_decline);
+            }
         }
         let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
         let only_implicit_cpu = no_terminal_whole_fallback
@@ -841,20 +870,8 @@ fn build_ordered_with_policy(
             selected,
         )
         .map(SessionPlan::direct)
-    } else if let Some(cpu) = selected.fallback_ep.take() {
-        // The configured terminal fallback runs whole. Do not reopen
-        // Host-cover discovery after the ordered candidates have declined.
-        mixed::build_whole_candidate(
-            Arc::unwrap_or_clone(graph),
-            weights,
-            cpu,
-            SessionBuildEnvironment {
-                placement_mode: whole(Selection::Automatic),
-                selected,
-            },
-        )
     } else {
-        Err(primary_decline)
+        build_terminal_fallback(graph, weights, selected, primary_decline)
     }
 }
 

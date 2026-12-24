@@ -103,6 +103,7 @@ struct AcceleratorEp {
     missing_leaf_handler: bool,
     device: DeviceId,
     reported_device_type: Option<DeviceType>,
+    resident_plugin: Option<crate::PluginExecutionProvider>,
     legacy_default_domain: Option<&'static str>,
     legacy_optimizer_decline: Option<&'static str>,
     host_rollback_failure: bool,
@@ -158,6 +159,7 @@ impl AcceleratorEp {
             // the device id differs from CPU:0 for transfer planning.
             device: DeviceId::new(DeviceType::Mlx, 0),
             reported_device_type: None,
+            resident_plugin: None,
             legacy_default_domain: None,
             legacy_optimizer_decline: None,
             host_rollback_failure: false,
@@ -249,6 +251,12 @@ impl ExecutionProvider for AcceleratorEp {
         self.host_model_paths
             .as_ref()
             .map(|_| self as &dyn nxrt_ep_api::HostRegionCompiler)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.resident_plugin
+            .as_ref()
+            .map(|plugin| plugin as &dyn std::any::Any)
     }
 
     fn handles_ep_context_in_custom_passes(&self) -> bool {
@@ -13674,6 +13682,74 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
 }
 
 #[test]
+fn ordered_compile_only_hosts_keep_the_configured_fallback_without_leaf_discovery() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for (retain, compiling_fallback) in [(false, false), (false, true), (true, false)] {
+        let compiled = Arc::new(AtomicUsize::new(0));
+        let provider = |op, requires_retained| {
+            Arc::new(
+                CpuExecutionProvider::initialized_with_resources(Default::default())
+                    .unwrap()
+                    .with_host_region_compiler(Arc::new(SubsetCompiler {
+                        native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                        op,
+                        requires_retained,
+                        compiled: compiled.clone(),
+                        fail_compile: Arc::new(Default::default()),
+                        work_requests: None,
+                    })),
+            )
+        };
+        let order = crate::ExecutionProviderOrder::new(provider("Neg", !retain))
+            .then(provider("Abs", true));
+        let fallback: Arc<dyn ExecutionProvider> = if compiling_fallback {
+            linked_compile_only_cpu(&weights, limits)
+        } else {
+            cpu_slot(2).provider
+        };
+        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order,
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            ORDERED_LEGACY_DISCOVERY_CALLS.get(),
+            before,
+            "a fallback-only standalone assignment cannot produce a split"
+        );
+        assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+        assert_eq!(compiled.load(Ordering::SeqCst), usize::from(retain));
+        if retain {
+            let plan = &session.routing().unwrap().program.plan;
+            assert_eq!(
+                plan.partitions
+                    .iter()
+                    .map(|region| region.ep)
+                    .collect::<Vec<_>>(),
+                [EpId(0), EpId(2)]
+            );
+            assert!(plan.is_compiled_host_cover());
+        } else {
+            assert!(session.single().is_some());
+        }
+        let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
     let mut graph = build_chain(&["Relu"]);
     graph.set_opset_import("fixture.relu", 1);
@@ -21059,6 +21135,69 @@ fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
         drop(session);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_host_compiler_does_not_shadow_a_resident_device_retry() {
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-host-wrapper-with-resident-device",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let plugin = crate::PluginExecutionProvider::new(fixture.spec().clone(), fallback.clone())
+        .unwrap()
+        .with_mixed_device_placement(0)
+        .unwrap();
+    let mut wrapper = AcceleratorEp::new(vec![]);
+    wrapper.device = plugin.device_id();
+    wrapper.reported_device_type = Some(plugin.device_type());
+    wrapper.resident_plugin = Some(plugin);
+    wrapper.host_model_paths = Some(ModelPathLog::default());
+    let other = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_host_region_compiler(Arc::new(SubsetCompiler {
+            native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+            op: "Abs",
+            requires_retained: true,
+            compiled: Arc::new(Default::default()),
+            fail_compile: Arc::new(Default::default()),
+            work_requests: None,
+        }));
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights,
+        crate::ExecutionProviderOrder::new(Arc::new(wrapper)).then(Arc::new(other)),
+        false,
+        true,
+        Some(fallback.clone()),
+        None,
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get() - before, 1);
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let plan = &session.routing().unwrap().program.plan;
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|region| (region.ep, region.is_compiled_device()))
+            .collect::<Vec<_>>(),
+        [(EpId(0), true), (EpId(2), false), (EpId(0), true)]
+    );
+    assert_eq!(stats()[3], 2);
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

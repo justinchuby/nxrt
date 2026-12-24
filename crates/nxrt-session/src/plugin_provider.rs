@@ -425,6 +425,15 @@ fn artifact_kernel(
         .clone())
 }
 
+pub(crate) fn resident_device_plugin(
+    provider: &dyn ExecutionProvider,
+) -> Option<&PluginExecutionProvider> {
+    provider
+        .as_any()?
+        .downcast_ref::<PluginExecutionProvider>()
+        .filter(|plugin| plugin.spec().contract().resident_binding().is_some())
+}
+
 impl PluginExecutionProvider {
     /// Discover compilation-ready strict Device regions. Already retained
     /// regions are indivisible and excluded from the returned offers. With

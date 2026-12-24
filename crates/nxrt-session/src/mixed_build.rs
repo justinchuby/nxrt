@@ -3,7 +3,7 @@ use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, Partition,
     PlacementDecision, PrepareHostFallback, ProviderPlacement, bind_discovered_host_cover,
 };
-use crate::plugin_provider::DevicePlacement;
+use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
 
 pub(crate) fn compiled_host_fallback(
     host: &Arc<dyn ExecutionProvider>,
@@ -529,10 +529,7 @@ fn certified_device_settings<'a>(
     {
         return Ok(None);
     }
-    let Some(plugin) = ep
-        .as_any()
-        .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
-    else {
+    let Some(plugin) = resident_device_plugin(ep) else {
         return Ok(None);
     };
     let Some(memory) = plugin.device_placement()? else {
