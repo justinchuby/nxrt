@@ -722,6 +722,120 @@ fn governed_rocm_reports_work_for_its_lowered_arithmetic_region()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_cost_model::{DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
+    use nxrt_ep_api::EpId;
+    use nxrt_ir::DeviceId;
+    use nxrt_session::{
+        EpHardwareProfile, ExecutionProviderOrder, PlacementControl, PlacementCostModel,
+        RegionSelector,
+    };
+    use std::time::Duration;
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let host_key = DeviceKey::from(DeviceId::cpu());
+    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Rocm, 0));
+    let mut model = PlacementCostModel::new();
+    for (key, launch) in [
+        (host_key.clone(), Duration::ZERO),
+        (device_key.clone(), Duration::from_micros(2)),
+    ] {
+        let mut profile = DeviceProfile::new("synthetic arbitration calibration");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e9)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e9);
+        profile.launch_overhead = Some(launch);
+        model.set_hardware_profile(
+            key,
+            EpHardwareProfile::from_device_profile(profile)
+                .with_dispatch_overhead(Duration::from_micros(1)),
+        );
+    }
+    let link = TransferProfile {
+        latency_base: Some(Duration::from_micros(20)),
+        pageable_bandwidth: Some(1.0e9),
+        ..Default::default()
+    };
+    model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
+    let incomplete = model.clone();
+    model.set_transfer_profile(host_key, device_key, link);
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 17);
+    let [x, doubled, positive, second, y] = ["x", "doubled", "positive", "second", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    let head = source.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(x)],
+        vec![doubled],
+    ));
+    let bridge = source.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(doubled)],
+        vec![positive],
+    ));
+    let tail = source.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(positive), Some(positive)],
+        vec![second],
+    ));
+    let end = source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(second)], vec![y]));
+    for (calibration, tail_owner) in [
+        (None, EpId(0)),
+        (Some(incomplete), EpId(0)),
+        (Some(model), EpId(1)),
+    ] {
+        let mut builder = InferenceSession::builder()
+            .model_graph(source.clone(), weights.clone())
+            .execution_providers(ExecutionProviderOrder::new(device.clone()).then(host.clone()))
+            .option("optimization", "none")
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(RegionSelector::Nodes([head].into()), EpId(0))
+                    .pin_region(RegionSelector::Nodes([bridge, end].into()), EpId(1)),
+            );
+        if let Some(model) = calibration {
+            builder = builder.placement_cost_model(model);
+        }
+        let mut session = builder.build()?;
+        let plan = session.heterogeneous_plan().unwrap();
+        let report = session.placement_plan().unwrap();
+        assert_eq!(report.heterogeneous.node_placement, plan.node_placement);
+        assert_eq!(report.heterogeneous.transfers, plan.transfers);
+        assert_eq!(plan.node_placement[&head], EpId(0));
+        assert_eq!(plan.node_placement[&bridge], EpId(1));
+        assert_eq!(plan.node_placement[&tail], tail_owner);
+        let ranked = tail_owner == EpId(1);
+        assert_eq!(plan.transfers.len(), if ranked { 1 } else { 3 });
+        assert_eq!(report.total_estimated_time.is_some(), ranked);
+        assert_eq!(report.selected_by_region_cost, ranked);
+        if ranked {
+            assert!(!report.has_lower_bound_estimates);
+        }
+        let x = Tensor::from_f32(&[2], &[3., -2.])?;
+        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [12., 0.]);
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
 -> Result<(), Box<dyn std::error::Error>> {
     check_governed_rocm_pointwise(GovernedFixture::Pointwise)

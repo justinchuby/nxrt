@@ -16705,6 +16705,135 @@ fn partially_pinned_device_host_placement_selects_a_complete_remainder() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "priced-mixed-remainders",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "priced-relu");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, positive, doubled, y] = ["x", "positive", "doubled", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let head = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![positive]));
+    let bridge = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(positive), Some(positive)],
+        vec![doubled],
+    ));
+    let tail = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(doubled)], vec![y]));
+    let host_key = DeviceKey::from(DeviceId::cpu());
+    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Custom(42), 7));
+    let mut model = PlacementCostModel::new();
+    for key in [host_key.clone(), device_key.clone()] {
+        let mut profile = DeviceProfile::new("fixture-calibrated device");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e6);
+        profile.launch_overhead = Some(Duration::from_micros(2));
+        model.set_hardware_profile(
+            key,
+            EpHardwareProfile::from_device_profile(profile)
+                .with_dispatch_overhead(Duration::from_micros(3)),
+        );
+    }
+    let link = TransferProfile {
+        latency_base: Some(Duration::from_micros(10)),
+        pageable_bandwidth: Some(1.0e6),
+        ..Default::default()
+    };
+    model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
+    let incomplete = model.clone();
+    model.set_transfer_profile(host_key, device_key, link);
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for (model, same_public_io, ranked, priced) in [
+        (incomplete, true, false, false),
+        (model.clone(), true, true, true),
+        (model, false, false, true),
+    ] {
+        let compiled_before = stats()[3];
+        let mut source = graph.clone();
+        let mut host_nodes = vec![bridge];
+        if same_public_io {
+            let output = source.create_named_value("public", DataType::Float32, static_shape([1]));
+            host_nodes.push(source.insert_node(Node::new(
+                NodeId(0),
+                "Relu",
+                vec![Some(y)],
+                vec![output],
+            )));
+            source.set_outputs(vec![output]);
+        }
+        let result = crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
+            )
+            .option("optimization", "none")
+            .placement_cost_model(model)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([head].into()), EpId(0))
+                    .pin_region(
+                        crate::RegionSelector::Nodes(host_nodes.into_iter().collect()),
+                        EpId(1),
+                    ),
+            )
+            .build();
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(result.is_err());
+            assert_eq!(stats()[3], compiled_before);
+            continue;
+        }
+        let mut session = result.expect("either ranking or priority yields a closed cover");
+        let plan = session.heterogeneous_plan().unwrap();
+        let report = session.placement_plan().unwrap();
+        assert_eq!(plan.node_placement, report.heterogeneous.node_placement);
+        assert_eq!(plan.node_placement[&tail], EpId(u32::from(ranked)));
+        assert_eq!(report.total_estimated_time.is_some(), priced);
+        assert_eq!(report.selected_by_region_cost, ranked);
+        assert_eq!(
+            report
+                .summary()
+                .contains("lower calibrated region-cover cost"),
+            ranked
+        );
+        if ranked {
+            assert_eq!(report.total_estimated_time, Some(Duration::from_micros(82)));
+            assert!(report.partitions.iter().any(|part| {
+                part.nodes.contains(&tail)
+                    && matches!(
+                        part.rationale,
+                        crate::PlacementRationale::PinnedByCaller { .. }
+                    )
+            }));
+        }
+        for (input, expected) in [(3., 6.), (-3., 0.)] {
+            let x = Tensor::from_f32(&[1], &[input]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [expected]
+            );
+        }
+        drop(session);
+        assert_eq!(stats()[3] - compiled_before, if ranked { 1 } else { 2 });
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn partially_pinned_device_host_placement_can_split_the_remainder() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "partial-pins-split-remainder",
