@@ -203,9 +203,13 @@ whole fallback. Its Device regions use ordinary compute and flush, not batching.
 
 Plain sources can use the default ONNX and `ai.onnx.ml` domains without
 model-local function calls or runtime artifacts. Unused function declarations
-remain in the source catalog and count toward source load limits. For plain sources, legacy
-discovery skips compile-only leaf queries, including when reporting the first
-uncovered node. With one provider and no preselected
+remain in the source catalog and count toward source load limits. Function
+legalization queries only live call sites to decide which functions to expand.
+Placement and selected-execution admission check ordinary operator coverage.
+Exposed managed strings introduced by expansion still require Host storage,
+even when their shapes are symbolic.
+For plain sources, legacy discovery skips compile-only leaf queries, including
+when reporting the first uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
 provider standalone coverage of adjacent tensor operators. Preselected Host
 regions must be disjoint and schedulable and declare a closed, addressable

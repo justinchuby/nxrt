@@ -1105,6 +1105,153 @@ fn region_legalization_counts_inherited_calls_in_nested_graphs() {
 }
 
 #[test]
+fn live_function_legalization_only_probes_function_calls() {
+    let mut graph = kept_fused_add_relu_graph(true);
+    let result = graph.outputs()[0];
+    let absolute = graph.create_named_value("absolute", DataType::Float32, static_shape([4]));
+    graph.set_outputs(vec![absolute]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(result)],
+        vec![absolute],
+    ));
+    let probes = ProbeLog::default();
+    let mut provider = AcceleratorEp::new(vec![]);
+    provider.must_not_probe = vec!["Add", "Relu", "Abs"];
+    provider.probes = Some(probes.clone());
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(provider),
+    }];
+
+    let (source, changed) = nxrt_executor::legalize_for_placement(
+        &graph,
+        &providers,
+        &OnnxLoadLimits::default(),
+        executor_owns_node,
+    )
+    .expect("leaf admission of neighboring operators belongs to placement");
+    assert!(changed);
+    assert_eq!(probes.lock().unwrap().len(), 2);
+    assert_eq!(op_count(&source, "Add"), 1);
+    assert_eq!(op_count(&source, "Relu"), 1);
+    assert_eq!(op_count(&source, "Abs"), 1);
+    assert!(!nxrt_executor::contains_model_function_calls(&source));
+}
+
+#[test]
+fn selected_device_rejects_symbolic_strings_introduced_by_function_expansion() {
+    let name = "StringRoundTrip";
+    let domain = "fixture.functions";
+    let mut body = Graph::new();
+    body.set_opset_import("", 29);
+    body.set_opset_import("ai.onnx.ml", 1);
+    let body_shape = vec![nxrt_ir::Dim::Symbolic(body.intern_symbol("count"))];
+    let x = body.create_named_value("X", DataType::Int64, body_shape.clone());
+    let text = body.create_named_value("text", DataType::String, body_shape.clone());
+    let y = body.create_named_value("Y", DataType::Int64, body_shape);
+    body.set_inputs(vec![x]);
+    body.set_outputs(vec![y]);
+    for (input, output) in [(x, text), (text, y)] {
+        let mut mapper = Node::new(NodeId(0), "CategoryMapper", vec![Some(input)], vec![output]);
+        mapper.set_domain("ai.onnx.ml");
+        mapper
+            .attributes
+            .insert("cats_int64s".into(), Attribute::Ints(vec![-1, 2]));
+        mapper.attributes.insert(
+            "cats_strings".into(),
+            Attribute::Strings(vec![b"negative".to_vec(), b"positive".to_vec()]),
+        );
+        body.insert_node(mapper);
+    }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("ai.onnx.ml", 1);
+    graph.set_opset_import(domain, 1);
+    let shape = vec![nxrt_ir::Dim::Symbolic(graph.intern_symbol("count"))];
+    let input = graph.create_named_value("x", DataType::Int64, shape.clone());
+    let output = graph.create_named_value("y", DataType::Int64, shape);
+    graph.set_inputs(vec![input]);
+    graph.set_outputs(vec![output]);
+    let mut call = Node::new(NodeId(0), name, vec![Some(input)], vec![output]);
+    call.set_domain(domain);
+    graph.insert_node(call);
+    graph.model_functions.insert(
+        ModelFunctionKey::new(domain, name, ""),
+        ModelFunction {
+            declaration: onnx::FunctionProto {
+                name: name.into(),
+                domain: domain.into(),
+                input: vec!["X".into()],
+                output: vec!["Y".into()],
+                opset_import: vec![
+                    onnx::OperatorSetIdProto {
+                        domain: String::new(),
+                        version: 29,
+                    },
+                    onnx::OperatorSetIdProto {
+                        domain: "ai.onnx.ml".into(),
+                        version: 1,
+                    },
+                ],
+                ..Default::default()
+            },
+            body,
+        },
+    );
+    let weights = weights();
+    let mut host = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(cpu_slot(0).provider)
+        .build()
+        .unwrap();
+    let x = Tensor::from_i64(&[2], &[-1, 2]).unwrap();
+    assert_eq!(host.run(&[("x", &x)]).unwrap()[0].to_vec_i64(), [-1, 2]);
+
+    let mut then_branch = graph.clone();
+    then_branch.set_inputs(Vec::new());
+    let mut conditional = Graph::new();
+    for (domain, opset) in graph.opset_imports() {
+        conditional.set_opset_import(domain.clone(), *opset);
+    }
+    conditional.model_functions = std::mem::take(&mut then_branch.model_functions);
+    let shape = vec![nxrt_ir::Dim::Symbolic(conditional.intern_symbol("count"))];
+    let x = conditional.create_named_value("x", DataType::Int64, shape.clone());
+    let y = conditional.create_named_value("y", DataType::Int64, shape);
+    let condition = conditional.create_named_value("condition", DataType::Bool, static_shape([]));
+    conditional.set_inputs(vec![x, condition]);
+    conditional.set_outputs(vec![y]);
+    let owner = conditional.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
+    let mut else_branch = Graph::new();
+    else_branch.set_opset_import("", 29);
+    let shape = vec![nxrt_ir::Dim::Symbolic(else_branch.intern_symbol("count"))];
+    let x = else_branch.create_named_value("x", DataType::Int64, shape.clone());
+    let y = else_branch.create_named_value("y", DataType::Int64, shape);
+    else_branch.set_outputs(vec![y]);
+    else_branch.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+    conditional.set_subgraph(owner, "then_branch", then_branch);
+    conditional.set_subgraph(owner, "else_branch", else_branch);
+
+    for source in [graph, conditional] {
+        let mut device = AcceleratorEp::new(vec!["CategoryMapper", "Identity"]);
+        device.device = DeviceId::new(DeviceType::Custom(42), 0);
+        let error = crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_provider(Arc::new(device))
+            .build()
+            .err()
+            .expect("symbolic managed strings cannot run on the selected Device");
+        assert!(
+            matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
+                if op_type == "CategoryMapper" && reason.contains("managed tensor(string)")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
