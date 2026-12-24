@@ -220,7 +220,9 @@ does not authorize a new factory, Host completion, or another provider.
 A strict static Device may admit a whole program with fixed public ports,
 static initializers, and known-rank private tensors with symbolic extents.
 The plugin owns that internal geometry; a declined whole program cannot expose
-those values as new Device cuts.
+those values as new automatic Device cuts. A caller-selected exact mixed cover
+may keep symbols private to a region when all its cut ports are fixed and no
+source shape symbol or relationship spans regions.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured
