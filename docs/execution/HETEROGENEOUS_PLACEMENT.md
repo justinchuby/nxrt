@@ -217,6 +217,9 @@ compatibility legalization. A budget-only expansion check charges the
 live calls cumulatively against the session's limits without changing the
 source or querying providers. A clean decline or an unproven budget leaves
 the compatibility path available.
+Ordinary ordered placement can also use those closed Host offers after
+whole-provider probes decline, when all requested providers are compile-only
+Host compilers and mixed placement is enabled.
 For plain sources, legacy discovery skips compile-only leaf queries, including
 when reporting the first uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the

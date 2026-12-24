@@ -67,16 +67,29 @@ pub(super) fn try_build_ordered_host_cover(
     let Some((completion, requested)) = slots.split_last() else {
         return Ok(None);
     };
-    if requested
-        .iter()
-        .any(|slot| !slot.provider.device_id().is_host_accessible())
+    if requested.is_empty()
+        || requested
+            .iter()
+            .any(|slot| !slot.provider.device_id().is_host_accessible())
         || graph
             .nodes()
             .values()
             .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
+    }
+    if nxrt_executor::contains_model_function_calls(graph) {
+        if !crate::hetero::is_flat_host_region_source(graph)
+            || !requested
+                .iter()
+                .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
+        {
+            return Ok(None);
+        }
+        if let Err(error) = nxrt_executor::validate_portable_function_expansion(graph, limits) {
+            tracing::trace!(%error, "leaving live function expansion to compatibility placement");
+            return Ok(None);
+        }
     }
     // A whole-only strict Device already declined and cannot offer Host
     // regions or source kernels. A Device that can still offer cuts keeps
