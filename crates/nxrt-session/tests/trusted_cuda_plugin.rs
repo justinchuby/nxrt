@@ -3745,9 +3745,9 @@ fn check_governed_cuda_relu_work(opset: u64) -> Result<(), Box<dyn std::error::E
     drop(offers);
 
     let mut other = source.clone();
-    let result = other.create_named_value("sqrt", DataType::Float32, static_shape([4]));
+    let result = other.create_named_value("sigmoid", DataType::Float32, static_shape([4]));
     other.set_outputs(vec![result]);
-    other.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(y)], vec![result]));
+    other.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(y)], vec![result]));
     let offers = provider.strict_device_region_offers(&other, &resolver, None, &[])?;
     let [offer] = offers.as_slice() else {
         panic!("the mixed CUDA recipe must still be admitted");
@@ -3770,6 +3770,152 @@ fn check_governed_cuda_relu_work(opset: u64) -> Result<(), Box<dyn std::error::E
     );
     drop(session);
     assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_compares_costed_unary_region_with_host() -> Result<(), Box<dyn std::error::Error>>
+{
+    use nxrt_cost_model::{DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
+    use nxrt_ep_api::EpId;
+    use nxrt_ir::DeviceId;
+    use nxrt_memory_api::{DeviceKey as MemoryDeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+    use nxrt_session::{
+        EpHardwareProfile, ExecutionProviderOrder, PlacementControl, PlacementCostModel,
+    };
+    use std::time::Duration;
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let ledger = LeaseLedger::new_for_device(MemoryDeviceKey::device(0), 64 << 20, 0, 0);
+    let cuda = governed_legacy_provider_with_host(
+        ledger.clone(),
+        PluginDeviceGeometry::Static,
+        host.clone(),
+    )?;
+    let cuda = Arc::new(cuda.with_mixed_device_placement(64 << 10)?);
+    let mut source = Graph::new();
+    source.set_opset_import("", 29);
+    let [x, clamped, y] = ["x", "clamped", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([4])));
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![clamped]));
+    let sqrt = source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(clamped)], vec![y]));
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = cuda.strict_device_region_offers(&source, &resolver, None, &[])?;
+    let [offer] = offers.as_slice() else {
+        panic!("expected one closed CUDA unary region");
+    };
+    let work = offer
+        .claim()
+        .lowered_work
+        .as_deref()
+        .expect("both unary launches are known");
+    assert_eq!(work.len(), 2);
+    for dispatch in work {
+        assert_eq!(dispatch.bytes_moved, 32);
+        assert_eq!(dispatch.flops, Some(4));
+        assert_eq!(dispatch.compute_dtype, Some(DataType::Float32));
+        assert_eq!(dispatch.launch_count, 1);
+    }
+    assert_eq!(ledger.used(Tier::Device), 0);
+    drop(offers);
+
+    let input = Tensor::from_f32(&[4], &[-3., 0., 4., 9.])?;
+    let mut unary_session = InferenceSession::builder()
+        .model_graph(source.clone(), weights.clone())
+        .execution_provider(cuda.clone())
+        .option("optimization", "none")
+        .build()?;
+    assert_eq!(
+        unary_session.run(&[("x", &input)])?[0].to_vec_f32(),
+        [0., 0., 2., 3.]
+    );
+    drop(unary_session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    // Both providers can price the comparison graph. CPU does not yet
+    // report lowered Sqrt work, so it cannot rank the original graph.
+    source.node_mut(sqrt).set_op_type("Relu");
+    let host_key = DeviceKey::cpu();
+    let cuda_key = DeviceKey::from(DeviceId::new(DeviceType::Cuda, 0));
+    let mut model = PlacementCostModel::new();
+    for (key, bandwidth) in [(host_key.clone(), 1.0e3), (cuda_key.clone(), 1.0e9)] {
+        let mut profile = DeviceProfile::new("synthetic arbitration calibration");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e9);
+        profile.launch_overhead = Some(Duration::ZERO);
+        model.set_hardware_profile(
+            key,
+            EpHardwareProfile::from_device_profile(profile)
+                .with_dispatch_overhead(Duration::from_micros(1)),
+        );
+    }
+    let link = TransferProfile {
+        latency_base: Some(Duration::from_micros(1)),
+        pageable_bandwidth: Some(1.0e9),
+        ..Default::default()
+    };
+    model.set_transfer_profile(cuda_key.clone(), host_key.clone(), link.clone());
+    let incomplete = model.clone();
+    model.set_transfer_profile(host_key, cuda_key, link);
+    for (calibration, on_device) in [
+        (None, false),
+        (Some(incomplete), false),
+        (Some(model), true),
+    ] {
+        let comparison_requested = calibration.is_some();
+        let mut builder = InferenceSession::builder()
+            .model_graph(source.clone(), weights.clone())
+            .execution_providers(ExecutionProviderOrder::new(host.clone()).then(cuda.clone()))
+            .option("optimization", "none")
+            .placement_control(PlacementControl::new());
+        if let Some(model) = calibration {
+            builder = builder.placement_cost_model(model);
+        }
+        let mut session = builder.build()?;
+        let placement = session.placement_plan().unwrap();
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(!plan.partitions.is_empty());
+        let expected_device = if on_device {
+            DeviceId::new(DeviceType::Cuda, 0)
+        } else {
+            DeviceId::cpu()
+        };
+        assert!(
+            plan.partitions
+                .iter()
+                .all(|region| region.ep == EpId(u32::from(on_device))
+                    && region.device == expected_device)
+        );
+        assert!(plan.transfers.is_empty());
+        assert_eq!(placement.selected_by_region_cost, on_device);
+        assert_eq!(
+            placement.public_device_copies.len(),
+            if on_device { 2 } else { 0 }
+        );
+        if !on_device {
+            assert_eq!(ledger.used(Tier::Device), 0);
+        }
+        if comparison_requested {
+            assert!(placement.total_estimated_time.is_some());
+        }
+        assert_eq!(
+            session.run(&[("x", &input)])?[0].to_vec_f32(),
+            [0., 0., 4., 9.]
+        );
+        drop(session);
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
     Ok(())
 }
 
@@ -3917,12 +4063,20 @@ fn governed_legacy_provider(
     ledger: Arc<nxrt_memory_governor::LeaseLedger>,
     geometry: PluginDeviceGeometry,
 ) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
-    use nxrt_ep_api::abi::GovernedDeviceMemory;
-    use nxrt_memory_governor::LedgerGovernor;
-
     let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
         Default::default(),
     )?);
+    governed_legacy_provider_with_host(ledger, geometry, cpu)
+}
+
+fn governed_legacy_provider_with_host(
+    ledger: Arc<nxrt_memory_governor::LeaseLedger>,
+    geometry: PluginDeviceGeometry,
+    cpu: Arc<CpuExecutionProvider>,
+) -> Result<Arc<PluginExecutionProvider>, Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::GovernedDeviceMemory;
+    use nxrt_memory_governor::LedgerGovernor;
+
     // SAFETY: the hardware runner supplies a trusted, ABI-matched Device plugin.
     let spec = unsafe {
         StrictDevicePluginSpec::new_configured(
