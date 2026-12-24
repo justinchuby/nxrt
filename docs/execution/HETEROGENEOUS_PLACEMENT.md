@@ -174,7 +174,10 @@ alone. This shortcut requires no terminal whole fallback; a clean decline
 still uses legacy discovery for diagnostics.
 In plain-source legacy mixed discovery with multiple providers, compile-only
 providers are not queried for leaf coverage. They still report their decline
-for the first uncovered node if no cover is found.
+for the first uncovered node if no cover is found. The legacy cost-aware
+scorer also excludes these providers and uses their compile-only contract to
+explain the rejection rather than invoking a leaf probe. This does not change
+compiled-cover pricing.
 This keeps both original provider slots and requires mixed placement without
 shared weights. An already governed Device may complete a cover under the
 caller's resource scope: its original Host context and all compiled regions
