@@ -1289,25 +1289,31 @@ impl PlacementPlanner {
                     .values()
                     .any(|node| node.has_runtime_artifact())
         });
+        let fixed_slot = region_planning.as_ref().and_then(|_| {
+            let mut available = provider_slots.iter().filter(|slot| {
+                hard.exclusive.is_none_or(|ep| slot.ep == ep) && !excluded.contains(&slot.ep)
+            });
+            let first = available.next()?;
+            available.next().is_none().then_some(first)
+        });
         // For a fixed owner the session, not the legacy leaf scorer, checks
         // Device coverage against the original source before Compile.
-        let assigned_device = if region_planning.is_some()
-            && let Some(ep) = hard.exclusive
-            && effective_budgets[&ep].is_none()
+        let assigned_device = if let Some(slot) = fixed_slot
+            && effective_budgets[&slot.ep].is_none()
             && self.validate_region_cover_control().is_ok()
             && !graph.nodes().is_empty()
             && !nxrt_executor::contains_model_function_calls(graph)
-            && let Some(plugin) = provider_slots
-                .iter()
-                .find(|slot| slot.ep == ep)
-                .and_then(|slot| slot.provider.as_any())
+            && let Some(plugin) = slot
+                .provider
+                .as_any()
                 .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
+            && plugin.host_context().device_id().is_host_accessible()
             && plugin.device_placement()?.is_some()
             && let Some(device) =
-                plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(ep))?
+                plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(slot.ep))?
         {
             match crate::hetero::validate_device_source(graph, plugin) {
-                Ok(()) => Some((ep, device)),
+                Ok(()) => Some((slot.ep, device)),
                 Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                     tracing::trace!(%placement_summary, "keeping legacy placement for this Device assignment");
                     None
@@ -1450,6 +1456,21 @@ impl PlacementPlanner {
         // Pass 1: per-node eligibility + scoring in topological order.
         let mut decisions: HashMap<NodeId, NodeDecision> = HashMap::with_capacity(topo_order.len());
         let mut value_producer_ep: HashMap<ValueId, EpId> = HashMap::new();
+        let bound_rationale = if hard.exclusive.is_some() {
+            PlacementRationale::ExclusiveRequirement
+        } else if let Some((ep, _)) = assigned_device {
+            self.candidates
+                .iter()
+                .take_while(|candidate| candidate.ep != ep)
+                .find(|candidate| excluded.contains(&candidate.ep))
+                .map_or(PlacementRationale::PriorityFallback, |excluded| {
+                    PlacementRationale::ExcludedEpFallback {
+                        excluded_ep: excluded.ep,
+                    }
+                })
+        } else {
+            PlacementRationale::DeclaredHostCover
+        };
 
         for (topo_idx, &nid) in topo_order.iter().enumerate() {
             let node = planned_graph.node(nid);
@@ -1556,13 +1577,7 @@ impl PlacementPlanner {
                         compute_cost: None,
                         regime: RooflineRegime::Unknown,
                         rationale: pinned_target.map_or_else(
-                            || {
-                                if hard.exclusive.is_some() {
-                                    PlacementRationale::ExclusiveRequirement
-                                } else {
-                                    PlacementRationale::DeclaredHostCover
-                                }
-                            },
+                            || bound_rationale.clone(),
                             |(_, selector)| PlacementRationale::PinnedByCaller { selector },
                         ),
                         ranked_alternatives: vec![(ep, 0.0, None, RooflineRegime::Unknown)],

@@ -15253,15 +15253,18 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn exclusive_device_policy_defers_admission_to_assigned_regions() {
+fn fixed_device_policy_defers_admission_to_assigned_regions() {
+    use crate::PlacementRationale;
+
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "exclusive-device-cover",
         "plugin_ordered_regions.c",
     );
     let (plugin, ledger, stats) = deferred_region_provider(path, "ordered");
     let plugin = Arc::new(plugin.with_mixed_device_placement(0).unwrap());
+    let probes = ProbeLog::default();
     let mut earlier = AcceleratorEp::new(vec!["Relu"]);
-    earlier.must_not_probe.push("Deferred");
+    earlier.probes = Some(probes.clone());
     let order = crate::ExecutionProviderOrder::new(Arc::new(earlier)).then(plugin);
     let build = |graph, control| {
         crate::InferenceSession::builder()
@@ -15285,6 +15288,13 @@ fn exclusive_device_policy_defers_admission_to_assigned_regions() {
 
     let slot = EpId(1);
     let exclusive = PlacementControl::new().require_exclusive(slot);
+    let undecided = build(graph.clone(), PlacementControl::new());
+    assert!(matches!(undecided, Err(SessionError::UnsupportedOp { .. })));
+    assert!(
+        !probes.lock().unwrap().is_empty(),
+        "two candidates still require a placement decision"
+    );
+    probes.lock().unwrap().clear();
     let rejected = build(graph.clone(), exclusive.clone().max_device_bytes(slot, 1));
     assert!(
         rejected.is_err(),
@@ -15292,50 +15302,76 @@ fn exclusive_device_policy_defers_admission_to_assigned_regions() {
     );
     assert_eq!(stats()[3], 0);
 
-    let mut session = build(graph, exclusive.clone())
-        .expect("an exclusively assigned Device provider owns region admission");
-    let report = session.placement_plan().unwrap();
-    assert!(report.total_estimated_time.is_none());
     let device = DeviceId::new(DeviceType::Custom(42), 7);
-    assert_eq!(report.partitions[0].device, device);
-    assert_eq!(
-        report
-            .ep_summaries
-            .iter()
-            .find(|summary| summary.ep == slot)
-            .unwrap()
-            .device,
-        device
-    );
-    for node in [first, second] {
-        assert_eq!(report.heterogeneous.node_placement[&node], slot);
-    }
-    let cover = session.heterogeneous_plan().unwrap();
-    assert_eq!(cover.partitions.len(), 2);
-    assert!(
-        cover
-            .partitions
-            .iter()
-            .all(|region| region.ep == slot
-                && region.execution == PartitionExecution::CompiledDevice)
-    );
-    assert!(cover.transfers.is_empty());
-    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
-    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [5.]);
-    drop(session);
-    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
-
-    let error = build(build_chain(&["Relu"]), exclusive)
-        .err()
-        .expect("an unclaimed graph must not advance to the earlier provider");
-    assert!(
-        matches!(
-            error,
-            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. })
+    for (control, rationale) in [
+        (exclusive, PlacementRationale::ExclusiveRequirement),
+        (
+            PlacementControl::new().exclude_ep(EpId(0)),
+            PlacementRationale::ExcludedEpFallback {
+                excluded_ep: EpId(0),
+            },
         ),
-        "{error}"
-    );
-    assert_eq!(stats()[3], 2);
+        (
+            PlacementControl::new().phase_override(
+                crate::PhaseKind::General,
+                crate::PhasePlacementOverride {
+                    excluded_eps: [EpId(0)].into(),
+                    ..Default::default()
+                },
+            ),
+            PlacementRationale::ExcludedEpFallback {
+                excluded_ep: EpId(0),
+            },
+        ),
+    ] {
+        let before = stats()[3];
+        let mut session = build(graph.clone(), control.clone())
+            .expect("a hard Device owner owns region admission");
+        let report = session.placement_plan().unwrap();
+        assert!(report.total_estimated_time.is_none());
+        assert!(!report.has_lower_bound_estimates);
+        assert_eq!(report.partitions.len(), 1);
+        assert_eq!(report.partitions[0].device, device);
+        assert_eq!(report.partitions[0].rationale, rationale);
+        assert_eq!(
+            report
+                .ep_summaries
+                .iter()
+                .find(|summary| summary.ep == slot)
+                .unwrap()
+                .device,
+            device
+        );
+        for node in [first, second] {
+            assert_eq!(report.heterogeneous.node_placement[&node], slot);
+        }
+        let cover = session.heterogeneous_plan().unwrap();
+        assert_eq!(cover.partitions.len(), 2);
+        assert!(
+            cover.partitions.iter().all(|region| region.ep == slot
+                && region.execution == PartitionExecution::CompiledDevice)
+        );
+        assert!(cover.transfers.is_empty());
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [5.]);
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+        let error = build(build_chain(&["Relu"]), control)
+            .err()
+            .expect("an unclaimed graph must not advance to the earlier provider");
+        assert!(
+            matches!(
+                error,
+                SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                )
+            ),
+            "{error}"
+        );
+        assert_eq!(stats()[3] - before, 2);
+        assert!(probes.lock().unwrap().is_empty());
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
