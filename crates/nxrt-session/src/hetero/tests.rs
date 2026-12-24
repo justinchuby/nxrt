@@ -21490,6 +21490,103 @@ fn device_first_drops_an_unbindable_offer_with_only_one_confirmation_left() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn host_first_saves_the_last_probe_for_a_bindable_complement() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "host-first-bindable-complement",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "negating");
+    let (mut graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let coordinates = graph.node(nonzero).output_values().next().unwrap();
+    graph.value_mut(coordinates).set_shape(static_shape([1, 0]));
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |nodes: &[NodeId]| {
+        let members: Vec<_> = nodes
+            .iter()
+            .map(|&node| view.node_index(node).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
+    };
+    let mut host = AcceleratorEp::new(vec![]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_offers = Some(vec![offer(&[shape]), offer(&[nonzero, shape])]);
+    let host = Arc::new(host);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: host,
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: device,
+    };
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let mut remaining = 1;
+    let mut selected = None;
+    let graph = Arc::new(graph);
+    let owners = HashMap::from([(shape, host.ep)]);
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights,
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &owners,
+            order: DeviceHostTrialOrder::HostFirst,
+        },
+        &build,
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let plan = selected.expect("the unbindable first complement must not spend the last probe");
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(neg, device.ep), (nonzero, host.ep), (shape, host.ep)])
+    );
+    let mut remaining = 1;
+    let error = SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights,
+        [&host, &device],
+        PinnedDeviceHostAssignment::Required(&owners),
+        &build,
+        &mut remaining,
+        |_, _| true,
+        |_| panic!("an unbindable required complement is terminal"),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, SessionError::Ep(EpError::KernelFailed(reason))
+            if reason.contains("declined proposed Device region") && reason.contains("empty or oversized")),
+        "{error:?}"
+    );
+    assert_eq!(remaining, 0);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_device_cuts_keep_budget_for_bindable_offers() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-fixed-offer-budget",
