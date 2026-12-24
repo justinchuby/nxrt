@@ -164,8 +164,23 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
             .copied()
             .chain(reserved.iter().map(|nodes| nodes.as_slice()))
             .collect();
-        self.native
-            .claim_host_regions(graph, leaf, &retained, storage, scope, search)
+        let mut offers = self
+            .native
+            .claim_host_regions(graph, leaf, &retained, storage, scope, search)?;
+        if self.only_neg
+            && let Some(offer) = offers.iter().find(|offer| offer.node_ids.len() > 1)
+        {
+            let cache = nxrt_ir::GraphViewCache::build(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            let index = view
+                .node_index(offer.node_ids[0])
+                .expect("first Host member");
+            let prefix = nxrt_ep_api::SourceRegionClaim::from_membership(&view, &[index], |node| {
+                node == index
+            });
+            offers.insert(0, prefix);
+        }
+        Ok(offers)
     }
 
     fn compile_host_region(
@@ -516,6 +531,29 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_partially_pinned_remainder(
+        ["Abs", "Neg", "Abs", "Neg"],
+        &[&[0], &[1], &[2], &[3]],
+        [-3., -2.],
+    )
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_tries_another_host_cut_after_device_declines()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_partially_pinned_remainder(
+        ["Abs", "Neg", "Neg", "Abs"],
+        &[&[0], &[1, 2], &[3]],
+        [3., 2.],
+    )
+}
+
+fn check_rocm_partially_pinned_remainder(
+    ops: [&str; 4],
+    regions: &[&[usize]],
+    expected: [f32; 2],
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
 
@@ -537,7 +575,7 @@ fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     graph.set_inputs(vec![x]);
     let mut input = x;
-    let nodes = ["Abs", "Neg", "Abs", "Neg"].map(|op| {
+    let nodes = ops.map(|op| {
         let output = graph.create_named_value(
             format!("edge_{}", input.0),
             DataType::Float32,
@@ -558,11 +596,17 @@ fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std
         )
         .build()?;
     let plan = session.heterogeneous_plan().unwrap();
-    assert_eq!(plan.transfers.len(), 3);
-    assert_eq!(plan.partitions.len(), nodes.len());
-    for (index, part) in plan.partitions.iter().enumerate() {
+    assert_eq!(plan.transfers.len(), regions.len() - 1);
+    assert_eq!(plan.partitions.len(), regions.len());
+    for (index, (part, region)) in plan.partitions.iter().zip(regions).enumerate() {
         let on_device = index % 2 == 0;
-        assert_eq!(part.nodes, [nodes[index]]);
+        assert_eq!(
+            part.nodes,
+            region
+                .iter()
+                .map(|&member| nodes[member])
+                .collect::<Vec<_>>()
+        );
         assert_eq!(part.ep, EpId(u32::from(on_device)));
         assert_eq!(
             part.device,
@@ -574,7 +618,7 @@ fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std
         );
     }
     let x = Tensor::from_f32(&[2], &[-3., 2.])?;
-    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-3., -2.]);
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), expected);
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     Ok(())

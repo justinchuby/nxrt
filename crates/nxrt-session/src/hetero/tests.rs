@@ -16808,17 +16808,153 @@ fn split_remainder_host_selection_prioritizes_pins_over_overlapping_offers() {
         ep: EpId(0),
         provider: linked_compile_only_cpu(&weights(), OnnxLoadLimits::default()),
     };
-    let selected = select_pinned_host_cuts(
+    let mut selected = None;
+    visit_pinned_host_cuts(
         &ports,
         &host,
         &HashSet::from([device]),
         &[pinned],
         &[claim(&[optional]), claim(&[optional, pinned])],
+        |regions| {
+            selected = Some(regions);
+            Ok(false)
+        },
     )
-    .unwrap()
     .unwrap();
+    let selected = selected.unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].nodes, [optional, pinned]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn partially_pinned_device_host_placement_tries_another_host_cut_after_device_declines() {
+    use nxrt_ep_api::{
+        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
+        TensorBodyOutputStorage, TensorBodyRequest,
+    };
+
+    struct PrefixFirst(SubsetCompiler);
+
+    impl GraphKernelCompiler for PrefixFirst {
+        fn claim_graph(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+        ) -> EpResult<Vec<NodeId>> {
+            self.0.claim_graph(graph, leaf)
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: TensorBodyOutputStorage,
+            scope: GraphKernelScope,
+            search: HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            let mut offers = self
+                .0
+                .claim_host_regions(graph, leaf, retained, storage, scope, search)?;
+            if let Some(pair) = offers.iter().find(|claim| claim.node_ids.len() == 2) {
+                let first = pair.node_ids[0];
+                let cache = source_view_cache(graph).unwrap();
+                let view = nxrt_ir::GraphView::new(graph, &cache);
+                let index = view.node_index(first).unwrap();
+                let prefix = SourceRegionClaim::from_membership(&view, &[index], |id| id == index);
+                offers.insert(0, prefix);
+            }
+            Ok(offers)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.0.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.0.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "partial-pins-alternative-host-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let host_compiles = Arc::new(AtomicUsize::new(0));
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(PrefixFirst(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                op: "Relu",
+                requires_retained: true,
+                compiled: host_compiles.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            }))),
+    );
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg", "Relu", "Relu", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [first, bridge, extra, tail] = graph.topological_order().unwrap().try_into().unwrap();
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let built = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(crate::ExecutionProviderOrder::new(cpu).then(device))
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(1))
+                .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0)),
+        )
+        .build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(built.is_err());
+        assert_eq!(stats()[3], 0);
+        assert_eq!(host_compiles.load(Ordering::SeqCst), 0);
+        return;
+    }
+    let mut session = built.expect("the second Host offer leaves a complete Device complement");
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.transfers.len(), 2);
+    let [head, host, end] = plan.partitions.as_slice() else {
+        panic!("keep the full Host offer intact");
+    };
+    assert_eq!(head.nodes, [first]);
+    assert_eq!(host.nodes, [bridge, extra]);
+    assert_eq!(host.ep, EpId(0));
+    assert_eq!(end.nodes, [tail]);
+    assert!(head.is_compiled_device() && end.is_compiled_device());
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
+    drop(session);
+    assert_eq!(stats()[3], 2);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
