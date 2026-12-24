@@ -470,8 +470,9 @@ pub struct EpResourceSummary {
 /// Explicit, inspectable result of [`PlacementPlanner::plan`].
 #[derive(Clone, Debug)]
 pub struct PlacementPlan {
-    /// Concrete convex partitions and deduplicated cross-EP transfers ready for
-    /// [`crate::hetero::execute`].
+    /// Planned convex partitions and deduplicated cross-EP transfers.
+    /// For an exclusive Device assignment this records the owner, not the
+    /// compiled regions; see [`crate::InferenceSession::heterogeneous_plan`].
     pub heterogeneous: HeterogeneousPlan,
     /// Per-partition cost, resource, and rationale records (1:1 with
     /// `heterogeneous.partitions`).
@@ -622,7 +623,7 @@ pub struct PlacementPlanner {
     control: PlacementControl,
 }
 
-pub(crate) struct DeclaredHostPlanning<'a> {
+pub(crate) struct SessionRegionPlanning<'a> {
     pub(crate) model_path: Option<&'a std::path::Path>,
     pub(crate) preparation: crate::PreparationOptions,
     pub(crate) weights: &'a Arc<WeightStore>,
@@ -914,7 +915,7 @@ impl PlacementPlanner {
         })
     }
 
-    fn validate_host_cover_control(&self) -> Result<()> {
+    fn validate_region_cover_control(&self) -> Result<()> {
         let phase = self.control.phase;
         let phase_ov = self.control.phase_overrides.get(&phase.kind());
         if !self.control.max_device_bytes.is_empty()
@@ -929,14 +930,14 @@ impl PlacementPlanner {
             })
         {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary: "Host cover comparison accepts pins, exclusions, and exclusivity, not memory ceilings or soft preferences; admit memory for each complete cover before comparison and use only hard placement controls here".into(),
+                placement_summary: "region cover planning accepts pins, exclusions, and exclusivity, not memory ceilings or soft preferences; admit memory separately and use only hard placement controls here".into(),
             });
         }
         Ok(())
     }
 
     pub(crate) fn host_cover_constraints(&self, graph: &Graph) -> Result<HostCoverConstraints<'_>> {
-        self.validate_host_cover_control()?;
+        self.validate_region_cover_control()?;
         let hard = self.hard_constraints()?;
         hard.validate_source(graph)?;
         let pinned_nodes = if hard.pins.is_empty() {
@@ -955,9 +956,9 @@ impl PlacementPlanner {
         hard: &HardPlacementConstraints<'_>,
         effective_budgets: &HashMap<EpId, Option<u64>>,
         providers: &[ProviderPlacement],
-        context: DeclaredHostPlanning<'_>,
+        context: SessionRegionPlanning<'_>,
     ) -> Result<Option<PricedHostCover>> {
-        if let Err(error) = self.validate_host_cover_control() {
+        if let Err(error) = self.validate_region_cover_control() {
             tracing::trace!(%error, "keeping legacy placement for unsupported Host cover controls");
             return Ok(None);
         }
@@ -1232,7 +1233,7 @@ impl PlacementPlanner {
         graph: &Graph,
         weights: Option<&WeightStore>,
         limits: &OnnxLoadLimits,
-        declared_host: Option<DeclaredHostPlanning<'_>>,
+        region_planning: Option<SessionRegionPlanning<'_>>,
     ) -> Result<PlacementPlan> {
         if self.candidates.is_empty() {
             return Err(SessionError::Internal(
@@ -1280,17 +1281,56 @@ impl PlacementPlanner {
             })
             .collect();
 
-        let (declared_cover, priced_analysis) = if let Some(context) = declared_host
+        let region_planning = region_planning.filter(|_| {
+            self.control.shared_weight_group.is_none()
+                && nxrt_loader::ep_context_nodes(graph).next().is_none()
+                && !graph
+                    .nodes()
+                    .values()
+                    .any(|node| node.has_runtime_artifact())
+        });
+        // For a fixed owner the session, not the legacy leaf scorer, checks
+        // Device coverage against the original source before Compile.
+        let assigned_device = if region_planning.is_some()
+            && let Some(ep) = hard.exclusive
+            && effective_budgets[&ep].is_none()
+            && self.validate_region_cover_control().is_ok()
+            && !graph.nodes().is_empty()
+            && !nxrt_executor::contains_model_function_calls(graph)
+            && let Some(plugin) = provider_slots
+                .iter()
+                .find(|slot| slot.ep == ep)
+                .and_then(|slot| slot.provider.as_any())
+                .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
+            && matches!(
+                plugin.device_placement()?,
+                Some(crate::plugin_provider::DevicePlacement::Governed(_))
+            ) {
+            match crate::hetero::validate_device_source(graph, plugin) {
+                Ok(()) => {
+                    let device = plugin
+                        .region_device(crate::hetero::DeviceCoverPolicy::DeviceOnly(ep))?
+                        .ok_or_else(|| SessionError::Internal(format!(
+                            "governed Device assignment to EpId({}) has no registered ordinal; select a provider with a fixed Device binding",
+                            ep.0,
+                        )))?;
+                    Some((ep, device))
+                }
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                    tracing::trace!(%placement_summary, "keeping legacy placement for this Device assignment");
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            None
+        };
+        let (declared_cover, priced_analysis) = if assigned_device.is_none()
+            && let Some(context) = region_planning
             && (hard.exclusive.is_some()
                 || !hard.pins.is_empty()
                 || !hard.excluded.is_empty()
                 || context.compare_unpinned_covers)
-            && self.control.shared_weight_group.is_none()
-            && nxrt_loader::ep_context_nodes(graph).next().is_none()
-            && !graph
-                .nodes()
-                .values()
-                .any(|node| node.has_runtime_artifact())
         {
             if let Some(ep) = hard.exclusive {
                 if effective_budgets[&ep].is_none()
@@ -1341,8 +1381,8 @@ impl PlacementPlanner {
         } else {
             (None, None)
         };
-        // A declared cover owns the untouched source. Only legacy placement
-        // legalizes model-local fallbacks before asking about individual nodes.
+        // Declared and deferred region admission use the original source.
+        // Only legacy placement legalizes model-local fallbacks before probing leaves.
         let (planned_graph, legalized) = if let Some(cover) = &declared_cover {
             let source = cover.legalized_graph.as_deref().ok_or_else(|| {
                 SessionError::Internal(
@@ -1350,6 +1390,9 @@ impl PlacementPlanner {
                 )
             })?;
             (std::borrow::Cow::Borrowed(source), false)
+        } else if assigned_device.is_some() {
+            hard.validate_source(graph)?;
+            (std::borrow::Cow::Borrowed(graph), false)
         } else {
             let (planned, legalized) =
                 legalize_for_placement(graph, &provider_slots, limits, executor_owns_node)?;
@@ -1422,15 +1465,23 @@ impl PlacementPlanner {
 
             let pinned_target =
                 hard.pin_for(&planned_graph, nid, topo_idx, analysis.workload_class);
+            let bound_owner = if let Some(cover) = &declared_cover {
+                Some(*cover.node_placement.get(&nid).ok_or_else(|| {
+                    SessionError::Internal(format!(
+                        "declared Host cover lost source node #{}; rebuild its region offers",
+                        nid.0,
+                    ))
+                })?)
+            } else {
+                assigned_device.map(|(ep, _)| ep)
+            };
 
             // Evaluate eligibility across all candidates.
             let mut eligible: Vec<(&EpCandidate, usize)> = Vec::new();
             let mut rejections: Vec<(EpId, String)> = Vec::new();
 
             for (cand_idx, cand) in self.candidates.iter().enumerate() {
-                if let Some(cover) = &declared_cover
-                    && cover.node_placement.get(&nid) != Some(&cand.ep)
-                {
+                if bound_owner.is_some_and(|ep| ep != cand.ep) {
                     continue;
                 }
                 if let Some(req) = self.control.require_exclusive
@@ -1457,7 +1508,7 @@ impl PlacementPlanner {
                     eligible.push((cand, cand_idx));
                     continue;
                 }
-                if declared_cover.is_none() {
+                if bound_owner.is_none() {
                     let cap = node_capability(&planned_graph, node, cand.provider.as_ref());
                     if !cap.is_supported() {
                         rejections.push((
@@ -1500,8 +1551,7 @@ impl PlacementPlanner {
                 ));
             }
 
-            if let Some(plan) = &declared_cover {
-                let ep = plan.node_placement[&nid];
+            if let Some(ep) = bound_owner {
                 for out in node.output_values() {
                     value_producer_ep.insert(out, ep);
                 }
@@ -2029,7 +2079,7 @@ impl PlacementPlanner {
         let node_placement: HashMap<NodeId, EpId> =
             decisions.iter().map(|(&nid, dec)| (nid, dec.ep)).collect();
         let declared = declared_cover.is_some();
-        let heterogeneous = match declared_cover {
+        let mut heterogeneous = match declared_cover {
             Some(cover) => cover,
             None => plan_assigned(
                 planned_graph.into_owned(),
@@ -2038,6 +2088,11 @@ impl PlacementPlanner {
                 node_placement,
             )?,
         };
+        if let Some((_, device)) = assigned_device {
+            for partition in &mut heterogeneous.partitions {
+                partition.device = device;
+            }
+        }
         let final_graph = heterogeneous.legalized_graph.as_deref().unwrap_or(graph);
         let lowered_cost = match selected_cost {
             Some(cost) => Some(cost),
@@ -2212,8 +2267,9 @@ impl PlacementPlanner {
                 None
             };
 
-            let arithmetic_intensity = (!declared && has_flops && part_traffic > 0)
-                .then_some(part_flops as f64 / part_traffic as f64);
+            let arithmetic_intensity =
+                (!declared && assigned_device.is_none() && has_flops && part_traffic > 0)
+                    .then_some(part_flops as f64 / part_traffic as f64);
 
             *ep_partition_counts.entry(part.ep).or_default() += 1;
             *ep_node_counts.entry(part.ep).or_default() += part.nodes.len();
@@ -2257,7 +2313,9 @@ impl PlacementPlanner {
                 EpResourceSummary {
                     ep: cand.ep,
                     ep_name: cand.provider.name().to_string(),
-                    device: cand.provider.device_id(),
+                    device: assigned_device
+                        .filter(|(ep, _)| *ep == cand.ep)
+                        .map_or_else(|| cand.provider.device_id(), |(_, device)| device),
                     budget_bytes: effective_budgets.get(&cand.ep).copied().flatten(),
                     assigned_weight_bytes: net_weights,
                     assigned_activation_bytes: act,
