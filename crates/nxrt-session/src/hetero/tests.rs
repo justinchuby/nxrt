@@ -14350,10 +14350,15 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
 }
 
 #[test]
-fn ordered_homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
+fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
+    use std::sync::atomic::AtomicBool;
+
     struct OverlappingOffers {
         native: nxrt_executor::NativeGraphCompiler,
+        discovered: Arc<AtomicUsize>,
         compiled: Arc<AtomicUsize>,
+        whole_prepares: Arc<AtomicBool>,
+        fail_compile: Arc<AtomicBool>,
     }
 
     impl nxrt_ep_api::GraphKernelCompiler for OverlappingOffers {
@@ -14367,9 +14372,12 @@ fn ordered_homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             _: &dyn ExecutionProvider,
             retained: &[&[NodeId]],
             _: nxrt_ep_api::TensorBodyOutputStorage,
-            _: nxrt_ep_api::GraphKernelScope,
+            scope: nxrt_ep_api::GraphKernelScope,
             _: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
+            if matches!(scope, nxrt_ep_api::GraphKernelScope::Unscoped) {
+                self.discovered.fetch_add(1, Ordering::SeqCst);
+            }
             if !retained.is_empty() || !nxrt_executor::contains_model_function_calls(graph) {
                 return Ok(Vec::new());
             }
@@ -14377,7 +14385,11 @@ fn ordered_homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             let view = nxrt_ir::GraphView::new(graph, &cache);
             let nodes: Vec<_> = view.nodes().collect();
             assert_eq!(nodes.len(), 3);
-            Ok([&nodes[..2], &nodes[..1], &nodes[1..]]
+            let mut candidates = [&nodes[..2], &nodes[..1], &nodes[1..]];
+            if self.whole_prepares.load(Ordering::SeqCst) {
+                candidates.swap(0, 1);
+            }
+            Ok(candidates
                 .into_iter()
                 .map(|members| {
                     SourceRegionClaim::from_membership(&view, members, |node| {
@@ -14394,6 +14406,11 @@ fn ordered_homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             context: &nxrt_ir::graph_rewrite::PassContext,
         ) -> EpResult<Box<dyn Kernel>> {
             self.compiled.fetch_add(1, Ordering::SeqCst);
+            if self.fail_compile.load(Ordering::SeqCst) {
+                return Err(nxrt_ep_api::EpError::KernelFailed(
+                    "fixture failed compiling its accepted Host offer".into(),
+                ));
+            }
             self.native.compile_host_region(request, leaf, context)
         }
 
@@ -14428,24 +14445,34 @@ fn ordered_homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     graph.set_outputs(vec![magnitude]);
     let limits = OnnxLoadLimits::default();
     let weights = weights();
+    let discovered = Arc::new(AtomicUsize::new(0));
     let compiled = Arc::new(AtomicUsize::new(0));
+    let whole_prepares = Arc::new(AtomicBool::new(false));
+    let fail_compile = Arc::new(AtomicBool::new(false));
     let cpu: Arc<dyn ExecutionProvider> = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())
             .unwrap()
             .with_host_region_compiler(Arc::new(OverlappingOffers {
                 native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                discovered: discovered.clone(),
                 compiled: compiled.clone(),
+                whole_prepares: whole_prepares.clone(),
+                fail_compile: fail_compile.clone(),
             })),
     );
-    let order =
-        crate::ExecutionProviderOrder::new(cpu.clone()).then(accel_slot(1, vec![]).provider);
-    let build = |limits| {
+    let build = |ordered, hetero, limits| {
+        let order = crate::ExecutionProviderOrder::new(cpu.clone());
+        let order = if ordered {
+            order.then(accel_slot(1, vec![]).provider)
+        } else {
+            order
+        };
         crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights.clone(),
             order.clone(),
             false,
-            false,
+            hetero,
             None,
             None,
             limits,
@@ -14455,27 +14482,70 @@ fn ordered_homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         expanded_nodes: std::num::NonZeroUsize::new(8).unwrap(),
         ..limits
     };
-    let mut session =
-        build(&limits).expect("homogeneous placement may select multiple closed regions");
-    let plan = &session.routing().unwrap().program.plan;
-    let [prefix, tail] = plan.partitions.as_slice() else {
-        panic!("expected the schedulable same-provider cover");
-    };
-    assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &[call][..]));
-    assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(0), &[neg, abs][..]));
-    assert!(plan.transfers.is_empty());
-    assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
-    assert_eq!(compiled.load(Ordering::SeqCst), 2);
     let x = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    for (ordered, hetero) in [(false, true), (false, false), (true, false)] {
+        let before_discovery = discovered.load(Ordering::SeqCst);
+        let before = compiled.load(Ordering::SeqCst);
+        let mut session = build(ordered, hetero, &limits)
+            .expect("homogeneous placement may select multiple closed regions");
+        let plan = &session.routing().unwrap().program.plan;
+        let [prefix, tail] = plan.partitions.as_slice() else {
+            panic!("expected the schedulable same-provider cover");
+        };
+        assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &[call][..]));
+        assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(0), &[neg, abs][..]));
+        assert!(plan.transfers.is_empty());
+        assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
+        assert_eq!(discovered.load(Ordering::SeqCst), before_discovery + 1);
+        assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [0., 1., 5., 80.]
+        );
+        let decline = build(ordered, hetero, &limited);
+        if ordered {
+            assert!(matches!(
+                decline,
+                Err(SessionError::OrderedProviderDeclined { .. })
+            ));
+        } else {
+            assert!(matches!(
+                decline,
+                Err(SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                ))
+            ));
+        }
+        assert_eq!(discovered.load(Ordering::SeqCst), before_discovery + 1);
+        assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
+    }
+
+    whole_prepares.store(true, Ordering::SeqCst);
+    let before_discovery = discovered.load(Ordering::SeqCst);
+    let before = compiled.load(Ordering::SeqCst);
+    let mut session = build(false, true, &limits).unwrap();
+    assert!(
+        session.single().is_some(),
+        "keep the ordinary successful program"
+    );
     assert_eq!(
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [0., 1., 5., 80.]
     );
-    assert!(matches!(
-        build(&limited),
-        Err(SessionError::OrderedProviderDeclined { .. })
-    ));
-    assert_eq!(compiled.load(Ordering::SeqCst), 2);
+    assert_eq!(discovered.load(Ordering::SeqCst), before_discovery);
+    assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
+
+    fail_compile.store(true, Ordering::SeqCst);
+    let Err(error) = build(false, true, &limits) else {
+        panic!("an accepted Compile failure must not trigger cover recovery");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("fixture failed compiling its accepted Host offer")
+    );
+    assert_eq!(discovered.load(Ordering::SeqCst), before_discovery);
+    assert_eq!(compiled.load(Ordering::SeqCst), before + 3);
 }
 
 #[test]

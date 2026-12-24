@@ -49,7 +49,7 @@ pub(crate) fn compiled_host_fallback(
     Ok(Some(fork))
 }
 
-fn eligible_ordered_host_function_offers(
+fn eligible_host_function_offers(
     graph: &Graph,
     requested: &[ProviderPlacement],
     limits: &nxrt_loader::OnnxLoadLimits,
@@ -98,7 +98,7 @@ pub(super) fn try_build_ordered_host_cover(
         return Ok(None);
     }
     if nxrt_executor::contains_model_function_calls(graph)
-        && !eligible_ordered_host_function_offers(graph, requested, limits)
+        && !eligible_host_function_offers(graph, requested, limits)
     {
         return Ok(None);
     }
@@ -160,17 +160,15 @@ pub(super) fn try_build_homogeneous_host_cover(
     provider: ProviderPlacement,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
+    search: HomogeneousHostSearch,
 ) -> Result<Option<SessionPlan>> {
-    let ordered = matches!(mode.selection, Selection::Ordered(_));
+    let prefer_whole = matches!(search, HomogeneousHostSearch::PreferWhole);
     let Some(compiler) = provider.provider.host_region_compiler() else {
         return Ok(None);
     };
-    if mode.require_cuda
-        || mode.preserve_single_opset
-        || selected.node_state_scope.is_some()
-        || selected.shared_weights.is_some()
+    if !allows_host_region_selection(mode, selected)
         || !provider.provider.device_id().is_host_accessible()
-        || (!ordered && compiler.automatic_host_fallback().is_none())
+        || (!prefer_whole && compiler.automatic_host_fallback().is_none())
         || graph
             .nodes()
             .values()
@@ -181,18 +179,14 @@ pub(super) fn try_build_homogeneous_host_cover(
 
     let limits = &selected.load_limits;
     if nxrt_executor::contains_model_function_calls(graph)
-        && (!ordered
-            || !eligible_ordered_host_function_offers(
-                graph,
-                std::slice::from_ref(&provider),
-                limits,
-            ))
+        && (!prefer_whole
+            || !eligible_host_function_offers(graph, std::slice::from_ref(&provider), limits))
     {
         return Ok(None);
     }
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
-    let plan = if ordered {
+    let plan = if prefer_whole {
         crate::hetero::plan_ordered_host_cover(
             graph,
             &mut providers,
@@ -246,20 +240,31 @@ pub(super) fn try_build_homogeneous_host_cover(
     }
 }
 
-fn build_whole_host_with_offer(
-    offer: Partition,
+pub(super) enum HomogeneousHostSearch {
+    PreferWhole,
+    Automatic,
+}
+
+fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironment) -> bool {
+    !mode.require_cuda
+        && !mode.preserve_single_opset
+        && selected.node_state_scope.is_none()
+        && selected.shared_weights.is_none()
+}
+
+fn probe_ordinary_host_candidate(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
-    provider: &ProviderPlacement,
+    provider: &Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
-) -> Result<SessionPlan> {
+) -> std::result::Result<Executor, SelectedBuildFailure> {
     // Let ordinary preparation mutate a private copy without changing the
-    // source coordinates of the reserved offer.
-    let ordinary = build_selected_for_session_with_failure_phase(
+    // original coordinates needed for closed Host offers.
+    build_selected_for_session_with_failure_phase(
         graph.as_ref().clone(),
         Arc::clone(weights),
-        Arc::clone(&provider.provider),
+        Arc::clone(provider),
         mode,
         BuildEnvironment {
             load_limits: selected.load_limits,
@@ -269,7 +274,19 @@ fn build_whole_host_with_offer(
             model_path: selected.model_path.clone(),
             shared_weights: selected.shared_weights.clone(),
         },
-    );
+    )
+}
+
+fn build_whole_host_with_offer(
+    offer: Partition,
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    provider: &ProviderPlacement,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<SessionPlan> {
+    let ordinary =
+        probe_ordinary_host_candidate(graph, weights, &provider.provider, mode, selected);
     match ordinary {
         Ok(executor) => Ok(SessionPlan::direct(executor)),
         Err(SelectedBuildFailure::ProviderPreparation(error)) => {
@@ -520,6 +537,7 @@ pub(super) fn build_with_placement(
             },
             environment.placement_mode,
             &environment.selected,
+            HomogeneousHostSearch::Automatic,
         )?
     {
         return Ok(exec);
@@ -534,6 +552,44 @@ pub(super) fn build_with_placement(
         placement_mode,
         selected,
     } = environment;
+    if matches!(placement_mode.selection, Selection::Automatic)
+        && allows_host_region_selection(placement_mode, &selected)
+        && selected.fallback_ep.is_none()
+        && crate::placement::compile_only_host_compiler(ep.as_ref())
+        && !graph.model_functions.is_empty()
+        && nxrt_executor::contains_model_function_calls(&graph)
+        && crate::hetero::is_flat_host_region_source(&graph)
+    {
+        return match probe_ordinary_host_candidate(&graph, &weights, &ep, placement_mode, &selected)
+        {
+            Ok(executor) => Ok(SessionPlan::direct(executor)),
+            Err(SelectedBuildFailure::ProviderPreparation(error)) => {
+                let decline = SessionError::from(error);
+                if !matches!(
+                    decline,
+                    SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                    )
+                ) {
+                    return Err(decline);
+                }
+                tracing::trace!(%decline, "trying a complete Host cover after the sole compiler declined");
+                try_build_homogeneous_host_cover(
+                    &graph,
+                    &weights,
+                    ProviderPlacement {
+                        ep: EpId(0),
+                        provider: ep,
+                    },
+                    placement_mode,
+                    &selected,
+                    HomogeneousHostSearch::PreferWhole,
+                )?
+                .ok_or(decline)
+            }
+            Err(failure) => Err(failure.into_error().into()),
+        };
+    }
     build_selected_for_session(
         Arc::unwrap_or_clone(graph),
         weights,

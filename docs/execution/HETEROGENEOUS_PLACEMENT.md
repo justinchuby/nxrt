@@ -229,6 +229,9 @@ Host compilers and mixed placement is enabled.
 With mixed placement disabled, the ordered retry can still select multiple
 closed offers from one compile-only Host provider. The same cumulative
 expansion limit applies, and offers from different providers never combine.
+A sole compile-only Host provider with no configured fallback can also retry
+its original flat source with live calls after a clean whole-provider decline.
+A successful ordinary program still wins; a failed accepted compile does not retry.
 For plain sources, legacy discovery skips compile-only leaf queries, including
 when reporting the first uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
