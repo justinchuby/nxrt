@@ -1392,11 +1392,66 @@ fn compile_only_host_placement_accepts_a_closed_offer_for_a_live_function() {
 }
 
 #[test]
+fn explicit_source_pins_keep_live_functions_in_a_closed_host_cover() {
+    let mut graph = kept_fused_add_relu_graph(true);
+    let call = graph.nodes().keys().next().unwrap();
+    let activated = graph.outputs()[0];
+    let y = graph.create_named_value("negative", DataType::Float32, static_shape([4]));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(activated)], vec![y]));
+    graph.set_outputs(vec![y]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mixed = crate::session_build::hetero_placement_env_enabled(true);
+    let control =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([call].into()), EpId(1));
+    let order = if mixed {
+        let restricted = |op| {
+            Arc::new(
+                CpuExecutionProvider::initialized_with_resources(Default::default())
+                    .unwrap()
+                    .with_host_region_compiler(Arc::new(SubsetCompiler {
+                        native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                        op,
+                        requires_retained: false,
+                        compiled: Arc::new(Default::default()),
+                        fail_compile: Arc::new(Default::default()),
+                        work_requests: None,
+                    })),
+            )
+        };
+        crate::ExecutionProviderOrder::new(restricted("Neg")).then(restricted("OuterFusedAddRelu"))
+    } else {
+        crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
+            .then(linked_compile_only_cpu(&weights, limits))
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(order)
+        .option("optimization", "none")
+        .placement_control(control)
+        .build()
+        .expect("exact source pins must retain the original function call");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(plan.node_placement[&call], EpId(1));
+    assert_eq!(plan.node_placement[&neg], EpId(u32::from(!mixed)));
+    assert_eq!(plan.transfers.len(), usize::from(mixed));
+    assert_eq!(op_count(session.graph(), "OuterFusedAddRelu"), 1);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let input = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+}
+
+#[test]
 fn live_function_host_placement_checks_the_cumulative_session_expansion_budget() {
     let graph = kept_fused_add_relu_graph(false);
     let weights = weights();
     let compiler_limits = OnnxLoadLimits::default();
-    let build = |source, providers, max_nodes| {
+    let build = |source, providers, max_nodes, control| {
         crate::InferenceSession::builder()
             .model_graph(source, weights.clone())
             .execution_providers(providers)
@@ -1404,20 +1459,20 @@ fn live_function_host_placement_checks_the_cumulative_session_expansion_budget()
                 expanded_nodes: std::num::NonZeroUsize::new(max_nodes).unwrap(),
                 ..compiler_limits
             })
-            .placement_control(PlacementControl::new())
+            .placement_control(control)
             .build()
     };
     let single =
         || crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, compiler_limits));
     assert!(matches!(
-        build(graph.clone(), single(), 8),
+        build(graph.clone(), single(), 8, PlacementControl::new()),
         Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
             limit: "expanded_nodes",
             maximum: 8,
             ..
         }))
     ));
-    assert!(build(graph.clone(), single(), 17).is_ok());
+    assert!(build(graph.clone(), single(), 17, PlacementControl::new()).is_ok());
 
     if !crate::session_build::hetero_placement_env_enabled(true) {
         return;
@@ -1454,29 +1509,36 @@ fn live_function_host_placement_checks_the_cumulative_session_expansion_budget()
     };
     let order =
         || crate::ExecutionProviderOrder::new(provider("FusedAddRelu")).then(provider("Second"));
-    assert!(matches!(
-        build(multi.clone(), order(), 17),
-        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
-            limit: "expanded_nodes",
-            maximum: 17,
-            ..
-        }))
-    ));
-    let mut session = build(multi, order(), 30).unwrap();
-    let plan = session.heterogeneous_plan().unwrap();
-    let [prefix, tail] = plan.partitions.as_slice() else {
-        panic!("expected two disjoint compile-only Host offers");
-    };
-    assert_eq!(
-        (prefix.ep, prefix.nodes.as_slice()),
-        (EpId(0), &[first][..])
-    );
-    assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(1), &[second][..]));
-    let x = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
-    assert_eq!(
-        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [1., 0., 15., 60.]
-    );
+    for control in [
+        PlacementControl::new(),
+        PlacementControl::new()
+            .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0))
+            .pin_region(crate::RegionSelector::Nodes([second].into()), EpId(1)),
+    ] {
+        assert!(matches!(
+            build(multi.clone(), order(), 17, control.clone()),
+            Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                maximum: 17,
+                ..
+            }))
+        ));
+        let mut session = build(multi.clone(), order(), 30, control).unwrap();
+        let plan = session.heterogeneous_plan().unwrap();
+        let [prefix, tail] = plan.partitions.as_slice() else {
+            panic!("expected two disjoint compile-only Host offers");
+        };
+        assert_eq!(
+            (prefix.ep, prefix.nodes.as_slice()),
+            (EpId(0), &[first][..])
+        );
+        assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(1), &[second][..]));
+        let x = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 15., 60.]
+        );
+    }
 }
 
 #[test]
@@ -15746,6 +15808,7 @@ fn compile_only_host_covers_opt_out_child() {
     assert!(!crate::session_build::hetero_placement_env_enabled(true));
     default_explicit_placement_keeps_single_owner_closed_regions();
     default_explicit_placement_prefers_closed_regions_for_standard_onnx_ml();
+    explicit_source_pins_keep_live_functions_in_a_closed_host_cover();
     controlled_compile_only_hosts_select_closed_custom_source_offers();
     compile_only_host_placement_names_required_hardware_limits();
     costed_compile_only_hosts_select_unpriced_fused_offers_by_priority();

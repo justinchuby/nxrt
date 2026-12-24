@@ -250,6 +250,10 @@ compatibility legalization. A budget-only expansion check charges the
 live calls cumulatively against the session's limits without changing the
 source or querying providers. A clean decline or an unproven budget leaves
 the compatibility path available.
+Explicit node-ID pins can constrain these Host covers in the original source
+coordinates. Pins based on structure retain their compatibility path because
+they may match nodes introduced by expansion. With mixed placement disabled,
+one effective compile-only Host pin can select a complete cover on that owner.
 Ordinary ordered placement can also use those closed Host offers after
 whole-provider probes decline, when all requested providers are compile-only
 Host compilers and mixed placement is enabled.
