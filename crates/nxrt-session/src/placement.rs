@@ -1154,6 +1154,7 @@ impl PlacementPlanner {
             HashMap::new()
         };
         let unpinned = pinned.is_empty();
+        let allow_homogeneous_comparison = !hetero_enabled && !restricted_allocator && unpinned;
         let whole_only = !source.subgraphs().is_empty();
         let exclusive_host = |candidate: &EpCandidate| {
             candidate.provider.requires_exclusive_graph_claim()
@@ -1162,7 +1163,7 @@ impl PlacementPlanner {
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
-        if can_compete && !source.nodes().is_empty() {
+        if (can_compete || allow_homogeneous_comparison) && !source.nodes().is_empty() {
             // Unpinned work may choose an owner only if none of the
             // remaining providers has a standalone placement alternative.
             let assigned: Vec<_> = providers
@@ -1251,9 +1252,8 @@ impl PlacementPlanner {
                         }
                     }
                 }
-                // Visit whole-remainder owners in order, then search each
-                // eligible Device's split alternatives with its exact Host.
-                // No proposal needs transfers between Device registrations.
+                // Visit whole-remainder owners in order. Only mixed admission
+                // permits searching a Device's split alternatives with its Host.
                 let whole = assigned.iter().copied().filter_map(|slot| {
                     if slot.ep == host.ep {
                         Some((Some(host.ep), first_device))
@@ -1261,7 +1261,8 @@ impl PlacementPlanner {
                         fits_pins(host.ep, slot.ep).then_some((Some(slot.ep), slot))
                     }
                 });
-                let proposals = whole.chain(devices.map(|device| (None, device)));
+                let splits = devices.filter(|_| can_compete).map(|device| (None, device));
+                let proposals = whole.chain(splits);
                 let compare = context.compare_unpinned_covers && !unassigned.is_empty();
                 let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
                 let mut selected_by_cost = false;
@@ -1432,8 +1433,7 @@ impl PlacementPlanner {
         let region_only_comparison = fixed_owner.is_none() && region_only_cohort;
         // Opting out forbids cross-provider covers, not a choice between
         // single-provider covers in an otherwise unpinned compile-only cohort.
-        let compare_homogeneous =
-            !hetero_enabled && !restricted_allocator && unpinned && region_only_comparison;
+        let compare_homogeneous = allow_homogeneous_comparison && region_only_comparison;
         let search_host_regions = can_compete || compare_homogeneous;
         let region_only_admission =
             region_only_cohort && !self.has_executor_placement_fallback(&source);
