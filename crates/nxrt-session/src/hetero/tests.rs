@@ -3494,6 +3494,46 @@ fn legacy_placement_keeps_executor_owned_ops_for_a_sole_compile_only_provider() 
 }
 
 #[test]
+fn legacy_leaf_discovery_distinguishes_custom_source_from_runtime_markers() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let slots = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+        accel_slot(1, vec![]),
+    ];
+    for (domain, op, expected_reason, expected_probes) in [
+        (
+            "fixture.custom",
+            "CustomSource",
+            CLOSED_SOURCE_REGION_REQUIRED,
+            1,
+        ),
+        (
+            nxrt_ir::RUNTIME_DOMAIN,
+            "CompiledCpuRegion",
+            "compiled CPU region has no in-process artifact",
+            2,
+        ),
+    ] {
+        let mut graph = build_chain(&[op]);
+        graph.set_opset_import(domain, 1);
+        let node = graph.nodes().keys().next().unwrap();
+        graph.node_mut(node).set_domain(domain);
+        let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let error = classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap_err();
+        assert!(
+            matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
+                if op_type == op && reason.contains(expected_reason)),
+            "{error}"
+        );
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, expected_probes);
+    }
+}
+
+#[test]
 fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let graph = build_chain(&["Relu", "Relu", "Neg"]);
     let nodes = graph.topological_order().unwrap();
@@ -22785,7 +22825,11 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
         classify_ordered_mixed_placement(&custom_source, &slots, &limits),
         Err(SessionError::UnsupportedOp { .. })
     ));
-    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, slots.len());
+    assert_eq!(
+        SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
+        1,
+        "only the legacy provider inspects custom source operators"
+    );
     assert_eq!(stats()[3], 0);
 }
 

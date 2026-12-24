@@ -233,8 +233,11 @@ from different providers never combine.
 A sole compile-only Host provider with no configured fallback can also retry
 its original flat source with live calls after a clean whole-provider decline.
 A successful ordinary program still wins; a failed accepted compile does not retry.
-For plain sources, legacy discovery skips compile-only leaf queries, including
-when reporting the first uncovered node. With one provider and no preselected
+For unprepared sources without live function calls, legacy priority discovery
+skips compile-only leaf queries, including for custom-domain operators and when
+reporting the first uncovered node. Runtime artifacts and markers still use
+provider admission so missing or invalid artifacts retain their diagnostics.
+With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
 provider standalone coverage of adjacent tensor operators. Preselected Host
 regions must be disjoint and schedulable and declare a closed, addressable
