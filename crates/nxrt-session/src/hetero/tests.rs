@@ -5573,12 +5573,12 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
         graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
     }
 
-    let build = |model| {
+    let builder = |model| {
         crate::InferenceSession::builder()
             .model_graph(model, weights.clone())
             .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
-            .build()
     };
+    let build = |model| builder(model).build();
     let mut selected = build(graph.clone()).unwrap();
     assert_eq!(selected.graph().num_nodes(), 1);
     assert!(
@@ -5596,7 +5596,11 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
     };
     let mut automatic = crate::InferenceSession::from_graph(graph.clone()).unwrap();
     assert!(automatic.exec.adopted_native_host_program());
-    for session in [&mut automatic, &mut selected] {
+    let mut controlled = builder(graph.clone())
+        .placement_control(PlacementControl::new())
+        .build()
+        .expect("fixed ownership must preserve executor-owned structural operations");
+    for session in [&mut automatic, &mut selected, &mut controlled] {
         let retained = run(session, 0, [1., 2.], [3., 4., 5.]).unwrap();
         assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
         assert!(
@@ -8199,6 +8203,41 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             [1, 1]
         );
         assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled + 1);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
+fn fixed_compile_only_host_placement_preserves_region_boundary_errors() {
+    let mut graph = private_symbolic_host_graph();
+    let [nonzero, _] = graph.topological_order().unwrap().try_into().unwrap();
+    let coords = graph.node(nonzero).output_values().next().unwrap();
+    graph.add_output(coords);
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for (providers, control) in [
+        (
+            crate::ExecutionProviderOrder::new(cpu.clone()),
+            PlacementControl::new(),
+        ),
+        (
+            crate::ExecutionProviderOrder::new(cpu.clone()).then(cpu_slot(1).provider),
+            PlacementControl::new().exclude_ep(EpId(1)),
+        ),
+    ] {
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(providers)
+            .placement_control(control)
+            .build()
+            .err()
+            .expect("an exposed symbolic port cannot bind a fixed Host cover");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("(coords) has unknown rank or symbolic shape")),
+            "{error}"
+        );
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
