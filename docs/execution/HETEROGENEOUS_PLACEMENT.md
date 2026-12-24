@@ -213,7 +213,10 @@ cover without proving independent node assignments. The existing resource
 checks and standalone comparison safeguards still apply.
 A sole compile-only Host already fixes ownership: default explicit control can
 select its complete cover, including multiple regions on that provider with
-mixed placement disabled.
+mixed placement disabled. It reports a rejected tensor cover directly,
+including when exclusions leave one compile-only Host. When exactly one
+provider is configured, the executor can still handle its own structural
+operators through the existing whole-session path.
 
 A whole-graph assignment from the
 planner is binding. Only the assigned provider may offer a private Host

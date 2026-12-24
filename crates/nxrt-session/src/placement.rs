@@ -1381,6 +1381,10 @@ impl PlacementPlanner {
         // A compile-only cohort has no legacy leaf assignment to preserve.
         // Compare its complete covers even without singleton offers or prices.
         let region_only_comparison = fixed_owner.is_none() && region_only_cohort;
+        // A sole provider can still enter the executor's built-in structural
+        // path, independently of whether it offers a compiled tensor cover.
+        let region_only_admission = region_only_cohort
+            && (self.candidates.len() > 1 || !source.nodes().values().any(executor_owns_node));
         // The private-edge shortcut avoids rebuilding a standalone baseline
         // for legacy candidates. It must not forbid closed split offers when
         // the compile-only cohort already checks its region boundaries.
@@ -1475,7 +1479,7 @@ impl PlacementPlanner {
         let mut offers = match result {
             Ok(offers) => offers,
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
-                if !region_only_comparison =>
+                if !region_only_admission =>
             {
                 tracing::trace!(%error, "declining Host offer discovery");
                 return Ok(None);
@@ -1554,7 +1558,7 @@ impl PlacementPlanner {
                 }))
             }
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
-                if !region_only_comparison =>
+                if !region_only_admission =>
             {
                 tracing::trace!(%error, "declining Host cover");
                 Ok(None)
