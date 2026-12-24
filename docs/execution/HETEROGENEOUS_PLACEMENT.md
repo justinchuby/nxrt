@@ -317,6 +317,8 @@ static Device tensor representation does not spend an exact confirmation
 probe. Private symbolic interiors can still be part of a fixed cut.
 An accepted whole Device graph needs one capability callback before Compile;
 only a pre-Compile decline can start an automatic cut search.
+The cut search opens its exact Device runtime only when a candidate reaches
+confirmation.
 Automatic discovery and controlled Device-first recovery also skip offers
 containing a live function the strict Device ABI cannot retain, before
 spending exact confirmation probes.

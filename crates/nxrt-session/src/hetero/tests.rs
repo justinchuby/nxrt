@@ -21977,6 +21977,54 @@ fn automatic_device_cuts_keep_budget_for_verified_function_members() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn automatic_device_discovery_skips_the_exact_runtime_without_bindable_cuts() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-no-bindable-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, _, _) = deferred_region_provider(path.clone(), "negating");
+    let graph = private_symbolic_host_graph();
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    // SAFETY: the fixture owns this callback, which writes exactly three counters.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let counts = || {
+        let mut counts = [0; 3];
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+                .unwrap()(counts.as_mut_ptr());
+        }
+        counts
+    };
+    let before = counts();
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = plugin
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("the Host-only source must not compile on Device");
+    };
+    assert!(offers.is_empty());
+    let after = counts();
+    assert_eq!(
+        (
+            after[0] - before[0],
+            after[1] - before[1],
+            after[2] - before[2]
+        ),
+        (2, 2, 0),
+        "whole and proposal queries must not open an unused exact runtime",
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-declined-singleton",
@@ -22024,6 +22072,10 @@ fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
     assert_eq!(
         counts[1], 5,
         "do not re-probe the identical declined singleton"
+    );
+    assert_eq!(
+        counts[0], 3,
+        "whole and proposal queries plus one shared exact runtime"
     );
     assert_eq!(counts[2], 0);
 }

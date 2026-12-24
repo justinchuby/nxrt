@@ -701,7 +701,6 @@ impl PluginExecutionProvider {
             });
         }
 
-        let mut probe = StrictDeviceProbe::open(&library, spec.registration(), geometry)?;
         let candidates = StrictDeviceProbe::source_candidates(
             &projection,
             Some(initializers),
@@ -713,6 +712,7 @@ impl PluginExecutionProvider {
         // Isolating a proposal currently clones source arenas; bound this
         // optional search rather than probing every leaf of a large miss.
         let mut remaining_probes = MAX_OPTIONAL_DEVICE_REGION_PROBES;
+        let mut probe = None;
         let mut confirm = |candidate: &SubgraphClaim,
                            remaining_probes: &mut usize|
          -> nxrt_ep_api::Result<_> {
@@ -751,6 +751,14 @@ impl PluginExecutionProvider {
             }
             *remaining_probes -= 1;
             let region = isolate_strict_device_region(&projection, &claim)?;
+            let probe = match &mut probe {
+                Some(probe) => probe,
+                slot @ None => slot.insert(StrictDeviceProbe::open(
+                    &library,
+                    spec.registration(),
+                    geometry,
+                )?),
+            };
             match probe.confirm(&region, Some(initializers), model_path.as_deref(), domain)? {
                 StrictDeviceRegionDiscovery::Complete {
                     claim: accepted,
