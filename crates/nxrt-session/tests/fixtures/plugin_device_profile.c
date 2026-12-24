@@ -23,6 +23,10 @@ static bool synchronous_deferred;
 static bool deferred_negates;
 static bool deferred_relu;
 static bool reports_device_work;
+static bool fail_priced_split;
+static size_t priced_split_claims;
+void fixture_fail_priced_split(uint8_t fail) { fail_priced_split = fail != 0; }
+size_t fixture_priced_split_claims(void) { return priced_split_claims; }
 static bool duplicate_deferred_claim;
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
@@ -165,6 +169,15 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (reports_device_work && deferred_relu && count == 1) {
+        const char *name;
+        CHECK(api->Node_GetName(nodes[0], &name));
+        if (name && !strcmp(name, "split_only")) {
+            ++priced_split_claims;
+            if (fail_priced_split)
+                return api->CreateStatus(ORT_FAIL, "fixture split-only capability failure");
+        }
+    }
     if (duplicate_deferred_claim && count > 0) {
         const OrtNode *repeated[] = {nodes[0], nodes[0]};
         return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, repeated, 2, NULL);

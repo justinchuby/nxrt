@@ -1176,8 +1176,8 @@ impl PlacementPlanner {
                                     .is_none()
                                 })
                         };
-                        // Try each owner in priority order, then search compatible
-                        // Host offers if neither can take the entire remainder.
+                        // Try each owner in priority order before the bounded split
+                        // search. A priority-only winner stops discovery immediately.
                         let proposals = [Some(first.ep), Some(second.ep), None];
                         let compare = context.compare_unpinned_covers && !unassigned.is_empty();
                         let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
@@ -1188,9 +1188,6 @@ impl PlacementPlanner {
                                 .into_iter()
                                 .take(if unassigned.is_empty() { 1 } else { 3 })
                         {
-                            if remainder.is_none() && best.is_some() {
-                                break;
-                            }
                             for &node in &unassigned {
                                 if let Some(owner) = remainder {
                                     assignment.insert(node, owner);

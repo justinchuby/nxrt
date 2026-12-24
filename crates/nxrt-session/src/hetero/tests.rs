@@ -16989,6 +16989,17 @@ fn partially_pinned_device_host_placement_can_rank_public_io_alone() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
+    check_calibrated_split_covers(true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn partially_pinned_device_host_placement_compares_splits_with_whole_remainders() {
+    check_calibrated_split_covers(false);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_calibrated_split_covers(require_split: bool) {
     use nxrt_ep_api::{
         GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
         TensorBodyOutputStorage, TensorBodyRequest,
@@ -16996,7 +17007,7 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
 
     struct SplitCostCompiler {
         native: nxrt_executor::NativeGraphCompiler,
-        denied: [NodeId; 1],
+        denied: Option<[NodeId; 1]>,
         optional: [NodeId; 1],
         work_requests: Arc<AtomicUsize>,
         compiles: Arc<AtomicUsize>,
@@ -17021,11 +17032,10 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
             search: HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let mut retained = retained.to_vec();
-            if !retained
-                .iter()
-                .any(|region| region.contains(&self.denied[0]))
+            if let Some(denied) = &self.denied
+                && !retained.iter().any(|region| region.contains(&denied[0]))
             {
-                retained.push(&self.denied);
+                retained.push(denied);
             }
             let mut offers = self
                 .native
@@ -17078,19 +17088,21 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
     }
 
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "priced-mixed-split-covers",
+        if require_split {
+            "priced-mixed-split-covers"
+        } else {
+            "priced-mixed-whole-and-split"
+        },
         "plugin_ordered_regions.c",
     );
-    // SAFETY: this test owns the fixture, and the callback writes exactly
-    // three counters during the call without retaining the pointer.
+    // SAFETY: the test owns this fixture. These callbacks access only its
+    // split-only counter and fault flag.
     let image = unsafe { libloading::Library::new(&path) }.unwrap();
-    let counts =
-        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
-    let claims = || {
-        let mut result = [0; 3];
-        unsafe { counts(result.as_mut_ptr()) };
-        result[1]
-    };
+    let claims =
+        unsafe { image.get::<unsafe extern "C" fn() -> usize>(b"fixture_priced_split_claims\0") }
+            .unwrap();
+    let fail =
+        unsafe { image.get::<unsafe extern "C" fn(u8)>(b"fixture_fail_priced_split\0") }.unwrap();
     let (fixture, ledger, stats) = deferred_region_provider(path, "priced-relu");
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -17110,6 +17122,7 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
             node
         });
     graph.add_output(input);
+    graph.node_mut(optional).set_name("split_only");
     let weights = weights();
     let requests = Arc::new(AtomicUsize::new(0));
     let host_compiles = Arc::new(AtomicUsize::new(0));
@@ -17121,7 +17134,7 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
                     weights.clone(),
                     Default::default(),
                 ),
-                denied: [denied],
+                denied: require_split.then_some([denied]),
                 optional: [optional],
                 work_requests: requests.clone(),
                 compiles: host_compiles.clone(),
@@ -17156,16 +17169,7 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
     let incomplete = model.clone();
     model.set_transfer_profile(host_key, device_key, link);
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    let mut priority_claims = None;
-    for (calibration, ranked) in [
-        (None, false),
-        (Some(incomplete), false),
-        (Some(model), true),
-    ] {
-        let before_compile = stats()[3];
-        let before_host_compile = host_compiles.load(Ordering::SeqCst);
-        let before_claim = claims();
-        let before_work = requests.load(Ordering::SeqCst);
+    let build = |calibration| {
         let mut builder = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(
@@ -17180,7 +17184,18 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
         if let Some(model) = calibration {
             builder = builder.placement_cost_model(model);
         }
-        let built = builder.build();
+        builder.build()
+    };
+    for (calibration, ranked) in [
+        (None, false),
+        (Some(incomplete), false),
+        (Some(model.clone()), true),
+    ] {
+        let before_compile = stats()[3];
+        let before_host_compile = host_compiles.load(Ordering::SeqCst);
+        let before_claims = unsafe { claims() };
+        let before_work = requests.load(Ordering::SeqCst);
+        let built = build(calibration);
         if !crate::session_build::hetero_placement_env_enabled(true) {
             assert!(built.is_err());
             assert_eq!(stats()[3], before_compile);
@@ -17190,31 +17205,48 @@ fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
         let plan = session.heterogeneous_plan().unwrap();
         let report = session.placement_plan().unwrap();
         assert_eq!(plan.node_placement, report.heterogeneous.node_placement);
-        assert_eq!(plan.node_placement[&denied], EpId(0));
+        assert_eq!(
+            plan.node_placement[&denied],
+            EpId(u32::from(!require_split))
+        );
         assert_eq!(plan.node_placement[&optional], EpId(u32::from(!ranked)));
         assert_eq!(report.selected_by_region_cost, ranked);
         assert_eq!(report.total_estimated_time.is_some(), ranked);
         assert_eq!(
             requests.load(Ordering::SeqCst) - before_work,
-            if ranked { 4 } else { 0 }
+            if ranked {
+                if require_split { 4 } else { 3 }
+            } else {
+                0
+            }
         );
         let x = Tensor::from_f32(&[1], &[2.]).unwrap();
         assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [16.]);
         drop(session);
-        assert_eq!(stats()[3] - before_compile, if ranked { 3 } else { 2 });
+        let expected_regions = 1 + usize::from(require_split) + usize::from(ranked);
+        assert_eq!(stats()[3] - before_compile, expected_regions);
         assert_eq!(
             host_compiles.load(Ordering::SeqCst) - before_host_compile,
-            if ranked { 3 } else { 2 },
+            expected_regions,
         );
-        if !ranked {
-            let count = claims() - before_claim;
-            assert_eq!(
-                count,
-                *priority_claims.get_or_insert(count),
-                "incomplete calibration must not probe alternate split covers"
-            );
-        }
+        assert_eq!(unsafe { claims() } > before_claims, ranked);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    if !require_split && crate::session_build::hetero_placement_env_enabled(true) {
+        let before_compile = stats()[3];
+        let before_host_compile = host_compiles.load(Ordering::SeqCst);
+        unsafe { fail(1) };
+        let result = build(Some(model));
+        unsafe { fail(0) };
+        assert!(
+            result
+                .err()
+                .expect("a hard alternative discovery error is terminal")
+                .to_string()
+                .contains("fixture split-only capability failure")
+        );
+        assert_eq!(stats()[3], before_compile);
+        assert_eq!(host_compiles.load(Ordering::SeqCst), before_host_compile);
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
