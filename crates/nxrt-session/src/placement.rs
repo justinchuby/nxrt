@@ -1255,11 +1255,18 @@ impl PlacementPlanner {
                         continue;
                     }
                     let mut admitted = false;
+                    // Pin propagation fixed every owner; no remainder or
+                    // standalone alternative can repair a failed cut proof.
+                    let attempt = if region_only && unassigned.is_empty() {
+                        crate::hetero::PinnedDeviceHostAssignment::Required(&assignment)
+                    } else {
+                        crate::hetero::PinnedDeviceHostAssignment::Trial(&assignment)
+                    };
                     let keep_searching = SessionPlan::visit_pinned_device_host_covers(
                         &source,
                         context.weights,
                         [host, device],
-                        &assignment,
+                        attempt,
                         &build,
                         admits_hardware,
                         |mut plan| {

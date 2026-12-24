@@ -18731,10 +18731,20 @@ fn fully_pinned_device_host_placement_keeps_private_symbolic_geometry() {
     };
     let unowned = related.intern_symbol("unowned");
     related.symbol_unifications.push((count, unowned));
-    assert!(matches!(
-        build(related, control),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    let inferred = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(0));
+    for control in [control, inferred] {
+        let error = build(related.clone(), control)
+            .err()
+            .expect("an unproved shape relation cannot cross a fixed assignment");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("source shape relation")
+                    && placement_summary.contains("is not private to one selected region")),
+            "{error}"
+        );
+    }
     assert_eq!(
         stats()[2],
         before[2],

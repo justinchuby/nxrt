@@ -454,14 +454,14 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
     let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
-    let count = nxrt_ir::Dim::Symbolic(graph.intern_symbol("count"));
+    let count = graph.intern_symbol("count");
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let absolute = graph.create_named_value("absolute", DataType::Float32, static_shape([2]));
     let doubled = graph.create_named_value("doubled", DataType::Float32, static_shape([2]));
     let coords = graph.create_named_value(
         "coords",
         DataType::Int64,
-        vec![nxrt_ir::Dim::Static(1), count],
+        vec![nxrt_ir::Dim::Static(1), count.into()],
     );
     let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
     graph.set_inputs(vec![x]);
@@ -526,7 +526,7 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         );
         assert_eq!(
             session.graph().value(coords).shape(),
-            [nxrt_ir::Dim::Static(1), count]
+            [nxrt_ir::Dim::Static(1), count.into()]
         );
         for (values, expected, twice) in [
             ([-3., 0.], [1, 1], [6., 0.]),
@@ -541,8 +541,8 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
     let conflicting = InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(ExecutionProviderOrder::new(host).then(device))
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(ExecutionProviderOrder::new(host.clone()).then(device.clone()))
         .placement_control(
             PlacementControl::new()
                 .pin_region(RegionSelector::Nodes([host_nodes[0]].into()), EpId(1))
@@ -556,6 +556,31 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         matches!(&error, nxrt_session::SessionError::HeterogeneousExecutionUnsupported { placement_summary }
             if placement_summary.contains("(coords)") && placement_summary.contains("EpId(0)")
                 && placement_summary.contains("EpId(1)")),
+        "{error}"
+    );
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let unowned = graph.intern_symbol("unowned");
+    graph.symbol_unifications.push((count, unowned));
+    let result = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(device))
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(
+                    RegionSelector::Nodes([device_node, remainder].into()),
+                    EpId(1),
+                )
+                .pin_region(RegionSelector::Nodes(host_nodes.into()), EpId(0)),
+        )
+        .build();
+    let Err(error) = result else {
+        panic!("pins cannot authorize an unowned shape relation");
+    };
+    assert!(
+        matches!(&error, nxrt_session::SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("source shape relation")
+                && placement_summary.contains("is not private to one selected region")),
         "{error}"
     );
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
