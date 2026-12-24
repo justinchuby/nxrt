@@ -3549,6 +3549,105 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
 }
 
 #[test]
+fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import(nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let inverse = graph.create_named_value("inverse", DataType::Float32, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut inv = Node::new(NodeId(0), "linalg_inv", vec![Some(x)], vec![inverse]);
+    inv.set_domain(nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN);
+    let inv = graph.insert_node(inv);
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(inverse)], vec![y]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let provider = |op| {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op,
+                    requires_retained: false,
+                    compiled: compiled.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                })),
+        )
+    };
+    let order = crate::ExecutionProviderOrder::new(provider("linalg_inv")).then(provider("Neg"));
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .option("optimization", "none")
+            .placement_control(control)
+            .build()
+    };
+    let assert_closed_region_decline = |result| {
+        assert!(matches!(
+            result,
+            Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
+                if domain == nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN
+                    && op_type == "linalg_inv"
+                    && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
+        ));
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert_closed_region_decline(build(PlacementControl::new()));
+        assert_eq!(compiled.load(Ordering::SeqCst), 0);
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        return;
+    }
+
+    for (run, control) in [
+        PlacementControl::new(),
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(0)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut session =
+            build(control).expect("a custom source operator can enter a closed Host cover");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [head, tail] = plan.partitions.as_slice() else {
+            panic!("expected closed inverse and negation regions");
+        };
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!((head.ep, head.nodes.as_slice()), (EpId(0), &[inv][..]));
+        assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(1), &[neg][..]));
+        let [edge] = plan.transfers.as_slice() else {
+            panic!("only the inverse can cross the Host region boundary");
+        };
+        assert_eq!(
+            (edge.value, edge.from_ep, edge.to_ep),
+            (inverse, EpId(0), EpId(1))
+        );
+        assert_eq!(
+            session.graph().node(inv).domain(),
+            nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN
+        );
+        let input = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-0.5, 0., 0., -0.25]
+        );
+        assert_eq!(compiled.load(Ordering::SeqCst), 2 * (run + 1));
+    }
+
+    assert_closed_region_decline(build(
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(1)),
+    ));
+    assert_eq!(compiled.load(Ordering::SeqCst), 4);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
 fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let graph = build_chain(&["Relu", "Relu", "Neg"]);
     let nodes = graph.topological_order().unwrap();
