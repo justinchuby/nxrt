@@ -209,6 +209,10 @@ restrict the entire cover to that slot, even if the pins name only part of
 the graph. If the bounded search hits its limit, an exact whole offer can
 still win from a provider allowed by the ownership rules. The opt-out does
 not make individually offered pieces into a cross-provider cover.
+On an unbudgeted strict Device plan, effective partial pins to one Device
+slot also require that slot to cover the graph. The original factory,
+geometry, and resource admission rules still apply. The plan cannot enlist
+Host regions to complete its cover.
 The session test suite runs these opt-out cases in a separate process so the
 rest of the suite retains its normal placement settings.
 For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work

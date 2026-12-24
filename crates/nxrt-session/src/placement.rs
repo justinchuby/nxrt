@@ -1857,12 +1857,27 @@ impl PlacementPlanner {
                     Ok(()) => {
                         let analyses = analyze_graph(graph, phase).nodes;
                         let pinned = hard.resolve_pins(graph, &analyses)?;
-                        let owner = pinned.values().next().map(|(ep, _)| *ep).filter(|ep| {
+                        let owner = pinned
+                            .values()
+                            .next()
+                            .filter(|(ep, _)| pinned.values().all(|(pinned, _)| pinned == ep))
+                            .and_then(|(ep, _)| provider_slots.iter().find(|slot| slot.ep == *ep));
+                        // A partial pin can fix the entire Device cover only
+                        // when splits are forbidden and no budget can alter custody.
+                        let owner = owner.filter(|slot| {
                             pinned.len() == graph.num_nodes()
-                                && pinned.values().all(|(pinned, _)| pinned == ep)
+                                || (!crate::session_build::hetero_placement_env_enabled(true)
+                                    && resident_device_plugin(slot.provider.as_ref()).is_some()
+                                    && crate::hetero::requires_closed_source_regions(
+                                        slot.provider.as_ref(),
+                                    )
+                                    && crate::hetero::is_plain_region_source(graph)
+                                    && effective_budgets.iter().all(|(ep, budget)| {
+                                        excluded.contains(ep) || budget.is_none()
+                                    }))
                         });
                         source_pin_analysis = Some((analyses, pinned));
-                        owner.and_then(|ep| provider_slots.iter().find(|slot| slot.ep == ep))
+                        owner
                     }
                     Err(error) => {
                         tracing::trace!(%error, "leaving pin validation to legacy placement");
