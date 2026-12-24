@@ -240,9 +240,9 @@ initializers. Its report describes each single-launch dispatch, not the
 unlowered graph. Other ROCm recipes remain unpriced.
 CUDA reports dense, fixed-shape FP32 `Relu` when the entire admitted
 private lowering consists of those unary kernels and has no initializers.
-Each dispatch reports its tensor read, write, and single launch. Sources
-already at the current opset, partial proposals, and other CUDA recipes
-remain unpriced.
+CUDA uses that same validated recipe for eligible current-opset source.
+Each dispatch reports its tensor read, write, and single launch. Partial
+proposals and other CUDA recipes remain unpriced.
 
 Compiling a selected offer validates that same complete region
 again and never substitutes another offer or provider. The resulting kernel

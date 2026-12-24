@@ -3704,6 +3704,13 @@ fn governed_cuda_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_reports_lowered_relu_work() -> Result<(), Box<dyn std::error::Error>> {
+    for opset in [17, 29] {
+        check_governed_cuda_relu_work(opset)?;
+    }
+    Ok(())
+}
+
+fn check_governed_cuda_relu_work(opset: u64) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
 
@@ -3711,7 +3718,7 @@ fn governed_cuda_reports_lowered_relu_work() -> Result<(), Box<dyn std::error::E
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
     let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
     let mut source = Graph::new();
-    source.set_opset_import("", 17);
+    source.set_opset_import("", opset);
     let [x, y] = ["x", "y"]
         .map(|name| source.create_named_value(name, DataType::Float32, static_shape([4])));
     source.set_inputs(vec![x]);
@@ -3727,7 +3734,7 @@ fn governed_cuda_reports_lowered_relu_work() -> Result<(), Box<dyn std::error::E
         .claim()
         .lowered_work
         .as_deref()
-        .expect("CUDA reports its lowered ReLU")
+        .unwrap_or_else(|| panic!("CUDA reports its lowered ReLU at source opset {opset}"))
     else {
         panic!("one ReLU executes one CUDA launch");
     };
@@ -3755,7 +3762,7 @@ fn governed_cuda_reports_lowered_relu_work() -> Result<(), Box<dyn std::error::E
         .execution_provider(provider)
         .option("optimization", "none")
         .build()?;
-    assert_eq!(session.graph().opset_import(""), Some(17));
+    assert_eq!(session.graph().opset_import(""), Some(opset));
     let input = Tensor::from_f32(&[4], &[-3., 1., 0., 4.])?;
     assert_eq!(
         session.run(&[("x", &input)])?[0].to_vec_f32(),
