@@ -212,6 +212,11 @@ not make individually offered pieces into a cross-provider cover.
 An unpinned governed Device cohort with its original compile-only Host can
 likewise compare complete all-Host and all-Device covers under the opt-out,
 without querying mixed alternatives. Missing costs still preserve priority.
+The trusted CUDA and ROCm whole-cover fixtures can run with `NXRT_HETERO`
+unset or set to `0`. Their synthetic calibration checks owner selection,
+not throughput. `governed_cuda_whole_cover_keeps_default_capture` checks
+warmup, recording, and replay for a selected all-Device cover without an
+explicit capture request.
 On an unbudgeted strict Device plan, effective partial pins to one Device
 slot also require that slot to cover the graph. The original factory,
 geometry, and resource admission rules still apply. The plan cannot enlist
