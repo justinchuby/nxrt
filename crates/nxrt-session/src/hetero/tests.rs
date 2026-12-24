@@ -8163,6 +8163,56 @@ fn selected_host_regions_discover_compiled_fallback_without_reassigning_the_seed
 }
 
 #[test]
+fn malformed_selected_host_regions_fail_before_querying_fallback() {
+    let graph = build_chain(&["Neg", "Relu", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let queries = ModelPathLog::default();
+    let mut fallback = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    fallback.host_model_paths = Some(queries.clone());
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(fallback),
+        },
+    ];
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |ids: &[NodeId]| {
+        let members: Vec<_> = ids.iter().map(|&id| view.node_index(id).unwrap()).collect();
+        (
+            EpId(0),
+            SourceRegionClaim::from_membership(&view, &members, |node| members.contains(&node)),
+        )
+    };
+    for (selected, reason) in [
+        (
+            vec![offer(&nodes[..1]), offer(&nodes[..1])],
+            format!("overlap at source node #{} in claim #1", nodes[0].0),
+        ),
+        (
+            vec![offer(&[nodes[0], nodes[2]])],
+            "form a cyclic partition graph".into(),
+        ),
+    ] {
+        let error =
+            plan_with_selected_host_regions(&graph, &providers, selected, &weights, None, &limits)
+                .unwrap_err();
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains(&reason)),
+            "{error}"
+        );
+        assert!(queries.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn compiled_host_split_passes_the_source_path_and_optimization_limit() {
     let paths = ModelPathLog::default();
     let mut host = AcceleratorEp::new(vec!["Add"]);
@@ -20238,6 +20288,29 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
         assert!(reason.contains("fixture: requires a closed source region"));
         assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, 1);
     }
+
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let first = view
+        .node_index(graph.topological_order().unwrap()[0])
+        .unwrap();
+    let seed = SourceRegionClaim::from_membership(&view, &[first], |node| node == first);
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let error = plan_with_selected_host_regions(
+        &graph,
+        &slots[..2],
+        vec![(slots[0].ep, seed)],
+        &weights,
+        None,
+        &limits,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
+            if op_type == "Relu" && reason.contains("requires a closed source region")),
+        "{error}"
+    );
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
 
     let (custom_source, _) = deferred_device_graph();
     let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
