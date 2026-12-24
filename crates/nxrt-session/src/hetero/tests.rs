@@ -21861,6 +21861,61 @@ fn automatic_device_cuts_keep_budget_for_verified_function_members() {
     assert_eq!(accepted.claim().input_values, [input]);
     assert_eq!(accepted.claim().output_values, [y]);
     assert_eq!(stats()[3], 0);
+
+    let limits = OnnxLoadLimits::default();
+    let host = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(plugin.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: host,
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: device,
+    };
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let mut remaining = 2;
+    let mut selected = None;
+    SessionPlan::visit_pinned_device_host_covers(
+        &Arc::new(graph),
+        &weights,
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::new(),
+            order: DeviceHostTrialOrder::DeviceFirstOnly,
+        },
+        &build,
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let plan = selected.expect("Device-first must reserve only the verified offer's confirmation");
+    assert_eq!(remaining, 0);
+    let [host_region, device_region] = plan.partitions.as_slice() else {
+        panic!("portable calls stay together on Host and feed the Device");
+    };
+    assert_eq!(host_region.ep, host.ep);
+    assert_eq!(device_region.ep, device.ep);
+    assert_eq!(device_region.nodes, [fixed]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, input);
+    assert_eq!(stats()[3], 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -22500,7 +22555,7 @@ fn device_first_proposals_distinguish_no_claim_from_a_malformed_empty_claim() {
     let weights = weights();
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
     let discover = || {
-        let claims = plugin.source_device_candidates(&graph, &resolver, None)?;
+        let (_, claims) = plugin.source_device_candidates(&graph, &resolver, None)?;
         checked_device_proposal_members(&ports, plugin.name(), &claims)
     };
     assert!(discover().unwrap().is_empty());

@@ -2245,7 +2245,8 @@ impl SessionPlan {
             *remaining -= 1;
             #[cfg(test)]
             OPTIONAL_DEVICE_FIRST_PROBES.set(OPTIONAL_DEVICE_FIRST_PROBES.get() + 1);
-            let mut claims = plugin.source_device_candidates(graph, &resolver, build.model_path)?;
+            let (projection, mut claims) =
+                plugin.source_device_candidates(graph, &resolver, build.model_path)?;
             let mut device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
             claims.retain(|claim| {
                 let rejection = if claim.node_ids.iter().any(|node| {
@@ -2262,6 +2263,15 @@ impl SessionPlan {
                             .chain(&claim.output_values)
                             .copied(),
                     )
+                    .and_then(|()| {
+                        if projection.model_functions.is_empty() {
+                            return Ok(());
+                        }
+                        StrictDeviceProbe::validate_retained_functions(
+                            &projection,
+                            claim.node_ids.iter().copied(),
+                        )
+                    })
                     .err()
                     .map(|error| error.to_string())
                 };

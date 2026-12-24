@@ -545,12 +545,12 @@ impl PluginExecutionProvider {
         )
     }
 
-    pub(crate) fn source_device_candidates(
+    pub(crate) fn source_device_candidates<'g>(
         &self,
-        graph: &Graph,
+        graph: &'g Graph,
         initializers: &dyn InitializerResolver,
         model_path: Option<&Path>,
-    ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
+    ) -> nxrt_ep_api::Result<(Cow<'g, Graph>, Vec<SourceRegionClaim>)> {
         let model_path = resolve_device_model_path(model_path)?;
         let (spec, library) = self
             .identity
@@ -559,7 +559,7 @@ impl PluginExecutionProvider {
             .function_matcher
             .get_or_init(|| self.identity.function_matcher());
         let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
-        Ok(StrictDeviceProbe::source_candidates(
+        let claims = StrictDeviceProbe::source_candidates(
             &projection,
             Some(initializers),
             &library,
@@ -569,7 +569,8 @@ impl PluginExecutionProvider {
         )?
         .into_iter()
         .map(Into::into)
-        .collect())
+        .collect();
+        Ok((projection, claims))
     }
 
     fn compile_device_region<'g>(
