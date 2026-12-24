@@ -3989,7 +3989,7 @@ pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
         && !nxrt_executor::contains_model_function_calls(graph)
 }
 
-fn can_skip_closed_provider_leaf_discovery(graph: &Graph) -> bool {
+pub(crate) fn can_skip_closed_provider_leaf_discovery(graph: &Graph) -> bool {
     // A runtime marker still needs its provider's missing-artifact diagnosis
     // even if the source carries no in-process artifact.
     graph.nodes().values().all(|node| {
