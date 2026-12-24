@@ -510,6 +510,37 @@ pub struct LoweredCoverCost {
 }
 
 impl PlacementPlan {
+    pub(crate) fn record_whole_device(
+        &mut self,
+        ep: EpId,
+        device: DeviceId,
+        nodes: &HashMap<NodeId, EpId>,
+    ) -> Result<()> {
+        if self.heterogeneous.node_placement != *nodes
+            || !self.heterogeneous.transfers.is_empty()
+            || self.heterogeneous.partitions.iter().any(|part| {
+                part.ep != ep || (!part.device.is_host_accessible() && part.device != device)
+            })
+        {
+            return Err(SessionError::Internal(format!(
+                "compiled Device cover on EpId({}) and {:?} does not match the whole-graph assignment; rebuild placement with the registered provider",
+                ep.0, device,
+            )));
+        }
+        for part in &mut self.heterogeneous.partitions {
+            part.device = device;
+        }
+        for part in &mut self.partitions {
+            part.device = device;
+        }
+        for summary in &mut self.ep_summaries {
+            if summary.ep == ep {
+                summary.device = device;
+            }
+        }
+        Ok(())
+    }
+
     /// Human-readable multi-line diagnostic summary covering every partition,
     /// EP budget utilization, and fallback rationale.
     pub fn summary(&self) -> String {
@@ -1481,11 +1512,14 @@ impl PlacementPlanner {
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
             && plugin.device_placement()?.is_some()
-            && let Some(device) =
-                plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(slot.ep))?
         {
             match crate::hetero::validate_device_source(graph, plugin) {
-                Ok(()) => Some((slot.ep, device)),
+                // A standard factory can enumerate its ordinal during
+                // compilation. Its owner is fixed even before then.
+                Ok(()) => Some((
+                    slot.ep,
+                    plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(slot.ep))?,
+                )),
                 Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                     tracing::trace!(%placement_summary, "keeping legacy placement for this Device assignment");
                     None
@@ -2304,7 +2338,7 @@ impl PlacementPlanner {
                 node_placement,
             )?,
         };
-        if let Some((_, device)) = assigned_device {
+        if let Some((_, Some(device))) = assigned_device {
             for partition in &mut heterogeneous.partitions {
                 partition.device = device;
             }
@@ -2536,7 +2570,8 @@ impl PlacementPlanner {
                     ep_name: cand.provider.name().to_string(),
                     device: assigned_device
                         .filter(|(ep, _)| *ep == cand.ep)
-                        .map_or_else(|| cand.provider.device_id(), |(_, device)| device),
+                        .and_then(|(_, device)| device)
+                        .unwrap_or_else(|| cand.provider.device_id()),
                     budget_bytes: effective_budgets.get(&cand.ep).copied().flatten(),
                     assigned_weight_bytes: net_weights,
                     assigned_activation_bytes: act,

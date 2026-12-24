@@ -5216,6 +5216,26 @@ pub(crate) enum RegionStateAccess<'a> {
 }
 
 impl RegionRouting {
+    pub(crate) fn record_whole_device(&self, report: &mut crate::PlacementPlan) -> Result<()> {
+        let plan = &self.program.plan;
+        // A report with the hardware already bound needs no reconciliation.
+        if report
+            .heterogeneous
+            .partitions
+            .iter()
+            .all(|region| region.device.is_host_accessible())
+            && let Some(first) = plan.partitions.first()
+            && plan.partitions.iter().all(|region| {
+                region.ep == first.ep
+                    && region.device == first.device
+                    && region.is_compiled_device()
+            })
+        {
+            report.record_whole_device(first.ep, first.device, &plan.node_placement)?;
+        }
+        Ok(())
+    }
+
     /// Device invocation admission already proved an empty inventory.
     /// Native regions are stored in partition order, skipping Device calls.
     pub(crate) fn visit_region_states<'a>(

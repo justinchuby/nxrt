@@ -209,7 +209,11 @@ mixed placement disabled.
 
 A whole-graph assignment from the
 planner is binding. Only the assigned provider may offer a private Host
-root or compile the graph. An already
+root or compile the graph. A standard Device factory may enumerate its own
+ordinal during whole-Device compilation. The placement report records that
+compiled device rather than the plugin's Host tensor binding, without a
+separate probe or replacement factory. A caller-bound ordinal is still
+checked, and unreported lowered work stays unknown. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
