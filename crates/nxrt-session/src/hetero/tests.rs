@@ -3483,7 +3483,7 @@ fn forwarding_only_placement_does_not_probe_an_unassigned_root() {
     excluded.host_root_probes = Some(probes.clone());
     excluded.host_root_failure = Some("a forwarding-only plan did not assign this provider");
     let mut session = crate::InferenceSession::builder()
-        .model_graph(graph, weights())
+        .model_graph(graph.clone(), weights())
         .execution_providers(
             crate::ExecutionProviderOrder::new(Arc::new(excluded)).then(cpu_slot(1).provider),
         )
@@ -3501,6 +3501,15 @@ fn forwarding_only_placement_does_not_probe_an_unassigned_root() {
     assert_eq!(probes.load(Ordering::Relaxed), 0);
     let x = Tensor::from_f32(&[1], &[3.]).unwrap();
     assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [3.]);
+
+    let weights = weights();
+    let mut exclusive = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_provider(linked_compile_only_cpu(&weights, OnnxLoadLimits::default()))
+        .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+        .build()
+        .unwrap();
+    assert_eq!(exclusive.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [3.]);
 }
 
 #[test]
@@ -5600,7 +5609,16 @@ fn linked_cpu_keeps_tensor_sequences_and_optionals_private() {
         .placement_control(PlacementControl::new())
         .build()
         .expect("fixed ownership must preserve executor-owned structural operations");
-    for session in [&mut automatic, &mut selected, &mut controlled] {
+    let mut exclusive = builder(graph.clone())
+        .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+        .build()
+        .expect("exclusive ownership must preserve executor-owned structural operations");
+    for session in [
+        &mut automatic,
+        &mut selected,
+        &mut controlled,
+        &mut exclusive,
+    ] {
         let retained = run(session, 0, [1., 2.], [3., 4., 5.]).unwrap();
         assert_eq!(retained[0].to_vec_f32(), [1., 2.]);
         assert!(
@@ -8225,6 +8243,10 @@ fn fixed_compile_only_host_placement_preserves_region_boundary_errors() {
             crate::ExecutionProviderOrder::new(cpu.clone()).then(cpu_slot(1).provider),
             PlacementControl::new().exclude_ep(EpId(1)),
         ),
+        (
+            crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(cpu.clone()),
+            PlacementControl::new().require_exclusive(EpId(1)),
+        ),
     ] {
         let error = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
@@ -8239,6 +8261,49 @@ fn fixed_compile_only_host_placement_preserves_region_boundary_errors() {
             "{error}"
         );
     }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
+fn exclusive_compile_only_host_placement_explains_incomplete_offers() {
+    let weights = weights();
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                op: "Relu",
+                requires_retained: false,
+                compiled: compiled.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for (graph, reason) in [
+        (primitive_add_relu_graph(), "Add"),
+        (fixed_private_if_graph(), "no exact whole Host offer"),
+    ] {
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(cpu.clone()),
+            )
+            .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+            .build()
+            .err()
+            .expect("an incomplete cover cannot be selected");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("EpId(1)") && placement_summary.contains(reason)),
+            "{error}"
+        );
+    }
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
 

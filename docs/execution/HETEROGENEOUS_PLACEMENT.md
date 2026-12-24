@@ -294,7 +294,10 @@ An eligible exclusive Host assignment without a finite budget can keep a
 complete set of declared regions instead of probing standalone ops. Pins must
 name the assigned provider. The planner validates their source references
 before discovery without splitting offers. The session compiles those same
-offers against their original source and initializer store. Placement reports
+offers against their original source and initializer store. A compile-only
+assignment reports an incomplete or incompatible cover without retrying
+standalone kernels. Forwarding-only graphs and sole-provider structural
+execution retain their existing executor paths. Placement reports
 price declared lowered work under required-only preparation (`optimization=none`);
 without matching work and calibration, estimates remain unknown rather than
 per-node guesses.
