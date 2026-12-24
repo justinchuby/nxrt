@@ -1105,12 +1105,6 @@ impl PlacementPlanner {
                                 .filter(|id| !assignment.contains_key(id))
                                 .collect()
                         };
-                        // Try the entire unassigned remainder with each eligible
-                        // owner, in provider order, without enumerating leaf assignments.
-                        let remainder_owners = [
-                            Some(first.ep),
-                            (!unassigned.is_empty()).then_some(second.ep),
-                        ];
                         let source = Arc::new(source.clone());
                         let build = DeviceBuild {
                             shared_weights: None,
@@ -1120,11 +1114,8 @@ impl PlacementPlanner {
                             log_growing_symbols: false,
                             resources: None,
                         };
-                        for remainder in remainder_owners.into_iter().flatten() {
-                            for &node in &unassigned {
-                                assignment.insert(node, remainder);
-                            }
-                            if !assignment.iter().all(|(node, ep)| {
+                        let admits_hardware = |assignment: &HashMap<NodeId, EpId>| {
+                            assignment.iter().all(|(node, ep)| {
                                 self.candidates
                                     .iter()
                                     .find(|candidate| candidate.ep == *ep)
@@ -1136,7 +1127,24 @@ impl PlacementPlanner {
                                         )
                                         .is_none()
                                     })
-                            }) {
+                            })
+                        };
+                        // Try each owner in priority order, then let actual Host
+                        // offers cut the remainder once if neither can take it all.
+                        let proposals = [Some(first.ep), Some(second.ep), None];
+                        for remainder in
+                            proposals
+                                .into_iter()
+                                .take(if unassigned.is_empty() { 1 } else { 3 })
+                        {
+                            for &node in &unassigned {
+                                if let Some(owner) = remainder {
+                                    assignment.insert(node, owner);
+                                } else {
+                                    assignment.remove(&node);
+                                }
+                            }
+                            if !admits_hardware(&assignment) {
                                 continue;
                             }
                             let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
@@ -1149,11 +1157,17 @@ impl PlacementPlanner {
                             )?
                             else {
                                 tracing::trace!(
-                                    ep = remainder.0,
+                                    ep = ?remainder,
                                     "no closed Device/Host cover for the pinned remainder"
                                 );
                                 continue;
                             };
+                            if remainder.is_none() && !admits_hardware(&plan.node_placement) {
+                                tracing::trace!(
+                                    "declining split remainder outside a hardware profile"
+                                );
+                                continue;
+                            }
                             // Device offers do not yet report lowered work. Price
                             // known components for the report, not for ranking.
                             let cost = self.lowered_cover_cost(&source, &plan)?;

@@ -16705,6 +16705,124 @@ fn partially_pinned_device_host_placement_selects_a_complete_remainder() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn partially_pinned_device_host_placement_can_split_the_remainder() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "partial-pins-split-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let host_compiles = Arc::new(AtomicUsize::new(0));
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Relu",
+                requires_retained: true,
+                compiled: host_compiles.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg", "Relu", "Neg", "Relu"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [first, bridge, middle, tail] = graph.topological_order().unwrap().try_into().unwrap();
+    let control = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0));
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone()),
+            )
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let result = build(control.clone());
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(result.is_err());
+        assert_eq!(stats()[3], 0);
+        assert_eq!(host_compiles.load(Ordering::SeqCst), 0);
+        return;
+    }
+    let mut session = result.expect("partial pins allow complementary closed offers");
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let report = &session.placement_plan().unwrap().heterogeneous;
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement, report.node_placement);
+    assert_eq!(plan.transfers, report.transfers);
+    assert_eq!(plan.transfers.len(), 3);
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (EpId(1), &[first][..]),
+            (EpId(0), &[bridge][..]),
+            (EpId(1), &[middle][..]),
+            (EpId(0), &[tail][..])
+        ]
+    );
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+    drop(session);
+    assert_eq!(stats()[3], 2);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert!(matches!(
+        build(control.pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(1))),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(stats()[3], 2, "cannot move pinned work to Host");
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[test]
+fn split_remainder_host_selection_prioritizes_pins_over_overlapping_offers() {
+    let graph = build_chain(&["Neg", "Relu", "Relu", "Neg"]);
+    let [device, optional, pinned, _] = graph.topological_order().unwrap().try_into().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let claim = |nodes: &[NodeId]| {
+        let members: Vec<_> = nodes
+            .iter()
+            .map(|&id| view.node_index(id).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
+    };
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: linked_compile_only_cpu(&weights(), OnnxLoadLimits::default()),
+    };
+    let selected = select_pinned_host_cuts(
+        &ports,
+        &host,
+        &HashSet::from([device]),
+        &[pinned],
+        &[claim(&[optional]), claim(&[optional, pinned])],
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].nodes, [optional, pinned]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fully_pinned_device_host_placement_keeps_private_symbolic_geometry() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "pinned-device-host-private-symbol",
