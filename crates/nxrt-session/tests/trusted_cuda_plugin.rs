@@ -2135,7 +2135,7 @@ fn built_in_cuda_batches_only_liveness_safe_device_sequences()
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
 #[cfg(feature = "cuda")]
-fn built_in_cuda_verify_retirement_keeps_primary_replaying()
+fn built_in_cuda_scoped_rebind_and_recapture_keep_primary_replaying()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut session = InferenceSession::builder()
         .model_graph(mixed_cuda_batch_graph(true), Default::default())
@@ -2162,22 +2162,32 @@ fn built_in_cuda_verify_retirement_keeps_primary_replaying()
     let (mut primary, mut verify) = session.execution_lanes_with_verify()?;
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
+    let bind = |x: [f32; 2], roots: [f64; 2]| -> Result<_, Box<dyn std::error::Error>> {
+        Ok((
+            Tensor::from_f32(&[2], &x)?,
+            Tensor::from_raw(
+                DataType::Float64,
+                vec![2],
+                &roots.map(|x| (x * x).to_ne_bytes()).concat(),
+            )?,
+            x,
+            roots,
+        ))
+    };
     let run = |lane: &mut nxrt_session::SessionExecutionLane<'_>,
-               x: [f32; 2],
-               roots: [f64; 2],
-               expected: &str|
+               binding: &(Tensor, Tensor, [f32; 2], [f64; 2]),
+               expected: &str,
+               recapture: bool|
      -> Result<Vec<Tensor>, Box<dyn std::error::Error>> {
         let before = events.events().len();
         let span = trace.span("test.mixed_cuda_sibling_capture", "test");
-        let input = Tensor::from_f32(&[2], &x)?;
-        let wide = Tensor::from_raw(
-            DataType::Float64,
-            vec![2],
-            &roots.map(|x| (x * x).to_ne_bytes()).concat(),
-        )?;
-        let outputs = lane.run(&[("x", &input), ("wide", &wide)])?;
+        let (input, wide, x, roots) = binding;
+        let outputs = lane.run_scoped_host_inputs(&[
+            ("x", input.borrow_host()?),
+            ("wide", wide.borrow_host()?),
+        ])?;
         drop(span);
-        assert_mixed_cuda_batch_outputs(&outputs, x, x, roots);
+        assert_mixed_cuda_batch_outputs(&outputs, *x, *x, *roots);
         let dispatches: Vec<_> = events
             .events()
             .into_iter()
@@ -2203,10 +2213,13 @@ fn built_in_cuda_verify_retirement_keeps_primary_replaying()
         assert_eq!(args["calls"].as_u64(), Some(3));
         if expected == "session.fixed_device_sequence_prepare" {
             assert_eq!(args["captured"].as_bool(), Some(true));
+            assert_eq!(args["recapture"].as_bool(), Some(recapture));
         }
         Ok(outputs)
     };
 
+    let first_binding = bind([-1., 1.], [2., 3.])?;
+    let second_binding = bind([5., -4.], [6., 7.])?;
     for (index, phase) in [
         "session.fixed_device_sequence_run",
         "session.fixed_device_sequence_prepare",
@@ -2215,9 +2228,13 @@ fn built_in_cuda_verify_retirement_keeps_primary_replaying()
     .into_iter()
     .enumerate()
     {
-        let value = index as f32 + 1.;
-        run(&mut primary, [-value, value], [2., 3.], phase)?;
-        run(&mut verify, [value + 1., -value - 1.], [4., 5.], phase)?;
+        let (primary_input, verify_input) = if index % 2 == 0 {
+            (&first_binding, &second_binding)
+        } else {
+            (&second_binding, &first_binding)
+        };
+        run(&mut primary, primary_input, phase, false)?;
+        run(&mut verify, verify_input, phase, false)?;
         assert_eq!(
             primary.captured_device_sequence_count(),
             usize::from(index != 0)
@@ -2230,35 +2247,63 @@ fn built_in_cuda_verify_retirement_keeps_primary_replaying()
 
     let retained = run(
         &mut verify,
-        [5., -4.],
-        [6., 7.],
+        &first_binding,
         "session.device_sequence_replay",
+        false,
     )?;
     assert!(verify.retire_fixed_sequence_capture(first)?);
     assert_eq!(verify.captured_device_sequence_count(), 0);
     assert_eq!(primary.captured_device_sequence_count(), 1);
     run(
         &mut primary,
-        [-5., 3.],
-        [8., 9.],
+        &second_binding,
         "session.device_sequence_replay",
+        false,
     )?;
     run(
         &mut verify,
-        [-6., 2.],
-        [3., 4.],
+        &first_binding,
         "session.fixed_device_sequence_run",
+        false,
     )?;
     assert_eq!(verify.captured_device_sequence_count(), 0);
+    assert!(verify.request_fixed_sequence_recapture(first)?);
+    run(
+        &mut verify,
+        &second_binding,
+        "session.fixed_device_sequence_prepare",
+        true,
+    )?;
+    let mut reused = bind([-6., 2.], [3., 4.])?;
+    run(
+        &mut verify,
+        &reused,
+        "session.device_sequence_replay",
+        false,
+    )?;
+    let pointer = reused.0.as_bytes().as_ptr();
+    reused.2 = [2., -6.];
+    reused
+        .0
+        .unique_host_bytes_mut()?
+        .copy_from_slice(&reused.2.map(f32::to_ne_bytes).concat());
+    assert_eq!(reused.0.as_bytes().as_ptr(), pointer);
+    run(
+        &mut verify,
+        &reused,
+        "session.device_sequence_replay",
+        false,
+    )?;
+    assert_eq!(verify.captured_device_sequence_count(), 1);
     drop(verify);
     run(
         &mut primary,
-        [1., -5.],
-        [1., 2.],
+        &first_binding,
         "session.device_sequence_replay",
+        false,
     )?;
     assert_eq!(primary.captured_device_sequence_count(), 1);
-    assert_mixed_cuda_batch_outputs(&retained, [5., -4.], [5., -4.], [6., 7.]);
+    assert_mixed_cuda_batch_outputs(&retained, [-1., 1.], [-1., 1.], [2., 3.]);
     Ok(())
 }
 
