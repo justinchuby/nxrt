@@ -492,13 +492,14 @@ pub struct PlacementPlan {
     pub partitions: Vec<PartitionPlacementRecord>,
     /// Per-EP resource consumption and budget utilization summary.
     pub ep_summaries: Vec<EpResourceSummary>,
-    /// Uploads and readbacks at the Host-facing API, not cross-EP edges.
+    /// Modeled uploads and readbacks at the Host-facing API, not cross-EP
+    /// edges. Deferred whole-Device assignments do not model these copies.
     pub public_device_copies: Vec<PublicDeviceCopyCost>,
     /// Sum of partition, transfer, and public Device copy estimates. `None`
     /// if any required cost is unknown. A sum of lower bounds is a lower bound.
     pub total_estimated_time: Option<Duration>,
-    /// `true` if any partition or transfer estimate was an optimistic lower
-    /// bound ([`Cost::is_lower_bound`]).
+    /// `true` if any partition, transfer, or public Device copy estimate was
+    /// an optimistic lower bound ([`Cost::is_lower_bound`]).
     pub has_lower_bound_estimates: bool,
     /// A complete calibrated cover replaced the highest-priority admitted cover.
     pub selected_by_region_cost: bool,

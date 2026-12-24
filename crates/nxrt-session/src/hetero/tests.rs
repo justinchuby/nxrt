@@ -16847,6 +16847,7 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
             });
         }
         assert_eq!(report.public_device_copies, public_copies);
+        let before_io = stats();
         for (input, expected) in [(3., 6.), (-3., 0.)] {
             let x = Tensor::from_f32(&[1], &[input]).unwrap();
             let outputs = session.run(&[("x", &x)]).unwrap();
@@ -16856,7 +16857,130 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
             }
         }
         drop(session);
-        assert_eq!(stats()[3] - compiled_before, if ranked { 1 } else { 2 });
+        let after_io = stats();
+        let bytes = if ranked { 8 } else { 16 };
+        assert_eq!(after_io[1] - before_io[1], bytes);
+        assert_eq!(after_io[2] - before_io[2], bytes);
+        assert_eq!(after_io[3] - compiled_before, if ranked { 1 } else { 2 });
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn partially_pinned_device_host_placement_can_rank_public_io_alone() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "priced-public-device-io",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "priced-relu");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, z, positive, doubled, y, echoed] = ["x", "z", "positive", "doubled", "y", "echoed"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x, z]);
+    graph.set_outputs(vec![doubled, y, echoed]);
+    let head = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![positive]));
+    let bridge = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(positive), Some(positive)],
+        vec![doubled],
+    ));
+    let optional = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(z)], vec![y]));
+    let echo = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![echoed]));
+    let host_key = DeviceKey::from(DeviceId::cpu());
+    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Custom(42), 7));
+    let mut model = PlacementCostModel::new();
+    for (key, bandwidth, dispatch) in [
+        (host_key.clone(), 1.0e6, Duration::from_micros(3)),
+        (device_key.clone(), 1.0e7, Duration::from_micros(1)),
+    ] {
+        let mut profile = DeviceProfile::new("fixture-calibrated device");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e9);
+        profile.launch_overhead = Some(Duration::ZERO);
+        model.set_hardware_profile(
+            key,
+            EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(dispatch),
+        );
+    }
+    let link = |latency| TransferProfile {
+        latency_base: Some(latency),
+        pageable_bandwidth: Some(1.0e9),
+        ..Default::default()
+    };
+    model.set_transfer_profile(device_key.clone(), host_key.clone(), link(Duration::ZERO));
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for (upload_latency, host_wins) in [
+        (Some(Duration::ZERO), false),
+        (Some(Duration::from_micros(20)), true),
+        (None, false),
+    ] {
+        let mut calibration = model.clone();
+        if let Some(latency) = upload_latency {
+            calibration.set_transfer_profile(host_key.clone(), device_key.clone(), link(latency));
+        }
+        let compiled_before = stats()[3];
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
+            )
+            .option("optimization", "none")
+            .placement_cost_model(calibration)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([head, echo].into()), EpId(0))
+                    .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1)),
+            )
+            .build();
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(result.is_err());
+            assert_eq!(stats()[3], compiled_before);
+            continue;
+        }
+        let mut session = result.expect("public I/O changes the cost but not cover admissibility");
+        let plan = session.heterogeneous_plan().unwrap();
+        let report = session.placement_plan().unwrap();
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(plan.transfers[0].value, positive);
+        assert_eq!(plan.node_placement[&optional], EpId(u32::from(host_wins)));
+        assert_eq!(report.selected_by_region_cost, host_wins);
+        assert_eq!(
+            report.total_estimated_time.is_some(),
+            upload_latency.is_some()
+        );
+        assert_eq!(
+            report.public_device_copies.len(),
+            if host_wins { 2 } else { 4 }
+        );
+        let before_io = stats();
+        let inputs = [
+            Tensor::from_f32(&[1], &[3.]).unwrap(),
+            Tensor::from_f32(&[1], &[-1.]).unwrap(),
+        ];
+        let outputs = session
+            .run(&[("x", &inputs[0]), ("z", &inputs[1])])
+            .unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [6.]);
+        assert_eq!(outputs[1].to_vec_f32(), [0.]);
+        assert_eq!(outputs[2].to_vec_f32(), [3.]);
+        drop(session);
+        let after_io = stats();
+        let bytes = if host_wins { 4 } else { 8 };
+        assert_eq!(after_io[1] - before_io[1], bytes);
+        assert_eq!(after_io[2] - before_io[2], bytes + 4);
+        assert_eq!(after_io[3] - compiled_before, if host_wins { 2 } else { 3 });
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
