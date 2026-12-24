@@ -311,12 +311,13 @@ Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
-supplies a cost model and requests `optimization=none`. The complete cover
-must have a calibrated estimate, not just a lower bound; otherwise the
-existing planner remains in charge. For a graph with private control-flow bodies,
-the comparison requires an exact whole offer from every eligible owner instead
-of independent node offers. It compares the declared whole programs without cuts
-or transfers, even when mixed placement is disabled.
+supplies a cost model and requests `optimization=none`. If the search must
+replace a standalone baseline, the complete cover must have a calibrated
+estimate, not just a lower bound; otherwise the existing planner remains in
+charge. A graph with private control-flow bodies uses exact whole offers
+without cuts or transfers, even when mixed placement is disabled. A missing
+whole offer only keeps the existing planner in charge when there is a
+standalone baseline to preserve.
 When standalone alternatives must be preserved, an unpinned graph without
 model-local function calls or exclusive candidates can also compare exact
 whole offers when its Host ports are fixed and a private dynamic edge
@@ -328,7 +329,9 @@ leaves legacy placement in charge on that path. Compile-only cohorts can still
 select an unpriced split cover by priority.
 With mixed placement enabled, providers requiring exclusive ownership can
 also compete on an unpinned graph with exact whole offers. Their partial offers
-never enter a mixed cover. A missing exact offer keeps legacy placement, and
+never enter a mixed cover. In a compile-only cohort, an exclusive provider
+without an exact offer declines without blocking other covers. Otherwise a
+missing exact offer keeps legacy placement, and
 the other providers still require independent coverage. If mixed search
 reaches its trial limit, it gives each unreached whole-program provider one
 trial. Only a strictly better comparable estimate displaces the best cover

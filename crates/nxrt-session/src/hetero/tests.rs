@@ -2955,6 +2955,97 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn compile_only_host_placement_preserves_covers_after_exclusive_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "exclusive-host-declines-whole",
+        "plugin_device_profile.c",
+    );
+    // SAFETY: this test owns the fixture and the counter callback fills
+    // the three supplied slots without retaining the pointer.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let stats =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut counters = [0; 3];
+        unsafe { stats(counters.as_mut_ptr()) };
+        (counters[1], counters[2])
+    };
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let exclusive = Arc::new(
+        crate::PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path,
+                Some("host-add".into()),
+                "fixture",
+                "cpu",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::Exclusive,
+            )
+            .unwrap(),
+            cpu.clone(),
+        )
+        .unwrap(),
+    );
+    assert!(exclusive.requires_exclusive_graph_claim());
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for (graph, private_body, calibrated) in [
+        (primitive_add_relu_graph(), false, false),
+        (primitive_add_relu_graph(), false, true),
+        (fixed_private_if_graph(), true, false),
+        (fixed_private_if_graph(), true, true),
+    ] {
+        let (capabilities, compiles) = counts();
+        let mut builder = crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(exclusive.clone()).then(cpu.clone()),
+            )
+            .option("optimization", "none")
+            .placement_control(PlacementControl::new());
+        if calibrated {
+            builder = builder.placement_cost_model(PlacementCostModel::new());
+        }
+        let result = builder.build();
+        if !private_body && !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+            continue;
+        }
+        let mut session = result.expect("a declined exclusive offer cannot block a Host cover");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert!(plan.partitions.iter().all(|region| region.ep == EpId(1)));
+        assert!(plan.transfers.is_empty());
+        let actual = if private_body {
+            assert_eq!(plan.partitions.len(), 1);
+            session
+                .run(&[("x", &input), ("condition", &condition)])
+                .unwrap()
+        } else {
+            session.run(&[("x", &input)]).unwrap()
+        };
+        assert_eq!(
+            actual[0].to_vec_f32(),
+            if private_body {
+                [0., 2., 0., 4.]
+            } else {
+                [0., 0., 7., 0.]
+            }
+        );
+        assert!(counts().0 > capabilities);
+        assert_eq!(
+            counts().1,
+            compiles,
+            "never compile partial exclusive claims"
+        );
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+}
+
 #[test]
 fn partial_pins_respect_exclusive_host_ownership() {
     let graph = build_chain(&["Neg", "Relu"]);
