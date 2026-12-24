@@ -5,6 +5,17 @@ use crate::{
 };
 use nxrt_ep_ops::current_node::{CURRENT_OPSET, CurrentNode, current_node};
 
+fn cuda_unary_work_reporter(
+    graph: &Graph,
+) -> impl Fn(&Node) -> Option<nxrt_ep_api::KernelStructure> + '_ {
+    let half_headers = std::cell::OnceCell::new();
+    move |node| {
+        crate::kernels::elementwise::lowered_unary_work(graph, node, || {
+            *half_headers.get_or_init(crate::runtime::nvrtc_pointwise_half_headers_available)
+        })
+    }
+}
+
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
 }
@@ -178,11 +189,10 @@ impl ExecutionProvider for CudaExecutionProvider {
             std::borrow::Cow::Borrowed(graph) => {
                 // Discovery and Compile both validate this private recipe.
                 // Don't clone unrelated current-opset sources just to price them.
+                let report = cuda_unary_work_reporter(graph);
                 let reportable = graph.initializers().is_empty()
                     && !graph.nodes().is_empty()
-                    && graph.nodes().values().all(|node| {
-                        crate::kernels::elementwise::lowered_unary_work(graph, node).is_some()
-                    });
+                    && graph.nodes().values().all(|node| report(node).is_some());
                 return Ok(reportable.then(|| graph.clone()));
             }
         };
@@ -215,11 +225,12 @@ impl ExecutionProvider for CudaExecutionProvider {
         if !lowered.initializers().is_empty() {
             return None;
         }
+        let report = cuda_unary_work_reporter(lowered);
         lowered
             .topological_order()
             .ok()?
             .into_iter()
-            .map(|id| crate::kernels::elementwise::lowered_unary_work(lowered, lowered.node(id)))
+            .map(|id| report(lowered.node(id)))
             .collect()
     }
 

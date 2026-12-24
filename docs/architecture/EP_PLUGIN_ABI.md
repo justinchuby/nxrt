@@ -239,11 +239,12 @@ admitted private lowering consists entirely of those kernels and has no
 initializers. Eligible current-opset source uses the same validated recipe.
 Its report describes each single-launch dispatch, not the unlowered graph.
 Other ROCm recipes remain unpriced.
-CUDA reports dense, fixed-shape FP32 `Relu` and `Sqrt` when the entire admitted
+CUDA reports dense, fixed-shape `Relu` and `Sqrt` when the entire admitted
 private lowering consists of those unary kernels and has no initializers.
-CUDA uses that same validated recipe for eligible current-opset source.
-Each dispatch reports its tensor read, write, and single launch. Partial
-proposals and other CUDA recipes remain unpriced.
+Each dispatch reports a read and write at its FP32, FP16, or BF16 storage
+width, FP32 arithmetic, and one launch. Half storage requires both CUDA
+half headers. The same validated recipe applies to eligible current-opset
+source; partial proposals and other CUDA recipes remain unpriced.
 
 Compiling a selected offer validates that same complete region
 again and never substitutes another offer or provider. The resulting kernel
