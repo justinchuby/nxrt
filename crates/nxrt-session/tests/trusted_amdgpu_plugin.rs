@@ -589,6 +589,188 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_retries_ordered_cover_with_private_symbols()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{
+        DeviceBuffer, EpConfig, EpError, EpId, ExecutionProvider, Fence, Kernel, KernelMatch,
+    };
+    use nxrt_ir::{DeviceId, Shape, TensorLayout};
+    use nxrt_session::ExecutionProviderOrder;
+
+    // Keep the ordered list eligible for legacy discovery, but give this
+    // compatibility provider no authority over the source.
+    struct DecliningLegacyProvider;
+
+    impl ExecutionProvider for DecliningLegacyProvider {
+        fn name(&self) -> &str {
+            "declining_legacy_fixture"
+        }
+        fn device_type(&self) -> DeviceType {
+            DeviceType::Cpu
+        }
+        fn device_id(&self) -> DeviceId {
+            DeviceId::cpu()
+        }
+        fn initialize(&mut self, _: &EpConfig) -> nxrt_ep_api::Result<()> {
+            Ok(())
+        }
+        fn shutdown(&mut self) -> nxrt_ep_api::Result<()> {
+            Ok(())
+        }
+        fn supports_op(
+            &self,
+            _: &Node,
+            _: u64,
+            _: &[Shape],
+            _: &[DataType],
+            _: &[TensorLayout],
+        ) -> KernelMatch {
+            KernelMatch::unsupported(
+                "select ROCm or the Native CPU compiler; this legacy fixture does not execute",
+            )
+        }
+        fn get_kernel(
+            &self,
+            node: &Node,
+            _: &[Vec<usize>],
+            opset: u64,
+        ) -> nxrt_ep_api::Result<Box<dyn Kernel>> {
+            Err(EpError::NoEpForOp {
+                domain: node.domain().into(),
+                op_type: node.op_type.clone(),
+                opset,
+            })
+        }
+        fn allocate(&self, _: usize, _: usize) -> nxrt_ep_api::Result<DeviceBuffer> {
+            Err(EpError::NotInitialized)
+        }
+        fn deallocate(&self, _: DeviceBuffer) -> nxrt_ep_api::Result<()> {
+            Err(EpError::NotInitialized)
+        }
+        fn copy(
+            &self,
+            _: &DeviceBuffer,
+            _: &mut DeviceBuffer,
+            _: usize,
+        ) -> nxrt_ep_api::Result<()> {
+            Err(EpError::NotInitialized)
+        }
+        fn copy_async(
+            &self,
+            _: &DeviceBuffer,
+            _: &mut DeviceBuffer,
+            _: usize,
+        ) -> nxrt_ep_api::Result<Fence> {
+            Err(EpError::NotInitialized)
+        }
+        fn sync(&self) -> nxrt_ep_api::Result<()> {
+            Err(EpError::NotInitialized)
+        }
+    }
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(HostGapCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                only_neg: false,
+            })),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let count = graph.intern_symbol("count");
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let absolute = graph.create_named_value("absolute", DataType::Float32, static_shape([2]));
+    let coords = graph.create_named_value(
+        "coords",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(1), count.into()],
+    );
+    let y = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, absolute]);
+    let abs = graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![absolute]));
+    let nonzero = graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(absolute)],
+        vec![coords],
+    ));
+    let shape = graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(coords)], vec![y]));
+    let mut reference = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Cpu,
+            index: 0,
+        })
+        .build()?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(
+            ExecutionProviderOrder::new(host)
+                .then(device)
+                .then(Arc::new(DecliningLegacyProvider)),
+        )
+        .build()?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("expected the ordered Device/Host retry");
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected the Device prefix and Host shape region");
+    };
+    assert_eq!(
+        (device.ep, device.device, device.nodes.as_slice()),
+        (EpId(1), DeviceId::new(DeviceType::Rocm, 0), &[abs][..])
+    );
+    assert_eq!(
+        (host.ep, host.device, host.nodes.as_slice()),
+        (EpId(0), DeviceId::cpu(), &[nonzero, shape][..])
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("only the fixed tensor may cross from ROCm to Host");
+    };
+    assert_eq!(
+        (transfer.from_ep, transfer.to_ep, transfer.value),
+        (device.ep, host.ep, absolute)
+    );
+    assert_eq!(
+        session.graph().value(coords).shape(),
+        [nxrt_ir::Dim::Static(1), count.into()]
+    );
+    let before_runs = ledger.used(nxrt_memory_api::Tier::Device);
+    let mut lane = session.execution_lane();
+    for (input, expected_shape, expected_abs) in [
+        ([0., 0.], [1, 0], [0., 0.]),
+        ([-3., 0.], [1, 1], [3., 0.]),
+        ([-2., 4.], [1, 2], [2., 4.]),
+    ] {
+        let x = Tensor::from_f32(&[2], &input)?;
+        let actual = lane.run(&[("x", &x)])?;
+        let reference = reference.run(&[("x", &x)])?;
+        assert_eq!(actual[0].to_vec_i64(), expected_shape);
+        assert_eq!(actual[1].to_vec_f32(), expected_abs);
+        for (device, cpu) in actual.iter().zip(&reference) {
+            assert_eq!(device.shape, cpu.shape);
+            assert_eq!(device.as_bytes(), cpu.as_bytes());
+        }
+    }
+    assert!(
+        ledger.used(nxrt_memory_api::Tier::Device) > before_runs,
+        "the live execution lane must retain governed Device buffers"
+    );
+    drop(lane);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std::error::Error>> {
     check_rocm_partially_pinned_remainder(
         &["Abs", "Neg", "Abs", "Neg"],

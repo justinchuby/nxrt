@@ -167,6 +167,10 @@ from the legacy splitter's static geometry requirement also permits a retry:
 the governed cover must prove that symbolic extents stay private behind fixed
 ports. These recoveries require no configured whole fallback or CUDA primary
 and do not supplant an executable legacy split.
+The `governed_rocm_retries_ordered_cover_with_private_symbols` hardware test
+checks the unpinned route on ROCm: an `Abs` region hands one fixed tensor to a
+Native CPU `NonZero → Shape` region. The coordinate count can change at run
+time without becoming a transfer port.
 The retry uses the Device provider's original CPU context. If a fallback is
 configured, it must be that exact context; otherwise the context must be a
 provider in the caller's ordered list. The implicit completion CPU is not
