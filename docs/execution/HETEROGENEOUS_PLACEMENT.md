@@ -338,7 +338,9 @@ older standard ONNX singletons not already claimed, in source order. This
 check uses only the declarations of owned source initializers, not their
 payloads. A supported node that needs a bounded immutable shape operand
 can be offered separately from its neighbors. Exact confirmation reads and
-validates the operand before Compile.
+validates the operand before Compile. Governed ROCm uses this path for
+`Unsqueeze` with authored axes, preserving the source initializer slot.
+Earlier attribute-based schemas still use private conversion.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
 After whole providers decline in an ordered cohort of compile-only providers
