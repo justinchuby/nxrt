@@ -1210,19 +1210,38 @@ impl PlacementPlanner {
                     log_growing_symbols: false,
                     resources: None,
                 };
-                let admits_hardware = |node, ep| {
-                    self.candidates
+                let check_hardware = |node: NodeId, ep: EpId| {
+                    let candidate = self
+                        .candidates
                         .iter()
                         .find(|candidate| candidate.ep == ep)
-                        .is_some_and(|candidate| {
-                            hardware_rejection(
-                                &source_analyses[&node],
-                                &candidate.hardware_profile,
-                                ShapeAdmission::StaticRegionPorts,
-                            )
-                            .is_none()
-                        })
+                        .ok_or_else(|| {
+                            format!("no hardware profile is registered for EpId({})", ep.0)
+                        })?;
+                    match hardware_rejection(
+                        &source_analyses[&node],
+                        &candidate.hardware_profile,
+                        ShapeAdmission::StaticRegionPorts,
+                    ) {
+                        Some(reason) => Err(reason),
+                        None => Ok(()),
+                    }
                 };
+                let admits_hardware = |node, ep| check_hardware(node, ep).is_ok();
+                let required = region_only && unassigned.is_empty();
+                if required {
+                    for (node, source_node) in source.nodes().iter() {
+                        let ep = assignment[&node];
+                        if let Err(reason) = check_hardware(node, ep) {
+                            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                                placement_summary: format!(
+                                    "fixed Device/Host assignment cannot place source node #{} ({}) on EpId({}): {reason}; adjust the pins or choose a compatible provider",
+                                    node.0, source_node.op_type, ep.0,
+                                ),
+                            });
+                        }
+                    }
+                }
                 // Visit whole-remainder owners in order, then search each
                 // eligible Device's split alternatives with its exact Host.
                 // No proposal needs transfers between Device registrations.
@@ -1248,16 +1267,17 @@ impl PlacementPlanner {
                             assignment.remove(&node);
                         }
                     }
-                    if !assignment
-                        .iter()
-                        .all(|(&node, &ep)| admits_hardware(node, ep))
+                    if !required
+                        && !assignment
+                            .iter()
+                            .all(|(&node, &ep)| admits_hardware(node, ep))
                     {
                         continue;
                     }
                     let mut admitted = false;
                     // Pin propagation fixed every owner; no remainder or
                     // standalone alternative can repair a failed cut proof.
-                    let attempt = if region_only && unassigned.is_empty() {
+                    let attempt = if required {
                         crate::hetero::PinnedDeviceHostAssignment::Required(&assignment)
                     } else {
                         crate::hetero::PinnedDeviceHostAssignment::Trial(&assignment)
