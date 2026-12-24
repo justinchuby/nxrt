@@ -1455,7 +1455,10 @@ impl PlacementPlanner {
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
-        let region_only_cohort = plain_source
+        let host_function_source = hard.pins.is_empty()
+            && !plain_source
+            && crate::hetero::is_flat_host_region_source(&source);
+        let region_only_cohort = (plain_source || host_function_source)
             && self
                 .candidates
                 .iter()
@@ -1468,6 +1471,8 @@ impl PlacementPlanner {
                 })
                 .all(|candidate| {
                     crate::hetero::requires_closed_source_regions(candidate.provider.as_ref())
+                        && (plain_source
+                            || resident_device_plugin(candidate.provider.as_ref()).is_none())
                 });
         // A sole compile-only provider already fixes ownership without a
         // pin. Its complete cover can still contain several closed regions.
@@ -1484,8 +1489,10 @@ impl PlacementPlanner {
         // single-provider covers in an otherwise unpinned compile-only cohort.
         let compare_homogeneous = allow_homogeneous_comparison && region_only_comparison;
         let search_host_regions = can_compete || compare_homogeneous;
+        // A live function may still need the compatibility legalizer if
+        // no provider offers a complete cover in the original coordinates.
         let region_only_admission =
-            region_only_cohort && !self.has_executor_placement_fallback(&source);
+            plain_source && region_only_cohort && !self.has_executor_placement_fallback(&source);
         // The private-edge shortcut avoids rebuilding a standalone baseline
         // for legacy candidates. It must not forbid closed split offers when
         // the compile-only cohort already checks its region boundaries.
@@ -1531,6 +1538,13 @@ impl PlacementPlanner {
             }
         }
         nxrt_loader::validate_native_source(&source)?;
+        if host_function_source
+            && region_only_cohort
+            && let Err(error) = nxrt_executor::validate_portable_function_expansion(&source, limits)
+        {
+            tracing::trace!(%error, "leaving live function expansion to compatibility placement");
+            return Ok(None);
+        }
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
         let shapes = if fixed_owner.is_some() || compare_whole_programs || region_only_comparison {
             // Host cover validation proves all exposed ports static before

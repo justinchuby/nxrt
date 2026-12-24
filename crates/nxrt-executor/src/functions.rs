@@ -237,6 +237,7 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
 enum FunctionBodyScope<'a> {
     WithSubgraphs,
     StraightLineHost(&'a str),
+    BudgetOnly,
 }
 
 fn inline_model_function_node(
@@ -505,7 +506,9 @@ fn legalize_function_fallbacks(
                 scope,
             )?;
         }
-        refresh_shapes(graph)?;
+        if !matches!(scope, FunctionBodyScope::BudgetOnly) {
+            refresh_shapes(graph)?;
+        }
         changed = true;
     }
     Err(PreparationError::Internal(
@@ -662,4 +665,24 @@ pub fn legalize_for_placement(
         false
     };
     Ok((planned_graph, legalized))
+}
+
+/// Bound the cumulative cost of portable function expansion before trying
+/// private region compilers. This conservatively charges every live call on a
+/// disposable graph, without shape inference, provider queries, or a rewrite
+/// of the source that will be offered to providers.
+pub fn validate_portable_function_expansion(graph: &Graph, limits: &OnnxLoadLimits) -> Result<()> {
+    let mut budget = IrFunctionExpansionBudget::new(limits);
+    budget.graph(graph, 0)?;
+    let mut scratch = graph.clone();
+    legalize_function_fallbacks(
+        &mut scratch,
+        &[],
+        function_legalization_bound(graph),
+        &mut budget,
+        0,
+        |_| false,
+        FunctionBodyScope::BudgetOnly,
+    )?;
+    Ok(())
 }
