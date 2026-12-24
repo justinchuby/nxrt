@@ -996,6 +996,115 @@ fn linked_compile_only_cpu(
 }
 
 #[test]
+fn dormant_function_catalog_does_not_trigger_leaf_legalization() {
+    let mut graph = build_chain(&["Neg", "Relu"]);
+    graph.set_opset_import("custom.domain", 1);
+    graph.model_functions = kept_fused_add_relu_graph(true).model_functions;
+    let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    let probes = ProbeLog::default();
+    provider.probes = Some(probes.clone());
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(provider),
+    }];
+    let limits = OnnxLoadLimits::default();
+    let (source, changed) =
+        nxrt_executor::legalize_for_placement(&graph, &providers, &limits, executor_owns_node)
+            .unwrap();
+    assert!(!changed);
+    assert_eq!(source.model_functions.len(), 2);
+    assert!(probes.lock().unwrap().is_empty());
+
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(graph.num_nodes()).unwrap(),
+        ..limits
+    };
+    assert!(matches!(
+        nxrt_executor::legalize_for_placement(&graph, &providers, &limited, executor_owns_node),
+        Err(nxrt_executor::PreparationError::Load(
+            nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                ..
+            }
+        ))
+    ));
+}
+
+#[test]
+fn dormant_function_catalog_keeps_compile_only_regions_eligible() {
+    let mut graph = build_chain(&["Neg", "Relu"]);
+    graph.set_opset_import("custom.domain", 1);
+    graph.model_functions = kept_fused_add_relu_graph(true).model_functions;
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
+                .then(linked_compile_only_cpu(&weights, limits)),
+        )
+        .placement_control(PlacementControl::new())
+        .build()
+        .expect("declarations alone must not force compile-only providers onto a leaf path");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [region] = plan.partitions.as_slice() else {
+        panic!("expected one closed CPU region");
+    };
+    assert_eq!(region.ep, EpId(0));
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(session.graph().model_functions.len(), 2);
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
+fn region_legalization_counts_inherited_calls_in_nested_graphs() {
+    let wrap = |then_branch, public_inputs| {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 17);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        if public_inputs {
+            graph.set_inputs(vec![x, condition]);
+        }
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        graph.set_outputs(vec![y]);
+        let node = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
+        let mut else_branch = build_chain(&["Identity"]);
+        else_branch.set_inputs(Vec::new());
+        graph.set_subgraph(node, "then_branch", then_branch);
+        graph.set_subgraph(node, "else_branch", else_branch);
+        (graph, node)
+    };
+    let mut grandchild = kept_fused_add_relu_graph(true);
+    grandchild.set_inputs(Vec::new());
+    let catalog = std::mem::take(&mut grandchild.model_functions);
+    let (mut child, inner) = wrap(grandchild, false);
+    child.model_functions = catalog;
+    let (graph, outer) = wrap(child, true);
+    let providers = [cpu_slot(0)];
+    let (source, changed) = nxrt_executor::legalize_for_placement(
+        &graph,
+        &providers,
+        &OnnxLoadLimits::default(),
+        executor_owns_node,
+    )
+    .unwrap();
+    assert!(changed);
+    assert!(source.model_functions.is_empty());
+    let child = &source.subgraphs()[&(outer, "then_branch".into())];
+    let grandchild = &child.subgraphs()[&(inner, "then_branch".into())];
+    assert_eq!(grandchild.model_functions.len(), 2);
+    assert_eq!(op_count(grandchild, "OuterFusedAddRelu"), 0);
+    assert_eq!(op_count(grandchild, "InnerFusedAddRelu"), 0);
+    assert_eq!(op_count(grandchild, "Add"), 1);
+    assert_eq!(op_count(grandchild, "Relu"), 1);
+}
+
+#[test]
 fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -21400,14 +21509,14 @@ fn ordered_compile_only_retry_checks_source_budget_after_whole_only_probes() {
     };
     let order = crate::ExecutionProviderOrder::new(wrapper()).then(wrapper());
     let fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
-    let build = |limits| {
+    let build = |source, fallback, limits| {
         crate::session_build::build_ordered_with_mode(
-            graph.clone(),
+            source,
             weights.clone(),
             order.clone(),
             false,
             true,
-            Some(fallback.clone()),
+            fallback,
             None,
             limits,
         )
@@ -21419,16 +21528,30 @@ fn ordered_compile_only_retry_checks_source_budget_after_whole_only_probes() {
         ..limits
     };
     assert!(matches!(
-        build(&limited),
+        build(graph.clone(), Some(fallback.clone()), &limited),
         Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
             limit: "expanded_nodes",
             requested: 2,
             maximum: 1,
         }))
     ));
-    let session = build(&limits).unwrap();
+    let session = build(graph.clone(), Some(fallback.clone()), &limits).unwrap();
     assert!(session.single().is_some());
     assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let mut dormant = graph;
+    dormant.set_opset_import("custom.domain", 1);
+    dormant.model_functions = kept_fused_add_relu_graph(true).model_functions;
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(dormant.num_nodes()).unwrap(),
+        ..limits
+    };
+    assert!(matches!(
+        build(dormant, None, &limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            ..
+        }))
+    ));
     assert_eq!(stats()[3], 0);
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
 }

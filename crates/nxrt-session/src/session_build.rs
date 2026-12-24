@@ -754,6 +754,11 @@ fn build_ordered_with_policy(
             && let Some(requested) = ordered_closed_region_candidates(&graph, &slots)
         {
             if no_terminal_whole_fallback {
+                if !graph.model_functions.is_empty() {
+                    // This shortcut no longer enters legalization for dormant catalogs.
+                    nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
+                        .graph(&graph, 0)?;
+                }
                 // The implicit CPU cannot run the graph alone.
                 return try_device_cover()?.ok_or(primary_decline);
             }
