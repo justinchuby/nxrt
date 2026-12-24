@@ -709,6 +709,7 @@ fn build_ordered_with_policy(
                 },
                 whole(Selection::Ordered(ep)),
                 &selected,
+                mixed::HomogeneousHostSearch::PreferWhole,
             )? {
                 return Ok(exec);
             }
