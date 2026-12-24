@@ -564,6 +564,7 @@ fn build_ordered_with_policy(
                     placement_mode: whole(Selection::Assigned(target_ep)),
                     selected,
                 },
+                None,
             );
         }
         if !plan.is_compiled_host_cover() {
@@ -632,6 +633,9 @@ fn build_ordered_with_policy(
     }
     prepare_execution(&mut graph)?;
     let mut primary_decline = None;
+    let whole_device_declines: Vec<_> = std::iter::repeat_with(std::cell::OnceCell::new)
+        .take(1 + additional.len())
+        .collect();
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
         if let Some(exec) = probe_host_root(&graph, ep.as_ref())? {
             return Ok(SessionPlan::direct(exec));
@@ -651,6 +655,7 @@ fn build_ordered_with_policy(
                     shared_weights: selected.shared_weights.clone(),
                 },
             },
+            Some(&whole_device_declines[index]),
         ) {
             Ok(exec) => return Ok(exec),
             Err(error @ SessionError::OrderedProviderDeclined { .. }) => {
@@ -696,6 +701,7 @@ fn build_ordered_with_policy(
                     placement_mode: whole(Selection::Automatic),
                     selected,
                 },
+                None,
             )
         };
     let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
@@ -762,6 +768,7 @@ fn build_ordered_with_policy(
                 placement_mode,
                 &selected,
                 audit_function_cuts,
+                &whole_device_declines,
             )
         };
         let mut custom_device_declined = false;

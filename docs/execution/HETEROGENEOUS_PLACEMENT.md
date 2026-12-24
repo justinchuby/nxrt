@@ -321,6 +321,8 @@ static Device tensor representation does not spend an exact confirmation
 probe. Private symbolic interiors can still be part of a fixed cut.
 An accepted whole Device graph needs one capability callback before Compile;
 only a pre-Compile decline can start an automatic cut search.
+Ordered mixed recovery reuses a recorded whole-graph decline from the same
+governed Device registration, without reusing any unconfirmed cut offers.
 The cut search opens its exact Device runtime only when a candidate reaches
 confirmation.
 Automatic discovery and controlled Device-first recovery also skip offers

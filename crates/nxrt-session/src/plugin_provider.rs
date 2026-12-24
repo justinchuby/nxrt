@@ -96,6 +96,15 @@ pub(crate) enum DeviceOffers<'a> {
     },
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) enum WholeDeviceAdmission<'a> {
+    #[default]
+    Probe,
+    RecordDecline(&'a std::cell::OnceCell<String>),
+    // Only valid for the same source and governed registration in this build.
+    PreviousDecline(&'a str),
+}
+
 pub(crate) const MAX_OPTIONAL_DEVICE_REGION_PROBES: usize = 64;
 
 enum StrictDeviceRegions<'a> {
@@ -623,6 +632,7 @@ impl PluginExecutionProvider {
         model_path: Option<&Path>,
         policy: crate::hetero::DeviceCoverPolicy,
         permit_cuts: bool,
+        whole: WholeDeviceAdmission<'_>,
     ) -> nxrt_ep_api::Result<DeviceOffers<'a>> {
         use crate::hetero::DeviceCoverPolicy;
         use nxrt_ep_api::abi::{OrtGraphView, SubgraphClaim};
@@ -661,13 +671,19 @@ impl PluginExecutionProvider {
 
         // Whole compilation checks geometry and GetCapability before Compile.
         // Only its pre-Compile decline can authorize searching for cuts.
-        let whole_decline = match self.compile_device_region(
-            &projection,
-            initializers,
-            &spec,
-            &library,
-            model_path.as_deref(),
-        ) {
+        let whole_attempt = match whole {
+            WholeDeviceAdmission::PreviousDecline(reason) => {
+                Err(EpError::DeviceClaimDeclined(reason.to_owned()))
+            }
+            _ => self.compile_device_region(
+                &projection,
+                initializers,
+                &spec,
+                &library,
+                model_path.as_deref(),
+            ),
+        };
+        let whole_decline = match whole_attempt {
             Ok(compilation) => {
                 let [claim] = compilation.claims() else {
                     return Err(EpError::KernelFailed(format!(
@@ -691,7 +707,12 @@ impl PluginExecutionProvider {
                 );
                 return Ok(DeviceOffers::Whole(claim, kernel));
             }
-            Err(error @ EpError::DeviceClaimDeclined(_)) => error,
+            Err(EpError::DeviceClaimDeclined(reason)) => {
+                if let WholeDeviceAdmission::RecordDecline(decline) = whole {
+                    decline.get_or_init(|| reason.clone());
+                }
+                EpError::DeviceClaimDeclined(reason)
+            }
             Err(error) => return Err(error),
         };
         if !permit_cuts || matches!(policy, DeviceCoverPolicy::WholeDevice(_)) {

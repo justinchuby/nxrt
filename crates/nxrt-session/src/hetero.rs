@@ -1691,6 +1691,7 @@ impl crate::InferenceSession {
                 scratch_bytes_per_region,
                 &DeviceBuild::explicit(limits),
                 DeviceCoverPolicy::SuppliedHostCompiler,
+                crate::plugin_provider::WholeDeviceAdmission::Probe,
             )?
         };
         Ok(execution.map(Self::from_region_plan))
@@ -2431,6 +2432,7 @@ impl SessionPlan {
         scratch_bytes_per_region: usize,
         build: &DeviceBuild<'_>,
         policy: DeviceCoverPolicy,
+        whole: crate::plugin_provider::WholeDeviceAdmission<'_>,
     ) -> Result<Option<Self>> {
         let limits = build.limits;
         let model_path = build.model_path;
@@ -2463,6 +2465,7 @@ impl SessionPlan {
             model_path,
             policy,
             permit_cuts,
+            whole,
         )? {
             DeviceOffers::Whole(claim, kernel) => {
                 (DeviceSelection::Complete(claim, kernel), Vec::new())
