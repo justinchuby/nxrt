@@ -204,8 +204,10 @@ comparison, if the first admitted cover has unknown or lower-bound cost, it
 keeps priority even over a later priced cover; missing work is not estimated
 from the source nodes. Resource, geometry, and graph-ownership checks still
 apply. A partial pin filters incompatible offers; unpinned nodes in the
-selected fused region stay with the pinned node. Pruning an exclusive
-candidate keeps the existing comparison safeguards.
+selected fused region stay with the pinned node. If a partial pin rules out
+an exclusive provider, a compile-only cohort can still choose a closed
+cover without proving independent node assignments. The existing resource
+checks and standalone comparison safeguards still apply.
 A sole compile-only Host already fixes ownership: default explicit control can
 select its complete cover, including multiple regions on that provider with
 mixed placement disabled.
