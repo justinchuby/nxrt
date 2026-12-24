@@ -774,6 +774,19 @@ fn governed_rocm_retries_ordered_cover_with_private_symbols()
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_selects_unpinned_custom_source_cover() -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_unpinned_custom_source_cover(false)
+}
+
+#[test]
+#[ignore = "requires ROCm, mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_recovers_unpinned_custom_source_after_host_first_declines()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_unpinned_custom_source_cover(true)
+}
+
+fn check_governed_rocm_unpinned_custom_source_cover(
+    requires_device_offer: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_ir::{DeviceId, linalg_ops::TORCH_ATEN_DOMAIN};
     use nxrt_memory_api::Tier;
@@ -788,7 +801,7 @@ fn governed_rocm_selects_unpinned_custom_source_cover() -> Result<(), Box<dyn st
                     Default::default(),
                 ),
                 op_filter: Some("linalg_inv"),
-                requires_device_offer: false,
+                requires_device_offer,
             })),
     );
     let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
@@ -818,6 +831,7 @@ fn governed_rocm_selects_unpinned_custom_source_cover() -> Result<(), Box<dyn st
         .option("optimization", "none")
         .placement_control(PlacementControl::new())
         .build()?;
+    assert!(!session.placement_plan().unwrap().selected_by_region_cost);
     let plan = session
         .heterogeneous_plan()
         .expect("expected an unpinned Device/Host cover");

@@ -299,6 +299,8 @@ the exact cuts before Compile and uses the existing Device probe budget.
 Priority search never replaces an admitted Host-first cover.
 It tries Host-first across all eligible Device candidates before starting
 Device-first recovery, which uses the remaining budget for that candidate.
+The `governed_rocm_recovers_unpinned_custom_source_after_host_first_declines`
+test runs this recovery on ROCm with a retained-only Native CPU compiler.
 For calibrated partial pins, that proposal may also discover a Device
 region around a Host pin or extend a Device region beyond pinned nodes,
 even if a Host-first split was admitted. The alternative must honor every
