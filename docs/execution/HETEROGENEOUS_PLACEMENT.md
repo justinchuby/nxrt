@@ -167,7 +167,10 @@ This keeps both original provider slots and requires mixed placement without
 caller resources or shared weights. The
 `governed_rocm_orders_device_regions_around_a_listed_host` fixture checks the
 listed-CPU route against Native CPU on a real ROCm device, including both
-transfers and lease retirement. A whole-graph assignment from the
+transfers and lease retirement. A GPU-free fixture checks the same placement
+trigger and preserves the mixed opt-out, exact context matching, and explicit
+whole fallback. Its Device regions use ordinary compute and flush, not batching.
+A whole-graph assignment from the
 planner is binding. Only the assigned provider may offer a private Host
 root or compile the graph. An already
 governed Device registration can satisfy that assignment with a complete
