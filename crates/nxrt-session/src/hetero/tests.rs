@@ -16591,14 +16591,116 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         build(cpu.clone(), partial),
         Err(SessionError::UnsupportedOp { .. })
     ));
-    let unresolved = PlacementControl::new()
-        .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(1))
-        .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0));
-    assert!(matches!(
-        build(cpu, unresolved),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
     assert_eq!(stats()[3], 2, "rejected assignments must not compile");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn partially_pinned_device_host_placement_selects_a_complete_remainder() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "partial-pins-competing-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let host_id = DeviceId::cpu();
+    let device_id = DeviceId::new(DeviceType::Custom(42), 7);
+    let mut model = PlacementCostModel::new();
+    for (from, to) in [(host_id, device_id), (device_id, host_id)] {
+        model.set_transfer_profile(
+            DeviceKey::from(from),
+            DeviceKey::from(to),
+            TransferProfile {
+                latency_base: Some(Duration::from_micros(3)),
+                pageable_bandwidth: Some(1.0e6),
+                ..Default::default()
+            },
+        );
+    }
+    for (device_first, tail_op, tail_on_device, expected) in [
+        (false, "Neg", false, -3.),
+        (true, "Neg", true, -3.),
+        (true, "Relu", false, 3.),
+    ] {
+        let mut graph = build_chain(&["Neg", "Relu", tail_op]);
+        for id in graph.values().keys().collect::<Vec<_>>() {
+            graph.value_mut(id).set_shape(static_shape([1]));
+        }
+        let [first, bridge, tail] = graph.topological_order().unwrap().try_into().unwrap();
+        let device_ep = EpId(u32::from(!device_first));
+        let host_ep = EpId(u32::from(device_first));
+        let order = if device_first {
+            crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone())
+        };
+        let control = PlacementControl::new()
+            .pin_region(crate::RegionSelector::Nodes([first].into()), device_ep)
+            .pin_region(crate::RegionSelector::Nodes([bridge].into()), host_ep);
+        let compiled_before = stats()[3];
+        let builder = crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_providers(order)
+            .placement_control(control);
+        let result = if device_first {
+            builder
+                .option("optimization", "none")
+                .placement_cost_model(model.clone())
+                .build()
+        } else {
+            builder.build()
+        };
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(result.is_err());
+            assert_eq!(stats()[3], compiled_before);
+            continue;
+        }
+        let mut session = result.expect("a valid complete remainder must not need leaf scoring");
+        let report = session.placement_plan().unwrap();
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement, report.heterogeneous.node_placement);
+        assert_eq!(plan.transfers, report.heterogeneous.transfers);
+        assert_eq!(plan.node_placement[&first], device_ep);
+        assert_eq!(plan.node_placement[&bridge], host_ep);
+        assert_eq!(
+            plan.node_placement[&tail],
+            if tail_on_device { device_ep } else { host_ep }
+        );
+        assert_eq!(plan.transfers.len(), 1 + usize::from(tail_on_device));
+        assert_eq!(report.total_estimated_time, None);
+        if tail_on_device {
+            assert!(matches!(
+                report.partitions[2].rationale,
+                crate::PlacementRationale::PriorityFallback
+            ));
+            for record in &report.partitions[1..] {
+                assert_eq!(
+                    record.estimated_transfer_in_cost,
+                    Some(PlacementCost::estimate(Duration::from_micros(7), 4))
+                );
+            }
+        }
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [expected]
+        );
+        drop(session);
+        assert_eq!(
+            stats()[3] - compiled_before,
+            1 + usize::from(tail_on_device)
+        );
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
