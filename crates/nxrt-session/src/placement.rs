@@ -1413,7 +1413,7 @@ impl PlacementPlanner {
         // the owner just as it does for an exclusive or private-body graph.
         let already_pinned = fully_pinned || (whole_only && !unpinned);
         let pinned_homogeneous_host = !hetero_enabled
-            && plain_source
+            && unprepared_source
             && pinned_owners.len() == 1
             && self.candidates.iter().any(|candidate| {
                 pinned_owners.contains(&candidate.ep)
@@ -1979,7 +1979,9 @@ impl PlacementPlanner {
                                     && crate::hetero::requires_closed_source_regions(
                                         slot.provider.as_ref(),
                                     )
-                                    && crate::hetero::is_plain_region_source(graph)
+                                    && crate::hetero::can_skip_closed_provider_leaf_discovery(
+                                        graph,
+                                    )
                                     && effective_budgets.iter().all(|(ep, budget)| {
                                         excluded.contains(ep) || budget.is_none()
                                     }))
