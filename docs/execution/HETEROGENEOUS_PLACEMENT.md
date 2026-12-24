@@ -191,11 +191,12 @@ For plain sources, legacy discovery skips compile-only leaf queries, including
 when reporting the first uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
 provider standalone coverage of adjacent tensor operators. Preselected Host
-regions must be disjoint and schedulable and declare a closed boundary before
-any fallback provider is queried. An output consumed by an unassigned node
-must still be declared. The same port rules apply to the final cover, and
-neither check requires the legacy leaf adapter. Compiled-cover pricing is
-unchanged.
+regions must be disjoint and schedulable and declare a closed, addressable
+boundary before any fallback provider is queried. An output consumed by an
+unassigned node must still be declared. Symbolic values and their shape
+relations can remain private but cannot span a retained region and its
+unassigned remainder. The final cover still checks every region, with no
+change to compiled-cover pricing.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.

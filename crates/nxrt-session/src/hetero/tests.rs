@@ -8918,6 +8918,79 @@ fn host_cover_skips_costing_unaddressable_ports_and_keeps_a_private_alternative(
 }
 
 #[test]
+fn malformed_retained_host_geometry_fails_before_querying_fallback() {
+    let (mut graph, [_, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let coords = graph.node(nonzero).output_values().next().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let queries = ModelPathLog::default();
+    let mut fallback = AcceleratorEp::new(vec!["Neg", "NonZero", "Shape"]);
+    fallback.host_model_paths = Some(queries.clone());
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(fallback),
+        },
+    ];
+    let plan = |graph: &Graph, members: &[NodeId]| {
+        let cache = source_view_cache(graph).unwrap();
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let nodes: Vec<_> = members
+            .iter()
+            .map(|&id| view.node_index(id).unwrap())
+            .collect();
+        let offer = SourceRegionClaim::from_membership(&view, &nodes, |id| nodes.contains(&id));
+        plan_with_selected_host_regions(
+            graph,
+            &providers,
+            vec![(EpId(0), offer)],
+            &weights,
+            None,
+            &limits,
+        )
+    };
+
+    let error = plan(&graph, &[nonzero]).unwrap_err();
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("(coords)") && placement_summary.contains("fixed shapes")),
+        "{error}"
+    );
+    assert!(queries.lock().unwrap().is_empty());
+
+    let other_coords = graph.create_named_value(
+        "other_coords",
+        DataType::Int64,
+        graph.value(coords).shape().to_vec(),
+    );
+    let dims = graph.create_named_value("other_dims", DataType::Int64, static_shape([2]));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(graph.inputs()[0])],
+        vec![other_coords],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(other_coords)],
+        vec![dims],
+    ));
+    graph.add_output(dims);
+    let error = plan(&graph, &[nonzero, shape]).unwrap_err();
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("spans Host regions")),
+        "{error}"
+    );
+    assert!(queries.lock().unwrap().is_empty());
+}
+
+#[test]
 fn compiled_host_cover_keeps_data_dependent_shapes_inside_the_offer() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);

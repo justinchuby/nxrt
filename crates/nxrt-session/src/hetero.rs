@@ -4014,6 +4014,24 @@ fn select_priority_regions<'a>(
     let mut closed_only = Vec::new();
     let plain_source = std::cell::OnceCell::new();
     let shape_cuts = std::cell::OnceCell::new();
+    for (index, region) in regions.iter().enumerate() {
+        if let PartitionExecution::CompiledHost(offer) = &region.execution {
+            shape_cuts
+                .get_or_init(|| HostShapeCuts::new(graph))
+                .validate(&offer.claim)
+                .map_err(|error| match error {
+                    SessionError::HeterogeneousExecutionUnsupported { placement_summary } => {
+                        SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: format!(
+                                "preselected Host region #{index} on EpId({}): {placement_summary}",
+                                region.ep.0,
+                            ),
+                        }
+                    }
+                    other => other,
+                })?;
+        }
+    }
     let mut recovery_batches = (regions.is_empty()
         && host_discovery
             .as_ref()
@@ -4657,7 +4675,11 @@ impl<'a> HostShapeCuts<'a> {
         }
         for (&symbol, &count) in &inside {
             if self.occurrences[&symbol] != count {
-                return Err(shape_symbol_crosses_cut(symbol, 0, 1, "Host"));
+                return Err(SessionError::HeterogeneousExecutionUnsupported {
+                    placement_summary: format!(
+                        "source shape symbol {symbol:?} spans Host regions; specialize the symbol or keep its values in one compiled region",
+                    ),
+                });
             }
             if let Some(other) = self
                 .related
