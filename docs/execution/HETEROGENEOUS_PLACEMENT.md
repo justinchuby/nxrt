@@ -172,6 +172,9 @@ Device/Host cover before legacy mixed discovery. Such a list cannot form an
 extracted split, and its implicit completion CPU is not authorized to execute
 alone. This shortcut requires no terminal whole fallback; a clean decline
 still uses legacy discovery for diagnostics.
+In plain-source legacy mixed discovery with multiple providers, compile-only
+providers are not queried for leaf coverage. They still report their decline
+for the first uncovered node if no cover is found.
 This keeps both original provider slots and requires mixed placement without
 shared weights. An already governed Device may complete a cover under the
 caller's resource scope: its original Host context and all compiled regions

@@ -253,27 +253,13 @@ fn ordered_source_requires_closed_regions(graph: &Graph, slots: &[ProviderPlacem
     // path. A non-Host binding could also trigger a separate Host retry.
     !requested.is_empty()
         && !graph.nodes().is_empty()
-        && graph.model_functions.is_empty()
+        && crate::hetero::is_plain_region_source(graph)
         && slots
             .iter()
             .all(|slot| slot.provider.device_id().is_host_accessible())
-        && graph
-            .nodes()
-            .values()
-            .all(|node| node.is_default_domain() && !node.has_runtime_artifact())
-        && requested.iter().all(|slot| {
-            slot.provider.as_any().is_some_and(|provider| {
-                if let Some(plugin) = provider.downcast_ref::<crate::PluginExecutionProvider>() {
-                    !plugin.spec().contract().allows_cpu_fallback()
-                } else if let Some(cpu) =
-                    provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>()
-                {
-                    cpu.registry().is_none()
-                } else {
-                    false
-                }
-            })
-        })
+        && requested
+            .iter()
+            .all(|slot| crate::hetero::requires_closed_source_regions(slot.provider.as_ref()))
 }
 
 #[cfg(test)]
