@@ -21803,6 +21803,68 @@ fn automatic_device_cuts_keep_budget_for_bindable_offers() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn automatic_device_cuts_keep_budget_for_verified_function_members() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-function-budget",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: the matching fixture owns this synchronous no-argument hook.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import("custom.domain", 1);
+    let function = add_relu_body("Neg", None);
+    graph.model_functions.insert(function.key(), function);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    let bias = graph.create_named_value("bias", DataType::Float32, static_shape([4]));
+    graph.set_inputs(vec![x, bias]);
+    let mut input = x;
+    for _ in 0..crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES {
+        let output = graph.create_value(DataType::Float32, static_shape([4]));
+        let mut call = Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(input), Some(bias)],
+            vec![output],
+        );
+        call.set_domain("custom.domain");
+        graph.insert_node(call);
+        input = output;
+    }
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    let fixed = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(input)], vec![y]));
+    graph.set_outputs(vec![y]);
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = plugin
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("portable function calls are not a complete Device program");
+    };
+    let [accepted] = offers.as_slice() else {
+        panic!("unverified live calls must not exhaust the bindable offer's probe budget");
+    };
+    assert_eq!(accepted.claim().node_ids, [fixed]);
+    assert_eq!(accepted.claim().input_values, [input]);
+    assert_eq!(accepted.claim().output_values, [y]);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-declined-singleton",

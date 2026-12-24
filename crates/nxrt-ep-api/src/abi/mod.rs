@@ -998,6 +998,16 @@ impl StrictDeviceProbe {
         Ok(())
     }
 
+    /// Check canonical retained functions in a flat Device proposal without
+    /// isolating it. The source must already carry tags for the pinned image.
+    /// Call with members from the supplied graph after validating their IDs.
+    pub fn validate_retained_functions(
+        graph: &Graph,
+        members: impl IntoIterator<Item = NodeId>,
+    ) -> Result<()> {
+        device::validate_retained_functions(graph, members)
+    }
+
     /// Ask for candidate regions without the normal whole-graph publication
     /// gate. This query-only registration is never passed to Compile.
     pub fn source_candidates(

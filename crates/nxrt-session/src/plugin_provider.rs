@@ -754,6 +754,15 @@ impl PluginExecutionProvider {
                 tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining unbindable Device cut before exact probing");
                 return Ok(None);
             }
+            if !projection.model_functions.is_empty()
+                && let Err(reason) = StrictDeviceProbe::validate_retained_functions(
+                    &projection,
+                    claim.node_ids.iter().copied(),
+                )
+            {
+                tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining unverified Device functions before exact probing");
+                return Ok(None);
+            }
             *remaining_probes -= 1;
             let region = isolate_strict_device_region(&projection, &claim)?;
             match probe.confirm(&region, Some(initializers), model_path.as_deref(), domain)? {

@@ -308,6 +308,8 @@ regions but does not repeat a clean decline on identical ordered ports. For
 static Device registrations, a boundary without a nonempty, addressable
 static Device tensor representation does not spend an exact confirmation
 probe. Private symbolic interiors can still be part of a fixed cut.
+Automatic discovery also skips a cut containing a live function the strict
+Device ABI cannot retain, without spending an exact confirmation probe.
 Governed first-party Device adapters also try private lowering for up to eight
 older standard ONNX singletons not already claimed, in source order. This check
 skips source initializer inputs; the offers still need exact confirmation.
