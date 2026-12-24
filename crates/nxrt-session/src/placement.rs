@@ -1120,6 +1120,7 @@ impl PlacementPlanner {
         // Keep discovery in canonical source coordinates. The ordinary
         // session ingress and the selected provider still validate semantics.
         source.normalize_domains();
+        let plain_source = crate::hetero::is_plain_region_source(&source);
         // Only a competing cover can use a separate Host allocation owner.
         // Without a configured CPU slot that owner would be the ordinary CPU.
         let restricted_resources = |ep, provider: &dyn ExecutionProvider| {
@@ -1167,7 +1168,7 @@ impl PlacementPlanner {
                 })
                 .collect();
             let region_only = !whole_only
-                && crate::hetero::is_plain_region_source(&source)
+                && plain_source
                 && assigned.iter().all(|slot| {
                     crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
                 });
@@ -1338,10 +1339,18 @@ impl PlacementPlanner {
             tracing::trace!("keeping legacy placement for conflicting exclusive Host pins");
             return Ok(None);
         }
-        // A private-body graph or a pinned exclusive Host cannot split,
-        // so an effective pin can fix the owner of the complete graph.
+        // Under the opt-out, a single effective compile-only Host pin fixes
+        // the owner just as it does for an exclusive or private-body graph.
         let already_pinned = fully_pinned || (whole_only && !unpinned);
-        let ownership_pinned = already_pinned || pinned_exclusive;
+        let pinned_homogeneous_host = !hetero_enabled
+            && plain_source
+            && pinned_owners.len() == 1
+            && self.candidates.iter().any(|candidate| {
+                pinned_owners.contains(&candidate.ep)
+                    && implicit_host_compiler(candidate.provider.as_ref())
+                    && crate::hetero::requires_closed_source_regions(candidate.provider.as_ref())
+            });
+        let ownership_pinned = already_pinned || pinned_exclusive || pinned_homogeneous_host;
         let mut excluded_exclusive = false;
         let owners: BTreeSet<_> = if ownership_pinned {
             pinned_owners
@@ -1366,7 +1375,7 @@ impl PlacementPlanner {
         // Inferred ownership must not discard the resource checks that
         // applied when a partial pin left all candidates in scope.
         if !already_pinned
-            && (pinned_exclusive || excluded_exclusive)
+            && (pinned_exclusive || pinned_homogeneous_host || excluded_exclusive)
             && (restricted_allocator
                 || self.candidates.iter().any(|candidate| {
                     !hard.excluded.contains(&candidate.ep)
@@ -1387,7 +1396,7 @@ impl PlacementPlanner {
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
-        let region_only_cohort = crate::hetero::is_plain_region_source(&source)
+        let region_only_cohort = plain_source
             && self
                 .candidates
                 .iter()
@@ -1568,7 +1577,7 @@ impl PlacementPlanner {
         }
         // Keep exact whole offers reachable if a homogeneous search spends
         // its trial budget on an earlier provider's incomplete alternatives.
-        let reserved_whole_owners = if compare_homogeneous {
+        let reserved_whole_owners = if compare_homogeneous || pinned_homogeneous_host {
             &owners
         } else {
             &whole_program_owners
