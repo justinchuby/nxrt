@@ -594,10 +594,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
             return Ok(None);
         };
         // Do not price only the outer nodes of a program with nested work.
-        if lowered.num_nodes() == 0
-            || !lowered.subgraphs().is_empty()
-            || !lowered.model_functions.is_empty()
-        {
+        if lowered.num_nodes() == 0 || !lowered.subgraphs().is_empty() {
             return Ok(None);
         }
         let order = lowered.topological_order().map_err(|error| {
@@ -614,6 +611,10 @@ impl HostRegionCompiler for CpuExecutionProvider {
                 // fusions; other bodies need a report from after those passes.
                 if node.has_runtime_artifact()
                     || !node.is_default_domain()
+                    || (!lowered.model_functions.is_empty()
+                        && lowered
+                            .model_functions
+                            .contains_key(&nxrt_ir::ModelFunctionKey::from_node(node)))
                     || !matches!(
                         node.op_type.as_str(),
                         "Add" | "Sub" | "Mul" | "Abs" | "Neg" | "Relu" | "Sqrt"

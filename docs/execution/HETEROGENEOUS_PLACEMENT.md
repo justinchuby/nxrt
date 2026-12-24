@@ -491,6 +491,9 @@ modeled tensor traffic and work for privately prepared bodies consisting only
 of dense FP32 `Add`, `Sub`, `Mul`, `Abs`, `Neg`, `Relu`, and `Sqrt`, which the
 required CPU passes do not fuse in these bodies.
 The report lists each kernel in execution order with no Device launches.
+After private function expansion, unused declarations do not prevent
+pricing the lowered body. Any live function call still leaves the offer
+unpriced.
 Broadcasting, unknown geometry, or an unmodeled kernel leaves the entire
 offer unpriced.
 
