@@ -116,10 +116,10 @@ pub enum EncoderFfn {
         down: LinearWeights,
         activation: Activation,
     },
-    /// Fused `[2 * n_ff, hidden]` projection split into `[gate, up]` halves
-    /// (`ggml_geglu_erf`, `ggml_geglu`, `ggml_swiglu`).
+    /// Two equal halves in a source `[2 * n_ff, hidden]` projection.
     SplitGated {
-        gate_up: LinearWeights,
+        projection: LinearWeights,
+        order: SplitGateOrder,
         down: LinearWeights,
         activation: Activation,
     },
@@ -140,6 +140,12 @@ pub enum EncoderFfn {
         normalize: bool,
         output_scale: f32,
     },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum SplitGateOrder {
+    GateUp,
+    UpGate,
 }
 
 #[derive(Clone, Debug)]
@@ -676,11 +682,12 @@ impl NonCausalEncoder {
                 self.make_linear(down)?.forward(op, h)
             }
             EncoderFfn::SplitGated {
-                gate_up,
+                projection,
+                order,
                 down,
                 activation,
             } => {
-                let proj = self.make_linear(gate_up)?;
+                let proj = self.make_linear(projection)?;
                 let total = proj.output_width();
                 if total % 2 != 0 || total == 0 {
                     return Err(bad(format!(
@@ -695,8 +702,12 @@ impl NonCausalEncoder {
                     &[(&joined).into(), Input::Ints(&[half, half])],
                     &[("axis", Attribute::Int(-1))],
                 )?;
-                let up = parts.pop().unwrap();
-                let gate = parts.pop().unwrap();
+                let second = parts.pop().unwrap();
+                let first = parts.pop().unwrap();
+                let (gate, up) = match order {
+                    SplitGateOrder::GateUp => (first, second),
+                    SplitGateOrder::UpGate => (second, first),
+                };
                 let gated = activation.gated(op, gate, up)?;
                 self.make_linear(down)?.forward(op, gated)
             }

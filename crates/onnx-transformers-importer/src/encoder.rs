@@ -16,6 +16,7 @@ pub(crate) mod longformer;
 mod masked_lm;
 pub(crate) mod modernbert;
 pub(crate) mod mpnet;
+pub(crate) mod postnorm_rotary;
 pub(crate) mod roberta;
 pub(crate) mod roformer;
 pub(crate) mod siglip_text;
