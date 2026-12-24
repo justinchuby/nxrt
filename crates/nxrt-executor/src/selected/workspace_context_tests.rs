@@ -1788,6 +1788,114 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
 }
 
 #[test]
+fn prepared_region_workspace_reuses_planning_storage() {
+    let ep = auto_detect_cpu_ep().unwrap();
+    let mut regions = (0..4)
+        .map(|_| {
+            crate::session_build::build(
+                inplace_chain_graph(false, false),
+                Arc::new(WeightStore::new()),
+                ep.clone(),
+                None,
+                None,
+                &Default::default(),
+            )
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut lanes = RegionWorkspaces::plan(&regions);
+    let prepare = |lanes: &mut RegionWorkspaces, regions: &mut [Executor]| {
+        lanes.prepare(regions).unwrap().require_complete().unwrap()
+    };
+    let known = prepare(&mut lanes, &mut regions);
+    // A sparse miss must publish to the executor that collected it.
+    let kept = Arc::clone(regions[1].workspace_collection_memo.as_ref().unwrap());
+    regions[0].workspace_collection_memo = None;
+    regions[2].workspace_collection_memo = None;
+    assert_eq!(prepare(&mut lanes, &mut regions), known);
+    assert!(Arc::ptr_eq(
+        &kept,
+        regions[1].workspace_collection_memo.as_ref().unwrap()
+    ));
+    assert!(
+        regions
+            .iter()
+            .all(|e| e.workspace_collection_memo.is_some())
+    );
+    let ((), allocations) = count_host_allocations(|| {
+        for _ in 0..8 {
+            assert_eq!(prepare(&mut lanes, &mut regions), known);
+        }
+    });
+    assert_eq!(allocations, 0);
+}
+
+#[test]
+fn static_region_workspace_survives_alternating_prepare_and_bound_dispatch() {
+    let visits = [false, true].map(|routed| {
+        let ep = Arc::new(ContextCountingCpu {
+            host_probe: None,
+            cpu: CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap(),
+            metadata_queries: Arc::default(),
+            workspace_calls: Default::default(),
+        });
+        let mut regions = [crate::session_build::build(
+            block_context_graph(false),
+            Arc::new(WeightStore::new()),
+            ep,
+            None,
+            None,
+            &Default::default(),
+        )
+        .unwrap()];
+        let mut lanes = RegionWorkspaces::plan(&regions);
+        let mut output = [regions[0]
+            .allocate_device_output_binding("y".into(), DataType::Float32, vec![3, 64], vec![3, 64])
+            .unwrap()];
+        let router = Tensor::from_f32(&[3, 4], &[0.; 12]).unwrap();
+        let before = workspace_summary_visits_for_test();
+        for factor in [1., 2., 3., 1.] {
+            let x = Tensor::from_f32(&[3, 32], &[factor; 96]).unwrap();
+            let inputs = [("x", &x), ("router", &router)];
+            let report = if routed {
+                lanes.prepare(&mut regions)
+            } else {
+                regions[0].prepare_with_device_bindings(&inputs, &mut output)
+            }
+            .unwrap();
+            // These kernels still need live bindings at dispatch. Reuse of
+            // metadata must never promote a deferred request to a guarantee.
+            assert!(matches!(
+                report,
+                WorkspacePreparationReport::Deferred { .. }
+            ));
+            let returned = if routed {
+                let feeds = inputs.map(|(name, t)| (name, RegionFeed::Tensor(t)));
+                let region = lanes.activate(&mut regions, 0).unwrap();
+                // SAFETY: this test supplies no interior buffers.
+                unsafe { region.run(&feeds, &[], &mut output, &mut [], &mut []) }
+            } else {
+                regions[0].run_with_device_bindings(&inputs, &mut output)
+            }
+            .unwrap();
+            assert!(returned[0].is_none());
+            assert_eq!(
+                output[0].read_bytes().unwrap(),
+                Tensor::from_f32(&[3, 64], &[factor * 32.; 192])
+                    .unwrap()
+                    .as_bytes()
+            );
+        }
+        workspace_summary_visits_for_test() - before
+    });
+    assert_eq!(
+        visits,
+        [1, 1],
+        "expected one summary per direct and routed executor"
+    );
+}
+
+#[test]
 fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare() {
     for overridable_weight in [false, true] {
         let queries = Arc::new(AtomicUsize::new(0));
@@ -2868,4 +2976,235 @@ fn exact_collection_keeps_one_full_path_witness_for_deep_child_workspaces() {
         ),
         "a root HostAdmission cannot discharge a nested boundary"
     );
+}
+
+#[test]
+fn prepared_device_ports_reuse_storage_across_projection_and_reservation() {
+    let mut executor = build_main_exec(inplace_chain_graph(false, false));
+    let mut bindings = [
+        executor
+            .allocate_device_binding("input".into(), None, DataType::Float32, vec![4], vec![4])
+            .unwrap(),
+        executor
+            .allocate_device_output_binding("output".into(), DataType::Float32, vec![4], vec![4])
+            .unwrap(),
+    ];
+    let output: Arc<str> = "output".into();
+    let reserve = |executor: &mut Executor, bindings: &mut [DeviceIoBinding]| {
+        executor
+            .prepare_with_device_bindings(&[], bindings)
+            .unwrap()
+            .require_complete()
+            .unwrap();
+    };
+    let project = |executor: &mut Executor, bindings: &mut [DeviceIoBinding]| {
+        let (local, mapped) = bindings.split_at_mut(1);
+        let mut ports = [RegionBinding::new(&mut mapped[0], None, Some(output.clone())).unwrap()];
+        let mut scope = BindingScope::device(
+            executor,
+            local,
+            &mut ports,
+            PortGeometry::Current,
+            RunBindingLifetime::Scoped,
+        )
+        .unwrap();
+        scope.bindings.finish_ports();
+        assert_eq!(
+            (scope.bindings.inputs.len(), scope.bindings.outputs.len()),
+            (1, 1)
+        );
+    };
+    reserve(&mut executor, &mut bindings);
+    project(&mut executor, &mut bindings);
+    let ((), reservation) = count_host_allocations(|| {
+        for _ in 0..8 {
+            reserve(&mut executor, &mut bindings);
+        }
+    });
+    let ((), projection) = count_host_allocations(|| {
+        for _ in 0..8 {
+            project(&mut executor, &mut bindings);
+        }
+    });
+    assert_eq!((reservation, projection), (0, 0));
+    let scratch = &executor.port_storage;
+    assert!(
+        scratch
+            .inputs
+            .values()
+            .chain(scratch.outputs.values())
+            .all(|value| value.ptr == 0 && value.backing_source.is_none())
+    );
+}
+
+#[test]
+fn binding_scope_recycles_warmed_ports_on_failed_preflight_and_unwind() {
+    let mut executor = build_main_exec(inplace_chain_graph(false, false));
+    let output = |exec: &Executor| {
+        exec.allocate_device_output_binding("output".into(), DataType::Float32, vec![4], vec![4])
+            .unwrap()
+    };
+    let mut bindings = [
+        executor
+            .allocate_device_binding("input".into(), None, DataType::Float32, vec![4], vec![4])
+            .unwrap(),
+        output(&executor),
+        output(&executor),
+    ];
+    let reserve = |exec: &mut Executor, ports: &mut [DeviceIoBinding]| {
+        exec.prepare_with_device_bindings(&[], &mut ports[..2])
+            .unwrap()
+            .require_complete()
+            .unwrap();
+    };
+    reserve(&mut executor, &mut bindings);
+    let retry = |exec: &mut Executor, ports: &mut [DeviceIoBinding]| {
+        let storage = &exec.port_storage;
+        assert_eq!((storage.inputs.len(), storage.outputs.len()), (1, 1));
+        for slot in storage.inputs.values().chain(storage.outputs.values()) {
+            assert!(slot.ptr == 0 && slot.len == 0 && slot.backing_source.is_none());
+        }
+        let ((), allocations) = count_host_allocations(|| reserve(exec, ports));
+        assert_eq!(allocations, 0);
+    };
+    let check = |error: RuntimeError, exec: &mut Executor, ports: &mut [DeviceIoBinding]| {
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate device output binding 'output'"),
+            "{error}"
+        );
+        retry(exec, ports);
+    };
+    let error = executor
+        .prepare_with_device_bindings(&[], &mut bindings)
+        .err()
+        .unwrap();
+    check(error, &mut executor, &mut bindings);
+    let error = executor
+        .try_capture_with_device_bindings(&[], &mut bindings)
+        .err()
+        .unwrap();
+    check(error, &mut executor, &mut bindings);
+    let error = executor
+        .run_with_device_bindings(&[], &mut bindings)
+        .err()
+        .unwrap();
+    check(error, &mut executor, &mut bindings);
+    let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _guard =
+            BindingScope::persistent(&mut executor, &mut bindings[..2], PortGeometry::Current)
+                .unwrap();
+        panic!("abort after binding");
+    }));
+    assert_eq!(
+        unwind.unwrap_err().downcast_ref::<&str>(),
+        Some(&"abort after binding")
+    );
+    retry(&mut executor, &mut bindings);
+}
+
+#[test]
+fn bound_ports_reject_duplicate_projections_and_forget_omitted_slots() {
+    let mut executor = build_main_exec(inplace_chain_graph(false, false));
+    let mut direct = [executor
+        .allocate_device_binding(
+            "input".into(),
+            Some("output".into()),
+            DataType::Float32,
+            vec![4],
+            vec![4],
+        )
+        .unwrap()];
+    let mut input = executor
+        .allocate_device_binding("input".into(), None, DataType::Float32, vec![4], vec![4])
+        .unwrap();
+    let mut output = executor
+        .allocate_device_output_binding("output".into(), DataType::Float32, vec![4], vec![4])
+        .unwrap();
+    for (port, expected) in [
+        (
+            RegionBinding::new(&mut input, Some("input".into()), None).unwrap(),
+            "duplicate device input binding 'input'",
+        ),
+        (
+            RegionBinding::new(&mut output, None, Some("output".into())).unwrap(),
+            "duplicate device output binding 'output'",
+        ),
+    ] {
+        let error = BindingScope::device(
+            &mut executor,
+            &mut direct,
+            &mut [port],
+            PortGeometry::Current,
+            RunBindingLifetime::Scoped,
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains(expected), "{error}");
+        let scope =
+            BindingScope::persistent(&mut executor, &mut direct, PortGeometry::Current).unwrap();
+        assert_eq!(
+            (scope.bindings.inputs.len(), scope.bindings.outputs.len()),
+            (1, 1)
+        );
+    }
+    let scope = BindingScope::persistent(
+        &mut executor,
+        std::slice::from_mut(&mut input),
+        PortGeometry::Current,
+    )
+    .unwrap();
+    assert!(scope.bindings.outputs.is_empty());
+    drop(scope);
+    let scope = BindingScope::persistent(
+        &mut executor,
+        std::slice::from_mut(&mut output),
+        PortGeometry::Current,
+    )
+    .unwrap();
+    assert!(scope.bindings.inputs.is_empty());
+}
+
+#[test]
+fn bound_ports_reject_double_host_ownership_and_allow_a_fresh_loan() {
+    let mut executor = build_main_exec(inplace_chain_graph(false, false));
+    let mut device = [executor
+        .allocate_device_binding("input".into(), None, DataType::Float32, vec![4], vec![4])
+        .unwrap()];
+    let aligned = Tensor::from_f32(&[4], &[1.0; 4]).unwrap();
+    let loan = crate::HostTensorRef::new(DataType::Float32, &[4], aligned.as_bytes()).unwrap();
+    let mut destination = [executor
+        .allocate_device_output_binding("output".into(), DataType::Float32, vec![4], vec![4])
+        .unwrap()];
+    let reference = executor.run_scoped_host_inputs(&[("input", loan)]).unwrap();
+    let bytes = [0u8; 20];
+    let offset = usize::from((bytes.as_ptr() as usize).is_multiple_of(4));
+    let staged = crate::HostTensorRef::new(DataType::Float32, &[4], &bytes[offset..]).unwrap();
+    for (inputs, ports) in [
+        (&[("input", loan)][..], device.as_mut_slice()),
+        (&[("input", loan), ("input", staged)][..], &mut [][..]),
+        (&[("input", staged), ("input", loan)][..], &mut [][..]),
+    ] {
+        let error = executor
+            .run_scoped_host_inputs_with_device_bindings(inputs, ports)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("bound more than once"),
+            "{error}"
+        );
+        let output = executor
+            .run_scoped_host_inputs(&[("input", staged)])
+            .unwrap();
+        assert_eq!(output[0].as_bytes(), &[0; 16]);
+        assert!(executor.port_storage.inputs.is_empty());
+        executor
+            .run_scoped_host_inputs_with_device_bindings(&[("input", loan)], &mut destination)
+            .unwrap();
+        assert_eq!(
+            destination[0].read_bytes().unwrap(),
+            reference[0].as_bytes()
+        );
+    }
 }

@@ -1,7 +1,8 @@
 # Heterogeneous CPU+CUDA Placement
 
 > Automatic heterogeneous placement is enabled by default for eligible
-> static top-level graphs. Set `NXRT_HETERO=0` to disable numeric splitting.
+> static top-level graphs. Set `NXRT_HETERO=0` to disable numeric splitting
+> across providers.
 > Native CUDA requests with top-level managed strings still attempt mixed
 > placement when CPU fallback is allowed. `NXRT_REQUIRE_CUDA=1` rejects CPU
 > placement.
@@ -18,13 +19,63 @@ provider for session-level grants. It reads the legalized graph and canonical
 weights from the mixed plan. No empty CPU graph is compiled. Native statistics
 and workspace diagnostics come from real regions. Their local value IDs are
 private, so the primary-buffer visitor does not report them as source values.
-Operations requiring one persistent binding or capture owner reject a mixed
-plan before dispatch.
+A persistent binding can target an individual Host region.
+
+A routed plan keeps recordings on the thread that owns the execution lane.
+This also applies to a single opaque Device region. On a healthy routed plan,
+`try_capture_with_device_bindings` returns a graph-level `NotCapturable` before
+running the step. Callers may execute once with the same inputs and bindings
+or retain an `execution_lane` for region replay. Calling `replay_device_graph`
+without an installed graph is an error. A `false` replay result would mean
+the step already ran.
+
+Session capture and reset first resolve outstanding transfers and Native
+validation and check for failed Device fences without opening a stream.
+A completion error blocks the retry. A clean routed reset returns `false`
+because there is no session recording to retire. To retire one region
+recording, call `retire_fixed_sequence_capture` on its lane.
+
+### Interleaved verification
+
+`execution_lanes_with_verify` returns a primary lane and a verification
+lane. Routed plans share the selected program, ordered ports, release
+schedule, original weight store and stateless Device invocations. Each
+lane records on its own stream. Retiring a recording or dropping a lane
+releases only its resources. A failed fence still quarantines the shared
+runtime.
+
+The program indexes input names, required arguments and exclusive boundary
+ports once. Persistent bindings reuse the region-local port names. Each
+context retains its own argument positions. Each invocation
+binds current shapes and storage. A rejected bind clears its positions and
+leaves the other context unchanged.
+
+The session reserves the verification headers before building fresh Native
+executors under the original compiler and resource policy. Both contexts
+must prove that all mutable model state is explicit. The primary writer's
+in-place authorization stays private. Bind a separate verification output.
+`run_verify_sibling_with_device_bindings` also supports one-shot execution
+without retaining a lane.
+
+### Host fallback
 
 When a mixed plan needs a compiled Host fallback, the session either uses
 the configured provider's compiler or asks it for a compiling fork of the
 same execution context. The fork must retain the device and resource domain;
 a configured fallback is never replaced with an independently funded CPU.
+Automatic and ordered Host discovery prepare that fork only to complete
+a partially covered graph. With no accepted region from the preceding
+providers, the runtime keeps the ordinary whole-provider policy.
+For automatic CUDA fallback, a raw-source coverage decline in that case does
+not veto required CPU graph preparation. A viable mixed placement still
+cannot silently run whole CPU.
+After all ordered providers decline, an unsupported raw-source operator also
+does not veto an explicitly configured whole fallback. Legacy boundary
+incompatibility can decline a mixed plan, but a missing kernel handler or
+an operational failure in a selected mixed plan remains terminal.
+Automatic and ordered Host covers retain the same source graph and
+initializer store from discovery through compilation. A declined cover
+returns the untouched source to ordinary placement.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an
@@ -32,9 +83,18 @@ extracted region if its selected provider claims a member as a graph-backed
 kernel; claims for nodes assigned elsewhere do not block it. An incompatible
 cost-based split fails rather than silently reassigning the node. An
 assignment to just one provider still runs the whole graph on that provider.
+A fixed Host assignment (including pins or exclusions) may select one
+exact, whole-graph offer for a graph with private control-flow bodies and
+fixed tensor ports. One effective top-level pin is enough to fix the owner
+when the graph cannot split; all effective pins must agree. Explicit resource
+admission can compare such offers across providers without splitting the
+graph. The provider compiles the bodies under the same Host resource scope.
+A partial offer cannot turn a control-flow body into a region boundary.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.
+Priority selection skips offers with non-static or unaddressable Host ports
+or a cut through source shape equalities before reserving their nodes.
 
 Standalone Rust callers can configure initialized native EPs with
 `SessionBuilder::execution_providers(ExecutionProviderOrder::new(primary).then(secondary))`
@@ -48,20 +108,108 @@ The ordered path selects the first configured EP that covers the whole graph,
 including managed strings and the bodies of control-flow nodes executed by the
 runtime. In eligible default sessions, each Host candidate can compile the
 whole source graph privately before its legacy compatibility path is tried.
+The whole-program path also honors `optimization=none` and `basic`; the
+level limits optional rewrites, not closed-region compilation.
+Eligible roots can borrow prepared execution resources. The adopted executor
+must retain the same envelope, including its validated initializer mappings.
+Fixed dimension overrides are applied to the source before the root compiler
+sees it. Runtime inputs must match the resulting fixed input dimensions.
+Adopted roots retain caller-declared varying boundary axes, resolved against
+the final graph after shape inference.
 A root decline keeps that candidate's existing coverage check; an accepted
-root that fails compilation is terminal. If no provider covers the whole
-graph, the session permits eligible static splits by default
-across the configured EPs and the CPU fallback. Managed-string splits for a
-CUDA primary still use the existing CUDA/host placement path. Control-flow
-and sequence graphs cannot split; they use the existing CUDA-to-CPU fallback
-or an explicitly configured CPU fallback for other primaries. Only a
-capability decline advances provider selection; other provider build errors
-and runtime errors are not retried on another provider. An exclusive Host
+root that fails compilation is terminal. If no whole-provider probe wins,
+ordered placement can also accept a single closed Host offer covering the
+entire graph without a legacy whole-graph or standalone kernel. When no
+higher-priority region has been selected, a valid whole offer takes
+precedence over that provider's overlapping partial offers. With mixed
+placement enabled, the cover can also span configured EPs and the CPU
+fallback. If an ordered list includes a discrete device and legacy discovery
+finds only the implicit completion CPU, the Host providers can still offer a
+complete cover in their original slots. This does not replace a whole
+fallback or a caller resource scope. Managed-string splits for a CUDA primary
+still use the existing CUDA/host placement path. Control-flow and sequence
+graphs cannot split. If ordinary ordered whole probes decline, a provider can
+still offer one exact Host region owning the complete control-flow graph
+and its private bodies, with fixed addressable ports. This stays eligible
+with mixed placement disabled. It leaves the existing CUDA and configured
+fallbacks, caller resource scopes, shared weights, and single-opset exports
+unchanged. Only a capability decline advances provider selection; other
+provider build errors and runtime errors are not retried on another provider.
+An exclusive Host
 candidate with incomplete coverage is a decline, not a compilation failure.
-A strict Device candidate that wins an ordered probe executes as one region
-with its original provider slot and registered hardware ordinal. A partial
-claim cannot start a split during the probe. A whole-graph assignment from
-the planner is binding, so even a capability decline ends that build.
+A strict Device candidate that wins an ordered probe keeps its original
+provider slot and registered hardware ordinal. A governed candidate with
+independently compilable regions can win with a complete Device-only cover
+when a single program is declined. This also applies with mixed placement
+disabled. An automatic standard-factory registration configured for a
+governed retry can also use a complete Device-only cover after its whole
+program declines. Ordered candidates with that same opt-in can make a
+Device-only retry on the original ordinal when no caller resource scope
+is attached. A clean coverage or zero-free-memory decline advances to the
+next provider; a failed probe or accepted Compile is terminal. The
+`built_in_rocm_discovers_and_executes_a_mixed_device_cover`
+fixture checks automatic governed retry across a Device/Host/Device chain
+and preservation of its original source opset.
+
+All Device covers that need resident inputs require a
+stream-aware factory, including mixed covers and those that reuse an upload.
+Placement checks this before compiling any selected region. An incomplete
+cover cannot enlist Host regions during the ordered
+probe. After all whole candidates decline, if legacy discovery cannot cover
+the graph, an opted-in governed Device can use closed Host regions from its
+original CPU context when that exact context is the configured fallback.
+This keeps both original provider slots and requires mixed placement without
+caller resources or shared weights. A whole-graph assignment from the
+planner is binding. Only the assigned provider may offer a private Host
+root or compile the graph. An already
+governed Device registration can satisfy that assignment with a complete
+Device-only cover on its original ordinal and provider slot. Assignment
+does not authorize a new factory, Host completion, or another provider.
+When the placement planner has only one possible owner, a Device provider
+with a bound ordinal and no separate planning budget or resource scope
+proves coverage during session construction. This includes a sole configured
+provider, the survivor of exclusivity or exclusions, and effective pins that
+assign every source node to the same provider. Partial, split, or
+not-yet-valid source pins do not fix the whole-graph owner by themselves.
+The planner records a fixed owner without asking for standalone kernels
+or estimating work from source nodes. An incomplete assigned cover
+declines before compilation, without falling back to another provider.
+A bound standard factory still has to claim the whole graph and is not
+probed or replaced to recover a partial claim.
+An eligible exclusive Host assignment without a finite budget can keep a
+complete set of declared regions instead of probing standalone ops. Pins must
+name the assigned provider. The planner validates their source references
+before discovery without splitting offers. The session compiles those same
+offers against their original source and initializer store. Placement reports
+price declared lowered work under required-only preparation (`optimization=none`);
+without matching work and calibration, estimates remain unknown rather than
+per-node guesses.
+Pins or exclusions can also fix the assignment to one provider. Its complete
+Host cover does not require mixed placement or a calibrated estimate.
+A fixed-shape provider can keep symbolic intermediates inside a declared
+Host region with static, addressable ports. A symbolic value that crosses
+a region boundary still requires specialization before placement.
+With mixed placement enabled, a pinned Host assignment can also use
+this path when every eligible provider can compile closed offers and
+there is no finite placement budget, governed Host allocation, or soft
+placement preference. A fully pinned graph queries only assigned providers.
+For unpinned work, every non-excluded candidate must meet the same eligibility
+requirements. When multiple providers compete for a partially pinned graph,
+independent closed offers must preserve every hardware-eligible assignment
+before the planner compares larger covers. An incomplete cover or missing
+independent offer leaves the existing planner in charge.
+Under `optimization=none`, the controlled search requests missing lowered
+work only after a complete, schedulable cover clears admission. An unpriced
+priority cover does not trigger work queries for lower-priority alternatives.
+Unpinned Host graphs can also use this comparison when explicit placement
+supplies a cost model and requests `optimization=none`. The complete cover
+must have a calibrated estimate, not just a lower bound; otherwise the
+existing planner remains in charge. For a graph with private control-flow bodies,
+the comparison requires an exact whole offer from every eligible owner instead
+of independent node offers. It compares the declared whole programs without cuts
+or transfers, even when mixed placement is disabled.
+Assignments with EPContext cache or export configuration keep their existing
+placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate
 in ordered selection. The loader still uses the primary EP to decide which
 model-local calls to retain for fusion; secondary-only function retention is
@@ -71,6 +219,14 @@ When a numeric graph or boundary cannot split safely, the automatic path keeps
 whole-graph preparation and its existing fallback rules. Accepted compilation
 failures are not retried on another provider. Control-flow child executors do
 not split by default.
+
+Even with mixed placement disabled, a complete compiled Host cover can
+contain multiple regions from one provider. The session keeps their original
+boundaries rather than requiring a fused whole-graph artifact or probing
+standalone kernels again. Edges between these regions do not need a
+cross-provider transfer. The sole provider owns output storage, including
+forwarded outputs; ordered placement only prepares the fallback compiler
+if the requested providers leave work uncovered.
 
 Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
@@ -99,6 +255,7 @@ path and initializer store, and the configured provider instances.
 It preserves the original offers. If a candidate claims across preferred
 higher-priority cuts with fixed ports and private shape relations, discovery
 also asks it once for offers around those cuts.
+The public query collects missing required-only work as part of this snapshot.
 For example, linked CPU can offer both the whole graph and the residual after
 an accelerator region, letting the same search price either cover.
 When using hard placement controls, `query_with_control` applies them to
@@ -149,7 +306,9 @@ The builder uses `placement_control` and `placement_cost_model`, retains the
 model's metadata, and exposes the result through `heterogeneous_plan()` and
 `lowered_cover_cost()` rather than the legacy `placement_plan()`. It checks
 prepared resource domains before discovery and calls `admit_resources` before
-pricing each eligible cover. It honors `NXRT_HETERO=0` without spending search
+requesting missing lowered-work estimates or pricing a cover. It reuses any
+estimate collected for the same offer during the search. It honors
+`NXRT_HETERO=0` without spending search
 trials on mixed covers and never retries a failed accepted compile on another
 cover.
 
@@ -179,6 +338,12 @@ selection leaves gaps, a bounded search tries its alternative whole offers
 for the remaining nodes without changing earlier assignments. A candidate
 that exposes a symbolic boundary or violates shape relations is skipped.
 This also applies when completing automatic Device offers with a Host fallback.
+When automatic or ordered Host discovery uses only Host compilers and
+greedy placement is incomplete, a bounded retry can keep a contribution from
+the earliest retained provider using its other offers. It asks later
+providers for unseeded offers rather than reusing claims issued around the
+discarded prefix. It does not prepare a fallback again or change a complete
+greedy cover.
 A fully compiled Host cover may keep a
 symbolic or data-dependent tensor inside a region. Its shape relations must
 stay private to that region. Graph I/O and region ports still need fixed
@@ -187,10 +352,17 @@ Default Native sessions can use this runner for numeric graphs with fixed ports
 when the Host compiler opts into automatic placement with a CPU fallback.
 Absent offers and offers below the configured cost cutoff go to CPU. The
 cutoff uses the source offers before isolated preparation, and the session
-keeps its existing whole-provider path if the plugin wins all or none of the
-nodes. Eligible linked CPU fallback regions are compiled through a facade over
-the same CPU allocation context. If discovery cannot form a complete compiled
-cover, the prior leaf-based split can still be selected before any Compile.
+keeps its existing whole-provider path if the plugin wins none of the nodes.
+For one complete compiled Host offer, ordinary whole-provider execution still
+takes precedence. The ordinary attempt uses a private graph copy and shares
+the original weights. A clean coverage or provider admission decline can then
+use the retained offer without rediscovery; kernel build and rollback errors
+are not retried.
+Eligible CPU fallback regions reuse the configured provider's installed
+compiler or a compiling facade over the same allocation context. The
+compiler must honor the session's source initializer resolver and resources.
+If discovery cannot form a complete compiled cover, the prior leaf-based
+split can still be selected before any Compile.
 A mixed session reports the original graph, not its private compiled regions.
 These plans have the same direct-binding and capture restrictions as
 other mixed sessions; set `NXRT_HETERO=0` when single-provider execution is needed.
@@ -282,11 +454,39 @@ the first region executes. Mixed regions borrow the current call's fixed-width
 Host views and retain only argument indices between invocations. Padding stays
 outside the logical span. A forwarded view becomes an owned graph output.
 Ordinary executor staging and planned Device uploads still apply.
-`run_scoped_host_inputs` checks the whole schedule for synchronous Host access
-before dispatch. Each consuming region borrows eligible aligned views through
-the same binding scope as a whole graph, including the original backing proof.
-Ineligible views use owned staging. Device submissions require the ordinary
-input API. Scoped addresses never authorize capture or replay.
+`run_scoped_host_inputs` checks direct readers before dispatch. Synchronous
+Host regions borrow eligible aligned views with the original backing proof.
+A private Native reader without a scoped binding contract rejects the run.
+Compiled Device calls copy the logical bytes into runtime-owned staging
+before upload. Fixed replay and append refill from the current call. Only
+the private Device ports can enter a recording, and a failed transfer can
+quarantine its staging without keeping a caller pointer. These uploads
+still count as transfers.
+
+The routing context checks each exclusive source input and terminal output
+against one set of bound value IDs. Reservation validates the same provider,
+shape, alias and storage constraints as execution without creating region
+loans. Each call returns an empty ID set to its own context, including on
+failure. A supplied port can change or disappear on the next call.
+
+Each context also retains a slot for each region that has accepted a
+projection or an external loan. On return, including a rejected call, it
+drops all projections and loans and clears the transfer-statistic order.
+Only empty vector capacity and the region-to-slot index survive. A previously
+used slot with no current binding does not block independent CPU execution
+during a Device submission. Reservation skips this table entirely.
+
+Workspace reservation, eager execution and replay share reusable port maps
+keyed by region-local value and role. Each invocation claims its slots again,
+including projected device ports and scoped Host inputs. Duplicate owners
+are rejected before execution. Unclaimed slots are removed before shape
+binding. Only map and geometry storage survives in scratch, with source
+indices, byte extents and addresses cleared. The same scope guard owns the
+table through direct and routed eager dispatch, reservation, capture and
+segmented replay. Rejected preflight and unwinding also return the table.
+The executor and parked Host arenas cannot store the invocation's source
+slices. Reservation uses capacity for growing axes
+and execution refills the current kernel-visible shape.
 
 Whole graphs and mixed native regions use the same eager completion boundary.
 An independent region owns validation even inside another executor's kernel.
@@ -294,6 +494,41 @@ Lexical control-flow bodies share the parent's submission. A temporary binding
 may disappear before a caller reads it, so validation must succeed before the
 next region can consume that output. Only persistent bindings can defer
 validation to a later read on providers that support it.
+
+### Explicit tensor feedback across regions
+
+A session using automatic Device placement and a shared weight group can
+complete a partial Device claim with a compatible Host compiler. The compiler
+joins the same group before discovery. Native regions receive the existing
+session guard for constant preparation. Whole-only placement, assigned
+providers and ordered candidates keep their original restrictions.
+
+`InferenceSession::bind_state` can then bind a graph input to a final output
+across a Device-to-Host edge. Device invocation preparation certifies an
+empty semantic inventory. Tensor feedback, fixed append retries and independent
+CPU work overlapping Device submissions still require stateless participants.
+A portable codec alone cannot roll back an advancing generator.
+
+For ordinary capture, reset and restore, the session checks all Native
+inventories before lending the first codec. Extracted regions use compact
+local node IDs. A live codec must match its original member slot, operation
+and ordered source results after private preparation. The session visits
+codecs in source node order even if regions execute in a different order.
+Unknown inventories, mutable private bodies, ambiguous mappings and mutable
+opaque artifacts fail before callbacks. Direct execution retains its lexical
+graph paths. Inventory visits do not serialize payloads or undo a visitor's
+own changes on failure.
+
+The feedback owner publishes the complete replacement after execution,
+readback, output validation and caller acceptance. Aborting the decision
+or failing submission or completion keeps the previous version visible.
+This gives explicit feedback the ordinary tensor transfer plan. It does
+not grant access to a private Device port or alias a committed buffer.
+
+For [temporary synchronous Host replay](../architecture/SESSION_HOST_ARENA.md),
+the whole session shares a bounded ticket. The normal region scheduler handles
+both borrowed inputs and caller-bound outputs. Private execution preserves
+the ordinary plan's prepared scratch and never writes its warmed boundaries.
 
 ### Caller-owned Host state
 
@@ -304,6 +539,25 @@ for the duration of the call, including when the writer receives bound outputs.
 An unaligned view is staged. A forwarded output must own its storage when the
 loan ends. Bind each graph input exactly once, either as a feed or through an
 external binding. Only the argument positions can be reused between calls.
+
+For stable addresses, allocate through the session with the original graph
+names. The session selects the actual region allocator. Pass these bindings
+to `run_with_device_bindings` on the session or its execution lane. A bound
+input must belong to one synchronous Host region. A bound output must be
+terminal. For an in-place pair, that region must own both ports. Call
+`prepare_host_alias(input, output, slot, axis, rows)` before allocation.
+Only an exact declaration from the compiled writer authorizes that pair in
+this plan. Otherwise use a separate output. Use the
+full static shape and fully committed storage. Private Device ports still
+use planned transfers or a certified fixed sequence.
+
+Each invocation checks the allocator, device, extent and port roles before
+dispatch. The region borrows the original binding with local names, preserving
+its allocation, validation registration and retained input owner. Name
+translation leaves the caller's names and addresses intact. Other regions
+may submit Device work. The scheduler completes outstanding Device work
+before a dependent Host write. A completed write cannot be rolled back if
+a later region fails. Use separate storage for transactional replacement.
 
 Both the session and its execution lane accept `run_with_external_tensor_bindings`.
 In a mixed plan an exclusive, contiguous Host tensor can be lent to the
@@ -327,6 +581,17 @@ Pass the original names to `plugin_supports_host_alias` and require a positive
 answer for the exact axis and row count. A static two-row approval grants
 nothing for a one-row step. Keep independent buffers if the position input
 comes through another region or the compiled writer cannot be identified.
+
+For speculative verification, `allocate_retained_kv_tail` reserves just the
+draft rows on a certified Host writer. `run_host_inputs_with_retained_kv_tails`
+checks all pairs before dispatch. Each history must have a live aligned
+original owner and one compiled reader. The separate terminal output must
+match the draft width, heads, channels and storage dtype. The plugin sees
+the original port names. Its executor receives the local output ID and full
+history geometry for this invocation only. The graph retains its full shape,
+so ordinary execution refuses a short routed destination. A downstream CPU
+region may consume logits while the caller decides which rows to publish.
+Discard all candidates after failure and retry from the committed history.
 
 Only the port map survives the invocation. The caller owns the address and
 must establish alias legality on the actual compiled path. A failed execution
@@ -354,9 +619,13 @@ let outputs = lane.run(RegionInputs::Tensors(&feeds))?;
 Each compiled Device writer must authorize private, in-place updates of
 both buffers. Omit past tensors from the feeds. Each writer checks its own
 positions against its committed length. Supply the same contiguous range to
-each. The lane rejects uncovered writers, shared Device inputs (including a
-single positions port planned for reuse), and unknown or mutable Native
-state. It never duplicates a planned upload or inserts an extra Host bridge.
+each. When writers share one position input, the first uploads and seals it
+once. Later writers borrow that exact read-only Device allocation after its
+fence. Each requires the same runtime, certified position ports, position
+capacity and current row range. Distinct graph inputs keep independent
+uploads even if their values match. The lane rejects other shared Device
+inputs, uncovered writers and unknown or mutable Native state. It never
+duplicates a planned upload or inserts an extra Host bridge.
 
 Only after all regions, fences and output conversions succeed does the
 lane publish a common prefix. A failed step can leave bytes in the private
@@ -372,6 +641,18 @@ caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
 the producer's allocation and owner.
 
+Native regions borrow dense interior buffers directly from their owners.
+The compiler checks output order before slot-based writes. Inputs carry the
+original backing proof where available. Interior edges share the executor's
+validation receipt and complete before publication. Only public device
+bindings need independent validation recipients.
+
+A failed or unwinding kernel drains its provider before any interior range
+can be recycled. If that drain fails, the execution context holds affected
+inputs, unpublished outputs and outstanding copy endpoints until recovery.
+An invalidated registered input stays quarantined. Persistent external
+bindings retain their own completion rules.
+
 For a private, fixed-size value crossing a single Host provider pair,
 the plan can use the plugin's shared tensor allocator in either direction.
 Both endpoints must share the allocating context and the same Host funding
@@ -382,10 +663,19 @@ storage. An unavailable optional grant also leaves the ordinary path intact.
 
 A fresh shared allocation holds a step workspace grant through its last
 reader. Explicit session warmup can instead retain a fixed allocation and
-one session workspace grant per eligible value. Repeated warmup preserves
-those owners. A new writer requires exclusive access, and a failed run never
-publishes the private bytes. A shared Host address alone does not guarantee
-direct GPU binding. The backend can still stage an incompatible layout.
+one session workspace grant per physical slot and execution context.
+The planner reuses a slot only after the last synchronous reader releases
+the producer's allocation. Both values must have the same ordered provider
+pair, dtype and static shape. A region receives all its outputs before it
+releases inputs. An overlapping Device submission cannot retire a Host slot.
+The program negotiates allocator and geometry once. Decode and verification
+keep independent leases whether verification is enabled before or after
+warmup. A later warmup retries missing grants and preserves retained addresses.
+An allocation error unwinds both sets of new leases. An optional budget
+refusal leaves only that slot without a lease. A new writer requires
+exclusive access. A failed run never publishes the private bytes. A shared
+Host address alone does not guarantee direct GPU binding. The backend can
+still stage an incompatible layout.
 
 When neither side offers a shared allocator, a producer can declare a
 managed Host input granule. Explicit warmup can retain private edges covering
@@ -394,8 +684,7 @@ certify stable backing for that exact allocation. The consumer receives the
 original owner with its scoped loan and can revalidate cached imports.
 Retaining the owner grants lifetime only. A failed completion revokes reuse
 before another producer write. Ordinary runs without warmup and partial
-granules keep invocation-local bindings. If admission fails during warmup,
-new owners unwind together and previously prepared slots remain intact.
+granules keep invocation-local bindings.
 
 Each invocation stores values by source value and owning EP. The plan
 records the last consumer of each realization independently. When a region
@@ -467,8 +756,8 @@ the copy path. Caller inputs and initializers retain their original owners.
   A lane borrows the session exclusively and retains the Device stream across
   runs on the same thread. Retained lanes reclaim exact-size eager port
   allocations after the last consumer or readback and recheck dynamic scratch
-  requests on every call. Host-only plans never open a stream. Scoped input
-  loans still require synchronous Host access throughout the plan.
+  requests on every call. Host-only plans never open a stream. Temporary Host
+  arenas still require a fully synchronous plan without Device calls.
 - Retained lanes automatically reuse fixed bindings when one eligible
   certified eager batch already contains all Device work. This doesn't
   lengthen the eager submission or allocate a second set of ports.
@@ -478,8 +767,17 @@ the copy path. Caller inputs and initializers retain their original owners.
   independent Host work. Later replays can overlap that work again.
   Other plans keep liveness-scheduled eager dispatch. A one-shot session run
   doesn't retain these bindings. Use `disable_fixed_sequences` on a lane to
-  force ordinary eager dispatch. An externally bound run also ends automatic
-  reuse on that lane, rather than rebuilding fixed storage between bound runs.
+  force ordinary eager dispatch. Switching between ordinary and bound Host
+  ports preserves the fixed Device sequence. Only private Device addresses
+  enter its capture. A fixed append owns separate Device ports and ends
+  automatic reuse on that lane.
+  The `built_in_cuda_batches_only_liveness_safe_device_sequences` fixture
+  checks default recording and replay on real CUDA, and verifies that a plan
+  split into multiple Device batches stays eager.
+  `built_in_cuda_verify_retirement_keeps_primary_replaying` checks that
+  sibling lanes record independently on the same mixed program. Retiring
+  and dropping the verify lane leaves the primary replaying, and outputs
+  already returned to the caller remain valid.
 - `enable_fixed_sequence_reuse` cancels a pending default recording and
   keeps fixed eager execution, including eligible cuts that cross an earlier
   eager release. It does not retire already captured graphs.
@@ -531,9 +829,40 @@ the copy path. Caller inputs and initializers retain their original owners.
   rather than appearing as free copies or one-element estimates.
   The existing model assumes no link cost for same-device and unified-host
   paths; a measured bandwidth without measured latency is only a lower bound.
-- Each child executor owns its kernel cache, workspace sizing, initializer
-  materialization, and memory accounting. One EP does not size or free another
-  EP's storage.
+- Each Native region sizes workspace from its own kernel metadata.
+  Regions running serially on the identical provider instance can share
+  scratch when the funding scope matches and the provider declares
+  synchronous Host completion. Each
+  lifetime uses the largest minimum, preference and alignment in that lane.
+  Separate provider instances retain separate lanes even on one device.
+  The execution scope returns the whole lane on success, error or unwind,
+  including its pressure registration. Captures, pins and private arenas
+  cannot borrow a shared lane.
+
+Direct workspace preparation accepts partial metadata. All plans reject
+duplicate names and competing Host and external owners before reserving
+workspace. Shape checks on the supplied tensors take precedence.
+
+Call `prepare_with_device_bindings` with a complete routed invocation before
+running it. Preparation validates the feeds and bound ports, reserves known
+workspace and leaves outputs untouched. The report sums the capacity bounds
+of independently funded lanes. A later preparation after pressure must
+readmit physical allocations even if kernel metadata still matches.
+Each context refills its peak table on preparation. It stages only changed
+metadata and publishes those changes after all owners admit their peaks.
+
+For a static region with no child graphs, preparation and execution share
+the same workspace metadata. Binding a dense output with exactly its declared
+type and shape leaves the metadata unchanged. Prefix views, physical strides
+and unresolved output extents remain part of the cache key. A deferred site
+still needs its live inputs. Estimates involving symbolic bounds or child
+graphs cannot replace exact execution queries.
+
+A session call reports Device scratch as deferred. Preparing on a retained
+execution lane can open its stream and check the scratch-free declaration
+of each compiled call without uploading tensors or launching kernels.
+Dynamic requests stay deferred. Dispatch checks the actual stream again.
+Even a complete report grants no permission to record or replay a graph.
 
 `InferenceSession::heterogeneous_placement_report()` exposes assigned node
 counts by EP and planned cross-provider transfer counts. Session warmup,

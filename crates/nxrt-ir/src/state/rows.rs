@@ -15,6 +15,11 @@ impl<'a> KvRowInputs<'a> {
     }
 }
 
+enum History {
+    Native(ValueId),
+    Tensors([String; 2]),
+}
+
 struct Reader {
     query: String,
     mask: Option<String>,
@@ -34,7 +39,7 @@ pub struct KvQueryRow<'a> {
 pub struct KvRowRegion {
     plan: KvPlan,
     nodes: Vec<NodeId>,
-    past: [String; 2],
+    past: History,
     step: [String; 2],
     queries: Vec<Reader>,
     query_inputs: usize,
@@ -43,29 +48,19 @@ pub struct KvRowRegion {
 }
 
 impl KvRowRegion {
-    /// Probe a standard graph with caller-declared feedback, or an explicit
-    /// graph with its own declarations. A valid but unsupported region returns
-    /// None before any storage is accessed. Invalid explicit graphs are errors.
-    pub fn probe(g: &Graph, feedback: Option<KvFeedback>) -> Result<Option<Self>, String> {
-        let plan = if g.opset_import(DOMAIN).is_some() {
-            if feedback.is_some() {
-                return Err(error(
-                    "explicit KV graph already declares its history, omit feedback",
-                ));
-            }
-            inspect_kv(g)?
-        } else {
-            let Some(plan) = feedback.and_then(|f| recognize_kv(g, &[f])) else {
-                return Ok(None);
-            };
-            plan
-        };
-        Ok(Self::closed(g, plan))
+    /// Probe an external tensor graph with an explicit caller binding.
+    pub fn probe(g: &Graph, feedback: KvFeedback) -> Option<Self> {
+        Self::closed(g, recognize_kv(g, &[feedback])?)
+    }
+
+    /// Validate graph-level state before offering the original region to an EP.
+    pub fn native(g: &Graph, input: NativeKvInput) -> Result<Option<Self>, String> {
+        Ok(Self::closed(g, inspect_kv(g, &[input])?))
     }
 
     fn closed(g: &Graph, plan: KvPlan) -> Option<Self> {
         let [
-            KvOp::Import { pair, .. },
+            KvOp::Import { state: source, .. },
             KvOp::Update {
                 write: KvWrite::Append,
                 past,
@@ -77,12 +72,18 @@ impl KvRowRegion {
         else {
             return None;
         };
-        if pair != past
-            || past[0] == past[1]
-            || reads.is_empty()
+        if source != past {
+            return None;
+        }
+        let source = plan.source(*past);
+        let past = source.ports();
+        let successor = plan.source(*next);
+        let exports = successor.ports();
+        if reads.is_empty()
             || !g.initializers().is_empty()
-            || g.outputs().len() != reads.len() + 2
-            || &g.outputs()[reads.len()..] != next
+            || !g.sparse_initializers().is_empty()
+            || g.outputs().len() != reads.len() + exports.len()
+            || !g.outputs().ends_with(exports)
         {
             return None;
         }
@@ -91,6 +92,9 @@ impl KvRowRegion {
         // geometry at bind time. Decline already incompatible static geometry.
         let mut widths = [None, None];
         for &input in g.inputs() {
+            if matches!(source,KvSource::Native(id) if input == id) {
+                continue;
+            }
             let dims = g.value(input).tensor_shape()?;
             if dims.len() != 4
                 || dims[0].as_static().is_some_and(|n| n != 1)
@@ -105,7 +109,7 @@ impl KvRowRegion {
             }
             // Queries and keys share a contraction width. The value lane
             // determines each context row independently.
-            let lane = usize::from(input == past[1] || input == step[1]);
+            let lane = usize::from(past.get(1) == Some(&input) || input == step[1]);
             if let Some(d) = dims[3].as_static()
                 && *widths[lane].get_or_insert(d) != d
             {
@@ -149,15 +153,13 @@ impl KvRowRegion {
             });
         }
         // No other computation, captures, extra inputs or observable results.
-        let append_nodes = if g.opset_import(DOMAIN).is_some() {
-            3
-        } else if g.value(next[0]).producer() == g.value(next[1]).producer() {
-            0
-        } else {
-            2
+        let append_nodes = match successor {
+            KvSource::Native(_) => 1,
+            KvSource::Tensors([k, v]) if g.value(k).producer() == g.value(v).producer() => 0,
+            KvSource::Tensors(_) => 2,
         };
         if g.num_nodes() != append_nodes + reads.len()
-            || g.inputs().len() != 4 + query_ports.len() + mask_ports.len()
+            || g.inputs().len() != past.len() + 2 + query_ports.len() + mask_ports.len()
         {
             return None;
         }
@@ -170,7 +172,10 @@ impl KvRowRegion {
         {
             return None;
         }
-        let past = [name(past[0])?, name(past[1])?];
+        let past = match source {
+            KvSource::Tensors([k, v]) => History::Tensors([name(k)?, name(v)?]),
+            KvSource::Native(id) => History::Native(id),
+        };
         let step = [name(step[0])?, name(step[1])?];
         Some(Self {
             nodes: g.topological_order().ok()?,
@@ -251,33 +256,47 @@ impl KvRowRegion {
                 .iter()
                 .find_map(|&(n, data)| (n == name).then_some(data))
         };
-        self.plan.bind(|name| {
-            if let Some(mask) = visibility(name) {
-                return Some(Binding {
-                    dtype: DataType::Bool,
-                    shape: &mask_shape,
-                    data: Some(mask),
-                });
-            }
-            let shape = if let Some(i) = self.past.iter().position(|n| n == name) {
-                &past[i]
-            } else {
-                let shape = if let Some(i) = self.step.iter().position(|n| n == name) {
-                    &step[i]
-                } else {
-                    &query
-                };
-                if get(name)?.len() != shape[1].checked_mul(shape[3])? {
-                    return None;
+        self.plan.bind_with_states(
+            |name| {
+                if let Some(mask) = visibility(name) {
+                    return Some(Binding {
+                        dtype: DataType::Bool,
+                        shape: &mask_shape,
+                        data: Some(mask),
+                    });
                 }
-                shape
-            };
-            Some(Binding {
-                dtype: DataType::Float32,
-                shape,
-                data: None,
-            })
-        })?;
+                let shape = if let Some(i) = match &self.past {
+                    History::Tensors(names) => names.iter().position(|n| n == name),
+                    History::Native(_) => None,
+                } {
+                    &past[i]
+                } else {
+                    let shape = if let Some(i) = self.step.iter().position(|n| n == name) {
+                        &step[i]
+                    } else {
+                        &query
+                    };
+                    if get(name)?.len() != shape[1].checked_mul(shape[3])? {
+                        return None;
+                    }
+                    shape
+                };
+                Some(Binding {
+                    dtype: DataType::Float32,
+                    shape,
+                    data: None,
+                })
+            },
+            |id| {
+                matches!(self.past,History::Native(port) if port==id).then_some(KvHistory {
+                    batch: 1,
+                    heads: kv_heads,
+                    length: prefix,
+                    key_width,
+                    value_width,
+                })
+            },
+        )?;
         let row =
             |name: &String| get(name).ok_or_else(|| error(format!("missing FP32 row {name:?}")));
         Ok(BoundKvRows {

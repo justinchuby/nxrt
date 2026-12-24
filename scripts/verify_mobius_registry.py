@@ -27,7 +27,7 @@ from verify_llguidance_registry import QuietHandler, digest, registry_dependenci
 SUITES = {
     "author": ("public", {
         "custom_module_and_host_factory_write_portable_onnx",
-        "kv_component_emits_portable_and_explicit_variants",
+        "kv_component_emits_portable_feedback",
         "custom_pt2_lowering_writes_standard_onnx",
         "registration_and_admission_reject_invalid_contracts",
         "rejected_assemblies_release_provisional_owners",

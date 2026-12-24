@@ -253,7 +253,7 @@ fn io() -> DecoderAbi {
             layout: "explicit_state_geometry".into(),
             aliasing: StateAliasing::Forbidden,
             reuse: Default::default(),
-            capabilities: Default::default(),
+            recovery: Default::default(),
             quantization: None,
             ports: vec![port],
         },

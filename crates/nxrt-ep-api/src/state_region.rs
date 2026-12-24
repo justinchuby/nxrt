@@ -93,7 +93,7 @@ impl<'a> KvRowDispatch<'a> {
 impl StateRegion for KvRowRegion {
     type Invocation<'a> = KvRowDispatch<'a>;
     type Completion = Vec<Vec<f32>>;
-    const PROFILE: &'static str = "pkg.nxrt.state/v1/kv-row-f32-sync";
+    const PROFILE: &'static str = "kv-row-f32-sync";
     fn nodes(&self) -> &[NodeId] {
         self.nodes()
     }

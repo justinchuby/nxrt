@@ -441,6 +441,13 @@ bindings through a prepared resident invocation. A lane can reuse its stream
 and exact-size loans across calls of different lengths. Ordered static capture
 remains unavailable for symbolic calls. A certified fixed append writer uses
 its own capacity and publishes the new prefix after all outputs succeed.
+Two such writers can share a sealed position input through
+`SharedReplayPositions`. The ABI adapter checks both certified port indices
+and the exact runtime before allocating the reader. The original uploader's
+successful turn must remain borrowed through the reader's submission.
+Its latest fenced position span and allocation must match the prepared
+binding. The reader supplies no Host override and receives no write loan.
+A failed fence quarantines the runtime and retains the shared backing.
 
 Only a typed coverage miss permits split discovery. A malformed claim or
 failed capability or Compile callback ends construction. A split requires

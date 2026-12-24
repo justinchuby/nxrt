@@ -468,8 +468,7 @@ fn workflow_fork_participants(
             "runtime",
         ),
     ];
-    let mut validated_services = BTreeSet::new();
-    let mut cascade_edges = BTreeSet::new();
+    let mut roots = BTreeSet::new();
     for (_, cell) in state_plan
         .session_cells()
         .filter(|(_, cell)| cell.transaction.required)
@@ -485,13 +484,7 @@ fn workflow_fork_participants(
             });
         }
         if let Some(service) = &cell.service {
-            validate_workflow_service(
-                state_plan,
-                &service.group,
-                &mut validated_services,
-                &mut cascade_edges,
-                backend,
-            )?;
+            roots.insert(service.group.as_str());
         }
         let kind = match cell.semantic_role {
             StateSemanticRole::AttentionKv => SessionForkParticipantKind::Kv,
@@ -512,13 +505,34 @@ fn workflow_fork_participants(
             backend,
         ));
     }
-    for (from, to) in cascade_edges {
-        participants.push(SessionForkParticipant::new(
-            SessionForkParticipantKind::SpeculativeCascade,
-            format!("{from}->{to}"),
-            "transitive state-service fork cascade",
-            backend,
-        ));
+    let groups = state_plan.recovery_groups(roots).map_err(|name| {
+        SessionForkError::UnsupportedParticipant {
+            participant: "workflow.state_service".to_string(),
+            state: name.to_string(),
+            state_type: "unresolved state-service group".to_string(),
+            backend: backend.to_string(),
+            reason: "declare every recovery dependency before preparing a session fork".to_string(),
+        }
+    })?;
+    for name in groups {
+        let service = state_plan
+            .tensor_group(name)
+            .ok_or_else(|| SessionForkError::UnsupportedParticipant {
+                participant: "workflow.state_service".to_owned(),
+                state: name.to_owned(),
+                state_type: "opaque group".to_owned(),
+                backend: backend.to_owned(),
+                reason: "tensor workflow forks cannot retain an opaque dependency, use a complete managed snapshot".to_owned(),
+            })?;
+        require_branch_access(name, service.binding.kind, &service.recovery, backend)?;
+        for to in &service.recovery.coordinate_with {
+            participants.push(SessionForkParticipant::new(
+                SessionForkParticipantKind::SpeculativeCascade,
+                format!("{name}->{to}"),
+                "transitive state-service fork cascade",
+                backend,
+            ));
+        }
     }
     for effect in workflow.transaction_effect_domains() {
         participants.push(SessionForkParticipant::new(
@@ -542,44 +556,20 @@ fn workflow_fork_participants(
     Ok(participants)
 }
 
-fn validate_workflow_service(
-    state_plan: &nxrt_metadata::state_plan::ResolvedStatePlan,
-    group: &str,
-    validated: &mut BTreeSet<String>,
-    cascade_edges: &mut BTreeSet<(String, String)>,
+fn require_branch_access(
+    name: &str,
+    kind: nxrt_metadata::StateKind,
+    policy: &nxrt_metadata::StateRecovery,
     backend: &str,
 ) -> Result<(), SessionForkError> {
-    if !validated.insert(group.to_string()) {
+    if policy.branch_access == nxrt_metadata::BranchAccess::Allowed {
         return Ok(());
     }
-    let service =
-        state_plan
-            .service(group)
-            .ok_or_else(|| SessionForkError::UnsupportedParticipant {
-                participant: "workflow.state_service".to_string(),
-                state: group.to_string(),
-                state_type: "unresolved state-service group".to_string(),
-                backend: backend.to_string(),
-                reason: "the canonical ResolvedStatePlan has no participant for this cascade"
-                    .to_string(),
-            })?;
-    if !service.snapshot || !service.fork {
-        return Err(SessionForkError::UnsupportedParticipant {
-            participant: "workflow.state_service".to_string(),
-            state: group.to_string(),
-            state_type: format!(
-                "{:?} state service (snapshot={}, fork={})",
-                service.kind, service.snapshot, service.fork
-            ),
-            backend: backend.to_string(),
-            reason: "declare both capabilities.snapshot and capabilities.fork only when the \
-                     backend can reproduce the complete state independently"
-                .to_string(),
-        });
-    }
-    for cascade in &service.cascade {
-        cascade_edges.insert((group.to_string(), cascade.clone()));
-        validate_workflow_service(state_plan, cascade, validated, cascade_edges, backend)?;
-    }
-    Ok(())
+    Err(SessionForkError::UnsupportedParticipant {
+        participant: "workflow.state_service".to_string(),
+        state: name.to_string(),
+        state_type: format!("{kind:?} state service"),
+        backend: backend.to_string(),
+        reason: "recovery.branch_access denies an independent session. Require explicit authorization before preparing a fork".to_string(),
+    })
 }

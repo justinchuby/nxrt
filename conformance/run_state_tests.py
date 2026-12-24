@@ -18,14 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 CASES = {
     "kv_portable": 5,
     "kv_direct": 5,
-    "kv_expanded": 5,
-    "kv_explicit": 5,
     "kv_linear": 5,
     "kv_circular": 5,
-    "kv_linear_explicit": 5,
-    "kv_circular_explicit": 5,
-    "kv_linear_expanded": 5,
-    "kv_circular_expanded": 5,
     "philox_block": 3,
     "philox_tensor": 6,
     "philox_loop": 5,
@@ -128,9 +122,8 @@ def replay(runner: Path, directory: Path, count: int):
     model = onnx.load(path)
     graph = model.graph
     imports = {o.domain: o.version for o in model.opset_import}
-    explicit = "pkg.nxrt.state" in imports
-    assert explicit == directory.name.endswith("_explicit"), (path, imports)
-    for index, dataset in enumerate(datasets(directory, count)):
+    assert imports == {"": 29}, (path, imports)
+    for dataset in datasets(directory, count):
         # Each invocation starts empty so missing outputs cannot pass via stale files.
         with tempfile.TemporaryDirectory() as scratch:
             work = Path(scratch)
@@ -138,18 +131,8 @@ def replay(runner: Path, directory: Path, count: int):
             feeds = dict(zip(names, arrays(dataset, graph.input, "input"), strict=True))
             for i, value in enumerate(feeds.values()):
                 write_tensor(work / f"input_{i}.nxrt", value)
-            if explicit and index == 0:
-                refusal = subprocess.run(
-                    [runner, path, work], check=False, capture_output=True, text=True
-                )
-                assert (
-                    refusal.returncode == 3
-                    and "requires explicit admission" in refusal.stdout
-                ), refusal
-                assert not list(work.glob("output_*.nxrt"))
-            command = [runner, "--state"] if explicit else [runner]
             result = subprocess.run(
-                [*command, path, work], check=False, capture_output=True, text=True
+                [runner, path, work], check=False, capture_output=True, text=True
             )
             if (
                 result.returncode
@@ -187,7 +170,7 @@ def main():
             replay(args.runner.resolve(), vectors / f"test_{name}", count)
         shutil.copytree(root, args.output, dirs_exist_ok=True)
     print(
-        f"Passed {sum(CASES.values())} Native datasets and default-admission negative controls"
+        f"Passed {sum(CASES.values())} Native datasets"
     )
 
 

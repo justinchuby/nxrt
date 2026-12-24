@@ -1,10 +1,11 @@
 use super::*;
 
-/// Validated portable logical operations and their binding requirements.
+/// Validated logical operations and their binding requirements.
 /// IDs refer to this plan's source graph only. It carries no mutable history.
 #[derive(Debug)]
 pub struct KvPlan {
-    pub(super) ops: Vec<KvOp>,
+    effects: KvEffects<KvSource>,
+    pub(super) requirements: Box<[(ValueId, KvRequirements)]>,
     ports: HashMap<ValueId, Port>,
     offsets: HashMap<ValueId, (String, Dim)>,
 }
@@ -37,11 +38,28 @@ pub struct Binding<'a> {
 }
 
 impl KvPlan {
-    pub fn operations(&self) -> &[KvOp] {
-        &self.ops
+    /// Inferred constraints on a native input, independent of placement.
+    pub fn requirements(&self, input: ValueId) -> Option<KvRequirements> {
+        self.requirements
+            .binary_search_by_key(&input.0, |(id, _)| id.0)
+            .ok()
+            .map(|i| self.requirements[i].1)
     }
 
-    pub(super) fn new(g: &Graph, ops: Vec<KvOp>) -> Result<Self, String> {
+    pub fn operations(&self) -> &[KvOp<StateValueId>] {
+        self.effects.operations()
+    }
+
+    /// Original SSA operands in this graph, including exact public successors.
+    pub fn source_operations(&self) -> impl Iterator<Item = KvOp<KvSource>> + '_ {
+        self.effects.source_operations()
+    }
+
+    pub(super) fn source(&self, id: StateValueId) -> KvSource {
+        self.effects.source(id)
+    }
+
+    pub(super) fn new(g: &Graph, ops: Vec<KvOp<KvSource>>) -> Result<Self, String> {
         let mut ports = HashMap::new();
         let mut offsets = HashMap::new();
         let mut names = HashSet::new();
@@ -72,7 +90,7 @@ impl KvPlan {
                 (Role::Input | Role::Row, true) => Source::Feed(v.name.clone().ok_or_else(||error(format!("unnamed operand {id:?}")))?,dtype),
                 (Role::Output,false) => Source::Produced(v.name.clone().filter(|_| v.is_graph_output())),
                 (Role::Row,false) => Source::Projected(projection::prove(g,id,shape).ok_or_else(||error(format!(
-                    "{id:?} needs a graph input or a proven FP32 Gemm projection with head split and transpose"
+                    "{id:?} needs a graph input, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
                 )))?),
                 _ => return Err(error(format!("{id:?} has the wrong graph boundary for its KV role"))),
             };
@@ -81,7 +99,14 @@ impl KvPlan {
         };
         for &op in &ops {
             match op {
-                KvOp::Import { pair, .. } => {
+                KvOp::Import {
+                    state: KvSource::Native(_),
+                    ..
+                } => {}
+                KvOp::Import {
+                    state: KvSource::Tensors(pair),
+                    ..
+                } => {
                     for id in pair {
                         add(id, DataType::Float32, Role::Input)?;
                     }
@@ -119,8 +144,10 @@ impl KvPlan {
                     for id in step {
                         add(id, DataType::Float32, Role::Row)?;
                     }
-                    for id in next {
-                        add(id, DataType::Float32, Role::Output)?;
+                    if let KvSource::Tensors(pair) = next {
+                        for id in pair {
+                            add(id, DataType::Float32, Role::Output)?;
+                        }
                     }
                 }
                 KvOp::Attention {
@@ -138,11 +165,12 @@ impl KvPlan {
             }
         }
         let plan = Self {
-            ops,
+            effects: KvEffects::resolve(ops)?,
+            requirements: Box::default(),
             ports,
             offsets,
         };
-        plan.check(|_| None, false)?;
+        plan.check(|_| None, |_| None, false, |_, _| {})?;
         Ok(plan)
     }
 
@@ -157,8 +185,11 @@ impl KvPlan {
 
     /// Both histories and fixed banks require the full supplied tensor. An unrelated feedback slot may use separate capacity and length.
     pub fn imports_history(&self, input: &str) -> bool {
-        self.ops.iter().any(|op| match op {
-            KvOp::Import { pair, .. } => pair
+        self.source_operations().any(|op| match op {
+            KvOp::Import {
+                state: KvSource::Tensors(pair),
+                ..
+            } => pair
                 .iter()
                 .any(|id| matches!(&self.ports[id].source, Source::Feed(name, _) if name == input)),
             _ => false,
@@ -179,22 +210,28 @@ impl KvPlan {
                 )));
             }
         }
+        let pair = |id| match self.source(id) {
+            KvSource::Tensors(ids) => Ok(ids),
+            KvSource::Native(port) => Err(error(format!(
+                "state {port:?} requires a native value binding instead of tensor feedback"
+            ))),
+        };
         let mut roots = HashMap::new();
         let mut pending = HashSet::new();
-        for &op in &self.ops {
+        for &op in self.operations() {
             match op {
-                KvOp::Import { pair, .. } => {
-                    let names = pair.map(|id| match &self.ports[&id].source {
+                KvOp::Import { state, .. } => {
+                    let names = pair(state)?.map(|id| match &self.ports[&id].source {
                         Source::Feed(name, _) => name.as_str(),
                         _ => unreachable!("validated import is a graph input"),
                     });
-                    roots.insert(pair, names);
+                    roots.insert(state, names);
                     pending.extend(names.into_iter().filter(|name| inputs.contains(name)));
                 }
                 KvOp::Update { past, next, .. } => {
                     let names = roots[&past];
                     roots.insert(next, names);
-                    let sources = next.map(|id| match &self.ports[&id].source {
+                    let sources = pair(next)?.map(|id| match &self.ports[&id].source {
                         Source::Produced(Some(name)) => outputs.get(name.as_str()).copied(),
                         _ => None,
                     });
@@ -223,13 +260,39 @@ impl KvPlan {
     /// Resolve dynamic lengths, GQA geometry and mask visibility before a
     /// provider sees any inputs. Never infer a request identity from its shape.
     pub fn bind<'a>(&self, inputs: impl Fn(&str) -> Option<Binding<'a>>) -> Result<(), String> {
-        self.check(inputs, true)
+        self.check(inputs, |_| None, true, |_, _| {})
+    }
+
+    /// Validate the concrete logical history of each native input. No tensor
+    /// projection or materialization is needed to check native state.
+    pub fn bind_with_states<'a>(
+        &self,
+        inputs: impl Fn(&str) -> Option<Binding<'a>>,
+        histories: impl Fn(ValueId) -> Option<KvHistory>,
+    ) -> Result<(), String> {
+        self.check(inputs, histories, true, |_, _| {})
+    }
+
+    /// Check concrete operands and return the expected geometry of each
+    /// native successor, including intermediate and sibling writes.
+    pub fn bind_successors<'a>(
+        &self,
+        inputs: impl Fn(&str) -> Option<Binding<'a>>,
+        histories: impl Fn(ValueId) -> Option<KvHistory>,
+    ) -> Result<HashMap<ValueId, KvHistory>, String> {
+        let mut outputs = HashMap::new();
+        self.check(inputs, histories, true, |id, history| {
+            outputs.insert(id, history);
+        })?;
+        Ok(outputs)
     }
 
     fn check<'a>(
         &self,
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
+        histories: impl Fn(ValueId) -> Option<KvHistory>,
         bound: bool,
+        mut successor: impl FnMut(ValueId, KvHistory),
     ) -> Result<(), String> {
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
@@ -240,8 +303,11 @@ impl KvPlan {
             if bound {
                 let (name, dtype, declared) = match &p.source {
                     Source::Feed(name, dtype) => (name, *dtype, p.shape.as_slice()),
-                    Source::Projected(proj) => {
-                        (&proj.input, DataType::Float32, proj.shape.as_slice())
+                    Source::Projected(projection::Projection::RowBias(name)) => {
+                        (name, DataType::Float32, p.shape.as_slice())
+                    }
+                    Source::Projected(projection::Projection::Linear { input, shape }) => {
+                        (input, DataType::Float32, shape.as_slice())
                     }
                     Source::Produced(_) => {
                         facts.insert(id, shape);
@@ -269,8 +335,7 @@ impl KvPlan {
                         )));
                     }
                 }
-                // A projection must have exactly the source B and T
-                // symbols and static H and D. Resolve only proven axes.
+                // Resolve only axes proven from the projection source or static geometry.
                 shape = p.shape.map(|dim| match dim {
                     Dim::Static(n) => Some(n),
                     Dim::Symbolic(s) => symbols.get(&s).copied(),
@@ -302,22 +367,41 @@ impl KvPlan {
             }
             Ok((k, v))
         };
-        let mut caps = HashMap::new();
-        for &op in &self.ops {
+        let mut versions = Vec::new();
+        for &op in self.operations() {
             match op {
-                KvOp::Import {
-                    pair: ids,
-                    capacity,
-                } => {
-                    let (k, _) = pair(ids, &facts)?;
-                    if ids[0] == ids[1]
-                        || k[2].is_some_and(|len| len > capacity)
-                        || caps.insert(ids, capacity).is_some()
-                    {
+                KvOp::Import { state, capacity } => {
+                    let (k, v) = match self.source(state) {
+                        KvSource::Tensors(ids) => {
+                            if ids[0] == ids[1] {
+                                return Err(error(format!(
+                                    "KV inputs {ids:?} require distinct K and V ports"
+                                )));
+                            }
+                            pair(ids, &facts)?
+                        }
+                        KvSource::Native(_) if !bound => ([None; 4], [None; 4]),
+                        KvSource::Native(id) => {
+                            let KvHistory {batch, heads, length, key_width, value_width} = histories(id)
+                                .ok_or_else(||error(format!("missing KVCache input {id:?}, supply the retained state or an explicit initial value")))?;
+                            if [batch, heads, key_width, value_width].contains(&0) {
+                                return Err(error(format!(
+                                    "KVCache input {id:?} requires positive batch, heads and component widths"
+                                )));
+                            }
+                            (
+                                [batch, heads, length, key_width].map(Some),
+                                [batch, heads, length, value_width].map(Some),
+                            )
+                        }
+                    };
+                    if k[2].is_some_and(|len| len > capacity) {
                         return Err(error(format!(
-                            "KVImport {ids:?} needs distinct ports, a unique version and length <= capacity {capacity}"
+                            "KV input {:?} length exceeds capacity {capacity}",
+                            self.source(state)
                         )));
                     }
+                    versions.push((capacity, k, v));
                 }
                 KvOp::Update {
                     past,
@@ -325,8 +409,7 @@ impl KvPlan {
                     next,
                     write,
                 } => {
-                    let capacity = caps[&past];
-                    let (k, v) = pair(past, &facts)?;
+                    let (capacity, mut k, mut v) = versions[past.index()];
                     let (nk, nv) = pair(step, &facts)?;
                     if nk[2] == Some(0)
                         || nk[2].is_some_and(|t| t > capacity)
@@ -377,12 +460,40 @@ impl KvPlan {
                             _ => None,
                         },
                     };
-                    for (id, mut expected) in [(next[0], k), (next[1], v)] {
-                        expected[2] = length;
-                        verify(id, &self.ports[&id], expected, &mut symbols)?;
-                        facts.insert(id, expected);
+                    k[2] = length;
+                    v[2] = length;
+                    for axis in [0, 1, 3] {
+                        k[axis] = k[axis].or(nk[axis]);
+                        v[axis] = v[axis].or(nv[axis]);
                     }
-                    caps.insert(next, capacity);
+                    if bound && let KvSource::Native(id) = self.source(next) {
+                        let (
+                            [Some(batch), Some(heads), Some(length), Some(key_width)],
+                            Some(value_width),
+                        ) = (k, v[3])
+                        else {
+                            return Err(error(format!(
+                                "unresolved shape for KVAppend successor {id:?}"
+                            )));
+                        };
+                        successor(
+                            id,
+                            KvHistory {
+                                batch,
+                                heads,
+                                length,
+                                key_width,
+                                value_width,
+                            },
+                        );
+                    }
+                    if let KvSource::Tensors([key, value]) = self.source(next) {
+                        for (id, expected) in [(key, k), (value, v)] {
+                            verify(id, &self.ports[&id], expected, &mut symbols)?;
+                            facts.insert(id, expected);
+                        }
+                    }
+                    versions.push((capacity, k, v));
                 }
                 KvOp::Attention {
                     state,
@@ -390,7 +501,7 @@ impl KvPlan {
                     mask,
                     output,
                 } => {
-                    let (k, v) = pair(state, &facts)?;
+                    let (_, k, v) = versions[state.index()];
                     let q = facts[&query];
                     if q.contains(&Some(0))
                         || k[2] == Some(0)

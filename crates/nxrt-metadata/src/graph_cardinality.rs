@@ -275,6 +275,10 @@ pub fn classify_workflow(workflow: &WorkflowSpec) -> WorkflowClassification<'_> 
 /// consumes a sequence and does neither (a text encoder, a CTC head) is not
 /// decoding it.
 fn is_decoder_by_roles(workflow: &WorkflowSpec, name: &str, component: &WorkflowComponent) -> bool {
+    if workflow.uses_slots(name) {
+        // Bare tensor execution would omit the managed inputs.
+        return false;
+    }
     let roles = &component.ports.roles;
     let consumes_sequence = roles
         .values()
@@ -286,7 +290,7 @@ fn is_decoder_by_roles(workflow: &WorkflowSpec, name: &str, component: &Workflow
     produces_logits
         || crate::decoder_abi::groups_for(workflow, name)
             .iter()
-            .any(|(_, group)| crate::decoder_abi::is_self_attention(group.kind))
+            .any(|(_, group)| crate::decoder_abi::is_self_attention(group.binding.kind))
 }
 
 /// The component a bare decoder package executes, if the workflow has exactly one.

@@ -2545,9 +2545,9 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .groups
         .get("model_state")
         .expect("default model_state group must exist");
-    assert_eq!(group.kind, StateKind::Recurrent);
-    assert_eq!(group.aliasing, StateAliasing::Forbidden);
-    let alias = &group.ports["model"]["state_acc"];
+    assert_eq!(group.binding.kind, StateKind::Recurrent);
+    assert_eq!(group.binding.aliasing, StateAliasing::Forbidden);
+    let alias = &group.binding.ports["model"]["state_acc"];
     assert_eq!(alias.input, "state_in_acc");
     assert_eq!(alias.output.as_deref(), Some("state_out_acc"));
     // Caller tensors share the serving state's request row axis.
@@ -2633,7 +2633,7 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         .unwrap()
         .state_service
         .groups["recurrent_carry"];
-    assert_eq!(h_group.aliasing, StateAliasing::Permitted);
+    assert_eq!(h_group.binding.aliasing, StateAliasing::Permitted);
 
     let disabled = import_pt2_bytes(
         &bytes,

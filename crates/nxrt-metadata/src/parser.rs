@@ -155,19 +155,78 @@ fn gate_document(document: &serde_yaml::Value) -> Result<(), crate::MetadataErro
     reject_retired_streaming_emit(document)?;
     reject_flat_token_packed(document, String::new())
         .and_then(|_| reject_retired_batching_hints(document))
-        .and_then(|_| reject_retired_capability_declarations(document))
+        .and_then(|_| reject_retired_declarations(document))
 }
 
-/// Refuse the retired capability lists with their true migration path.
+/// Point retired flat state fields and capability lists at their owning contracts.
 ///
 /// Core schema conformance is selected by `schema_version`, and optional
 /// semantic modules already name their exact identity/version at the typed
 /// declaration that owns them. Keeping a second list would allow those two
 /// answers to disagree and would incorrectly make runtime optimizations look
 /// package-required.
-fn reject_retired_capability_declarations(
-    document: &serde_yaml::Value,
-) -> Result<(), crate::MetadataError> {
+fn reject_retired_declarations(document: &serde_yaml::Value) -> Result<(), crate::MetadataError> {
+    if let Some(pipeline) = document.get("pipeline") {
+        let main = pipeline
+            .get("workflow")
+            .map(|w| ("workflow".to_string(), w));
+        let additional = pipeline
+            .get("additional_workflows")
+            .and_then(serde_yaml::Value::as_mapping)
+            .into_iter()
+            .flatten()
+            .map(|(key, w)| {
+                (
+                    format!("additional_workflows.{}", key.as_str().unwrap_or("?")),
+                    w,
+                )
+            });
+        for (path, workflow) in main.into_iter().chain(additional) {
+            let Some(groups) = workflow
+                .get("serving")
+                .and_then(|s| s.get("state_service"))
+                .and_then(|s| s.get("groups"))
+                .and_then(serde_yaml::Value::as_mapping)
+            else {
+                continue;
+            };
+            for (name, group) in groups {
+                if group.get("capabilities").is_some() {
+                    return Err(crate::MetadataError::Parse(format!(
+                        "pipeline.{path}.serving.state_service.groups.{}.capabilities is retired. Rebuild with recovery.branch_access and recovery.coordinate_with. The runtime determines feasible cuts.",
+                        name.as_str().unwrap_or("?")
+                    )));
+                }
+                if let Some(field) = group
+                    .as_mapping()
+                    .into_iter()
+                    .flat_map(|map| map.keys())
+                    .filter_map(serde_yaml::Value::as_str)
+                    .find(|key| {
+                        matches!(
+                            *key,
+                            "kind"
+                                | "compression"
+                                | "sequence_axis"
+                                | "layout"
+                                | "logical_lengths"
+                                | "aliasing"
+                                | "update"
+                                | "total_length"
+                                | "quantization"
+                                | "ports"
+                                | "port_templates"
+                        )
+                    })
+                {
+                    return Err(crate::MetadataError::Parse(format!(
+                        "pipeline.{path}.serving.state_service.groups.{}.{field} is a retired flat tensor field. Rebuild the package with binding.{field} on the tensor interface. Keep retention, reuse and recovery on the group.",
+                        name.as_str().unwrap_or("?")
+                    )));
+                }
+            }
+        }
+    }
     if document.get("required_capabilities").is_some() {
         return Err(crate::MetadataError::Parse(
             "`required_capabilities` is retired. Core SSA, shape, state, output, and validation \
@@ -913,26 +972,27 @@ pipeline:
       state_service:
         groups:
           full_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              decoder:
-                - input: "past_key_values.{layer}.key"
-                  output: "present.{layer}.key"
-                  role: key
-                  contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
-                  initializer: package.state_seed
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [4, 9, 14] }
-                - input: "past_key_values.{layer}.value"
-                  output: "present.{layer}.value"
-                  role: value
-                  contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
-                  initializer: package.state_seed
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [4, 9, 14] }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                decoder:
+                  - input: "past_key_values.{layer}.key"
+                    output: "present.{layer}.key"
+                    role: key
+                    contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
+                    initializer: package.state_seed
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [4, 9, 14] }
+                  - input: "past_key_values.{layer}.value"
+                    output: "present.{layer}.value"
+                    role: value
+                    contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
+                    initializer: package.state_seed
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [4, 9, 14] }
     steps:
       - kind: loop
         continue_when: active
@@ -1010,17 +1070,18 @@ pipeline:
       state_service:
         groups:
           kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            port_templates:
-              decoder:
-                - input: "past_key"
-                  output: "present_key"
-                  contract: { dtype: float16, shape: [1, 1, 1, 4] }
-                  initializer: package.seed
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 0, count: 2 }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              port_templates:
+                decoder:
+                  - input: "past_key"
+                    output: "present_key"
+                    contract: { dtype: float16, shape: [1, 1, 1, 4] }
+                    initializer: package.seed
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 0, count: 2 }
     steps: []
 "#;
         let error = parse_metadata(yaml, Some("yaml"))
@@ -1057,25 +1118,26 @@ pipeline:
       state_service:
         groups:
           kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            port_templates:
-              decoder:
-                - input: "shared_port_{layer}"
-                  output: "out_key_{layer}"
-                  role: key
-                  contract: { dtype: float16, shape: [1, 1, 1, 4] }
-                  initializer: package.seed
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 0, count: 2 }
-                - input: "shared_port_{layer}"
-                  output: "out_val_{layer}"
-                  role: value
-                  contract: { dtype: float16, shape: [1, 1, 1, 4] }
-                  initializer: package.seed
-                  recurrence: { kind: invariant }
-                  layers: { kind: range, start: 0, count: 2 }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              port_templates:
+                decoder:
+                  - input: "shared_port_{layer}"
+                    output: "out_key_{layer}"
+                    role: key
+                    contract: { dtype: float16, shape: [1, 1, 1, 4] }
+                    initializer: package.seed
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 0, count: 2 }
+                  - input: "shared_port_{layer}"
+                    output: "out_val_{layer}"
+                    role: value
+                    contract: { dtype: float16, shape: [1, 1, 1, 4] }
+                    initializer: package.seed
+                    recurrence: { kind: invariant }
+                    layers: { kind: range, start: 0, count: 2 }
     steps: []
 "#;
         let error = parse_metadata(yaml, Some("yaml"))
@@ -1184,19 +1246,20 @@ pipeline:
         state_service:
           groups:
             kv:
-              kind: full_attention
-              sequence_axis: 2
-              layout: bnsh
-              aliasing: permitted
-              port_templates:
-                decoder:
-                  - input: "past_key_{layer}"
-                    output: "present_key_{layer}"
-                    role: key
-                    contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
-                    initializer: package.seed
-                    recurrence: { kind: invariant }
-                    layers: { kind: range, start: 0, count: 2 }
+              binding:
+                kind: full_attention
+                sequence_axis: 2
+                layout: bnsh
+                aliasing: permitted
+                port_templates:
+                  decoder:
+                    - input: "past_key_{layer}"
+                      output: "present_key_{layer}"
+                      role: key
+                      contract: { dtype: float16, shape: [batch, heads, sequence, head_dim], batch_layout: { kind: request_aligned, axis: 0 } }
+                      initializer: package.seed
+                      recurrence: { kind: invariant }
+                      layers: { kind: range, start: 0, count: 2 }
       steps:
         - kind: invoke
           component: decoder

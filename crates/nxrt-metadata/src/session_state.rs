@@ -93,7 +93,10 @@ impl SessionStateFacts {
 /// runtime actually uses, in the order a pass reaches them: the request binding
 /// before the pass, the loop carry on entry, the group's alias otherwise.
 pub fn classify_session_state(workflow: &WorkflowSpec) -> SessionStateFacts {
-    let plan = crate::state_plan::resolve_state_plan(workflow);
+    classify_resolved(&crate::state_plan::resolve_state_plan(workflow))
+}
+
+pub(crate) fn classify_resolved(plan: &crate::state_plan::ResolvedStatePlan) -> SessionStateFacts {
     let mut facts = SessionStateFacts::default();
     for (cell, state) in plan.session_cells() {
         let carrier = if matches!(
@@ -179,6 +182,7 @@ pub fn session_group_aliases<'a>(
         .and_then(|serving| serving.state_service.groups.get(group))
         .map(|group| {
             group
+                .binding
                 .ports
                 .iter()
                 .filter_map(|(component, aliases)| {

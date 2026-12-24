@@ -3,6 +3,12 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Import nonempty KV against the intersection of all graph consumers. Return independent Host copies only on explicit export.
+- Support caller-owned private slot frames. Check all graph successors before replacing any slot and leave workflow publication to the caller.
+- Retain exact post-invocation slot bundles on request under one writer. Never infer intermediate recoverability from tensor shape.
+- Intersect shared input constraints and verify owner identity before initialization. Enforce each graph's read preconditions at invocation.
+- Bind explicit slot transitions to source value lineages. Use one existing write ticket for the caller-selected bundle, and retain read-only access to pinned versions without advancing the epoch.
+- Bind named tensor and opaque inputs to a validated graph without a workflow. Return immutable values scoped to explicit owners. Keep source guards on tensor projections, select compatible row programs before lowering, and leave page allocation with the store.
 - Keep fenced resident outputs private until publication. Offer optional bounded Host inspection inside the decision and recheck the ticket and destination before handing out Device handles.
 - Expose passive in-process write receipts without retaining model state or granting cancellation. Keep operation IDs, request digests and response storage outside the coordinator.
 - Plan growth across static Device profiles under the original write ticket. Bound the explicit Host bridge and new Device inputs, retain destination bindings through completion and publish only the first successful successor.
@@ -13,7 +19,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Select an entire causal convolution chain or its separate stages in provider order, share immutable decoded parameters and stage all chronological feedback at a common caller-selected cut. Leave publication and stream policy to the caller.
 - Select complete typed state regions in provider order. Check invocation provenance and synchronous completion before exposing a candidate.
 - Coordinate opt-in in-process publication of versioned state bundles across executors. Bind explicit tensor feedback to compatible sibling sessions and preserve admission guards. Keep store-specific payloads, device events and application policy with their owners.
-- Admit experimental state through the explicit guarded API. Check concrete bindings before dispatch and offer tensor decomposition to ordinary providers.
+- Check state bindings before dispatch. Keep native state ports out of tensor-only sessions. Select a proven native region before requesting an exact tensor fallback.
 - Enforce caller and export constraints. Run explicit strict conversion and required ingress lowering before placement. Pass the caller’s optimization limit to each private candidate. Never convert on behalf of a provider. Keep basic folding and dead-node cleanup out of shared ingress so every provider sees the same source during placement. Plan heterogeneous placement in source IDs before preparing extracted partitions.
 - Native ONNX session construction, provider ordering, mixed placement/execution, sibling funding, and `EpContext` caching and export. Selected graph building and dispatch live in `nxrt-executor`; tensor and binding ownership lives in `nxrt-tensor`.
 - First-party plugin discovery and explicit provider configuration in `plugin_interop`. Keep provider options out of the shared ABI.

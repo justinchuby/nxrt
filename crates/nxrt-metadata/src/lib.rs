@@ -28,6 +28,8 @@ mod graph_cardinality;
 mod id_inventory;
 pub mod identity;
 pub mod lowering;
+mod opaque_slots;
+pub use opaque_slots::ResolvedOpaqueSlots;
 pub mod parser;
 pub mod realtime;
 pub mod schema;
@@ -41,7 +43,7 @@ pub mod validation;
 pub mod version;
 
 pub use builder::{
-    MetadataBuilder, StateGroupBuilder, WorkflowBuilder, dim_any, dim_fixed, dim_sym,
+    MetadataBuilder, TensorStateGroupBuilder, WorkflowBuilder, dim_any, dim_fixed, dim_sym,
 };
 pub use cache::{CacheDependencies, cache_dependencies};
 pub use decoder_abi::{decoder_abi, named_state_kv_layout};
@@ -64,36 +66,38 @@ pub use schema::{
     AdapterSourceParameterIdentity, AdapterSourceParameterStorage, AdapterTargetBinding,
     AdapterTargetRequest, AdapterWeightArtifact, AdapterWeightFormat,
     AdapterWorkflowSelectionPorts, AttentionConfig, AudioOutputBinding, AudioPreprocessingProgram,
-    AudioTransform, BatchLayout, CandidateTreeTopology, ComponentBatchCapacity, ComponentContract,
-    ComponentImplementation, ComponentPorts, CompressedRecordContract, CompressedRecordFormat,
-    CompressionRatio, CompressionRecurrence, DecisionAttentionDirection, DecisionBooleanCriteria,
-    DecisionBooleanOrder, DecisionChoices, DecisionConfidence, DecisionInputPolicy,
-    DecisionInstructions, DecisionKind, DecisionLegend, DecisionOption, DecisionOrder,
-    DecisionPieceText, DecisionScore, DecisionSetExecution, DecisionSetMediaOrder, DecisionSetSpec,
-    DecisionSpanCodes, DecisionVariants, DecoderAbi, DecoderStateGroup, DecoderStateInitializer,
-    DecoderStateInitializerOrigin, DecoderStatePort, DeviceKind, EffectContract, EffectRetryClass,
-    EncodedMediaKind, EquivalenceClass, ExtensionRequirement, GenerationContract,
-    GenerationDefaults, GenerationOverride, GenerationOverrideConstraint, HardwareRequirements,
-    InferenceMetadata, InfillOrder, KeyedWeightFileSpec, KeyedWeightFormat, KvCacheLayout,
-    KvNamedLayout, KvOwnership, KvStrideDim, LayerIndices, LiteralValue, LoopStatePair,
-    LoraTargetDescriptor, LoraTargetManifest, LoraTargetSlice, MaskedBlockConditioning,
-    MaskedBlockLayout, MaskedBlockOutputProjection, MaskedBlockOutputs,
+    AudioTransform, BatchLayout, BranchAccess, CandidateTreeTopology, ComponentBatchCapacity,
+    ComponentContract, ComponentImplementation, ComponentPorts, CompressedRecordContract,
+    CompressedRecordFormat, CompressionRatio, CompressionRecurrence, DecisionAttentionDirection,
+    DecisionBooleanCriteria, DecisionBooleanOrder, DecisionChoices, DecisionConfidence,
+    DecisionInputPolicy, DecisionInstructions, DecisionKind, DecisionLegend, DecisionOption,
+    DecisionOrder, DecisionPieceText, DecisionScore, DecisionSetExecution, DecisionSetMediaOrder,
+    DecisionSetSpec, DecisionSpanCodes, DecisionVariants, DecoderAbi, DecoderStateGroup,
+    DecoderStateInitializer, DecoderStateInitializerOrigin, DecoderStatePort, DeviceKind,
+    EffectContract, EffectRetryClass, EncodedMediaKind, EquivalenceClass, ExtensionRequirement,
+    GenerationContract, GenerationDefaults, GenerationOverride, GenerationOverrideConstraint,
+    HardwareRequirements, InferenceMetadata, InfillOrder, KeyedWeightFileSpec, KeyedWeightFormat,
+    KvCacheLayout, KvNamedLayout, KvOwnership, KvStrideDim, LayerIndices, LiteralValue,
+    LoopStatePair, LoraTargetDescriptor, LoraTargetManifest, LoraTargetSlice,
+    MaskedBlockConditioning, MaskedBlockLayout, MaskedBlockOutputProjection, MaskedBlockOutputs,
     MaskedBlockProjectionLayout, MaskedBlockSharedWeights, MaskedBlockStateCommit,
     MaskedBlockStructure, MediaContainer, MediaDelivery, MediaEncoding, MediaOutputContract,
-    MetadataExtension, ModelCapabilities, OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT,
-    PACK_OWNER_CONTENT, PackageFacts, PackedSpokenPolicy, PipelineSpec, PixelValueRange,
-    PoolingKind, PortRole, PositionProgram, PreprocessingSpec, ProfileRequirement,
-    ProposalConditioningInitialization, ProposalHiddenLayout, ProposalKernelStateLifetime,
-    ProposalState, QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections,
-    RealtimeSpec, RealtimeTextFraming, RuntimeInputRole, ScalarValue, SemanticInputRole,
-    SequenceInputKind, SequenceLengthScalarBroadcast, ServingServiceContract, SessionContinuation,
-    SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SpeculativeAcceptedPath,
-    SpeculativeContract, SpeculativeProposalExecution, SpeculativeRecurrenceBinding,
-    SpeculativeValueRef, SpeculativeVerification, SpeculativeVocabulary, StateAliasing,
-    StateGroupCapabilities, StateGroupContract, StateGroupExtension, StateKind, StateManagement,
-    StatePortAccess, StatePortAlias, StatePortRole, StatePortTemplate, StateQuantizationContract,
-    StateQuantizationDType, StateReleaseBoundary, StateReuse, StateServiceContract, StateUpdate,
-    StaticCacheIoSpec, TargetVerification, TaskProfile, TensorContract, TensorDimension,
+    MetadataExtension, ModelCapabilities, OpaquePortBinding, OpaqueStateBinding, OpaqueStateSlot,
+    OutputStage, OwnershipLevel, PACK_OFFSETS_CONTENT, PACK_OWNER_CONTENT, PackageFacts,
+    PackedSpokenPolicy, PipelineSpec, PixelValueRange, PoolingKind, PortRole, PositionProgram,
+    PreprocessingSpec, ProfileRequirement, ProposalConditioningInitialization,
+    ProposalHiddenLayout, ProposalKernelStateLifetime, ProposalState, QualifiedOpaqueType,
+    QuantizationIntent, RealtimeInputs, RealtimeMode, RealtimeSelections, RealtimeSpec,
+    RealtimeTextFraming, RuntimeInputRole, ScalarValue, SemanticInputRole, SequenceInputKind,
+    SequenceLengthScalarBroadcast, ServingServiceContract, SessionContinuation,
+    SessionLeaseContract, SessionMutationPolicy, ShapeRecurrence, SlotInitializer,
+    SpeculativeAcceptedPath, SpeculativeContract, SpeculativeProposalExecution,
+    SpeculativeRecurrenceBinding, SpeculativeValueRef, SpeculativeVerification,
+    SpeculativeVocabulary, StateAliasing, StateGroupContract, StateGroupExtension, StateKind,
+    StateManagement, StatePortAccess, StatePortAlias, StatePortRole, StatePortTemplate,
+    StateQuantizationContract, StateQuantizationDType, StateRecovery, StateReleaseBoundary,
+    StateReuse, StateServiceContract, StateUpdate, StaticCacheIoSpec, TargetVerification,
+    TaskProfile, TensorContract, TensorDimension, TensorStateBinding, TensorStateGroup,
     TokenEmbeddingSource, TokenFacts, TokenizerArtifactFormat, TokenizerFacts,
     ToolProtocolDeclaration, VisionOutputBinding, VisionPreprocessingProgram, VisionSizeSpec,
     VisionTransform, WindowRetention, WorkflowBranchOutput, WorkflowCarry, WorkflowComponent,

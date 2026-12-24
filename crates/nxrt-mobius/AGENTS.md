@@ -3,7 +3,8 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Record typed state transitions at construction. Default to standard ONNX 29. Only explicit ExperimentalV1 requests may emit the bounded state profile.
+- Carry explicit recovery dependencies and branch authorization through assembly. Leave snapshot mechanisms and feasible cuts to the runtime.
+- Author functional state transitions with explicit SSA dependencies. Keep ordinary ONNX at opset 29 and native state on typed ports. Leave schema validation and tensor lowering to nxrt-ir.
 - Proposal head graph options and default port names. Signature inspection consumes graph I/O directly. Keep executor state in nxrt-decode.
 - MTP and EAGLE-3 graph recognition, target hidden-output precedence, port binding, cache geometry and model-specific translation into generic speculative contracts. Read typed IR port declarations without constructing a session.
 - Typed ONNX opset-29 model graph construction and source-neutral architecture topology.
@@ -21,4 +22,4 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## KV storage boundary
 
-Emit a single logical Float32 K/V graph for each native decoder topology. Declare key and value roles, shapes, update modes and bounds, including local windows. Keep physical cache choices, scaling and storage casts out of builders. Preserve explicitly authored external ONNX types.
+Use KvState and opaque graph ports for native full-history FP32 append and read. Declare tensor roles and shapes for explicit tensor contracts such as indexed banks. Keep request capacity and publication out of native graph values. Keep physical cache choices, scaling and storage casts out of builders. Preserve explicitly authored external ONNX types.

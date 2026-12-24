@@ -26,7 +26,7 @@ pub enum KeyedWeightFormat {
 
 /// Portable package paths have one spelling: slash-separated relative segments.
 /// Lexical admission is followed by canonical containment checks when loading.
-pub(crate) fn weight_artifact_path(path: &str) -> bool {
+pub fn is_package_artifact_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 4096
         && !path.contains(['\\', ':'])
@@ -42,7 +42,7 @@ pub(crate) fn validate_graph_weights(
 ) {
     for (graph, files) in graphs {
         let field = format!("graph_weights[{graph:?}]");
-        if !weight_artifact_path(graph) {
+        if !is_package_artifact_path(graph) {
             errors.push(format!("{field} must name a package-relative graph artifact with normal slash-separated segments; absolute paths, traversal and control characters are not allowed"));
         }
         if files.is_empty() {
@@ -52,7 +52,7 @@ pub(crate) fn validate_graph_weights(
         }
         let mut destinations = BTreeSet::new();
         for (index, file) in files.iter().enumerate() {
-            if !weight_artifact_path(&file.path) {
+            if !is_package_artifact_path(&file.path) {
                 errors.push(format!("{field}[{index}].path {:?} must name a package-relative weight artifact with normal slash-separated segments", file.path));
             }
             for (source, destination) in &file.renames {
@@ -95,7 +95,7 @@ mod tests {
             "weights/shard-1.safetensors",
             "模型/权重.gguf",
         ] {
-            assert!(weight_artifact_path(path), "{path}");
+            assert!(is_package_artifact_path(path), "{path}");
         }
         for path in [
             "",
@@ -108,7 +108,7 @@ mod tests {
             "a\\b",
             "a\0b",
         ] {
-            assert!(!weight_artifact_path(path), "{path:?}");
+            assert!(!is_package_artifact_path(path), "{path:?}");
         }
     }
     #[test]

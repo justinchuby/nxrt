@@ -240,18 +240,19 @@ pipeline:
       state_service:
         groups:
           streaming_sliding:
-            kind: sliding_attention
-            sequence_axis: 2
-            layout: bnsh
-            update:
-              kind: append
             reuse:
               prefix_reusable: true
               evictable_prefix: true
-            ports:
-              streaming_attention:
-                streaming_cache:
-                  input: past_window
-                  output: present_window
-                  role: combined
-                  layer: 0
+            binding:
+              kind: sliding_attention
+              sequence_axis: 2
+              layout: bnsh
+              update:
+                kind: append
+              ports:
+                streaming_attention:
+                  streaming_cache:
+                    input: past_window
+                    output: present_window
+                    role: combined
+                    layer: 0

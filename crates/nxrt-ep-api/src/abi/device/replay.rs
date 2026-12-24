@@ -234,7 +234,16 @@ pub struct AuthoredRecurrentReplace<'a> {
     pub literal_fp32_seed: Option<f32>,
 }
 
+/// An earlier fixed writer supplies its sealed positions to another writer
+/// in the same runtime. Both input indices refer to compiled port order.
+pub struct SharedReplayPositions<'a> {
+    pub source: &'a PreparedDeviceReplay,
+    pub source_input: usize,
+    pub destination_input: usize,
+}
+
 struct FixedPairLayout {
+    shared_positions: Option<Rc<DeviceBuffer>>,
     pairs: [(usize, usize); 2],
     route: FixedPairRoute,
 }
@@ -356,6 +365,7 @@ impl ReplayLayout {
             return Err(invalid());
         }
         layout.fixed = Some(FixedPairLayout {
+            shared_positions: None,
             pairs: [key, value],
             route,
         });
@@ -432,7 +442,7 @@ impl ReplayLayout {
     ) -> Result<Option<AppendSpan>> {
         if inputs.len() != self.capacity.inputs.len() {
             return Err(kernel_error(format!(
-                "retained plan expects {} Host input slots, got {}; pass None only for carried state",
+                "retained plan expects {} Host input slots, got {}; pass None for carried state or shared positions",
                 self.capacity.inputs.len(),
                 inputs.len()
             )));
@@ -501,6 +511,14 @@ impl ReplayLayout {
                 if next.outputs[output].len <= spec.len {
                     return Err(kernel_error(format!(
                         "retained output {output} must advance carried input {index}; supply logical extents for a growing successor"
+                    )));
+                }
+            } else if self.fixed.as_ref().is_some_and(|fixed| {
+                fixed.shared_positions.is_some() && fixed.route.positions == index
+            }) {
+                if host.is_some() {
+                    return Err(kernel_error(format!(
+                        "shared positions input {index} cannot take a Host override. Supply only the completed source turn"
                     )));
                 }
             } else if host.is_none_or(|bytes| bytes.len() != spec.len) {
@@ -1163,20 +1181,27 @@ pub(crate) fn prepare_replay(
     pairs: &[(usize, usize)],
     mode: ReplayMode,
 ) -> Result<PreparedDeviceReplay> {
-    let ReplayMode::FixedStep(storage) = mode else {
-        replay_template(shared)?;
-        let route = authorize_compact_route(shared, pairs)?;
-        return prepare_authorized(
-            shared,
-            host_slots,
-            maximum_extents,
-            pairs,
-            &route.scratch,
-            &route.indices,
-            mode,
-        );
-    };
+    replay_template(shared)?;
+    let route = authorize_compact_route(shared, pairs)?;
+    prepare_authorized(
+        shared,
+        host_slots,
+        maximum_extents,
+        pairs,
+        &route.scratch,
+        &route.indices,
+        mode,
+    )
+}
 
+pub(in crate::abi) fn prepare_fixed_replay(
+    shared: &Arc<PluginKernelShared>,
+    host_slots: &[usize],
+    maximum_extents: &HashMap<SymbolId, usize>,
+    pairs: &[(usize, usize)],
+    storage: FixedReplayStorage,
+    positions: Option<SharedReplayPositions<'_>>,
+) -> Result<PreparedDeviceReplay> {
     let unsupported = || {
         kernel_error(
             "this compiled Device plan does not authorize fixed-pair replay; select a closed compiled FP16 append and prefix-bounded attention region",
@@ -1235,7 +1260,15 @@ pub(crate) fn prepare_replay(
             return Err(denied());
         }
     }
-    prepare_fixed_authorized(shared, host_slots, maximum_extents, pairs, input, storage)
+    prepare_fixed_authorized(
+        shared,
+        host_slots,
+        maximum_extents,
+        pairs,
+        input,
+        storage,
+        positions,
+    )
 }
 
 struct CompactReplayRoute {
@@ -1394,6 +1427,7 @@ pub(super) fn prepare_fixed_authorized(
     pairs: &[(usize, usize)],
     inputs: FixedPairRoute,
     storage: FixedReplayStorage,
+    positions: Option<SharedReplayPositions<'_>>,
 ) -> Result<PreparedDeviceReplay> {
     let capacity = match shared.resident_geometry()? {
         DeviceGeometry::Static(partition) if maximum_extents.is_empty() => partition.clone(),
@@ -1404,7 +1438,30 @@ pub(super) fn prepare_fixed_authorized(
         }
         DeviceGeometry::Explicit(template) => template.resolve(maximum_extents, true)?,
     };
-    let layout = ReplayLayout::new_fixed(capacity, pairs, host_slots, inputs)?;
+    let mut layout = ReplayLayout::new_fixed(capacity, pairs, host_slots, inputs)?;
+    if let Some(link) = positions {
+        let source = link.source;
+        let slot = link.source_input;
+        if storage != FixedReplayStorage::Append
+            || !Arc::ptr_eq(&source.shared.runtime, &shared.runtime)
+            || link.destination_input != inputs.positions
+            || source.uploaded_position_input() != Some(slot)
+            || source.layout.capacity.inputs[slot].shape
+                != layout.capacity.inputs[inputs.positions].shape
+        {
+            return Err(kernel_error(format!(
+                "cannot share fixed positions from input {slot} to input {}. Use the certified position ports of two append writers with the same runtime and capacity",
+                link.destination_input
+            )));
+        }
+        let owner = source.owner.as_ref().ok_or_else(quarantined_replay)?;
+        layout.fixed.as_mut().expect("fixed pair").shared_positions = Some(
+            owner.inputs[slot]
+                .as_ref()
+                .expect("positions backing")
+                .clone(),
+        );
+    }
     prepare_layout(
         shared,
         host_slots,
@@ -1577,7 +1634,16 @@ fn prepare_layout(
     };
     let inputs = inputs
         .into_iter()
-        .map(|spec| spec.map(&mut allocate).transpose())
+        .enumerate()
+        .map(|(index, spec)| {
+            if let Some(fixed) = &layout.fixed
+                && fixed.route.positions == index
+                && let Some(buffer) = &fixed.shared_positions
+            {
+                return Ok(Some(buffer.clone()));
+            }
+            spec.map(&mut allocate).transpose()
+        })
         .collect::<Result<Vec<_>>>()?;
     let mut bank = |slot| -> Result<ReplayBank> {
         let outputs = outputs
@@ -1685,6 +1751,16 @@ fn bind(
 }
 
 impl PreparedDeviceReplay {
+    /// Compiled position input that this plan can lend after upload.
+    /// An intermediate reader cannot certify that the original uploader
+    /// has not refilled the buffer, so it cannot lend it again.
+    pub fn uploaded_position_input(&self) -> Option<usize> {
+        let fixed = self.layout.fixed.as_ref()?;
+        (matches!(self.mode, ReplayMode::FixedStep(FixedReplayStorage::Append))
+            && fixed.shared_positions.is_none())
+        .then_some(fixed.route.positions)
+    }
+
     /// Discard a suffix after a completed fixed replay. Zero resets the
     /// logical state while retaining all allocations and recorded graphs.
     /// Stale rows cannot become visible again without a successful overwrite.
@@ -1735,8 +1811,13 @@ impl PreparedDeviceReplay {
                 "this retained Device plan requires an explicit turn; begin a turn before running or committing state",
             ));
         }
-        let (outputs, successor) =
-            self.run_forward(inputs, extents, ReplayCursor::Committed, StagedReadback)?;
+        let (outputs, successor) = self.run_forward(
+            inputs,
+            extents,
+            ReplayCursor::Committed,
+            None,
+            StagedReadback,
+        )?;
         self.owner.as_mut().expect("fenced replay owner").last = Some(successor);
         Ok(outputs)
     }
@@ -1791,6 +1872,7 @@ impl PreparedDeviceReplay {
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
         cursor: ReplayCursor<'_>,
+        source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
         target: T,
     ) -> Result<(Vec<Option<T::Output>>, ReplayPosition)> {
         let shared = &self.shared;
@@ -1814,6 +1896,23 @@ impl PreparedDeviceReplay {
             ReplayCursor::Provisional { current, pinned } => (current, pinned),
         };
         let append = self.layout.validate(&partition, last, inputs)?;
+        match (
+            self.layout
+                .fixed
+                .as_ref()
+                .and_then(|f| f.shared_positions.as_ref()),
+            source_turn,
+        ) {
+            (None, None) => {}
+            (Some(buffer), Some(turn)) => {
+                turn.check_positions(buffer, append.expect("fixed span"))?
+            }
+            _ => {
+                return Err(kernel_error(
+                    "fixed replay positions source does not match the prepared route. Pass a completed turn only for a shared input",
+                ));
+            }
+        }
         let positions = self
             .layout
             .fixed
@@ -1855,6 +1954,13 @@ impl PreparedDeviceReplay {
                     ));
                 }
                 (&owner.banks[source].outputs[output], seed)
+            } else if source_turn.is_some() && positions == Some(index) {
+                // Never grant a transfer endpoint or a write loan for a
+                // borrowed input, even during preparation of the upload list.
+                (
+                    owner.inputs[index].as_ref().expect("shared positions"),
+                    false,
+                )
             } else {
                 let upload = &mut owner.uploads[index];
                 if let Some(bytes) = inputs[index].filter(|bytes| !bytes.is_empty()) {
@@ -2089,6 +2195,7 @@ impl TurnProgress {
         plan: &mut PreparedDeviceReplay,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
+        source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
         target: T,
     ) -> Result<Vec<Option<T::Output>>> {
         if self.failed {
@@ -2104,17 +2211,15 @@ impl TurnProgress {
             current: self.current.as_ref(),
             pinned: self.pinned,
         };
-        match plan.run_forward(inputs, extents, cursor, target) {
-            Ok((outputs, successor)) => {
-                self.current = Some(successor);
-                self.progressed = true;
-                Ok(outputs)
-            }
-            Err(error) => {
-                self.failed = true;
-                Err(error)
-            }
-        }
+        // A failed or unwound refill invalidates the previous seal even
+        // when the turn already completed an earlier forward.
+        self.failed = true;
+        let (outputs, successor) =
+            plan.run_forward(inputs, extents, cursor, source_turn, target)?;
+        self.current = Some(successor);
+        self.progressed = true;
+        self.failed = false;
+        Ok(outputs)
     }
 
     fn successor(&self, plan: &PreparedDeviceReplay) -> Result<&ReplayPosition> {
@@ -2136,6 +2241,30 @@ impl TurnProgress {
 }
 
 impl PreparedDeviceReplayTurn<'_> {
+    // The source turn borrows its only uploader exclusively through this
+    // submission. Its most recent successful forward sealed exactly the
+    // contiguous range ending at live_prefix and fenced before returning.
+    fn check_positions(&self, buffer: &Rc<DeviceBuffer>, span: AppendSpan) -> Result<()> {
+        let last = self.progress.successor(self.plan)?;
+        let invalid = || {
+            kernel_error(format!(
+                "shared positions require the original completed upload for rows {}..{}. Run that writer first with matching positions",
+                span.start, span.end
+            ))
+        };
+        let slot = self.plan.uploaded_position_input().ok_or_else(invalid)?;
+        let owner = self.plan.owner.as_ref().ok_or_else(quarantined_replay)?;
+        if !owner.inputs[slot]
+            .as_ref()
+            .is_some_and(|source| Rc::ptr_eq(source, buffer))
+            || last.live_prefix != span.end
+            || last.partition.inputs[slot].shape[1] != span.end - span.start
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Atomically publish one logical prefix for a sequence of fixed append
     /// writers. A failed, empty or mismatched writer rolls back the whole set.
     pub fn commit_fixed_appends(turns: Vec<Self>) -> Result<()> {
@@ -2174,18 +2303,22 @@ impl PreparedDeviceReplayTurn<'_> {
         extents: &HashMap<SymbolId, usize>,
     ) -> Result<Vec<Option<Vec<u8>>>> {
         self.progress
-            .run(self.plan, inputs, extents, StagedReadback)
+            .run(self.plan, inputs, extents, None, StagedReadback)
     }
 
     /// Use the caller's Host allocation domain for provisional outputs.
     /// The enclosing turn still controls publication of the successor.
+    /// When borrowing positions, omit that Host payload and pass the
+    /// original uploader after its matching forward completes.
     pub fn run_in(
         &mut self,
         inputs: &[Option<&[u8]>],
         extents: &HashMap<SymbolId, usize>,
         owner: &Arc<dyn crate::ExecutionProvider>,
+        source_turn: Option<&PreparedDeviceReplayTurn<'_>>,
     ) -> Result<Vec<Option<crate::HostOutputBytes>>> {
-        self.progress.run(self.plan, inputs, extents, owner)
+        self.progress
+            .run(self.plan, inputs, extents, source_turn, owner)
     }
 
     /// Publish the final already-fenced successor logically, without a Device copy.
@@ -2263,6 +2396,7 @@ impl OwnedPreparedDeviceReplayTurn {
             self.plan.as_deref_mut().expect("checked-out plan"),
             inputs,
             extents,
+            None,
             StagedReadback,
         )
     }

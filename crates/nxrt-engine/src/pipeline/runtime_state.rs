@@ -137,6 +137,8 @@ pub(crate) struct WorkflowPlan {
     /// it needs from here, so proposal execution is metadata-driven rather than
     /// keyed on a model name.
     pub(crate) speculative: Option<nxrt_metadata::SpeculativeContract>,
+    /// In immutable rollback_state order. Only the dense fallback populates this.
+    pub(super) dense_prefix_axes: std::sync::OnceLock<anyhow::Result<Vec<usize>>>,
 }
 
 // "Shared by every worker behind `Arc`, never mutated after load. These

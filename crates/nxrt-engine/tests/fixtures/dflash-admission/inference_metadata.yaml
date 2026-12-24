@@ -207,40 +207,44 @@ pipeline:
       state_service:
         groups:
           target_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            update: { kind: append }
-            capabilities: { rollback_positions: 3, snapshot: true, fork: true, cascade: [draft_cache, token_history, recurrent] }
-            ports:
-              verifier:
-                target_cache: { input: past_target, output: present_target }
+            recovery: {branch_access: allowed, coordinate_with: [draft_cache, token_history, recurrent]}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              update: { kind: append }
+              ports:
+                verifier:
+                  target_cache: { input: past_target, output: present_target }
           draft_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            update: { kind: append }
-            capabilities: { rollback_positions: 3, snapshot: true, fork: true, cascade: [target_cache, token_history, recurrent] }
-            ports:
-              parallel_adapter:
-                draft_cache: { input: past_draft, output: present_draft }
+            recovery: {branch_access: allowed, coordinate_with: [target_cache, token_history, recurrent]}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              update: { kind: append }
+              ports:
+                parallel_adapter:
+                  draft_cache: { input: past_draft, output: present_draft }
           token_history:
-            kind: recurrent
-            sequence_axis: 1
-            layout: bs
-            update: { kind: append }
-            capabilities: { rollback_positions: 3, snapshot: true, fork: true, cascade: [target_cache, draft_cache, recurrent] }
-            ports:
-              verifier:
-                token_history: { input: token_history, output: present_tokens }
+            recovery: {branch_access: allowed, coordinate_with: [target_cache, draft_cache, recurrent]}
+            binding:
+              kind: recurrent
+              sequence_axis: 1
+              layout: bs
+              update: { kind: append }
+              ports:
+                verifier:
+                  token_history: { input: token_history, output: present_tokens }
           recurrent:
-            kind: recurrent
-            layout: bf
-            update: { kind: replace }
-            capabilities: { rollback_positions: 3, snapshot: true, fork: true, cascade: [target_cache, draft_cache, token_history] }
-            ports:
-              verifier:
-                recurrent: { input: recurrent, output: next_recurrent }
+            recovery: {branch_access: allowed, coordinate_with: [target_cache, draft_cache, token_history]}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: { kind: replace }
+              ports:
+                verifier:
+                  recurrent: { input: recurrent, output: next_recurrent }
 speculative:
   identity: onnx-genai.speculative
   version: '1'

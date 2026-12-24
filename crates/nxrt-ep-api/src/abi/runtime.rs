@@ -208,6 +208,12 @@ impl PluginRuntime {
         }
     }
 
+    pub(super) fn supports_device_stream(&self) -> bool {
+        self.device
+            .as_ref()
+            .is_some_and(|boundary| boundary.stream_aware)
+    }
+
     fn default_memory_device(&self) -> Result<Option<memory_info::MemoryDevice>> {
         if unsafe { (*self.ep).ort_version_supported } < 27 {
             return Ok(None);
@@ -720,6 +726,18 @@ impl PreparedDeviceInvocation {
         &self.kernel
     }
 
+    /// Check for a failed fence without opening a new stream or reserving
+    /// the runtime. A healthy snapshot grants no permission to submit work.
+    pub fn ensure_not_quarantined(&self) -> Result<()> {
+        self.kernel
+            .shared
+            .runtime
+            .device
+            .as_ref()
+            .expect("prepared Device runtime")
+            .ensure_not_quarantined()
+    }
+
     /// Open an explicit submission stream for this exact strict Device runtime.
     pub fn open_device_stream(&self) -> Result<super::PluginDeviceStream> {
         self.try_open_device_stream()?.ok_or_else(|| {
@@ -917,19 +935,23 @@ impl PreparedDeviceInvocation {
     /// Append requires an additional write-range declaration. Neither mode
     /// falls back to compact replay. Only the certified attention result may
     /// leave the plan. The prefix begins empty and the inactive tail is opaque.
+    /// A shared position port borrows the original upload at a stable address
+    /// and requires its completed source turn on each invocation.
     #[doc(hidden)]
     pub fn prepare_fixed_pair_replay(
         &self,
         maximum_extents: &HashMap<nxrt_ir::SymbolId, usize>,
         state_pairs: &[(usize, usize); 2],
         storage: crate::device_recording::FixedReplayStorage,
+        positions: Option<super::SharedReplayPositions<'_>>,
     ) -> Result<super::PreparedDeviceReplay> {
-        super::device::prepare_replay(
+        super::device::prepare_fixed_replay(
             &self.kernel.shared,
             &self.host_slots,
             maximum_extents,
             state_pairs,
-            super::device::ReplayMode::FixedStep(storage),
+            storage,
+            positions,
         )
     }
 
@@ -1179,11 +1201,7 @@ impl PluginCompiledKernel {
     /// Whether the factory advertises explicit streams for Device submissions.
     /// Opening a stream can still fail and must never silently change the plan.
     pub fn supports_device_stream(&self) -> bool {
-        self.shared
-            .runtime
-            .device
-            .as_ref()
-            .is_some_and(|boundary| boundary.stream_aware)
+        self.shared.runtime.supports_device_stream()
     }
 
     /// Fix the output disposition of a reusable, stateless Device invocation.

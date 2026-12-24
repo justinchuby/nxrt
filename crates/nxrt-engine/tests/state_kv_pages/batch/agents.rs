@@ -151,10 +151,8 @@ fn run(step: &PagedKvStep, rows: usize, roots: usize) -> anyhow::Result<Vec<[f32
 
 #[test]
 fn eight_agents_share_full_pages_and_split_only_partial_tails() -> anyhow::Result<()> {
-    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, PREFIX + PAGE, 3)?;
-    let region = KvRowRegion::probe(&graph, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let graph = fixture_with_geometry(PREFIX + PAGE, 3)?;
+    let region = KvRowRegion::probe(&graph, fixture_binding(&graph, PREFIX + PAGE)).unwrap();
     let cpu = CpuExecutionProvider::new()?;
     let step = PagedKvStep::new(StateProgram::select(region, &[&cpu])?.program.unwrap());
     for rows in [PREFIX, PREFIX + 3] {

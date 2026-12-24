@@ -275,6 +275,49 @@ pub(super) enum Backing<'a> {
     Input(&'a ort::NxrtInputBackingInfo),
 }
 impl Backing<'_> {
+    pub(super) fn checked_range(
+        self,
+    ) -> Result<(*const c_void, u64, u64, u64), (i32, &'static CStr)> {
+        let (base, total, offset, bytes) = match self {
+            Self::Source(s) => {
+                if s.struct_size < size_of::<ort::NxrtSourceInfo>() as u32
+                    || s.present != 1
+                    || s.identity == 0
+                    || s.funding_tier != HOST
+                    || s.funded_bytes != s.backing_bytes
+                {
+                    return Err((
+                        INVALID,
+                        c"immutable import requires an actual complete funded Host source",
+                    ));
+                }
+                (s.base, s.backing_bytes, s.view_offset, s.view_bytes)
+            }
+            Self::Input(i) => {
+                if i.struct_size < size_of::<ort::NxrtInputBackingInfo>() as u32
+                    || i.present != 1
+                    || i.range_offset != i.origin_offset
+                    || !matches!(
+                        i.device_kind,
+                        ort::NxrtDeviceKind_NXRT_DEVICE_CPU
+                            | ort::NxrtDeviceKind_NXRT_DEVICE_COREML
+                            | ort::NxrtDeviceKind_NXRT_DEVICE_MLX
+                    )
+                {
+                    return Err((INVALID,c"input import requires checked contiguous host-accessible original backing"));
+                }
+                (i.base, i.backing_bytes, i.origin_offset, i.range_bytes)
+            }
+        };
+        if base.is_null() || offset > total || bytes > total - offset {
+            return Err((
+                INVALID,
+                c"borrowed import requires an in-bounds original backing",
+            ));
+        }
+        Ok((base, total, offset, bytes))
+    }
+
     /// The host owns the full backing until release. Never round past it.
     pub unsafe fn import(
         self,
@@ -285,43 +328,7 @@ impl Backing<'_> {
     ) -> i32 {
         guard(error.as_mut_ptr(), error.len(), || {
             let owner = Owner(owned, release);
-            let (base, total, offset, bytes) = match self {
-                Self::Source(s) => {
-                    if s.struct_size < size_of::<ort::NxrtSourceInfo>() as u32
-                        || s.present != 1
-                        || s.identity == 0
-                        || s.funding_tier != HOST
-                        || s.funded_bytes != s.backing_bytes
-                    {
-                        return Err((
-                            INVALID,
-                            c"immutable import requires an actual complete funded Host source",
-                        ));
-                    }
-                    (s.base, s.backing_bytes, s.view_offset, s.view_bytes)
-                }
-                Self::Input(i) => {
-                    if i.struct_size < size_of::<ort::NxrtInputBackingInfo>() as u32
-                        || i.present != 1
-                        || i.range_offset != i.origin_offset
-                        || !matches!(
-                            i.device_kind,
-                            ort::NxrtDeviceKind_NXRT_DEVICE_CPU
-                                | ort::NxrtDeviceKind_NXRT_DEVICE_COREML
-                                | ort::NxrtDeviceKind_NXRT_DEVICE_MLX
-                        )
-                    {
-                        return Err((INVALID,c"input import requires checked contiguous host-accessible original backing"));
-                    }
-                    (i.base, i.backing_bytes, i.origin_offset, i.range_bytes)
-                }
-            };
-            if base.is_null() || offset > total || bytes > total - offset {
-                return Err((
-                    INVALID,
-                    c"borrowed import requires an in-bounds original backing",
-                ));
-            }
+            let (base, total, offset, bytes) = self.checked_range()?;
             if array.size().checked_mul(array.itemsize()) != Some(bytes as usize) {
                 return Err((
                     INVALID,

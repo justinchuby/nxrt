@@ -7,23 +7,12 @@ fn reserve(head: &StateHandle<PagedHistory>) -> WriteTicket<PagedHistory> {
     head.reserve(&head.version().unwrap()).unwrap()
 }
 
-fn region(encoding: StateEncoding) -> anyhow::Result<KvRowRegion> {
-    let g = fixture_with_heads(encoding, 64, 3, [Some("visible"), None], 2, 4)?;
-    let feedback =
-        g.opset_import(nxrt_ir::state::DOMAIN)
-            .is_none()
-            .then(|| nxrt_ir::state::KvFeedback {
-                past: g.inputs()[..2].try_into().unwrap(),
-                present: g.outputs()[2..].try_into().unwrap(),
-                capacity: 64.try_into().unwrap(),
-            });
-    Ok(KvRowRegion::probe(&g, feedback)
-        .map_err(anyhow::Error::msg)?
-        .unwrap())
+fn region() -> anyhow::Result<KvRowRegion> {
+    let g = fixture_with_heads(64, 3, [Some("visible"), None], 2, 4)?;
+    Ok(KvRowRegion::probe(&g, fixture_binding(&g, 64)).unwrap())
 }
 
 fn setup_reader(
-    encoding: StateEncoding,
     plugin: Option<Arc<PluginExecutionProvider>>,
     bound: bool,
     queries: usize,
@@ -46,12 +35,9 @@ fn setup_reader(
     );
     let store = PagedKvStore::new(cache)?;
     let reference = store.bind(
-        StateProgram::select(
-            region(StateEncoding::ExperimentalV1)?,
-            &[&CpuExecutionProvider::new()?],
-        )?
-        .program
-        .unwrap(),
+        StateProgram::select(region()?, &[&CpuExecutionProvider::new()?])?
+            .program
+            .unwrap(),
     );
     let host = HostTensorAllocator::standalone();
     let builder = InferenceSession::builder();
@@ -61,14 +47,14 @@ fn setup_reader(
             None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
         };
         let err = store
-            .compile_bound_rows(layout, region(encoding)?, placement(), limit - 1, true)
+            .compile_bound_rows(layout, region()?, placement(), limit - 1, true)
             .err()
             .unwrap();
         assert!(
             format!("{err:#}").contains(&format!("{limit} binding bytes")),
             "{err:#}"
         );
-        store.compile_bound_rows(layout, region(encoding)?, placement(), limit, true)?
+        store.compile_bound_rows(layout, region()?, placement(), limit, true)?
     } else {
         let (replica, builder) = match &plugin {
             Some(ep) => {
@@ -90,7 +76,7 @@ fn setup_reader(
                 builder.device(nxrt_session::DevicePreference::Cpu),
             ),
         };
-        replica.compile_rows(region(encoding)?, builder)?
+        replica.compile_rows(region()?, builder)?
     };
     if plugin.is_some() {
         assert!(
@@ -102,11 +88,10 @@ fn setup_reader(
 }
 
 fn exercise_dispatch(
-    encoding: StateEncoding,
     plugin: Option<Arc<PluginExecutionProvider>>,
     bound: bool,
 ) -> anyhow::Result<()> {
-    let (store, reference, mut reader) = setup_reader(encoding, plugin, bound, 2)?;
+    let (store, reference, mut reader) = setup_reader(plugin, bound, 2)?;
     let q = [1., 0., 0., 1., -1., 1., 0.5, -0.5];
     let q2 = [-1., 0., 1., 1., 0.5, 0., 0., -1.];
     let a = store.start()?;
@@ -244,18 +229,14 @@ fn exercise_dispatch(
 }
 
 #[test]
-fn recognized_and_explicit_rows_can_commit_after_tensor_dispatch() -> anyhow::Result<()> {
-    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
-        exercise_dispatch(encoding, None, false)?;
-    }
+fn recognized_rows_can_commit_after_tensor_dispatch() -> anyhow::Result<()> {
+    exercise_dispatch(None, false)?;
     Ok(())
 }
 
 #[test]
 fn bound_dispatch_uploads_only_changed_pages_across_readers() -> anyhow::Result<()> {
-    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
-        exercise_dispatch(encoding, None, true)?;
-    }
+    exercise_dispatch(None, true)?;
     Ok(())
 }
 
@@ -263,9 +244,7 @@ fn bound_dispatch_uploads_only_changed_pages_across_readers() -> anyhow::Result<
 #[ignore = "requires the Drift Metal plugin and shared FP32 and INT32 storage"]
 fn metal_runs_all_readers_before_publication() -> anyhow::Result<()> {
     let ep = metal()?;
-    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
-        exercise_dispatch(encoding, Some(ep.clone()), false)?;
-    }
+    exercise_dispatch(Some(ep.clone()), false)?;
     Ok(())
 }
 
@@ -273,8 +252,68 @@ fn metal_runs_all_readers_before_publication() -> anyhow::Result<()> {
 #[ignore = "requires the exclusive Drift Metal plugin with Host I/O"]
 fn metal_reads_changed_pages_through_persistent_host_bindings() -> anyhow::Result<()> {
     let ep = metal()?;
-    for encoding in [StateEncoding::ExperimentalV1, StateEncoding::Portable] {
-        exercise_dispatch(encoding, Some(ep.clone()), true)?;
+    exercise_dispatch(Some(ep.clone()), true)?;
+    Ok(())
+}
+
+#[test]
+fn routed_reader_keeps_bound_pages_after_capture_declines() -> anyhow::Result<()> {
+    check_routed_reader(InferenceSession::builder().execution_provider(Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?,
+    )))
+}
+
+#[test]
+#[ignore = "requires the Drift Metal plugin with compiled Host regions"]
+fn metal_routed_reader_keeps_bound_pages_after_capture_declines() -> anyhow::Result<()> {
+    check_routed_reader(InferenceSession::builder().execution_provider(metal()?))
+}
+
+fn check_routed_reader(builder: nxrt_session::SessionBuilder) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let a = store.start()?;
+    append(&cpu, &a, 1.)?;
+    let b = a.pin()?.fork();
+    let graph = fixture_with_geometry(64, 2)?;
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
+    #[expect(
+        clippy::result_large_err,
+        reason = "The admission callback must return the session's public error type"
+    )]
+    let mut reader = store.compile_bound_rows(
+        LAYOUT,
+        proof,
+        builder.compiled_host_placement(|_| Ok(true)),
+        1024,
+        true,
+    )?;
+    // The two queries warm and attempt capture on the first batch. The
+    // second batch must still read the same committed prefix after rollback.
+    for value in [3., 9.] {
+        let rows = [
+            ("q", &[0.; 4][..]),
+            ("q2", &[0.; 4]),
+            ("k", &[value, 1.]),
+            ("v", &[value, -value]),
+        ];
+        let feed = KvRowInputs::unmasked(&rows);
+        let (steps, _) = reader.stage(vec![(reserve(&a), feed), (reserve(&b), feed)])?;
+        let mean = (1. + value) / 2.;
+        for step in steps {
+            assert_eq!(
+                step.contexts(),
+                [
+                    vec![mean, -mean, mean, -mean],
+                    vec![mean, -mean, mean, -mean]
+                ]
+            );
+        }
+        let decline = reader
+            .capture_decline()
+            .expect("expected a routed capture decline");
+        assert!(decline.contains("per-call binding"), "{decline}");
+        assert_eq!(reader.captured_segments(), 0);
+        assert_eq!(store.live_page_counts()?, (1, 0));
     }
     Ok(())
 }
@@ -291,10 +330,8 @@ fn exercise_failure(bound: bool) -> anyhow::Result<()> {
     append(&cpu, &a, 1.)?;
     let b = a.pin()?.fork();
     let versions = [a.version()?, b.version()?];
-    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?;
-    let proof = KvRowRegion::probe(&graph, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let graph = fixture_with_geometry(64, 2)?;
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     let builder = InferenceSession::builder()
         .execution_provider(super::super::negotiation::fail_second_tensor_read()?);
     let mut session = if bound {
@@ -330,9 +367,7 @@ fn exercise_failure(bound: bool) -> anyhow::Result<()> {
         );
         assert_eq!([a.version()?, b.version()?], versions);
         drop(session);
-        let proof = KvRowRegion::probe(&graph, None)
-            .map_err(anyhow::Error::msg)?
-            .unwrap();
+        let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
         session = store.compile_bound_rows(
             LAYOUT,
             proof,
@@ -371,9 +406,8 @@ fn reject_foreign_or_invalid_rows_and_rollback_replica_pressure() -> anyhow::Res
         ..LAYOUT
     };
     let proof = || {
-        KvRowRegion::probe(&fixture(StateEncoding::ExperimentalV1).unwrap(), None)
-            .unwrap()
-            .unwrap()
+        let g = fixture().unwrap();
+        KvRowRegion::probe(&g, fixture_binding(&g, 16)).unwrap()
     };
     let host = HostTensorAllocator::standalone();
     let builder = || InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu);
@@ -445,10 +479,8 @@ fn partial_upload_discards_candidates_and_forces_a_full_refresh() -> anyhow::Res
     append(&cpu, &a, 1.)?;
     let b = a.pin()?.fork();
     let versions = [a.version()?, b.version()?];
-    let graph = fixture_with_geometry(StateEncoding::ExperimentalV1, 64, 2)?;
-    let proof = KvRowRegion::probe(&graph, None)
-        .map_err(anyhow::Error::msg)?
-        .unwrap();
+    let graph = fixture_with_geometry(64, 2)?;
+    let proof = KvRowRegion::probe(&graph, fixture_binding(&graph, 64)).unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let builder = InferenceSession::builder().execution_provider(
         super::super::negotiation::fail_upload_after_copy(armed.clone())?,

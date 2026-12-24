@@ -102,6 +102,114 @@ fn discovered_rocm_plugin_executes_matmul_with_resident_reuse()
 }
 
 #[test]
+#[ignore = "requires ROCm, default mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn built_in_rocm_discovers_and_executes_a_mixed_device_cover()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut source = Graph::new();
+    source.set_opset_import("", 11);
+    let x = source.create_named_value("x", DataType::Float32, static_shape([2]));
+    let [expanded, magnitude, negative, y] = ["expanded", "magnitude", "negative", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([1, 2])));
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y, negative, x]);
+    let mut unsqueeze = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    unsqueeze
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![0]));
+    let unsqueeze = source.insert_node(unsqueeze);
+    let abs = source.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(expanded)],
+        vec![magnitude],
+    ));
+    // The AMD plugin does not claim Neg. This bridge must run on Host.
+    let neg = source.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(magnitude)],
+        vec![negative],
+    ));
+    let mul = source.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(magnitude), Some(negative)],
+        vec![y],
+    ));
+    let mut session = InferenceSession::builder()
+        .model_graph(source, Default::default())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Rocm,
+            index: 0,
+        })
+        .build()?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("ordinary ROCm selection must choose a mixed cover");
+    let [head, bridge, tail] = plan.partitions.as_slice() else {
+        panic!("expected Device/Host/Device regions: {:?}", plan.partitions);
+    };
+    assert_eq!(head.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
+    assert_eq!(tail.device, head.device);
+    assert_eq!(head.nodes, [unsqueeze, abs]);
+    assert_eq!(bridge.device, nxrt_ir::DeviceId::cpu());
+    assert_eq!(bridge.nodes, [neg]);
+    assert_eq!(tail.nodes, [mul]);
+    assert_eq!(plan.transfers.len(), 2);
+    assert!(
+        plan.transfers.iter().any(|edge| edge.value == magnitude
+            && edge.from_ep == head.ep
+            && edge.to_ep == bridge.ep)
+    );
+    assert!(
+        plan.transfers.iter().any(|edge| edge.value == negative
+            && edge.from_ep == bridge.ep
+            && edge.to_ep == tail.ep)
+    );
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    let expand = session.graph().node(unsqueeze);
+    assert_eq!(expand.inputs(), &[Some(x)]);
+    assert!(expand.attr("axes").is_some());
+
+    let mut lane = session.execution_lane();
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    for (run, values) in [[-1_f32, 4.], [9., -2.], [-3., 5.]].into_iter().enumerate() {
+        let _span = trace.span("test.default_mixed_rocm_lane", "test");
+        let input = Tensor::from_f32(&[2], &values)?;
+        let outputs = if run == 0 {
+            lane.run(&[("x", &input)])?
+        } else {
+            lane.run_host_inputs(&[("x", input.borrow_host()?)])?
+        };
+        assert_eq!(outputs.len(), 3);
+        assert_eq!(outputs[0].shape, [1, 2]);
+        assert_eq!(outputs[0].to_vec_f32(), values.map(|x| -(x * x)));
+        assert_eq!(outputs[1].shape, [1, 2]);
+        assert_eq!(outputs[1].to_vec_f32(), values.map(|x| -x.abs()));
+        assert_eq!(outputs[2].to_vec_f32(), values);
+        assert_eq!(
+            lane.captured_device_sequence_count(),
+            0,
+            "this automatic mixed route stays eager"
+        );
+    }
+    let spans = events.events();
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|event| matches!(
+                event.name.as_str(),
+                "session.fixed_device_sequence_prepare" | "session.device_sequence_replay"
+            ))
+            .count(),
+        0,
+        "this automatic mixed route never attempts recording or replay",
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
     check_governed_rocm_mixed_cover(false)

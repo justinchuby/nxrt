@@ -1,7 +1,7 @@
 use crate::RegionInputs;
 use crate::executor::RegionOutputs;
-use crate::executor::{Executor, caller_sized_kv_tail_shapes, scoped_device_binding_error};
-use crate::hetero::{DeviceLane, RegionRouting};
+use crate::executor::{Executor, caller_sized_kv_tail_shapes};
+use crate::hetero::{DeviceLane, RegionRouting, RegionStateAccess};
 use crate::{
     CacheStats, ControlFlowStats, DeviceBindingOutputs, DeviceGraphCaptureResult, DeviceIoBinding,
     HostTensorRef, Result, SessionError, SessionOutput, Tensor,
@@ -106,12 +106,42 @@ impl SessionPlan {
             .is_some_and(Executor::adopted_native_host_program)
     }
 
-    /// Independent Device invocations require a complete stateless inventory
-    /// at preparation. There can be no other participants on this boundary.
-    pub(crate) fn is_stateless_device_program(&self) -> bool {
-        self.routes
-            .as_ref()
-            .is_some_and(|r| r.whole_device_kernel().is_some())
+    /// Every opaque Device call already proved an empty inventory in
+    /// prepare_device_invocation. Check all remaining participants before
+    /// granting retry. A portable codec alone does not grant rollback.
+    pub(crate) fn require_stateless_regions(&self) -> Result<()> {
+        for (index, executor) in self.native.iter().enumerate() {
+            executor.require_stateless_inventory().map_err(|error| {
+                SessionError::UnsupportedExecutionState {
+                    reason: format!(
+                        "Native executor {index} cannot certify stateless execution: {error}"
+                    ),
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_initial_node_execution_states(
+        &self,
+        visitor: &mut nxrt_executor::StateVisitor<'_>,
+    ) -> Result<()> {
+        match &self.routes {
+            None => Ok(self.native[0].visit_initial_node_execution_states(visitor)?),
+            Some(routes) => routes
+                .visit_region_states(self.native.iter().map(RegionStateAccess::Initial), visitor),
+        }
+    }
+
+    pub(crate) fn visit_node_execution_states(
+        &mut self,
+        visitor: &mut nxrt_executor::StateVisitor<'_>,
+    ) -> Result<()> {
+        match &self.routes {
+            None => Ok(self.native[0].visit_node_execution_states(visitor)?),
+            Some(routes) => routes
+                .visit_region_states(self.native.iter_mut().map(RegionStateAccess::Live), visitor),
+        }
     }
 
     pub(crate) fn has_host_partitions(&self) -> bool {
@@ -149,7 +179,7 @@ impl SessionPlan {
     fn persistent_error(operation: &str) -> SessionError {
         SessionError::HeterogeneousExecutionUnsupported {
             placement_summary: format!(
-                "{operation} requires persistent external state or device-graph capture, which this mixed plan does not support"
+                "{operation} requires one direct executor. Use per-region bindings for a routed plan"
             ),
         }
     }
@@ -191,12 +221,76 @@ impl SessionPlan {
         self.native.iter_mut()
     }
 
-    pub(crate) fn warmup(&mut self) -> Result<()> {
+    pub(crate) fn validate_temporary_host_arena(
+        &self,
+        funding: &nxrt_ep_api::resources::ResourceFunding,
+    ) -> Result<Option<crate::HostTensorAllocator>> {
+        for region in &self.native {
+            region.validate_temporary_host_arena_funding(funding)?;
+        }
+        self.routes
+            .as_ref()
+            .map(|routes| routes.private_output_allocator(&self.native, funding))
+            .transpose()
+    }
+
+    pub(crate) fn begin_temporary_host_arena(
+        &mut self,
+        funding: &nxrt_ep_api::resources::ResourceFunding,
+        maximum_runs: usize,
+    ) -> Result<crate::HostArenaTicket> {
+        let outputs = self.validate_temporary_host_arena(funding)?;
+        let ticket = crate::executor::HostArenaTicket::begin(
+            self.instance_id(),
+            &mut self.native,
+            funding,
+            maximum_runs,
+        )?;
+        if let Some(routes) = &mut self.routes {
+            routes.private_outputs = outputs;
+        }
+        Ok(crate::HostArenaTicket(ticket))
+    }
+
+    pub(crate) fn finish_temporary_host_arena(
+        &mut self,
+        ticket: crate::HostArenaTicket,
+    ) -> Result<()> {
+        ticket.0.finish(self.instance_id(), &mut self.native)?;
+        if let Some(routes) = &mut self.routes {
+            routes.private_outputs = None;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn ensure_original_host_arena(&self) -> Result<()> {
+        self.native
+            .iter()
+            .try_for_each(Executor::ensure_original_host_arena)?;
+        Ok(())
+    }
+
+    pub(crate) fn warmup(&mut self, verify: Option<&mut Self>) -> Result<()> {
+        self.ensure_original_host_arena()?;
+        let mut sibling = None;
+        if let Some(routes) = &mut self.routes {
+            routes.finish_graph_boundary(&mut self.native)?;
+            if let Some(verify) = verify {
+                verify.ensure_original_host_arena()?;
+                let (other, regions) = verify.routed_mut().ok_or_else(|| {
+                    SessionError::Internal(
+                        "a routed session requires a routed verification context".into(),
+                    )
+                })?;
+                other.finish_graph_boundary(regions)?;
+                sibling = Some(other);
+            }
+        }
         for region in self.native_regions_mut() {
             region.warmup()?;
         }
-        if let Some(execution) = &mut self.routes {
-            execution.warmup_boundaries()?;
+        if let Some(routes) = &mut self.routes {
+            routes.warmup_boundaries(sibling)?;
         }
         Ok(())
     }
@@ -294,14 +388,25 @@ impl SessionPlan {
         self.run_inputs(RegionInputs::ScopedHost(inputs), None)
     }
 
+    pub(crate) fn prepare_with_device_bindings(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        bindings: &mut [DeviceIoBinding],
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<crate::WorkspacePreparationReport> {
+        self.ensure_original_host_arena()?;
+        match &mut self.routes {
+            Some(routes) => routes.prepare_workspaces(&mut self.native, inputs, bindings, lane),
+            None => Ok(self.native[0].prepare_with_device_bindings(inputs, bindings)?),
+        }
+    }
+
     pub(crate) fn run_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        let exec =
-            self.require_persistent_mut("execution with persistent device bindings/state")?;
-        Ok(exec.run_with_device_bindings(inputs, bindings)?)
+        self.run_bound(RegionInputs::Tensors(inputs), bindings, None)
     }
 
     pub(crate) fn run_scoped_host_inputs_with_device_bindings(
@@ -309,8 +414,23 @@ impl SessionPlan {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        let exec = self.require_selected_mut(|| scoped_device_binding_error().into())?;
-        Ok(exec.run_scoped_host_inputs_with_device_bindings(inputs, bindings)?)
+        self.run_bound(RegionInputs::ScopedHost(inputs), bindings, None)
+    }
+
+    pub(crate) fn run_bound(
+        &mut self,
+        inputs: RegionInputs<'_>,
+        bindings: &mut [DeviceIoBinding],
+        lane: Option<&mut DeviceLane>,
+    ) -> Result<DeviceBindingOutputs> {
+        if let Some(routes) = &mut self.routes {
+            return routes.run_projected(&mut self.native, inputs, bindings, lane, None);
+        }
+        let child = &mut self.native[0];
+        Ok(match inputs {
+            RegionInputs::Tensors(feeds) => child.run_with_device_bindings(feeds, bindings)?,
+            _ => child.run_with_scoped_device_bindings(inputs, bindings)?,
+        })
     }
 
     pub(crate) fn run_with_caller_sized_kv_tails(
@@ -321,27 +441,31 @@ impl SessionPlan {
         positions: &str,
         require_retained: bool,
     ) -> Result<DeviceBindingOutputs> {
-        match &mut self.routes {
-            None => Ok(self.native[0].run_with_caller_sized_kv_tails(
+        let Some(routes) = &mut self.routes else {
+            return Ok(self.native[0].run_with_caller_sized_kv_tails(
                 inputs,
                 bindings,
                 pairs,
                 positions,
                 require_retained,
-            )?),
-            Some(execution) => {
-                caller_sized_kv_tail_shapes(
-                    execution.graph(),
-                    None,
-                    inputs,
-                    bindings,
-                    pairs,
-                    positions,
-                    require_retained,
-                )?;
-                Err(scoped_device_binding_error().into())
-            }
-        }
+            )?);
+        };
+        let tails = caller_sized_kv_tail_shapes(
+            routes.graph(),
+            |past, present, slot| routes.host_alias_writer(&self.native, past, present, slot),
+            inputs,
+            bindings,
+            pairs,
+            positions,
+            require_retained,
+        )?;
+        routes.run_projected(
+            &mut self.native,
+            RegionInputs::ScopedHost(inputs),
+            bindings,
+            None,
+            Some(&tails),
+        )
     }
 
     pub(crate) fn try_capture_with_device_bindings(
@@ -349,18 +473,28 @@ impl SessionPlan {
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceGraphCaptureResult> {
-        let exec = self.require_persistent_mut("mixed-provider device-graph capture")?;
-        Ok(exec.try_capture_with_device_bindings(inputs, bindings)?)
+        if let Some((routes, native)) = self.routed_mut() {
+            routes.finish_graph_boundary(native)?;
+            return Ok(DeviceGraphCaptureResult::NotCapturable(
+                routes.capture_decline(),
+            ));
+        }
+        Ok(self.native[0].try_capture_with_device_bindings(inputs, bindings)?)
     }
 
     pub(crate) fn replay_device_graph(&mut self, bindings: &mut [DeviceIoBinding]) -> Result<bool> {
-        let exec = self.require_persistent_mut("mixed-provider device-graph replay")?;
+        let exec = self.require_selected_mut(|| SessionError::HeterogeneousExecutionUnsupported {
+            placement_summary: "No session graph is installed for this routed plan. Run with current feeds and bindings on its execution lane or execute eagerly".into(),
+        })?;
         Ok(exec.replay_device_graph(bindings)?)
     }
 
     pub(crate) fn reset_device_graph(&mut self) -> Result<bool> {
-        let exec = self.require_persistent_mut("mixed-provider device-graph reset")?;
-        Ok(exec.reset_device_graph()?)
+        if let Some((routes, native)) = self.routed_mut() {
+            routes.finish_graph_boundary(native)?;
+            return Ok(false);
+        }
+        Ok(self.native[0].reset_device_graph()?)
     }
 }
 

@@ -673,152 +673,152 @@ pipeline:
       state_service:
         groups:
           decoder_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: head_major_bnsh
-            aliasing: forbidden
             reuse:
               prefix_reusable: true
               evictable_prefix: true
-            capabilities:
-              snapshot: true
-              fork: true
-            ports:
-              decoder:
-                decoder_kv.0.key:
-                  input: past_key_values.0.key
-                  output: present.0.key
-                  role: key
-                  layer: 0
-                decoder_kv.0.value:
-                  input: past_key_values.0.value
-                  output: present.0.value
-                  role: value
-                  layer: 0
-                decoder_kv.1.key:
-                  input: past_key_values.1.key
-                  output: present.1.key
-                  role: key
-                  layer: 1
-                decoder_kv.1.value:
-                  input: past_key_values.1.value
-                  output: present.1.value
-                  role: value
-                  layer: 1
+            recovery:
+              branch_access: allowed
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: head_major_bnsh
+              aliasing: forbidden
+              ports:
+                decoder:
+                  decoder_kv.0.key:
+                    input: past_key_values.0.key
+                    output: present.0.key
+                    role: key
+                    layer: 0
+                  decoder_kv.0.value:
+                    input: past_key_values.0.value
+                    output: present.0.value
+                    role: value
+                    layer: 0
+                  decoder_kv.1.key:
+                    input: past_key_values.1.key
+                    output: present.1.key
+                    role: key
+                    layer: 1
+                  decoder_kv.1.value:
+                    input: past_key_values.1.value
+                    output: present.1.value
+                    role: value
+                    layer: 1
           compressed_records.0:
-            kind: compressed_attention
-            compression:
-              ratio: 4
-              indexed: true
-              record_format: fp8_e4m3_block64
-              recurrence: standard
-            layout: batch_record_feature
-            aliasing: forbidden
-            update:
-              kind: append
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: allowed
+              coordinate_with:
               - compressed_carries.0
-            ports:
-              decoder:
-                compressed_records.0.kv:
-                  input: past_compressed_kv.0
-                  output: present_compressed_kv.0
-                  role: compressed_kv
-                  layer: 0
-                compressed_records.0.index:
-                  input: past_index_key.0
-                  output: present_index_key.0
-                  role: index_key
-                  layer: 0
-            sequence_axis: 1
+            binding:
+              kind: compressed_attention
+              compression:
+                ratio: 4
+                indexed: true
+                record_format: fp8_e4m3_block64
+                recurrence: standard
+              layout: batch_record_feature
+              aliasing: forbidden
+              update:
+                kind: append
+              ports:
+                decoder:
+                  compressed_records.0.kv:
+                    input: past_compressed_kv.0
+                    output: present_compressed_kv.0
+                    role: compressed_kv
+                    layer: 0
+                  compressed_records.0.index:
+                    input: past_index_key.0
+                    output: present_index_key.0
+                    role: index_key
+                    layer: 0
+              sequence_axis: 1
           compressed_carries.0:
-            kind: compressed_attention
-            compression:
-              ratio: 4
-              indexed: true
-              record_format: fp8_e4m3_block64
-              recurrence: standard
-            layout: batch_carry_slot_stream_feature
-            aliasing: forbidden
-            update:
-              kind: replace
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: allowed
+              coordinate_with:
               - compressed_records.0
-            ports:
-              decoder:
-                compressed_carries.0.kv:
-                  input: past_compression_carry.0
-                  output: present_compression_carry.0
-                  role: compression_carry
-                  layer: 0
-                compressed_carries.0.index:
-                  input: past_index_carry.0
-                  output: present_index_carry.0
-                  role: index_carry
-                  layer: 0
+            binding:
+              kind: compressed_attention
+              compression:
+                ratio: 4
+                indexed: true
+                record_format: fp8_e4m3_block64
+                recurrence: standard
+              layout: batch_carry_slot_stream_feature
+              aliasing: forbidden
+              update:
+                kind: replace
+              ports:
+                decoder:
+                  compressed_carries.0.kv:
+                    input: past_compression_carry.0
+                    output: present_compression_carry.0
+                    role: compression_carry
+                    layer: 0
+                  compressed_carries.0.index:
+                    input: past_index_carry.0
+                    output: present_index_carry.0
+                    role: index_carry
+                    layer: 0
           compressed_records.1:
-            kind: compressed_attention
-            compression:
-              ratio: 128
-              record_format: f32
-              recurrence: standard
-            layout: batch_record_feature
-            aliasing: forbidden
-            update:
-              kind: append
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: allowed
+              coordinate_with:
               - compressed_carries.1
-            ports:
-              decoder:
-                compressed_records.1.kv:
-                  input: past_compressed_kv.1
-                  output: present_compressed_kv.1
-                  role: compressed_kv
-                  layer: 1
-            sequence_axis: 1
+            binding:
+              kind: compressed_attention
+              compression:
+                ratio: 128
+                record_format: f32
+                recurrence: standard
+              layout: batch_record_feature
+              aliasing: forbidden
+              update:
+                kind: append
+              ports:
+                decoder:
+                  compressed_records.1.kv:
+                    input: past_compressed_kv.1
+                    output: present_compressed_kv.1
+                    role: compressed_kv
+                    layer: 1
+              sequence_axis: 1
           compressed_carries.1:
-            kind: compressed_attention
-            compression:
-              ratio: 128
-              record_format: f32
-              recurrence: standard
-            layout: batch_carry_slot_stream_feature
-            aliasing: forbidden
-            update:
-              kind: replace
             reuse:
               prefix_reusable: false
               evictable_prefix: false
-            capabilities:
-              snapshot: false
-              fork: false
-              cascade:
+            recovery:
+              branch_access: allowed
+              coordinate_with:
               - compressed_records.1
-            ports:
-              decoder:
-                compressed_carries.1.kv:
-                  input: past_compression_carry.1
-                  output: present_compression_carry.1
-                  role: compression_carry
-                  layer: 1
+            binding:
+              kind: compressed_attention
+              compression:
+                ratio: 128
+                record_format: f32
+                recurrence: standard
+              layout: batch_carry_slot_stream_feature
+              aliasing: forbidden
+              update:
+                kind: replace
+              ports:
+                decoder:
+                  compressed_carries.1.kv:
+                    input: past_compression_carry.1
+                    output: present_compression_carry.1
+                    role: compression_carry
+                    layer: 1
     steps:
     - kind: loop
       setup: []

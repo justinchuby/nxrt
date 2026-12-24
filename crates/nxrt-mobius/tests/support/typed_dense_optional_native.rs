@@ -309,15 +309,15 @@ fn canonical_seed_contracts(
     };
     for (plan, name) in [(&typed_plan, &actual.name), (&legacy_plan, &previous.name)] {
         let (_, group) = plan
-            .groups()
+            .tensor_groups()
             .find(|(key, _)| *key == name.as_str())
             .unwrap();
-        assert_eq!(group.update, StateUpdate::Append);
+        assert_eq!(group.binding.update, StateUpdate::Append);
         assert_eq!(group.reuse, reused);
     }
     assert_eq!(actual.reuse, reused);
     assert_eq!(previous.reuse, reused);
-    assert_eq!(actual.capabilities, previous.capabilities);
+    assert_eq!(actual.recovery, previous.recovery);
     assert_eq!(
         actual.ports.iter().map(|p| p.layer).collect::<Vec<_>>(),
         vec![Some(0), Some(0), Some(3), Some(3)]
@@ -486,7 +486,9 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                         for (name, value) in
                             [("is_causal", 1), ("q_num_heads", 2), ("kv_num_heads", 1)]
                         {
-                            assert!(matches!(node.attr(name), Some(Attribute::Int(n)) if *n == value));
+                            assert!(
+                                matches!(node.attr(name), Some(Attribute::Int(n)) if *n == value)
+                            );
                         }
                         for (index, role) in ["key", "value"].into_iter().enumerate() {
                             let past = node.inputs()[index + 4].unwrap();
@@ -524,7 +526,12 @@ fn optional_dense_stages_keep_sparse_original_cache_ids_and_match_full_native_ar
                     );
                     assert_eq!(
                         abi.kv_outputs.as_ref().unwrap(),
-                        &["present.0.key", "present.0.value", "present.3.key", "present.3.value"]
+                        &[
+                            "present.0.key",
+                            "present.0.value",
+                            "present.3.key",
+                            "present.3.value"
+                        ]
                     );
                     for port in ports {
                         if embeds {

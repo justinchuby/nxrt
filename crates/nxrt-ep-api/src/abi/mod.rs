@@ -78,7 +78,7 @@ mod weights;
 #[doc(hidden)]
 pub use device::{
     AuthoredRecurrentReplace, DeviceReplayTurnOwner, OwnedPreparedDeviceReplayTurn,
-    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole,
+    PreparedDeviceReplay, PreparedDeviceReplayTurn, RecurrentReplaceRole, SharedReplayPositions,
 };
 pub use device::{
     CompletedDeviceDispatch, DeviceDispatchInput, FixedDeviceFeedback, FixedDeviceSequence,
@@ -947,7 +947,11 @@ pub enum PluginClaimRequirement {
 /// Strict Device capability discovery separates missing coverage from a
 /// failed plugin operation.
 pub enum StrictDeviceRegionDiscovery {
-    Complete(SubgraphClaim),
+    Complete {
+        claim: SubgraphClaim,
+        /// Stream capability advertised by the factory that made the offer.
+        stream_aware: bool,
+    },
     Declined(EpError),
 }
 
@@ -1015,6 +1019,7 @@ impl StrictDeviceProbe {
                 reason,
             })?;
         let mut support = query_plugin_support(&self.runtime, &host)?;
+        support.validate_strict_device_membership(graph)?;
         support.exclude_runtime_artifacts(graph)?;
         Ok(support)
     }
@@ -1055,7 +1060,10 @@ impl StrictDeviceProbe {
     ) -> Result<StrictDeviceRegionDiscovery> {
         let support = self.support(graph, resolver, model_path, resource_domain)?;
         Ok(match strict_device_claim(graph, support) {
-            Ok(claim) => StrictDeviceRegionDiscovery::Complete(claim),
+            Ok(claim) => StrictDeviceRegionDiscovery::Complete {
+                claim,
+                stream_aware: self.runtime.supports_device_stream(),
+            },
             Err(reason) => StrictDeviceRegionDiscovery::Declined(reason),
         })
     }
@@ -1119,7 +1127,8 @@ impl PluginExecutionPlan {
     /// Compile selected strict Device regions as independent executables
     /// sharing one registered runtime, allocator domain, and stream authority.
     /// Each callback still receives one complete region. No kernel escapes if
-    /// any region is declined or fails to compile.
+    /// any region is declined or fails to compile. The batch factory must
+    /// advertise the same stream capability as discovery before any Compile.
     ///
     /// # Safety
     /// The plugin must keep earlier compute infos live across subsequent
@@ -1136,6 +1145,7 @@ impl PluginExecutionPlan {
         host_provider: Arc<dyn ExecutionProvider>,
         geometry: PluginDeviceGeometry,
         model_path: Option<&Path>,
+        expected_stream_aware: bool,
     ) -> Result<Vec<PluginCompiledKernel>> {
         Self::validate_host_provider(host_provider.as_ref())?;
         if library.contract.resident_binding().is_none() {
@@ -1157,6 +1167,12 @@ impl PluginExecutionPlan {
             return Ok(Vec::new());
         }
         let mut runtime = PluginRuntime::load_for_device_batch(library, registration_name)?;
+        let actual_stream_aware = runtime.supports_device_stream();
+        if actual_stream_aware != expected_stream_aware {
+            return Err(runtime.load_error(&format!(
+                "Device batch factory changed stream capability (discovery: {expected_stream_aware}, Compile: {actual_stream_aware}); use a plugin registration with stable stream support",
+            )));
+        }
         let mut pending = Vec::new();
         for (index, graph) in graphs.enumerate() {
             let graph = graph?;
@@ -1545,6 +1561,9 @@ impl PluginExecutionPlan {
         })?;
 
         let mut support = query_plugin_support(runtime, &host)?;
+        if access == Some(device::DeviceAccess::Resident) {
+            support.validate_strict_device_membership(graph)?;
+        }
         support.exclude_runtime_artifacts(graph)?;
         let mut claims = match access {
             Some(device::DeviceAccess::Resident) => vec![strict_device_claim(graph, support)?],

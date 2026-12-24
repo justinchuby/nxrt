@@ -17,8 +17,8 @@ use std::{
 };
 
 use nxrt_metadata::schema::{
-    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, StateAliasing,
-    StateGroupContract, StateKind, WorkflowComponent, WorkflowSpec,
+    CompressedRecordContract, CompressedRecordFormat, CompressionRatio, StateAliasing, StateKind,
+    TensorStateGroup, WorkflowComponent, WorkflowSpec,
 };
 use nxrt_metadata::{load_metadata, sole_decoder_component};
 
@@ -51,7 +51,7 @@ fn converted_packages() -> Vec<PathBuf> {
 fn state_group_semantics(
     workflow: &WorkflowSpec,
     component: &str,
-) -> BTreeMap<String, StateGroupContract> {
+) -> BTreeMap<String, TensorStateGroup> {
     workflow
         .serving
         .as_ref()
@@ -59,10 +59,10 @@ fn state_group_semantics(
         .state_service
         .groups
         .iter()
-        .filter(|(_, group)| group.ports.contains_key(component))
+        .filter(|(_, group)| group.binding.ports.contains_key(component))
         .map(|(name, group)| {
             let mut normalized = group.clone();
-            for aliases in normalized.ports.values_mut() {
+            for aliases in normalized.binding.ports.values_mut() {
                 *aliases = std::mem::take(aliases)
                     .into_values()
                     .map(|alias| (alias.input.clone(), alias))
@@ -76,7 +76,7 @@ fn state_group_semantics(
 fn assert_heterogeneous_compressed_fixture(
     package: &Path,
     declaration: &WorkflowComponent,
-    groups: &BTreeMap<String, StateGroupContract>,
+    groups: &BTreeMap<String, TensorStateGroup>,
 ) {
     let fixture = package
         .file_name()
@@ -94,13 +94,21 @@ fn assert_heterogeneous_compressed_fixture(
         ("compressed_records.1", "compressed_carries.1"),
     ] {
         assert_eq!(
-            groups.get(record).expect("fixture record group").layout,
+            groups
+                .get(record)
+                .expect("fixture record group")
+                .binding
+                .layout,
             "batch_record_feature",
             "{}: {record} must retain its record layout",
             package.display()
         );
         assert_eq!(
-            groups.get(carry).expect("fixture carry group").layout,
+            groups
+                .get(carry)
+                .expect("fixture carry group")
+                .binding
+                .layout,
             "batch_carry_slot_stream_feature",
             "{}: {carry} must retain its carry layout",
             package.display()
@@ -130,7 +138,7 @@ fn assert_heterogeneous_compressed_fixture(
     ] {
         let group = groups.get(name).expect("fixture record group");
         assert!(matches!(
-            &group.compression,
+            &group.binding.compression,
             Some(CompressedRecordContract {
                 ratio: declared_ratio,
                 record_format,
@@ -138,6 +146,7 @@ fn assert_heterogeneous_compressed_fixture(
             }) if *declared_ratio == ratio && *record_format == format
         ));
         for alias in group
+            .binding
             .ports
             .get("decoder")
             .expect("compressed group binds decoder")
@@ -206,7 +215,7 @@ fn rebuilding_each_package_reproduces_its_abi() {
         let expected_groups = state_group_semantics(workflow, component);
         let expected_compressed = expected_groups
             .iter()
-            .filter(|(_, group)| group.kind == StateKind::CompressedAttention)
+            .filter(|(_, group)| group.binding.kind == StateKind::CompressedAttention)
             .map(|(name, group)| (name.clone(), group.clone()))
             .collect();
         assert_heterogeneous_compressed_fixture(

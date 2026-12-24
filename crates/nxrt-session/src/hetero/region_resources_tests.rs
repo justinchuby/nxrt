@@ -67,6 +67,45 @@ fn envelope(domain: &ResourceDomain) -> (Arc<ExecutionResources>, u64) {
 }
 
 #[test]
+fn routed_verify_reserves_private_headers_before_build_and_retries_under_pressure() {
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (owner, books) = host(&manager);
+    let graph = build_chain(&["Relu", "Neg"]);
+    let mut session = two_region_session(&graph, [cpu_slot(0), cpu_slot(1)]);
+    session.sibling_storage =
+        Some(crate::SiblingStoragePolicy::from_host_provider(owner.as_ref()).unwrap());
+    let funding = owner
+        .resource_domain()
+        .unwrap()
+        .funding(DeviceKey::HOST)
+        .unwrap();
+    let expected = (std::mem::size_of::<SessionPlan>()
+        + std::mem::size_of::<RegionRouting>()
+        + 2 * std::mem::size_of::<Executor>()) as u64;
+    let pressure = funding
+        .reserve(ResourceClass::SessionWorkspace, (1 << 20) - expected + 1)
+        .unwrap();
+    let err = session.enable_verify_sibling().unwrap_err();
+    assert!(err.to_string().contains("sibling executor header"), "{err}");
+    assert!(!session.verify_sibling_ready());
+    let x = Tensor::from_f32(&[4], &[-1., 2., 3., -4.]).unwrap();
+    let primary = session.run(&[("x", &x)]).unwrap();
+    drop(pressure);
+    assert!(session.enable_verify_sibling().unwrap());
+    assert!(session.enable_verify_sibling().unwrap());
+    assert_eq!(books.used(Tier::Host), expected);
+    let outputs = session
+        .run_verify_sibling_with_device_bindings(&[("x", &x)], &mut [])
+        .unwrap();
+    assert_eq!(
+        outputs[0].as_ref().unwrap().as_bytes(),
+        primary[0].as_bytes()
+    );
+    drop(session);
+    assert_eq!(books.used(Tier::Host), 0);
+}
+
+#[test]
 fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "scoped-device-program",
@@ -351,7 +390,7 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
         panic!("prepared plugin and CPU regions must share the source plan");
     };
     assert_eq!(execution.compiled_host_partition_count(), 2);
-    assert!(execution.plan.transfers.is_empty());
+    assert!(execution.program.plan.transfers.is_empty());
     let mut regions = plan.native_regions();
     let compiled = regions.next().unwrap();
     let program = compiled.graph().clone();

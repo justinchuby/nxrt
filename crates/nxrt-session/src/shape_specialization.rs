@@ -172,12 +172,13 @@ mod tests {
             vec![output],
         ));
 
-        let session = crate::InferenceSession::builder()
+        let mut session = crate::InferenceSession::builder()
             .model_graph(graph, std::sync::Arc::new(nxrt_loader::WeightStore::new()))
             .device(crate::DevicePreference::Cpu)
             .varying_boundary_extent("result", 1)
             .build()
             .unwrap();
+        assert!(session.exec.adopted_native_host_program());
         let graph = session.graph();
         let [Dim::Static(2), Dim::Symbolic(derived)] = graph.value(graph.outputs()[0]).shape()
         else {
@@ -188,6 +189,13 @@ mod tests {
             graph.varying_extent_symbols().collect::<Vec<_>>(),
             [*derived]
         );
+        for width in [1, 4] {
+            let values: Vec<_> = (0..6 * width).map(|i| i as f32).collect();
+            let x = crate::Tensor::from_f32(&[2, width, 3], &values).unwrap();
+            let y = session.run(&[("buffer", &x)]).unwrap();
+            assert_eq!(y[0].shape, [2, width * 3]);
+            assert_eq!(y[0].to_vec_f32(), values);
+        }
     }
 
     #[test]

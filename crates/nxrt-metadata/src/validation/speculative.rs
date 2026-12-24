@@ -139,7 +139,7 @@ pub(super) fn validate_speculative_recurrences(
         .map(|serving| &serving.state_service.groups)
         .into_iter()
         .flat_map(|groups| groups.values())
-        .filter_map(|group| group.ports.get(&speculative.proposer))
+        .filter_map(|group| group.binding.ports.get(&speculative.proposer))
         .collect::<Vec<_>>();
     let mut states = BTreeSet::new();
     for binding in recurrent {
@@ -186,7 +186,7 @@ pub(super) fn validate_speculative_recurrences(
             None => errors.push(format!(
                 "speculative {profile} recurrent state '{}' has no state-service alias on \
                      proposer '{}'; a recurrence must resolve through \
-                     serving.state_service.groups.*.ports.{}",
+                     serving.state_service.groups.*.binding.ports.{}",
                 binding.state, speculative.proposer, speculative.proposer
             )),
             Some(alias) => {
@@ -844,56 +844,35 @@ pub(super) fn validate_speculative_rollback(
         }
         validate_speculative_recurrences(speculative, workflow, recurrent, "chained", errors);
     }
-    let declared_groups = workflow
-        .serving
-        .as_ref()
-        .map(|serving| &serving.state_service.groups);
-    // rollback_state names workflow state cells: state is SSA-visible at the
-    // cell level, so that is the unit a rejected proposal is undone at. A cell
-    // bound to a runtime state group inherits that group's rollback bound, and
-    // cascading groups must roll back together.
+    // The workflow names affected cells. A width N needs outcomes 0..=N.
+    // Live participants may retain, select or recompute each cut differently.
     let proposal_width = speculative.max_proposal_width;
     let mut required_groups = BTreeSet::new();
     for cell_name in &speculative.rollback_state {
-        let Some(cell) = workflow.state.get(cell_name) else {
+        if let Some(cell) = workflow.state.get(cell_name) {
+            if let Some(group) = &cell.service_group {
+                required_groups.insert(group.clone());
+            }
+        } else if let Some((group, _)) = workflow
+            .slot_groups
+            .iter()
+            .find(|(_, g)| g.binding.slots.contains_key(cell_name))
+        {
+            required_groups.insert(group.clone());
+        } else {
             errors.push(format!(
                 "speculative.rollback_state references unknown workflow state '{cell_name}'"
             ));
-            continue;
-        };
-        if let Some(group) = &cell.service_group {
-            required_groups.insert(group.clone());
         }
     }
-    let mut pending = required_groups.iter().cloned().collect::<Vec<_>>();
-    while let Some(group) = pending.pop() {
-        let Some(contract) = declared_groups.and_then(|groups| groups.get(&group)) else {
-            errors.push(format!(
-                "speculative.rollback_state reaches unknown state service group '{group}'"
-            ));
-            continue;
-        };
-        for cascade in &contract.capabilities.cascade {
-            if required_groups.insert(cascade.clone()) {
-                pending.push(cascade.clone());
-            }
-        }
-    }
-    for group in &required_groups {
-        let Some(contract) = declared_groups.and_then(|groups| groups.get(group)) else {
-            continue;
-        };
-        match contract.capabilities.rollback_positions {
-            None => errors.push(format!(
-                "speculative.rollback_state group '{group}' declares no rollback_positions; a \
-                 rejected proposal could not be undone"
-            )),
-            Some(positions) if positions < proposal_width => errors.push(format!(
-                "speculative.rollback_state group '{group}' rolls back {positions} positions but \
-                 the declared maximum proposal width is {proposal_width}"
-            )),
-            Some(_) => {}
-        }
+    if let Err(group) =
+        crate::state_plan::recovery_closure(required_groups.iter().map(String::as_str), |name| {
+            workflow.group_recovery(name)
+        })
+    {
+        errors.push(format!(
+            "speculative.rollback_state reaches unknown state service group '{group}'"
+        ));
     }
     // Only components that actually execute speculatively are constrained. The
     // check reads speculation_safety, never the retry class: an idempotent
@@ -1366,7 +1345,7 @@ pub(super) fn validate_masked_block(
         .map(|serving| &serving.state_service.groups);
     for component in [&speculative.proposer, &speculative.target] {
         for (group_name, group) in groups.into_iter().flat_map(|groups| groups.iter()) {
-            let Some(aliases) = group.ports.get(component) else {
+            let Some(aliases) = group.binding.ports.get(component) else {
                 continue;
             };
             for (cell, alias) in aliases {
@@ -1400,7 +1379,7 @@ pub(super) fn validate_masked_block(
         };
         match commit {
             MaskedBlockStateCommit::Sequence { source } => {
-                if group.sequence_axis.is_none() {
+                if group.binding.sequence_axis.is_none() {
                     errors.push(format!(
                         "Masked block fixed state '{cell}' cannot use sequence truncation; declare \
                          prefix_snapshots"
@@ -1421,15 +1400,10 @@ pub(super) fn validate_masked_block(
                 }
             }
             MaskedBlockStateCommit::PrefixSnapshots { source, axis } => {
-                if group.sequence_axis.is_some() {
+                if group.binding.sequence_axis.is_some() {
                     errors.push(format!(
                         "Masked block sequence state '{cell}' must use sequence truncation, not a \
                          second prefix-selection mechanism"
-                    ));
-                }
-                if !group.capabilities.snapshot {
-                    errors.push(format!(
-                        "Masked block fixed state '{cell}' requires snapshot capability"
                     ));
                 }
                 if let Some(contract) = masked_block_output_contract(

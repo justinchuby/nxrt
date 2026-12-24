@@ -1175,7 +1175,7 @@ fn authored_symbolic_resident_package(
             aliasing: StateAliasing::Forbidden,
             update: Some(StateUpdate::Append),
             reuse: Default::default(),
-            capabilities: Default::default(),
+            recovery: Default::default(),
             quantization: None,
             ports: [
                 (StatePortRole::Key, "past_key", "next_key"),

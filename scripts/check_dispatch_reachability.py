@@ -88,25 +88,25 @@ KERNELS = REPO / "crates" / "nxrt-ep-cpu" / "src" / "kernels"
 COUNTER_SUFFIXES = ("TEST_HITS", "TEST_CALLS", "TEST_DISPATCHES")
 _SUFFIX_ALT = "|".join(COUNTER_SUFFIXES)
 
-# Matches: static SOMETHING_TEST_HITS: ... AtomicUsize/AtomicU64 ...
+# Thread-local counters isolate concurrent synchronous dispatch tests.
+COUNTER_TYPE = r"(?:(?:std::sync::atomic::)?Atomic(?:Usize|U64)\b|(?:std::cell::)?Cell\s*<\s*usize\s*>)"
 COUNTER_DECL_RE = re.compile(
-    rf"^(?:pub(?:\([^)]*\))?\s+)?static\s+(\w+(?:{_SUFFIX_ALT}))\s*:\s*"
-    r"(?:std::sync::atomic::)?Atomic(?:Usize|U64)",
+    rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?static\s+(\w+(?:{_SUFFIX_ALT}))\s*:\s*"
+    + COUNTER_TYPE,
     re.MULTILINE,
 )
 
 # A `static` whose name looks like a counter but whose suffix is not one this
-# lint knows. Locks and thread-locals (`TEST_LOCK`, `TEST_LOCAL`) are not
-# counters and are excluded by requiring an atomic type.
+# lint knows. Require a supported integer counter type.
 UNKNOWN_SUFFIX_RE = re.compile(
-    r"^(?:pub(?:\([^)]*\))?\s+)?static\s+(\w+_TEST_\w+)\s*:\s*"
-    r"(?:std::sync::atomic::)?Atomic(?:Usize|U64)",
+    r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?static\s+(\w+_TEST_\w+)\s*:\s*"
+    + COUNTER_TYPE,
     re.MULTILINE,
 )
 
-# Matches: COUNTER_NAME.load(...)  (reading the counter in a test)
+# Matches: COUNTER_NAME.load(...) or COUNTER_NAME.get() (reading the counter in a test)
 def counter_load_re(name: str) -> re.Pattern[str]:
-    return re.compile(rf"\b{re.escape(name)}\.load\s*\(")
+    return re.compile(rf"\b{re.escape(name)}\.(?:load|get)\s*\(")
 
 # Matches: COUNTER_NAME.fetch_add(...)  (incrementing in dispatch code)
 def counter_fetch_re(name: str) -> re.Pattern[str]:
@@ -160,7 +160,7 @@ def check_file(path: Path) -> list[str]:
     lines = text.split("\n")
 
     for counter in counters:
-        # Check: is this counter ever .load()'d inside a test?
+        # Check: is this counter ever read inside a test?
         # Strip line comments before matching to avoid false positives from
         # commented-out code.
         load_pat = counter_load_re(counter)
@@ -176,7 +176,7 @@ def check_file(path: Path) -> list[str]:
         if not has_test_read:
             # Find the declaration line for the error message
             for i, line in enumerate(lines):
-                if re.search(rf"^(?:pub(?:\([^)]*\))?\s+)?static\s+{re.escape(counter)}\b", line):
+                if re.search(rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?static\s+{re.escape(counter)}\b", line):
                     decl_line = i + 1
                     break
             else:
@@ -194,7 +194,7 @@ def check_file(path: Path) -> list[str]:
                 f"    matmul.rs:758-830 returned all zeros for non-constant B, while\n"
                 f"    every test used contiguous constant B and passed.\n"
                 f"\n"
-                f"    Fix: add a #[test] that calls .load() on `{counter}` before\n"
+                f"    Fix: add a #[test] that reads `{counter}` before\n"
                 f"    and after executing the dispatch path, and asserts the\n"
                 f"    expected delta (after > before for reachability, after ==\n"
                 f"    before for exclusion)."
@@ -207,7 +207,7 @@ def check_file(path: Path) -> list[str]:
             (
                 i + 1
                 for i, line in enumerate(lines)
-                if re.search(rf"^(?:pub(?:\([^)]*\))?\s+)?static\s+{re.escape(name)}\b", line)
+                if re.search(rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?static\s+{re.escape(name)}\b", line)
             ),
             0,
         )

@@ -3633,11 +3633,14 @@ pub trait ExecutionProvider: Send + Sync {
     /// compiler using the original execution context; any other artifact is
     /// rejected. A wrapper must not delegate in a way that bypasses its own
     /// placement or admission policy. This hook is not used in mixed placement.
+    /// When resources are supplied, the root must retain that exact prepared
+    /// envelope rather than reconstructing its scopes or allocation owner.
     fn try_compile_host_root(
         &self,
         _graph: &Graph,
         _compiler: &dyn GraphKernelCompiler,
         _context: &nxrt_ir::graph_rewrite::PassContext,
+        _execution_resources: Option<&Arc<crate::resources::ExecutionResources>>,
     ) -> HostRootBuildResult {
         Ok(None)
     }

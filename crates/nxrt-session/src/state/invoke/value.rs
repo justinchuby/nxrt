@@ -1,0 +1,194 @@
+//! Immutable values retain their own store or dense Host backing across
+//! session teardown. Sharing an owner authorizes handoff, never publication.
+use super::*;
+use nxrt_ep_api::state_region::{KvRowDispatch, KvRowWriter};
+use nxrt_ir::state::BoundKvRows;
+use std::num::NonZeroUsize;
+
+pub trait KvRowStore: Send + Sync {
+    /// Import a validated FP32 pair. A failed import must release all staging.
+    fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>>;
+}
+
+/// Trusted store implementation. No mutation of an observable version.
+/// Host projection is explicit even on a unified-memory device.
+pub trait StoredKv: Send + Sync {
+    fn export(&self) -> Result<[Tensor; 2]>;
+    /// Fork privately. Run the supplied dispatch exactly once and retain
+    /// the child only after the writer and its synchronous reads succeed.
+    fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>>;
+}
+
+/// The store supplies the private writer. Only the selected provider
+/// receives the checked inputs and can complete this particular request.
+pub struct RowAppend<'a> {
+    program: &'a StateProgram<KvRowRegion>,
+    rows: &'a BoundKvRows<'a>,
+    result: &'a mut Option<Vec<Vec<f32>>>,
+}
+impl RowAppend<'_> {
+    pub fn history(&self) -> KvHistory {
+        KvHistory {
+            batch: 1,
+            heads: self.rows.kv_heads(),
+            length: self.rows.prefix(),
+            key_width: self.rows.key_width(),
+            value_width: self.rows.value_width(),
+        }
+    }
+    pub fn dispatch(self, writer: &mut dyn KvRowWriter) -> Result<()> {
+        *self.result = Some(
+            self.program
+                .dispatch(KvRowDispatch::new(self.rows, writer))?,
+        );
+        Ok(())
+    }
+}
+
+struct Authority {
+    capacity: NonZeroUsize,
+    store: Option<Arc<dyn KvRowStore>>,
+}
+
+/// Clone to authorize compatible ports across sessions. A fresh owner with
+/// identical limits does not grant access to the same values.
+#[derive(Clone)]
+pub struct KvOwner(Arc<Authority>);
+
+impl KvOwner {
+    /// Explicit dense Host representation for ordinary tensor providers.
+    pub fn dense(capacity: NonZeroUsize) -> Self {
+        Self(Arc::new(Authority {
+            capacity,
+            store: None,
+        }))
+    }
+    pub fn with_store(capacity: NonZeroUsize, store: Arc<dyn KvRowStore>) -> Self {
+        Self(Arc::new(Authority {
+            capacity,
+            store: Some(store),
+        }))
+    }
+    pub fn capacity(&self) -> NonZeroUsize {
+        self.0.capacity
+    }
+    pub(super) fn supports_rows(&self) -> bool {
+        self.0.store.is_some()
+    }
+    pub(super) fn same_owner(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub(super) fn owns(&self, value: &StateValue) -> bool {
+        Arc::ptr_eq(&self.0, &value.0.owner.0)
+    }
+
+    pub(super) fn create(&self, history: KvHistory, tensors: [Tensor; 2]) -> Result<StateValue> {
+        check_pair(history, &tensors)?;
+        let backing = match &self.0.store {
+            Some(store) => Backing::Stored(store.import(history, &tensors)?),
+            None => {
+                let [k, v] = tensors;
+                Backing::Dense(Box::new([
+                    k.into_owned_host_contiguous()?,
+                    v.into_owned_host_contiguous()?,
+                ]))
+            }
+        };
+        Ok(StateValue(Arc::new(Snapshot {
+            owner: self.clone(),
+            history,
+            backing,
+        })))
+    }
+}
+
+enum Backing {
+    Dense(Box<[Tensor; 2]>),
+    Stored(Box<dyn StoredKv>),
+}
+struct Snapshot {
+    owner: KvOwner,
+    history: KvHistory,
+    backing: Backing,
+}
+
+/// Clone pins the same immutable snapshot. It never copies or publishes KV.
+#[derive(Clone)]
+pub struct StateValue(Arc<Snapshot>);
+
+pub(super) fn check_pair(h: KvHistory, pair: &[Tensor; 2]) -> Result<()> {
+    for ((name, t), width) in ["key", "value"]
+        .into_iter()
+        .zip(pair)
+        .zip([h.key_width, h.value_width])
+    {
+        let expected = [h.batch, h.heads, h.length, width];
+        if t.dtype != DataType::Float32 || t.shape != expected {
+            return Err(rejected(format!(
+                "KV {name} expected FP32 {expected:?}, got {:?} {:?}. Supply the complete logical history",
+                t.dtype, t.shape
+            )));
+        }
+        t.try_as_host_bytes()?;
+    }
+    Ok(())
+}
+
+impl StateValue {
+    pub(super) fn owner(&self) -> &KvOwner {
+        &self.0.owner
+    }
+    pub fn history(&self) -> KvHistory {
+        self.0.history
+    }
+    /// Independent, writable Host tensors. Does not expose an alias of the state.
+    pub fn export(&self) -> Result<[Tensor; 2]> {
+        let pair = match &self.0.backing {
+            Backing::Dense(pair) => {
+                let [k, v] = pair.as_ref();
+                [
+                    k.host_tensor_allocator()?.copy_tensor(k)?,
+                    v.host_tensor_allocator()?.copy_tensor(v)?,
+                ]
+            }
+            Backing::Stored(s) => s.export()?,
+        };
+        check_pair(self.history(), &pair)?;
+        Ok(pair)
+    }
+
+    pub(super) fn dense(&self) -> Option<&[Tensor; 2]> {
+        match &self.0.backing {
+            Backing::Dense(t) => Some(t),
+            Backing::Stored(_) => None,
+        }
+    }
+    pub(super) fn advance(
+        &self,
+        program: &StateProgram<KvRowRegion>,
+        rows: &BoundKvRows<'_>,
+        history: KvHistory,
+    ) -> Result<(Self, Vec<Vec<f32>>)> {
+        let Backing::Stored(source) = &self.0.backing else {
+            return Err(rejected(
+                "KV row execution requires a bound row store".into(),
+            ));
+        };
+        let mut result = None;
+        let next = source.append(RowAppend {
+            program,
+            rows,
+            result: &mut result,
+        })?;
+        let contexts = result.ok_or_else(|| {
+            rejected("KV store omitted dispatch, discard the candidate and check the store implementation".into())
+        })?;
+        let value = Snapshot {
+            owner: self.0.owner.clone(),
+            history,
+            backing: Backing::Stored(next),
+        };
+        Ok((Self(Arc::new(value)), contexts))
+    }
+}

@@ -8,10 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::schema::{
-    CompressedRecordContract, ShapeRecurrence, StateAliasing, StateCheckpointContract,
-    StateGroupContract, StateGroupExtension, StateKind, StateManagement, StatePortAlias,
-    StateReleaseBoundary, StateReuse, StateUpdate, TensorContract, WindowRetention, WorkflowCarry,
-    WorkflowSpec, WorkflowStateClass, WorkflowStateScope, WorkflowStep,
+    CompressedRecordContract, ShapeRecurrence, StateAliasing, StateGroupContract, StateKind,
+    StateManagement, StatePortAlias, StateReleaseBoundary, StateUpdate, TensorContract,
+    TensorStateGroup, WorkflowCarry, WorkflowSpec, WorkflowStateClass, WorkflowStateScope,
+    WorkflowStep,
 };
 
 /// Stable semantic identity of one mutable workflow location.
@@ -102,15 +102,11 @@ pub enum StateSemanticRole {
     GenericFeature,
 }
 
-/// State-service facts needed to decide portable snapshot and fork legality.
+/// Membership and semantic classification. The group owns all policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StateServiceParticipation {
     pub group: String,
     pub kind: StateKind,
-    pub rollback_positions: Option<usize>,
-    pub snapshot: bool,
-    pub fork: bool,
-    pub cascade: BTreeSet<String>,
 }
 
 /// Meaning of a declared tensor axis, not a live runtime frontier.
@@ -152,90 +148,79 @@ pub struct ResolvedStateGroupMember {
     pub recurrence: ShapeRecurrence,
 }
 
-/// Resolved manifest declaration. This is not a runtime participant inventory
-/// or proof that a particular backend implements the declared capabilities.
-/// As with the enclosing plan, validate the workflow before using it.
+/// The same management policy with resolved tensor aliases and member seeds.
+/// Neither membership nor the declared interface proves a live recovery cut.
+pub type ResolvedStateGroup = StateGroupContract<ResolvedTensorBinding>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedStateGroup {
-    /// Includes the group's declared lifecycle capabilities and cascade dependencies.
-    pub service: StateServiceParticipation,
+pub struct ResolvedTensorBinding {
+    pub kind: StateKind,
     pub coordinate: Option<StateCoordinateAxis>,
-    pub retention: Option<WindowRetention>,
     pub compression: Option<CompressedRecordContract>,
-    pub extension: Option<Box<StateGroupExtension>>,
     pub layout: String,
+    pub quantization: Option<crate::schema::StateQuantizationContract>,
     pub update: StateUpdate,
     pub logical_lengths: Option<StateIdentity>,
     pub total_length: Option<String>,
-    pub reuse: StateReuse,
-    pub checkpoint: Option<StateCheckpointContract>,
     pub members: BTreeMap<String, ResolvedStateGroupMember>,
     /// Component -> semantic cell -> graph port contract.
     pub ports: BTreeMap<String, BTreeMap<String, ResolvedStatePort>>,
 }
 
-impl ResolvedStateGroup {
-    fn new(name: &str, group: &StateGroupContract) -> Self {
-        let domain = match group.kind {
+impl From<&TensorStateGroup> for ResolvedStateGroup {
+    fn from(group: &TensorStateGroup) -> Self {
+        let domain = match group.binding.kind {
             StateKind::CompressedAttention => StateCoordinateDomain::CompressedRecords,
             StateKind::Encoder | StateKind::CrossAttention => StateCoordinateDomain::EncoderSource,
             _ => StateCoordinateDomain::Sequence,
         };
         Self {
-            service: StateServiceParticipation {
-                group: name.to_owned(),
-                kind: group.kind,
-                rollback_positions: group.capabilities.rollback_positions,
-                snapshot: group.capabilities.snapshot,
-                fork: group.capabilities.fork,
-                cascade: group.capabilities.cascade.clone(),
-            },
-            coordinate: group
-                .sequence_axis
-                .map(|axis| StateCoordinateAxis { domain, axis }),
+            recovery: group.recovery.clone(),
             retention: group.retention,
-            compression: group.compression,
             extension: group.extension.clone(),
-            layout: group.layout.clone(),
-            update: group.update.clone().unwrap_or(StateUpdate::Append),
-            logical_lengths: group.logical_lengths.clone().map(StateIdentity),
-            total_length: group.total_length.clone(),
             reuse: group.reuse,
             checkpoint: group.checkpoint.clone(),
-            members: BTreeMap::new(),
-            ports: group
-                .ports
-                .iter()
-                .map(|(component, ports)| {
-                    let ports = ports
-                        .iter()
-                        .map(|(cell, port)| {
-                            let aliasing = if port.access.is_read_write() {
-                                group.aliasing
-                            } else {
-                                StateAliasing::Forbidden
-                            };
-                            (
-                                cell.clone(),
-                                ResolvedStatePort {
-                                    port: port.clone(),
-                                    aliasing,
-                                },
-                            )
-                        })
-                        .collect();
-                    (component.clone(), ports)
-                })
-                .collect(),
+            binding: ResolvedTensorBinding {
+                kind: group.binding.kind,
+                coordinate: group
+                    .binding
+                    .sequence_axis
+                    .map(|axis| StateCoordinateAxis { domain, axis }),
+                compression: group.binding.compression,
+                layout: group.binding.layout.clone(),
+                quantization: group.binding.quantization.clone(),
+                update: group.binding.update.clone().unwrap_or(StateUpdate::Append),
+                logical_lengths: group.binding.logical_lengths.clone().map(StateIdentity),
+                total_length: group.binding.total_length.clone(),
+                members: BTreeMap::new(),
+                ports: group
+                    .binding
+                    .ports
+                    .iter()
+                    .map(|(component, ports)| {
+                        let ports = ports
+                            .iter()
+                            .map(|(cell, port)| {
+                                let aliasing = if port.access.is_read_write() {
+                                    group.binding.aliasing
+                                } else {
+                                    StateAliasing::Forbidden
+                                };
+                                (
+                                    cell.clone(),
+                                    ResolvedStatePort {
+                                        port: port.clone(),
+                                        aliasing,
+                                    },
+                                )
+                            })
+                            .collect();
+                        (component.clone(), ports)
+                    })
+                    .collect(),
+            },
         }
     }
-}
-
-/// Snapshot and fork eligibility of a cell's complete semantic value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StateSnapshotParticipation {
-    pub snapshot: bool,
-    pub fork: bool,
 }
 
 /// Whether a state cell must join the invocation transaction.
@@ -260,7 +245,6 @@ pub struct ResolvedStateCell {
     pub writers: Vec<StateWriter>,
     pub update: StateUpdateRelation,
     pub final_writer: Option<StateFinalWriter>,
-    pub snapshot: StateSnapshotParticipation,
     pub transaction: StateTransactionParticipation,
 }
 
@@ -269,9 +253,34 @@ pub struct ResolvedStateCell {
 pub struct ResolvedStatePlan {
     cells: BTreeMap<String, ResolvedStateCell>,
     groups: BTreeMap<String, ResolvedStateGroup>,
+    opaque: crate::ResolvedOpaqueSlots,
     carry_sources: BTreeMap<(String, String), StateCarrySource>,
     terminal_candidates: BTreeMap<String, BTreeSet<TerminalCandidate>>,
     flow_errors: Vec<String>,
+}
+
+/// Resolve directed consistency edges without recursion. The visited set
+/// bounds work on hybrid models whose groups form cycles.
+pub(crate) fn recovery_closure<'a>(
+    roots: impl IntoIterator<Item = &'a str>,
+    lookup: impl Fn(&str) -> Option<&'a crate::schema::StateRecovery>,
+) -> Result<BTreeSet<&'a str>, &'a str> {
+    let mut groups = BTreeSet::new();
+    let mut pending = Vec::new();
+    for root in roots {
+        if groups.insert(root) {
+            pending.push(root);
+        }
+    }
+    while let Some(name) = pending.pop() {
+        let policy = lookup(name).ok_or(name)?;
+        for dependency in &policy.coordinate_with {
+            if groups.insert(dependency.as_str()) {
+                pending.push(dependency);
+            }
+        }
+    }
+    Ok(groups)
 }
 
 impl ResolvedStatePlan {
@@ -290,19 +299,31 @@ impl ResolvedStatePlan {
             .filter(|(_, cell)| cell.lifecycle.scope == WorkflowStateScope::Session)
     }
 
-    pub fn service(&self, group: &str) -> Option<&StateServiceParticipation> {
-        self.group(group).map(|group| &group.service)
+    /// Resolve the participants of a requested operation. Membership grants
+    /// neither permission nor physical support for the requested cut.
+    /// On error the returned name identifies the missing group.
+    pub fn recovery_groups<'a>(
+        &'a self,
+        roots: impl IntoIterator<Item = &'a str>,
+    ) -> Result<BTreeSet<&'a str>, &'a str> {
+        recovery_closure(roots, |group| self.recovery(group))
     }
 
-    pub fn services(&self) -> impl Iterator<Item = (&str, &StateServiceParticipation)> {
-        self.groups().map(|(name, group)| (name, &group.service))
+    pub fn recovery(&self, name: &str) -> Option<&crate::StateRecovery> {
+        self.tensor_group(name)
+            .map(|s| &s.recovery)
+            .or_else(|| self.opaque.groups().get(name).map(|s| &s.recovery))
     }
 
-    pub fn group(&self, name: &str) -> Option<&ResolvedStateGroup> {
+    pub fn opaque_slots(&self) -> &crate::ResolvedOpaqueSlots {
+        &self.opaque
+    }
+
+    pub fn tensor_group(&self, name: &str) -> Option<&ResolvedStateGroup> {
         self.groups.get(name)
     }
 
-    pub fn groups(&self) -> impl Iterator<Item = (&str, &ResolvedStateGroup)> {
+    pub fn tensor_groups(&self) -> impl Iterator<Item = (&str, &ResolvedStateGroup)> {
         self.groups
             .iter()
             .map(|(name, group)| (name.as_str(), group))
@@ -354,6 +375,20 @@ struct StateFlowAnalysis {
 /// workflow bindings.  This function deliberately does not read
 /// `StateManagement`: allocation policy cannot change dataflow.
 pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
+    match workflow.view().resolve_slots() {
+        Ok(slots) => resolve_with_slots(workflow, slots),
+        Err(error) => {
+            let mut plan = resolve_with_slots(workflow, Default::default());
+            plan.flow_errors.push(error);
+            plan
+        }
+    }
+}
+
+pub(crate) fn resolve_with_slots(
+    workflow: &WorkflowSpec,
+    opaque: crate::ResolvedOpaqueSlots,
+) -> ResolvedStatePlan {
     let flow = analyze_state_flow(workflow);
     let groups = workflow
         .serving
@@ -362,7 +397,7 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
     let mut groups = groups
         .into_iter()
         .flat_map(|groups| groups.iter())
-        .map(|(name, group)| (name.clone(), ResolvedStateGroup::new(name, group)))
+        .map(|(name, group)| (name.clone(), ResolvedStateGroup::from(group)))
         .collect::<BTreeMap<_, _>>();
     let mut cells = BTreeMap::new();
 
@@ -382,15 +417,14 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
         }
 
         let mut update = StateUpdateRelation::Replace;
-        let mut snapshot = StateSnapshotParticipation::default();
         let source = StateSource {
             binding: state.initializer.clone(),
         };
         let mut service = None;
-        if let Some(group) = state
+        if let Some((id, group)) = state
             .service_group
             .as_deref()
-            .and_then(|name| groups.get_mut(name))
+            .and_then(|name| groups.get_mut(name).map(|g| (name, &mut g.binding)))
         {
             group.members.insert(
                 name.clone(),
@@ -399,15 +433,14 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
                     recurrence: state.recurrence.clone(),
                 },
             );
-            service = Some(group.service.clone());
+            service = Some(StateServiceParticipation {
+                group: id.to_owned(),
+                kind: group.kind,
+            });
             update = match &group.update {
                 StateUpdate::Append => StateUpdateRelation::Append,
                 StateUpdate::Replace => StateUpdateRelation::Replace,
                 StateUpdate::IndexedScatter { .. } => StateUpdateRelation::Indexed,
-            };
-            snapshot = StateSnapshotParticipation {
-                snapshot: group.service.snapshot,
-                fork: group.service.fork,
             };
             for (component, aliases) in &group.ports {
                 let Some(alias) = aliases.get(name) else {
@@ -522,7 +555,6 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
                 writers,
                 update,
                 final_writer,
-                snapshot,
                 transaction: StateTransactionParticipation {
                     required: state.class == WorkflowStateClass::Semantic,
                 },
@@ -530,6 +562,7 @@ pub fn resolve_state_plan(workflow: &WorkflowSpec) -> ResolvedStatePlan {
         );
     }
     ResolvedStatePlan {
+        opaque,
         cells,
         groups,
         carry_sources: flow.carry_sources,
@@ -674,7 +707,7 @@ pub fn validate_state_plan(workflow: &WorkflowSpec, plan: &ResolvedStatePlan) ->
         else {
             continue;
         };
-        for (component, aliases) in &group.ports {
+        for (component, aliases) in &group.binding.ports {
             let Some(alias) = aliases.get(name) else {
                 continue;
             };
@@ -781,7 +814,7 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
                 .service_group
                 .as_deref()
                 .and_then(|group| groups.and_then(|groups| groups.get(group)))
-                .and_then(|group| group.ports.get(component))
+                .and_then(|group| group.binding.ports.get(component))
                 .and_then(|aliases| aliases.get(cell))
             else {
                 continue;
@@ -833,6 +866,7 @@ fn analyze_state_flow(workflow: &WorkflowSpec) -> StateFlowAnalysis {
             .state_service
             .groups
             .get(state.service_group.as_deref()?)?
+            .binding
             .ports
             .get(component)?
             .get(cell)
@@ -1252,7 +1286,7 @@ fn invocation_matches_cell(
     // invocation of that component unconditionally belongs to `cell_name`.
     let mut competitors: Vec<&str> = Vec::new();
     for group in serving.state_service.groups.values() {
-        let Some(aliases) = group.ports.get(component) else {
+        let Some(aliases) = group.binding.ports.get(component) else {
             continue;
         };
         for (other_cell, other_alias) in aliases {
@@ -1500,6 +1534,44 @@ mod tests {
             .workflow
     }
 
+    #[test]
+    fn recovery_resolves_directed_cycles_and_rejects_missing_groups() {
+        let mut model = workflow(include_str!(
+            "../../../examples/inference_metadata/catalogue/20-qwen3_5-hybrid-speculative-decoding.yaml"
+        ));
+        let groups = &mut model.serving.as_mut().unwrap().state_service.groups;
+        for (root, deps) in [
+            ("attention_kv", vec!["linear_recurrence"]),
+            ("linear_recurrence", vec!["causal_conv"]),
+            ("causal_conv", vec!["linear_recurrence"]),
+        ] {
+            groups.get_mut(root).unwrap().recovery.coordinate_with =
+                deps.into_iter().map(str::to_owned).collect();
+        }
+        let plan = resolve_state_plan(&model);
+        assert_eq!(
+            plan.recovery_groups(["attention_kv", "attention_kv"])
+                .unwrap(),
+            BTreeSet::from(["attention_kv", "causal_conv", "linear_recurrence"])
+        );
+        assert_eq!(
+            plan.recovery_groups(["causal_conv"]).unwrap(),
+            BTreeSet::from(["causal_conv", "linear_recurrence"])
+        );
+        model
+            .serving
+            .as_mut()
+            .unwrap()
+            .state_service
+            .groups
+            .remove("causal_conv");
+        let plan = resolve_state_plan(&model);
+        assert_eq!(
+            plan.recovery_groups(["attention_kv"]).unwrap_err(),
+            "causal_conv"
+        );
+    }
+
     fn split_representation_workflow() -> WorkflowSpec {
         serde_yaml::from_str(
             r#"
@@ -1574,18 +1646,19 @@ serving:
   state_service:
     groups:
       memory:
-        kind: recurrent
-        layout: bw
-        update: { kind: replace }
-        ports:
-          first:
-            memory: { input: state, output: state }
-          convert:
-            memory: { input: state, output: state }
-          last:
-            memory: { input: state, output: state }
-          restore:
-            memory: { input: state, output: state }
+        binding:
+          kind: recurrent
+          layout: bw
+          update: { kind: replace }
+          ports:
+            first:
+              memory: { input: state, output: state }
+            convert:
+              memory: { input: state, output: state }
+            last:
+              memory: { input: state, output: state }
+            restore:
+              memory: { input: state, output: state }
 "#,
         )
         .expect("split representation workflow")
@@ -1673,6 +1746,7 @@ serving:
             .groups
             .get_mut("linear_accumulator")
             .expect("fixture declares state group")
+            .binding
             .ports
             .get_mut("model")
             .expect("fixture declares state ports")
@@ -1732,6 +1806,7 @@ serving:
             .groups
             .get_mut("linear_accumulator")
             .expect("fixture declares state group")
+            .binding
             .ports
             .get_mut("model")
             .expect("fixture declares state ports")
@@ -1894,7 +1969,10 @@ serving:
             .groups
             .get_mut("memory")
             .expect("fixture declares memory group");
-        group.ports = std::mem::take(&mut group.ports).into_iter().rev().collect();
+        group.binding.ports = std::mem::take(&mut group.binding.ports)
+            .into_iter()
+            .rev()
+            .collect();
 
         assert_eq!(
             resolve_state_plan(&workflow),

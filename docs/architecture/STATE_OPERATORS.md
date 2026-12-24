@@ -1,6 +1,425 @@
-# Experimental functional state operators
+# Functional state operators
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
+
+## Decision C and delivery plan
+
+[The architecture decision](https://github.com/justinchuby/nxrt/issues/4779)
+makes a state version a graph value. A management slot can span invocations.
+A transaction can publish changes to several slots together. Only the store
+knows the physical representation. A plan-local `StateValueId` identifies a
+definition in one checked graph. Never use it as a stable slot, a request
+handle or a key across graph rewrites.
+
+```text
+native opaque graph ports     external tensor ports
+  resolve op schemas             prove equivalence
+            |                         |
+            +------- version edges ---+
+                         |
+                 provider selection
+                    /          \
+             native region    tensor lowering
+                    \          /
+                immutable results
+                  /            \
+        caller selects     managed transaction
+```
+
+Delivery order and acceptance gates
+
+1. [Graph semantics](https://github.com/justinchuby/nxrt/issues/4200).
+   Normalize dependencies independently of the source operands. Preserve
+   branches, old readers and multiple reads of a single successor. Replace
+   the v1 experiment with native opaque input and output ports under a new
+   domain revision. Reject obsolete signatures. Save and reload one artifact,
+   then compare two invocations, retained forks and explicit exports on a
+   direct CPU claim and tensor fallback. Only lower when needed.
+2. [Invocation and metadata](https://github.com/justinchuby/nxrt/issues/4788).
+   Run the bare graph with weights and caller-provided values alone. Return
+   named results without implicit feedback. Explicit in-memory or packaged
+   bindings authorize managed execution. Migrate the schema, producers,
+   consumers and fixtures together. Keep tensor recurrence on tensor
+   bindings. A group declares retention and coordination requirements.
+3. [Execution and lifetime](https://github.com/justinchuby/nxrt/issues/4186).
+   Coordinate shared resources, pins, completion and publication across
+   sessions. Prove each required recovery outcome against live stores.
+   Check cancellation and mixed-state recovery against serial execution.
+4. [Distribution](https://github.com/justinchuby/nxrt/issues/4788).
+   Run and serve the same graph from a self-contained package. Test directory
+   and ZIP loading offline, chat and non-language workflows, isolated requests,
+   streaming and cancellation. Leave adaptive compression deferred.
+
+The initial native profile covers bounded FP32 append and attention. Its
+schema, [Mobius authoring](MOBIUS_MODELING.md#authoring-native-kv), shared
+plan, [raw invocation](#named-invocation-without-a-manifest), CPU page dispatch
+and tensor lowering are available. Managed packages and migration of
+existing tensor model families are separate delivery steps.
+
+## Named invocation without a manifest
+
+A caller that owns the loop supplies one `KvOwner` per native input.
+Use the same authority for the same logical resource in compatible
+sessions. Giving two owners the same dimensions or the same allocator
+does not authorize handoff. Cloning an owner grants compatibility but
+does not give anyone a live value. Only the caller chooses which version
+to supply next.
+
+```rust
+// The graph and its external weights come from the ordinary ONNX loader.
+// providers is a caller-selected ExecutionProviderOrder.
+let owner = KvOwner::dense(4096.try_into()?);
+let mut session = InvocationSession::new(
+    graph, weights, providers, &[("history", owner.clone())],
+)?;
+let initial = session.empty("history")?;
+let first = session.invoke(&prompt, &[("history", &initial)])?;
+let prefix = first.state("next")?.clone();
+drop(first);
+let a = session.invoke(&left, &[("history", &prefix)])?;
+let b = session.invoke(&right, &[("history", &prefix)])?;
+let context = a.tensor("context")?;
+let [k, v] = b.state("next")?.export()?;
+```
+
+Use `inputs()` and `outputs()` to inspect original names and types. For
+KVCache, inspect the qualified opaque type, caller limit and inferred
+logical dimensions. `requirements.empty_history()` reports when a complete
+empty value can be requested from the graph facts alone. Supply missing
+facts with `empty_with` or pass an explicit FP32 pair to `initial`. A
+direct reader of an input needs a nonempty history. A read-only call
+returns ordinary outputs without a dummy successor. `StateValue` pins
+the backing after its producer is gone. `export` returns independent
+Host tensors. No version is published by `invoke`.
+
+```text
+     typed bindings + caller-owned retained history
+                           |
+             original plan checks shapes, capacity,
+                 masks and each successor length
+                    /                   \
+       claimed single row            tensor provider
+         private page fork       map opaque ports to K,V
+          shared readers           execute and import
+                    \                   /
+                named outputs and immutable versions
+```
+
+For page-backed execution use `KvOwner::with_store(limit, store)` with
+an `Arc<PagedKvStore>`. The adapter currently supports a single layer
+and batch one with FP32 rows. A complete compatible claim uses the
+existing EP row compiler. It appends into a private fork, without
+exporting the parent. For dynamic graphs the first wider call builds
+and caches a tensor projection. A later single row can still take the
+direct path. `row_provider()` and `has_tensor_projection()` distinguish
+these capabilities. A declined claim, an uncovered graph or an explicit
+dense owner uses tensor execution. This can materialize full histories.
+A failed dispatch or allocation returns an error and drops the candidate.
+It cannot trigger another execution or change a retained value.
+
+The [executable examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
+cover different session lifetimes, paged forks, a tensor-only provider,
+alternating dynamic chunk sizes, nonzero read-only inputs and page limits.
+Ordinary tensor-only applications continue using `InferenceSession::run`.
+
+## Managed slots in memory
+
+A caller can also give a session the right to advance a specific slot.
+The slot name survives changes to graph port names. Both sessions must
+agree on the owner and accept the concrete history. The binding names
+one successor descended from the exact input. An identically shaped
+sibling of another input cannot substitute for that successor.
+
+```rust
+// producer and consumer are InvocationSessions built with the same owner.
+let mut a = producer.bind_slots(&[SlotBinding {
+    slot: "history", input: "old", successor: Some("updated"),
+}])?;
+let mut b = consumer.bind_slots(&[SlotBinding {
+    slot: "history", input: "past", successor: Some("present"),
+}])?;
+let head = StateSlots::start(&[("history", a.session().empty("old")?)])?;
+let first = a.run(head.reserve(&head.version()?)?, &prompt)?;
+let branch = first.state.fork();
+let ticket = head.reserve(first.state.version())?;
+let pending = b.stage(ticket, &step)?;
+let committed = pending.publish()?;
+// branch still starts at the first call. committed.state pins the second.
+```
+
+```text
+   pin of {history, auxiliary} ──────────► reader or independent fork
+              │
+       reserve once
+              │
+   invoke with both original values
+              │
+   stage selected successors privately ──► cancel / drop / error
+              │                              old head remains
+       publish once
+              │
+     new pin + named tensors
+```
+
+One handle defines the atomic publication scope. An entrypoint may
+touch a subset of its slots. Unchanged members keep their original
+versions. A tensor projection may compute all branches, but imports
+only the selected state results into the store. Use raw `invoke` to
+keep more than one successor of an input. A read-only binding uses
+`successor: None` and requires no update of that input in the plan.
+When all bindings are read-only, call `read(&pin, &inputs)` even while
+a writer is active. No epoch advances. A managed writer uses `run` or
+`stage` and `publish`. Keep the ticket's cancellation handle or receipt
+before moving it into the call. State and tensor results become visible
+together on success.
+
+See the [multi-slot tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
+for rollback on a second-slot allocation failure, read-only access,
+cross-session forks and explicit branch selection with a one-page budget.
+
+### Selecting a retained outcome
+
+A component invocation is an observable boundary. The runtime cannot assume
+that it represents one token, one frame, or one call of every component.
+A four-row append with a single successor gives one outcome. To offer every
+intermediate choice, supply those boundaries or use a store that proves
+exact recovery inside the operation.
+
+```text
+committed head H0 ────────────── readers keep seeing H0 ───────────┐
+       │ reserve once                                            │
+       ▼                                                         │
+    {a1,b0} ──► {a2,b2} ──► {a3,b2} ──► {a4,b4}                 │
+                   │ choose second                               │
+                   └── revalidate writer ───► H1 = {a2,b2} ◄────┘
+                            abort leaves H0 in place
+```
+
+With `ManagedComponents`, the caller can explicitly retain several results.
+
+```rust
+let base = state.snapshot()?;
+let proposal = components.stage("advance", &state, base.version(), 4.try_into()?, &first)?;
+let proposal = components.advance("populate", proposal, &second)?;
+let proposal = components.advance("advance", proposal, &third)?;
+let proposal = components.advance("populate", proposal, &fourth)?;
+let (accepted, outputs) = proposal.publish(2.try_into()?)?;
+let restored_version = state.restore(accepted.version(), &base)?;
+```
+
+`publish` returns the selected invocation's tensor outputs and a pin on the
+complete committed bundle. Dropping the proposal rejects all invocations
+and preserves the base epoch. `restore` checks the expected head and the
+snapshot lineage, then publishes the retained data at a fresh epoch.
+Forking a snapshot starts a separate lineage and requires branch permission
+from every group in the bundle.
+
+`inspect` borrows provisional tensors for a decision. Do not expose those
+tensors to a client as committed output. Each retained step holds its outputs
+and immutable slot values, which can include full histories on a dense
+provider. The explicit limit bounds the number of steps. Allocation or
+capacity failure aborts the entire attempt. The single-call path retains
+no trajectory. Direct session callers can opt in with
+`PendingInvocation::retain` under their own write ticket.
+
+The [recovery tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+compare every choice against serial execution with native page access and
+tensor lowering, including a secondary slot with a different initial length.
+
+### Running a mixed workflow
+
+Use `nxrt_engine::managed::ManagedWorkflow` when the **workflow** chooses
+the order of calls. For example, a loop can add a delta to a running tensor,
+append the new value to two opaque histories, then read one of them after
+the loop. Publishing each graph call independently would let a failing reader
+leave both histories ahead of the accumulator. The unit of publication is one
+complete workflow turn.
+
+```text
+committed tensor cells                  immutable slot map
+         |                                     |
+   interpreter carries                 private Arc on write
+         |                                     |
+         +--- loop { Add -> append } -> read --+
+                            |
+                   validate emitted values
+                   race with cancellation
+                            |
+               one exclusive commit and return
+```
+
+```rust,ignore
+let mut program = ManagedWorkflow::bind(
+    workflow.view(), opaque_sessions, tensor_sessions, allocator, scope,
+)?;
+let mut state = program.start(&[])?; // all slots declare empty
+let output = program.run_tensors(&mut state, inputs)?;
+let mut branch = program.fork(&state)?;
+let alternative = program.run_tensors(&mut branch, other_inputs)?;
+```
+
+Bind one `InvocationSession` per graph using slots and one ordinary
+`InferenceSession` per remaining invoked graph. The caller supplies the
+sessions and their funding. The plan validates port names, slot types and
+owners before starting. Tensor values cross the Host bridge. Opaque values
+stay with their owners. Each state owns its interpreter worker, while the
+program reuses the compiled plan and graph sessions serially. Fork copies
+committed tensor state and output cursors and shares immutable slot values.
+Every group must allow the fork.
+
+Use `run` with a generation control for cancellation. The state already
+identifies the session. A failed graph, invalid output or cancellation before
+commit drops the private frame. The final slot swap is infallible and runs
+under exclusive access before delivery. This entry point supports one logical
+request, whole slots, fixed graphs, explicit tensor carries and commit-only
+output. It excludes row selection, private tensor kernel state, artifact
+feeds, external effects and groups requiring storage services.
+
+The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow.rs)
+check same-turn visibility, page release, cancellation, capacity exhaustion,
+isolation and independent forks.
+
+### Opening a managed package
+
+A selected program can own its graph bindings. The application supplies
+providers, allocation scopes, history limits and optional per-slot storage
+overrides. The directory or single .nxpkg file supplies the program and the model files.
+
+```text
+inference_metadata.json  -> select root or named program
+                            walk calls, loops and alternatives
+                                 |
+            +--------------------+----------------------+
+        sum.onnx            populate.onnx          inspect.onnx
+        tensor            opaque A,B -> A',B'       reads A'
+            |                    |
+            +-- one bias.bin map +       shared across both graph loaders
+                                 |
+                        ManagedWorkflow
+                         /            \
+                  worker A         worker B
+                  private state    private state
+```
+
+```rust,ignore
+let mut program = ManagedWorkflow::open_package(root, None, options)?;
+let mut state = program.start(&[])?; // empty slots, package-defined tensor seed
+let output = program.run_tensors(&mut state, inputs)?;
+let [keys, values] = state.export_kv("left")?; // independent Host copies
+```
+
+For a required slot use `program.initial_kv("left", [k, v])?` and pass
+`&[("left", initial)]` to `start`. All consumers constrain the import.
+Changing owners requires a new import. No provider handle appears on disk.
+
+The loader accepts one native inference metadata file, bounded by the
+caller's text limit. It validates the document, resolves only the selected
+graph closure and loads explicitly declared tokenizer assets. It uses the
+same compiled bindings as the in-memory API. The source graph keeps opaque
+ports through admission. An FP32 bias Add on a public rank-four row can
+prove its shape when the immutable bias cannot expand any axis. The graph
+still executes that Add. Declared tensor dtypes, ranks and fixed axes must
+agree with known graph facts. Symbolic extents are checked at execution.
+
+Keep the root and all payloads immutable while in use. Canonical payloads
+must stay under the root. Programs retain their mapping grants and share
+read-only assets across workers. This API requires explicit
+state and fixed ONNX components. It excludes external effects, custom
+preprocessing, adapter services, speculative drivers, hardware requirements
+and artifact-valued input feeds. An archive supplies binary ONNX graphs, optional standalone JSON
+tokenization and STORE external data. Use directories for keyed containers.
+The loader reads the selected members and checks CRC before use, including
+one complete pass over each selected external file. It maps the exact byte
+interval from the same open file without extracting files. The host remains
+responsible for provenance and immutability.
+
+The [relocation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+removes the original directory and compares three successive outputs and
+each committed K and V against explicit invocations. It also checks a
+nonzero seed, paged and dense slots, one external mapping and rejection
+of a bias that would change the number of rows.
+
+### Running a packaged chat profile
+
+The workflow defines a token transition. The chat profile tells the engine
+how to turn messages into calls and where to read scores. A graph sees the
+same inputs whether it is processing a prompt or generating a reply.
+
+```text
+messages -> template -> tokenizer -> prompt IDs
+                                          |
+                                     one ID at a time
+                                          v
+                                +---------------------+
+                                | workflow + private  |<-- next non-EOS ID
+                                | state for this call |          |
+                                +---------------------+          |
+                                          |                      |
+                                     final row --------------> argmax
+```
+
+Example fields alongside a workflow with input `token` and output `scores`
+in `inference_metadata.yaml`:
+
+```yaml
+package:
+  tokenizer:
+    vocab_size: 6
+    artifacts: [{location: tokenizer.json}]
+    special_tokens: {eos_token_id: [5]}
+profiles:
+  text:
+    kind: chat
+    version: "1"
+    generation_affecting: true
+    chat: {template: chat.jinja, token_input: token, streaming: true}
+    outputs: {logits: scores}
+```
+
+```rust,ignore
+let limits = ChatLimits { template: template_limits, reply_bytes: 8192.try_into()? };
+let mut chat = ManagedChat::open_package(root, Some("text"), options, limits)?;
+let reply = chat.complete(&[ChatMessage::user("hello")], 8.try_into()?, &control)?;
+```
+
+Use `None` for a unique supported chat profile. Set `chat.workflow` to
+select an additional program. The profile references workflow IDs, so the
+application alias and graph port names can differ. The input is a required
+application int64 [1,1] tensor. Other inputs must be literals. The logits
+output supplies one Host float32 row [1,V] or [1,1,V] over contiguous
+tokenizer IDs. V1 uses one standalone JSON tokenizer. The template owns
+special-token insertion. It receives the declared BOS and first EOS
+spellings and the generation prompt flag. All declared EOS IDs stop decoding.
+
+Each call reserves room in its logical token budget for the complete prompt
+and the requested reply. The engine advances a fresh worker for each ID,
+including the last generated ID at the length limit. EOS terminates before
+feedback. Cancellation or failure drops the private worker. Success returns
+text, IDs, the stop reason and the resulting state together. V1 supports
+greedy text and rejects generation settings and tool protocols.
+
+Set `chat.streaming` to true to also offer incremental delivery. It defaults
+to false. Both calls use the same request-scoped decoder and reply byte limit.
+A decoder can buffer partial UTF-8 or defer context-dependent text until EOS.
+Each nonempty delta has one commit receipt. The sink can apply backpressure
+by blocking, or terminate the request by returning an error.
+
+```rust,ignore
+let stream = StreamingGenerationControl::new();
+let (terminal, reply) = chat.stream(&messages, max_tokens, &stream, |receipt, delta| {
+    send_text(receipt.id().get(), delta)
+})?;
+```
+
+Use a fresh authority per stream. Cancellation preserves previously delivered
+text and prevents later commits. The terminal receipt and the final state
+are available only on success. An immediate EOS produces zero text receipts
+and one terminal receipt. A retry begins with fresh history.
+
+Use the [relocatable fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/chat.rs)
+to compare both storage formats against explicit state transitions.
+
+## Version semantics
 
 A stateful computation describes a transition. For instance, two decoders can
 extend one prefix differently while a third request reads the original. Choosing
@@ -9,13 +428,13 @@ The caller retains the old version until it chooses a successful successor.
 A model never obtains a writable pointer, a session identity or a page table.
 
 ```text
-                     s0 = KVImport(past K, past V)
+                     s0 = graph input KVCache
                       |           |              |
                 append A      append B      read old
                       |           |              |
                      sA          sB              Y0
                     /  \        /  \
-                 read export  read export ------> present K,V
+                 read return  read return ------> named state outputs
                    |            |
                    YA           YB
 ```
@@ -654,11 +1073,12 @@ The fixture is a correctness check. It provides no evidence of GPU speedup.
 
 Each transition consumes an explicit input and produces a candidate. A
 caller may publish, branch or discard it. No model file carries live state.
-Mobius can express all six families in standard ONNX. Only the bounded KV
-profile has an additional experimental encoding.
+Mobius can express all six families as standard ONNX. For native FP32 KV,
+use the typed graph input and functional operations below.
 
 |Mobius operation|What crosses the call boundary|What a reader can recover|
 |---|---|---|
+|`KvState::append`, `KvState::attention`|One opaque version and optional mask|Keep the input or any successor. A reader returns only its context.|
 |`kv_append`, `kv_attention`|K and V, plus caller-provided visibility when needed|An append preserves the old prefix. Indexed writes require their own positions and valid lengths.|
 |`linear_attention`|One matrix [B,Hv,Dk,Dv]|With trajectory enabled, cut k>0 uses entry k−1. Cut zero uses the input. Otherwise replay from a retained checkpoint.|
 |`causal_conv`|The last dilation × (kernel−1) raw samples per channel|After L samples, take [L,L+history) of the joined input. A zero-length chunk preserves history.|
@@ -676,33 +1096,16 @@ fork and reset, and measures the cost against ordinary tensor feedback.
 A successful export does not grant
 a provider permission to mutate or publish any of these results.
 
-## How to opt in
+## Two graph entry points
 
-```text
-Mobius typed builder                 External standard ONNX
-   |            |                       | + caller's KvFeedback
-   |            +-- Portable            |   paired Concat or Attention feedback
-   |                (default)           |
-ExperimentalV1                          |
-   | validated domain v1                |
-   +--------------------+---------------+
-                        v
-                 KvPlan + tensor graph
-                        |
-                concrete binding checks
-                        |
-            ordinary EP preparation and run
-                        |
-                caller-owned candidates
-```
-
-- `GraphBuilder::finish_component()` emits standard ONNX opset 29.
-  `finish_component_with_encoding(StateEncoding::ExperimentalV1)` records the
-  author's exact operand IDs and validates them against the completed graph.
-  An unsupported state transition fails the explicit request. A stateless
-  component needs no domain import.
-- For an experimental graph use `SessionBuilder::build_state_graph`. For a
-  portable graph use ordinary `model_graph`, or request additional checks with
+- For native KV, load the graph once. Supply a positive logical capacity
+  per opaque input via `NativeKvInput`. Call `inspect_kv` to validate the
+  graph without changing it. `KvPlan::bind_with_states` checks the actual
+  history dimensions, lengths and tensor operands before use. A read of
+  the parent still observes the old length, even after another consumer
+  appends. A read-only graph needs no successor.
+- For tensor feedback, `GraphBuilder::finish_component()` emits opset 29.
+  Run this graph using ordinary `model_graph`, or request guards with
   `build_kv_graph` and a nonempty slice of `KvFeedback` declarations. Supply
   exact past and present pairs and a positive bound for each group. All
   requested pairs must match in a single traversal. A repeated port, swapped
@@ -718,36 +1121,38 @@ ExperimentalV1                          |
 - `StateSession::run` checks actual bindings before provider execution. One
   session can service unrelated histories. Passing returned tensors to another
   session requires compatible model semantics and an explicit caller choice.
-  This path expands once and uses ordinary tensor kernels. It offers no implicit
-  publication, in-place mutation, paged storage or physical sharing guarantee.
-- Tools may call `nxrt_ir::state::expand_kv` directly. Keep the returned plan
-  for guarded execution. A standalone ONNX graph is equivalent on the admitted
-  input domain. Standard Concat alone cannot enforce an application capacity.
-  Plan IDs are local to the source graph and cannot identify optimized nodes.
+  This tensor path offers no implicit publication, in-place mutation,
+  paged storage or physical sharing guarantee.
+- For fallback, reference or export, call `nxrt_ir::state::lower_kv`.
+  The returned map projects each source state ID onto two tensor IDs.
+  Bind by this map. Names are generated to avoid collisions. The result
+  carries the native plan because ordinary Concat cannot enforce a logical
+  capacity or guarantee nonempty visibility. Keep the guards on invocation.
+  The mapping is local to this rewrite. Resolve names before serialization.
 
 ## Wire contract
 
-Flat ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 1.
+Flat ONNX IR 14 or newer, standard opset 29 and `pkg.nxrt.state` opset 2.
 Guarded execution requires model precision. An explicit FP16 decoder
 rewrite is rejected even where it would currently be a no-op. Ordinary
 sessions reject the domain before optimization, including a node missing
 its opset import and uses in nested graphs or local functions.
-Only internal SSA edges may have `Opaque(pkg.nxrt.state, KVCache)` type.
-All public ports remain tensors. Functions, control flow, unknown operators
-in the experimental domain, additional domains and overloads are outside this
-profile. Every write has one lossless projection. Any number of readers
-may consume a version. Concrete shapes must agree with all declared symbols.
+State inputs, intermediate versions and returned successors have type
+`opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
+stores no pages, owners, capacities or initializers for these ports. Both
+operators have one result and no attributes. Reject v1, unknown state
+operators, local functions, control flow, extra domains and state overloads.
+Concrete shapes must agree with all declared symbols.
 
 |Operation|Contract|Standard expansion|
 |---|---|---|
-|`KVImport(K0,V0) → S`|Positive INT64 `capacity`. FP32 inputs [B,H,P,D] and [B,H,P,Dv]. P may be zero.|Pair of input edges|
+|Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVUpdate(S,K,V,start) → S'`|Full bank P = capacity, FP32 rows 1 ≤ T ≤ P, contiguous Host Int64 start[B]. Required `mode` is `linear` or `circular`. Preserve all unwritten cells.|Two TensorScatter operations with the same start and mode on axis 2|
 |`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L] with at least one visible key per row. Y [B,Hq,U,Dv].|Attention on complete K,V, default scaling and precision, is_causal=0|
-|`KVExport(S') → K',V'`|Lossless projection of the successor. Public and internal tensor readers retain their SSA values.|Use both tensor write results|
+|Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
-Batch, head counts, widths and query length must be positive. Past K/V
-and any explicit KVAttention masks are public inputs. Quantized caches,
+Batch, head counts, widths and query length must be positive. Masks
+are public inputs. Indexed banks, quantized caches,
 recurrent tuples, windows and RNG retain their standard tensor paths.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
@@ -784,7 +1189,7 @@ Batch and row count therefore come from the actual hidden input. The
 runtime can reject an oversized append before running Gemm. A change to
 the permutation or an overridable split vector invalidates the proof even
 if the graph retains the original shape annotations. The standard path
-remains available on recognition miss. An explicit graph must pass admission.
+remains available on recognition miss. Native graphs must pass admission.
 
 ```rust
 let next = g.ops().kv_append(&past, &k, &v)?;
@@ -812,14 +1217,12 @@ feedback. The graph carries the address mode. The runtime has no ring
 layout to infer from a group name or a tensor shape.
 
 ```text
-KVImport ───┬──────────────────────────► old tensor readers via original pair
-            └─ KVUpdate(K, V, start) ──► KVExport ──► new tensor readers
-                           │                   └───► complete K,V feedback
-                   linear or circular
+past K,V ───┬───────────────────────────────► old readers
+            └─ paired TensorScatter writes ──► new readers and full K,V
+                      linear or circular
 ```
 
-An experimental export records the update directly. A portable graph
-can obtain the same guarded write plan when both standard TensorScatter
+A tensor graph obtains the guarded indexed write plan when both TensorScatter
 nodes use sequence axis 2 (also −2 or the default), identical addressing
 and the same start input. The plan checks every offset on every call,
 including identical input shapes. A mode mismatch, different offset
@@ -989,17 +1392,14 @@ uv run --no-project --with onnx==1.24.0 python scripts/verify_state_rng.py targe
 ```
 
 The Rust suite checks branches, invalid inputs and retries on Native CPU.
-Python adds a control graph using standard Attention's past and
-present ports directly. ONNX checks all ten KV graphs structurally and runs
-strict shape inference on the seven standard graphs. NXRT owns custom
-schema validation. ONNX ReferenceEvaluator runs all ten models using
-local Python operators for the three experimental graphs. It checks five steps against a separate FP64 NumPy
-reference, then verifies explicit capacity rejection. The optional vectors
-directory contains ten KV backend-test cases with five datasets each
-and three Philox cases covering three known blocks, five loop invocations
-and six symbolic tensor draws.
-The Python operators illustrate execution on this fixture. The full version,
-type and binding checks live in NXRT.
+Python checks the native opaque signature and adds a control graph using standard Attention's past and
+present ports directly. ONNX checks all four tensor KV graphs structurally
+and runs strict shape inference. ReferenceEvaluator runs five steps per graph
+against an independent FP64 NumPy reference. The optional vectors include
+these twenty datasets plus three Philox cases covering three known blocks,
+five loop invocations and six symbolic tensor draws. Native schema validation,
+direct page execution and tensor lowering have separate Rust tests in
+[the engine suite](../../crates/nxrt-engine/tests/state_kv_pages.rs).
 K and V must match exactly. Context uses absolute and relative tolerance 2e-5.
 The [CPU and Metal probe](../validation/state-kv/README.md) records placement,
 latency, memory and transfer counters. Invocations without value guards may reuse
@@ -1248,12 +1648,12 @@ also covers an unaligned file range and failure after loading the taps.
 
 ## Opt-in CPU page execution
 
-`nxrt_ir::state::KvRowRegion::probe` borrows the source graph.
-Pass `None` for an experimental graph or a declared `KvFeedback` for the
-standard graph. A declined region leaves the tensor path available. The
+Use `KvRowRegion::native` for a typed graph and `KvRowRegion::probe` with
+`KvFeedback` for tensor inputs. Both borrow the graph. A malformed native
+graph is an error. A declined region leaves tensor execution available. The
 probe grants no access to a cache. It accepts only a closed single-layer
 append followed by one or more reads of its successor. All context
-outputs precede the two state outputs. No extra computation may be skipped.
+outputs precede the opaque successor or the projected K,V pair. No extra computation may be skipped.
 
 ```text
 committed parent ── fork ── append one row ── read Q1, Q2, ...
@@ -1266,7 +1666,7 @@ committed parent ── fork ── append one row ── read Q1, Q2, ...
 ```
 
 ```rust
-let region = KvRowRegion::probe(&graph, feedback)
+let region = KvRowRegion::native(&graph, binding)
     .map_err(anyhow::Error::msg)?.expect("closed KV step");
 let selection = StateProgram::select(region, &[&provider])?;
 // Inspect selection.declines before choosing a tensor fallback on a miss.
@@ -1524,7 +1924,7 @@ The engine appends each row to a private fork. It can then serve every
 reader from one frozen replica without computing CPU attention first.
 
 ```text
-standard graph + feedback    experimental v1
+standard graph + feedback    native opaque ports
               └───────┬─────────┘
                   KvRowRegion
                       │   reserve expected versions

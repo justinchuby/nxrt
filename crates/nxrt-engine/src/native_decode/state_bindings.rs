@@ -95,8 +95,13 @@ fn private_incoming_use(graph: &Graph, input: ValueId) -> Option<(NodeId, u32)> 
 
 // Admit only an actual compiled partition whose state output is a Scatter
 // of its own input. The only source of indices is the decoder's position port.
-fn fixed_slot_partition(graph: &Graph, past: &str, present: &str, positions: &str) -> Option<()> {
-    let producer = fixed_kv_partition(graph, past, present, positions, true, false)?;
+fn fixed_slot_partition(
+    session: &InferenceSession,
+    past: &str,
+    present: &str,
+    positions: &str,
+) -> Option<()> {
+    let producer = fixed_kv_partition(session, past, present, positions, true, false)?;
     nxrt_session::plugin_interop::plugin_supports_host_alias(
         producer, past, present, positions, 2, 1,
     )
@@ -263,13 +268,14 @@ fn check_position_axes(graph: &Graph, body: &Graph, scatter: &nxrt_ir::Node) -> 
 }
 
 fn fixed_kv_partition<'a>(
-    graph: &'a Graph,
+    session: &'a InferenceSession,
     past: &str,
     present: &str,
     positions: &str,
     single_slot: bool,
     shared_tail_shape: bool,
 ) -> Option<&'a nxrt_ir::Node> {
+    let graph = session.graph();
     let past_id = graph
         .inputs()
         .iter()
@@ -287,7 +293,15 @@ fn fixed_kv_partition<'a>(
     {
         return None;
     }
-    let body = nxrt_session::plugin_interop::plugin_shape_graph(graph.node(producer))?;
+    // A mixed plan exposes source nodes here. Only caller-sized outputs
+    // have a routed projection. Require the actual compiled writer and
+    // keep kernel-sized and single-slot paths on their original contracts.
+    let writer = if shared_tail_shape {
+        session.host_alias_writer(past, present, positions)?
+    } else {
+        graph.node(producer)
+    };
+    let body = nxrt_session::plugin_interop::plugin_shape_graph(writer)?;
     let input = body
         .inputs()
         .iter()
@@ -311,7 +325,7 @@ fn fixed_kv_partition<'a>(
         single_slot,
         shared_tail_shape,
     )?;
-    Some(graph.node(producer))
+    Some(writer)
 }
 
 fn has_capture(graph: &Graph, value: ValueId) -> bool {
@@ -851,9 +865,7 @@ impl NativeStateBindings {
             let single_slot_alias = aliasable
                 && positions.is_some_and(|positions| match multi_slot_alias {
                     Some(proof) => proof.permits(session, input, output, positions, 1),
-                    None => {
-                        fixed_slot_partition(session.graph(), input, output, positions).is_some()
-                    }
+                    None => fixed_slot_partition(session, input, output, positions).is_some(),
                 });
             let verify_contract = positions
                 .filter(|_| {
@@ -866,7 +878,7 @@ impl NativeStateBindings {
                 })
                 .and_then(|positions| {
                     if let Some(rows) =
-                        fixed_kv_partition(session.graph(), input, output, positions, false, false)
+                        fixed_kv_partition(session, input, output, positions, false, false)
                             .and_then(|node| {
                                 nxrt_session::plugin_interop::plugin_host_kv_tail_rows(
                                     node, input, output, positions,
@@ -876,7 +888,7 @@ impl NativeStateBindings {
                         return Some((rows, VerifyOutputPolicy::KernelSized));
                     }
                     let node =
-                        fixed_kv_partition(session.graph(), input, output, positions, false, true)?;
+                        fixed_kv_partition(session, input, output, positions, false, true)?;
                     if let Some(rows) = nxrt_session::plugin_interop::plugin_host_retained_kv_tail_rows(
                         node, input, output, positions,
                     ) {
@@ -1684,6 +1696,22 @@ pub(super) mod fixed_slot_tests {
         tempfile::TempDir,
         Arc<nxrt_session::PluginExecutionProvider>,
     )> {
+        fixture_with_placement(
+            compact,
+            retained,
+            nxrt_session::plugin_interop::PluginPlacement::Exclusive,
+        )
+    }
+
+    #[cfg(unix)]
+    fn fixture_with_placement(
+        compact: bool,
+        retained: bool,
+        placement: nxrt_session::plugin_interop::PluginPlacement,
+    ) -> anyhow::Result<(
+        tempfile::TempDir,
+        Arc<nxrt_session::PluginExecutionProvider>,
+    )> {
         let directory = tempfile::tempdir()?;
         let library = directory
             .path()
@@ -1728,7 +1756,7 @@ pub(super) mod fixed_slot_tests {
                 "HostAliasFailureFixture",
                 "cpu",
                 Default::default(),
-                nxrt_session::plugin_interop::PluginPlacement::Exclusive,
+                placement,
             )?,
             cpu,
         )?);
@@ -1766,7 +1794,7 @@ pub(super) mod fixed_slot_tests {
             )
             .is_some()
         );
-        assert!(fixed_slot_partition(session.graph(), "past", "present", "positions").is_none());
+        assert!(fixed_slot_partition(&session, "past", "present", "positions").is_none());
 
         let history = [1f32, 2., 3., 4.];
         let past = Tensor::from_f32(&[1, 1, 4, 1], &history)?;
@@ -1791,18 +1819,32 @@ pub(super) mod fixed_slot_tests {
     }
 
     #[cfg(unix)]
+    #[derive(Clone, Copy, PartialEq)]
+    enum VerifyGraph {
+        KernelSized,
+        Retained,
+        RetainedWithCpuConsumer,
+    }
+
+    #[cfg(unix)]
     fn verify_fixture_graph(
         hybrid: bool,
         heads: usize,
-        caller_sized: bool,
+        kind: VerifyGraph,
     ) -> anyhow::Result<Graph> {
+        let mixed = kind == VerifyGraph::RetainedWithCpuConsumer;
+        let caller_sized = kind != VerifyGraph::KernelSized;
         use nxrt_mobius::builder::{GraphBuilder, Input, Limits};
 
         let mut graph = GraphBuilder::new(Limits {
             max_nodes: 24,
             max_inline_bytes: 1024,
         });
-        let time = graph.symbol("draft")?;
+        let time = if mixed {
+            2.into()
+        } else {
+            graph.symbol("draft")?
+        };
         let ids = graph.input("ids", DataType::Int64, vec![1.into(), time])?;
         let positions = graph.input("positions", DataType::Int64, vec![1.into(), time])?;
         let past = graph.input(
@@ -1883,6 +1925,18 @@ pub(super) mod fixed_slot_tests {
         graph
             .value_mut(present)
             .set_tensor_facts(DataType::Float16, static_shape([1, 2, 8, 1]));
+        if mixed {
+            let logits = graph.outputs()[1];
+            let neg =
+                graph.create_named_value("scores", DataType::Float32, static_shape([1, 2, 2]));
+            graph.insert_node(nxrt_ir::Node::new(
+                NodeId(90),
+                "Neg",
+                vec![Some(logits)],
+                vec![neg],
+            ));
+            graph.set_outputs(vec![present, neg]);
+        }
         Ok(graph)
     }
 
@@ -1970,6 +2024,122 @@ pub(super) mod fixed_slot_tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn routed_retained_tail_preserves_history_on_failure_retry_and_partial_commit()
+    -> anyhow::Result<()> {
+        let (_dir, plugin) = fixture_with_placement(
+            true,
+            true,
+            nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
+        )?;
+        let session = InferenceSession::builder()
+            .model_graph(
+                verify_fixture_graph(false, 2, VerifyGraph::RetainedWithCpuConsumer)?,
+                Arc::default(),
+            )
+            .execution_provider(plugin)
+            .option("optimization", "none")
+            .build()?;
+        let report = session
+            .heterogeneous_placement_report()
+            .context("expected the retained writer and a CPU logits consumer")?;
+        assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
+        assert!(
+            session
+                .allocate_retained_kv_tail(
+                    "past",
+                    "present",
+                    "ids",
+                    DataType::Float16,
+                    [1, 2, 8, 1],
+                    2
+                )
+                .is_err()
+        );
+        assert!(
+            session
+                .allocate_retained_kv_tail(
+                    "past",
+                    "present",
+                    "positions",
+                    DataType::Float16,
+                    [1, 2, 8, 1],
+                    4
+                )
+                .is_err()
+        );
+        let mut decoder = verify_decoder(session, false, StateKind::Recurrent, "scores")?;
+        decoder.declare_target_verification(nxrt_metadata::TargetVerification::PrefixEquivalent)?;
+        decoder.configure_retained_host_kv_allocator(retained_fixture_resources)?;
+        decoder.decode(&[2, 3], 0)?;
+        let snapshot = decoder.past.clone();
+        let original = snapshot["past"].try_as_host_bytes()?.to_vec();
+        // The same short destination cannot be used by ordinary execution,
+        // or with a draft wider than the actual loan. Neither may write.
+        let mut short = decoder.session.allocate_retained_kv_tail(
+            "past",
+            "present",
+            "positions",
+            DataType::Float16,
+            [1, 2, 8, 1],
+            1,
+        )?;
+        short.write_bytes(0, &[0xa5; 4])?;
+        let ids = nxrt_session::Tensor::from_i64(&[1, 2], &[77, 4])?;
+        let positions = nxrt_session::Tensor::from_i64(&[1, 2], &[2, 3])?;
+        let inputs = [
+            ("ids", ids.borrow_host()?),
+            ("positions", positions.borrow_host()?),
+            ("past", snapshot["past"].borrow_host()?),
+        ];
+        let error = decoder
+            .session
+            .run_host_inputs_with_device_bindings(&inputs, std::slice::from_mut(&mut short))
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("port 'present' expects"),
+            "{error}"
+        );
+        let error = decoder
+            .session
+            .run_host_inputs_with_retained_kv_tails(
+                &inputs,
+                std::slice::from_mut(&mut short),
+                &[("past", "present")],
+                "positions",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("exact draft shape"), "{error}");
+        assert_eq!(short.read_bytes_range(0, 4)?, [0xa5; 4]);
+        let Err(error) = decoder.stage_cpu_verify_tail(&[99, 4], 2) else {
+            bail!("the retained writer must reject the injected failure")
+        };
+        assert!(
+            format!("{error:#}").contains("retained fixture failed before publication"),
+            "{error:#}"
+        );
+        assert_eq!(decoder.current_len(), 2);
+        assert_eq!(snapshot["past"].try_as_host_bytes()?, original);
+
+        // Token 77 rejects any materialization of the full KV output.
+        let (scores, stage) = decoder
+            .stage_cpu_verify_tail(&[77, 4], 2)?
+            .context("expected compact output")?;
+        assert_eq!(scores[0][0], -(3 * 0x3c00 + 2 + 3 + 77) as f32);
+        assert_eq!(scores[1][1], -(4 * 0x4000 + 2 + 3 + 77 + 4) as f32);
+        decoder.finish_cpu_verify_tail(stage, 1)?;
+        assert_eq!(decoder.current_len(), 3);
+        assert_eq!(snapshot["past"].try_as_host_bytes()?, original);
+        let (next, stage) = decoder
+            .stage_cpu_verify_tail(&[77, 5], 3)?
+            .context("expected the accepted prefix to remain registered")?;
+        assert_eq!(next[0][1], -(4 * 0x4000 + 2 + 3 + 77 + 77) as f32);
+        decoder.finish_cpu_verify_tail(stage, 0)?;
+        assert_eq!(decoder.current_len(), 3);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn compact_retained_kv_keeps_snapshot_and_can_verify_after_partial_commit() -> anyhow::Result<()>
     {
         let (_directory, mut decoder) = compact_retained_verify_fixture()?;
@@ -2010,19 +2180,23 @@ pub(super) mod fixed_slot_tests {
         carry_kind: StateKind,
         caller_sized: bool,
     ) -> anyhow::Result<NativeDecodeSession> {
-        use nxrt_metadata::{
-            BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
-            DecoderStatePort, ScalarValue, StateAliasing, StatePortRole, TensorContract,
-        };
         let session = InferenceSession::builder()
             .model_graph(
-                verify_fixture_graph(hybrid, 2, caller_sized)?,
+                verify_fixture_graph(
+                    hybrid,
+                    2,
+                    if caller_sized {
+                        VerifyGraph::Retained
+                    } else {
+                        VerifyGraph::KernelSized
+                    },
+                )?,
                 Arc::new(nxrt_loader::WeightStore::default()),
             )
             .execution_provider(plugin)
             .option("optimization", "none")
             .build()?;
-        let partition = fixed_kv_partition(session.graph(), "past", "present", "positions", false, false)
+        let partition = fixed_kv_partition(&session, "past", "present", "positions", false, false)
             .with_context(|| {
                 let describe = |graph: &Graph| {
                     graph.nodes().values().map(|node| {
@@ -2054,6 +2228,20 @@ pub(super) mod fixed_slot_tests {
             ),
             caller_sized.then_some(3),
         );
+        verify_decoder(session, hybrid, carry_kind, "logits")
+    }
+
+    #[cfg(unix)]
+    fn verify_decoder(
+        session: InferenceSession,
+        hybrid: bool,
+        carry_kind: StateKind,
+        logits: &str,
+    ) -> anyhow::Result<NativeDecodeSession> {
+        use nxrt_metadata::{
+            BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
+            DecoderStatePort, ScalarValue, StateAliasing, StatePortRole, TensorContract,
+        };
         let contract = TensorContract {
             dtype: "float16".into(),
             shape: [1, 2, 8, 1]
@@ -2067,7 +2255,7 @@ pub(super) mod fixed_slot_tests {
         let mut io = DecoderAbi {
             token_input: Some("ids".into()),
             position_ids_input: Some("positions".into()),
-            logits_output: Some("logits".into()),
+            logits_output: Some(logits.into()),
             kv_ownership: Some(KvOwnership::Owned),
             kv_inputs: Some(vec!["past".into()]),
             kv_outputs: Some(vec!["present".into()]),
@@ -2086,7 +2274,7 @@ pub(super) mod fixed_slot_tests {
                 },
                 aliasing: StateAliasing::Forbidden,
                 reuse: Default::default(),
-                capabilities: Default::default(),
+                recovery: Default::default(),
                 quantization: None,
                 ports: vec![DecoderStatePort {
                     input: "past".into(),
@@ -2107,6 +2295,11 @@ pub(super) mod fixed_slot_tests {
             ..Default::default()
         };
         if hybrid {
+            use nxrt_metadata::{
+                BatchLayout, DecoderStateGroup, DecoderStateInitializer,
+                DecoderStateInitializerOrigin, DecoderStatePort, ScalarValue, StateAliasing,
+                StatePortRole, TensorContract,
+            };
             let contract = TensorContract {
                 dtype: "int64".into(),
                 shape: vec![TensorDimension::Fixed(1)],
@@ -2133,7 +2326,7 @@ pub(super) mod fixed_slot_tests {
                 },
                 aliasing: StateAliasing::Forbidden,
                 reuse: Default::default(),
-                capabilities: Default::default(),
+                recovery: Default::default(),
                 quantization: None,
                 ports: vec![DecoderStatePort {
                     input: "counter".into(),
@@ -2185,7 +2378,7 @@ pub(super) mod fixed_slot_tests {
     #[test]
     fn compact_scatter_elements_requires_exact_index_coverage() -> anyhow::Result<()> {
         for (heads, expected) in [(1, false), (2, true)] {
-            let graph = verify_fixture_graph(true, heads, false)?;
+            let graph = verify_fixture_graph(true, heads, VerifyGraph::KernelSized)?;
             let past = graph
                 .inputs()
                 .iter()
@@ -2386,7 +2579,7 @@ pub(super) mod fixed_slot_tests {
         let (_dir, plugin) = fixture_plugin(true, false)?;
         let session = InferenceSession::builder()
             .model_graph(
-                verify_fixture_graph(false, 2, false)?,
+                verify_fixture_graph(false, 2, VerifyGraph::KernelSized)?,
                 Arc::new(nxrt_loader::WeightStore::default()),
             )
             .execution_provider(plugin)
@@ -2394,7 +2587,7 @@ pub(super) mod fixed_slot_tests {
             .build()?;
         assert!(fixed_multi_slot_partition(&session, "past", "present", "positions").is_some());
         assert!(fixed_multi_slot_partition(&session, "past", "present", "ids").is_none());
-        let mut graph = verify_fixture_graph(false, 2, false)?;
+        let mut graph = verify_fixture_graph(false, 2, VerifyGraph::KernelSized)?;
         let past = graph.inputs()[2];
         let positions = graph.inputs()[1];
         let present = graph.outputs()[0];
@@ -2403,7 +2596,7 @@ pub(super) mod fixed_slot_tests {
         assert!(valid(&graph));
         graph.value_mut(positions).set_shape(static_shape([1, 2]));
         assert!(!valid(&graph));
-        let mut graph = verify_fixture_graph(false, 2, false)?;
+        let mut graph = verify_fixture_graph(false, 2, VerifyGraph::KernelSized)?;
         graph.value_mut(past).set_shape(static_shape([1, 1, 8, 1]));
         assert!(!valid(&graph));
         Ok(())

@@ -4,13 +4,14 @@ use crate::schema::{
     EffectTransition, WorkflowBranchEffectMerge, WorkflowCarry, WorkflowLoopCarry,
     WorkflowLoopCarrySource, WorkflowLoopEffect, WorkflowNode, WorkflowSpec, WorkflowStep,
 };
-use crate::state_plan::{ResolvedStatePlan, StateCarrySourceKind, resolve_state_plan};
+use crate::state_plan::{ResolvedStatePlan, StateCarrySourceKind, resolve_with_slots};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompiledWorkflow {
     initial_effects: BTreeMap<String, String>,
     graph: WorkflowNode,
     state_plan: ResolvedStatePlan,
+    session_state: crate::SessionStateFacts,
 }
 
 impl CompiledWorkflow {
@@ -26,6 +27,12 @@ impl CompiledWorkflow {
         &self.graph
     }
 
+    /// Session carriers derived from the same resolved program as the graph.
+    #[must_use]
+    pub fn session_state(&self) -> &crate::SessionStateFacts {
+        &self.session_state
+    }
+
     /// Resolved state plan paired with [`Self::graph`].
     #[must_use]
     pub fn state_plan(&self) -> &ResolvedStatePlan {
@@ -36,7 +43,7 @@ impl CompiledWorkflow {
 pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflow, String> {
     let resolved = view.resolved_program();
     let workflow = &resolved;
-    let state_plan = resolve_state_plan(workflow);
+    let state_plan = resolve_with_slots(workflow, view.resolve_slots()?);
     let mut compiler = Compiler {
         workflow,
         state_plan: &state_plan,
@@ -54,6 +61,14 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
             .ok_or_else(|| format!("workflow invoke references unknown component '{name}'"))?;
         domains.extend(component.effects.iter().cloned());
     }
+    domains.extend(
+        state_plan
+            .opaque_slots()
+            .groups()
+            .values()
+            .flat_map(|g| g.binding.slots.keys())
+            .map(|id| format!("state:{id}")),
+    );
     domains.extend(workflow.effects.keys().cloned());
     domains.extend(workflow.state.keys().map(|cell| format!("state:{cell}")));
     if workflow.steps.iter().any(contains_emit) {
@@ -71,6 +86,7 @@ pub fn compile_workflow(view: crate::WorkflowView<'_>) -> Result<CompiledWorkflo
     Ok(CompiledWorkflow {
         initial_effects,
         graph,
+        session_state: crate::session_state::classify_resolved(&state_plan),
         state_plan,
     })
 }
@@ -113,6 +129,23 @@ impl Compiler<'_> {
                 let mut transitions = BTreeMap::new();
                 for domain in &declaration.effects {
                     transitions.insert(domain.clone(), self.transition(domain, effects)?);
+                }
+                // Order readers as well as writers. Effect tokens order access,
+                // only a selected successor publishes a new state version.
+                let state_plan = self.state_plan;
+                for (id, binding) in state_plan.opaque_slots().bindings(component) {
+                    if inputs.contains_key(&binding.input)
+                        || binding
+                            .successor
+                            .as_ref()
+                            .is_some_and(|p| outputs.contains_key(p))
+                    {
+                        return Err(format!(
+                            "invoke {component} also binds a managed port of slot {id} as a tensor"
+                        ));
+                    }
+                    let domain = format!("state:{id}");
+                    transitions.insert(domain.clone(), self.transition(&domain, effects)?);
                 }
                 Ok(WorkflowNode::Invoke {
                     component: component.clone(),

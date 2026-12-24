@@ -72,17 +72,70 @@ fn indexed_fixture() -> anyhow::Result<tempfile::TempDir> {
         serde_json::json!({"contract":{"dtype":"int64","shape":[]},"role":{"kind":"opaque"},"source":{"kind":"literal"},"required":false,"default":4}),
     )?;
     let groups = &mut workflow["serving"]["state_service"]["groups"];
-    groups["indexed_buffer"] = yaml(
-        serde_json::json!({"kind":"full_attention","sequence_axis":1,"layout":"bsh","logical_lengths":"state.length","aliasing":"forbidden",
-        "update":{"kind":"indexed_scatter","write_indices":"state.index","capacity":"package.capacity","write_indices_ports":{"mtp":"state.index"},"kv_length_ports":{"mtp":"state.length"}},
-        "reuse":{"prefix_reusable":true,"evictable_prefix":false},"capabilities":{"rollback_positions":8,"snapshot":true,"fork":true},
-        "ports":{"mtp":{"state.buffer":{"input":"state.buffer","output":"state.buffer.next"}}}}),
-    )?;
-    groups["indexed_controls"] = yaml(
-        serde_json::json!({"kind":"recurrent","layout":"b","aliasing":"forbidden","update":{"kind":"replace"},
-        "reuse":{"prefix_reusable":true,"evictable_prefix":false},"capabilities":{"rollback_positions":8,"snapshot":true,"fork":true},
-        "ports":{"mtp":{"state.index":{"input":"state.index","output":"state.index.next"},"state.length":{"input":"state.length","output":"state.length.next"}}}}),
-    )?;
+    groups["indexed_buffer"] = yaml(serde_json::json!({
+        "reuse": {
+            "prefix_reusable": true,
+            "evictable_prefix": false
+        },
+        "recovery": {
+            "branch_access": "allowed"
+        },
+        "binding": {
+            "kind": "full_attention",
+            "sequence_axis": 1,
+            "layout": "bsh",
+            "logical_lengths": "state.length",
+            "aliasing": "forbidden",
+            "update": {
+                "kind": "indexed_scatter",
+                "write_indices": "state.index",
+                "capacity": "package.capacity",
+                "write_indices_ports": {
+                    "mtp": "state.index"
+                },
+                "kv_length_ports": {
+                    "mtp": "state.length"
+                }
+            },
+            "ports": {
+                "mtp": {
+                    "state.buffer": {
+                        "input": "state.buffer",
+                        "output": "state.buffer.next"
+                    }
+                }
+            }
+        }
+    }))?;
+    groups["indexed_controls"] = yaml(serde_json::json!({
+        "reuse": {
+            "prefix_reusable": true,
+            "evictable_prefix": false
+        },
+        "recovery": {
+            "branch_access": "allowed"
+        },
+        "binding": {
+            "kind": "recurrent",
+            "layout": "b",
+            "aliasing": "forbidden",
+            "update": {
+                "kind": "replace"
+            },
+            "ports": {
+                "mtp": {
+                    "state.index": {
+                        "input": "state.index",
+                        "output": "state.index.next"
+                    },
+                    "state.length": {
+                        "input": "state.length",
+                        "output": "state.length.next"
+                    }
+                }
+            }
+        }
+    }))?;
     workflow["components"]["mtp"]["ports"]["inputs"] = yaml(input_ports)?;
     workflow["components"]["mtp"]["ports"]["outputs"] = yaml(output_ports)?;
     workflow["components"]["mtp"]["implementation"]["artifact"] =

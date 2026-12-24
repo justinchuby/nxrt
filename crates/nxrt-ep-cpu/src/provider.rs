@@ -769,11 +769,12 @@ impl ExecutionProvider for CpuExecutionProvider {
         graph: &nxrt_ir::Graph,
         compiler: &dyn nxrt_ep_api::GraphKernelCompiler,
         context: &nxrt_ir::graph_rewrite::PassContext,
+        execution_resources: Option<&std::sync::Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> nxrt_ep_api::HostRootBuildResult {
         if !self.initialized || self.graph_compiler.is_some() || self.expert_target.is_some() {
             return Ok(None);
         }
-        self.compile_whole_host_program(graph, compiler, context)
+        self.compile_whole_host_program(graph, compiler, context, execution_resources)
     }
 
     fn claim_source_regions(

@@ -23112,12 +23112,18 @@ fn strict_rotary_position_lowering() -> anyhow::Result<()> {
 #[ignore = "requires built Drift plugin and native Metal backend libraries"]
 fn mixed_shared_boundary_runs() -> anyhow::Result<()> {
     for (width, funded) in [(4096, false), (128, true), (4096, true)] {
-        check_shared_boundary(width, funded)?;
+        check_shared_boundary(width, funded, false)?;
     }
     Ok(())
 }
 
-fn check_shared_boundary(width: usize, funded: bool) -> anyhow::Result<()> {
+#[test]
+#[ignore = "requires built Drift plugin and native Metal backend libraries"]
+fn mixed_verify_reuses_primary_boundaries_after_interleaved_calls() -> anyhow::Result<()> {
+    check_shared_boundary(4096, true, true)
+}
+
+fn check_shared_boundary(width: usize, funded: bool, verify: bool) -> anyhow::Result<()> {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
@@ -23198,12 +23204,27 @@ fn check_shared_boundary(width: usize, funded: bool) -> anyhow::Result<()> {
         ids.sort_unstable();
         Ok(ids)
     };
+    // Build verification before warmup. Both contexts start with
+    // transient ports and then retain distinct pairs of Metal tensors.
+    if verify {
+        assert!(session.enable_verify_sibling()?);
+        assert!(reservations()?.is_empty());
+    }
     let mut prepared = Vec::new();
     for start in [0_u8, 32, 64] {
         if start == 32 {
             session.warmup(&[])?;
             prepared = reservations()?;
-            assert_eq!(prepared.len(), if funded { 2 } else { 0 });
+            assert_eq!(
+                prepared.len(),
+                if !funded {
+                    0
+                } else if verify {
+                    4
+                } else {
+                    2
+                }
+            );
             session.warmup(&[])?;
             let short = Tensor::from_raw(DataType::Uint8, vec![1, 1], &[42])?;
             assert!(session.run(&[("x", &short)]).is_err());
@@ -23220,6 +23241,18 @@ fn check_shared_boundary(width: usize, funded: bool) -> anyhow::Result<()> {
             .collect::<Vec<_>>();
         assert_eq!(y[0].as_bytes(), expected);
         assert_eq!(reservations()?, prepared);
+        if verify {
+            let byte = start + 7;
+            let other = Tensor::from_raw(DataType::Uint8, shape.to_vec(), &vec![byte; width])?;
+            let outputs =
+                session.run_verify_sibling_with_device_bindings(&[("x", &other)], &mut [])?;
+            assert_eq!(
+                outputs[0].as_ref().unwrap().as_bytes(),
+                (-i32::from(byte).pow(2)).to_le_bytes().repeat(width)
+            );
+            assert!(!session.reset_verify_sibling_device_graph()?);
+            assert_eq!(reservations()?, prepared);
+        }
     }
     drop(session);
     memory.trim_idle(u64::MAX)?;

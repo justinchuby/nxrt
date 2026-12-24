@@ -16,6 +16,7 @@ use nxrt_ir::graph_rewrite::PassContext;
 pub struct NativeGraphCompiler {
     load_limits: nxrt_loader::OnnxLoadLimits,
     weights: Arc<WeightStore>,
+    prepared_root_resources: Option<Arc<ExecutionResources>>,
 }
 
 struct NativeRootHostProgram(Executor);
@@ -33,6 +34,7 @@ struct BodyOutputContract {
     storage: TensorBodyOutputStorage,
     selected_host_region: bool,
     owns_random: bool,
+    whole_caller_bound_region: bool,
 }
 
 struct HostProgramBuild<'a> {
@@ -65,6 +67,10 @@ impl BodyOutputContract {
             storage: request.output_storage,
             selected_host_region,
             owns_random,
+            whole_caller_bound_region: selected_host_region
+                && request.output_storage == TensorBodyOutputStorage::CallerProvided
+                && request.scope == GraphKernelScope::Unscoped
+                && request.nodes.len() == request.graph.num_nodes(),
         }
     }
 
@@ -74,6 +80,10 @@ impl BodyOutputContract {
 
     fn is_selected_owned(self) -> bool {
         self.selected_host_region && self.storage == TensorBodyOutputStorage::KernelOwned
+    }
+
+    fn allows_private_bodies(self) -> bool {
+        self.is_selected_owned() || self.whole_caller_bound_region
     }
 }
 impl Default for NativeGraphCompiler {
@@ -86,7 +96,14 @@ impl NativeGraphCompiler {
         Self {
             weights,
             load_limits,
+            prepared_root_resources: None,
         }
+    }
+
+    /// Pin the caller's already bound resource envelope for root compilation.
+    pub fn with_prepared_root_resources(mut self, resources: Arc<ExecutionResources>) -> Self {
+        self.prepared_root_resources = Some(resources);
+        self
     }
 
     fn boundary(graph: &Graph, node: &Node) -> Vec<ValueId> {
@@ -482,6 +499,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
                     storage: TensorBodyOutputStorage::KernelOwned,
                     selected_host_region: false,
                     owns_random: false,
+                    whole_caller_bound_region: false,
                 },
                 label: &format!("native graph node #{}", request.node.id().0),
                 resources: request.execution_resources,
@@ -587,9 +605,24 @@ impl GraphKernelCompiler for NativeGraphCompiler {
         leaf_provider: Arc<dyn ExecutionProvider>,
         pass_context: &PassContext,
     ) -> nxrt_ep_api::HostRootBuildResult {
+        let same_resources = match (
+            self.prepared_root_resources.as_ref(),
+            request.execution_resources,
+        ) {
+            (None, None) => true,
+            (Some(expected), Some(actual)) => Arc::ptr_eq(expected, actual),
+            _ => false,
+        };
+        if !same_resources {
+            return Err(EpError::KernelFailed(
+                "provider changed the resource envelope of its Host root; compile using exactly the session-provided resources".into(),
+            ).into());
+        }
+        if let Some(resources) = &self.prepared_root_resources {
+            resources.validate_provider(leaf_provider.as_ref())?;
+        }
         let members: HashSet<_> = request.nodes.iter().copied().collect();
         if request.scope != GraphKernelScope::Unscoped
-            || request.execution_resources.is_some()
             || request.inputs != request.graph.inputs()
             || request.outputs != request.graph.outputs()
             || request.nodes.len() != members.len()
@@ -614,7 +647,7 @@ impl GraphKernelCompiler for NativeGraphCompiler {
             request.graph.clone(),
             self.weights.clone(),
             leaf_provider,
-            None,
+            self.prepared_root_resources.clone(),
             None,
             &self.load_limits,
             FixedHostGraphPolicy {
@@ -1017,7 +1050,7 @@ impl NativeGraphCompiler {
                 provider.name()
             )));
         }
-        if !output.is_selected_owned()
+        if !output.allows_private_bodies()
             && (!graph.subgraphs().is_empty()
                 || graph
                     .nodes()
@@ -1043,6 +1076,19 @@ impl NativeGraphCompiler {
             TensorProgramPolicy::StraightLine
         };
         Self::validate_tensor_program(graph, policy).map_err(&decline)?;
+        if output.whole_caller_bound_region
+            && policy == TensorProgramPolicy::ControlFlow
+            && graph.inputs().iter().any(|&id| {
+                graph
+                    .value(id)
+                    .tensor_shape()
+                    .is_none_or(|shape| shape.iter().any(|dim| !dim.is_static()))
+            })
+        {
+            return Err(decline(
+                "whole caller-bound Host control flow requires fixed input shapes; specialize the boundary or use kernel-owned Host outputs".into(),
+            ));
+        }
         if policy == TensorProgramPolicy::PrivateContainers {
             Self::check_managed_ports(
                 graph,
@@ -1373,7 +1419,7 @@ impl NativeGraphCompiler {
             &self.load_limits,
             FixedHostGraphPolicy {
                 pass_context,
-                tensor_only_children: output.is_selected_owned(),
+                tensor_only_children: output.allows_private_bodies(),
             },
         )
         .map_err(|error| EpError::KernelFailed(format!("compile {context}: {error}")))?;
@@ -1387,7 +1433,7 @@ impl NativeGraphCompiler {
                 "{context} optimization changed the ordered ports; keep the original selected region boundary"
             )));
         }
-        if output.is_selected_owned()
+        if output.allows_private_bodies()
             && !admitted_control_flow
             && !executor.graph.subgraphs().is_empty()
         {

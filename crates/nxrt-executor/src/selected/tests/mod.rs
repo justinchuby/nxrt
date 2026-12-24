@@ -1173,7 +1173,7 @@ fn independent_region_inside_kernel_owns_validation() {
     provider.independent_region = Some(|| {
         let (mut inner, ep, mut bindings) = deferred_validation_bound_fixture();
         let error = inner
-            .run_region(&[], &[], &mut bindings)
+            .run_region(&[], &[], &mut bindings, &mut [], &mut [])
             .expect_err("an independent executor must consume its own device error");
         assert!(
             error
@@ -1196,6 +1196,88 @@ fn independent_region_inside_kernel_owns_validation() {
 }
 
 #[test]
+fn invalid_region_buffers_reject_before_launch_and_do_not_pin_the_port() {
+    let (mut executor, ep, mut bindings) = deferred_validation_bound_fixture();
+    ep.fail_next.store(false, Ordering::Relaxed);
+    let mut storage = ep.allocate(8, 64).unwrap();
+    for (slot, shape, error) in [(1, [2], "out of range"), (0, [3], "needs 12 bytes")] {
+        let output = RegionBuffer::Output {
+            slot,
+            dtype: DataType::Float32,
+            shape: &shape,
+            buffer: &mut storage,
+        };
+        let failure = executor
+            .run_region(&[], &[], &mut bindings[..1], &mut [], &mut [output])
+            .unwrap_err();
+        assert!(failure.to_string().contains(error), "{failure}");
+        assert!(ep.validation_state.lock().unwrap().active.is_none());
+    }
+    let output = RegionBuffer::Output {
+        slot: 0,
+        dtype: DataType::Float32,
+        shape: &[2],
+        buffer: &mut storage,
+    };
+    let duplicate = executor
+        .run_region(&[], &[], &mut bindings, &mut [], &mut [output])
+        .unwrap_err();
+    assert!(
+        duplicate
+            .to_string()
+            .contains("duplicate device output binding"),
+        "{duplicate}"
+    );
+    assert_eq!(ep.executions.load(Ordering::Relaxed), 0);
+    let result = executor
+        .run_region(&[], &[], &mut bindings, &mut [], &mut [])
+        .unwrap();
+    assert!(matches!(result.as_slice(), [None]));
+    assert_eq!(ep.executions.load(Ordering::Relaxed), 1);
+    ep.deallocate(storage).unwrap();
+}
+
+#[test]
+fn region_buffer_validation_is_consumed_without_a_public_output_recipient() {
+    let (mut executor, ep, mut bindings) = deferred_validation_bound_fixture();
+    let mut storage = ep.allocate(8, 64).unwrap();
+    let mut run = || {
+        let output = RegionBuffer::Output {
+            slot: 0,
+            dtype: DataType::Float32,
+            shape: &[2],
+            buffer: &mut storage,
+        };
+        executor.run_region(&[], &[], &mut bindings[..1], &mut [], &mut [output])
+    };
+    let error = run().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("device validation failed (flags=0x40)"),
+        "{error}"
+    );
+    assert!(ep.validation_state.lock().unwrap().active.is_none());
+    assert!(matches!(run().unwrap().as_slice(), [None]));
+    assert_eq!(ep.validation_consume_attempts.load(Ordering::Relaxed), 2);
+    assert_eq!(executor.port_storage.outputs.len(), 1);
+    assert!(
+        executor
+            .port_storage
+            .outputs
+            .values()
+            .all(|value| value.ptr == 0 && value.backing_source.is_none())
+    );
+    let mut bytes = [0; 8];
+    ep.copy_to_host(&storage, &mut bytes).unwrap();
+    assert_eq!(
+        &bytes,
+        Tensor::from_f32(&[2], &[3., 7.]).unwrap().as_bytes()
+    );
+    ep.deallocate(storage).unwrap();
+}
+
+#[test]
 fn scoped_region_validates_before_temporary_bindings_disappear() {
     for host_loan in [false, true] {
         let (mut executor, ep, mut bindings) = deferred_validation_bound_fixture();
@@ -1203,9 +1285,9 @@ fn scoped_region_validates_before_temporary_bindings_disappear() {
         let loans = [("input", input.borrow_host().unwrap())];
         let mut run = || {
             if host_loan {
-                executor.run_region(&[], &loans, &mut bindings[1..])
+                executor.run_region(&[], &loans, &mut bindings[1..], &mut [], &mut [])
             } else {
-                executor.run_region(&[], &[], &mut bindings)
+                executor.run_region(&[], &[], &mut bindings, &mut [], &mut [])
             }
         };
         // No later binding read exists to discover the injected failure.
@@ -5357,13 +5439,30 @@ fn shared_symbolic_kv_dim_downgrades_physical_capacity_when_any_peer_exposes_log
     assert!(full_k_binding.exposes_logical_input_shape());
     assert!(!full_v_binding.exposes_logical_input_shape());
     let mut mixed_bindings = [full_k_binding, full_v_binding];
-    let external = exec_mixed_mode
-        .prepare_external_bindings_mode(&mut mixed_bindings, false)
-        .unwrap();
-    let bound = exec_mixed_mode
-        .bind_symbols::<&Tensor>(&[], &external)
+    let scope = BindingScope::persistent(
+        &mut exec_mixed_mode,
+        &mut mixed_bindings,
+        PortGeometry::Current,
+    )
+    .unwrap();
+    let bound = scope
+        .executor
+        .bind_symbols::<&Tensor>(&[], &scope.bindings)
         .unwrap();
     assert_eq!(bound.get(&SymbolId(11)), Some(&3));
+    drop(scope);
+    let ((), allocations) = count_host_allocations(|| {
+        for _ in 0..8 {
+            let scope = BindingScope::persistent(
+                &mut exec_mixed_mode,
+                &mut mixed_bindings,
+                PortGeometry::Current,
+            )
+            .unwrap();
+            assert_eq!(scope.bindings.inputs[&full_v].shape, [1, 1, 3, 4]);
+        }
+    });
+    assert_eq!(allocations, 0);
 }
 
 #[test]

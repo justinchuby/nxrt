@@ -677,7 +677,7 @@ impl Gemma4 {
 
         let names: BTreeSet<_> = groups.iter().map(|g| g.name.clone()).collect();
         for group in &mut groups {
-            group.capabilities.cascade = names
+            group.recovery.coordinate_with = names
                 .iter()
                 .filter(|n| **n != group.name)
                 .cloned()

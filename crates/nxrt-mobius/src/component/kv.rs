@@ -1,7 +1,7 @@
 //! Resolve logical feedback against the final component's public ports.
 //! No inference from spelling, order or equal tensor geometry.
 use super::*;
-use nxrt_ir::state::{KvFeedback, KvOp, KvPlan, KvWrite};
+use nxrt_ir::state::{KvFeedback, KvPlan};
 use nxrt_metadata::{StateKind, StatePortRole, StateUpdate, TensorDimension};
 use std::num::NonZeroUsize;
 
@@ -11,22 +11,16 @@ impl ComponentArtifact {
     /// declarations. The runtime still proves the actual writer and readers.
     pub fn kv_feedback(&self) -> Result<Vec<KvFeedback>> {
         self.validate_local_contract("KV feedback")?;
-        Ok(resolve(&self.graph, &self.state_groups)?
-            .into_iter()
-            .map(|(f, _)| f)
-            .collect())
+        resolve(&self.graph, &self.state_groups)
     }
 
-    /// Consume a v1 graph after writing the experimental variant. Preserve
-    /// public IDs, roles and original weight references in the portable
-    /// component. Retain the returned plan for guards on concrete inputs.
-    pub fn expand_kv(self) -> Result<(Self, KvPlan)> {
-        let (component, plan) = self.map_preserving_interface("KV expansion", |graph| {
-            nxrt_ir::state::expand_kv(graph).map_err(invalid)
-        })?;
-        component.validate_local_contract("expanded KV")?;
-        check(&component.graph, &component.state_groups, &plan)?;
-        Ok((component, plan))
+    /// Resolve the portable tensor feedback profile for externally visible ports.
+    /// A structural miss leaves the original graph available for ordinary execution.
+    pub fn kv_plan(&self) -> Result<Option<KvPlan>> {
+        Ok(nxrt_ir::state::recognize_kv(
+            &self.graph,
+            &self.kv_feedback()?,
+        ))
     }
 }
 
@@ -39,7 +33,7 @@ fn kv_update(group: &DecoderStateGroup) -> Option<StateUpdate> {
     }
 }
 
-fn resolve(graph: &Graph, groups: &[DecoderStateGroup]) -> Result<Vec<(KvFeedback, StateUpdate)>> {
+fn resolve(graph: &Graph, groups: &[DecoderStateGroup]) -> Result<Vec<KvFeedback>> {
     let mut result = Vec::new();
     for group in groups {
         let Some(update) = kv_update(group) else {
@@ -101,68 +95,12 @@ fn resolve(graph: &Graph, groups: &[DecoderStateGroup]) -> Result<Vec<(KvFeedbac
                     ComponentArtifact::named_port(graph, v, ports)?,
                 ])
             };
-            result.push((
-                KvFeedback {
-                    past: names(&k.input, &v.input, graph.inputs())?,
-                    present: names(&k.output, &v.output, graph.outputs())?,
-                    capacity,
-                },
-                update.clone(),
-            ));
+            result.push(KvFeedback {
+                past: names(&k.input, &v.input, graph.inputs())?,
+                present: names(&k.output, &v.output, graph.outputs())?,
+                capacity,
+            });
         }
     }
     Ok(result)
-}
-
-/// A model may make no cross-call promises at all. When it does, each KV
-/// promise must agree with the wire schema, even for equal-shaped layers.
-pub(super) fn check(graph: &Graph, groups: &[DecoderStateGroup], plan: &KvPlan) -> Result<()> {
-    if groups.is_empty() {
-        return Ok(());
-    }
-    let mut roots = BTreeMap::new();
-    for &op in plan.operations() {
-        match op {
-            KvOp::Import { pair, capacity } => {
-                roots.insert(pair, (pair, capacity, None));
-            }
-            KvOp::Update {
-                past, next, write, ..
-            } => {
-                let (root, capacity, _) = roots
-                    .get(&past)
-                    .cloned()
-                    .ok_or_else(|| invalid("missing KV parent"))?;
-                let update = match write {
-                    KvWrite::Append => StateUpdate::Append,
-                    KvWrite::Indexed { .. } => StateUpdate::Replace,
-                };
-                roots.insert(next, (root, capacity, Some(update)));
-            }
-            KvOp::Attention { .. } => (),
-        }
-    }
-    let state_ports = roots.keys().flatten().copied().collect::<BTreeSet<_>>();
-    for group in groups.iter().filter(|g| kv_update(g).is_none()) {
-        for port in &group.ports {
-            let input = ComponentArtifact::named_port(graph, &port.input, graph.inputs())?;
-            let output = ComponentArtifact::named_port(graph, &port.output, graph.outputs())?;
-            if state_ports.contains(&input) || state_ports.contains(&output) {
-                return Err(invalid(format_args!(
-                    "group {:?} must declare append or fixed replacement semantics for experimental KV ports",
-                    group.name
-                )));
-            }
-        }
-    }
-    for (binding, update) in resolve(graph, groups)? {
-        if roots.get(&binding.present)
-            != Some(&(binding.past, binding.capacity.get(), Some(update)))
-        {
-            return Err(invalid(format_args!(
-                "KV feedback {binding:?} disagrees with the experimental parent, capacity or update"
-            )));
-        }
-    }
-    Ok(())
 }

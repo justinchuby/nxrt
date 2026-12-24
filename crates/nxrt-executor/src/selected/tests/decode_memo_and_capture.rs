@@ -3238,7 +3238,7 @@ fn sequence_promotion_never_retains_a_borrowed_input_alias() {
     )
     .unwrap();
 
-    let vid = executor.input_index["input"];
+    let vid = executor.input_ports.index["input"];
     let first = Tensor::from_f32(&[2], &[1.0, 2.0]).unwrap();
     let first_ptr = first.as_bytes().as_ptr() as usize;
     assert_eq!(

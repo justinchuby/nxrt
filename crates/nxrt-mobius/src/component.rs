@@ -260,7 +260,7 @@ impl ComponentArtifact {
             .map(|group| group.name.clone())
             .collect();
         for group in &mut self.state_groups {
-            group.capabilities.cascade = groups
+            group.recovery.coordinate_with = groups
                 .iter()
                 .filter(|name| **name != group.name)
                 .cloned()
@@ -348,6 +348,9 @@ impl ComponentArtifact {
                     .join("; ")
             ))
         })?;
+        if nxrt_ir::state::uses_state_domain(graph) {
+            nxrt_ir::state::validate_kv_schema(graph).map_err(invalid)?;
+        }
         let mut groups = BTreeSet::new();
         let mut inputs = BTreeSet::new();
         let mut outputs = BTreeSet::new();
@@ -385,10 +388,6 @@ impl ComponentArtifact {
                     )));
                 }
             }
-        }
-        if graph.opset_import(nxrt_ir::state::DOMAIN).is_some() {
-            let plan = nxrt_ir::state::inspect_kv(graph).map_err(invalid)?;
-            kv::check(graph, state_groups, &plan)?;
         }
         Ok(())
     }
@@ -430,33 +429,32 @@ impl ComponentArtifact {
                         authored.name
                     ))
                 })?;
-            if published.kind != authored.kind
+            if published.binding.kind != authored.kind
                 || published.retention != authored.retention
-                || published.compression != authored.compression
+                || published.binding.compression != authored.compression
                 || published.extension != authored.extension
-                || published.quantization != authored.quantization
-                || published.aliasing != authored.aliasing
-                || published.sequence_axis != authored.sequence_axis
-                || published.layout != authored.layout
-                || published.update != authored.update
+                || published.binding.quantization != authored.quantization
+                || published.binding.aliasing != authored.aliasing
+                || published.binding.sequence_axis != authored.sequence_axis
+                || published.binding.layout != authored.layout
+                || published.binding.update != authored.update
             {
                 return Err(invalid(format_args!(
                     "{name:?} state group {:?} disagrees with workflow kind, retention, compression, extension, quantization, layout, axis, aliasing or update",
                     authored.name
                 )));
             }
-            if published.reuse != authored.reuse || published.capabilities != authored.capabilities
-            {
+            if published.reuse != authored.reuse || published.recovery != authored.recovery {
                 return Err(invalid(format_args!(
-                    "{name:?} state group {:?} must publish authored reuse {:?} and capabilities {:?}, workflow declares reuse {:?} and capabilities {:?}",
+                    "{name:?} state group {:?} must publish authored reuse {:?} and recovery {:?}, workflow declares reuse {:?} and recovery {:?}",
                     authored.name,
                     authored.reuse,
-                    authored.capabilities,
+                    authored.recovery,
                     published.reuse,
-                    published.capabilities
+                    published.recovery
                 )));
             }
-            let aliases = published.ports.get(name).ok_or_else(|| {
+            let aliases = published.binding.ports.get(name).ok_or_else(|| {
                 invalid(format_args!(
                     "{name:?} workflow lost port aliases for state group {:?}",
                     authored.name

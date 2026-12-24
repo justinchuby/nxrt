@@ -70,7 +70,6 @@ xtask
 .bazelversion
 .gitattributes
 .gitignore
-.gitmodules
 AGENTS.md
 BUILD.bazel
 Cargo.lock

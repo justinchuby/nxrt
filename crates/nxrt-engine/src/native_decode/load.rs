@@ -347,7 +347,7 @@ fn validate_resolved_metadata(
         .and_then(|pipeline| pipeline.workflow.serving.as_ref())
         .into_iter()
         .flat_map(|serving| &serving.state_service.groups)
-        .filter(|(_, group)| group.kind == nxrt_metadata::StateKind::CompressedAttention)
+        .filter(|(_, group)| group.binding.kind == nxrt_metadata::StateKind::CompressedAttention)
         .map(|(name, _)| name.clone())
         .collect::<Vec<_>>();
     if !compressed_groups.is_empty() {

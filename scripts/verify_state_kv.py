@@ -8,93 +8,6 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx.reference import ReferenceEvaluator
-from onnx.reference.op_run import OpRun
-
-DOMAIN = "pkg.nxrt.state"
-
-
-# Python-only representation for ReferenceEvaluator. Never serialized.
-class KVImport(OpRun):
-    op_domain = DOMAIN
-
-    def _run(self, k, v, capacity=None):
-        if k.shape[:3] != v.shape[:3] or k.shape[2] > capacity:
-            raise ValueError("invalid initial history")
-        return ({"k": k, "v": v, "capacity": capacity},)
-
-
-class KVAppend(OpRun):
-    op_domain = DOMAIN
-
-    def _run(self, past, k, v):
-        if k.shape[:3] != v.shape[:3] or not k.shape[2]:
-            raise ValueError("invalid step")
-        if past["k"].shape[2] + k.shape[2] > past["capacity"]:
-            raise ValueError("capacity exceeded")
-        return ({
-            "k": np.concatenate((past["k"], k), axis=2),
-            "v": np.concatenate((past["v"], v), axis=2),
-            "capacity": past["capacity"],
-        },)
-
-
-class KVUpdate(OpRun):
-    op_domain = DOMAIN
-
-    def _run(self, past, k, v, start, mode=None):
-        capacity = past["capacity"]
-        batch, heads, rows, _ = k.shape
-        if (mode not in ("linear", "circular") or not 1 <= rows <= capacity
-                or start.dtype != np.int64 or start.shape != (batch,)
-                or np.any(start < 0)
-                or (mode == "linear" and np.any(start > capacity - rows))):
-            raise ValueError("invalid indexed KV write")
-        result = {"capacity": capacity}
-        for name, delta in (("k", k), ("v", v)):
-            bank = past[name].copy()
-            if (bank.shape != (batch, heads, capacity, delta.shape[3])
-                    or delta.shape[:3] != (batch, heads, rows)):
-                raise ValueError("inconsistent indexed KV geometry")
-            for lane, offset in enumerate(start):
-                first = int(offset) % capacity
-                n = min(rows, capacity - first)
-                bank[lane, :, first:first + n] = delta[lane, :, :n]
-                bank[lane, :, :rows - n] = delta[lane, :, n:]
-            result[name] = bank
-        return (result,)
-
-
-class KVExport(OpRun):
-    op_domain = DOMAIN
-
-    def _run(self, state):
-        return state["k"], state["v"]
-
-
-class KVAttention(OpRun):
-    op_domain = DOMAIN
-
-    def _run(self, q, state, mask=None):
-        k, v = state["k"], state["v"]
-        b, h, u, d = q.shape
-        length = k.shape[2]
-        if not length or h % k.shape[1] or k.shape[0] != b or k.shape[3] != d:
-            raise ValueError("invalid read")
-        if mask is not None and (
-            mask.dtype != np.bool_ or mask.shape != (b, 1, u, length)
-            or not mask.any(axis=-1).all()
-        ):
-            raise ValueError("invalid visibility")
-        out = np.empty((b, h, u, v.shape[3]), dtype=np.float32)
-        for batch, head, row in np.ndindex(b, h, u):
-            group = head // (h // k.shape[1])
-            scores = k[batch, group] @ q[batch, head, row] / np.float32(np.sqrt(d))
-            if mask is not None:
-                scores[~mask[batch, 0, row]] = -np.inf
-            weights = np.exp(scores - scores.max())
-            out[batch, head, row] = np.average(v[batch, group], axis=0, weights=weights)
-        return (out,)
-
 
 def backend_case(directory, model, index, feeds, outputs):
     """Write ONNX backend-test TensorProtos in declared port order."""
@@ -110,34 +23,24 @@ def backend_case(directory, model, index, feeds, outputs):
 
 
 def verify_indexed(directory, vectors, mode, steps):
-    runners = []
-    for variant in (mode, f"{mode}_expanded", f"{mode}_explicit"):
-        model = onnx.load(directory / f"{variant}.onnx")
-        imports = {o.domain: o.version for o in model.opset_import}
-        onnx.checker.check_model(model, full_check=True)
-        if variant.endswith("_explicit"):
-            assert imports == {"": 29, DOMAIN: 1}
-            assert [n.op_type for n in model.graph.node if n.domain == DOMAIN] == [
-                "KVImport", "KVUpdate", "KVExport"
-            ]
-            runner = ReferenceEvaluator(model, new_ops=[KVImport, KVUpdate, KVExport])
-        else:
-            assert imports == {"": 29}
-            runner = ReferenceEvaluator(
-                onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
-            )
-            writers = [n for n in model.graph.node if n.op_type == "TensorScatter"]
-            assert len(writers) == 2
-            for writer in writers:
-                attrs = {a.name: onnx.helper.get_attribute_value(a) for a in writer.attribute}
-                assert attrs == {"axis": 2, "mode": mode.encode()}
-        target = None
-        if vectors:
-            target = vectors / f"test_kv_{variant}"
-            target.mkdir(parents=True, exist_ok=True)
-            # export-precision: synthetic FP32 indexed KV backend fixtures
-            onnx.save(model, target / "model.onnx")
-        runners.append((runner, model, target))
+    model = onnx.load(directory / f"{mode}.onnx")
+    imports = {o.domain: o.version for o in model.opset_import}
+    onnx.checker.check_model(model, full_check=True)
+    assert imports == {"": 29}
+    runner = ReferenceEvaluator(
+        onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+    )
+    writers = [n for n in model.graph.node if n.op_type == "TensorScatter"]
+    assert len(writers) == 2
+    for writer in writers:
+        attrs = {a.name: onnx.helper.get_attribute_value(a) for a in writer.attribute}
+        assert attrs == {"axis": 2, "mode": mode.encode()}
+    target = None
+    if vectors:
+        target = vectors / f"test_kv_{mode}"
+        target.mkdir(parents=True, exist_ok=True)
+        # export-precision: synthetic FP32 indexed KV backend fixtures
+        onnx.save(model, target / "model.onnx")
     rng = np.random.default_rng(4200)
 
     def data(count, width):
@@ -182,14 +85,13 @@ def verify_indexed(directory, vectors, mode, steps):
                 expected[lane, 0, row] = np.average(
                     v[lane, 0, slots], axis=0, weights=weights
                 )
-        for runner, model, target in runners:
-            context, key, value = runner.run(None, feeds)
-            np.testing.assert_array_equal(key, k, strict=True)
-            np.testing.assert_array_equal(value, v, strict=True)
-            np.testing.assert_allclose(context, expected, rtol=2e-5, atol=2e-5, strict=True)
-            if target:
-                backend_case(target, model, index, feeds, [expected, k, v])
-    print(f"{mode} portable, expanded and explicit passed {len(steps)} fixed-capacity transitions")
+        context, key, value = runner.run(None, feeds)
+        np.testing.assert_array_equal(key, k, strict=True)
+        np.testing.assert_array_equal(value, v, strict=True)
+        np.testing.assert_allclose(context, expected, rtol=2e-5, atol=2e-5, strict=True)
+        if target:
+            backend_case(target, model, index, feeds, [expected, k, v])
+    print(f"{mode} portable passed {len(steps)} fixed-capacity transitions")
 
 
 def verify(directory: Path, vectors: Path | None) -> None:
@@ -218,17 +120,19 @@ def verify(directory: Path, vectors: Path | None) -> None:
             (1, [16, 13], [13, 11], [4, 3]),
         ],
     )
-    explicit = onnx.load(directory / "explicit.onnx")
-    # ONNX checks structure here. NXRT validates the experimental operator schemas.
-    onnx.checker.check_model(explicit, full_check=True)
-    assert {o.domain: o.version for o in explicit.opset_import} == {
-        "": 29,
-        DOMAIN: 1,
-    }
-    assert {n.op_type for n in explicit.graph.node if n.domain == DOMAIN} == {
-        "KVImport", "KVAppend", "KVAttention", "KVExport"
-    }
-    for variant in ("explicit", "portable", "expanded", "direct"):
+    # Check the actual author's signature independently of the Rust loader.
+    native = onnx.load(directory / "native.onnx")
+    onnx.checker.check_model(native)
+    domain = "pkg.nxrt.state"
+    assert {i.domain: i.version for i in native.opset_import} == {"": 29, domain: 2}
+    for port in (native.graph.input[0], native.graph.output[1]):
+        assert port.type.WhichOneof("value") == "opaque_type"
+        assert port.type.opaque_type.domain == domain
+        assert port.type.opaque_type.name == "KVCache"
+    assert [(n.domain, n.op_type) for n in native.graph.node] == [
+        (domain, "KVAppend"), (domain, "KVAttention")
+    ]
+    for variant in ("portable", "direct"):
         if variant == "direct":
             # Independent control using the same public ABI. Do not infer
             # equivalence of arbitrary Concat graphs from this fixture.
@@ -242,14 +146,11 @@ def verify(directory: Path, vectors: Path | None) -> None:
             ))
         else:
             model = onnx.load(directory / f"{variant}.onnx")
-        if variant == "explicit":
-            runner = ReferenceEvaluator(model, new_ops=[KVImport, KVAppend, KVExport, KVAttention])
-        else:
-            assert {o.domain: o.version for o in model.opset_import} == {"": 29}
-            assert all(not n.domain for n in model.graph.node)
-            onnx.checker.check_model(model, full_check=True)
-            inferred = onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
-            runner = ReferenceEvaluator(inferred)
+        assert {o.domain: o.version for o in model.opset_import} == {"": 29}
+        assert all(not n.domain for n in model.graph.node)
+        onnx.checker.check_model(model, full_check=True)
+        inferred = onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+        runner = ReferenceEvaluator(inferred)
         if vectors:
             target = vectors / f"test_kv_{variant}"
             target.mkdir(parents=True, exist_ok=True)
@@ -282,15 +183,6 @@ def verify(directory: Path, vectors: Path | None) -> None:
             assert context.shape == expected.shape and context.dtype == np.float32
             if vectors:
                 backend_case(target, model, index, feeds, [expected.astype(np.float32), k, v])
-        if variant == "explicit":
-            feeds["past_key_values.0.key"] = k
-            feeds["past_key_values.0.value"] = v
-            try:
-                runner.run(None, feeds)
-            except ValueError as exc:
-                assert "capacity exceeded" in str(exc)
-            else:
-                raise AssertionError("append beyond capacity should have failed")
         print(f"{variant} passed 5 steps through length 64")
 
 

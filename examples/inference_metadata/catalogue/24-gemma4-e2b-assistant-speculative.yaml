@@ -245,35 +245,37 @@ pipeline:
       state_service:
         groups:
           full_attention:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: false}
-            capabilities: {rollback_positions: 4, snapshot: true, fork: true}
-            ports:
-              target:
-                full_key_0: {input: full_key_0, output: next_full_key_0, role: key, layer: 0}
-                full_value_0: {input: full_value_0, output: next_full_value_0, role: value, layer: 0}
-                full_key_1: {input: full_key_1, output: next_full_key_1, role: key, layer: 1}
-                full_value_1: {input: full_value_1, output: next_full_value_1, role: value, layer: 1}
-              assistant:
-                full_key_1: {input: shared_kv.full_attention.key, access: read_only, role: key}
-                full_value_1: {input: shared_kv.full_attention.value, access: read_only, role: value}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                target:
+                  full_key_0: {input: full_key_0, output: next_full_key_0, role: key, layer: 0}
+                  full_value_0: {input: full_value_0, output: next_full_value_0, role: value, layer: 0}
+                  full_key_1: {input: full_key_1, output: next_full_key_1, role: key, layer: 1}
+                  full_value_1: {input: full_value_1, output: next_full_value_1, role: value, layer: 1}
+                assistant:
+                  full_key_1: {input: shared_kv.full_attention.key, access: read_only, role: key}
+                  full_value_1: {input: shared_kv.full_attention.value, access: read_only, role: value}
           sliding_attention:
-            kind: sliding_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            capabilities: {rollback_positions: 4, snapshot: true, fork: true}
-            ports:
-              target:
-                sliding_key_0: {input: sliding_key_0, output: next_sliding_key_0, role: key, layer: 0}
-                sliding_value_0: {input: sliding_value_0, output: next_sliding_value_0, role: value, layer: 0}
-              assistant:
-                sliding_key_0: {input: shared_kv.sliding_attention.key, access: read_only, role: key}
-                sliding_value_0: {input: shared_kv.sliding_attention.value, access: read_only, role: value}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: sliding_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                target:
+                  sliding_key_0: {input: sliding_key_0, output: next_sliding_key_0, role: key, layer: 0}
+                  sliding_value_0: {input: sliding_value_0, output: next_sliding_value_0, role: value, layer: 0}
+                assistant:
+                  sliding_key_0: {input: shared_kv.sliding_attention.key, access: read_only, role: key}
+                  sliding_value_0: {input: shared_kv.sliding_attention.value, access: read_only, role: value}
 speculative:
   identity: onnx-genai.speculative
   version: '1'

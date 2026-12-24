@@ -3,6 +3,14 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Run the chat v1 profile above managed workflows. Keep prompt, stopping and response handling outside the graph runtime. Use the shared incremental decoder and streaming commit gates for opt-in delivery.
+- Open a selected package program with caller-provided Native resources. Share immutable package assets across managed workers and validate tensor and opaque ports before dispatch.
+- Execute mixed tensor and opaque workflows in the existing interpreter. Commit the private slot frame with tensor carries under exclusive access.
+- Expose bounded candidate selection and lineage-checked restoration of complete managed bundles. Only committed results may reach consumers.
+- Bind declared opaque slots to graph sessions. Keep the direct component API separate from workflow scheduling and reject unsupported tensor-only execution.
+- Enforce branch authorization for both Native and workflow session forks. Validate the live participants and their retained state before publishing a child.
+- Exercise cross-session slot handoff and rollback against the real page pool. Keep slot validation and publication in the session layer.
+- Adapt the shared page pool to raw invocation. Keep pool loans, import layout conversion, private forks, failure cleanup and explicit export here. The session owns graph bindings and provider dispatch.
 - Offer opt-in operation recovery to serving owners. Pair a bounded result reference with the exact state reservation, and keep transport acknowledgements, durable journals and retry policy with the caller.
 - Finalize caller-owned generation data at the exact accepted paged cut. Keep the sampling decision outside replay and publish it together with KV and recurrent state under the original ticket.
 - Stage one private fork per independent KV chunk. Submit ready queries through a caller-placed tensor session with per-position visibility over the frozen replica. Return prefix publication rights only after all synchronous readers complete.

@@ -1259,7 +1259,7 @@ mod tests {
                 aliasing: StateAliasing::Forbidden,
                 update: Some(StateUpdate::Append),
                 reuse: Default::default(),
-                capabilities: Default::default(),
+                recovery: Default::default(),
                 quantization: None,
                 ports: [("pk", "ck"), ("pv", "cv")]
                     .into_iter()

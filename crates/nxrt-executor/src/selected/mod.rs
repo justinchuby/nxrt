@@ -970,7 +970,8 @@ mod kernel_cache;
 use build::*;
 pub use build::{
     BuildEnvironment, DefaultHostProvider, FallbackAuthorizer, FallbackRequest,
-    SelectedBuildOptions, bind_execution_resources, ensure_execution_supported, prepare_execution,
+    SelectedBuildFailure, SelectedBuildOptions, bind_execution_resources,
+    ensure_execution_supported, prepare_execution,
 };
 use capture::*;
 pub use capture::{
@@ -987,6 +988,8 @@ mod geometry;
 pub(crate) use dynamic_shapes::bind_shape_symbols;
 use dynamic_shapes::*;
 use geometry::*;
+mod region_workspace;
+pub use region_workspace::{RegionExecution, RegionWorkspaces};
 mod workspace_reuse;
 #[cfg(test)]
 use workspace_reuse::WorkspaceReuse;
@@ -996,6 +999,7 @@ use workspace_reuse::{
 mod bindings;
 #[cfg(test)]
 use bindings::{AxisBound, PlannedInputShape};
+pub use bindings::{RegionBinding, RegionBuffer};
 mod build;
 mod capture;
 mod control_flow;
@@ -1004,7 +1008,7 @@ mod dispatch;
 pub mod host_strings;
 mod initializer_defaults;
 mod input_presence;
-pub use input_presence::{RegionFeed, RegionInputs, TensorInputPlan};
+pub use input_presence::{RegionFeed, RegionInputs, SuppliedHostInputs, TensorInputPlan};
 mod ml_maps;
 mod optional_ops;
 mod platform;
@@ -1052,10 +1056,8 @@ mod routed_program_tests;
 mod host_arena;
 mod scoped_bindings;
 pub use host_arena::HostArenaTicket;
-pub use host_arena::synchronous_host_arena_error;
-pub use scoped_bindings::{
-    caller_sized_kv_tail_shapes, scoped_device_binding_error, scoped_host_graph_error,
-};
+use scoped_bindings::{BindingScope, PortGeometry};
+pub use scoped_bindings::{HostWriter, KvTail, caller_sized_kv_tail_shapes};
 
 #[cfg(test)]
 use crate::session_build;
@@ -1065,6 +1067,16 @@ pub use crate::NodeStateScope;
 use crate::{NodeRunStateRegistry, StateVisitor};
 
 impl Executor {
+    pub(crate) fn node_state_scope(&self) -> &NodeStateScope {
+        &self.node_state_scope
+    }
+
+    /// Require complete, empty inventories in every lexical scope without
+    /// lending live codecs or constructing initial ones.
+    pub fn require_stateless_inventory(&self) -> Result<()> {
+        self.node_state_scope.ensure_inventory(true)
+    }
+
     /// All lexical scopes are inventoried before the first codec is lent.
     pub fn visit_node_execution_states(&mut self, visitor: &mut StateVisitor<'_>) -> Result<()> {
         self.node_state_scope.visit_live(visitor)

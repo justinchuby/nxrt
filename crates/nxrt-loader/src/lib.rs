@@ -45,6 +45,8 @@ use nxrt_tracer::{Args, SpanGuard};
 
 use crate::graph_builder::{BuiltGraph, FunctionLoading};
 
+mod package_graphs;
+pub use package_graphs::{PackageGraphs, PackageMembers, PackageRoot};
 mod graph_keyed_weights;
 pub use graph_keyed_weights::bind_graph_keyed_weights;
 
@@ -382,33 +384,18 @@ pub fn load_model_bytes_with_keyed_weights_filtered_and_shared_mappings(
     shared_mappings: &std::sync::Mutex<WeightStore>,
     limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    let model_dir = base_dir.as_ref();
-    let model = parse_model(bytes, limits)?;
-    validate_proto(&model)?;
-    let BuiltGraph {
-        mut graph,
-        name_map,
-    } = build_graph(&model, FunctionLoading::InlineFiltered(keep_as_op), limits)?;
-    validate_opset_imports(&graph)?;
-
-    crate::limits::InlineTensorBudget::for_model(&model, limits)?;
     let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
     if let Ok(shared) = shared_mappings.lock() {
         store.seed_shared_external_mappings_from(&shared);
     }
-    weights::load_weights_into_store(&mut store, &model, model_dir, &name_map, files, limits)?;
-    attach_weights(&mut graph, &store);
-    weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
-
-    validate_ir(&graph)?;
-    validate_loaded_model(&graph)?;
-    prepare_graph_for_execution_without_infer(&mut graph)?;
-    infer_shapes(&mut graph)?;
-    validate_topk_nodes(&graph)?;
-    validate_split_to_sequence_nodes(&graph)?;
-    validate_shape_only_types(&graph, graph.opset_imports().get("").copied())?;
-    validate_compress_dtypes(&graph)?;
-
+    let graph = build_in_store(
+        bytes,
+        base_dir.as_ref(),
+        files,
+        FunctionLoading::InlineFiltered(keep_as_op),
+        &mut store,
+        limits,
+    )?;
     if let Ok(mut shared) = shared_mappings.lock() {
         shared.seed_shared_external_mappings_from(&store);
     }
@@ -423,34 +410,60 @@ fn build_from_bytes_with_weights(
     admission: Option<Arc<dyn ExternalMappingAdmission>>,
     limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
+    let mut store = admission.map_or_else(WeightStore::new, WeightStore::with_mapping_admission);
+    let graph = build_in_store(
+        bytes,
+        model_dir,
+        files,
+        function_loading,
+        &mut store,
+        limits,
+    )?;
+    Ok((graph, Arc::new(store)))
+}
+
+fn build_in_store(
+    bytes: &[u8],
+    model_dir: &Path,
+    files: &[KeyedWeightFile],
+    mode: FunctionLoading<'_>,
+    store: &mut WeightStore,
+    limits: &OnnxLoadLimits,
+) -> Result<Graph, LoaderError> {
     let model = parse_model(bytes, limits)?;
-    validate_proto(&model)?;
+    let preserve = matches!(mode, FunctionLoading::Preserve);
+    if preserve {
+        validate_source_model_proto(&model)?;
+    } else {
+        validate_proto(&model)?;
+    }
     let BuiltGraph {
         mut graph,
         name_map,
-    } = build_graph(&model, function_loading, limits)?;
-
-    // Fail-fast legality check that needs no weights: reject illegal opset
-    // imports before we touch the (potentially large) weight files.
-    validate_opset_imports(&graph)?;
-
-    let mut store = weights::load_weights_with_keyed_files(
-        &model, model_dir, &name_map, files, admission, limits,
-    )?;
-    attach_weights(&mut graph, &store);
-    weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
-
-    validate_ir(&graph)?;
-    validate_loaded_model(&graph)?;
-    prepare_graph_for_execution_without_infer(&mut graph)?;
-    infer_shapes(&mut graph)?;
-    // Serialized graphs can omit intermediate value types until inference.
-    validate_topk_nodes(&graph)?;
-    validate_split_to_sequence_nodes(&graph)?;
-    validate_shape_only_types(&graph, graph.opset_imports().get("").copied())?;
-    validate_compress_dtypes(&graph)?;
-
-    Ok((graph, Arc::new(store)))
+    } = build_graph(&model, mode, limits)?;
+    if !preserve {
+        validate_opset_imports(&graph)?;
+    }
+    // Execution rejects invalid opsets before mapping. Source IR defers
+    // operator validation to the selected lowering.
+    load_weights(&model, model_dir, &name_map, files, store, limits)?;
+    attach_weights(&mut graph, store);
+    weights::resolve_nested_weights(&mut graph, model_dir, store)?;
+    if preserve {
+        nxrt_ir::pattern::MatchSession::new(&graph)
+            .map_err(|error| LoaderError::GraphBuild(error.to_string()))?;
+        validate_no_initializer_producer(&graph)?;
+    } else {
+        validate_ir(&graph)?;
+        validate_loaded_model(&graph)?;
+        prepare_graph_for_execution_without_infer(&mut graph)?;
+        infer_shapes(&mut graph)?;
+        validate_topk_nodes(&graph)?;
+        validate_split_to_sequence_nodes(&graph)?;
+        validate_shape_only_types(&graph, graph.opset_imports().get("").copied())?;
+        validate_compress_dtypes(&graph)?;
+    }
+    Ok(graph)
 }
 
 /// Lower a private execution graph without changing a source-preserving IR.
@@ -548,19 +561,14 @@ fn build_source_ir_from_bytes_with_weights(
     model_dir: &Path,
     limits: &crate::OnnxLoadLimits,
 ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
-    let model = parse_model(bytes, limits)?;
-    validate_source_model_proto(&model)?;
-    let BuiltGraph {
-        mut graph,
-        name_map,
-    } = build_graph(&model, FunctionLoading::Preserve, limits)?;
-    let mut store = load_weights(&model, model_dir, &name_map, limits)?;
-    attach_weights(&mut graph, &store);
-    weights::resolve_nested_weights(&mut graph, model_dir, &mut store)?;
-    nxrt_ir::pattern::MatchSession::new(&graph)
-        .map_err(|error| LoaderError::GraphBuild(error.to_string()))?;
-    validate_no_initializer_producer(&graph)?;
-    Ok((graph, Arc::new(store)))
+    build_from_bytes_with_weights(
+        bytes,
+        model_dir,
+        FunctionLoading::Preserve,
+        &[],
+        None,
+        limits,
+    )
 }
 
 fn validate_source_model_proto(model: &proto::onnx::ModelProto) -> Result<(), LoaderError> {
@@ -815,10 +823,13 @@ fn load_weights(
     model: &proto::onnx::ModelProto,
     model_dir: &Path,
     name_map: &std::collections::HashMap<String, nxrt_ir::ValueId>,
+    files: &[KeyedWeightFile],
+    store: &mut WeightStore,
     limits: &crate::OnnxLoadLimits,
-) -> Result<WeightStore, LoaderError> {
+) -> Result<(), LoaderError> {
     let mut span = trace_span("load.external_weights", "load");
-    let store = weights::load_weights(model, model_dir, name_map, limits)?;
+    crate::limits::InlineTensorBudget::for_model(model, limits)?;
+    weights::load_weights_into_store(store, model, model_dir, name_map, files, limits)?;
     if let Some(span) = span.as_mut() {
         let mut unresolved_count = 0_u64;
         let mut inline_count = 0_u64;
@@ -851,7 +862,7 @@ fn load_weights(
                 .with("model_dir", model_dir.display().to_string()),
         );
     }
-    Ok(store)
+    Ok(())
 }
 
 fn attach_weights(graph: &mut Graph, store: &WeightStore) {

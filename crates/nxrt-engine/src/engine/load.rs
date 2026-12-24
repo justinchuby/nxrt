@@ -4000,7 +4000,9 @@ mod decode_core_coverage_tests {
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().into_owned();
             if path.is_dir() {
-                if !SKIPPED.contains(&name.as_str()) {
+                // Bazel output links lead back to the checkout and to
+                // runfiles with copies of the same package fixtures.
+                if !path.is_symlink() && !SKIPPED.contains(&name.as_str()) {
                     collect(&path, root, out);
                 }
                 continue;
@@ -4087,7 +4089,7 @@ mod decode_core_coverage_tests {
             metadata["pipeline"]["workflow"]["serving"]["state_service"]["groups"].as_mapping_mut()
         {
             for (_, group) in groups {
-                if let Some(ports) = group["ports"].as_mapping_mut()
+                if let Some(ports) = group["binding"]["ports"].as_mapping_mut()
                     && let Some(value) = ports.remove(serde_yaml::Value::String("decoder".into()))
                 {
                     ports.insert(serde_yaml::Value::String("actual_target".into()), value);

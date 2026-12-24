@@ -81,6 +81,7 @@ pub struct StrictDeviceRegionOffer<'a> {
     whole_source: bool,
     claim: SourceRegionClaim,
     runtime_inputs: Vec<ValueId>,
+    stream_aware: bool,
     verification: Vec<(NodeId, Option<std::num::NonZeroU8>)>,
     initializers: &'a dyn InitializerResolver,
     model_path: Option<Arc<Path>>,
@@ -111,6 +112,25 @@ impl StrictDeviceRegionOffer<'_> {
     /// Ordered invocation inputs, without the provider-owned initializers.
     pub fn runtime_inputs(&self) -> &[ValueId] {
         &self.runtime_inputs
+    }
+
+    pub(crate) fn batch_stream_support(offers: &[Self]) -> nxrt_ep_api::Result<bool> {
+        let Some(first) = offers.first() else {
+            return Err(EpError::KernelFailed(
+                "a Device batch needs at least one offer; select a complete cover before compiling"
+                    .into(),
+            ));
+        };
+        if offers
+            .iter()
+            .any(|offer| offer.stream_aware != first.stream_aware)
+        {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{}' reported conflicting stream capabilities for the same Device registration; use one stable factory configuration for all cuts",
+                first.provider.name(),
+            )));
+        }
+        Ok(first.stream_aware)
     }
 
     fn materialize(&self) -> nxrt_ep_api::Result<Cow<'_, Graph>> {
@@ -190,6 +210,7 @@ impl StrictDeviceRegionOffer<'_> {
             .partition_remaining_nodes(&members, |_| false)?;
 
         let provider = first.provider;
+        let stream_aware = Self::batch_stream_support(&offers)?;
         let (spec, library) = provider
             .identity
             .effective_configuration(provider.ep_context_override.as_ref())?;
@@ -205,6 +226,7 @@ impl StrictDeviceRegionOffer<'_> {
                 provider.cpu.clone(),
                 first.geometry,
                 first.model_path.as_deref(),
+                stream_aware,
             )
         }
     }
@@ -506,16 +528,19 @@ impl PluginExecutionProvider {
             .get_or_init(|| self.identity.function_matcher());
         let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
         let domain = self.cpu.resource_domain();
-        let offer = |region: &Graph, claim, runtime_inputs, whole_source| StrictDeviceRegionOffer {
-            provider: self,
-            source: graph,
-            whole_source,
-            claim,
-            runtime_inputs,
-            verification: changed_plugin_verification(graph, region),
-            initializers,
-            model_path: model_path.clone(),
-            geometry,
+        let offer = |region: &Graph, claim, runtime_inputs, whole_source, stream_aware| {
+            StrictDeviceRegionOffer {
+                provider: self,
+                source: graph,
+                whole_source,
+                claim,
+                runtime_inputs,
+                stream_aware,
+                verification: changed_plugin_verification(graph, region),
+                initializers,
+                model_path: model_path.clone(),
+                geometry,
+            }
         };
 
         // Explicit cover discovery permits cutting around a source whose
@@ -529,7 +554,7 @@ impl PluginExecutionProvider {
                 model_path.as_deref(),
                 domain,
             )? {
-                StrictDeviceRegionDiscovery::Complete(_) => None,
+                StrictDeviceRegionDiscovery::Complete { .. } => None,
                 StrictDeviceRegionDiscovery::Declined(error) => Some(error),
             }
         } else {
@@ -606,9 +631,16 @@ impl PluginExecutionProvider {
             }
             let region = isolate_strict_device_region(&projection, &claim)?;
             match probe.confirm(&region, Some(initializers), model_path.as_deref(), domain)? {
-                StrictDeviceRegionDiscovery::Complete(accepted) => {
-                    Ok(Some(offer(&region, claim, accepted.input_values, false)))
-                }
+                StrictDeviceRegionDiscovery::Complete {
+                    claim: accepted,
+                    stream_aware,
+                } => Ok(Some(offer(
+                    &region,
+                    claim,
+                    accepted.input_values,
+                    false,
+                    stream_aware,
+                ))),
                 StrictDeviceRegionDiscovery::Declined(reason) => {
                     tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining Device placement candidate");
                     Ok(None)
@@ -727,7 +759,10 @@ impl PluginExecutionProvider {
                 model_path.as_deref(),
                 self.cpu.resource_domain(),
             )? {
-                StrictDeviceRegionDiscovery::Complete(claim) => Ok(Some(claim)),
+                StrictDeviceRegionDiscovery::Complete {
+                    claim,
+                    stream_aware,
+                } => Ok(Some((claim, stream_aware))),
                 StrictDeviceRegionDiscovery::Declined(reason) => {
                     if require_complete_cover {
                         let label = if let Some((index, nodes)) = proposed {
@@ -749,21 +784,24 @@ impl PluginExecutionProvider {
                 }
             }
         };
-        let offer = |region: &Graph, claim, runtime_inputs, whole_source| StrictDeviceRegionOffer {
-            provider: self,
-            source: graph,
-            whole_source,
-            claim,
-            runtime_inputs,
-            verification: changed_plugin_verification(graph, region),
-            initializers,
-            model_path: model_path.clone(),
-            geometry,
+        let offer = |region: &Graph, claim, runtime_inputs, whole_source, stream_aware| {
+            StrictDeviceRegionOffer {
+                provider: self,
+                source: graph,
+                whole_source,
+                claim,
+                runtime_inputs,
+                stream_aware,
+                verification: changed_plugin_verification(graph, region),
+                initializers,
+                model_path: model_path.clone(),
+                geometry,
+            }
         };
         if matches!(&selection, StrictDeviceRegions::Remaining { retained, .. } if retained.is_empty())
         {
             let region = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
-            let Some(mut claim) = discover(&region, None)? else {
+            let Some((mut claim, stream_aware)) = discover(&region, None)? else {
                 return Ok(Vec::new());
             };
             let runtime_inputs = claim.input_values.clone();
@@ -775,7 +813,13 @@ impl PluginExecutionProvider {
                     .into_iter()
                     .filter(|&id| graph.is_initializer(id)),
             );
-            return Ok(vec![offer(&region, claim.into(), runtime_inputs, true)]);
+            return Ok(vec![offer(
+                &region,
+                claim.into(),
+                runtime_inputs,
+                true,
+                stream_aware,
+            )]);
         }
         let claims: Vec<SourceRegionClaim> = match selection {
             StrictDeviceRegions::Remaining { retained, .. } => {
@@ -791,10 +835,16 @@ impl PluginExecutionProvider {
         for (index, claim) in claims.into_iter().enumerate() {
             let region = isolate_strict_device_region(graph, &claim)?;
             let region = verified_plugin_projection(Cow::Owned(region), matcher.as_ref());
-            if let Some(discovery) =
+            if let Some((discovery, stream_aware)) =
                 discover(&region, exact.then_some((index, claim.node_ids.as_slice())))?
             {
-                offers.push(offer(&region, claim, discovery.input_values, false));
+                offers.push(offer(
+                    &region,
+                    claim,
+                    discovery.input_values,
+                    false,
+                    stream_aware,
+                ));
             }
         }
         Ok(offers)
@@ -950,8 +1000,11 @@ impl PluginExecutionProvider {
     }
 
     /// Permit automatic Host/Device region placement for this governed
-    /// strict-static registration. Disabling heterogeneous placement keeps
-    /// only whole-program offers. This pins the exact plugin image to check its
+    /// strict-static registration. Disabling heterogeneous placement still
+    /// admits a complete cover made only of this provider's Device regions.
+    /// An explicit whole-graph assignment can also use those regions without
+    /// changing the assigned provider or recruiting Host work.
+    /// This pins the exact plugin image to check its
     /// independent ComputeInfo guarantee. A whole Device graph remains
     /// preferred; an incomplete mixed cover does not authorize all-CPU fallback.
     pub fn with_mixed_device_placement(
@@ -1033,17 +1086,22 @@ impl PluginExecutionProvider {
         )
     }
 
-    pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
-        if self.spec().contract().resident_binding().is_none()
-            || self.ep_context_override.is_some()
+    pub(crate) fn has_ep_context_configuration(&self) -> bool {
+        self.ep_context_override.is_some()
             || self
                 .spec()
                 .options()
                 .get("ep.context_enable")
                 .is_some_and(|value| value != "0")
+    }
+
+    pub(crate) fn device_placement(&self) -> nxrt_ep_api::Result<Option<DevicePlacement>> {
+        if self.spec().contract().resident_binding().is_none()
+            || self.has_ep_context_configuration()
         {
             return Ok(None);
         }
+
         if self.spec().contract().uses_symbolic_geometry() {
             return Ok(Some(DevicePlacement::Whole));
         }
@@ -1086,7 +1144,7 @@ impl PluginExecutionProvider {
     pub(crate) fn probe_governed_mixed_device(
         &self,
         ordinal: u32,
-    ) -> nxrt_ep_api::Result<(Self, usize)> {
+    ) -> nxrt_ep_api::Result<Option<(Self, usize)>> {
         use nxrt_ep_api::abi::{GovernedDeviceMemory, StrictDevicePluginSpec};
         use nxrt_memory_api::DeviceKey;
         use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
@@ -1099,10 +1157,7 @@ impl PluginExecutionProvider {
             ))
         })?;
         if info.free_bytes == 0 {
-            return Err(EpError::KernelFailed(format!(
-                "provider '{}' has no free memory on Device ordinal {ordinal} for a mixed cover; free accelerator memory, select another device, or use CPU",
-                self.name(),
-            )));
+            return Ok(None);
         }
         let ledger = LeaseLedger::new_for_device(DeviceKey::device(ordinal), info.free_bytes, 0, 0);
         let memory = GovernedDeviceMemory::new(ordinal, Arc::new(LedgerGovernor::new(ledger)))?;
@@ -1127,7 +1182,7 @@ impl PluginExecutionProvider {
         }?;
         let spec = NativePluginSpec::from(governed);
         let image = library.clone().with_native_spec(&spec)?;
-        Ok((
+        Ok(Some((
             Self {
                 cpu: self.cpu.clone(),
                 identity: Arc::new(PluginIdentity {
@@ -1140,7 +1195,7 @@ impl PluginExecutionProvider {
                 device_placement: None,
             },
             usize::try_from(info.free_bytes).unwrap_or(usize::MAX),
-        ))
+        )))
     }
 
     pub(crate) fn host_context(&self) -> &Arc<dyn ExecutionProvider> {
@@ -3074,6 +3129,7 @@ pub(crate) mod domain_tests {
                     cpu.clone(),
                     PluginDeviceGeometry::Static,
                     None,
+                    false,
                 )
             }
         };
@@ -3106,7 +3162,7 @@ pub(crate) mod domain_tests {
                 None,
             )?;
             Ok::<_, EpError>(match discovery {
-                StrictDeviceRegionDiscovery::Complete(claim) => Some(claim),
+                StrictDeviceRegionDiscovery::Complete { claim, .. } => Some(claim),
                 StrictDeviceRegionDiscovery::Declined(_) => None,
             })
         };

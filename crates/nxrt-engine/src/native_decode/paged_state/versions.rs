@@ -3,6 +3,7 @@
 //! the same version, and only a staged append creates another page sequence.
 mod batch;
 mod cost;
+mod invoke;
 mod layers;
 mod replica;
 pub use batch::{BoundPagedBatch, PagedChunk, PagedChunkOutcome, PendingPagedChunk};

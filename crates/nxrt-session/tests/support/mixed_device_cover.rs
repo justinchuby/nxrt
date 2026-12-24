@@ -281,10 +281,14 @@ pub unsafe fn check(
                 drop(ordinary);
                 let mut lane = mixed.execution_lane();
                 assert!(lane.run(&[]).is_err());
-                assert!(
-                    lane.run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
-                        .is_err()
-                );
+                let scoped = lane
+                    .run_scoped_host_inputs(&[("x", x.borrow_host().unwrap())])
+                    .unwrap();
+                assert_eq!(scoped[0].to_vec_f32(), [6., 16.]);
+                assert_eq!(scoped[1].to_vec_f32(), [-1., -4.]);
+                assert_eq!(scoped[2].to_vec_f32(), x.to_vec_f32());
+                assert_ne!(scoped[2].device_ptr(), x.device_ptr());
+                drop(x);
                 for (index, (input, expected, root)) in [
                     ([-1., 4.], [6., 16.], [-1., -4.]),
                     ([9., -1.], [54., 4.], [-9., -1.]),
@@ -309,6 +313,7 @@ pub unsafe fn check(
                     assert_eq!(host.to_vec_f32(), root);
                     assert_eq!(passthrough.shape, [2]);
                     assert_eq!(passthrough.to_vec_f32(), input.to_vec_f32());
+                    assert_eq!(scoped[2].to_vec_f32(), [-1., 4.]);
                 }
             })
             .join()

@@ -240,6 +240,16 @@ impl Graph {
             .insert(axis);
     }
 
+    /// Check that the source's named varying axes survived preparation,
+    /// including axes whose symbols are not resolved yet.
+    pub fn preserves_varying_boundary_extents(&self, source: &Self) -> bool {
+        source.varying_boundary_extents.iter().all(|(port, axes)| {
+            self.varying_boundary_extents
+                .get(port)
+                .is_some_and(|retained| axes.is_subset(retained))
+        })
+    }
+
     /// Resolve declared axes against the current graph boundary. Fixed and
     /// unresolved axes contribute no symbol.
     pub fn varying_extent_symbols(&self) -> impl Iterator<Item = SymbolId> + '_ {

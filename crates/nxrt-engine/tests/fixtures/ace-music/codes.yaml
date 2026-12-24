@@ -258,22 +258,23 @@ pipeline:
       state_service:
         groups:
           prelude_conv:
-            kind: recurrent
-            layout: bck
-            aliasing: permitted
-            update: {kind: replace}
-            port_templates:
-              lm_prelude:
-              - input: conv_in.{layer}
-                output: conv_out.{layer}
-                contract:
-                  dtype: float32
-                  shape: [batch, 1, 1]
-                  batch_layout: {kind: request_aligned, axis: 0}
-                recurrence: {kind: invariant}
-                layers:
-                  kind: explicit
-                  indices: [0]
+            binding:
+              kind: recurrent
+              layout: bck
+              aliasing: permitted
+              update: {kind: replace}
+              port_templates:
+                lm_prelude:
+                - input: conv_in.{layer}
+                  output: conv_out.{layer}
+                  contract:
+                    dtype: float32
+                    shape: [batch, 1, 1]
+                    batch_layout: {kind: request_aligned, axis: 0}
+                  recurrence: {kind: invariant}
+                  layers:
+                    kind: explicit
+                    indices: [0]
     steps:
     - kind: invoke
       component: condition

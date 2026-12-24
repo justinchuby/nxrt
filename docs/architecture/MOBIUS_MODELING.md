@@ -309,7 +309,7 @@ with ordinary feedback needs no registration in the metadata crate.
 An equal tensor shape does not establish semantic interchangeability. Share
 only through explicitly identified workflow cells and compatible component
 bindings. The model graph remains part of the identity of any reusable state.
-Portable exports use ONNX feedback ports. See [experimental state operators](STATE_OPERATORS.md) for opt-in bounded FP32 KV export and its invocation guards.
+Portable exports use ONNX feedback ports. See [state operators](STATE_OPERATORS.md) for native KV ports and tensor lowering.
 
 ## Final model assembly
 
@@ -345,9 +345,9 @@ starts with existing ONNX may adopt its final IR without changing its opset.
 `ModelAssembly::finish` binds the components to one typed
 `InferenceMetadata` declaration, checks port inventories and tensor contracts,
 and retains the original initializer owners supplied by the frontend. Each
-workflow must preserve the authored state contracts, reuse and capabilities
+workflow must preserve the authored state contracts, reuse and recovery policy
 of the components it invokes, including nested branches and loop setup.
-These checks cover eviction, rollback, snapshot, fork, and cascade dependencies. Direct
+These checks cover eviction, branch authorization and recovery dependencies. Direct
 SSA links cannot connect incompatible fixed graph extents, even when the
 portable declarations leave those axes unconstrained. A plain
 stateless graph needs neither a workflow nor metadata. PT2 continues to declare
@@ -450,30 +450,55 @@ scoped results. Historical test counts do not transfer to later code.
 
 The shared dense decoder now has four explicit optional typed normalization slots, so OLMo2 can declare absent pre-norms and real branch post-norms without a second decoder loop. Full-projection Q/K RMS and StableLM per-head centered LayerNorm are separate typed semantics. Original NeoX, StableLM, Qwen2MoE and OLMo2 source frontends have scoped Native/NumPy/HF evidence; [Engine acceptance](../validation/2026-12-06-dense-engine/) additionally executes their original sources through preparation, canonical metadata validation and Native lifecycle with explicit test tokenizers. These authored F32 cases do not establish full checkpoints, production tokenizers, quantized-family or GPU parity.
 
+## Authoring native KV
+
+A model that appends rows and reads a full history can name its dependency
+directly. In this [example](../../crates/nxrt-mobius/examples/state_kv.rs),
+`q`, `k` and `v` are ordinary rank-four FP32 graph values.
+
+```rust
+let past = g.kv_state_input("history")?;
+let next = past.append(&mut g.ops(), &k, &v)?;
+let y = next.attention(&mut g.ops(), &q, None)?;
+g.output("context", &y)?;
+g.kv_state_output("next", &next)?;
+let graph = g.finish()?;
+```
+
+`KvState` is an immutable SSA handle scoped to one builder. Cloning it
+keeps the same identity. Append twice to `past` for siblings, or append
+to `next` for a chain. A read of `past` never sees either write. For
+cross-attention, read the input directly and return only the context.
+A Boolean visibility mask can be supplied as a graph input. Use
+`finish_component()` when retaining parameter bindings. Neither finish
+path invents a state group, selects a successor or allocates a cache.
+
+The graph uses `opaque(pkg.nxrt.state, KVCache)` at its boundary. Both
+finish paths validate all state operations together. Binding a concrete
+history and checking its capacity are runtime responsibilities. Indexed
+updates and specialized model paths that require explicit K,V operands
+continue to use tensor graphs. The example derives its ordinary ONNX
+reference with `lower_kv` and retains only one authored forward.
+
 ## Sharing a package across execution profiles
 
-When distributing both KV encodings, author the forward once. Finish
-with `StateEncoding::ExperimentalV1`, bind external weights once and write
-that component. Then consume it with `ComponentArtifact::expand_kv` and
-write the resulting portable component with the same weight owner. The
-conversion preserves public ports, roles and parameter IDs. A portable-only
-export still uses `finish_component()` directly.
+Use `finish_component()` for current portable builders. For a native
+KV graph, use the [state operators](STATE_OPERATORS.md) contract. Project
+state to tensor ports only where needed. Rebind the projected ports using
+the lowering map before packaging a separate tensor export.
 
 `ComponentArtifact::kv_feedback()` resolves the final input/output IDs and
 per-layer capacities from bounded append declarations or the fixed
 sequence extent of indexed replacement banks. It pairs Key and
-Value by role within a layer, independent of declaration order. Assembly
-and expansion check these bindings against the experimental graph. A
-mismatched writer or bound must be corrected at the source. The returned
+Value by role within a layer, independent of declaration order. Use
+`kv_plan()` for structural recognition. A miss leaves the portable graph
+available to ordinary tensor consumers. The returned
 IDs are local to that graph and must be resolved again after a reload.
 
-Resolve the semantic variant first. A portable graph and its experimental
-state graph can share the same external ranges. They still require independent
-graph validation. The [state operators](STATE_OPERATORS.md) example tests
-handoff after dropping the producer and reopening the two variants from a
-single package. The loader test runs two steps with a value projection and
-an output bias. It checks identical backing IDs, offsets, lengths and dtypes
-for each parameter across variants after deleting the original checkpoint. A provider can still make its own packed copy.
+Validate each graph independently even when the external weight ranges
+are identical. The package test reopens a portable graph after deleting
+the original checkpoint and uses separate sessions for its two steps.
+A provider can still make its own packed copy.
 
 Applications may serialize an array of `onnx_model_package::PreparedArtifact`
 as `executor_info.nxrt.prepared_v1`. Use `ModelPackage::select_index` and

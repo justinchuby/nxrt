@@ -1,0 +1,363 @@
+//! Execute a Mobius-authored artifact solely through public named ports.
+use super::*;
+use nxrt_engine::native_decode::PagedKvStore;
+use nxrt_ir::Graph;
+use nxrt_session::{
+    ExecutionProviderOrder,
+    state::{InvocationOutputs, InvocationSession, InvocationType, KvOwner, StateValue},
+};
+
+fn cpu() -> anyhow::Result<ExecutionProviderOrder> {
+    Ok(ExecutionProviderOrder::new(Arc::new(
+        CpuExecutionProvider::new()?,
+    )))
+}
+
+fn pool(pages: usize) -> anyhow::Result<PagedKvStore> {
+    PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+        2,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2)],
+        pages,
+    ))
+}
+
+fn session(
+    graph: Graph,
+    providers: ExecutionProviderOrder,
+    owner: &KvOwner,
+) -> anyhow::Result<InvocationSession> {
+    Ok(InvocationSession::new(
+        graph,
+        Arc::new(nxrt_loader::WeightStore::new()),
+        providers,
+        &[("kv_tensor_0", owner.clone())],
+    )?)
+}
+
+fn step(
+    s: &mut InvocationSession,
+    history: &StateValue,
+    x: f32,
+) -> anyhow::Result<InvocationOutputs> {
+    let k = Tensor::from_f32(&[1, 1, 1, 2], &[x, 1.])?;
+    let v = Tensor::from_f32(&[1, 1, 1, 2], &[x, 2. * x])?;
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let q2 = Tensor::from_f32(&[1, 2, 1, 2], &[1., 0., -1., 0.])?;
+    Ok(s.invoke(
+        &[("v", &v), ("q", &q), ("q2", &q2), ("k", &k)],
+        &[("kv_tensor_0", history)],
+    )?)
+}
+
+#[test]
+fn retained_versions_cross_sessions_and_branch_without_a_manifest() -> anyhow::Result<()> {
+    fn send_sync<T: Send + Sync>() {}
+    send_sync::<StateValue>();
+    let (g, _) = native::reload()?;
+    let store = pool(8)?;
+    let owner = KvOwner::with_store(3.try_into()?, Arc::new(store.clone()));
+    let mut decode = session(g.clone(), cpu()?, &owner)?;
+    assert!(decode.row_provider().is_some());
+    assert!(matches!(
+        &decode.inputs()[0].kind,
+        InvocationType::State { domain, name, requirements, .. }
+            if domain == "pkg.nxrt.state" && name == "KVCache" && requirements.heads == Some(1)
+    ));
+    assert_eq!(decode.outputs()[2].name, "next");
+    // The same artifact and owner. A tensor-only EP declines before lowering.
+    let tensor = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::for_ort_plugin()?));
+    let mut prefill = session(g.clone(), tensor, &owner)?;
+    assert!(prefill.row_provider().is_none());
+    let initial = prefill.empty("kv_tensor_0")?;
+    let prefix = step(&mut prefill, &initial, 1.)?.state("next")?.clone();
+    drop(prefill);
+    drop(initial);
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    let a = step(&mut decode, &prefix, 3.)?;
+    let b = step(&mut decode, &prefix, 7.)?;
+    assert_eq!(a.tensor("context")?.to_vec_f32(), [2., 4., 2., 4.]);
+    assert_eq!(b.tensor("context")?.to_vec_f32(), [4., 8., 4., 8.]);
+    let child = step(&mut decode, b.state("next")?, 4.)?;
+    assert_eq!(child.state("next")?.history().length, 3);
+    assert_eq!(store.live_page_counts()?, (4, 1));
+    let error = step(&mut decode, child.state("next")?, 9.).err().unwrap();
+    assert!(error.to_string().contains("capacity"), "{error}");
+    assert_eq!(store.live_page_counts()?, (4, 1));
+    let mut other = session(
+        g.clone(),
+        cpu()?,
+        &KvOwner::with_store(3.try_into()?, Arc::new(store.clone())),
+    )?;
+    let error = step(&mut other, &prefix, 8.).err().unwrap();
+    assert!(error.to_string().contains("foreign"), "{error}");
+    let mut dense = session(g, cpu()?, &KvOwner::dense(3.try_into()?))?;
+    let dense_start = dense.initial("kv_tensor_0", prefix.export()?)?;
+    let reference = step(&mut dense, &dense_start, 3.)?;
+    for name in ["context", "second"] {
+        for (x, y) in a
+            .tensor(name)?
+            .to_vec_f32()
+            .iter()
+            .zip(reference.tensor(name)?.to_vec_f32())
+        {
+            assert!((x - y).abs() < 2e-5);
+        }
+    }
+    drop((a, b, child, decode, owner));
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    let [_, mut exported] = prefix.export()?;
+    exported.unique_host_bytes_mut()?.fill(0);
+    assert_eq!(prefix.export()?[1].to_vec_f32(), [1., 2.]);
+    drop(prefix);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn read_only_requires_an_explicit_nonempty_compatible_input() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let bank = g.kv_state_input("kv_tensor_0")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 2.into(), 1.into(), 2.into()],
+    )?;
+    let y = bank.attention(&mut g.ops(), &q, None)?;
+    g.output("y", &y)?;
+    let owner = KvOwner::dense(4.try_into()?);
+    let graph = g.finish()?;
+    let mut s = session(graph.clone(), cpu()?, &owner)?;
+    assert!(s.empty("kv_tensor_0").is_err());
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let k = Tensor::zeros(DataType::Float32, vec![1, 1, 2, 2])?;
+    let v = Tensor::from_f32(&[1, 1, 2, 3], &[2., 4., 6., 4., 6., 8.])?;
+    let value = s.initial("kv_tensor_0", [k, v])?;
+    for _ in 0..2 {
+        let result = s.invoke(&[("q", &q)], &[("kv_tensor_0", &value)])?;
+        assert_eq!(result.tensor("y")?.to_vec_f32(), [3., 5., 7., 3., 5., 7.]);
+        assert!(result.into_parts().1.is_empty());
+    }
+    let err = s
+        .invoke(&[("q", &q), ("kv_tensor_0", &q)], &[])
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("opaque"), "{err}");
+    let err = s.invoke(&[("q", &q)], &[]).err().unwrap();
+    assert!(err.to_string().contains("missing input"), "{err}");
+    assert!(
+        s.invoke(&[("q", &q), ("q", &q)], &[("kv_tensor_0", &value)])
+            .is_err()
+    );
+    assert_eq!(value.history().length, 2);
+
+    // An ONNX graph may return the original input as well as the read.
+    let mut graph = graph;
+    graph.add_output(graph.inputs()[0]);
+    let store = pool(2)?;
+    let owner = KvOwner::with_store(4.try_into()?, Arc::new(store.clone()));
+    let mut reader = session(graph, cpu()?, &owner)?;
+    let pair = [
+        Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?,
+        Tensor::from_f32(&[1, 1, 1, 2], &[1., 2.])?,
+    ];
+    let past = reader.initial("kv_tensor_0", pair)?;
+    let read = reader.invoke(&[("q", &q)], &[("kv_tensor_0", &past)])?;
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    drop(past);
+    assert_eq!(
+        read.state("kv_tensor_0")?.export()?[1].to_vec_f32(),
+        [1., 2.]
+    );
+    drop(read);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+fn dynamic() -> anyhow::Result<Graph> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 2,
+        max_inline_bytes: 0,
+    });
+    let history = g.kv_state_input("kv_tensor_0")?;
+    let t = g.symbol("tokens")?;
+    let mut input = |name, width: usize| {
+        g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), 2.into(), t, width.into()],
+        )
+    };
+    let q = input("q", 2)?;
+    let k = input("k", 2)?;
+    let v = input("v", 3)?;
+    let next = history.append(&mut g.ops(), &k, &v)?;
+    let y = next.attention(&mut g.ops(), &q, None)?;
+    g.output("y", &y)?;
+    g.kv_state_output("next", &next)?;
+    let graph = g.finish()?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
+    Ok(nxrt_loader::load_model_ir_bytes(
+        &bytes,
+        &Default::default(),
+    )?)
+}
+
+fn chunk(
+    s: &mut InvocationSession,
+    history: &StateValue,
+    t: usize,
+    offset: f32,
+) -> anyhow::Result<InvocationOutputs> {
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, t, 2])?;
+    let series = |n: usize| (0..n).map(|i| offset + i as f32).collect::<Vec<_>>();
+    let k = Tensor::from_f32(&[1, 2, t, 2], &series(t * 4))?;
+    let v = Tensor::from_f32(&[1, 2, t, 3], &series(t * 6))?;
+    Ok(s.invoke(
+        &[("q", &q), ("k", &k), ("v", &v)],
+        &[("kv_tensor_0", history)],
+    )?)
+}
+
+#[test]
+fn one_graph_alternates_chunks_and_rows_and_keeps_each_version() -> anyhow::Result<()> {
+    let store = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+        2,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(2, 2, 3)],
+        10,
+    ))?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let graph = dynamic()?;
+    let mut s = session(graph.clone(), cpu()?, &owner)?;
+    let mut dense = session(graph, cpu()?, &KvOwner::dense(8.try_into()?))?;
+    assert!(s.row_provider().is_some());
+    assert!(!s.has_tensor_projection());
+    let mut past = s.empty("kv_tensor_0")?;
+    let mut oracle = dense.empty("kv_tensor_0")?;
+    for (i, t) in [1, 2, 1, 3, 1].into_iter().enumerate() {
+        let result = chunk(&mut s, &past, t, 10. * i as f32)?;
+        let control = chunk(&mut dense, &oracle, t, 10. * i as f32)?;
+        assert_eq!(s.has_tensor_projection(), i > 0);
+        assert_eq!(result.tensor("y")?.shape, [1, 2, t, 3]);
+        for (actual, expected) in result
+            .tensor("y")?
+            .to_vec_f32()
+            .iter()
+            .zip(control.tensor("y")?.to_vec_f32())
+        {
+            assert!((actual - expected).abs() < 2e-5);
+        }
+        let next = result.state("next")?;
+        assert_eq!(past.history().length + t, next.history().length);
+        past = next.clone();
+        oracle = control.state("next")?.clone();
+        for (a, b) in past.export()?.iter().zip(oracle.export()?) {
+            assert_eq!(a.to_vec_f32(), b.to_vec_f32());
+        }
+    }
+    assert_eq!(store.live_page_counts()?, (4, 0));
+    drop(past);
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+fn one_page() -> anyhow::Result<PagedKvStore> {
+    use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
+    use nxrt_memory_api::Tier;
+    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    let layers = vec![LayerTensorConfig::new(1, 2)];
+    let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
+    let bytes = PageTable::planned_pool_bytes(2, 1, &layers, Some(&quant));
+    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let cache = PagedKvCache::new_leased(
+        2,
+        KvDType::F32,
+        layers,
+        1,
+        &governor,
+        Tier::Host,
+        HolderId::new(1),
+    )?;
+    PagedKvStore::new(cache)
+}
+
+#[test]
+fn pressure_never_substitutes_tensor_execution_for_a_failed_claim() -> anyhow::Result<()> {
+    let store = one_page()?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let mut s = session(native::reload()?.0, cpu()?, &owner)?;
+    let empty = s.empty("kv_tensor_0")?;
+    let first = step(&mut s, &empty, 2.)?;
+    let prefix = first.state("next")?;
+    assert!(step(&mut s, prefix, 1.).is_err());
+    assert!(!s.has_tensor_projection());
+    assert_eq!(prefix.export()?[1].to_vec_f32(), [2., 4.]);
+    assert_eq!(store.live_page_counts()?, (1, 0));
+    drop(first);
+    let pair = [
+        Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?,
+        Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?,
+    ];
+    assert!(s.initial("kv_tensor_0", pair).is_err());
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let b = g.symbol("batch")?;
+    let cache = g.kv_state_input("kv_tensor_0")?;
+    let k = g.input(
+        "k",
+        DataType::Float32,
+        vec![b, 1.into(), 1.into(), 2.into()],
+    )?;
+    let v = g.input(
+        "v",
+        DataType::Float32,
+        vec![b, 1.into(), 1.into(), 3.into()],
+    )?;
+    let next = cache.append(&mut g.ops(), &k, &v)?;
+    g.kv_state_output("next", &next)?;
+    let mut s = session(g.finish()?, cpu()?, &KvOwner::dense(8.try_into()?))?;
+    let init = nxrt_ir::state::KvHistory {
+        batch: 2,
+        heads: 1,
+        length: 0,
+        key_width: 2,
+        value_width: 3,
+    };
+    assert!(s.empty("kv_tensor_0").is_err());
+    assert!(
+        s.empty_with(
+            "kv_tensor_0",
+            nxrt_ir::state::KvHistory { heads: 2, ..init }
+        )
+        .is_err()
+    );
+    let x = s.empty_with("kv_tensor_0", init)?;
+    let k = Tensor::zeros(DataType::Float32, vec![2, 1, 1, 2])?;
+    let v = Tensor::zeros(DataType::Float32, vec![2, 1, 1, 3])?;
+    let wrong = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 3])?;
+    assert!(
+        s.invoke(&[("k", &k), ("v", &wrong)], &[("kv_tensor_0", &x)])
+            .is_err()
+    );
+    let out = s.invoke(&[("k", &k), ("v", &v)], &[("kv_tensor_0", &x)])?;
+    assert_eq!(
+        out.state("next")?.history(),
+        nxrt_ir::state::KvHistory { length: 1, ..init }
+    );
+    Ok(())
+}
+
+#[path = "invoke/slots.rs"]
+mod slots;

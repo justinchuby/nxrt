@@ -5,6 +5,8 @@ use std::sync::{Arc, Mutex};
 use nxrt_ep_api::{EpError, ExecutionProvider, NodeRunState};
 use nxrt_ir::{Graph, GraphAttribute, NodeId};
 
+use crate::selected::Executor;
+
 use crate::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult, RuntimeError,
     RuntimeResult as Result, is_control_flow_op,
@@ -242,7 +244,7 @@ impl NodeStateScope {
         })? = true;
         Ok(())
     }
-    pub fn ensure_inventory(&self) -> Result<()> {
+    pub(crate) fn ensure_inventory(&self, require_empty: bool) -> Result<()> {
         if *self.mixed_placement.lock().map_err(|_| {
             RuntimeError::Internal(
                 "logical mixed-provider selection is poisoned; reload this session".into(),
@@ -279,15 +281,29 @@ impl NodeStateScope {
                 source: Arc::clone(&failure.source),
             });
         }
-        drop(self.registry.states.lock().map_err(|_| RuntimeError::Internal(
-            "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?);
+        let states = self.registry.states.lock().map_err(|_| RuntimeError::Internal(
+            "logical semantic-state registry is poisoned; reload the session before capture or restore".into()))?;
+        if require_empty && let Some((&node, state)) = states.first_key_value() {
+            let path = NodeExecutionStatePath {
+                graphs: Arc::clone(&self.path),
+                node,
+            };
+            return Err(RuntimeError::UnsupportedExecutionState {
+                reason: format!(
+                    "implicit node state at {path} ({}) on '{}' prevents stateless execution; supply explicit state ports or use ordinary execution with codec capture and restore",
+                    state.portable_schema(),
+                    self.provider.name()
+                ),
+            });
+        }
+        drop(states);
         for child in self.children.values() {
-            child.ensure_inventory()?;
+            child.ensure_inventory(require_empty)?;
         }
         Ok(())
     }
     pub fn visit_live(&self, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        self.ensure_inventory()?;
+        self.ensure_inventory(false)?;
         self.visit_live_admitted(visitor)
     }
 
@@ -313,7 +329,7 @@ impl NodeStateScope {
         Ok(())
     }
     pub fn visit_initial(&self, graph: &Graph, visitor: &mut StateVisitor<'_>) -> Result<()> {
-        self.ensure_inventory()?;
+        self.ensure_inventory(false)?;
         self.visit_initial_admitted(graph, visitor)
     }
 
@@ -325,23 +341,7 @@ impl NodeStateScope {
                 graphs: Arc::clone(&self.path),
                 node,
             };
-            let source = graph.nodes().get(node).ok_or_else(|| RuntimeError::UnsupportedExecutionState {
-                reason: format!("logical state {path} is missing from its original graph; preserve node provenance before initial capture"),
-            })?;
-            let opset = source.local_opset().or_else(|| self.imports.get(source.domain()).copied())
-                .ok_or_else(|| RuntimeError::Internal(format!("initial state {path} has no opset after inventory admission; reload the model")))?;
-            let state = self.provider.create_node_run_state(source, opset)
-                .map_err(|source| RuntimeError::NodeExecutionStateInventory { node: path.clone(), source: Arc::new(source) })?
-                .ok_or_else(|| RuntimeError::Internal(format!("provider changed mutable {path} to stateless after inventory admission; reload the model")))?;
-            let expected_schema = states[&node].portable_schema();
-            if state.portable_schema() != expected_schema {
-                return Err(RuntimeError::UnsupportedExecutionState {
-                    reason: format!(
-                        "initial codec for {path} changed from '{expected_schema}' to '{}'; reload with a provider preserving logical codec identity",
-                        state.portable_schema()
-                    ),
-                });
-            }
+            let state = self.initial_codec(graph, &path, states[&node].portable_schema())?;
             visitor(&path, state.as_ref()).map_err(|source| {
                 RuntimeError::ExecutionStateVisitor {
                     node: path.clone(),
@@ -358,6 +358,113 @@ impl NodeStateScope {
                 ))
             })?;
             child.visit_initial_admitted(graph, visitor)?;
+        }
+        Ok(())
+    }
+
+    fn initial_codec(
+        &self,
+        graph: &Graph,
+        path: &NodeExecutionStatePath,
+        expected_schema: &str,
+    ) -> Result<Box<dyn NodeRunState>> {
+        let source = graph.nodes().get(path.node).ok_or_else(|| RuntimeError::UnsupportedExecutionState {
+                reason: format!("logical state {path} is missing from its original graph; preserve node provenance before initial capture"),
+            })?;
+        let opset = source
+            .local_opset()
+            .or_else(|| self.imports.get(source.domain()).copied())
+            .ok_or_else(|| {
+                RuntimeError::Internal(format!(
+                    "initial state {path} has no opset after inventory admission; reload the model"
+                ))
+            })?;
+        let state = self.provider.create_node_run_state(source, opset)
+                .map_err(|source| RuntimeError::NodeExecutionStateInventory { node: path.clone(), source: Arc::new(source) })?
+                .ok_or_else(|| RuntimeError::Internal(format!("provider changed mutable {path} to stateless after inventory admission; reload the model")))?;
+        if state.portable_schema() != expected_schema {
+            return Err(RuntimeError::UnsupportedExecutionState {
+                reason: format!(
+                    "initial codec for {path} changed from '{expected_schema}' to '{}'; reload with a provider preserving logical codec identity",
+                    state.portable_schema()
+                ),
+            });
+        }
+        Ok(state)
+    }
+}
+
+/// Collect a flat cover before lending any codecs. Live handles stay private
+/// and cannot outlive exclusive access to every contributing executor.
+#[derive(Default)]
+pub struct RegionNodeStates<'a> {
+    states: BTreeMap<NodeId, Arc<dyn NodeRunState>>,
+    borrowed: std::marker::PhantomData<&'a mut Executor>,
+}
+
+impl<'a> RegionNodeStates<'a> {
+    pub fn add_live(
+        &mut self,
+        executor: &'a mut Executor,
+        source: impl Fn(NodeId, &Graph) -> Result<NodeId>,
+    ) -> Result<()> {
+        self.add(executor, source, false)
+    }
+
+    pub fn add_initial(
+        &mut self,
+        executor: &Executor,
+        source: impl Fn(NodeId, &Graph) -> Result<NodeId>,
+    ) -> Result<()> {
+        self.add(executor, source, true)
+    }
+
+    fn add(
+        &mut self,
+        executor: &Executor,
+        source: impl Fn(NodeId, &Graph) -> Result<NodeId>,
+        initial: bool,
+    ) -> Result<()> {
+        let scope = executor.node_state_scope();
+        scope.ensure_inventory(false)?;
+        // Routed extraction only maps root nodes. Never flatten a private
+        // graph attribute into its owner's address.
+        for child in scope.children.values() {
+            child.ensure_inventory(true)?;
+        }
+        let states = scope.registry.states.lock().map_err(|_| RuntimeError::Internal(
+            "logical semantic-state registry is poisoned; reload the session before visiting region state".into()))?;
+        for (&local, state) in states.iter() {
+            let node = source(local, executor.graph())?;
+            let std::collections::btree_map::Entry::Vacant(slot) = self.states.entry(node) else {
+                return Err(RuntimeError::UnsupportedExecutionState {
+                    reason: format!(
+                        "multiple region codecs claim source node #{}; preserve one owner per semantic node",
+                        node.0
+                    ),
+                });
+            };
+            slot.insert(if initial {
+                let path = NodeExecutionStatePath {
+                    graphs: Arc::clone(&scope.path),
+                    node: local,
+                };
+                Arc::from(scope.initial_codec(executor.graph(), &path, state.portable_schema())?)
+            } else {
+                Arc::clone(state)
+            });
+        }
+        Ok(())
+    }
+
+    pub fn visit(self, visitor: &mut StateVisitor<'_>) -> Result<()> {
+        for (node, state) in self.states {
+            let path = NodeExecutionStatePath {
+                graphs: Arc::from([]),
+                node,
+            };
+            visitor(&path, state.as_ref())
+                .map_err(|source| RuntimeError::ExecutionStateVisitor { node: path, source })?;
         }
         Ok(())
     }

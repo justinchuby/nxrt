@@ -1,0 +1,308 @@
+use super::*;
+use std::{cell::RefCell, io::Cursor, rc::Rc};
+use zip::{ZipWriter, write::SimpleFileOptions};
+
+const MANIFEST: &[u8] = include_bytes!("../../tests/fixtures/valid-package/manifest.json");
+const WEIGHT: &str = "weights.bin";
+
+struct Counted {
+    source: Cursor<Vec<u8>>,
+    reads: Rc<RefCell<Vec<Range<u64>>>>,
+}
+impl Read for Counted {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let at = self.source.position();
+        let n = self.source.read(out)?;
+        self.reads.borrow_mut().push(at..at + n as u64);
+        Ok(n)
+    }
+}
+impl Seek for Counted {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.source.seek(pos)
+    }
+}
+
+fn open(bytes: Vec<u8>) -> Result<PackageArchive<Cursor<Vec<u8>>>> {
+    PackageArchive::open(Cursor::new(bytes), Limits::default())
+}
+
+fn archive() -> Vec<u8> {
+    PackageWriter::new(Cursor::new(Vec::new()))
+        .add_file("manifest.json", MANIFEST.len() as u64, MANIFEST)
+        .unwrap()
+        .add_file(WEIGHT, 4, &b"data"[..])
+        .unwrap()
+        .finish()
+        .unwrap()
+        .into_inner()
+}
+
+#[test]
+fn bounded_store_reads_skip_unselected_weights() {
+    const SIZE: usize = 8 << 20;
+    const AT: usize = 4_000_001;
+    let mut weight = vec![0; SIZE];
+    for (i, b) in weight[AT..AT + 64].iter_mut().enumerate() {
+        *b = i as u8;
+    }
+    let mut builder = ZipWriter::new(Cursor::new(Vec::new()));
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    builder.start_file("unused.bin", stored).unwrap();
+    builder.write_all(&vec![1; SIZE]).unwrap();
+    builder.start_file(WEIGHT, stored.large_file(true)).unwrap();
+    builder.write_all(&weight).unwrap();
+    builder
+        .start_file(
+            "manifest.json",
+            stored.compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+    builder.write_all(MANIFEST).unwrap();
+    let bytes = builder.finish().unwrap().into_inner();
+    let len = bytes.len() as u64;
+    let reads = Rc::new(RefCell::new(Vec::new()));
+    let reader = Counted {
+        source: Cursor::new(bytes),
+        reads: reads.clone(),
+    };
+    let mut pkg = PackageArchive::open(reader, Limits::default()).unwrap();
+    let unused = pkg
+        .stored_range_unverified("unused.bin", 0..SIZE as u64)
+        .unwrap();
+    let stored = pkg.stored_range_unverified(WEIGHT, 0..SIZE as u64).unwrap();
+    let index = pkg.zip.central_directory_start();
+    let mut tail = 0;
+    let mut directory = 0;
+    let mut local = 0;
+    for r in reads.take() {
+        assert!(
+            r.end <= unused.start || r.start >= unused.end,
+            "touched unused payload {r:?}"
+        );
+        let n = r.end - r.start;
+        if r.end > len - 22 {
+            tail += n
+        } else if r.start >= index {
+            directory += n
+        } else {
+            local += n
+        }
+    }
+    eprintln!(
+        "open: tail scans {tail}, directory {directory}, local {local}, total {} bytes",
+        tail + directory + local
+    );
+    assert!(tail + directory + local < 128 << 10);
+    let mut output = [0; 64];
+    pkg.read_range_unverified(WEIGHT, AT as u64, &mut output)
+        .unwrap();
+    assert_eq!(output, weight[AT..AT + 64]);
+    let offset = stored.start + AT as u64;
+    assert_eq!(reads.take(), vec![offset..offset + 64]);
+    assert!(
+        pkg.read_range_unverified(WEIGHT, SIZE as u64 - 63, &mut output)
+            .is_err()
+    );
+    assert!(
+        pkg.read_range_unverified(WEIGHT, u64::MAX, &mut output)
+            .is_err()
+    );
+    assert!(
+        pkg.read_range_unverified("manifest.json", 0, &mut output)
+            .is_err()
+    );
+    assert!(pkg.read("manifest.json", 1).is_err());
+    assert!(reads.take().is_empty());
+    assert_eq!(
+        pkg.read("manifest.json", crate::MAX_JSON_BYTES).unwrap(),
+        MANIFEST
+    );
+    assert!(reads.take().iter().all(|r| r.start >= stored.end));
+}
+
+#[test]
+fn deterministic_aligned_writer_and_selected_verification() {
+    let mut bytes = archive();
+    assert_eq!(bytes, archive());
+    let mut pkg = open(bytes.clone()).unwrap();
+    pkg.verify_all().unwrap();
+    let data = pkg.stored_range_unverified(WEIGHT, 0..4).unwrap();
+    assert_eq!(data.start % 4096, 0);
+    bytes[data.start as usize] ^= 1;
+    let mut corrupt = open(bytes).unwrap();
+    corrupt.verify("manifest.json").unwrap();
+    assert!(
+        corrupt
+            .verify_all()
+            .unwrap_err()
+            .to_string()
+            .contains(WEIGHT)
+    );
+    assert!(corrupt.read(WEIGHT, 4).is_err());
+}
+
+#[test]
+fn reject_nonportable_names_collisions_and_wrong_source_lengths() {
+    for name in [
+        "a/cOn.txt",
+        "AUX",
+        "c/LpT1",
+        "../a",
+        "/a",
+        "C:/a",
+        "a\\b",
+        "a/./b",
+        "a//b",
+        "a.",
+        "a/",
+        "a\0b",
+        "a:b",
+    ] {
+        assert!(
+            PackageWriter::new(Cursor::new(Vec::new()))
+                .add_file(name, 0, io::empty())
+                .is_err(),
+            "{name}"
+        );
+    }
+    for pair in [
+        ["a", "a"],
+        ["a", "a/b"],
+        ["A/b", "a"],
+        ["A", "a"],
+        ["b", "a"],
+    ] {
+        assert!(
+            PackageWriter::new(Cursor::new(Vec::new()))
+                .add_file(pair[0], 0, io::empty())
+                .unwrap()
+                .add_file(pair[1], 0, io::empty())
+                .is_err()
+        );
+    }
+    for length in [1, 3] {
+        assert!(
+            PackageWriter::new(Cursor::new(Vec::new()))
+                .add_file("a", length, &b"hi"[..])
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn reject_invalid_headers_and_excessive_index_before_reading_content() {
+    let bytes = archive();
+    let cd = open(bytes.clone()).unwrap().zip.central_directory_start() as usize;
+    for offset in [
+        0,
+        6,
+        8,
+        14,
+        18,
+        22,
+        30,
+        cd,
+        cd + 8,
+        cd + 34,
+        cd + 42,
+        bytes.len() - 18,
+        bytes.len() - 10,
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] ^= 1;
+        assert!(open(bad).is_err(), "changed byte {offset}");
+    }
+    assert!(open(bytes[..bytes.len() - 1].to_owned()).is_err());
+    for limits in [
+        Limits {
+            entries: 1,
+            ..Limits::default()
+        },
+        Limits {
+            index_bytes: 1,
+            ..Limits::default()
+        },
+        Limits {
+            local_header_bytes: 1,
+            ..Limits::default()
+        },
+    ] {
+        assert!(PackageArchive::open(Cursor::new(&bytes), limits).is_err());
+    }
+    let mut commented = bytes;
+    commented.truncate(commented.len() - 2);
+    commented.extend(u16::MAX.to_le_bytes());
+    commented.extend(vec![b'x'; 65535]);
+    open(commented).unwrap().verify_all().unwrap();
+}
+
+#[test]
+fn zip64_entry_count_and_corrupt_locator() {
+    let mut builder = ZipWriter::new(Cursor::new(Vec::new()));
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    for i in 0..65536 {
+        builder.start_file(format!("f{i}"), options).unwrap();
+    }
+    let mut bytes = builder.finish().unwrap().into_inner();
+    let pkg = PackageArchive::open(Cursor::new(&bytes), Limits::default()).unwrap();
+    assert_eq!(pkg.members().count(), 65536);
+    drop(pkg);
+    let locator = bytes.len() - 22 - 20;
+    assert_eq!(&bytes[locator..locator + 4], b"PK\x06\x07");
+    bytes[locator + 8..locator + 16].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(open(bytes).is_err());
+}
+
+#[test]
+fn reject_conflicting_entries_links_descriptors_and_expansion() {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.start_file("foo", options).unwrap();
+    writer.start_file("bar", options).unwrap();
+    let bytes = writer.finish().unwrap().into_inner();
+    let cd = open(bytes.clone()).unwrap().zip.central_directory_start() as usize;
+    for name in [b"foo", b"FOO", b"../"] {
+        let mut bad = bytes.clone();
+        for at in [33 + 30, cd + 49 + 46] {
+            bad[at..at + 3].copy_from_slice(name);
+        }
+        assert!(open(bad).is_err());
+    }
+    let mut overlap = bytes.clone();
+    for at in [18, 22, cd + 20, cd + 24] {
+        overlap[at] = 1;
+    }
+    assert!(
+        open(overlap)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("overlapping")
+    );
+    let mut descriptor = bytes;
+    descriptor[6] |= 8;
+    descriptor[cd + 8] |= 8;
+    assert!(open(descriptor).is_err());
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    writer.add_symlink("link", "other", options).unwrap();
+    assert!(open(writer.finish().unwrap().into_inner()).is_err());
+
+    let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
+    for name in ["a", "b"] {
+        writer
+            .start_file(
+                name,
+                options.compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+        writer.write_all(&[0; 128]).unwrap();
+    }
+    let source = writer.finish().unwrap();
+    let limits = Limits {
+        inflated_bytes: 255,
+        ..Limits::default()
+    };
+    assert!(PackageArchive::open(source, limits).is_err());
+}

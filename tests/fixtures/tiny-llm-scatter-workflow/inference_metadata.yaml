@@ -249,25 +249,26 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            logical_lengths: cache_lengths
-            aliasing: permitted
-            update:
-              kind: indexed_scatter
-              write_indices: cache_lengths
-              capacity: package.capacity
-              write_indices_ports:
-                model: write_indices
-              kv_length_ports:
-                model: nonpad_kv_seqlen
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            capabilities: {rollback_positions: 8, snapshot: true, fork: true}
-            ports:
-              model:
-                key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}
-                value_cache: {input: value_cache.0, output: updated_value_cache.0, role: value, layer: 0}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              logical_lengths: cache_lengths
+              aliasing: permitted
+              update:
+                kind: indexed_scatter
+                write_indices: cache_lengths
+                capacity: package.capacity
+                write_indices_ports:
+                  model: write_indices
+                kv_length_ports:
+                  model: nonpad_kv_seqlen
+              ports:
+                model:
+                  key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}
+                  value_cache: {input: value_cache.0, output: updated_value_cache.0, role: value, layer: 0}
     steps:
     - kind: loop
       setup: []

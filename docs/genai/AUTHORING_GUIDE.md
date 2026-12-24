@@ -74,7 +74,97 @@ pipeline:
 
 ---
 
+### Opaque slots shared by graph components
+
+For direct component execution, a slot names one logical value across calls.
+This fragment belongs under `pipeline.workflow`. The caller supplies the three
+graph sessions. Only their ordinary tensor arguments appear in invocation feeds.
+
+```yaml
+components:
+  populate: {implementation: {kind: graph}}
+  advance: {implementation: {kind: graph}}
+  inspect: {implementation: {kind: graph}}
+slot_groups:
+  context:
+    recovery: {branch_access: allowed}
+    binding:
+      slots:
+        history:
+          value_type: {domain: pkg.nxrt.state, name: KVCache}
+          initializer: empty
+          bindings:
+            populate: {input: a, successor: a_out}
+            advance: {input: kv_tensor_0, successor: next}
+            inspect: {input: bank}
+```
+
+- Declare each slot once. The native graph proves the qualified type and which
+  successor descends from the input. An omitted successor requires read-only
+  access. Keep these ports out of tensor contracts and SSA feeds.
+- Bind sessions with `nxrt_engine::managed::ManagedComponents::bind`. All uses
+  of a slot must share one explicit owner and compatible logical dimensions.
+  An `empty` slot needs dimensions proven across the graphs and a component
+  that can start empty. For `required`, supply the initial immutable value
+  to `start`. Neither mode serializes a handle or prescribes physical storage.
+- The caller owns the bundle returned by `start` and selects the order of
+  `run` calls. Reads observe one committed version. A writer publishes all
+  selected successors atomically. `fork` shares the complete committed cut
+  only if every group allows branching. Dropping a bundle releases its pins.
+- Workflow lowering orders each access on `state:<slot>`. A read advances the
+  ordering token while the published state version stays unchanged.
+  The tensor workflow runner rejects these slots. Direct execution currently
+  supports native KV graphs and excludes mixed tensor state, external effects,
+  component caching, required retention, checkpoint and extension services.
+
+The compiled state plan exposes `tensor_group`, `tensor_groups` and
+`opaque_slots`. Use `recovery_groups` for the directed closure of a requested
+set, including dependencies between the two interfaces. This is a consistency
+requirement. An executor must still support every affected participant.
+The direct opaque executor rejects a mixed plan. Its [retained outcomes](../architecture/STATE_OPERATORS.md#selecting-a-retained-outcome)
+cover all slots in a caller-owned bundle.
+
+When the workflow controls execution, bind a
+[managed workflow](../architecture/STATE_OPERATORS.md#running-a-mixed-workflow)
+with explicit sessions for the invoked graphs. It executes tensor carries
+and opaque slots together across loops and publishes once per successful
+turn. Use `run_tensors` for application inputs or `run` for request controls.
+Each state represents one logical request. This in-memory API requires
+commit-only output and fixed graphs with explicit state.
+
+For a [directory entrypoint](../architecture/STATE_OPERATORS.md#opening-a-managed-directory),
+declare each invoked component as `{kind: onnx, artifact: graphs/step.onnx}`.
+Use portable relative paths. Put a nonzero tensor seed in the workflow as
+a literal or require caller input. A KV slot with `initializer: required`
+accepts a history explicitly imported through `initial_kv`.
+
+See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
+for two groups, a required prefix and a reader with a nonempty precondition.
+
 ## 2. Autoregressive Decoder LLM (Compact `port_templates` + Hybrid / Quantized State)
+
+### State groups and graph bindings
+
+A group describes what its owner must preserve across invocations. A binding
+describes what the graph exchanges. For example, the same retention policy
+can apply to caches whose head widths differ. Group membership comes from
+each slot's `service_group`. It does not authorize a write, imply shared
+storage or define which updates commit together.
+
+| Fact | Where to declare it |
+|---|---|
+| Retention, reuse, recovery dependencies, branch authorization, extension and portable checkpoint | `state_service.groups.<id>` |
+| Tensor kind, graph-visible layout, sequence axis, alias constraints, update, lengths, compressed records and numerical contract | `state_service.groups.<id>.binding` |
+| Explicit tensor aliases or layer templates | `binding.ports` or `binding.port_templates` |
+
+The Rust type `StateGroupContract<B>` keeps the management fields independent
+of the port contract. The tensor workflow uses `TensorStateGroup` with
+`B = TensorStateBinding`. Only the tensor binding needs a layout. Rebuild
+flat declarations with this nesting. Mixing flat and nested fields is an
+error even if the values agree. A per-component read-only alias has an
+input and no successor. A writable alias must bind its own output.
+
+
 
 Use `port_templates` with `layers: { kind: range, start, count }` or
 `{ kind: explicit, indices: [...] }`, omit `initializer` to auto-synthesize
@@ -168,45 +258,47 @@ pipeline:
       state_service:
         groups:
           full_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            quantization: { dtype: float8_e4m3fn, group_size: 64, symmetric: true }
-            port_templates:
-              decoder:
-                - input: "past_key_values.{layer}.key"
-                  output: "present.{layer}.key"
-                  role: key
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [3, 7, 11, 15] }
-                - input: "past_key_values.{layer}.value"
-                  output: "present.{layer}.value"
-                  role: value
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [3, 7, 11, 15] }
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              quantization: { dtype: float8_e4m3fn, group_size: 64, symmetric: true }
+              port_templates:
+                decoder:
+                  - input: "past_key_values.{layer}.key"
+                    output: "present.{layer}.key"
+                    role: key
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7, 11, 15] }
+                  - input: "past_key_values.{layer}.value"
+                    output: "present.{layer}.value"
+                    role: value
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [3, 7, 11, 15] }
           sliding_kv:
-            kind: sliding_attention
             retention: { window_size: 4096, sink_tokens: 4 }
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: permitted
-            port_templates:
-              decoder:
-                - input: "past_key_values.{layer}.key"
-                  output: "present.{layer}.key"
-                  role: key
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
-                - input: "past_key_values.{layer}.value"
-                  output: "present.{layer}.value"
-                  role: value
-                  contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
-                  recurrence: { kind: invariant }
-                  layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+            binding:
+              kind: sliding_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: permitted
+              port_templates:
+                decoder:
+                  - input: "past_key_values.{layer}.key"
+                    output: "present.{layer}.key"
+                    role: key
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
+                  - input: "past_key_values.{layer}.value"
+                    output: "present.{layer}.value"
+                    role: value
+                    contract: { dtype: float16, shape: [batch, 8, sequence, 128], batch_layout: { kind: request_aligned, axis: 0 } }
+                    recurrence: { kind: invariant }
+                    layers: { kind: explicit, indices: [0, 1, 2, 4, 5, 6] }
     steps:
       - kind: loop
         continue_when: active
@@ -741,7 +833,7 @@ model-family heuristics. Supported `proposal_execution` shapes:
 
 Always list every state cell that must roll back together in `rollback_state`
 and link coupled hybrid groups (e.g., attention KV + SSM + causal conv) via
-`capabilities.cascade`.
+`recovery.coordinate_with`. Only set `recovery.branch_access: allowed` when an independent child session is authorized.
 
 ### Choosing a proposal shape
 
@@ -917,8 +1009,8 @@ enabled or disabled at runtime (including per request):
   `IterationPolicy::SingleToken` (off) and `IterationPolicy::ContinuousBatch`
   (on).
 - **Speculative decoding (ON / OFF)**: Keep `pipeline.workflow` as the ordinary
-  target autoregressive decoder loop (with `capabilities.rollback_positions`,
-  `snapshot`, and `cascade` on its `state_service` groups), register the
+  target autoregressive decoder loop, name coordination dependencies in
+  `recovery.coordinate_with` on its `state_service` groups, register the
   proposer under `components`, and declare compatibility under top-level
   `speculative:`. Because `speculative:` declares compatibility and rollback
   bounds rather than mandatory enablement, the runtime runs plain decoding
@@ -941,7 +1033,7 @@ instead of assembling untyped YAML/JSON maps by hand. Every document emitted by
 use std::num::NonZeroUsize;
 use nxrt_metadata::{
     HardwareRequirements, LayerIndices, MetadataBuilder, ShapeRecurrence,
-    StateAliasing, StateGroupBuilder, StateQuantizationContract,
+    StateAliasing, TensorStateGroupBuilder, StateQuantizationContract,
     StateQuantizationDType, TensorContract, WorkflowBuilder, dim_fixed, dim_sym,
 };
 
@@ -951,7 +1043,7 @@ let kv_contract = TensorContract::new(
 )
 .request_aligned(0);
 
-let full_kv = StateGroupBuilder::full_attention("bnsh")
+let full_kv = TensorStateGroupBuilder::full_attention("bnsh")
     .aliasing(StateAliasing::Permitted)
     .quantization(StateQuantizationContract {
         dtype: StateQuantizationDType::Float8E4m3fn,

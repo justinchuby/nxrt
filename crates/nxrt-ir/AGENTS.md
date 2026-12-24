@@ -3,7 +3,9 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Own the experimental state schema, structural proofs, binding checks and reversible tensor expansion. Keep provider and lifetime policy out.
+- Prove KV operand shapes through shape-preserving FP32 bias broadcasts. Never elide the producer based on geometry.
+- Expose proven input constraints and concrete successor geometry from the same KV plan used for dispatch. Keep the admitted graph paired with its plan until lowering.
+- Own state schemas, plan-local version dependencies, structural proofs, binding checks and exact tensor decomposition. Keep provider and lifetime policy out.
 - Typed graph input and output declarations shared by ingress and execution adapters. Keep port interpretation with the caller.
 - Typed operands and fixed payload order for the private `SampleLogits` operator. Sampling policy and random number generation stay with the caller.
 - Represent caller limits in `PassContext`. Folding-only always pins imports. Detect conflicting node-local opsets through `Graph::conflicting_opset`. Keep provider decisions outside the IR.

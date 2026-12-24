@@ -254,22 +254,23 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            logical_lengths: cache_lengths
-            aliasing: permitted
-            update:
-              kind: indexed_scatter
-              write_indices: write_indices
-              capacity: package.capacity
-              write_indices_ports:
-                model: write_indices
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            capabilities: {rollback_positions: 8, snapshot: true, fork: true}
-            ports:
-              model:
-                cache: {input: cache, output: updated_cache}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              logical_lengths: cache_lengths
+              aliasing: permitted
+              update:
+                kind: indexed_scatter
+                write_indices: write_indices
+                capacity: package.capacity
+                write_indices_ports:
+                  model: write_indices
+              ports:
+                model:
+                  cache: {input: cache, output: updated_cache}
     steps:
     - kind: loop
       setup: []
@@ -569,25 +570,26 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            logical_lengths: cache_lengths
-            aliasing: permitted
-            update:
-              kind: indexed_scatter
-              write_indices: cache_lengths
-              capacity: package.capacity
-              write_indices_ports:
-                model: write_indices
-              kv_length_ports:
-                model: nonpad_kv_seqlen
             reuse: {prefix_reusable: true, evictable_prefix: true}
-            capabilities: {rollback_positions: 8, snapshot: true, fork: true}
-            ports:
-              model:
-                key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}
-                value_cache: {input: value_cache.0, output: updated_value_cache.0, role: value, layer: 0}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              logical_lengths: cache_lengths
+              aliasing: permitted
+              update:
+                kind: indexed_scatter
+                write_indices: cache_lengths
+                capacity: package.capacity
+                write_indices_ports:
+                  model: write_indices
+                kv_length_ports:
+                  model: nonpad_kv_seqlen
+              ports:
+                model:
+                  key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}
+                  value_cache: {input: value_cache.0, output: updated_value_cache.0, role: value, layer: 0}
     steps:
     - kind: loop
       setup: []
@@ -653,7 +655,7 @@ fn rewrite(document: &str) -> String {
         .expect("serializes")
 }
 
-fn cache_group(metadata: &InferenceMetadata) -> &nxrt_metadata::schema::StateGroupContract {
+fn cache_group(metadata: &InferenceMetadata) -> &nxrt_metadata::schema::TensorStateGroup {
     &metadata
         .pipeline
         .as_ref()
@@ -703,7 +705,7 @@ fn indexed_scatter_group_round_trips() {
         capacity,
         write_indices_ports,
         ..
-    }) = &cache_group(&metadata).update
+    }) = &cache_group(&metadata).binding.update
     else {
         panic!("the update discipline did not survive the round trip");
     };
@@ -717,7 +719,8 @@ fn indexed_scatter_group_round_trips() {
 /// whatever was there before.
 #[test]
 fn indexed_scatter_requires_logical_lengths() {
-    let document = workflow("float32").replace("            logical_lengths: cache_lengths\n", "");
+    let document =
+        workflow("float32").replace("              logical_lengths: cache_lengths\n", "");
     let errors = errors(&document);
     assert!(
         errors
@@ -750,8 +753,8 @@ fn indexed_scatter_requires_a_declared_write_cursor() {
 #[test]
 fn indexed_scatter_requires_a_destination_port_for_every_bound_component() {
     let document = workflow("float32").replace(
-        "              write_indices_ports:\n                model: write_indices\n",
-        "              write_indices_ports: {}\n",
+        "                write_indices_ports:\n                  model: write_indices\n",
+        "                write_indices_ports: {}\n",
     );
     let errors = errors(&document);
     assert!(
@@ -945,13 +948,13 @@ fn per_layer_cache_order_follows_the_declared_layer_index() {
 fn the_write_cursor_and_the_valid_length_may_be_one_cell() {
     let metadata = parse(&MOBIUS_STATIC_CACHE.replace("DTYPE", "float16"));
     let Some(nxrt_metadata::StateUpdate::IndexedScatter { write_indices, .. }) =
-        &cache_group(&metadata).update
+        &cache_group(&metadata).binding.update
     else {
         panic!("expected an indexed_scatter group");
     };
     assert_eq!(write_indices, "cache_lengths");
     assert_eq!(
-        cache_group(&metadata).logical_lengths.as_deref(),
+        cache_group(&metadata).binding.logical_lengths.as_deref(),
         Some("cache_lengths"),
         "the cursor and the length are the same quantity in this package"
     );
@@ -968,7 +971,7 @@ fn the_write_cursor_and_the_valid_length_may_be_one_cell() {
 #[test]
 fn a_cache_abi_missing_its_length_port_is_refused() {
     let document = MOBIUS_STATIC_CACHE.replace("DTYPE", "float16").replace(
-        "              kv_length_ports:\n                model: nonpad_kv_seqlen\n",
+        "                kv_length_ports:\n                  model: nonpad_kv_seqlen\n",
         "",
     );
     let errors = errors(&document);
@@ -989,8 +992,8 @@ fn a_cache_abi_missing_its_length_port_is_refused() {
 #[test]
 fn several_ports_of_one_role_must_declare_their_layers() {
     let document = MOBIUS_STATIC_CACHE.replace("DTYPE", "float16").replace(
-        "                key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}",
-        "                key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key}\n                \
+        "                  key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}",
+        "                  key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key}\n                  \
          key_cache_1: {input: key_cache.1, output: updated_key_cache.1, role: key}",
     );
     let errors = errors(&document);
@@ -1009,8 +1012,8 @@ fn several_ports_of_one_role_must_declare_their_layers() {
 #[test]
 fn two_ports_may_not_claim_the_same_layer() {
     let document = MOBIUS_STATIC_CACHE.replace("DTYPE", "float16").replace(
-        "                key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}",
-        "                key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}\n                \
+        "                  key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}",
+        "                  key_cache: {input: key_cache.0, output: updated_key_cache.0, role: key, layer: 0}\n                  \
          key_cache_1: {input: key_cache.1, output: updated_key_cache.1, role: key, layer: 0}",
     );
     let errors = errors(&document);
@@ -1033,6 +1036,7 @@ fn add_cache_alias(metadata: &mut InferenceMetadata, source: &str, label: &str, 
         .groups
         .get_mut("decoder_cache")
         .unwrap()
+        .binding
         .ports
         .get_mut("model")
         .unwrap();

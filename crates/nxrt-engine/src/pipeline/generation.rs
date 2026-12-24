@@ -1804,7 +1804,11 @@ pub(super) fn assert_streams_agree(
 /// when `hosted` is empty), the generic interpreter invokes that component
 /// directly and MUST materialize declared literal/default initializers so the
 /// loop seeds the cell before the first iteration.
-pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec, hosted: &[&str]) -> HashSet<String> {
+pub(crate) fn runtime_managed_seeds(
+    workflow: &WorkflowSpec,
+    plan: &nxrt_metadata::state_plan::ResolvedStatePlan,
+    hosted: &[&str],
+) -> HashSet<String> {
     if hosted.is_empty() {
         return HashSet::new();
     }
@@ -1816,7 +1820,7 @@ pub(crate) fn runtime_managed_seeds(workflow: &WorkflowSpec, hosted: &[&str]) ->
     }
     let mut seeds: HashSet<String> = HashSet::new();
     let mut non_hosted_seeds: HashSet<String> = HashSet::new();
-    for (_, cell) in nxrt_metadata::state_plan::resolve_state_plan(workflow).cells() {
+    for (_, cell) in plan.cells() {
         let mut has_component_port = false;
         let mut all_ports_hosted = true;
         for reader in &cell.readers {
@@ -2208,7 +2212,7 @@ fn test_decoder_runtime_inner(shape: TestSessionShape) -> anyhow::Result<Workflo
 /// would be classified as unconsumed, and an unconsumed runtime-managed seed is
 /// skipped at binding — so the pass fails mid-run with "references unavailable
 /// value" for a package that is perfectly well formed.
-fn walk_steps(steps: &[WorkflowStep]) -> Vec<&WorkflowStep> {
+pub(crate) fn walk_steps(steps: &[WorkflowStep]) -> Vec<&WorkflowStep> {
     fn collect<'s>(steps: &'s [WorkflowStep], into: &mut Vec<&'s WorkflowStep>) {
         for step in steps {
             into.push(step);
@@ -2524,10 +2528,10 @@ mod generic_auxiliary_contract_tests {
             .state_service
             .groups
             .values_mut()
-            .find(|g| g.ports.contains_key(decoder))
+            .find(|g| g.binding.ports.contains_key(decoder))
             .unwrap();
-        let ports = group.ports[decoder].clone();
-        group.ports.insert("helper".into(), ports);
+        let ports = group.binding.ports[decoder].clone();
+        group.binding.ports.insert("helper".into(), ports);
         assert!(
             validate_generation_workflow(&causal)
                 .err()

@@ -1,0 +1,379 @@
+//! Direct invocation of a workflow's opaque graph components. The caller
+//! selects the component and supplies tensor arguments. This API does not
+//! interpret workflow steps or authorize package entrypoints. Use
+//! [ManagedWorkflow] to run an authored program with these same bindings.
+mod chat;
+mod workflow;
+use anyhow::{Context, Result, ensure};
+pub use chat::{ChatLimits, ChatReply, ManagedChat};
+use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
+use nxrt_session::{
+    Tensor,
+    state::{
+        BoundInvocation, InvocationSession, InvocationType, SharedStateInput, SlotBinding,
+        SlotTrajectory, StateHandle, StateSlots, StateValue, StateVersion, VersionPin,
+        WriteCancellation,
+    },
+};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+    sync::Arc,
+};
+pub use workflow::{ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState};
+
+struct BundlePolicy {
+    blocked_branch: Option<String>,
+}
+
+impl BundlePolicy {
+    fn require_branch(&self) -> Result<()> {
+        if let Some(group) = &self.blocked_branch {
+            anyhow::bail!(
+                "slot_groups.{group}.recovery.branch_access denies branching this bundle"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Immutable binding plan and its exclusively owned graph executors.
+pub struct ManagedComponents {
+    policy: Arc<BundlePolicy>,
+    slots: BTreeMap<String, (SlotInitializer, SharedStateInput)>,
+    components: BTreeMap<String, BoundInvocation>,
+}
+
+/// A caller-owned publication scope. Dropping the last owner releases the
+/// bundle. An independent branch shares immutable values at one committed cut.
+pub struct ManagedState {
+    policy: Arc<BundlePolicy>,
+    head: StateHandle<StateSlots>,
+}
+
+impl ManagedState {
+    pub fn version(&self) -> Result<StateVersion> {
+        Ok(self.head.version()?)
+    }
+
+    /// Retain one complete, immutable cut. Pins own their storage grants.
+    pub fn snapshot(&self) -> Result<ManagedSnapshot> {
+        Ok(ManagedSnapshot {
+            policy: self.policy.clone(),
+            pin: self.head.pin()?,
+        })
+    }
+
+    /// Compare against the caller's observed version before reserving.
+    /// Even a sibling fork from the same program is a different lineage.
+    pub fn restore(
+        &self,
+        expected: &StateVersion,
+        snapshot: &ManagedSnapshot,
+    ) -> Result<StateVersion> {
+        Ok(self.head.reserve(expected)?.restore(&snapshot.pin)?)
+    }
+
+    pub fn fork(&self) -> Result<Self> {
+        self.snapshot()?.fork()
+    }
+}
+
+/// An in-process committed version. It exposes neither raw publication
+/// authority nor a portable checkpoint format.
+pub struct ManagedSnapshot {
+    policy: Arc<BundlePolicy>,
+    pin: VersionPin<StateSlots>,
+}
+
+impl ManagedSnapshot {
+    pub fn version(&self) -> &StateVersion {
+        self.pin.version()
+    }
+
+    pub fn fork(&self) -> Result<ManagedState> {
+        self.policy.require_branch()?;
+        Ok(ManagedState {
+            policy: self.policy.clone(),
+            head: self.pin.fork(),
+        })
+    }
+}
+
+/// An opt-in set of exact outcomes under one exclusive writer. Each step
+/// is one completed invocation, independent of the number of rows it wrote.
+#[must_use = "publish one boundary or drop to reject every step"]
+pub struct ManagedTrajectory {
+    policy: Arc<BundlePolicy>,
+    staged: SlotTrajectory,
+}
+
+impl ManagedTrajectory {
+    pub fn steps(&self) -> NonZeroUsize {
+        self.staged.steps()
+    }
+
+    pub fn cancellation(&self) -> WriteCancellation<StateSlots> {
+        self.staged.cancellation()
+    }
+
+    /// Borrow provisional decision inputs. Do not stream these to consumers.
+    pub fn inspect(&self, step: NonZeroUsize) -> Result<&HashMap<String, Tensor>> {
+        Ok(self.staged.inspect(step)?)
+    }
+
+    /// The returned pin identifies exactly the outcome that was published,
+    /// even if another writer advances the same head immediately afterwards.
+    pub fn publish(self, step: NonZeroUsize) -> Result<(ManagedSnapshot, HashMap<String, Tensor>)> {
+        let result = self.staged.publish(step)?;
+        Ok((
+            ManagedSnapshot {
+                policy: self.policy,
+                pin: result.state,
+            },
+            result.outputs,
+        ))
+    }
+}
+
+impl ManagedComponents {
+    /// Sessions must be exactly the components referenced by the slots.
+    /// Graphs prove type, lineage and constraints. A shared name alone
+    /// cannot authorize cross-session sharing.
+    pub fn bind(
+        view: WorkflowView<'_>,
+        sessions: BTreeMap<String, InvocationSession>,
+    ) -> Result<Self> {
+        let compiled =
+            nxrt_metadata::lowering::compile_workflow(view).map_err(anyhow::Error::msg)?;
+        ensure!(
+            view.program.state.is_empty()
+                && view.program.effects.is_empty()
+                && compiled.state_plan().tensor_groups().next().is_none(),
+            "direct opaque execution cannot coordinate workflow tensor state or external effects"
+        );
+        Self::bind_plan(view, &compiled, sessions)
+    }
+
+    fn bind_plan(
+        view: WorkflowView<'_>,
+        compiled: &nxrt_metadata::lowering::CompiledWorkflow,
+        mut sessions: BTreeMap<String, InvocationSession>,
+    ) -> Result<Self> {
+        let bindings = compiled.state_plan().opaque_slots();
+        ensure!(
+            !bindings.groups().is_empty(),
+            "declare slot_groups before binding managed components"
+        );
+        let mut slots = BTreeMap::new();
+        let mut blocked_branch = None;
+        for (group, g) in compiled.state_plan().tensor_groups() {
+            ensure!(
+                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
+                "tensor group {group} needs a retention, checkpoint or extension service"
+            );
+            if g.recovery.branch_access == BranchAccess::Denied {
+                blocked_branch.get_or_insert_with(|| group.to_owned());
+            }
+        }
+
+        for (group, g) in bindings.groups() {
+            ensure!(
+                g.extension.is_none() && g.checkpoint.is_none() && g.retention.is_none(),
+                "slot_groups.{group} requires an extension, checkpoint or retention service unavailable for direct invocation"
+            );
+            if g.recovery.branch_access == BranchAccess::Denied {
+                blocked_branch.get_or_insert_with(|| group.clone());
+            }
+            for (id, slot) in &g.binding.slots {
+                let mut shared: Option<SharedStateInput> = None;
+                for (component, b) in &slot.bindings {
+                    let path =
+                        format!("slot_groups.{group}.binding.slots.{id}.bindings.{component}");
+                    let session = sessions
+                        .get(component)
+                        .with_context(|| format!("{path} requires a graph session"))?;
+                    let ty = &slot.value_type;
+                    for (ports, name) in [
+                        (session.inputs(), Some(&b.input)),
+                        (session.outputs(), b.successor.as_ref()),
+                    ] {
+                        let Some(name) = name else { continue };
+                        let port = ports.iter().find(|p| &p.name == name).with_context(|| {
+                            format!("{path} references missing graph port {name:?}")
+                        })?;
+                        ensure!(
+                            matches!(&port.kind, InvocationType::State{domain,name,..}
+                            if domain == &ty.domain && name == &ty.name),
+                            "{path} expects {}::{} on {name:?}, graph declares {:?}",
+                            ty.domain,
+                            ty.name,
+                            port.kind
+                        );
+                    }
+                    let input = session.shared_state_input(&b.input)?;
+                    shared = Some(match shared {
+                        None => input,
+                        Some(previous) => previous.intersect(input).with_context(|| {
+                            format!("{path} conflicts with earlier bindings of {id}")
+                        })?,
+                    });
+                }
+                slots.insert(
+                    id.clone(),
+                    (slot.initializer, shared.context("missing slot binding")?),
+                );
+            }
+        }
+        let mut components = BTreeMap::new();
+        for name in bindings.components() {
+            let c = &view.components[name];
+            ensure!(
+                c.effects.is_empty() && c.cache_affects_state.is_empty(),
+                "direct invocation of {name} cannot manage external dependencies"
+            );
+            let session = sessions
+                .remove(name)
+                .with_context(|| format!("missing session for {name}"))?;
+            let args = bindings
+                .bindings(name)
+                .map(|(slot, b)| SlotBinding {
+                    slot,
+                    input: &b.input,
+                    successor: b.successor.as_deref(),
+                })
+                .collect::<Vec<_>>();
+            let bound = session
+                .bind_slots(&args)
+                .with_context(|| format!("invalid slot lineage in {name}"))?;
+            components.insert(name.to_owned(), bound);
+        }
+        ensure!(
+            sessions.is_empty(),
+            "unbound sessions {:?}, supply only components used by slots",
+            sessions.keys()
+        );
+        Ok(Self {
+            policy: Arc::new(BundlePolicy { blocked_branch }),
+            slots,
+            components,
+        })
+    }
+
+    /// Supply precisely the declared required values. Nothing is published
+    /// if even one initializer fails.
+    pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedState> {
+        Ok(ManagedState {
+            policy: self.policy.clone(),
+            head: StateHandle::new(self.initial_slots(initial)?),
+        })
+    }
+
+    fn initial_slots(&self, initial: &[(&str, StateValue)]) -> Result<StateSlots> {
+        let mut supplied = BTreeMap::new();
+        for (id, value) in initial {
+            ensure!(
+                matches!(self.slots.get(*id), Some((SlotInitializer::Required, _))),
+                "slot {id:?} does not declare a required input"
+            );
+            ensure!(
+                supplied.insert(*id, value).is_none(),
+                "duplicate initial value for slot {id}"
+            );
+        }
+        let mut values = Vec::with_capacity(self.slots.len());
+        for (id, (init, input)) in &self.slots {
+            let value = match init {
+                SlotInitializer::Empty => input
+                    .empty()
+                    .with_context(|| format!("initializing slot {id}"))?,
+                SlotInitializer::Required => {
+                    let value = supplied
+                        .get(id.as_str())
+                        .copied()
+                        .with_context(|| format!("missing initial value for slot {id}"))?;
+                    input
+                        .validate(value)
+                        .with_context(|| format!("invalid initial value for slot {id}"))?;
+                    value.clone()
+                }
+            };
+            values.push((id.as_str(), value));
+        }
+        Ok(StateSlots::new(&values)?)
+    }
+
+    /// Begin an optional bounded trajectory. Dropping it selects the
+    /// unchanged base without creating a new epoch.
+    pub fn stage(
+        &mut self,
+        component: &str,
+        state: &ManagedState,
+        expected: &StateVersion,
+        limit: NonZeroUsize,
+        tensors: &[(&str, &Tensor)],
+    ) -> Result<ManagedTrajectory> {
+        let invocation = self.invocation(component, &state.policy)?;
+        let ticket = state.head.reserve(expected)?;
+        let staged = invocation
+            .stage(ticket, tensors)
+            .with_context(|| format!("staging managed component {component}"))?
+            .retain(limit);
+        Ok(ManagedTrajectory {
+            policy: state.policy.clone(),
+            staged,
+        })
+    }
+
+    /// Run another writer against the previous private outcome. On any error
+    /// the entire attempt retires and the committed head remains unchanged.
+    pub fn advance(
+        &mut self,
+        component: &str,
+        trajectory: ManagedTrajectory,
+        tensors: &[(&str, &Tensor)],
+    ) -> Result<ManagedTrajectory> {
+        let invocation = self.invocation(component, &trajectory.policy)?;
+        let staged = trajectory
+            .staged
+            .advance(invocation, tensors)
+            .with_context(|| format!("advancing managed component {component}"))?;
+        Ok(ManagedTrajectory {
+            policy: trajectory.policy,
+            staged,
+        })
+    }
+
+    fn invocation(
+        &mut self,
+        component: &str,
+        policy: &Arc<BundlePolicy>,
+    ) -> Result<&mut BoundInvocation> {
+        ensure!(
+            Arc::ptr_eq(&self.policy, policy),
+            "foreign managed state, start a bundle with this program"
+        );
+        self.components
+            .get_mut(component)
+            .with_context(|| format!("unknown managed component {component:?}"))
+    }
+
+    /// Readers pin one cut. A writer publishes every selected successor
+    /// together before exposing any tensor output.
+    pub fn run(
+        &mut self,
+        component: &str,
+        state: &ManagedState,
+        tensors: &[(&str, &Tensor)],
+    ) -> Result<HashMap<String, Tensor>> {
+        let invocation = self.invocation(component, &state.policy)?;
+        let base = state.head.pin()?;
+        let result = if invocation.is_read_only() {
+            invocation.read(&base, tensors)
+        } else {
+            invocation.run(state.head.reserve(base.version())?, tensors)
+        }
+        .with_context(|| format!("running managed component {component}"))?;
+        Ok(result.outputs)
+    }
+}

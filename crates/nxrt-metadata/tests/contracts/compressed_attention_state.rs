@@ -42,34 +42,33 @@ fn compressed_document() -> serde_json::Value {
                     "state_service": {
                         "groups": {
                             "compressed_records.0": {
-                                "kind": "compressed_attention",
-                                "compression": {
-                                    "ratio": 4,
-                                    "indexed": true,
-                                    "record_format": "fp8_e4m3_block64",
-                                    "recurrence": "standard"
-                                },
-                                "sequence_axis": 1,
-                                "layout": "batch_record_feature",
-                                "aliasing": "forbidden",
-                                "update": {
-                                    "kind": "append"
-                                },
                                 "reuse": {
                                     "prefix_reusable": false,
                                     "evictable_prefix": false
                                 },
-                                "capabilities": {
-                                    "snapshot": false,
-                                    "fork": false
-                                },
-                                "ports": {
-                                    "decoder": {
-                                        "compressed_records.0.kv": {
-                                            "input": "past_compressed_kv.0",
-                                            "output": "present_compressed_kv.0",
-                                            "role": "compressed_kv",
-                                            "layer": 0
+                                "recovery": { "branch_access": "denied" },
+                                "binding": {
+                                    "kind": "compressed_attention",
+                                    "compression": {
+                                        "ratio": 4,
+                                        "indexed": true,
+                                        "record_format": "fp8_e4m3_block64",
+                                        "recurrence": "standard"
+                                    },
+                                    "sequence_axis": 1,
+                                    "layout": "batch_record_feature",
+                                    "aliasing": "forbidden",
+                                    "update": {
+                                        "kind": "append"
+                                    },
+                                    "ports": {
+                                        "decoder": {
+                                            "compressed_records.0.kv": {
+                                                "input": "past_compressed_kv.0",
+                                                "output": "present_compressed_kv.0",
+                                                "role": "compressed_kv",
+                                                "layer": 0
+                                            }
                                         }
                                     }
                                 }
@@ -265,52 +264,52 @@ fn malformed_and_unknown_compressed_fields_fail_closed() {
     for (label, pointer, value, path, reason) in [
         (
             "unknown group kind",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/kind",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/kind",
             serde_json::json!("compressed_attention_future"),
             "state_service.groups",
             "unknown variant",
         ),
         (
             "unknown state role",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/ports/decoder/compressed_records.0.kv/role",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/ports/decoder/compressed_records.0.kv/role",
             serde_json::json!("compressed_kv_future"),
             "ports.decoder",
             "unknown variant",
         ),
         (
             "zero compression ratio",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression/ratio",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/compression/ratio",
             serde_json::json!(0),
             "compression",
             "nonzero",
         ),
         (
             "malformed port layer",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/ports/decoder/compressed_records.0.kv/layer",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/ports/decoder/compressed_records.0.kv/layer",
             serde_json::json!("second"),
             "ports.decoder",
             "invalid type",
         ),
         (
             "malformed sequence axis",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/sequence_axis",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/sequence_axis",
             serde_json::json!("records"),
             "state_service.groups",
             "invalid type",
         ),
         (
             "malformed compression recurrence",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression/recurrence",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/compression/recurrence",
             serde_json::json!("future_recurrence"),
             "compression.recurrence",
             "unknown variant",
         ),
         (
-            "malformed snapshot capability",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/capabilities/snapshot",
+            "malformed branch permission",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/recovery/branch_access",
             serde_json::json!("eventually"),
-            "capabilities",
-            "invalid type",
+            "recovery",
+            "unknown variant",
         ),
     ] {
         let mut document = compressed_document();
@@ -323,7 +322,7 @@ fn malformed_and_unknown_compressed_fields_fail_closed() {
     let mut missing = compressed_document();
     object_at_mut(
         &mut missing,
-        "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression",
+        "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/compression",
     )
     .remove("record_format")
     .expect("fixture declares record_format");
@@ -353,7 +352,7 @@ fn unknown_fields_fail_closed_at_every_compressed_state_object_boundary() {
         ),
         (
             "compression contract",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/compression",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/compression",
             "future_compression_codec",
             "compression",
         ),
@@ -364,14 +363,14 @@ fn unknown_fields_fail_closed_at_every_compressed_state_object_boundary() {
             "reuse",
         ),
         (
-            "state capabilities",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/capabilities",
+            "state recovery",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/recovery",
             "future_snapshot_mode",
-            "capabilities",
+            "recovery",
         ),
         (
             "state port member",
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/ports/decoder/compressed_records.0.kv",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/ports/decoder/compressed_records.0.kv",
             "future_port_binding",
             "ports.decoder",
         ),
@@ -392,7 +391,7 @@ fn unknown_fields_fail_closed_at_every_compressed_state_object_boundary() {
         let mut update = compressed_document();
         let object = object_at_mut(
             &mut update,
-            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/update",
+            "/pipeline/workflow/serving/state_service/groups/compressed_records.0/binding/update",
         );
         object.insert("kind".to_string(), serde_json::json!(kind));
         object.insert(
@@ -498,12 +497,13 @@ fn published_schema_closes_every_compressed_state_object() {
         "ServingServiceContract",
         "StateServiceContract",
         "StateGroupContract",
+        "TensorStateBinding",
         "CompressedRecordContract",
         "WindowRetention",
         "StateGroupExtension",
         "StateCheckpointContract",
         "StateReuse",
-        "StateGroupCapabilities",
+        "StateRecovery",
         "StatePortAlias",
     ] {
         assert_eq!(
@@ -535,14 +535,15 @@ fn compressed_records_and_carries_are_attention_state() {
         .workflow;
     let plan = resolve_state_plan(workflow);
 
-    let records = plan.group("compressed_records.0").unwrap();
+    let records = plan.tensor_group("compressed_records.0").unwrap();
     assert_eq!(
-        records.coordinate.unwrap().domain,
+        records.binding.coordinate.unwrap().domain,
         StateCoordinateDomain::CompressedRecords
     );
     assert!(
-        plan.group("compressed_carries.0")
+        plan.tensor_group("compressed_carries.0")
             .unwrap()
+            .binding
             .coordinate
             .is_none()
     );
@@ -565,7 +566,7 @@ fn compressed_group_without_compression_is_rejected() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap();
-    group.compression = None;
+    group.binding.compression = None;
     let errors = validate_metadata(&metadata).unwrap_err();
     assert!(
         errors
@@ -581,6 +582,7 @@ fn compression_is_reserved_for_record_and_carry_groups() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap()
+        .binding
         .kind = StateKind::Recurrent;
     assert!(
         validate_metadata(&metadata)
@@ -621,8 +623,8 @@ fn compressed_record_group_cannot_use_replace() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap();
-    group.update = Some(StateUpdate::Replace);
-    group.sequence_axis = None;
+    group.binding.update = Some(StateUpdate::Replace);
+    group.binding.sequence_axis = None;
     let errors = validate_metadata(&metadata).unwrap_err();
     assert!(
         errors
@@ -638,7 +640,7 @@ fn fp4_is_not_a_compressed_kv_record_format() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap();
-    group.compression = Some(CompressedRecordContract {
+    group.binding.compression = Some(CompressedRecordContract {
         ratio: CompressionRatio::new(4).unwrap(),
         record_format: CompressedRecordFormat::Fp4E2m1Block32,
         indexed: true,
@@ -659,7 +661,7 @@ fn unsupported_compression_recurrence_is_rejected() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap();
-    group.compression = Some(CompressedRecordContract {
+    group.binding.compression = Some(CompressedRecordContract {
         ratio: CompressionRatio::new(4).unwrap(),
         record_format: CompressedRecordFormat::Fp8E4m3Block64,
         indexed: true,
@@ -682,6 +684,7 @@ fn compressed_ports_require_role_and_layer() {
             .groups
             .get_mut("compressed_records.0")
             .unwrap()
+            .binding
             .ports
             .get_mut("decoder")
             .unwrap()
@@ -709,6 +712,7 @@ fn duplicate_layer_role_is_reported_once_by_the_property_index() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap()
+        .binding
         .ports
         .get_mut("decoder")
         .unwrap()
@@ -727,6 +731,7 @@ fn contradictory_compression_contracts_are_reported_once_per_layer() {
         .groups
         .get_mut("compressed_carries.0")
         .unwrap()
+        .binding
         .compression = Some(CompressedRecordContract {
         ratio: CompressionRatio::new(128).unwrap(),
         record_format: CompressedRecordFormat::F32,
@@ -749,6 +754,7 @@ fn incomplete_layer_roles_are_reported_once_by_the_property_index() {
         .groups
         .get_mut("compressed_records.0")
         .unwrap()
+        .binding
         .ports
         .get_mut("decoder")
         .unwrap()
@@ -757,6 +763,7 @@ fn incomplete_layer_roles_are_reported_once_by_the_property_index() {
         .groups
         .get_mut("compressed_carries.0")
         .unwrap()
+        .binding
         .ports
         .get_mut("decoder")
         .unwrap()

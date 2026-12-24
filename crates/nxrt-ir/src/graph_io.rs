@@ -1,5 +1,16 @@
 //! Loader-independent public graph port inventory.
 
+impl crate::TypeProto {
+    /// Borrow the nominal domain and name of a direct opaque declaration.
+    /// This does not resolve operator revisions or runtime support.
+    pub fn opaque_type(&self) -> Option<&crate::onnx::type_proto::Opaque> {
+        match self.value.as_ref()? {
+            crate::onnx::type_proto::Value::OpaqueType(opaque) => Some(opaque),
+            _ => None,
+        }
+    }
+}
+
 /// One graph tensor declaration supplied by the package loader.
 ///
 /// This inventory comes from the ONNX graph interface itself, so compatibility

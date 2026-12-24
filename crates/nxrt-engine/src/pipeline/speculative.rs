@@ -50,6 +50,68 @@ use crate::speculative::{
     AcceptanceRule, SamplingRandomness, SpecTree, TreeSamplingInputs, verify_tree_sampling,
 };
 
+/// Resolve only the dense fallback. Failure here leaves other recovery
+/// mechanisms available to the same immutable workflow plan.
+fn dense_prefix_axes(
+    plan: &nxrt_metadata::state_plan::ResolvedStatePlan,
+    contract: &SpeculativeContract,
+) -> anyhow::Result<Vec<usize>> {
+    use nxrt_metadata::state_plan::{StateCoordinateDomain, StateUpdateRelation};
+    let mut roots = std::collections::BTreeSet::new();
+    let mut axes = Vec::with_capacity(contract.rollback_state.len());
+    for name in &contract.rollback_state {
+        let cell = plan
+            .cell(name)
+            .with_context(|| format!("unknown rollback_state cell '{name}'"))?;
+        let service = cell.service.as_ref().with_context(|| {
+            format!("rollback_state cell '{name}' requires an explicit state service group")
+        })?;
+        roots.insert(service.group.as_str());
+        let group = plan.tensor_group(&service.group).with_context(|| {
+            format!(
+                "rollback_state cell '{name}' has no resolved group '{}'",
+                service.group
+            )
+        })?;
+        let coordinate = group.binding.coordinate.with_context(|| format!(
+                "rollback_state cell '{name}' declares no sequence axis, supply an exact snapshot or replay"
+            ))?;
+        let variable_axis = match &group
+            .binding
+            .members
+            .get(name)
+            .with_context(|| format!("state group '{}' lacks member '{name}'", service.group))?
+            .recurrence
+        {
+            nxrt_metadata::ShapeRecurrence::Growing { axis, .. }
+            | nxrt_metadata::ShapeRecurrence::Bounded { axis, .. } => Some(*axis),
+            nxrt_metadata::ShapeRecurrence::Invariant => None,
+        };
+        anyhow::ensure!(
+            variable_axis == Some(coordinate.axis)
+                && group.binding.logical_lengths.is_none()
+                && coordinate.domain == StateCoordinateDomain::Sequence
+                && cell.update == StateUpdateRelation::Append
+                && group.binding.compression.is_none()
+                && group.retention.is_none()
+                && group.extension.is_none(),
+            "rollback_state cell '{name}' requires recovery through its store, only full append histories support dense truncation"
+        );
+        axes.push(coordinate.axis);
+    }
+    let dependencies = plan
+        .recovery_groups(roots.iter().copied())
+        .map_err(|missing| anyhow::anyhow!("unknown recovery group '{missing}'"))?;
+    for dependency in dependencies {
+        anyhow::ensure!(
+            roots.contains(dependency),
+            "rollback_state omits coordinated group '{dependency}', recover all affected groups together"
+        );
+    }
+
+    Ok(axes)
+}
+
 /// One materialized chained proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainedProposal {
@@ -393,6 +455,7 @@ impl CandidateTreeExecutionPlan {
             .values()
             .find_map(|group| {
                 group
+                    .binding
                     .ports
                     .get(component)?
                     .iter()
@@ -1495,6 +1558,7 @@ impl<'a> DFlashPlan<'a> {
             .iter()
             .find_map(|(_, group)| {
                 group
+                    .binding
                     .ports
                     .get(component)?
                     .iter()
@@ -1517,7 +1581,7 @@ impl<'a> DFlashPlan<'a> {
                 .as_ref()
                 .and_then(|serving| {
                     serving.state_service.groups.values().find_map(|group| {
-                        group.ports.iter().find_map(|(component, aliases)| {
+                        group.binding.ports.iter().find_map(|(component, aliases)| {
                             let alias = aliases.get(cell)?;
                             if alias.access != StatePortAccess::ReadWrite {
                                 return None;
@@ -1581,7 +1645,7 @@ impl<'a> DFlashPlan<'a> {
 
 /// Proposer ports that are read-only views of another component's state.
 ///
-/// `serving.state_service.groups[*].ports.<proposer>` declares an alias with
+/// `serving.state_service.groups[*].binding.ports.<proposer>` declares an alias with
 /// `access: read_only`: the port is not an input of the proposer's own, it *is*
 /// the cell some other component owns. Binding it from the value the pass
 /// started with hands a drafter the cache as it stood *before* the owner ran —
@@ -1603,7 +1667,7 @@ fn borrowed_state_bindings(
     };
     let mut bound = BTreeMap::new();
     for group in serving.state_service.groups.values() {
-        let Some(borrowed) = group.ports.get(proposer) else {
+        let Some(borrowed) = group.binding.ports.get(proposer) else {
             continue;
         };
         for (cell, alias) in borrowed {
@@ -1617,16 +1681,20 @@ fn borrowed_state_bindings(
             // is not a state transition — binding a drafter to another
             // drafter's discarded output would be the same silent wrong answer
             // this function exists to remove.
-            let mut owners = group.ports.iter().filter_map(|(component, aliases)| {
-                if component == proposer {
-                    return None;
-                }
-                let alias = aliases.get(cell)?;
-                if alias.access != StatePortAccess::ReadWrite {
-                    return None;
-                }
-                Some((component.as_str(), alias.output.as_ref()?.as_str()))
-            });
+            let mut owners = group
+                .binding
+                .ports
+                .iter()
+                .filter_map(|(component, aliases)| {
+                    if component == proposer {
+                        return None;
+                    }
+                    let alias = aliases.get(cell)?;
+                    if alias.access != StatePortAccess::ReadWrite {
+                        return None;
+                    }
+                    Some((component.as_str(), alias.output.as_ref()?.as_str()))
+                });
             // The speculative target is the owner a proposer borrows from when
             // more than one component advances the cell; picking whichever
             // component sorted first would reintroduce a stale borrow by a
@@ -4217,7 +4285,7 @@ impl WorkflowRuntime {
             };
             let accepted_value = match commit {
                 MaskedBlockStateCommit::Sequence { .. } => {
-                    let axis = group.sequence_axis.with_context(|| {
+                    let axis = group.binding.sequence_axis.with_context(|| {
                         format!("DFlash sequence state '{cell}' has no sequence axis")
                     })?;
                     let baseline = transaction.baseline.get(cell).with_context(|| {
@@ -4760,13 +4828,10 @@ impl WorkflowRuntime {
         Ok(state)
     }
 
-    /// Truncate every declared `rollback_state` cell to `length` positions.
-    ///
-    /// The sequence axis comes from the serving state-group the cell belongs to,
-    /// so a package whose KV is not `[batch, heads, sequence, head_dim]` rolls
-    /// back on its own declared axis. Cells outside `rollback_state` — a folded
-    /// carry above all — are untouched by design: they are recomputed from the
-    /// committed tokens.
+    /// Select a common dense prefix of complete append histories. Truncation
+    /// requires a zero-based retained history. Trimmed windows, ring buffers,
+    /// recurrent values and compressed records require other recovery plans.
+    /// The caller's bundle remains unchanged on any error.
     pub fn rollback_speculative_state(
         &self,
         state: &mut PipelineTensors,
@@ -4777,21 +4842,58 @@ impl WorkflowRuntime {
             .speculative
             .as_ref()
             .context("package declares no speculative contract")?;
-        for cell in &contract.rollback_state {
-            let axis = self.state_sequence_axis(cell).with_context(|| {
-                format!("rollback_state cell '{cell}' declares no sequence axis")
-            })?;
+        let plan = self.resolved_state_plan();
+        // The contract and state plan share one immutable owner. Resolve
+        // the ordered axes once, lazily, even across workflow workers.
+        let axes = self
+            .plan
+            .dense_prefix_axes
+            .get_or_init(|| dense_prefix_axes(plan, contract))
+            .as_ref()
+            .map_err(|err| anyhow::anyhow!("{err:#}"))?;
+        let mut symbols = std::collections::HashMap::new();
+        let mut operations = Vec::with_capacity(axes.len());
+        let dynamic_symbols = Default::default();
+        for (name, &axis) in contract.rollback_state.iter().zip(axes) {
+            let cell = plan.cell(name).expect("resolved prefix participant");
             let value = state
-                .get(cell)
-                .with_context(|| format!("rollback_state cell '{cell}' has no value to undo"))?;
-            // Narrowing happens where the cell already is. A rejection used to
-            // copy the entire KV cache to the host to drop a few positions and
-            // upload it again on the next bind — the single largest transfer in
-            // the workflow, paid per rejection.
-            let truncated = super::device_ops::tensor_ops_for(value)?
+                .get(name)
+                .with_context(|| format!("rollback_state cell '{name}' has no value to undo"))?;
+            super::workflow::validate_workflow_value(
+                name,
+                value,
+                &cell.contract,
+                &mut symbols,
+                &dynamic_symbols,
+            )?;
+            let extent = value
+                .shape()
+                .get(axis)
+                .and_then(|&n| usize::try_from(n).ok())
+                .with_context(|| {
+                    format!("rollback_state cell '{name}' has no valid extent on axis {axis}")
+                })?;
+            anyhow::ensure!(
+                length <= extent,
+                "rollback_state cell '{name}' holds {extent} positions, cannot recover prefix {length}"
+            );
+            operations.push((name, axis, extent));
+        }
+        // Prepare privately where each value lives. No host staging and no
+        // writes to the caller's map until every provider has succeeded.
+        let mut staged = Vec::with_capacity(operations.len());
+        for (name, axis, extent) in operations {
+            if length == extent {
+                continue;
+            }
+            let value = &state[name];
+            let prefix = super::device_ops::tensor_ops_for(value)?
                 .truncate_axis(value, axis, length)
-                .with_context(|| format!("failed to roll back state cell '{cell}'"))?;
-            state.insert(cell.clone(), truncated);
+                .with_context(|| format!("failed to roll back state cell '{name}'"))?;
+            staged.push((name, prefix));
+        }
+        for (name, prefix) in staged {
+            *state.get_mut(name).expect("validated input") = prefix;
         }
         Ok(())
     }
@@ -4844,22 +4946,6 @@ impl WorkflowRuntime {
             );
         }
         Ok(id)
-    }
-
-    /// Sequence axis a state cell rolls back along, from its serving group.
-    fn state_sequence_axis(&self, cell: &str) -> Option<usize> {
-        let serving = self.plan.workflow.serving.as_ref()?;
-        serving
-            .state_service
-            .groups
-            .values()
-            .find(|group| {
-                group
-                    .ports
-                    .values()
-                    .any(|component| component.contains_key(cell))
-            })
-            .and_then(|group| group.sequence_axis)
     }
 
     fn workflow_session_state_value(&self, cell: &str) -> Option<Value> {
@@ -5639,6 +5725,7 @@ fn target_state_output(workflow: &WorkflowSpec, component: &str, cell: &str) -> 
     let service = &workflow.serving.as_ref()?.state_service;
     service.groups.values().find_map(|group| {
         group
+            .binding
             .ports
             .get(component)
             .and_then(|ports| ports.get(cell))

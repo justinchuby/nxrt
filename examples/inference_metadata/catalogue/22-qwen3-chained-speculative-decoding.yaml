@@ -123,31 +123,34 @@ pipeline:
       state_service:
         groups:
           target_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: true}
-            ports:
-              verifier:
-                target_cache: {input: past_key_values, output: present_key_values}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                verifier:
+                  target_cache: {input: past_key_values, output: present_key_values}
           draft_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            update: {kind: append}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: true}
-            ports:
-              proposer:
-                draft_cache: {input: past_key_values, output: present_key_values}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              update: {kind: append}
+              ports:
+                proposer:
+                  draft_cache: {input: past_key_values, output: present_key_values}
           proposer_hidden:
-            kind: recurrent
-            layout: bsh
-            update: {kind: replace}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: true}
-            ports:
-              proposer:
-                recycled_hidden: {input: recycled_hidden, output: next_hidden}
+            recovery: {branch_access: allowed}
+            binding:
+              kind: recurrent
+              layout: bsh
+              update: {kind: replace}
+              ports:
+                proposer:
+                  recycled_hidden: {input: recycled_hidden, output: next_hidden}
 speculative:
   identity: onnx-genai.speculative
   version: '1'

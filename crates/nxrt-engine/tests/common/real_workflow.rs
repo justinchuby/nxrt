@@ -435,10 +435,10 @@ fn state_seed_axes(
     let mut axis_of_cell: BTreeMap<&str, usize> = BTreeMap::new();
     if let Some(serving) = workflow.serving.as_ref() {
         for group in serving.state_service.groups.values() {
-            let Some(axis) = group.sequence_axis else {
+            let Some(axis) = group.binding.sequence_axis else {
                 continue;
             };
-            for aliases in group.ports.values() {
+            for aliases in group.binding.ports.values() {
                 for cell in aliases.keys() {
                     axis_of_cell.insert(cell.as_str(), axis);
                 }

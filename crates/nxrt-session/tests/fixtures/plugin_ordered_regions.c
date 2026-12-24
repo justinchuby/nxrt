@@ -119,9 +119,11 @@ static OrtStatus *governed(const void *memory, const char *name,
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
     synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
+    bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(
-        memory, queues || dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred
+        memory, queues || dynamic_scratch || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
+    if (stream_change && factory_calls == 3) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
     if (synchronous_deferred) {
         (*out)->IsStreamAware = NULL;
@@ -132,13 +134,14 @@ static OrtStatus *governed(const void *memory, const char *name,
 }
 
 static size_t probes;
+static bool no_free_device_memory;
 size_t fixture_memory_probes(void) { return probes; }
 
 static int32_t probe(uint32_t ordinal, NxrtDeviceMemoryInfo *out,
                      char *error, size_t capacity) {
     ++probes;
     if (ordinal != 7) return -1;
-    *out = (NxrtDeviceMemoryInfo){64 << 20, 128 << 20};
+    *out = (NxrtDeviceMemoryInfo){no_free_device_memory ? 0 : 64 << 20, 128 << 20};
     return 0;
 }
 
@@ -149,7 +152,9 @@ static OrtStatus *configured(const void *memory, const char *name,
     size_t factories = 0;
     CHECK(CreateEpFactories(name, base, NULL, out, 1, &factories));
     mode = 20;
+    no_free_device_memory = name && !strcmp(name, "no-free-memory");
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
+    duplicate_deferred_claim = name && !strcmp(name, "duplicate-claim");
     return NULL;
 }
 

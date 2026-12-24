@@ -185,29 +185,32 @@ pipeline:
       state_service:
         groups:
           proposer_private:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: false}
-            ports:
-              proposer:
-                proposer_private: {input: private_state, output: private_state_out}
+            recovery: {branch_access: denied}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                proposer:
+                  proposer_private: {input: private_state, output: private_state_out}
           target_recurrent:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: false, cascade: [token_context]}
-            ports:
-              target:
-                target_recurrent: {input: target_state, output: target_state_out}
+            recovery: {branch_access: denied, coordinate_with: [token_context]}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                target:
+                  target_recurrent: {input: target_state, output: target_state_out}
           token_context:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: false, cascade: [target_recurrent]}
-            ports:
-              target:
-                token_context: {input: token_context, output: token_context_out}
+            recovery: {branch_access: denied, coordinate_with: [target_recurrent]}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                target:
+                  token_context: {input: token_context, output: token_context_out}
 speculative:
   identity: onnx-genai.speculative
   version: "1"
@@ -457,29 +460,32 @@ pipeline:
       state_service:
         groups:
           proposer_private:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 5, snapshot: true, fork: false}
-            ports:
-              branching_proposer:
-                proposer_private: {input: private_matrix, output: private_matrix_out}
+            recovery: {branch_access: denied}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                branching_proposer:
+                  proposer_private: {input: private_matrix, output: private_matrix_out}
           target_recurrent:
-            kind: recurrent
-            layout: bhf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 5, snapshot: true, fork: false, cascade: [token_context]}
-            ports:
-              branching_target:
-                target_recurrent: {input: recurrent_cube, output: recurrent_cube_out}
+            recovery: {branch_access: denied, coordinate_with: [token_context]}
+            binding:
+              kind: recurrent
+              layout: bhf
+              update: {kind: replace}
+              ports:
+                branching_target:
+                  target_recurrent: {input: recurrent_cube, output: recurrent_cube_out}
           token_context:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 5, snapshot: true, fork: false, cascade: [target_recurrent]}
-            ports:
-              branching_target:
-                token_context: {input: token_window, output: token_window_out}
+            recovery: {branch_access: denied, coordinate_with: [target_recurrent]}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                branching_target:
+                  token_context: {input: token_window, output: token_window_out}
 speculative:
   identity: onnx-genai.speculative
   version: "1"
@@ -965,33 +971,36 @@ fn composed_parent_metadata(continue_loop: bool, reorder_components: bool) -> St
         service_group: root_counter
 "#;
     let setup_service = r#"          setup_counter:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 1, snapshot: true, fork: false}
-            ports:
-              setup:
-                setup_counter: {input: setup_counter, output: setup_counter_out}
+            recovery: {branch_access: denied}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                setup:
+                  setup_counter: {input: setup_counter, output: setup_counter_out}
           branch_counter:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 6, snapshot: true, fork: false}
-            ports:
-              setup:
-                branch_counter: {input: branch_state, output: branch_state_out}
-              post_true:
-                branch_counter: {input: branch_state, output: branch_state_out}
-              post_false:
-                branch_counter: {input: branch_state, output: branch_state_out}
+            recovery: {branch_access: denied}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                setup:
+                  branch_counter: {input: branch_state, output: branch_state_out}
+                post_true:
+                  branch_counter: {input: branch_state, output: branch_state_out}
+                post_false:
+                  branch_counter: {input: branch_state, output: branch_state_out}
           root_counter:
-            kind: recurrent
-            layout: bf
-            update: {kind: replace}
-            capabilities: {rollback_positions: 1, snapshot: true, fork: false}
-            ports:
-              root_post:
-                root_counter: {input: root_state, output: root_state_out}
+            recovery: {branch_access: denied}
+            binding:
+              kind: recurrent
+              layout: bf
+              update: {kind: replace}
+              ports:
+                root_post:
+                  root_counter: {input: root_state, output: root_state_out}
 "#;
 
     let original_outputs = r#"    outputs:
@@ -1042,18 +1051,18 @@ fn composed_parent_metadata(continue_loop: bool, reorder_components: bool) -> St
             1,
         )
         .replacen(
-            "          proposer_private:\n            kind: recurrent\n            layout: bf\n            update: {kind: replace}\n            capabilities: {rollback_positions: 6, snapshot: true, fork: false}\n            ports:\n              proposer:\n",
-            "          proposer_private:\n            kind: recurrent\n            layout: bf\n            update: {kind: replace}\n            capabilities: {rollback_positions: 6, snapshot: true, fork: false}\n            ports:\n              setup:\n                proposer_private: {input: proposer_state, output: proposer_state_out}\n              proposer:\n",
+            "          proposer_private:\n            recovery: {branch_access: denied}\n            binding:\n              kind: recurrent\n              layout: bf\n              update: {kind: replace}\n              ports:\n                proposer:\n",
+            "          proposer_private:\n            recovery: {branch_access: denied}\n            binding:\n              kind: recurrent\n              layout: bf\n              update: {kind: replace}\n              ports:\n                setup:\n                  proposer_private: {input: proposer_state, output: proposer_state_out}\n                proposer:\n",
             1,
         )
         .replacen(
-            "          target_recurrent:\n            kind: recurrent\n            layout: bf\n            update: {kind: replace}\n            capabilities: {rollback_positions: 6, snapshot: true, fork: false, cascade: [token_context]}\n            ports:\n              target:\n",
-            "          target_recurrent:\n            kind: recurrent\n            layout: bf\n            update: {kind: replace}\n            capabilities: {rollback_positions: 6, snapshot: true, fork: false, cascade: [token_context]}\n            ports:\n              setup:\n                target_recurrent: {input: target_state, output: target_state_out}\n              target:\n",
+            "          target_recurrent:\n            recovery: {branch_access: denied, coordinate_with: [token_context]}\n            binding:\n              kind: recurrent\n              layout: bf\n              update: {kind: replace}\n              ports:\n                target:\n",
+            "          target_recurrent:\n            recovery: {branch_access: denied, coordinate_with: [token_context]}\n            binding:\n              kind: recurrent\n              layout: bf\n              update: {kind: replace}\n              ports:\n                setup:\n                  target_recurrent: {input: target_state, output: target_state_out}\n                target:\n",
             1,
         )
         .replacen(
-            "          token_context:\n            kind: recurrent\n            layout: bf\n            update: {kind: replace}\n            capabilities: {rollback_positions: 6, snapshot: true, fork: false, cascade: [target_recurrent]}\n            ports:\n              target:\n",
-            "          token_context:\n            kind: recurrent\n            layout: bf\n            update: {kind: replace}\n            capabilities: {rollback_positions: 6, snapshot: true, fork: false, cascade: [target_recurrent]}\n            ports:\n              setup:\n                token_context: {input: token_context, output: token_context_out}\n              target:\n",
+            "          token_context:\n            recovery: {branch_access: denied, coordinate_with: [target_recurrent]}\n            binding:\n              kind: recurrent\n              layout: bf\n              update: {kind: replace}\n              ports:\n                target:\n",
+            "          token_context:\n            recovery: {branch_access: denied, coordinate_with: [target_recurrent]}\n            binding:\n              kind: recurrent\n              layout: bf\n              update: {kind: replace}\n              ports:\n                setup:\n                  token_context: {input: token_context, output: token_context_out}\n                target:\n",
             1,
         )
         .replacen(

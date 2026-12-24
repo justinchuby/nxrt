@@ -284,12 +284,13 @@ pipeline:
       state_service:
         groups:
           world_state:
-            kind: recurrent
-            layout: bd
-            update:
-              kind: replace
-            ports:
-              model:
-                world_state:
-                  input: world_state
-                  output: next_world_state
+            binding:
+              kind: recurrent
+              layout: bd
+              update:
+                kind: replace
+              ports:
+                model:
+                  world_state:
+                    input: world_state
+                    output: next_world_state

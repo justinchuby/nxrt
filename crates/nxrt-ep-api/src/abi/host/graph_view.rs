@@ -129,6 +129,27 @@ pub(in crate::abi) struct HostSupportInfo {
 }
 
 impl HostSupportInfo {
+    pub(in crate::abi) fn validate_strict_device_membership(&self, graph: &Graph) -> Result<()> {
+        let mut seen = HashSet::new();
+        for (index, (nodes, _)) in self.fused_groups.iter().enumerate() {
+            for &id in nodes {
+                if graph.try_node(id).is_none() {
+                    return Err(EpError::KernelFailed(format!(
+                        "strict Device capability claim #{index} names absent source node #{}; return live nodes from the supplied graph",
+                        id.0,
+                    )));
+                }
+                if !seen.insert(id) {
+                    return Err(EpError::KernelFailed(format!(
+                        "strict Device capability claim #{index} repeats source node #{}; return disjoint groups with unique members",
+                        id.0,
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::abi) fn owns_initializers_for_complete_claim(&self) -> bool {
         matches!(self.fused_groups.as_slice(), [(_, true)])
     }

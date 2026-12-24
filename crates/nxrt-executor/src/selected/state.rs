@@ -228,14 +228,12 @@ pub struct Executor {
     pub(super) value_dtypes: HashMap<ValueId, DataType>,
     /// Topologically ordered execution plan (structure only; shapes per run).
     pub(super) plan: Vec<NodePlan>,
-    /// Name → value id for caller-bindable required and defaulted graph inputs.
-    pub(super) input_index: HashMap<String, ValueId>,
+    /// Caller-bindable names and required graph inputs.
+    pub(super) input_ports: super::input_presence::InputPorts,
     /// Name → value id for graph outputs (first occurrence in `graph.outputs`).
     pub(super) output_index: HashMap<String, ValueId>,
     /// Canonical host input IDs for the current successful validation pass.
     pub(super) supplied_host_inputs: super::input_presence::SuppliedHostInputs,
-    /// Value ids the caller must supply at `run` (graph inputs minus initializers).
-    pub(super) required_inputs: Vec<ValueId>,
     /// Modern optional inputs whose immutable source supplies omitted values.
     pub(super) overridable_inputs: super::initializer_defaults::OverridableInputs,
     /// Whether any value in the graph carries a symbolic dim. A fully-static
@@ -387,8 +385,10 @@ pub struct Executor {
     pub(super) scratch_output_shapes: Vec<Vec<usize>>,
     pub(super) scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
-    /// Persistent run metadata reused by device-bound eager execution.
-    pub(super) scratch_external_bindings: ExternalBindings<'static>,
+    /// Mixed logical and capacity inputs can share sequence symbols.
+    pub(super) scratch_logical_symbols: FastSet<SymbolId>,
+    /// Port metadata reused across reservation, execution and graph replay.
+    pub(super) port_storage: PortStorage,
     pub(super) scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
     /// Non-immutable-initializer, non-container value traversal order prepared
     /// once with the executor for per-run buffer sizing.
@@ -1480,10 +1480,30 @@ struct WorkspaceOutputBinding {
 }
 
 impl WorkspaceOutputBindings {
-    pub(super) fn from_external(external: &ExternalBindings<'_>) -> Self {
-        let mut outputs = external
-            .outputs
-            .iter()
+    // A routed region acquires its dense output allocation only at run
+    // time. An exact view of the declared output adds no planning facts.
+    // Keep unknown ranks, subshapes and physical stride overrides in the key.
+    fn overrides<'a>(
+        graph: &'a Graph,
+        external: &'a ExternalBindings<'_>,
+    ) -> impl Iterator<Item = (&'a ValueId, &'a ExternalValue)> {
+        external.outputs.iter().filter(|&(&id, bound)| {
+            let port = graph.value(id);
+            bound.accepts_subshape
+                || bound.strides.is_some()
+                || bound.fixed_stride_shape.is_some()
+                || bound.dtype != port.dtype()
+                || port.tensor_shape().is_none_or(|declared| {
+                    !declared
+                        .iter()
+                        .copied()
+                        .eq(bound.shape.iter().copied().map(Dim::Static))
+                })
+        })
+    }
+
+    pub(super) fn from_external(graph: &Graph, external: &ExternalBindings<'_>) -> Self {
+        let mut outputs = Self::overrides(graph, external)
             .map(|(&value, bound)| WorkspaceOutputBinding {
                 value,
                 dtype: bound.dtype,
@@ -1497,8 +1517,11 @@ impl WorkspaceOutputBindings {
         Self(outputs)
     }
 
-    pub(super) fn matches(&self, external: &ExternalBindings<'_>) -> bool {
-        self.0.len() == external.outputs.len()
+    pub(super) fn matches(&self, graph: &Graph, external: &ExternalBindings<'_>) -> bool {
+        // If every binding was already an override, the exact comparisons
+        // below prove the entire set without looking up graph metadata.
+        (self.0.len() == external.outputs.len()
+            || self.0.len() == Self::overrides(graph, external).count())
             && self.0.iter().all(|output| {
                 external.outputs.get(&output.value).is_some_and(|bound| {
                     output.dtype == bound.dtype
@@ -1894,6 +1917,7 @@ pub(super) struct InInfo {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum RunBackingSource {
     DeviceBinding(usize),
+    RegionBuffer(usize),
     HostInput(usize),
     ParentValue(ValueId),
 }
@@ -1975,6 +1999,8 @@ pub(super) enum RunBindingLifetime {
 #[derive(Default)]
 pub(super) struct ExternalBindings<'input> {
     pub(super) device_bindings: &'input [DeviceIoBinding],
+    pub(super) regional: &'input [RegionBinding<'input>],
+    pub(super) region_buffers: &'input [RegionBuffer<'input>],
     pub(super) host_inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
     pub(super) map_inputs: &'input [(ValueId, &'input nxrt_tensor::map_sequence::MapValue)],
     pub(super) parent_sources: Option<&'input ExternalBindings<'input>>,
@@ -1984,7 +2010,7 @@ pub(super) struct ExternalBindings<'input> {
     pub(super) disjoint_host_outputs: bool,
     pub(super) inputs: FastMap<ValueId, ExternalValue>,
     pub(super) outputs: FastMap<ValueId, ExternalValue>,
-    pub(super) compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
+    pub(super) compact_tail_full_shapes: HashMap<ValueId, KvTail>,
 }
 
 /// One persistent (device-bound) I/O binding's identity for capture: its value,
@@ -2003,27 +2029,26 @@ pub(super) struct ExternalCaptureSig {
     pub(super) len: usize,
 }
 
+/// Retain only port geometry. Neither the executor nor a parked Host arena
+/// can hold an invocation's source lists, capture parent or KV writer proofs.
+#[derive(Default)]
+pub(super) struct PortStorage {
+    pub(super) inputs: FastMap<ValueId, ExternalValue>,
+    pub(super) outputs: FastMap<ValueId, ExternalValue>,
+}
+
 impl<'input> ExternalBindings<'input> {
-    /// Consume the invocation loan. Reuse map/geometry allocations, but never
-    /// retain a source handle or an index into an ended invocation.
-    pub(super) fn into_scratch(mut self) -> ExternalBindings<'static> {
-        for value in self.inputs.values_mut().chain(self.outputs.values_mut()) {
-            value.backing_source = None;
-            if self.lifetime == RunBindingLifetime::Scoped {
-                value.ptr = 0;
-            }
-        }
-        ExternalBindings {
-            lifetime: self.lifetime,
-            disjoint_host_outputs: false,
-            inputs: self.inputs,
-            outputs: self.outputs,
-            compact_tail_full_shapes: Default::default(),
-            device_bindings: &[],
-            host_inputs: &[],
-            map_inputs: &[],
-            parent_sources: None,
-        }
+    /// Drop slots not claimed by device ports, interior buffers or scoped Host inputs.
+    /// Lexical captures use their own inventory and can have no source.
+    pub(super) fn finish_ports(&mut self) {
+        self.outputs
+            .retain(|_, value| value.backing_source.is_some());
+        self.inputs
+            .retain(|_, value| value.backing_source.is_some());
+    }
+
+    pub(super) fn supplies(&self, id: ValueId) -> bool {
+        self.inputs.contains_key(&id) || self.map_input(id).is_some()
     }
 
     pub(super) fn map_input(&self, vid: ValueId) -> Option<&nxrt_tensor::map_sequence::MapValue> {
@@ -2041,9 +2066,19 @@ impl<'input> ExternalBindings<'input> {
             .get(&value)
             .or_else(|| self.outputs.get(&value))?;
         match value.backing_source? {
-            RunBackingSource::DeviceBinding(index) => {
-                self.device_bindings.get(index)?.borrowed_input_backing()
-            }
+            RunBackingSource::DeviceBinding(index) => self
+                .device_bindings
+                .get(index)
+                .or_else(|| {
+                    self.regional
+                        .get(index - self.device_bindings.len())
+                        .map(|port| &*port.binding)
+                })?
+                .borrowed_input_backing(),
+            RunBackingSource::RegionBuffer(index) => match self.region_buffers.get(index)? {
+                RegionBuffer::Input { retained, .. } => *retained,
+                RegionBuffer::Output { .. } => None,
+            },
             RunBackingSource::HostInput(index) => self.host_inputs.get(index)?.1.retained_backing(),
             RunBackingSource::ParentValue(value) => self.parent_sources?.input_backing(value),
         }

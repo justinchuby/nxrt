@@ -8,10 +8,9 @@ use std::collections::BTreeMap;
 
 use nxrt_metadata::{
     BatchLayout, ComponentContract, ComponentImplementation, InferenceMetadata, PortRole,
-    RuntimeInputRole, SemanticInputRole, ShapeRecurrence, StateGroupCapabilities, StateKind,
-    StatePortAlias, StateUpdate, TensorContract, TensorDimension, WorkflowBranchOutput,
-    WorkflowComponent, WorkflowInput, WorkflowInputSource, WorkflowStateScope, WorkflowStep,
-    classify_session_state,
+    RuntimeInputRole, SemanticInputRole, ShapeRecurrence, StateKind, StatePortAlias, StateRecovery,
+    StateUpdate, TensorContract, TensorDimension, WorkflowBranchOutput, WorkflowComponent,
+    WorkflowInput, WorkflowInputSource, WorkflowStateScope, WorkflowStep, classify_session_state,
     schema::PaddedDimension,
     state_plan::{StateSemanticRole, StateUpdateRelation, resolve_state_plan},
     validate_metadata,
@@ -162,17 +161,15 @@ fn fixture() -> InferenceMetadata {
         .get("causal_conv_history")
         .expect("fixture has convolution state group")
         .clone();
-    token_group.kind = StateKind::Recurrent;
-    token_group.layout = "bt".to_string();
-    token_group.update = Some(StateUpdate::Replace);
-    token_group.capabilities = StateGroupCapabilities {
-        rollback_positions: None,
-        snapshot: true,
-        fork: true,
-        cascade: Default::default(),
+    token_group.binding.kind = StateKind::Recurrent;
+    token_group.binding.layout = "bt".to_string();
+    token_group.binding.update = Some(StateUpdate::Replace);
+    token_group.recovery = StateRecovery {
+        branch_access: nxrt_metadata::BranchAccess::Allowed,
+        ..Default::default()
     };
     token_group.checkpoint = None;
-    token_group.ports = BTreeMap::from([(
+    token_group.binding.ports = BTreeMap::from([(
         "model".to_string(),
         BTreeMap::from([(
             "token_history".to_string(),
@@ -191,11 +188,9 @@ fn fixture() -> InferenceMetadata {
         .groups
         .get_mut("causal_conv_history")
         .expect("convolution state group exists")
-        .capabilities = StateGroupCapabilities {
-        rollback_positions: None,
-        snapshot: true,
-        fork: true,
-        cascade: Default::default(),
+        .recovery = StateRecovery {
+        branch_access: nxrt_metadata::BranchAccess::Allowed,
+        ..Default::default()
     };
     serving
         .state_service
@@ -538,11 +533,16 @@ fn graph_internal_token_context_uses_generic_ports_and_state_groups() {
             state.lifecycle.release,
             Some(nxrt_metadata::StateReleaseBoundary::Session)
         );
-        assert!(state.snapshot.snapshot && state.snapshot.fork);
         assert!(state.transaction.required);
         assert_eq!(state.semantic_role, StateSemanticRole::TokenContextHistory);
         let service = state.service.as_ref().expect("history has a state service");
-        assert!(service.snapshot && service.fork);
+        assert_eq!(
+            plan.tensor_group(&service.group)
+                .unwrap()
+                .recovery
+                .branch_access,
+            nxrt_metadata::BranchAccess::Allowed
+        );
         assert_eq!(state.update, StateUpdateRelation::Replace);
         assert!(
             state.final_writer.is_some(),

@@ -1,12 +1,15 @@
-//! Terminal replacement scatters are a set of row copies when the caller
-//! lends the same allocation for input and output. The original rows never
-//! enter an MLX array, even if execution later fails.
+//! A terminal replacement scatter can publish rows into an exclusive
+//! alias or a separately certified draft. Neither uses the old rows on
+//! the device. All other outputs retain ordinary MLX semantics.
 use crate::{
     engine::{NodeDesc, Src, TensorRef, host_output_pointer, read_ctx_input_raw},
     ort_graph::{DimensionMetadata, OrtGraphSnapshot},
     sys::ort,
 };
 use std::ffi::{CStr, c_char};
+use std::sync::OnceLock;
+
+type BoundExtent = unsafe extern "C" fn(*const ort::OrtKernelContext, usize, usize) -> i64;
 
 pub(crate) struct RowWrite {
     input: String,
@@ -23,6 +26,8 @@ pub(crate) struct RowWrite {
     slab_bytes: usize,
     row_bytes: usize,
     slabs: usize,
+    // Owned by this compile result. Never share a host callback across plans.
+    extent: OnceLock<BoundExtent>,
 }
 
 /// How the writer selects the start row. An expanded vector must be
@@ -239,11 +244,38 @@ impl RowWrite {
             slab_bytes,
             row_bytes,
             slabs,
+            extent: OnceLock::new(),
         })
     }
 
-    /// Only a distinct destination may use the ordinary MLX execution path.
-    /// After observing an alias, every rejection returns an error before writing.
+    fn matches_ports(&self, names: [&[u8]; 3]) -> bool {
+        names
+            == [
+                self.input.as_bytes(),
+                self.output.as_bytes(),
+                self.slot.as_bytes(),
+            ]
+    }
+
+    /// The retained API takes a complete batch-one FP16 draft with one
+    /// position per update. A start scalar alone cannot prove that contract.
+    fn retained_rows(&self, extent: BoundExtent) -> u32 {
+        if self.dtype != ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16
+            || self.shape[0] != 1
+            || self.updates[2] >= self.shape[2]
+            || !matches!(
+                self.positions,
+                Positions::GatherFirst(_) | Positions::ExpandedRows(_)
+            )
+            || !std::ptr::fn_addr_eq(*self.extent.get_or_init(|| extent), extent)
+        {
+            return 0;
+        }
+        self.updates[2] as u32
+    }
+
+    /// Only a distinct full destination may use ordinary MLX execution.
+    /// Compact and aliased writes validate all loans before publication.
     ///
     /// # Safety
     /// The Native Host context must supply the live dense input and writable
@@ -252,6 +284,7 @@ impl RowWrite {
         &self,
         api: *const ort::OrtApi,
         ctx: *mut ort::OrtKernelContext,
+        resources: &crate::resources::OperationResources,
     ) -> Result<bool, String> {
         let (past, dims, dtype) = read_ctx_input_raw(api, ctx, self.data_index)?;
         if dims != self.shape || dtype != self.dtype {
@@ -260,13 +293,38 @@ impl RowWrite {
                 self.input, self.shape, self.dtype
             ));
         }
-        let bytes = self.slabs * self.slab_bytes;
-        let dst = host_output_pointer(api, ctx, self.output_index, &dims, bytes)?.cast::<u8>();
-        if !std::ptr::eq(past.cast::<u8>(), dst) {
-            if (past as usize).abs_diff(dst as usize) < bytes {
-                return Err("MLX scatter buffers partially overlap. Bind identical or disjoint allocations.".into());
+        let history_bytes = self.slabs * self.slab_bytes;
+        let run = self.row_bytes * self.updates[2] as usize;
+        // SAFETY: only the matching Native host may install this callback.
+        // It receives its live context during this Compute invocation only.
+        let extent = self
+            .extent
+            .get()
+            .map_or(-1, |query| unsafe { query(ctx, self.output_index, 2) });
+        let compact = extent == self.updates[2] && extent < self.shape[2];
+        let (output_shape, bytes) = if compact {
+            resources.require_original_input(self.data_index, past, history_bytes)?;
+            (&self.updates, self.slabs * run)
+        } else if extent == -1 || extent == self.shape[2] {
+            (&self.shape, history_bytes)
+        } else {
+            return Err(format!(
+                "MLX compact KV '{}' requires {} draft rows, got {extent}. Bind the exact draft or a full output",
+                self.output, self.updates[2]
+            ));
+        };
+        let dst =
+            host_output_pointer(api, ctx, self.output_index, output_shape, bytes)?.cast::<u8>();
+        let overlap = |p: usize, n: usize| {
+            p < (dst as usize).saturating_add(bytes) && (dst as usize) < p.saturating_add(n)
+        };
+        if compact || !std::ptr::eq(past.cast::<u8>(), dst) {
+            if overlap(past as usize, history_bytes) {
+                return Err("MLX scatter output overlaps history. Bind a separate draft or an exact full alias.".into());
             }
-            return Ok(false);
+            if !compact {
+                return Ok(false);
+            }
         }
         let (position, shape, ty) = read_ctx_input_raw(api, ctx, self.slot_index)?;
         let slot_shape = self.positions.shape();
@@ -289,7 +347,7 @@ impl RowWrite {
                 self.slot
             ));
         }
-        if matches!(self.positions, Positions::ExpandedRows(_)) {
+        if compact || matches!(self.positions, Positions::ExpandedRows(_)) {
             for row in 1..self.updates[2] {
                 // SAFETY: the live INT64 shape is exactly [1, updates[2]].
                 let next = unsafe { position.cast::<i64>().add(row as usize).read_unaligned() };
@@ -309,12 +367,7 @@ impl RowWrite {
                 self.output, self.updates, self.dtype
             ));
         }
-        let run = self.row_bytes * self.updates[2] as usize;
-        let offset = self.row_bytes * slot as usize;
         let src = src.cast::<u8>();
-        let overlap = |p: usize, n: usize| {
-            p < (dst as usize).saturating_add(bytes) && (dst as usize) < p.saturating_add(n)
-        };
         if overlap(src as usize, self.slabs * run)
             || overlap(
                 position as usize,
@@ -325,19 +378,25 @@ impl RowWrite {
         }
         let tr = crate::trace::tracer();
         let start = tr.active().then(std::time::Instant::now);
-        // SAFETY: dense disjoint Host bindings. Construction checks total bytes
-        // and slab geometry. The live slot check proves offset + run <= slab_bytes.
-        for i in 0..self.slabs {
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.add(i * run),
-                    dst.add(i * self.slab_bytes + offset),
-                    run,
-                );
+        // SAFETY: all ranges are dense, live and disjoint. A compact
+        // candidate has exactly the layout of the updates. Full aliases
+        // retain the original per-head stride and checked start.
+        if compact {
+            unsafe { std::ptr::copy_nonoverlapping(src, dst, bytes) };
+        } else {
+            let offset = self.row_bytes * slot as usize;
+            for i in 0..self.slabs {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src.add(i * run),
+                        dst.add(i * self.slab_bytes + offset),
+                        run,
+                    );
+                }
             }
         }
         if let Some(start) = start {
-            tr.record_row_write((self.slabs * run) as u64, start.elapsed());
+            tr.record_row_write((self.slabs * run) as u64, start.elapsed(), compact);
         }
         Ok(true)
     }
@@ -364,14 +423,39 @@ pub unsafe extern "C" fn nxrt_query_host_alias_v1(
         unsafe {
             crate::runtime::with_compiled_plan(info, |plan| {
                 i32::from(plan.row_write.as_ref().is_some_and(|write| {
-                    i64::from(rows) == write.updates[2]
-                        && names
-                            == [
-                                write.input.as_bytes(),
-                                write.output.as_bytes(),
-                                write.slot.as_bytes(),
-                            ]
+                    i64::from(rows) == write.updates[2] && write.matches_ports(names)
                 }))
+            })
+        }
+        .unwrap_or(0)
+    })
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// The live Compile result, names and host callback must satisfy
+/// nxrt_host_kv_tail.h. The callback stays valid for this plan's lifetime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_query_host_retained_kv_tail_v1(
+    info: *const ort::OrtNodeComputeInfo,
+    input: *const c_char,
+    output: *const c_char,
+    positions: *const c_char,
+    extent: Option<BoundExtent>,
+) -> u32 {
+    std::panic::catch_unwind(|| {
+        let Some(extent) = extent else { return 0 };
+        if input.is_null() || output.is_null() || positions.is_null() {
+            return 0;
+        }
+        // SAFETY: the host lends the three names and live compile result.
+        let names = [input, output, positions].map(|ptr| unsafe { CStr::from_ptr(ptr) }.to_bytes());
+        unsafe {
+            crate::runtime::with_compiled_plan(info, |plan| {
+                plan.row_write
+                    .as_ref()
+                    .filter(|write| write.matches_ports(names))
+                    .map_or(0, |write| write.retained_rows(extent))
             })
         }
         .unwrap_or(0)

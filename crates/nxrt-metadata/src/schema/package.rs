@@ -337,6 +337,10 @@ pub struct TaskProfile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub outputs: BTreeMap<String, String>,
 
+    /// Token-at-a-time chat profile. Output role "logits" is declared in outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<ChatSpec>,
+
     /// Pooling applied to a sequence-valued output, when the task needs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pooling: Option<PoolingSpec>,
@@ -369,6 +373,22 @@ pub struct TaskProfile {
     /// without failing deserialization on older readers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub config: BTreeMap<String, serde_json::Value>,
+}
+
+/// Chat v1 advances the same state for every prompt and generated token.
+/// The template contains any special-token spellings and is a package asset.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChatSpec {
+    /// Omit to use the root workflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    pub template: String,
+    /// Workflow input id, independent of its application-facing alias.
+    pub token_input: String,
+    /// Allow committed incremental text delivery in addition to whole replies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub streaming: bool,
 }
 
 /// Model-authored query/document image positions. Each name references an
@@ -874,11 +894,9 @@ pub struct SpeculativeContract {
     pub shared_weights: BTreeSet<SpeculativeInitializerRef>,
     /// How the proposer's vocabulary relates to the target's.
     pub vocabulary: SpeculativeVocabulary,
-    /// Maximum number of proposed positions this package can undo.
-    ///
-    /// This is a rollback bound, not a choice of proposal width: the runtime
-    /// picks any K up to this bound. A validator rejects a package whose state
-    /// or speculative effects cannot be undone this far.
+    /// Maximum proposal width permitted by this workflow and its effects.
+    /// For a chosen width K the runtime must prove every legal outcome,
+    /// including zero through K accepted positions for prefix verification.
     #[schemars(range(min = 1))]
     pub max_proposal_width: usize,
     /// Whether accepting proposals preserves the target's output distribution.
@@ -891,7 +909,7 @@ pub struct SpeculativeContract {
     /// publication binding. Sampling is legal only when `probabilities` is
     /// present; this is not inferred from `distribution_preserving`.
     pub verification: SpeculativeVerification,
-    /// State groups that must roll back when a proposal is rejected.
+    /// State cells participating in recovery when a proposal is rejected.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub rollback_state: BTreeSet<String>,
 }

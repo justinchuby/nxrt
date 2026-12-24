@@ -524,38 +524,37 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 1
-            layout: bsh
-            logical_lengths: cache_lengths
-            aliasing: permitted
-            update:
-              kind: indexed_scatter
-              write_indices: write_indices
-              capacity: package.capacity
-              write_indices_ports:
-                model: write_indices
-              kv_length_ports:
-                model: cache_lengths
             reuse:
               prefix_reusable: true
               evictable_prefix: true
-            capabilities:
-              rollback_positions: 8
-              snapshot: true
-              fork: true
-            ports:
-              model:
-                key_cache:
-                  input: key_cache
-                  output: updated_key_cache
-                  role: key
-                  layer: 0
-                value_cache:
-                  input: value_cache
-                  output: updated_value_cache
-                  role: value
-                  layer: 0
+            recovery:
+              branch_access: allowed
+            binding:
+              kind: full_attention
+              sequence_axis: 1
+              layout: bsh
+              logical_lengths: cache_lengths
+              aliasing: permitted
+              update:
+                kind: indexed_scatter
+                write_indices: write_indices
+                capacity: package.capacity
+                write_indices_ports:
+                  model: write_indices
+                kv_length_ports:
+                  model: cache_lengths
+              ports:
+                model:
+                  key_cache:
+                    input: key_cache
+                    output: updated_key_cache
+                    role: key
+                    layer: 0
+                  value_cache:
+                    input: value_cache
+                    output: updated_value_cache
+                    role: value
+                    layer: 0
     steps:
     - kind: loop
       setup:

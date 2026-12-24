@@ -115,8 +115,9 @@ impl Executor {
     pub(super) fn begin_device_validation_submission_for_bindings(
         &mut self,
         bindings: &mut [DeviceIoBinding],
+        regional: &mut [RegionBinding<'_>],
     ) -> Result<DeviceValidationSubmission> {
-        for binding in bindings.iter() {
+        for binding in bindings.iter().chain(regional.iter().map(|p| &*p.binding)) {
             binding.require_usable()?;
         }
         self.resolve_awaiting_validation()?;
@@ -126,7 +127,10 @@ impl Executor {
             .as_ref()
             .expect("executor validation registration exists until Drop");
         let submission = DeviceValidationSubmission::begin(&self.ep, registration)?;
-        for binding in bindings {
+        for binding in bindings
+            .iter_mut()
+            .chain(regional.iter_mut().map(|p| &mut *p.binding))
+        {
             submission.add_recipient(binding)?;
         }
         submission.activate()?;
@@ -293,7 +297,7 @@ impl Executor {
             "run_scoped.setup_total.top"
         });
         let bindings = self.bind_symbols(inputs, external)?;
-        self.validate_required_inputs(inputs, external)?;
+        self.validate_required_inputs(external)?;
         // Reject missing/invalid inputs before issuing a default validation
         // receipt: no kernel work exists to validate on this early failure.
         // Binding callers retain their already-issued submission unchanged.
@@ -314,7 +318,7 @@ impl Executor {
         // Unknown rank is runtime metadata, never an empty scalar declaration.
         if self.has_unknown_rank {
             for (name, tensor) in inputs {
-                let value = self.input_index[*name];
+                let value = self.input_ports.index[*name];
                 if self.value_shapes[&value].is_none() {
                     resolved.insert(value, tensor.shape().to_vec());
                 }
@@ -492,6 +496,13 @@ impl Executor {
     }
 
     pub fn finish_device_validation_boundary(&mut self) -> Result<()> {
+        self.settle_device_validation()?;
+        self.release_workspaces()
+    }
+
+    /// A private arena must park an active reservation before the ordinary
+    /// release policy can recycle it into the provider's idle pool.
+    pub(super) fn settle_device_validation(&mut self) -> Result<()> {
         if self.supports_synchronous_host_storage()
             && self.provider_artifacts.is_initial_unfinalized()
             && self.pending_device_validation.is_none()
@@ -502,11 +513,10 @@ impl Executor {
             // still finalize their actual-shape artifact epoch before dispatch.
             self.ep.sync()?;
             self.workspace_completion = WorkspaceCompletion::Completed;
-            return self.release_workspaces();
+            return Ok(());
         }
         let route_residency = self.provider_artifacts.route_residency()?;
-        self.finish_device_validation_boundary_with(route_residency)?;
-        self.release_workspaces()
+        self.finish_device_validation_boundary_with(route_residency)
     }
 
     fn finish_device_validation_boundary_with(
@@ -728,42 +738,31 @@ impl Executor {
         value: ValueId,
         external: &ExternalBindings<'_>,
     ) -> bool {
-        self.supplied_host_inputs.contains(value)
-            || external.inputs.contains_key(&value)
-            || external.map_input(value).is_some()
+        self.supplied_host_inputs.contains(value) || external.supplies(value)
     }
 
-    pub(super) fn validate_required_inputs<I>(
-        &mut self,
-        inputs: &[(&str, I)],
-        external: &ExternalBindings<'_>,
-    ) -> Result<()> {
-        self.supplied_host_inputs.validate(inputs, |value| {
-            external.inputs.contains_key(&value) || external.map_input(value).is_some()
-        })?;
-
-        // Every required input must be supplied.
-        for &vid in &self.required_inputs {
-            if !self.input_is_supplied(vid, external) {
-                self.supplied_host_inputs.clear();
+    fn validate_required_inputs(&mut self, external: &ExternalBindings<'_>) -> Result<()> {
+        self.input_ports.require_all(
+            &mut self.supplied_host_inputs,
+            |id| external.supplies(id),
+            |id| {
                 let name = self
                     .graph
-                    .value(vid)
+                    .value(id)
                     .name
                     .clone()
-                    .unwrap_or_else(|| format!("value#{}", vid.0));
-                if self.map_values.contains(&vid) {
-                    return Err(RuntimeError::SequenceOp {
+                    .unwrap_or_else(|| format!("value#{}", id.0));
+                if self.map_values.contains(&id) {
+                    return RuntimeError::SequenceOp {
                         op: "<graph input>".into(),
                         reason: format!(
                             "map input '{name}' is missing; supply it via run_outputs_with_maps"
                         ),
-                    });
+                    };
                 }
-                return Err(RuntimeError::InputNotFound { name });
-            }
-        }
-        Ok(())
+                RuntimeError::InputNotFound { name }
+            },
+        )
     }
 
     fn decode_memo_eligible(&self, mode: RunMode, nested: bool) -> bool {
@@ -1115,7 +1114,7 @@ impl Executor {
         let mut borrowed_bytes = 0usize;
         let mut borrowed_inputs: SmallVec<[(ValueId, &[u8]); 8]> = SmallVec::new();
         for (name, tensor) in inputs {
-            let vid = self.input_index[*name];
+            let vid = self.input_ports.index[*name];
             if let Some(strings) = tensor.strings() {
                 self.string_values.insert(vid, strings.try_clone()?);
                 continue;

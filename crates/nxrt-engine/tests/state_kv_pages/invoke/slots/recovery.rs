@@ -1,0 +1,191 @@
+//! Compare complete retained invocation boundaries to serial execution.
+use super::*;
+use nxrt_engine::managed::{ManagedState, ManagedTrajectory};
+
+fn setup(owner: &KvOwner, rows: bool) -> anyhow::Result<(ManagedComponents, ManagedState)> {
+    let mut spec = program()?;
+    let reader = spec.components["inspect"].clone();
+    spec.components.insert("inspect_aux".into(), reader);
+    let reader = spec.slot_groups["history"].binding.slots["first"].bindings["inspect"].clone();
+    spec.slot_groups
+        .get_mut("aux")
+        .unwrap()
+        .binding
+        .slots
+        .get_mut("second")
+        .unwrap()
+        .bindings
+        .insert("inspect_aux".into(), reader);
+    let mut sessions = executors(owner)?;
+    sessions.insert("inspect_aux".into(), reader_session(owner.clone())?);
+    assert_eq!(sessions["advance"].row_provider().is_some(), rows);
+    assert_eq!(sessions["advance"].has_tensor_projection(), !rows);
+    let seed = row(-4.)?;
+    let seed = sessions["populate"].initial("b", [seed.clone(), seed])?;
+    let mut executor = ManagedComponents::bind(spec.view(), sessions)?;
+    let state = executor.start(&[("second", seed)])?;
+    executor.run("populate", &state, &[("x", &row(1.)?)])?;
+    Ok((executor, state))
+}
+
+fn row(x: f32) -> anyhow::Result<Tensor> {
+    Ok(Tensor::from_f32(&[1, 1, 1, 2], &[x, x + 1.])?)
+}
+
+fn read(components: &mut ManagedComponents, state: &ManagedState) -> anyhow::Result<[Vec<f32>; 2]> {
+    let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+    let mut one = |name| -> anyhow::Result<_> {
+        Ok(components.run(name, state, &[("query", &q)])?["result"].to_vec_f32())
+    };
+    Ok([one("inspect")?, one("inspect_aux")?])
+}
+
+#[test]
+fn every_retained_boundary_matches_serial_on_rows_and_tensor_lowering() -> anyhow::Result<()> {
+    for rows in [false, true] {
+        let store = pool(64)?;
+        let owner = if rows {
+            KvOwner::with_store(12.try_into()?, Arc::new(store.clone()))
+        } else {
+            KvOwner::dense(12.try_into()?)
+        };
+        let (mut components, base) = setup(&owner, rows)?;
+        let before = read(&mut components, &base)?;
+        let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
+        for accepted in 0..=4usize {
+            let state = base.fork()?;
+            let serial = base.fork()?;
+            let source = state.snapshot()?;
+            let mut attempt: Option<ManagedTrajectory> = None;
+            let mut expected = None;
+            for i in 1..=4usize {
+                let x = row((i * 2) as f32)?;
+                let both = [("x", &x)];
+                let first = [("q", &q), ("q2", &q), ("k", &x), ("v", &x)];
+                let (name, feeds, output) = if i % 2 == 1 {
+                    ("advance", first.as_slice(), "context")
+                } else {
+                    ("populate", both.as_slice(), "z")
+                };
+                let next = match attempt {
+                    None => {
+                        components.stage(name, &state, source.version(), 4.try_into()?, feeds)?
+                    }
+                    Some(previous) => components.advance(name, previous, feeds)?,
+                };
+                assert_eq!(next.steps().get(), i);
+                if i <= accepted {
+                    let y = components.run(name, &serial, feeds)?[output].to_vec_f32();
+                    assert_eq!(next.inspect(next.steps())?[output].to_vec_f32(), y);
+                    expected = Some((output, y));
+                }
+                attempt = Some(next);
+            }
+            assert_eq!(read(&mut components, &state)?, before);
+            assert_eq!(state.version()?, *source.version());
+            let attempt = attempt.unwrap();
+            if let Some((name, y)) = expected {
+                let (published, outputs) = attempt.publish(accepted.try_into()?)?;
+                assert_eq!(outputs[name].to_vec_f32(), y);
+                assert_eq!(published.version(), &state.version()?);
+                assert_eq!(published.version().epoch(), 1);
+                assert_eq!(
+                    read(&mut components, &published.fork()?)?,
+                    read(&mut components, &serial)?
+                );
+            } else {
+                drop(attempt);
+                assert_eq!(state.version()?, *source.version());
+            }
+            assert_eq!(
+                read(&mut components, &state)?,
+                read(&mut components, &serial)?
+            );
+            let current = state.version()?;
+            let restored = state.restore(&current, &source)?;
+            assert_eq!(restored.epoch(), current.epoch() + 1);
+            assert_eq!(read(&mut components, &state)?, before);
+            assert!(state.restore(&current, &source).is_err());
+            assert!(state.restore(&restored, &base.snapshot()?).is_err());
+            assert_eq!(state.version()?, restored);
+        }
+        drop(base);
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_or_cancelled_attempt_cannot_publish_a_prefix() -> anyhow::Result<()> {
+    let store = pool(32)?;
+    let owner = KvOwner::with_store(8.try_into()?, Arc::new(store.clone()));
+    let (mut components, state) = setup(&owner, true)?;
+    let (mut foreign, _sibling) = setup(&owner, true)?;
+    let original = state.snapshot()?;
+    let live = store.live_page_counts()?;
+    let x = row(3.)?;
+    let feeds = [("x", &x)];
+    let stage = |components: &mut ManagedComponents, limit: usize| -> anyhow::Result<_> {
+        components.stage(
+            "populate",
+            &state,
+            original.version(),
+            limit.try_into()?,
+            &feeds,
+        )
+    };
+    let pending = stage(&mut components, 2)?;
+    assert!(state.restore(original.version(), &original).is_err());
+    assert!(pending.inspect(2.try_into()?).is_err());
+    assert!(pending.publish(2.try_into()?).is_err());
+    let pending = stage(&mut components, 1)?;
+    let error = components
+        .advance("populate", pending, &feeds)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("limit"), "{error:#}");
+    let pending = stage(&mut components, 2)?;
+    assert!(components.advance("advance", pending, &[]).is_err());
+    let pending = stage(&mut components, 2)?;
+    assert!(foreign.advance("populate", pending, &feeds).is_err());
+    assert_eq!(store.live_page_counts()?, live);
+    let pending = stage(&mut components, 2)?;
+    let pending = components.advance("populate", pending, &feeds)?;
+    let cancel = pending.cancellation();
+    assert_eq!(cancel.cancel(), WriteOutcome::Aborted);
+    assert_eq!(&state.version()?, original.version());
+    let restored = state.restore(original.version(), &original)?;
+    assert!(pending.inspect(pending.steps()).is_err());
+    assert!(pending.publish(1.try_into()?).is_err());
+    assert!(stage(&mut components, 2).is_err());
+    assert_eq!(store.live_page_counts()?, live);
+    assert_eq!(state.version()?, restored);
+    components.run("populate", &state, &feeds)?;
+    assert_eq!(state.version()?.epoch(), restored.epoch() + 1);
+    Ok(())
+}
+
+#[test]
+fn later_capacity_failure_releases_all_private_versions() -> anyhow::Result<()> {
+    let store = pool(16)?;
+    let owner = KvOwner::with_store(3.try_into()?, Arc::new(store.clone()));
+    let (mut components, state) = setup(&owner, true)?;
+    let base = state.version()?;
+    let before = read(&mut components, &state)?;
+    let live = store.live_page_counts()?;
+    let x = row(8.)?;
+    let feeds = [("x", &x)];
+    // The aux slot already owns one extra seed row. It reaches capacity
+    // first even though the other group can still accept the second call.
+    let pending = components.stage("populate", &state, &base, 2.try_into()?, &feeds)?;
+    let error = components
+        .advance("populate", pending, &feeds)
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("capacity"), "{error:#}");
+    assert_eq!(state.version()?, base);
+    assert_eq!(read(&mut components, &state)?, before);
+    assert_eq!(store.live_page_counts()?, live);
+    components.run("populate", &state, &feeds)?;
+    Ok(())
+}

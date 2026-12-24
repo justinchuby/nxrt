@@ -1338,7 +1338,8 @@ impl Executor {
 
         if !external.compact_tail_full_shapes.is_empty() {
             for (&output, shape) in outputs.iter().zip(&mut output_shapes) {
-                if let Some(full) = external.compact_tail_full_shapes.get(&output) {
+                if let Some(tail) = external.compact_tail_full_shapes.get(&output) {
+                    let full = tail.history();
                     if shape.as_slice() != full {
                         return Err(RuntimeError::Internal(format!(
                             "certified KV output value#{} resolves to {shape:?}, incompatible with its full history shape {full:?}; bind ordinary full output",

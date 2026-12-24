@@ -395,28 +395,28 @@ pipeline:
       state_service:
         groups:
           decoder_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: head_major_bnsh
-            aliasing: forbidden
             reuse:
               prefix_reusable: true
               evictable_prefix: true
-            capabilities:
-              snapshot: true
-              fork: true
-            ports:
-              decoder:
-                decoder_kv.0000:
-                  input: cache_k_in.0
-                  output: cache_k_out.0
-                  role: key
-                  layer: 0
-                decoder_kv.0001:
-                  input: cache_v_in.0
-                  output: cache_v_out.0
-                  role: value
-                  layer: 0
+            recovery:
+              branch_access: allowed
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: head_major_bnsh
+              aliasing: forbidden
+              ports:
+                decoder:
+                  decoder_kv.0000:
+                    input: cache_k_in.0
+                    output: cache_k_out.0
+                    role: key
+                    layer: 0
+                  decoder_kv.0001:
+                    input: cache_v_in.0
+                    output: cache_v_out.0
+                    role: value
+                    layer: 0
     steps:
     - kind: loop
       setup: []

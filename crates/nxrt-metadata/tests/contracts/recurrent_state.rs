@@ -2,7 +2,7 @@
 
 use nxrt_metadata::{
     InferenceMetadata, StateAliasing, StateKind, StatePortAccess, StatePortAlias, StateUpdate,
-    schema::StateGroupContract, state_plan::resolve_state_plan, validate_metadata,
+    schema::TensorStateGroup, state_plan::resolve_state_plan, validate_metadata,
 };
 
 #[test]
@@ -14,16 +14,16 @@ fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
     validate_metadata(&metadata).expect("catalogue workflow validates");
     let mut workflow = metadata.pipeline.unwrap().workflow;
     let plan = resolve_state_plan(&workflow);
-    let group = plan.group("linear_accumulator").unwrap();
-    assert_eq!(group.update, StateUpdate::Replace);
-    assert!(group.coordinate.is_none());
-    assert!(group.logical_lengths.is_none());
+    let group = plan.tensor_group("linear_accumulator").unwrap();
+    assert_eq!(group.binding.update, StateUpdate::Replace);
+    assert!(group.binding.coordinate.is_none());
+    assert!(group.binding.logical_lengths.is_none());
     assert!(group.checkpoint.is_none());
     assert_eq!(
-        group.members["linear_accumulator"].seed.binding,
+        group.binding.members["linear_accumulator"].seed.binding,
         "request.linear_accumulator"
     );
-    let port = &group.ports["model"]["linear_accumulator"];
+    let port = &group.binding.ports["model"]["linear_accumulator"];
     assert_eq!(port.successor(), Some("next_accumulator"));
 
     // Even an artifact that exposes a present output cannot write through a
@@ -36,8 +36,9 @@ fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
         .groups
         .get_mut("linear_accumulator")
         .unwrap();
-    declaration.aliasing = StateAliasing::Required;
+    declaration.binding.aliasing = StateAliasing::Required;
     declaration
+        .binding
         .ports
         .get_mut("model")
         .unwrap()
@@ -45,7 +46,11 @@ fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
         .unwrap()
         .access = StatePortAccess::ReadOnly;
     let plan = resolve_state_plan(&workflow);
-    let port = &plan.group("linear_accumulator").unwrap().ports["model"]["linear_accumulator"];
+    let port = &plan
+        .tensor_group("linear_accumulator")
+        .unwrap()
+        .binding
+        .ports["model"]["linear_accumulator"];
     assert_eq!(port.port.output.as_deref(), Some("next_accumulator"));
     assert_eq!(port.successor(), None);
     assert_eq!(port.aliasing, StateAliasing::Forbidden);
@@ -54,15 +59,16 @@ fn resolved_recurrent_group_preserves_seed_and_graph_abi() {
 #[test]
 fn recurrent_replace_group_needs_no_sequence_axis() {
     let yaml = r#"
-kind: recurrent
-layout: bhd
-update:
-  kind: replace
+binding:
+  kind: recurrent
+  layout: bhd
+  update:
+    kind: replace
 "#;
-    let group: StateGroupContract = serde_yaml::from_str(yaml).expect("state group parses");
-    assert_eq!(group.kind, StateKind::Recurrent);
-    assert_eq!(group.sequence_axis, None);
-    assert_eq!(group.update, Some(StateUpdate::Replace));
+    let group: TensorStateGroup = serde_yaml::from_str(yaml).expect("state group parses");
+    assert_eq!(group.binding.kind, StateKind::Recurrent);
+    assert_eq!(group.binding.sequence_axis, None);
+    assert_eq!(group.binding.update, Some(StateUpdate::Replace));
 
     let round_trip = serde_yaml::to_string(&group).expect("state group serializes");
     assert!(round_trip.contains("kind: recurrent"));
@@ -75,7 +81,7 @@ update:
 
     // No parallel algorithm declaration, including one with a plausible name.
     let legacy = format!("{yaml}properties: {{ kind: gru }}\n");
-    let err = serde_yaml::from_str::<StateGroupContract>(&legacy).unwrap_err();
+    let err = serde_yaml::from_str::<TensorStateGroup>(&legacy).unwrap_err();
     assert!(
         err.to_string().contains("unknown field `properties`"),
         "{err}"
@@ -85,15 +91,16 @@ update:
 #[test]
 fn sequence_state_keeps_an_explicit_axis() {
     let yaml = r#"
-kind: sliding_attention
-sequence_axis: 2
-layout: bnsh
-update:
-  kind: append
+binding:
+  kind: sliding_attention
+  sequence_axis: 2
+  layout: bnsh
+  update:
+    kind: append
 "#;
-    let group: StateGroupContract = serde_yaml::from_str(yaml).expect("state group parses");
-    assert_eq!(group.sequence_axis, Some(2));
-    assert_eq!(group.update, Some(StateUpdate::Append));
+    let group: TensorStateGroup = serde_yaml::from_str(yaml).expect("state group parses");
+    assert_eq!(group.binding.sequence_axis, Some(2));
+    assert_eq!(group.binding.update, Some(StateUpdate::Append));
 }
 
 #[test]
@@ -114,6 +121,7 @@ fn replace_state_rejects_a_sequence_axis() {
         .groups
         .get_mut("linear_accumulator")
         .expect("catalogue entry has linear accumulator state")
+        .binding
         .sequence_axis = Some(2);
 
     let errors = validate_metadata(&metadata).expect_err("replace state with an axis is invalid");

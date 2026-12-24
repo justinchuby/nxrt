@@ -556,10 +556,10 @@ impl PipelineSpec {
             return Ok(self.root_workflow());
         };
         if name.is_empty() || name.trim() != name {
-            return Err("decision.workflow must name a nonempty exact additional_workflows key; omit it to select the root program".into());
+            return Err("workflow selection must name a nonempty exact additional_workflows key; omit it to select the root program".into());
         }
         let program = self.additional_workflows.get(name).ok_or_else(|| format!(
-            "decision.workflow {name:?} is absent from pipeline.additional_workflows; declare that program or select an existing key"))?;
+            "selected workflow {name:?} is absent from pipeline.additional_workflows; declare that program or select an existing key"))?;
         if !program.components.is_empty() {
             return Err(format!(
                 "pipeline.additional_workflows.{name}.components must be omitted or empty; declare components once in pipeline.workflow.components"

@@ -411,37 +411,37 @@ pipeline:
       state_service:
         groups:
           decoder_kv:
-            kind: full_attention
-            sequence_axis: 2
-            layout: head_major_bnsh
-            logical_lengths: cache_lengths
-            aliasing: forbidden
-            update:
-              kind: indexed_scatter
-              write_indices: cache_lengths
-              capacity: package.capacity
-              write_indices_ports:
-                decoder: write_indices
-              kv_length_ports:
-                decoder: nonpad_kv_seqlen
             reuse:
               prefix_reusable: true
               evictable_prefix: true
-            capabilities:
-              snapshot: true
-              fork: true
-            ports:
-              decoder:
-                decoder_kv.0000:
-                  input: key_cache.0
-                  output: updated_key_cache.0
-                  role: key
-                  layer: 0
-                decoder_kv.0001:
-                  input: value_cache.0
-                  output: updated_value_cache.0
-                  role: value
-                  layer: 0
+            recovery:
+              branch_access: allowed
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: head_major_bnsh
+              logical_lengths: cache_lengths
+              aliasing: forbidden
+              update:
+                kind: indexed_scatter
+                write_indices: cache_lengths
+                capacity: package.capacity
+                write_indices_ports:
+                  decoder: write_indices
+                kv_length_ports:
+                  decoder: nonpad_kv_seqlen
+              ports:
+                decoder:
+                  decoder_kv.0000:
+                    input: key_cache.0
+                    output: updated_key_cache.0
+                    role: key
+                    layer: 0
+                  decoder_kv.0001:
+                    input: value_cache.0
+                    output: updated_value_cache.0
+                    role: value
+                    layer: 0
     steps:
     - kind: loop
       setup: []

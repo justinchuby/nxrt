@@ -34,7 +34,15 @@ impl GraphWeightFiles {
         }
     }
     pub(crate) fn resolve(root: &Path, metadata: &InferenceMetadata) -> Result<Self> {
-        if metadata.graph_weights.is_empty() {
+        Self::resolve_for(root, metadata, |_| true)
+    }
+
+    pub(crate) fn resolve_for(
+        root: &Path,
+        metadata: &InferenceMetadata,
+        selected: impl Fn(&str) -> bool,
+    ) -> Result<Self> {
+        if !metadata.graph_weights.keys().any(|name| selected(name)) {
             return Ok(Self::default());
         }
         if let Err(errors) = nxrt_metadata::validate_metadata(metadata) {
@@ -49,6 +57,9 @@ impl GraphWeightFiles {
             .with_context(|| format!("resolve graph_weights package root '{}'", root.display()))?;
         let mut graphs = BTreeMap::new();
         for (graph, declarations) in &metadata.graph_weights {
+            if !selected(graph) {
+                continue;
+            }
             let graph_path = artifact(&root, graph, &format!("graph_weights[{graph:?}]"))?;
             let mut containers = Vec::with_capacity(declarations.len());
             let mut sources = BTreeSet::new();

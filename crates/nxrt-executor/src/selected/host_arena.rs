@@ -9,6 +9,7 @@
 use super::*;
 use nxrt_ep_api::resources::{ResourceClass, ResourceFunding, ResourceGrant};
 use std::mem::{size_of, swap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Retain only the actual original backing of borrowed initializer handles.
 /// Inline bytes share their data owner; external aliases share their original
@@ -111,7 +112,7 @@ struct HostArenaStorage {
     scratch_output_shapes: Vec<Vec<usize>>,
     scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
     scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
-    scratch_external_bindings: ExternalBindings<'static>,
+    port_storage: PortStorage,
     scratch_resolved_shapes: FastMap<ValueId, Vec<usize>>,
     slot_capture: [SlotCaptureState; DeviceGraphSlot::COUNT],
     workspaces: WorkspaceLane,
@@ -125,36 +126,34 @@ struct HostArenaStorage {
     decode_view_plan_sig_mismatch_streak: u32,
 }
 impl HostArenaStorage {
-    fn empty(executor: &Executor, seed_constants: bool) -> Result<Self> {
+    fn empty(executor: &Executor) -> Result<Self> {
         let mut temporary_cache =
             KernelCache::with_node_states(Arc::clone(&executor.cache.node_run_states));
-        if seed_constants {
-            temporary_cache
-                .constant_states
-                .try_reserve(executor.cache.constant_states.len())
-                .map_err(|error| {
-                    RuntimeError::Internal(format!(
-                        "cannot reserve admitted private kernel constant descriptors: {error}"
-                    ))
-                })?;
-            for (&node, states) in &executor.cache.constant_states {
-                let clone_state = |source: &ConstantState| -> Result<ConstantState> {
-                    let mut flags = Vec::new();
-                    flags.try_reserve_exact(source.constant_inputs.len()).map_err(|error| RuntimeError::Internal(format!("cannot reserve admitted immutable constant flags for node {node:?}: {error}")))?;
-                    flags.extend_from_slice(&source.constant_inputs);
-                    Ok(ConstantState {
-                        constant_inputs: flags,
-                        state: Arc::clone(&source.state),
-                    })
-                };
-                temporary_cache.constant_states.insert(
-                    node,
-                    NodeConstantStates {
-                        load_time: states.load_time.as_ref().map(clone_state).transpose()?,
-                        kernel: states.kernel.as_ref().map(clone_state).transpose()?,
-                    },
-                );
-            }
+        temporary_cache
+            .constant_states
+            .try_reserve(executor.cache.constant_states.len())
+            .map_err(|error| {
+                RuntimeError::Internal(format!(
+                    "cannot reserve admitted private kernel constant descriptors: {error}"
+                ))
+            })?;
+        for (&node, states) in &executor.cache.constant_states {
+            let clone_state = |source: &ConstantState| -> Result<ConstantState> {
+                let mut flags = Vec::new();
+                flags.try_reserve_exact(source.constant_inputs.len()).map_err(|error| RuntimeError::Internal(format!("cannot reserve admitted immutable constant flags for node {node:?}: {error}")))?;
+                flags.extend_from_slice(&source.constant_inputs);
+                Ok(ConstantState {
+                    constant_inputs: flags,
+                    state: Arc::clone(&source.state),
+                })
+            };
+            temporary_cache.constant_states.insert(
+                node,
+                NodeConstantStates {
+                    load_time: states.load_time.as_ref().map(clone_state).transpose()?,
+                    kernel: states.kernel.as_ref().map(clone_state).transpose()?,
+                },
+            );
         }
         let mut kernel_bindings = Vec::new();
         kernel_bindings
@@ -192,7 +191,7 @@ impl HostArenaStorage {
             scratch_output_shapes: Default::default(),
             scratch_output_strides: Default::default(),
             scratch_materialized_inputs: Default::default(),
-            scratch_external_bindings: Default::default(),
+            port_storage: Default::default(),
             scratch_resolved_shapes: Default::default(),
             slot_capture: Default::default(),
             workspaces: WorkspaceLane::private(),
@@ -206,15 +205,9 @@ impl HostArenaStorage {
             decode_view_plan_sig_mismatch_streak: 0,
         })
     }
-    fn park(executor: &mut Executor) -> Result<Self> {
-        // All fallible descriptor preparation finishes before the first move.
-        let mut parked = Self::empty(executor, true)?;
-        parked.restore_original(executor);
-        Ok(parked)
-    }
-    /// Restore the exact old containers. Afterwards `self` owns only storage
-    /// built inside the temporary arena and may enter its retirement path.
-    fn restore_original(&mut self, executor: &mut Executor) {
+    /// Exchange fresh and original containers. Admission and retirement
+    /// perform the same infallible move in opposite directions.
+    fn exchange(&mut self, executor: &mut Executor) {
         swap(&mut self.buffers, &mut executor.buffers);
         swap(&mut self.buffer_shapes, &mut executor.buffer_shapes);
         swap(
@@ -277,10 +270,7 @@ impl HostArenaStorage {
             &mut self.scratch_materialized_inputs,
             &mut executor.scratch_materialized_inputs,
         );
-        swap(
-            &mut self.scratch_external_bindings,
-            &mut executor.scratch_external_bindings,
-        );
+        swap(&mut self.port_storage, &mut executor.port_storage);
         swap(
             &mut self.scratch_resolved_shapes,
             &mut executor.scratch_resolved_shapes,
@@ -487,18 +477,20 @@ impl ArenaInventory {
     }
 }
 
-/// A non-cloneable storage-isolation ticket. It is not semantic decoder undo.
+/// One private storage transaction. The caller retains semantic undo.
 /// Forgetting it leaves the owning session unavailable to ordinary execution;
 /// the session retains both arenas until its explicit cleanup or final Drop.
 #[must_use = "restore the original Host arena after every private invocation outcome"]
 pub struct HostArenaTicket {
-    executor: ExecutorInstanceId,
-    nonce: std::num::NonZeroU64,
+    owner: ExecutorInstanceId,
+    count: usize,
+    remaining: AtomicUsize,
+    permit: Arc<AtomicBool>,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArenaPhase {
+    Prepared,
     Active,
-    Failed,
     Retiring,
     Poisoned,
 }
@@ -508,11 +500,8 @@ struct HostArenaContents {
     provider: Arc<dyn ExecutionProvider>,
 }
 pub(super) struct HostArenaState {
-    nonce: std::num::NonZeroU64,
+    permit: Arc<AtomicBool>,
     phase: ArenaPhase,
-    permitted: bool,
-    runs: usize,
-    maximum_runs: usize,
     contents: Option<HostArenaContents>,
 }
 /// The credit is outside the heap allocation it admits. Successful retirement
@@ -550,7 +539,7 @@ impl Drop for HostArenaOwner {
         let Some(backing) = self.backing.take() else {
             return;
         };
-        if backing.contents.is_some() {
+        if backing.phase != ArenaPhase::Prepared && backing.contents.is_some() {
             // No fence proof: retain the actual Box, all contents and the credit
             // as one unresolved owner. Neither a partial clear nor a refund.
             std::mem::forget(backing);
@@ -605,8 +594,8 @@ fn private_error(reason: impl Into<String>) -> RuntimeError {
     RuntimeError::Internal(reason.into())
 }
 
-pub fn synchronous_host_arena_error() -> RuntimeError {
-    RuntimeError::UnsupportedModel { reason: "private activation arenas require one explicitly synchronous Host provider; use a provider advertising synchronous Host execution and its actual managed funding".into() }
+fn synchronous_host_arena_error() -> RuntimeError {
+    RuntimeError::UnsupportedModel { reason: "private activation arenas require explicitly synchronous Host providers in every region; use a provider advertising synchronous Host execution and its actual managed funding".into() }
 }
 
 impl Executor {
@@ -667,11 +656,12 @@ impl Executor {
         ArenaInventory::borrowed(self, 1)?;
         validate_arena_funding(self, funding)
     }
-    pub fn begin_temporary_host_arena(
+    fn prepare_host_arena(
         &mut self,
         funding: &ResourceFunding,
         maximum_runs: usize,
-    ) -> Result<HostArenaTicket> {
+        permit: &mut Option<Arc<AtomicBool>>,
+    ) -> Result<HostArenaOwner> {
         self.validate_temporary_host_arena()?;
         let inventory = ArenaInventory::borrowed(self, maximum_runs)?;
         // Admission precedes every fresh wrapper, cloned flag vector and map.
@@ -681,12 +671,14 @@ impl Executor {
                 size_of::<HostArenaState>()
                     + size_of::<HostArenaOwner>()
                     + size_of::<HostArenaStorage>()
-                    + size_of::<HostArenaTicket>(),
+                    + size_of::<HostArenaTicket>()
+                    + size_of::<AtomicBool>()
+                    + 2 * size_of::<usize>(),
             )
             .ok_or_else(arena_overflow)?;
         let metadata = ArenaMetadata::prepare(self, funding, bytes)?;
         let initializers = InitializerOwners::retain(self)?;
-        self.finish_device_validation_boundary()?;
+        self.settle_device_validation()?;
         self.restore_completed_workspaces();
         // Prepare read-only aliases while their original owning arena is still
         // installed. Graph-input initializers can be overwritten and therefore
@@ -734,43 +726,27 @@ impl Executor {
                 }
             }
         }
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let nonce = NEXT.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |value| value.checked_add(1)).map_err(|_| private_error("private Host arena identity space exhausted; reload the session instead of accepting a stale ticket"))?;
-        let nonce = std::num::NonZeroU64::new(nonce).ok_or_else(|| {
-            private_error(
-                "private Host arena issued a zero identity; preserve original owners and reload",
-            )
-        })?;
-        // Allocate the owner envelope before moving any ordinary storage.
-        let mut frame = HostArenaOwner::new(
+        let mut parked = HostArenaStorage::empty(self)?;
+        parked.buffers = aliases;
+        parked.buffer_shapes = alias_shapes;
+        Ok(HostArenaOwner::new(
             HostArenaState {
-                nonce,
-                phase: ArenaPhase::Active,
-                permitted: false,
-                runs: 0,
-                maximum_runs,
-                contents: None,
+                permit: permit
+                    .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
+                    .clone(),
+                phase: ArenaPhase::Prepared,
+                contents: Some(HostArenaContents {
+                    parked,
+                    _initializers: initializers,
+                    provider: Arc::clone(&self.ep),
+                }),
             },
             metadata,
-        );
-        let parked = HostArenaStorage::park(self)?;
-        // No Result-producing operation follows ownership transfer.
-        self.buffers = aliases;
-        self.buffer_shapes = alias_shapes;
-        frame.contents = Some(HostArenaContents {
-            parked,
-            _initializers: initializers,
-            provider: Arc::clone(&self.ep),
-        });
-        self.temporary_host_arena = Some(frame);
-        Ok(HostArenaTicket {
-            executor: self.instance_id,
-            nonce,
-        })
+        ))
     }
     pub(super) fn ensure_arena_execution_access(&self) -> Result<()> {
         if let Some(frame) = &self.temporary_host_arena
-            && (!frame.permitted || frame.phase != ArenaPhase::Active)
+            && (!frame.permit.load(Ordering::Acquire) || frame.phase != ArenaPhase::Active)
         {
             return Err(private_error(
                 "ordinary execution cannot reuse an active or failed private Host arena; complete the owning storage ticket and full semantic undo, or reload the invalid generation",
@@ -786,10 +762,18 @@ impl Executor {
         }
         Ok(())
     }
-    pub(super) fn in_private_host_arena(&self) -> bool {
-        self.temporary_host_arena
-            .as_ref()
-            .is_some_and(|frame| frame.phase == ArenaPhase::Active && frame.permitted)
+    pub(super) fn same_host_arena(&self, other: &Self) -> bool {
+        match (&self.temporary_host_arena, &other.temporary_host_arena) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(&left.permit, &right.permit),
+            _ => false,
+        }
+    }
+    /// True only during the ticket-authorized synchronous forward.
+    pub fn in_private_host_arena(&self) -> bool {
+        self.temporary_host_arena.as_ref().is_some_and(|frame| {
+            frame.phase == ArenaPhase::Active && frame.permit.load(Ordering::Acquire)
+        })
     }
     pub(super) fn mark_private_tensor(&self, mut tensor: Tensor) -> Tensor {
         if self.in_private_host_arena() {
@@ -797,108 +781,112 @@ impl Executor {
         }
         tensor
     }
-    fn enter_private_host_arena(&mut self, ticket: &HostArenaTicket) -> Result<()> {
-        if ticket.executor != self.instance_id {
-            return Err(private_error(
-                "private Host arena ticket belongs to another actual executor; preserve both original owners",
-            ));
-        }
-        let frame = self.temporary_host_arena.as_mut().ok_or_else(|| private_error("private Host arena ticket is stale or already restored; prepare a new complete boundary"))?;
-        if frame.nonce != ticket.nonce
-            || frame.phase != ArenaPhase::Active
-            || frame.permitted
-            || frame.runs >= frame.maximum_runs
-        {
-            return Err(private_error(
-                "private Host arena ticket is stale, failed, reentrant, or exceeds its pre-admitted forward count; abort this complete generation",
-            ));
-        }
-        frame.runs += 1;
-        frame.permitted = true;
-        Ok(())
-    }
-    pub fn run_in_temporary_host_arena(
-        &mut self,
-        ticket: &HostArenaTicket,
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
-    ) -> Result<Vec<Tensor>> {
-        self.enter_private_host_arena(ticket)?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_scoped_host_inputs(inputs)
-        }));
-        if let Some(frame) = self.temporary_host_arena.as_mut() {
-            frame.permitted = false;
-            if !matches!(&result, Ok(Ok(_))) {
-                frame.phase = ArenaPhase::Failed;
-            }
-        }
-        match result {
-            Ok(result) => result,
-            Err(payload) => {
-                let message = if let Some(message) = payload.downcast_ref::<String>() {
-                    message.clone()
-                } else if let Some(message) = payload.downcast_ref::<&str>() {
-                    (*message).to_owned()
-                } else {
-                    "non-string Rust panic".into()
-                };
-                Err(private_error(format!(
-                    "private synchronous Host execution panicked: {message}; restore the complete owning arena and semantic boundary before reuse"
-                )))
-            }
-        }
-    }
-    pub fn run_in_temporary_host_arena_with_bindings(
-        &mut self,
-        ticket: &HostArenaTicket,
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
-        bindings: &mut [DeviceIoBinding],
-    ) -> Result<crate::DeviceBindingOutputs> {
-        self.enter_private_host_arena(ticket)?;
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.run_scoped_host_inputs_with_device_bindings(inputs, bindings)
-        }));
-        if let Some(frame) = self.temporary_host_arena.as_mut() {
-            frame.permitted = false;
-            if !matches!(&result, Ok(Ok(_))) {
-                frame.phase = ArenaPhase::Failed;
-            }
-        }
-        match result {
-            Ok(result) => result,
-            Err(payload) => {
-                let message = if let Some(message) = payload.downcast_ref::<String>() {
-                    message.clone()
-                } else if let Some(message) = payload.downcast_ref::<&str>() {
-                    (*message).to_owned()
-                } else {
-                    "non-string Rust panic".into()
-                };
-                Err(private_error(format!(
-                    "private Host/device-bound execution panicked: {message}; restore both real state owners before reuse"
-                )))
-            }
-        }
-    }
 }
 
-impl Executor {
-    /// Consume the original executor-bound ticket. The original containers are
-    /// restored by move even when retiring temporary ownership fails; a failed
-    /// retirement nevertheless keeps the generation unavailable for reuse.
-    pub fn finish_temporary_host_arena(&mut self, ticket: HostArenaTicket) -> Result<()> {
-        let frame = self.temporary_host_arena.as_ref().ok_or_else(|| {
-            private_error(
-                "private arena finish has no active owner; do not reuse a consumed ticket",
+impl HostArenaTicket {
+    /// Prepare every descriptor, alias and credit before parking the first
+    /// original. Uninstalled frames have no submissions and can simply drop.
+    pub fn begin(
+        owner: ExecutorInstanceId,
+        regions: &mut [Executor],
+        funding: &ResourceFunding,
+        maximum_runs: usize,
+    ) -> Result<Self> {
+        let mut pending = smallvec::SmallVec::<[HostArenaOwner; 1]>::new();
+        let mut permit = None;
+        for region in regions.iter_mut() {
+            let frame = region.prepare_host_arena(funding, maximum_runs, &mut permit)?;
+            pending.try_reserve(1).map_err(|error| private_error(format!(
+                "cannot stage private region owners: {error}; release other Host work before retrying"
+            )))?;
+            pending.push(frame);
+        }
+        let permit = permit.ok_or_else(synchronous_host_arena_error)?;
+        for (region, mut frame) in regions.iter_mut().zip(pending) {
+            frame
+                .contents
+                .as_mut()
+                .expect("prepared storage")
+                .parked
+                .exchange(region);
+            frame.phase = ArenaPhase::Active;
+            region.temporary_host_arena = Some(frame);
+        }
+        Ok(Self {
+            owner,
+            count: regions.len(),
+            remaining: AtomicUsize::new(maximum_runs),
+            permit,
+        })
+    }
+
+    /// One authorization covers the complete forward, including input
+    /// validation and output publication. Failure consumes the residual
+    /// budget. Ordinary execution never sees an open permit between calls.
+    pub fn execute<T, E: From<RuntimeError>>(
+        &self,
+        owner: ExecutorInstanceId,
+        run: impl FnOnce() -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        if self.owner != owner {
+            return Err(private_error(
+                "private Host arena ticket belongs to another plan; use the issuing session",
             )
-        })?;
-        if ticket.executor != self.instance_id || ticket.nonce != frame.nonce || frame.permitted {
+            .into());
+        }
+        let remaining = self.remaining.swap(0, Ordering::AcqRel);
+        if remaining == 0 {
+            return Err(private_error("private Host arena ticket failed, is reentrant, or exceeds its pre-admitted forward count; finish this generation").into());
+        }
+        self.permit.store(true, Ordering::Release);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+        self.permit.store(false, Ordering::Release);
+        match result {
+            Ok(Ok(output)) => {
+                self.remaining.store(remaining - 1, Ordering::Release);
+                Ok(output)
+            }
+            Ok(Err(error)) => Err(error),
+            Err(payload) => {
+                let message = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("non-string Rust panic");
+                Err(private_error(format!(
+                    "private synchronous Host execution panicked: {message}; restore the complete owning arena and semantic boundary before reuse"
+                )).into())
+            }
+        }
+    }
+
+    /// Validate the full ownership set before restoring any region. Retire
+    /// every participant even if an earlier provider quarantines its frame.
+    pub fn finish(self, owner: ExecutorInstanceId, regions: &mut [Executor]) -> Result<()> {
+        if owner != self.owner
+            || self.count != regions.len()
+            || self.permit.load(Ordering::Acquire)
+            || regions.iter().any(|region| {
+                region.temporary_host_arena.as_ref().is_none_or(|frame| {
+                    frame.phase != ArenaPhase::Active || !Arc::ptr_eq(&frame.permit, &self.permit)
+                })
+            })
+        {
             return Err(private_error(
                 "private arena finish received a foreign, stale, or currently executing ticket; preserve the actual original owner",
             ));
         }
-        self.finish_private_host_arena()
+        let mut result = Ok(());
+        for region in regions {
+            // Evaluate cleanup unconditionally, retaining the first failure.
+            let retired = region.finish_private_host_arena();
+            result = result.and(retired);
+        }
+        result
     }
+}
+
+impl Executor {
     pub(super) fn finish_private_host_arena(&mut self) -> Result<()> {
         let Some(mut frame) = self.temporary_host_arena.take() else {
             return Ok(());
@@ -914,7 +902,7 @@ impl Executor {
             .contents
             .as_mut()
             .expect("armed private arena owns its complete storage");
-        contents.parked.restore_original(self);
+        contents.parked.exchange(self);
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
             // No owner is released until the actual synchronous provider fence
             // succeeds. This also covers callbacks which returned an error.

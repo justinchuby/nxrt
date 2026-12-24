@@ -625,15 +625,15 @@ impl ResolvedMtpConfig {
                         })?;
                     let groups = workflow.serving.as_ref().context("MTP recurrent storage requires its declared state service")?.state_service.groups.iter()
                         .filter(|(name, group)| cell.service_group.as_ref().is_none_or(|declared| *name == declared)
-                            && group.ports.get(&speculative.proposer).and_then(|ports| ports.get(&binding.state)).is_some_and(|alias|
+                            && group.binding.ports.get(&speculative.proposer).and_then(|ports| ports.get(&binding.state)).is_some_and(|alias|
                                 alias.access == nxrt_metadata::StatePortAccess::ReadWrite && alias.input == binding.input && alias.output.as_ref() == Some(&binding.output)))
                         .collect::<Vec<_>>();
                     anyhow::ensure!(groups.len() == 1, "MTP state '{}' must have one actual declared read/write storage owner; found {}", binding.state, groups.len());
                     let group = groups[0].1;
                     let indexed = if let Some(nxrt_metadata::StateUpdate::IndexedScatter {
                         write_indices, capacity, write_indices_ports, kv_length_ports,
-                    }) = &group.update {
-                        let logical_lengths = group.logical_lengths.clone().with_context(|| format!(
+                    }) = &group.binding.update {
+                        let logical_lengths = group.binding.logical_lengths.clone().with_context(|| format!(
                             "MTP indexed group '{}' has no logical_lengths state", groups[0].0))?;
                         for (name, declared_port) in [(write_indices, write_indices_ports.get(&speculative.proposer)),
                             (&logical_lengths, kv_length_ports.get(&speculative.proposer))] {
@@ -651,7 +651,7 @@ impl ResolvedMtpConfig {
                         Some(ResolvedMtpIndexedStorage { group: groups[0].0.clone(), logical_lengths,
                             capacity_name: capacity.clone(), capacity: capacity_input.clone(), capacity_ports })
                     } else { None };
-                    let storage = ResolvedMtpCellStorage { sequence_axis: group.sequence_axis, update: group.update.clone(), indexed };
+                    let storage = ResolvedMtpCellStorage { sequence_axis: group.binding.sequence_axis, update: group.binding.update.clone(), indexed };
                     Ok(ResolvedMtpCell {
                         storage,
                         binding: binding.clone(),

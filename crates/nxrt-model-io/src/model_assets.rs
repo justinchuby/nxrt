@@ -550,6 +550,279 @@ pub struct PipelineModelDirectory {
     pub tokenizer_assets: PipelineTokenizerAssets,
 }
 
+/// One profile and its resolved program from the same pinned package.
+pub struct ChatAssets {
+    pub program: crate::PipelineAssets,
+    pub root: nxrt_loader::PackageRoot,
+    pub contract: nxrt_metadata::task_profiles::ChatContract,
+    pub template: crate::ChatTemplate,
+}
+
+impl ChatAssets {
+    pub fn load(
+        root: &Path,
+        profile: Option<&str>,
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<Self> {
+        let invalid = ModelIoError::InvalidArgument;
+        let (program, root, (contract, text)) = crate::PipelineAssets::load_selected(
+            root,
+            limits,
+            |metadata, read| {
+                let contract = nxrt_metadata::task_profiles::chat_contract(metadata, profile)
+                    .map_err(invalid)?;
+                if metadata
+                    .generation
+                    .as_ref()
+                    .is_some_and(|g| g.defaults.is_some() || !g.overrides.is_empty())
+                    || metadata
+                        .package
+                        .as_ref()
+                        .is_some_and(|p| p.tool_protocol.is_some())
+                {
+                    return Err(invalid("chat v1 supports greedy text only, remove generation settings and tool protocols".into()));
+                }
+                let text = read(&contract.template, "chat template")?;
+                Ok((contract.workflow.clone(), (contract, text)))
+            },
+        )?;
+        let tokenizer = program
+            .shared_tokenizer
+            .as_ref()
+            .ok_or_else(|| invalid("chat requires the declared package tokenizer".into()))?;
+        if tokenizer.contiguous_token_id_prefix_len() != contract.vocabulary
+            || tokenizer.maximum_token_id().map(|n| n as usize) != Some(contract.vocabulary - 1)
+        {
+            return Err(invalid(format!(
+                "profiles.{} requires contiguous tokenizer IDs 0..{}, check package.tokenizer.vocab_size and the logits width",
+                contract.profile, contract.vocabulary
+            )));
+        }
+        let spelling = |id| {
+            tokenizer
+                .inner()
+                .id_to_token(id)
+                .ok_or_else(|| invalid(format!("missing chat control token {id}")))
+        };
+        let template = crate::ChatTemplate::from_source_with_special_tokens(
+            text,
+            contract.bos.map(spelling).transpose()?,
+            Some(spelling(contract.eos[0])?),
+        );
+        template
+            .validate_source()
+            .map_err(|e| invalid(format!("{}: {e}", contract.template)))?;
+        Ok(Self {
+            program,
+            root,
+            contract,
+            template,
+        })
+    }
+}
+
+impl crate::PipelineAssets {
+    /// Load a native workflow and its declared tokenizer without probing
+    /// neighboring graphs or caches. Keep the package immutable while in use.
+    pub fn load_entrypoint(
+        root: &Path,
+        entrypoint: Option<&str>,
+        limits: &nxrt_loader::OnnxLoadLimits,
+    ) -> Result<(Self, nxrt_loader::PackageRoot)> {
+        let (program, root, ()) =
+            Self::load_selected(root, limits, |_, _| Ok((entrypoint.map(str::to_owned), ())))?;
+        Ok((program, root))
+    }
+
+    fn load_selected<T>(
+        root: &Path,
+        limits: &nxrt_loader::OnnxLoadLimits,
+        select: impl FnOnce(
+            &InferenceMetadata,
+            &dyn Fn(&str, &str) -> Result<String>,
+        ) -> Result<(Option<String>, T)>,
+    ) -> Result<(Self, nxrt_loader::PackageRoot, T)> {
+        use crate::package_members::Members;
+        use nxrt_loader::{PackageMembers, PackageRoot};
+        use std::io::Read;
+        use std::sync::Arc;
+        let invalid = ModelIoError::InvalidArgument;
+        let root = root.canonicalize()?;
+        let archive = if root.is_dir() {
+            None
+        } else if root.is_file() {
+            Some(Arc::new(Members::open(std::fs::File::open(&root)?)?))
+        } else {
+            return Err(invalid(format!(
+                "expected a model directory or .nxpkg at {}",
+                root.display()
+            )));
+        };
+        let mut declared = Vec::new();
+        for name in nxrt_metadata::METADATA_FILE_NAMES {
+            if match &archive {
+                Some(source) => source.contains(name)?,
+                None => root.join(name).is_file(),
+            } {
+                declared.push(name);
+            }
+        }
+        let mut names = declared.into_iter();
+        let name = names.next().ok_or_else(|| {
+            invalid(format!(
+                "package '{}' needs an inference_metadata.yaml or .json declaration",
+                root.display()
+            ))
+        })?;
+        if let Some(other) = names.next() {
+            return Err(invalid(format!(
+                "ambiguous package metadata {name} and {other}, keep exactly one document"
+            )));
+        }
+        let artifact = |location: &str, field: &str| {
+            if !nxrt_metadata::schema::is_package_artifact_path(location) {
+                return Err(invalid(format!(
+                    "{field} {location:?} must use package-relative path segments"
+                )));
+            }
+            if let Some(source) = &archive {
+                if !source.contains(location)? {
+                    return Err(invalid(format!(
+                        "missing {field} member {location:?}, include it in the package"
+                    )));
+                }
+                return Ok(root.join(location));
+            }
+            nxrt_metadata::resolve_package_artifact(&root, location, field)
+                .map_err(|e| invalid(e.to_string()))
+        };
+        let metadata_path = artifact(name, "inference metadata")?;
+        let max = limits.text_bytes.get();
+        let read_text = |name: &str, field: &str| -> Result<String> {
+            let path = artifact(name, field)?;
+            let text = if let Some(source) = &archive {
+                let bytes = source
+                    .read(Path::new(name), max as u64)
+                    .map_err(|e| invalid(format!("{name} under text_bytes limit {max}: {e}")))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| invalid(format!("{name} requires UTF-8: {e}")))?
+            } else {
+                let mut text = String::new();
+                std::fs::File::open(&path)?
+                    .take(max.saturating_add(1) as u64)
+                    .read_to_string(&mut text)?;
+                text
+            };
+            if text.len() > max {
+                return Err(invalid(format!(
+                    "{name} exceeds the text_bytes limit {max}, reduce the document or raise the load limit"
+                )));
+            }
+            Ok(text)
+        };
+        let text = read_text(name, "inference metadata")?;
+        let metadata = nxrt_metadata::parse_metadata(
+            &text,
+            Path::new(name).extension().and_then(|s| s.to_str()),
+        )
+        .map_err(|e| invalid(format!("{name}: {e}")))?;
+        nxrt_metadata::validate_metadata(&metadata)
+            .map_err(|errors| invalid(format!("{name}: {}", errors.join(", "))))?;
+        let pipeline = metadata
+            .pipeline
+            .as_ref()
+            .ok_or_else(|| invalid(format!("{name} needs a pipeline.workflow")))?;
+        let (entrypoint, selected) = select(&metadata, &read_text)?;
+        let mut workflow = pipeline
+            .selected_workflow(entrypoint.as_deref())
+            .map_err(invalid)?
+            .resolved_program();
+        let invoked = workflow.invoked_components();
+        workflow.components.retain(|id, _| invoked.contains(id));
+        let mut model_paths = BTreeMap::new();
+        for (id, component) in &workflow.components {
+            let nxrt_metadata::ComponentImplementation::Onnx { artifact: path } =
+                &component.implementation
+            else {
+                return Err(invalid(format!(
+                    "component {id} needs a packaged ONNX artifact, select a graph-only workflow"
+                )));
+            };
+            if archive.is_some() && metadata.graph_weights.contains_key(path) {
+                return Err(invalid(format!(
+                    "keyed graph_weights for {id:?} require directory storage, use ONNX external data for archive members"
+                )));
+            }
+            model_paths.insert(id.clone(), artifact(path, &format!("component {id}"))?);
+        }
+        let shared =
+            resolve_declared_tokenizer(&metadata, |path| artifact(path, "package tokenizer"))?;
+        let (package, tokenizer) = if let Some(source) = archive {
+            let tokenizer = shared.as_ref().map(|asset| {
+                if !asset.format.is_standalone_json() {
+                    return Err(invalid(
+                        "include a standalone JSON tokenizer in the archive, or use directory storage for GGUF".into()
+                    ));
+                }
+                let member = asset.path.strip_prefix(&root).map_err(|e| invalid(e.to_string()))?;
+                let bytes = source.read(member,max as u64).map_err(|e| invalid(e.to_string()))?;
+                crate::Tokenizer::from_json_bytes(&bytes,&asset.path.display().to_string())
+            }).transpose()?;
+            (
+                PackageRoot::Members {
+                    label: root.clone().into(),
+                    source,
+                },
+                tokenizer,
+            )
+        } else {
+            (
+                PackageRoot::Directory(root.clone().into()),
+                shared
+                    .as_ref()
+                    .map(|asset| {
+                        if !asset.format.is_standalone_json() {
+                            return asset.load();
+                        }
+                        let mut bytes = Vec::new();
+                        std::fs::File::open(&asset.path)?
+                            .take((max as u64).saturating_add(1))
+                            .read_to_end(&mut bytes)?;
+                        if bytes.len() > max {
+                            return Err(invalid(format!(
+                                "tokenizer {} exceeds text_bytes limit {max}",
+                                asset.path.display()
+                            )));
+                        }
+                        crate::Tokenizer::from_json_bytes(&bytes, &asset.path.display().to_string())
+                    })
+                    .transpose()?,
+            )
+        };
+        let directory = PipelineModelDirectory {
+            root,
+            metadata_path: Some(metadata_path),
+            spec: PipelineSpec {
+                workflow,
+                additional_workflows: Default::default(),
+            },
+            adapters: metadata.adapters.clone(),
+            preprocessing: metadata.preprocessing.clone(),
+            metadata: Some(metadata),
+            model_paths,
+            tokenizer_assets: PipelineTokenizerAssets {
+                shared,
+                per_component: Default::default(),
+            },
+        };
+        Ok((
+            Self::hosted(directory, *limits, tokenizer),
+            package,
+            selected,
+        ))
+    }
+}
+
 impl PipelineModelDirectory {
     /// Resolve a pipeline only when the package structurally declares one.
     ///
@@ -1606,7 +1879,7 @@ mod tests {
 
     #[test]
     fn pipeline_resolves_nested_declared_tokenizer_artifact() {
-        let root = staged_pipeline("nested", "assets/tokenizers/tokenizer.json");
+        let (_temp, root) = staged_pipeline("nested", "assets/tokenizers/tokenizer.json");
         write_tokenizer(&root, "assets/tokenizers/tokenizer.json", TOKENIZER_BYTES);
 
         let directory =
@@ -1627,7 +1900,7 @@ mod tests {
 
     #[test]
     fn pipeline_metadata_preflight_precedes_component_artifact_resolution() {
-        let root = staged_legacy_pipeline("metadata-preflight-before-components");
+        let (_temp, root) = staged_legacy_pipeline("metadata-preflight-before-components");
         let resolved =
             PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
         assert!(
@@ -1654,7 +1927,7 @@ mod tests {
 
     #[test]
     fn pipeline_allows_declared_tokenizer_bytes_to_be_replaced() {
-        let root = staged_pipeline("replaceable", "tokenizer.json");
+        let (_temp, root) = staged_pipeline("replaceable", "tokenizer.json");
         write_tokenizer(&root, "tokenizer.json", TOKENIZER_BYTES);
         PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default()).unwrap();
 
@@ -1669,7 +1942,7 @@ mod tests {
 
     #[test]
     fn pipeline_rejects_retired_tokenizer_hash_field() {
-        let root = staged_pipeline("retired-hash", "tokenizer.json");
+        let (_temp, root) = staged_pipeline("retired-hash", "tokenizer.json");
         write_tokenizer(&root, "tokenizer.json", TOKENIZER_BYTES);
         let metadata_path = root.join("inference_metadata.yaml");
         let metadata = fs::read_to_string(&metadata_path).unwrap().replace(
@@ -1686,7 +1959,7 @@ mod tests {
 
     #[test]
     fn pipeline_rejects_missing_declared_tokenizer_file() {
-        let root = staged_pipeline("missing-file", "nested/tokenizer.json");
+        let (_temp, root) = staged_pipeline("missing-file", "nested/tokenizer.json");
 
         let error = PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default())
             .unwrap_err()
@@ -1701,7 +1974,7 @@ mod tests {
 
     #[test]
     fn pipeline_rejects_declared_tokenizer_directory() {
-        let root = staged_pipeline("not-a-file", "nested/tokenizer.json");
+        let (_temp, root) = staged_pipeline("not-a-file", "nested/tokenizer.json");
         fs::create_dir_all(root.join("nested/tokenizer.json")).unwrap();
 
         let error = PipelineModelDirectory::load(&root, &nxrt_loader::OnnxLoadLimits::default())
@@ -1712,7 +1985,7 @@ mod tests {
 
     #[test]
     fn pipeline_rejects_tokenizer_path_escape() {
-        let root = staged_pipeline("escape", "../escaped-tokenizer.json");
+        let (_temp, root) = staged_pipeline("escape", "../escaped-tokenizer.json");
         fs::write(
             root.parent().unwrap().join("escaped-tokenizer.json"),
             TOKENIZER_BYTES,
@@ -1727,7 +2000,7 @@ mod tests {
 
     #[test]
     fn declared_tokenizer_is_not_overridden_by_unrelated_root_file() {
-        let root = staged_pipeline("explicit-beats-root", "nested/tokenizer.json");
+        let (_temp, root) = staged_pipeline("explicit-beats-root", "nested/tokenizer.json");
         write_tokenizer(&root, "nested/tokenizer.json", TOKENIZER_BYTES);
         fs::write(root.join("tokenizer.json"), b"unrelated").unwrap();
 
@@ -1741,7 +2014,7 @@ mod tests {
 
     #[test]
     fn legacy_pipeline_without_artifacts_uses_root_tokenizer() {
-        let root = staged_legacy_pipeline("legacy-root");
+        let (_temp, root) = staged_legacy_pipeline("legacy-root");
         write_tokenizer(&root, "tokenizer.json", TOKENIZER_BYTES);
 
         let directory =

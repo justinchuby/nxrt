@@ -2,24 +2,92 @@
 //! never enter persistent pointer signatures or survive the synchronous call.
 use super::*;
 
-pub fn scoped_host_graph_error() -> RuntimeError {
-    RuntimeError::UnsupportedModel { reason: "scoped host graph execution requires synchronous Host access in every region; use run_host_inputs for plans with Device submissions or private storage".into() }
-}
-
-pub fn scoped_device_binding_error() -> RuntimeError {
+fn scoped_device_binding_error() -> RuntimeError {
     RuntimeError::UnsupportedModel { reason:"scoped Host inputs with device bindings require one host-accessible provider; use an explicit Host executor or the owned device-input API".into() }
 }
 
-/// Validate output geometry against the effective graph. Only a selected plan supplies retained input ports.
-pub fn caller_sized_kv_tail_shapes(
+/// A resolved, exclusive Host edge in this executable's private graph.
+pub struct HostWriter<'a> {
+    executor: &'a Executor,
+    node: &'a nxrt_ir::Node,
+    output: ValueId,
+}
+
+impl<'a> HostWriter<'a> {
+    pub fn node(&self) -> &'a nxrt_ir::Node {
+        self.node
+    }
+}
+
+impl Executor {
+    /// Resolve a direct, exclusive state edge on the executable graph. The
+    /// position port can have other readers but must reach the writer directly.
+    pub fn host_writer(&self, input: &str, output: &str, slot: &str) -> Option<HostWriter<'_>> {
+        if !self.device_id().is_host_accessible() {
+            return None;
+        }
+        let graph = self.graph();
+        let external = |name: &str| {
+            self.input_ports
+                .index
+                .get(name)
+                .copied()
+                .filter(|&id| !graph.is_initializer(id))
+        };
+        let past = external(input)?;
+        let index = external(slot)?;
+        let out = *self.output_index.get(output)?;
+        let node = graph.node(graph.value(out).producer()?);
+        (matches!(graph.uses(past).as_slice(), [(id, _)] if *id == node.id())
+            && node.inputs().contains(&Some(index))
+            && !graph.outputs().contains(&past)
+            && !graph
+                .captured_inputs_by_node()
+                .values()
+                .any(|ids| ids.contains(&past))
+            && nxrt_ep_api::abi::is_plugin_fused_node(node))
+        .then_some(HostWriter {
+            executor: self,
+            node,
+            output: out,
+        })
+    }
+}
+
+/// Only the issuing executor may apply a compact output to its local port.
+#[derive(Clone, Copy)]
+pub struct KvTail {
+    pub(super) owner: ExecutorInstanceId,
+    pub(super) output: ValueId,
+    full: [usize; 4],
+    rows: usize,
+}
+
+impl KvTail {
+    pub(super) fn matches_destination(&self, binding: &DeviceIoBinding) -> bool {
+        let mut shape = self.full;
+        shape[2] = self.rows;
+        !binding.binds_input()
+            && binding.physical_shape() == shape
+            && binding.logical_shape() == shape
+    }
+
+    pub fn history(&self) -> &[usize; 4] {
+        &self.full
+    }
+}
+
+/// Check source geometry against the actual compiled writer. The writer
+/// resolves the three source names and proves exclusive use of the history.
+pub fn caller_sized_kv_tail_shapes<'a>(
     graph: &Graph,
-    retained_input_ports: Option<&HashMap<String, ValueId>>,
+    writer: impl Fn(&str, &str, &str) -> Option<HostWriter<'a>>,
     inputs: &[(&str, crate::HostTensorRef<'_>)],
     bindings: &[DeviceIoBinding],
     pairs: &[(&str, &str)],
     positions: &str,
     require_retained: bool,
-) -> Result<HashMap<ValueId, [usize; 4]>> {
+) -> Result<HashMap<ValueId, KvTail>> {
     let invalid = |reason: String| RuntimeError::UnsupportedModel {
         reason: format!("caller-sized compact KV: {reason}"),
     };
@@ -66,9 +134,9 @@ pub fn caller_sized_kv_tail_shapes(
             )));
         }
         let retained_history = if require_retained {
-            retained_input_ports
-                .and_then(|ports| ports.get(past))
-                .copied()
+            graph.inputs().iter().copied().find(|&id| {
+                graph.value(id).name.as_deref() == Some(past) && !graph.is_initializer(id)
+            })
         } else {
             None
         };
@@ -76,7 +144,9 @@ pub fn caller_sized_kv_tail_shapes(
             && (!history.has_live_retained_backing()
                 || !(history.try_as_bytes()?.as_ptr() as usize)
                     .is_multiple_of(host_dtype_alignment(history.dtype()))
-                || retained_history.is_none_or(|id| graph.outputs().contains(&id)))
+                || retained_history.is_none_or(|id| {
+                    graph.outputs().contains(&id) || captures.values().any(|ids| ids.contains(&id))
+                }))
         {
             return Err(invalid(format!(
                 "history '{past}' needs a live original aligned Host backing and cannot also be a graph output; use ordinary full output"
@@ -112,17 +182,13 @@ pub fn caller_sized_kv_tail_shapes(
         }
         let terminal =
             info.consumers().is_empty() && !captures.values().any(|ids| ids.contains(&value));
-        let limit = info.producer().filter(|_| terminal).and_then(|producer| {
-            let node = graph.node(producer);
+        let writer = info
+            .producer()
+            .filter(|_| terminal)
+            .and_then(|_| writer(past, present, positions));
+        let limit = writer.as_ref().and_then(|writer| {
+            let node = writer.node;
             if require_retained {
-                let history_value = retained_history?;
-                if !matches!(
-                    graph.value(history_value).consumers().uses().as_slice(),
-                    [(consumer, _)] if *consumer == producer
-                ) || captures.values().any(|ids| ids.contains(&history_value))
-                {
-                    return None;
-                }
                 return nxrt_ep_api::abi::plugin_host_retained_kv_tail_rows(
                     node, past, present, positions,
                 );
@@ -136,13 +202,22 @@ pub fn caller_sized_kv_tail_shapes(
             #[cfg(not(feature = "staged-kv-tail-test-probe"))]
             None
         });
-        if !limit.is_some_and(|limit| rows <= limit as usize) {
+        let Some(writer) = writer.filter(|_| limit.is_some_and(|limit| rows <= limit as usize))
+        else {
             return Err(invalid(format!(
                 "terminal output '{present}' from '{past}' has no caller-sized compact declaration covering {rows} rows; use ordinary full output"
             )));
-        }
+        };
         if full_shapes
-            .insert(value, [1, heads, capacity, width])
+            .insert(
+                value,
+                KvTail {
+                    owner: writer.executor.instance_id(),
+                    output: writer.output,
+                    full: [1, heads, capacity, width],
+                    rows,
+                },
+            )
             .is_some()
         {
             return Err(invalid(format!(
@@ -153,51 +228,133 @@ pub fn caller_sized_kv_tail_shapes(
     Ok(full_shapes)
 }
 
-struct ScopedBindings<'exec, 'input, Source> {
-    executor: &'exec mut Executor,
-    bindings: ExternalBindings<'input>,
+/// Owns the executor's one port table until the last use of its borrowed
+/// addresses. Install it before populating even the first port.
+pub(super) struct BindingScope<'exec, 'input, Source = ()> {
+    pub(super) executor: &'exec mut Executor,
+    pub(super) bindings: ExternalBindings<'input>,
     _source: Source,
 }
-impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
-    fn new(executor: &'exec mut Executor, source: Source) -> Self {
-        let mut bindings = std::mem::take(&mut executor.scratch_external_bindings);
-        bindings.lifetime = RunBindingLifetime::Scoped;
-        bindings.outputs.clear();
-        Self {
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PortGeometry {
+    Current,
+    Capacity,
+}
+
+impl<'exec, 'input> BindingScope<'exec, 'input> {
+    // Refill device ports first. Keep unused slots until any Host loans and
+    // interior buffers have been claimed, then call finish_ports.
+    pub(super) fn device(
+        executor: &'exec mut Executor,
+        bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
+        geometry: PortGeometry,
+        lifetime: RunBindingLifetime,
+    ) -> Result<Self> {
+        let mut scope = Self::from_scratch(executor, (), lifetime);
+        scope
+            .executor
+            .bind_device_ports(&mut scope.bindings, bindings, regional, geometry)?;
+        Ok(scope)
+    }
+
+    /// Reservation, capture and segmented replay bind only persistent ports.
+    pub(super) fn persistent(
+        executor: &'exec mut Executor,
+        bindings: &'input mut [DeviceIoBinding],
+        geometry: PortGeometry,
+    ) -> Result<Self> {
+        let mut scope = Self::device(
             executor,
             bindings,
+            &mut [],
+            geometry,
+            RunBindingLifetime::Persistent,
+        )?;
+        scope.bindings.finish_ports();
+        Ok(scope)
+    }
+
+    /// Both direct and projected eager calls attach the same validation
+    /// recipients before taking the table. Interior owners stay scoped.
+    fn eager(
+        executor: &'exec mut Executor,
+        bindings: &'input mut [DeviceIoBinding],
+        regional: &'input mut [RegionBinding<'_>],
+        lifetime: RunBindingLifetime,
+    ) -> Result<(Self, DeviceValidationSubmission)> {
+        let submission =
+            executor.begin_device_validation_submission_for_bindings(bindings, regional)?;
+        let scope = Self::device(
+            executor,
+            bindings,
+            regional,
+            PortGeometry::Current,
+            lifetime,
+        )?;
+        Ok((scope, submission))
+    }
+}
+
+impl<'exec, 'input, Source> BindingScope<'exec, 'input, Source> {
+    fn new(executor: &'exec mut Executor, source: Source) -> Self {
+        let mut scope = Self::from_scratch(executor, source, RunBindingLifetime::Scoped);
+        scope.bindings.outputs.clear();
+        scope
+    }
+
+    fn from_scratch(
+        executor: &'exec mut Executor,
+        source: Source,
+        lifetime: RunBindingLifetime,
+    ) -> Self {
+        let storage = std::mem::take(&mut executor.port_storage);
+        Self {
+            executor,
+            bindings: ExternalBindings {
+                lifetime,
+                inputs: storage.inputs,
+                outputs: storage.outputs,
+                ..Default::default()
+            },
             _source: source,
         }
     }
-    fn with_external(
-        executor: &'exec mut Executor,
-        mut bindings: ExternalBindings<'input>,
-        source: Source,
-    ) -> Self {
-        bindings.lifetime = RunBindingLifetime::Scoped;
-        Self {
-            executor,
-            bindings,
-            _source: source,
-        }
+
+    fn execute_bound_region<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        submission: DeviceValidationSubmission,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        RegionOutputs::bound(self.executor.graph.outputs().len(), |outputs| {
+            self.executor
+                .execute_eager_region(inputs, &self.bindings, Some(submission), outputs)
+        })
     }
 
     fn bind_host_inputs(
         &mut self,
         inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
-        preserved: HashSet<ValueId>,
     ) -> Result<SmallVec<[(&'input str, crate::HostTensorRef<'input>); 8]>> {
         self.bindings.host_inputs = inputs;
-        let mut bound = preserved;
-        let mut provided = bound.clone();
+        // Staged views have no loan slot. Only that fallback needs a set.
+        let mut staged = FastSet::default();
         let mut copied = SmallVec::new();
         for (source_index, &(name, input)) in inputs.iter().enumerate() {
             let id = *self
                 .executor
-                .input_index
+                .input_ports
+                .index
                 .get(name)
                 .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
-            if !provided.insert(id) {
+            if self
+                .bindings
+                .inputs
+                .get(&id)
+                .is_some_and(|value| value.backing_source.is_some())
+                || staged.contains(&id)
+            {
                 return Err(RuntimeError::Internal(format!(
                     "scoped graph input '{name}' is bound more than once across Host inputs/device bindings; supply exactly one input owner per graph port"
                 )));
@@ -227,12 +384,12 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
                     .get_mut(&id)
                     .expect("bound Host input metadata exists")
                     .backing_source = Some(RunBackingSource::HostInput(source_index));
-                bound.insert(id);
             } else {
+                staged.insert(id);
                 copied.push((name, input));
             }
         }
-        self.bindings.inputs.retain(|id, _| bound.contains(id));
+        self.bindings.finish_ports();
         Ok(copied)
     }
 
@@ -247,7 +404,8 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
     ) -> Result<ValueId> {
         let id = *self
             .executor
-            .input_index
+            .input_ports
+            .index
             .get(name)
             .ok_or_else(|| RuntimeError::InputNotFound { name: name.into() })?;
         let value = self
@@ -379,19 +537,24 @@ impl<'exec, 'input, Source> ScopedBindings<'exec, 'input, Source> {
         Ok(())
     }
 }
-impl<Source> Drop for ScopedBindings<'_, '_, Source> {
+impl<Source> Drop for BindingScope<'_, '_, Source> {
     fn drop(&mut self) {
+        // Keep only geometry/capacity for the next call. The backing borrow is
+        // still held by _source throughout cleanup, including unwind.
         for value in self
             .bindings
             .inputs
             .values_mut()
             .chain(self.bindings.outputs.values_mut())
         {
+            value.backing_source = None;
             value.ptr = 0;
+            value.len = 0;
         }
-        // Keep only geometry/capacity for the next call. The backing borrow is
-        // still held by _source throughout cleanup, including unwind.
-        self.executor.scratch_external_bindings = std::mem::take(&mut self.bindings).into_scratch();
+        self.executor.port_storage = PortStorage {
+            inputs: std::mem::take(&mut self.bindings.inputs),
+            outputs: std::mem::take(&mut self.bindings.outputs),
+        };
     }
 }
 
@@ -506,10 +669,15 @@ impl Executor {
         publication: RegionOutputs<'_>,
     ) -> Result<()> {
         if !self.ep.device_id().is_host_accessible() {
-            return Err(scoped_host_graph_error());
+            return Err(RuntimeError::UnsupportedModel {
+                reason: format!(
+                    "scoped Host inputs require synchronous Host access on provider '{}'. Use run_host_inputs to stage private inputs",
+                    self.ep.name()
+                ),
+            });
         }
-        let mut scope = ScopedBindings::new(self, (inputs, outputs));
-        let copied = scope.bind_host_inputs(inputs, HashSet::new())?;
+        let mut scope = BindingScope::new(self, (inputs, outputs));
+        let copied = scope.bind_host_inputs(inputs)?;
         if let Some(outputs) = outputs {
             scope.bind_host_outputs(inputs, outputs)?;
         }
@@ -526,7 +694,14 @@ impl Executor {
         inputs: &[(&str, crate::HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<crate::DeviceBindingOutputs> {
-        self.run_scoped_bound_outputs(inputs, &[], bindings, Default::default())
+        self.run_scoped_bound_outputs(
+            Some(inputs),
+            &[],
+            bindings,
+            &mut [],
+            Default::default(),
+            &mut [],
+        )
     }
 
     pub fn run_with_caller_sized_kv_tails(
@@ -537,41 +712,56 @@ impl Executor {
         positions: &str,
         require_retained: bool,
     ) -> Result<crate::DeviceBindingOutputs> {
-        let full_shapes = caller_sized_kv_tail_shapes(
-            &self.graph,
-            Some(&self.input_index),
+        let tails = caller_sized_kv_tail_shapes(
+            self.graph(),
+            |past, present, slot| self.host_writer(past, present, slot),
             inputs,
             bindings,
             pairs,
             positions,
             require_retained,
         )?;
-        self.run_scoped_bound_outputs(inputs, &[], bindings, full_shapes)
+        self.run_scoped_bound_outputs(Some(inputs), &[], bindings, &mut [], tails, &mut [])
+    }
+
+    pub(super) fn run_device_bindings<I: RunInput>(
+        &mut self,
+        inputs: &[(&str, I)],
+        bindings: &mut [DeviceIoBinding],
+        lifetime: RunBindingLifetime,
+    ) -> Result<crate::DeviceBindingOutputs> {
+        let (mut scope, submission) = BindingScope::eager(self, bindings, &mut [], lifetime)?;
+        scope.bindings.finish_ports();
+        scope.execute_bound_region(inputs, submission)
     }
 
     pub(super) fn run_scoped_bound_outputs(
         &mut self,
-        inputs: &[(&str, crate::HostTensorRef<'_>)],
+        host: Option<&[(&str, crate::HostTensorRef<'_>)]>,
         feeds: &[(&str, RegionFeed<'_>)],
         bindings: &mut [DeviceIoBinding],
-        compact_tail_full_shapes: HashMap<ValueId, [usize; 4]>,
+        regional: &mut [RegionBinding<'_>],
+        compact_tail_full_shapes: HashMap<ValueId, KvTail>,
+        buffers: &mut [RegionBuffer<'_>],
     ) -> Result<crate::DeviceBindingOutputs> {
-        if !self.ep.device_id().is_host_accessible() {
+        // A Host invocation still requires Host access with zero supplied
+        // inputs. A private executor can receive resident buffers alone.
+        if host.is_some() && !self.ep.device_id().is_host_accessible() {
             return Err(scoped_device_binding_error());
         }
-        let submission = self.begin_device_validation_submission_for_bindings(bindings)?;
-        let external = self.prepare_external_bindings(bindings)?;
-        let external = ExternalBindings {
-            compact_tail_full_shapes,
-            ..external
-        };
-        let preserved = external.inputs.keys().copied().collect();
-        let mut scope = ScopedBindings::with_external(self, external, inputs);
-        let copied = scope.bind_host_inputs(inputs, preserved)?;
+        let inputs = host.unwrap_or_default();
+        let (mut scope, submission) =
+            BindingScope::eager(self, bindings, regional, RunBindingLifetime::Scoped)?;
+        scope.bindings.compact_tail_full_shapes = compact_tail_full_shapes;
+        scope
+            .executor
+            .bind_region_buffers(&mut scope.bindings, buffers)?;
+        let copied = scope.bind_host_inputs(inputs)?;
+        if copied.is_empty() {
+            return scope.execute_bound_region(feeds, submission);
+        }
         if feeds.is_empty() {
-            return scope
-                .executor
-                .execute_bound_region(&copied, &scope.bindings, submission);
+            return scope.execute_bound_region(&copied, submission);
         }
         // An earlier region can also supply managed strings. Keep those
         // as tensors and stage only the Host views that could not be lent.
@@ -581,9 +771,7 @@ impl Executor {
                 .iter()
                 .map(|(name, view)| (*name, RegionFeed::Host(view))),
         );
-        scope
-            .executor
-            .execute_bound_region(&staged, &scope.bindings, submission)
+        scope.execute_bound_region(&staged, submission)
     }
 
     pub(super) fn run_with_capture_scope(
@@ -594,7 +782,7 @@ impl Executor {
         if captures.source.lifetime != RunBindingLifetime::Scoped {
             return self.run_scoped(inputs, captures.owned, &ExternalBindings::default());
         }
-        let mut scope = ScopedBindings::new(self, (inputs, captures));
+        let mut scope = BindingScope::new(self, (inputs, captures));
         scope.bindings.parent_sources = Some(captures.source);
         let mut bound: SmallVec<[ValueId; 16]> = SmallVec::new();
         let mut copied: SmallVec<[(&str, &Tensor); 8]> = SmallVec::new();

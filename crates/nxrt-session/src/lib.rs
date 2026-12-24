@@ -36,7 +36,7 @@ pub use error::SessionError;
 pub use executor::{
     ActivationMemoryPlanStats, CacheStats, CaptureDecline, CaptureDeclineReport, CapturePathKind,
     ControlFlowStats, DeviceAllocationCounts, DeviceGraphCaptureResult, ExecutionProviderDecline,
-    ExecutionProviderFallbackReport, HostArenaTicket, SeamReason,
+    ExecutionProviderFallbackReport, SeamReason,
 };
 pub use nxrt_cost_model::{
     DynamicShapeSupport, EpHardwareProfile, ExecutionPhase, MemoryTopology, PhaseKind,
@@ -85,6 +85,11 @@ mod load_limit_tests;
 pub use cpu_workers::CpuWorkerPlan;
 pub use external_tensor_binding::ExternalTensorBinding;
 pub use nxrt_executor::selected::RegionInputs;
+
+/// Authority for one bounded private replay on the issuing session.
+/// Only the session may open the underlying execution permit.
+#[must_use = "finish the temporary Host arena to restore the original session"]
+pub struct HostArenaTicket(executor::HostArenaTicket);
 pub use nxrt_executor::{
     NodeExecutionStateGraphStep, NodeExecutionStatePath, NodeStateVisitResult,
 };
@@ -1265,8 +1270,8 @@ impl SessionBuilder {
     /// Region work is priced only for `optimization=none`. With optional
     /// rewrites, the compiled work is unknown and placement keeps priority.
     /// `admit_resources` checks memory and residency for complete alternatives
-    /// before pricing. It must not compile, mutate providers, or reserve
-    /// resources for a trial cover.
+    /// before requesting missing lowered-work estimates or pricing. It must
+    /// not compile, mutate providers, or reserve resources for a trial cover.
     /// Inspect the result with `heterogeneous_plan` and `lowered_cover_cost`.
     pub fn compiled_host_placement(
         mut self,
@@ -1589,18 +1594,13 @@ impl SessionBuilder {
             }
         }
 
-        let prefer_compiled_host_root = level == OptimizationLevel::All
-            && opset_conversion == OpsetConversionPolicy::Auto
+        let prefer_compiled_host_root = opset_conversion == OpsetConversionPolicy::Auto
             && !ep_context_config.enable
             && !self.runtime_policy.require_cuda
             && !self.runtime_policy.log_growing_symbols
             && self.cpu_fallback_provider.is_none()
-            && self.execution_resources.is_none()
             && self.sibling_storage.is_none()
-            && self.dimension_overrides.is_empty()
-            && self.varying_boundary_extents.is_empty()
             && self.weight_sharing_group.is_none()
-            && self.placement_control.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
 
         let target_is_gpu = match &self.execution_policy {
@@ -1776,10 +1776,30 @@ impl SessionBuilder {
             }
             let candidates = placement_candidates(&providers);
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
-            if let Some(cost_model) = self.placement_cost_model.take() {
+            let cost_model = self.placement_cost_model.take();
+            let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
+            if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
-            Some(planner.plan(&graph, Some(weights.as_ref()), &self.load_limits)?)
+            let region_planning = (prefer_compiled_host_root
+                && self.execution_resources.is_none()
+                && self.varying_boundary_extents.is_empty()
+                && self.ep_context_cache_dir.is_none())
+            .then_some(placement::SessionRegionPlanning {
+                model_path: model_path.as_deref(),
+                weights: &weights,
+                compare_unpinned_covers,
+                preparation: PreparationOptions {
+                    level,
+                    conversion: opset_conversion,
+                },
+            });
+            Some(planner.plan_for_session(
+                &graph,
+                Some(weights.as_ref()),
+                &self.load_limits,
+                region_planning,
+            )?)
         } else {
             None
         };
@@ -2011,14 +2031,15 @@ impl SessionBuilder {
                 error => error,
             }
         };
-        let offers = hetero::HostRegionOffers::query_for_preparation(
-            &graph,
+        let offers = hetero::HostRegionOffers::query_for_providers(
+            std::sync::Arc::new(graph),
             weights,
             model_path,
             candidates,
             &self.load_limits,
             control.clone(),
             preparation,
+            |_, _| true,
         )
         .map_err(&with_resource_context)?;
         let allow_split = session_build::hetero_placement_env_enabled(true);
@@ -2354,6 +2375,20 @@ impl PreparationOptions {
         level: OptimizationLevel::None,
         conversion: OpsetConversionPolicy::None,
     };
+
+    fn normalize_validate_source(self, graph: &mut nxrt_ir::Graph, export: bool) -> Result<()> {
+        graph.normalize_domains();
+        if self.level == OptimizationLevel::All
+            && self.conversion == OpsetConversionPolicy::Auto
+            && !export
+        {
+            nxrt_loader::validate_native_source(graph)?;
+        } else {
+            nxrt_loader::validate_model_for_native_execution(graph)?;
+        }
+        Ok(())
+    }
+
     fn pass_context(
         self,
         weights: &std::sync::Arc<nxrt_loader::WeightStore>,
@@ -2757,17 +2792,8 @@ pub struct InferenceSession {
     /// shares `exec`'s `Arc<WeightStore>` and `Arc<dyn ExecutionProvider>`, so a
     /// decode step routed to it binds the identical persistent state buffers.
     decode_inline_exec: Option<sibling_storage::OwnedSibling>,
-    /// Verify-dedicated sibling executor for native MTP self-speculative decode
-    /// (built lazily by [`InferenceSession::enable_verify_sibling`]). Runs the
-    /// fixed M=k+1 verify forward with its OWN interior device-buffer arena so
-    /// the M=2 verify's JIT-sized interior scratch is never resized by the
-    /// interleaved M=1 base decode on `exec` (the shared-arena clobber that made
-    /// the verify capture decline). Shares `exec`'s `Arc<WeightStore>` and
-    /// `Arc<dyn ExecutionProvider>`, so a verify step routed here binds the
-    /// identical persistent external KV/recurrent-state buffers; it drives the
-    /// EP's [`DeviceGraphSlot::Verify`] slot, independent of `exec`'s `Primary`
-    /// M=1 decode graph. `None` (the default) for every non-MTP session, so an
-    /// ordinary session has no sibling heap backing or header grant.
+    /// Private verification context, allocated lazily. Direct captures
+    /// use the Verify slot. Routed recordings belong to execution lanes.
     verify_exec: Option<sibling_storage::OwnedSibling>,
     /// EPContext dump config parsed from the `ep.context_*` session options.
     /// Drives [`InferenceSession::export_ep_context`]; disabled by
@@ -2812,13 +2838,7 @@ impl InferenceSession {
                 reason: "initial node state requires explicit sibling provenance; implement a complete logical-node inventory before resetting this session".into(),
             });
         }
-        if self.exec.is_stateless_device_program() {
-            return Ok(());
-        }
-        let exec = self.exec.require_selected(|| SessionError::UnsupportedExecutionState {
-            reason: "initial heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
-        })?;
-        Ok(exec.visit_initial_node_execution_states(&mut visitor)?)
+        self.exec.visit_initial_node_execution_states(&mut visitor)
     }
     /// Borrow every semantic node-state codec under exclusive session access.
     /// The visitor admits and supplies its own payload/undo storage; this method
@@ -2836,13 +2856,7 @@ impl InferenceSession {
                 reason: "node execution-state access requires explicit sibling provenance; disable inline/verify executors or supply a complete shared logical-node inventory before capture or restore".into(),
             });
         }
-        if self.exec.is_stateless_device_program() {
-            return Ok(());
-        }
-        let exec = self.exec.require_selected_mut(|| SessionError::UnsupportedExecutionState {
-            reason: "heterogeneous state requires explicit provider-state transfer participants before capture or restore".into(),
-        })?;
-        Ok(exec.visit_node_execution_states(&mut visitor)?)
+        self.exec.visit_node_execution_states(&mut visitor)
     }
     /// Original canonical initializer owners, independent of optimized graph
     /// liveness. Sharing this store retains existing mapping grants and inline
@@ -3002,16 +3016,7 @@ impl InferenceSession {
         executor::prepare_execution(&mut graph)?;
         {
             let mut span = trace_span("session.normalize_validate", "session");
-            graph.normalize_domains();
-
-            if preparation.level == OptimizationLevel::All
-                && preparation.conversion == OpsetConversionPolicy::Auto
-                && !ep_context_config.enable
-            {
-                nxrt_loader::validate_native_source(&graph)?;
-            } else {
-                nxrt_loader::validate_model_for_native_execution(&graph)?;
-            }
+            preparation.normalize_validate_source(&mut graph, ep_context_config.enable)?;
             if let Some(span) = span.as_mut() {
                 span.set_args(
                     Args::new()
@@ -3127,9 +3132,10 @@ impl InferenceSession {
             .map(SharedWeightSessionGuard::group)
     }
 
-    /// Return the inspectable [`PlacementPlan`] from the legacy assignment
-    /// planner. Compiled Host placement uses [`Self::heterogeneous_plan`] and
-    /// [`Self::lowered_cover_cost`] instead.
+    /// Return the inspectable assignment and estimates from the placement
+    /// planner. For deferred Device admission, [`Self::heterogeneous_plan`]
+    /// describes the actual compiled cover. Explicit compiled Host placement
+    /// uses that view and [`Self::lowered_cover_cost`] instead.
     pub fn placement_plan(&self) -> Option<&PlacementPlan> {
         self.placement_plan.as_ref()
     }
@@ -3181,7 +3187,8 @@ impl InferenceSession {
     /// staging. Inputs also published as graph outputs retain the existing
     /// owned-staging fallback. Every loan ends on return, error or unwind;
     /// scoped addresses cannot enter capture/replay or pinned workspace lanes.
-    /// Requires synchronous Host access in every region and tensor graph outputs.
+    /// Requires tensor outputs and synchronous Host access wherever an input
+    /// is lent directly. Compiled Device regions upload into private storage.
     pub fn run_scoped_host_inputs(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
@@ -3195,42 +3202,32 @@ impl InferenceSession {
         &self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
     ) -> Result<()> {
-        let exec = self
-            .exec
-            .require_selected(|| executor::synchronous_host_arena_error().into())?;
-        Ok(exec.validate_temporary_host_arena_funding(funding)?)
+        self.exec.validate_temporary_host_arena(funding).map(drop)
     }
-    /// Prepare a bounded synchronous Host storage transaction. Unlike scoped
-    /// input loans, this preserves the original activation containers by move.
+    /// Prepare a bounded synchronous Host storage transaction. Preserve
+    /// every participating region's activation containers by move.
     /// Semantic KV/RNG state must be restored separately by its complete owner.
     pub fn begin_temporary_host_arena(
         &mut self,
         funding: &nxrt_ep_api::resources::ResourceFunding,
         maximum_runs: usize,
     ) -> Result<HostArenaTicket> {
-        let exec = self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?;
-        Ok(exec.begin_temporary_host_arena(funding, maximum_runs)?)
+        self.exec.begin_temporary_host_arena(funding, maximum_runs)
     }
     /// Retire transaction-issued backing and restore original live storage.
     /// Unborrowed idle blocks may be reissued and physically released. A failed
     /// provider cleanup permanently invalidates reuse and retains real ownership.
     pub fn finish_temporary_host_arena(&mut self, ticket: HostArenaTicket) -> Result<()> {
-        Ok(self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
-            .finish_temporary_host_arena(ticket)?)
+        self.exec.finish_temporary_host_arena(ticket)
     }
     pub fn run_in_temporary_host_arena(
         &mut self,
         ticket: &HostArenaTicket,
         inputs: &[(&str, HostTensorRef<'_>)],
     ) -> Result<Vec<Tensor>> {
-        Ok(self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
-            .run_in_temporary_host_arena(ticket, inputs)?)
+        ticket.0.execute(self.exec.instance_id(), || {
+            self.exec.run_scoped_host_inputs(inputs)
+        })
     }
     pub fn run_in_temporary_host_arena_with_device_bindings(
         &mut self,
@@ -3238,17 +3235,14 @@ impl InferenceSession {
         inputs: &[(&str, HostTensorRef<'_>)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<DeviceBindingOutputs> {
-        Ok(self
-            .exec
-            .require_selected_mut(|| executor::synchronous_host_arena_error().into())?
-            .run_in_temporary_host_arena_with_bindings(ticket, inputs, bindings)?)
+        ticket.0.execute(self.exec.instance_id(), || {
+            self.exec
+                .run_scoped_host_inputs_with_device_bindings(inputs, bindings)
+        })
     }
     /// Reject semantic writes while storage retirement is unresolved.
     pub fn ensure_original_host_arena(&self) -> Result<()> {
-        for exec in self.exec.native_regions() {
-            exec.ensure_original_host_arena()?;
-        }
-        Ok(())
+        self.exec.ensure_original_host_arena()
     }
 
     /// Attach the shared runtime trace context. When enabled, the executor opens
@@ -3327,6 +3321,10 @@ impl InferenceSession {
     /// Run with persistent device allocations supplying graph inputs and,
     /// optionally, aliasing graph outputs. Bound outputs are returned as `None`
     /// because their bytes remain resident in the caller-owned allocation.
+    /// On a routed plan, allocate each binding through this session. Inputs
+    /// must have a single consuming Host region and outputs must be terminal.
+    /// An alias in that region requires [Self::prepare_host_alias]. Each binding needs
+    /// its full static extent and stays borrowed until the region completes.
     pub fn run_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3339,7 +3337,8 @@ impl InferenceSession {
     /// caller-owned device I/O allocations (including in-place KV). Captures of
     /// loaned inputs share their borrow; misaligned/movable-output inputs use
     /// owned staging. Temporary addresses never enter graph capture signatures
-    /// or survive return/error/unwind. Requires one Host EP.
+    /// or survive return/error/unwind. Compiled Device readers use their
+    /// ordinary owned uploads. Bound ports still require a compatible writer.
     pub fn run_host_inputs_with_device_bindings(
         &mut self,
         inputs: &[(&str, HostTensorRef<'_>)],
@@ -3405,15 +3404,19 @@ impl InferenceSession {
     /// Reserve known metadata workspace bounds without launching kernels. Inspect
     /// Complete versus Deferred; unresolved demand is admitted at actual eager
     /// dispatch, and neither report grants capture readiness.
+    /// Both execution and preparation reject duplicate or conflicting input
+    /// owners. Direct preparation can use partial feeds for metadata bounds.
+    /// Routed plans validate the full source invocation. Serial regions on
+    /// the same synchronous provider share each lifetime peak. Independent
+    /// lanes contribute separate capacity. For Device scratch certification,
+    /// use [SessionExecutionLane::prepare_with_device_bindings].
     pub fn prepare_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
         bindings: &mut [DeviceIoBinding],
     ) -> Result<WorkspacePreparationReport> {
-        let exec = self
-            .exec
-            .require_persistent_mut("workspace preparation with persistent device bindings")?;
-        Ok(exec.prepare_with_device_bindings(inputs, bindings)?)
+        self.exec
+            .prepare_with_device_bindings(inputs, bindings, None)
     }
 
     pub fn prepare_mapped_growth(
@@ -3583,20 +3586,17 @@ impl InferenceSession {
             .unwrap_or(&[])
     }
 
-    /// Lazily build the verify-dedicated sibling executor for native MTP
-    /// self-speculative decode. Idempotent: a second call is a no-op. The
-    /// sibling is a structural clone of the main executor's graph with its own
-    /// interior device-buffer arena (so the fixed M=k+1 verify's interior scratch
-    /// is never resized by the interleaved M=1 decode on the main executor), and
-    /// it drives the [`DeviceGraphSlot::Verify`] slot. Also pins the sibling's
-    /// fixed-capacity KV sequence-axis symbols so its captured verify graph
-    /// admits the attention nodes, mirroring the main executor. The main/prefill
-    /// executor is left byte-identical.
+    /// Prepare private execution resources for speculative verification.
+    /// Direct executors use the Verify graph slot. Routed plans share the
+    /// selected region schedule and stateless Device calls. They rebuild
+    /// Native regions with the original providers and require an empty
+    /// implicit state inventory. Use distinct input and output bindings
+    /// for updates, since in-place approvals belong to the original writer.
+    /// Repeated calls reuse the same prepared context.
     pub fn enable_verify_sibling(&mut self) -> Result<bool> {
-        let selected = self.exec.require_persistent("verify sibling")?;
         if self.verify_exec.is_none() {
             let mut sibling = session_build::build_verify_sibling(
-                selected,
+                &mut self.exec,
                 self.runtime_policy,
                 self.sibling_storage.as_ref(),
             )?;
@@ -3611,11 +3611,9 @@ impl InferenceSession {
         self.verify_exec.is_some()
     }
 
-    /// Run one fixed M=k+1 verify forward through the verify-dedicated sibling
-    /// executor (eager), binding the identical persistent external device buffers
-    /// `bindings` supplies (KV cache, recurrent/conv state) while the sibling's
-    /// interior scratch stays private. Errors if
-    /// [`Self::enable_verify_sibling`] has not built a sibling.
+    /// Execute one verify step with the sibling's private workspace.
+    /// Requires [Self::enable_verify_sibling]. Routed plans validate each
+    /// binding against the corresponding writer in this context.
     pub fn run_verify_sibling_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3629,12 +3627,10 @@ impl InferenceSession {
         exec.run_with_device_bindings(inputs, bindings)
     }
 
-    /// Capture-record one fixed M=k+1 verify forward of the verify-dedicated
-    /// sibling into its `Verify`-slot device graph. Mirrors
-    /// [`Self::try_capture_with_device_bindings`] but drives the sibling executor,
-    /// whose interior arena is private so the captured graph's baked interior
-    /// pointers are not resized by the interleaved M=1 decode. Errors if
-    /// [`Self::enable_verify_sibling`] has not built a sibling.
+    /// Try to record one verification step after [Self::enable_verify_sibling].
+    /// Routed plans return [DeviceGraphCaptureResult::NotCapturable] before
+    /// executing the step. Use [Self::execution_lanes_with_verify] to retain
+    /// eligible region recordings across interleaved runs.
     pub fn try_capture_verify_sibling_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3683,7 +3679,8 @@ impl InferenceSession {
             .unwrap_or(0)
     }
 
-    /// Allocate a persistent buffer on this session's execution device.
+    /// Allocate through the region that consumes this input. See
+    /// [Self::run_with_device_bindings] for restrictions on routed plans.
     pub fn allocate_device_binding(
         &self,
         input_name: impl Into<String>,
@@ -3692,12 +3689,18 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent device-binding allocation")?;
+        let input_name = input_name.into();
+        let output_name = output_name.map(Into::into);
+        let exec = self.exec.binding_executor(
+            Some(input_name.as_str()),
+            output_name.as_deref(),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_binding(
-            input_name.into(),
-            output_name.map(Into::into),
+            input_name,
+            output_name,
             dtype,
             physical_shape,
             logical_shape,
@@ -3715,12 +3718,18 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("fixed-stride persistent device-binding allocation")?;
+        let input_name = input_name.into();
+        let output_name = output_name.into();
+        let exec = self.exec.binding_executor(
+            (!input_name.is_empty()).then_some(input_name.as_str()),
+            Some(output_name.as_str()),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_binding_fixed_strides(
-            input_name.into(),
-            output_name.into(),
+            input_name,
+            output_name,
             dtype,
             physical_shape,
             logical_shape,
@@ -3745,12 +3754,18 @@ impl InferenceSession {
         allocation_bytes: usize,
         committed_ranges: Vec<std::ops::Range<usize>>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent committed device-binding allocation")?;
+        let input_name = input_name.into();
+        let output_name = output_name.map(Into::into);
+        let exec = self.exec.binding_executor(
+            Some(input_name.as_str()),
+            output_name.as_deref(),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_binding_committed(
-            input_name.into(),
-            output_name.map(Into::into),
+            input_name,
+            output_name,
             dtype,
             physical_shape,
             logical_shape,
@@ -3783,9 +3798,13 @@ impl InferenceSession {
         &self,
         spec: crate::tensor::ExternalMemorySpec,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent external-memory device binding")?;
+        let exec = self.exec.binding_executor(
+            spec.bind_input.then_some(spec.input_name.as_str()),
+            spec.output_name.as_deref(),
+            spec.dtype,
+            &spec.physical_shape,
+            &spec.logical_shape,
+        )?;
         // SAFETY: delegated to this function's contract.
         unsafe { Ok(exec.device_binding_from_external_memory(spec)?) }
     }
@@ -3799,11 +3818,16 @@ impl InferenceSession {
         physical_shape: Vec<usize>,
         logical_shape: Vec<usize>,
     ) -> Result<DeviceIoBinding> {
-        let exec = self
-            .exec
-            .require_persistent("persistent output device-binding allocation")?;
+        let output_name = output_name.into();
+        let exec = self.exec.binding_executor(
+            None,
+            Some(output_name.as_str()),
+            dtype,
+            &physical_shape,
+            &logical_shape,
+        )?;
         Ok(exec.allocate_device_output_binding(
-            output_name.into(),
+            output_name,
             dtype,
             physical_shape,
             logical_shape,
@@ -3812,8 +3836,10 @@ impl InferenceSession {
 
     /// Execute once while recording the kernel launches into a device graph.
     ///
-    /// `NotCapturable` means the mandatory all-kernel audit rejected the run
-    /// before stream capture began, so callers may safely retry eagerly.
+    /// `NotCapturable` declines this step before execution, so callers may retry
+    /// eagerly with the same inputs and bindings. Routed plans decline here
+    /// because their Device recordings belong to [Self::execution_lane].
+    /// Errors, including unresolved prior submissions, grant no retry.
     pub fn try_capture_with_device_bindings(
         &mut self,
         inputs: &[(&str, &Tensor)],
@@ -3832,7 +3858,8 @@ impl InferenceSession {
     }
 
     /// Invalidate the installed device graph before reset, rewind, shape change,
-    /// or binding destruction.
+    /// or binding destruction. Routed plans check outstanding completion
+    /// and return `false` because no session-owned graph was installed.
     pub fn reset_device_graph(&mut self) -> Result<bool> {
         self.exec.reset_device_graph()
     }
@@ -4068,9 +4095,13 @@ impl InferenceSession {
     /// cache, so this repopulates it for the plan; `shapes` are validated to
     /// name real inputs. Mixed Host plans also prepare eligible private
     /// boundaries for reuse within the session's admitted Host budget.
+    /// Boundaries with identical geometry and provider pairs can share one
+    /// allocation after the earlier value's last synchronous reader.
+    /// A routed verification context gets its own backing, including when
+    /// verification is enabled after this call.
     pub fn warmup(&mut self, shapes: &[WarmupShape]) -> Result<()> {
         validate_warmup_shapes(&self.inputs, shapes)?;
-        self.exec.warmup()
+        self.exec.warmup(self.verify_exec.as_deref_mut())
     }
 
     /// The EPContext dump configuration parsed from the `ep.context_*` session

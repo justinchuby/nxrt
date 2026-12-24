@@ -324,12 +324,7 @@ fn cache_dependencies_shrink_when_a_contributing_fact_is_removed() {
 
 /// A minimal serving workflow with one state group, parameterized so each test
 /// can vary exactly one fact.
-fn serving_workflow(
-    aliasing: &str,
-    capabilities: &str,
-    effects: &str,
-    speculative: &str,
-) -> String {
+fn serving_workflow(aliasing: &str, recovery: &str, effects: &str, speculative: &str) -> String {
     format!(
         r#"
 schema_version: v1
@@ -383,15 +378,16 @@ pipeline:
       state_service:
         groups:
           decoder_cache:
-            kind: full_attention
-            sequence_axis: 2
-            layout: bnsh
-            aliasing: {aliasing}
             reuse: {{ prefix_reusable: true, evictable_prefix: true }}
-            capabilities: {capabilities}
-            ports:
-              verifier:
-                cache: {{ input: past_key_values, output: present_key_values }}
+            recovery: {recovery}
+            binding:
+              kind: full_attention
+              sequence_axis: 2
+              layout: bnsh
+              aliasing: {aliasing}
+              ports:
+                verifier:
+                  cache: {{ input: past_key_values, output: present_key_values }}
     steps:
       - kind: invoke
         component: proposer
@@ -402,7 +398,7 @@ pipeline:
     )
 }
 
-const SOUND_CAPABILITIES: &str = "{ rollback_positions: 8, snapshot: true, fork: true }";
+const RECOVERY: &str = "{branch_access: allowed}";
 
 const REWINDABLE_GRAMMAR: &str = r#"    effects:
       grammar:
@@ -437,7 +433,7 @@ fn speculative_rollback_reads_speculation_safety_not_the_retry_class() {
     // The rollback check must read speculation_safety, never the retry class.
     let workflow = serving_workflow(
         "permitted",
-        SOUND_CAPABILITIES,
+        RECOVERY,
         r#"        effects: [grammar]"#,
         &speculative_block(4),
     );
@@ -468,25 +464,95 @@ fn speculative_rollback_reads_speculation_safety_not_the_retry_class() {
 }
 
 #[test]
-fn speculative_rollback_bounds_must_cover_the_maximum_proposal_width() {
-    let too_narrow = serving_workflow(
+fn tensor_abi_and_management_are_distinct_closed_contracts() {
+    let yaml = serving_workflow("permitted", RECOVERY, "", "");
+    let mut document = serde_json::to_value(parse(&yaml)).unwrap();
+    let group = &mut document["pipeline"]["workflow"]["serving"]["state_service"]["groups"]["decoder_cache"];
+    assert!(group.get("layout").is_none());
+    assert_eq!(group["binding"]["layout"], "bnsh");
+    assert_eq!(group["binding"]["aliasing"], "permitted");
+    assert!(group["binding"].get("recovery").is_none());
+    let mut misplaced = group.clone();
+    misplaced["binding"]["recovery"] = group["recovery"].clone();
+    assert!(
+        serde_json::from_value::<nxrt_metadata::TensorStateGroup>(misplaced)
+            .unwrap_err()
+            .to_string()
+            .contains("recovery")
+    );
+    // Reject a mixed old/new declaration as well as a purely flat group.
+    for path in ["workflow", "additional_workflows.alt"] {
+        for mixed in [true, false] {
+            let mut entry = group.clone();
+            let binding = entry["binding"].take();
+            entry["layout"] = binding["layout"].clone();
+            if mixed {
+                entry["binding"] = binding;
+            } else {
+                entry.as_object_mut().unwrap().remove("binding");
+            }
+            let mut doc = serde_json::json!({"pipeline":{}});
+            let mut workflow = &mut doc["pipeline"];
+            for key in path.split('.') {
+                workflow = &mut workflow[key];
+            }
+            workflow["serving"]["state_service"]["groups"]["bank"] = entry;
+            for err in [
+                nxrt_metadata::parse_metadata_json(&doc).unwrap_err(),
+                parse_metadata(&serde_yaml::to_string(&doc).unwrap(), Some("yaml")).unwrap_err(),
+            ] {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(path)
+                        && msg.contains("bank.layout")
+                        && msg.contains("binding.layout")
+                        && msg.contains("Rebuild"),
+                    "{msg}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn retired_group_promises_are_rejected_in_every_workflow() {
+    for path in ["workflow", "additional_workflows.alternate"] {
+        let mut document = serde_json::json!({"schema_version":"v1", "pipeline":{}});
+        let mut workflow = &mut document["pipeline"];
+        for key in path.split('.') {
+            workflow = &mut workflow[key];
+        }
+        workflow["serving"]["state_service"]["groups"]["bank"]["capabilities"] =
+            serde_json::json!({"rollback_positions": 8, "snapshot": true, "fork": true});
+        for err in [
+            nxrt_metadata::parse_metadata_json(&document).unwrap_err(),
+            nxrt_metadata::parse_metadata(&serde_yaml::to_string(&document).unwrap(), Some("yaml"))
+                .unwrap_err(),
+        ] {
+            let diagnostic = err.to_string();
+            assert!(
+                diagnostic.contains(path)
+                    && diagnostic.contains("bank.capabilities")
+                    && diagnostic.contains("Rebuild"),
+                "{diagnostic}"
+            );
+        }
+    }
+}
+
+#[test]
+fn speculative_recovery_uses_live_support_and_checks_external_effect_bounds() {
+    let workflow = serving_workflow(
         "permitted",
-        "{ rollback_positions: 2, snapshot: true, fork: true }",
+        "{branch_access: denied}",
         r#"        effects: [grammar]"#,
         &speculative_block(4),
     )
     .replace("    components:", REWINDABLE_GRAMMAR);
-    let reported = errors(&too_narrow);
-    assert!(
-        reported
-            .iter()
-            .any(|error| error.contains("rolls back 2 positions")),
-        "{reported:?}"
-    );
-
+    validate_metadata(&parse(&workflow)).expect("no static store promise is required");
     let effect_too_narrow = serving_workflow(
         "permitted",
-        SOUND_CAPABILITIES,
+        RECOVERY,
         r#"        effects: [grammar]"#,
         &speculative_block(4),
     )
@@ -509,7 +575,7 @@ fn speculative_rollback_bounds_must_cover_the_maximum_proposal_width() {
 fn chained_proposer_requires_typed_ports_and_rollbackable_recurrence() {
     let metadata = serving_workflow(
         "permitted",
-        SOUND_CAPABILITIES,
+        RECOVERY,
         "",
         r#"
 speculative:
@@ -551,10 +617,10 @@ speculative:
     // The proposer's recurrence advances `cache`, so the decoder_cache group
     // must expose a read_write proposer alias for it: the verifier alias alone
     // does not carry the proposer's loop, and a chained recurrence must resolve
-    // through serving.state_service.groups.*.ports.proposer.
+    // through serving.state_service.groups.*.binding.ports.proposer.
     .replace(
-        "              verifier:\n                cache: { input: past_key_values, output: present_key_values }",
-        "              verifier:\n                cache: { input: past_key_values, output: present_key_values }\n              proposer:\n                cache: { input: past_state, output: next_state }",
+        "                verifier:\n                  cache: { input: past_key_values, output: present_key_values }",
+        "                verifier:\n                  cache: { input: past_key_values, output: present_key_values }\n                proposer:\n                  cache: { input: past_state, output: next_state }",
     );
     validate_metadata(&parse(&metadata)).expect("typed chained proposer must validate");
 
@@ -583,7 +649,7 @@ fn past_present_alias_legality_survives_the_removal_of_storage_policy() {
     // graph tolerates a past/present alias — is a real graph ABI fact and must
     // still be expressible in all three states.
     for aliasing in ["permitted", "required", "forbidden"] {
-        let document = serving_workflow(aliasing, SOUND_CAPABILITIES, "", "");
+        let document = serving_workflow(aliasing, RECOVERY, "", "");
         let metadata = parse(&document);
         validate_metadata(&metadata).expect("aliasing legality is a declarable fact");
         let group = &metadata
@@ -597,15 +663,15 @@ fn past_present_alias_legality_survives_the_removal_of_storage_policy() {
             .state_service
             .groups["decoder_cache"];
         assert_eq!(
-            serde_yaml::to_value(group.aliasing).expect("aliasing serializes"),
+            serde_yaml::to_value(group.binding.aliasing).expect("aliasing serializes"),
             serde_yaml::Value::String(aliasing.into())
         );
     }
 
     // The default is the safe one: a package that says nothing must not be read
     // as permitting an alias.
-    let defaulted = serving_workflow("forbidden", SOUND_CAPABILITIES, "", "")
-        .replace("            aliasing: forbidden\n", "");
+    let defaulted = serving_workflow("forbidden", RECOVERY, "", "")
+        .replace("              aliasing: forbidden\n", "");
     let metadata = parse(&defaulted);
     assert_eq!(
         metadata
@@ -618,6 +684,7 @@ fn past_present_alias_legality_survives_the_removal_of_storage_policy() {
             .expect("serving")
             .state_service
             .groups["decoder_cache"]
+            .binding
             .aliasing,
         nxrt_metadata::StateAliasing::Forbidden
     );
@@ -634,9 +701,9 @@ fn runtime_owned_storage_policy_cannot_reenter_the_document() {
         "            paging: paged\n",
         "            allocation: runtime\n",
     ] {
-        let document = serving_workflow("permitted", SOUND_CAPABILITIES, "", "").replace(
-            "            layout: bnsh\n",
-            &format!("            layout: bnsh\n{retired}"),
+        let document = serving_workflow("permitted", RECOVERY, "", "").replace(
+            "            binding:\n",
+            &format!("{retired}            binding:\n"),
         );
         assert!(
             serde_yaml::from_str::<InferenceMetadata>(&document).is_err(),
@@ -650,7 +717,7 @@ fn graph_visible_state_representation_is_separate_from_runtime_storage() {
     // What the graph sees is metadata: the port dtype the state cell declares,
     // the sequence axis, and the layout. How the runtime stores or quantizes
     // the same cache in its own memory is not.
-    let metadata = parse(&serving_workflow("permitted", SOUND_CAPABILITIES, "", ""));
+    let metadata = parse(&serving_workflow("permitted", RECOVERY, "", ""));
     let workflow = &metadata.pipeline.as_ref().expect("pipeline").workflow;
     assert_eq!(workflow.state["cache"].contract.dtype, "float16");
     let group = &workflow
@@ -659,8 +726,8 @@ fn graph_visible_state_representation_is_separate_from_runtime_storage() {
         .expect("serving")
         .state_service
         .groups["decoder_cache"];
-    assert_eq!(group.sequence_axis, Some(2));
-    assert_eq!(group.layout, "bnsh");
+    assert_eq!(group.binding.sequence_axis, Some(2));
+    assert_eq!(group.binding.layout, "bnsh");
 
     // Runtime-private cache representation cannot be declared anywhere. The
     // `model.io` spellings are absent from this list because the whole block is
@@ -1078,14 +1145,15 @@ pipeline:
       state_service:
         groups:
           conversation_state:
-            kind: recurrent
-            layout: batch_hidden
-            ports:
-              decoder:
-                conversation:
-                  input: past_state
-                  output: next_state
-                  access: read_write
+            binding:
+              kind: recurrent
+              layout: batch_hidden
+              ports:
+                decoder:
+                  conversation:
+                    input: past_state
+                    output: next_state
+                    access: read_write
     steps:
       - kind: invoke
         component: decoder
@@ -1292,7 +1360,7 @@ fn every_row_scoped_carrier_survives_batch_compaction() {
 fn portable_checkpoints_are_distinct_from_private_state_transfer() {
     // A group with no checkpoint adapter is private: its state may still move
     // between processes over a private protocol, but it is not a package output.
-    let private = serving_workflow("permitted", SOUND_CAPABILITIES, "", "");
+    let private = serving_workflow("permitted", RECOVERY, "", "");
     validate_metadata(&parse(&private)).expect("private state needs no checkpoint adapter");
 
     let group = |document: &str| {
@@ -1337,9 +1405,9 @@ fn portable_checkpoints_are_distinct_from_private_state_transfer() {
     // pair remains typed, but this build refuses it until the portable adapter
     // named by the registry exists.
     let portable = exported.replace(
-        "            capabilities:",
+        "            recovery:",
         "            checkpoint: { adapter: onnx-genai.kv-checkpoint, version: \"1\" }\n            \
-         capabilities:",
+         recovery:",
     );
     let failures = errors(&portable);
     assert!(
@@ -1359,7 +1427,7 @@ fn the_speculative_region_covers_every_component_in_the_loop_body() {
     // invoked between the proposer and the target runs on every speculated
     // position too, so an unrewindable effect there is just as fatal — and
     // naming only the proposer and target would miss it entirely.
-    let workflow = serving_workflow("permitted", SOUND_CAPABILITIES, "", &speculative_block(4));
+    let workflow = serving_workflow("permitted", RECOVERY, "", &speculative_block(4));
     let with_sidecar = workflow
         .replace(
             "capabilities: [workflow_ssa, serving_service_contract, canonical_speculation]",
@@ -1435,7 +1503,7 @@ fn runtime_owned_state_cannot_be_exported_under_an_alias() {
     // the checkpoint rule off the output name would let a producer publish
     // runtime-owned state as `cache_dump` and never trip the gate, so the rule
     // has to read the emitted value.
-    let aliased = serving_workflow("permitted", SOUND_CAPABILITIES, "", "")
+    let aliased = serving_workflow("permitted", RECOVERY, "", "")
         .replace(
             "capabilities: [workflow_ssa, serving_service_contract, canonical_speculation]",
             "capabilities: [workflow_ssa, serving_service_contract, canonical_speculation, \
@@ -1510,9 +1578,9 @@ fn runtime_owned_state_cannot_be_exported_under_an_alias() {
 
     // Declaring a known pair cannot bypass its unavailable registry status.
     let portable = aliased.replace(
-        "            capabilities:",
+        "            recovery:",
         "            checkpoint: { adapter: onnx-genai.kv-checkpoint, version: \"1\" }\n            \
-         capabilities:",
+         recovery:",
     );
     let failures = errors(&portable);
     assert!(
@@ -1528,7 +1596,7 @@ fn semantic_identity_ignores_how_a_number_was_spelled() {
     // A float field accepts `1` and `1.0` for the same value, and serde_json
     // remembers which one it parsed. If the identity remembered too, a cosmetic
     // rewrite would invalidate every compiled plan and checkpoint keyed off it.
-    let base = serving_workflow("permitted", SOUND_CAPABILITIES, "", "");
+    let base = serving_workflow("permitted", RECOVERY, "", "");
     let integral = format!("{base}generation:\n  defaults:\n    temperature: 1\n");
     let decimal = format!("{base}generation:\n  defaults:\n    temperature: 1.0\n");
     assert_ne!(integral, decimal, "the two spellings must differ as text");

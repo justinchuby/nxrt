@@ -14,7 +14,7 @@ fn misaligned_checkpoints_restore_32_and_replay_only_the_verified_suffix() -> an
     assert_eq!(plan.replay(), 32..48);
 
     let pool = store(34, 2)?;
-    let stack = stack_with_capacity(&pool, StateEncoding::Portable, 66)?;
+    let stack = stack_with_capacity(&pool, 66)?;
     let group = SharedWeightGroup::new("sparse-hybrid");
     let spec = TensorStateSpec::new(
         &group,
@@ -74,7 +74,7 @@ fn misaligned_checkpoints_restore_32_and_replay_only_the_verified_suffix() -> an
 #[test]
 fn every_sparse_cut_matches_dense_including_a_partial_base_page() -> anyhow::Result<()> {
     let pool = store(12, 2)?;
-    let layers = stack(&pool, StateEncoding::ExperimentalV1)?;
+    let layers = stack(&pool)?;
     let head = layers.start(0u32)?;
     let run = |step: &mut PagedLayerStep<'_>, carry: &u32, &x: &u32| {
         let next = carry * 2 + x;
@@ -112,7 +112,7 @@ fn every_sparse_cut_matches_dense_including_a_partial_base_page() -> anyhow::Res
 #[test]
 fn failed_replay_keeps_the_base_and_releases_its_lease_for_retry() -> anyhow::Result<()> {
     let pool = store(3, 0)?;
-    let layers = stack(&pool, StateEncoding::Portable)?;
+    let layers = stack(&pool)?;
     let head = layers.start(0u32)?;
     let base = head.version()?;
     let xs = [(); 6];
@@ -235,7 +235,7 @@ fn compact_attention_coverage_matches_individual_page_checks() -> anyhow::Result
 fn sparse_carries_release_skipped_steps_before_the_acceptance_decision() -> anyhow::Result<()> {
     use std::rc::Rc;
     let pool = store(8, 0)?;
-    let layers = stack(&pool, StateEncoding::Portable)?;
+    let layers = stack(&pool)?;
     let live = Rc::new(());
     let head = layers.start(live.clone())?;
     let cuts = RecoveryCuts::new([4..=4, 8..=8])?;

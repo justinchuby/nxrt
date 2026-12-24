@@ -3,6 +3,13 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Resolve versioned chat profile declarations and explicit streaming support against workflow contracts. Tokenization, rendering and generation stay above metadata.
+- Define one portable relative artifact path vocabulary for graph, tokenizer and weight declarations.
+- Derive session carriers from the compiled workflow’s resolved state plan once. Keep live values and publication outside metadata.
+- Resolve recovery dependencies across typed group interfaces. Keep the component index in the compiled state plan.
+- Validate unique opaque slot membership and graph bindings, and order implicit accesses alongside tensor carries. Leave graph proof to the session.
+- Keep state group management independent of graph bindings. Tensor axes, port templates and observable alias constraints belong to the tensor binding.
+- Declare branch authorization and directed recovery dependencies. Validate their closure and external effects. Live stores determine recoverable positions.
 - Keep the compiled workflow and its state plan consistent. Execution provider grouping and capture handles stay out of the metadata IR.
 - Model-independent proposal state, recurrence, port and rollback contracts. Model-specific graph recognition and metadata generation belong to Mobius. Never introduce an architecture-specific cache policy here.
 - Use structural names for proposal kinds and extension IDs. Update producers, fixtures and the schema together. Do not add legacy package aliases.

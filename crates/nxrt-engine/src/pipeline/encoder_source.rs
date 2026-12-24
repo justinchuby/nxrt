@@ -32,20 +32,24 @@ impl WorkflowRuntime {
         let workflow = &self.plan.workflow;
         let plan = self.resolved_state_plan();
         let mut internal = Vec::new();
-        for (_, group) in plan.groups().filter(|(_, group)| {
-            group.members.keys().any(|name| {
+        for (_, group) in plan.tensor_groups().filter(|(_, group)| {
+            group.binding.members.keys().any(|name| {
                 plan.cell(name).is_some_and(|cell| {
                     is_encoder_cell(cell) && cell.lifecycle.scope == WorkflowStateScope::Session
                 })
             })
         }) {
-            let bindings = group.members.values().map(|member| &member.seed.binding);
+            let bindings = group
+                .binding
+                .members
+                .values()
+                .map(|member| &member.seed.binding);
             let missing: Vec<_> = bindings
                 .clone()
                 .filter(|binding| !workflow.inputs.contains_key(*binding))
                 .collect();
             anyhow::ensure!(
-                missing.is_empty() || missing.len() == group.members.len(),
+                missing.is_empty() || missing.len() == group.binding.members.len(),
                 "hosted encoder groups cannot mix external and internally produced source members"
             );
             internal.extend(missing);
@@ -112,16 +116,17 @@ impl WorkflowRuntime {
         let plan = self.resolved_state_plan();
         let table = self.worker.session_state.borrow();
         let mut sources = BTreeMap::new();
-        for (name, group) in plan.groups().filter(|(_, group)| {
+        for (name, group) in plan.tensor_groups().filter(|(_, group)| {
             matches!(
-                group.service.kind,
+                group.binding.kind,
                 StateKind::Encoder | StateKind::CrossAttention
-            ) && group.members.keys().any(|name| {
+            ) && group.binding.members.keys().any(|name| {
                 plan.cell(name)
                     .is_some_and(|cell| cell.lifecycle.scope == WorkflowStateScope::Session)
             })
         }) {
             if group
+                .binding
                 .members
                 .values()
                 .any(|member| !self.plan.workflow.inputs.contains_key(&member.seed.binding))
@@ -130,21 +135,21 @@ impl WorkflowRuntime {
                 continue;
             }
             anyhow::ensure!(
-                !remaps_rows && group.logical_lengths.is_none(),
+                !remaps_rows && group.binding.logical_lengths.is_none(),
                 "hosted encoder group '{name}' requires an unremapped, fully materialized source; use a session without row remapping or explicit valid-length padding"
             );
             anyhow::ensure!(
-                group.ports.values().flatten().all(|(_, binding)| {
+                group.binding.ports.values().flatten().all(|(_, binding)| {
                     binding.aliasing == nxrt_metadata::StateAliasing::Forbidden
                 }),
                 "hosted encoder group '{name}' requires non-aliasing source ports; use a frozen source or an explicit in-place participant"
             );
-            let axis = group.coordinate.with_context(|| format!(
+            let axis = group.binding.coordinate.with_context(|| format!(
                 "hosted encoder group '{name}' has no source frame coordinate; declare its sequence_axis"
             ))?.axis;
             let mut digest = Sha256::new();
             let mut frames = None;
-            for (cell_name, member) in &group.members {
+            for (cell_name, member) in &group.binding.members {
                 let binding = &member.seed.binding;
                 anyhow::ensure!(
                     self.plan
@@ -182,7 +187,7 @@ impl WorkflowRuntime {
                 digest: digest.finalize().into(),
                 frames: frames.context("encoder source group has no bound members")?,
             };
-            for cell in group.members.keys().filter(|cell| {
+            for cell in group.binding.members.keys().filter(|cell| {
                 plan.cell(cell)
                     .is_some_and(|cell| cell.lifecycle.scope == WorkflowStateScope::Session)
             }) {
@@ -215,9 +220,10 @@ impl WorkflowRuntime {
             .resolved_state_plan()
             .cell(cell)
             .and_then(|cell| cell.service.as_ref())
-            .and_then(|service| self.resolved_state_plan().group(&service.group))
+            .and_then(|service| self.resolved_state_plan().tensor_group(&service.group))
             .context("encoder state cell lost its resolved source group")?;
         let axis = group
+            .binding
             .coordinate
             .context("encoder state group lost its source frame coordinate")?
             .axis;
@@ -228,7 +234,7 @@ impl WorkflowRuntime {
             source.frames,
             frames
         );
-        let binding = &group.members[cell].seed.binding;
+        let binding = &group.binding.members[cell].seed.binding;
         let seed = if self.plan.workflow.inputs.contains_key(binding) {
             inputs.get(binding)
         } else {
