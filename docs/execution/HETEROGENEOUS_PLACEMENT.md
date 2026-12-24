@@ -204,9 +204,11 @@ Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.
 With `NXRT_HETERO=0`, an unpinned, unbudgeted compile-only Host cohort can
 still select a complete cover, but every selected region must use the same
-provider. If the bounded search hits its limit, an exact whole offer from a
-later provider can still win. The opt-out does not make individually offered
-pieces into a cross-provider cover.
+provider. Effective pins to a single compile-only Host provider likewise
+restrict the entire cover to that slot, even if the pins name only part of
+the graph. If the bounded search hits its limit, an exact whole offer can
+still win from a provider allowed by the ownership rules. The opt-out does
+not make individually offered pieces into a cross-provider cover.
 For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work
 from both the CPU Host compiler and a governed CUDA registration. For CPU
 and ROCm, comparable work includes dense FP32 `Abs` and `Sqrt`, plus dense, equal-shape

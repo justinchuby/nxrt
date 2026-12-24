@@ -3356,7 +3356,14 @@ fn compile_only_host_placement_preserves_covers_without_exclusive_offers() {
         );
         assert_eq!(compiled_add.load(Ordering::SeqCst), 1);
     } else {
-        assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+        let error = result
+            .err()
+            .expect("the pinned provider lacks a complete cover");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("no compatible closed Host offer") && placement_summary.contains("Relu")),
+            "{error}"
+        );
         assert_eq!(compiled_add.load(Ordering::SeqCst), 0);
     }
     assert_eq!(
@@ -8539,8 +8546,8 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
         return;
     }
 
-    struct IncompleteOffers;
-    impl nxrt_ep_api::GraphKernelCompiler for IncompleteOffers {
+    struct PrefixOffers(Option<nxrt_executor::NativeGraphCompiler>);
+    impl nxrt_ep_api::GraphKernelCompiler for PrefixOffers {
         fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
             Ok(Vec::new())
         }
@@ -8548,11 +8555,11 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
         fn claim_host_regions(
             &self,
             graph: &Graph,
-            _: &dyn ExecutionProvider,
-            _: &[&[NodeId]],
-            _: nxrt_ep_api::TensorBodyOutputStorage,
-            _: nxrt_ep_api::GraphKernelScope,
-            _: nxrt_ep_api::HostRegionSearch,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: nxrt_ep_api::TensorBodyOutputStorage,
+            scope: nxrt_ep_api::GraphKernelScope,
+            search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
             let prefix = graph
                 .nodes()
@@ -8565,7 +8572,29 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
                 output_values: prefix.output_values().collect(),
                 lowered_work: None,
             };
-            Ok(vec![offer; 80])
+            let mut offers = vec![offer; 80];
+            if let Some(native) = &self.0 {
+                offers.extend(
+                    native
+                        .claim_host_regions(graph, leaf, retained, storage, scope, search)?
+                        .into_iter()
+                        .filter(|claim| claim.node_ids.len() == graph.num_nodes()),
+                );
+            }
+            Ok(offers)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: nxrt_ep_api::TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            assert_eq!(request.nodes.len(), request.graph.num_nodes());
+            self.0
+                .as_ref()
+                .expect("an incomplete provider must not compile")
+                .compile_host_region(request, leaf, context)
         }
 
         fn compile(
@@ -8579,34 +8608,54 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
         }
     }
 
-    let (graph, _) = private_symbolic_host_graph_with_negation();
+    let (graph, [_, _, shape]) = private_symbolic_host_graph_with_negation();
     let weights = weights();
-    let first = Arc::new(
-        CpuExecutionProvider::initialized_with_resources(Default::default())
-            .unwrap()
-            .with_host_region_compiler(Arc::new(IncompleteOffers)),
-    );
-    let second = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
-    let mut session = crate::InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(crate::ExecutionProviderOrder::new(first).then(second))
-        .option("optimization", "none")
-        .placement_cost_model(PlacementCostModel::new())
-        .placement_control(PlacementControl::new())
-        .build()
-        .expect("an earlier slot exhausting local search must not hide a later whole offer");
-    let plan = session.heterogeneous_plan().unwrap();
-    let [region] = plan.partitions.as_slice() else {
-        panic!("the later provider offered a whole program");
+    let limits = OnnxLoadLimits::default();
+    let host = |native| {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(PrefixOffers(native))),
+        )
     };
-    assert_eq!(region.ep, EpId(1));
-    assert!(plan.is_compiled_host_cover());
-    assert!(plan.transfers.is_empty());
     let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
-    assert_eq!(
-        session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
-        [1, 1]
-    );
+    for pinned in [false, true] {
+        let first = host(None);
+        let (second, control) = if pinned {
+            (
+                host(Some(nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    limits,
+                ))),
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(1)),
+            )
+        } else {
+            (
+                linked_compile_only_cpu(&weights, limits),
+                PlacementControl::new(),
+            )
+        };
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(first).then(second))
+            .option("optimization", "none")
+            .placement_cost_model(PlacementCostModel::new())
+            .placement_control(control)
+            .build()
+            .expect("incomplete prefixes must not hide an exact whole offer");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [region] = plan.partitions.as_slice() else {
+            panic!("the later provider offered a whole program");
+        };
+        assert_eq!(region.ep, EpId(1));
+        assert!(plan.is_compiled_host_cover());
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+            [1, 1]
+        );
+    }
 }
 
 #[test]
@@ -8704,8 +8753,9 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             .placement_control(control)
             .build();
         let mixed = crate::session_build::hetero_placement_env_enabled(true);
-        if !mixed && !pin && !exposed && !related {
-            let session = result.expect("opting out of mixed placement still allows a whole cover");
+        if !mixed && !exposed && !related {
+            let mut session =
+                result.expect("opting out still permits a complete cover on the pinned Host");
             let plan = session.heterogeneous_plan().unwrap();
             assert!(plan.partitions.iter().all(|region| region.ep == EpId(1)));
             assert!(
@@ -8715,6 +8765,11 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             );
             assert!(plan.is_compiled_host_cover());
             assert!(plan.transfers.is_empty());
+            let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+                [1, 1]
+            );
             assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
             continue;
         }
@@ -8732,11 +8787,6 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
                     if placement_summary.contains(expected)),
                 "{error}"
             );
-            assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
-            continue;
-        }
-        if !mixed {
-            assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
             assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
             continue;
         }
@@ -17946,11 +17996,8 @@ fn partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover() {
                     .pin_region(crate::RegionSelector::Nodes([bridge].into()), host_ep),
             )
             .build();
-        if !crate::session_build::hetero_placement_env_enabled(true) {
-            assert!(result.is_err());
-            assert_eq!(stats()[3], before_compile);
-            continue;
-        }
+        let choose_device_regions =
+            device_first && crate::session_build::hetero_placement_env_enabled(true);
         let mut session = result.expect("Host pins preserve both valid closed placements");
         let plan = session.heterogeneous_plan().unwrap();
         assert_eq!(
@@ -17965,14 +18012,21 @@ fn partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover() {
         for node in [first, last] {
             assert_eq!(
                 plan.node_placement[&node],
-                if device_first { device_ep } else { host_ep }
+                if choose_device_regions {
+                    device_ep
+                } else {
+                    host_ep
+                }
             );
         }
-        assert_eq!(plan.transfers.len(), if device_first { 2 } else { 0 });
+        assert_eq!(
+            plan.transfers.len(),
+            if choose_device_regions { 2 } else { 0 }
+        );
         let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
         assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
         drop(session);
-        if !device_first {
+        if !choose_device_regions {
             assert_eq!(
                 capability_calls(),
                 before_caps,
@@ -17981,7 +18035,7 @@ fn partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover() {
         }
         assert_eq!(
             stats()[3] - before_compile,
-            if device_first { 2 } else { 0 }
+            if choose_device_regions { 2 } else { 0 }
         );
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
