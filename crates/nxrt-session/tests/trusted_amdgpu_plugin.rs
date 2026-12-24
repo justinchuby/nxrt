@@ -369,8 +369,13 @@ fn check_governed_rocm_mixed_cover(automatic: bool) -> Result<(), Box<dyn std::e
     assert!(info.total_bytes > 0);
     let error = library.probe_device_memory(u32::MAX).unwrap_err();
     assert!(error.to_string().contains("HIP ordinal range"), "{error}");
+    let discovery = if automatic {
+        mixed_device_cover::CoverDiscovery::Automatic
+    } else {
+        mixed_device_cover::CoverDiscovery::Selected
+    };
     // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
-    unsafe { mixed_device_cover::check(provider, ledger, automatic) }
+    unsafe { mixed_device_cover::check(provider, ledger, discovery) }
 }
 
 #[test]

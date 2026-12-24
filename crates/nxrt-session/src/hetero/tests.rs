@@ -16269,7 +16269,7 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let host = linked_compile_only_cpu(&weights, limits);
-    let build = |source: &Graph, host_offer, device_regions: &[&[NodeId]]| {
+    let build = |source: &Graph, host_offer, device_regions: Option<&[&[NodeId]]>| {
         // SAFETY: this fixture certifies independent ComputeInfos, and the
         // governed registration remains the same throughout compilation.
         unsafe {
@@ -16279,7 +16279,7 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
                 host.clone(),
                 vec![host_offer],
                 device.clone(),
-                Some(device_regions),
+                device_regions,
                 0,
                 &limits,
             )
@@ -16291,41 +16291,49 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
         output_values: vec![output],
         lowered_work: None,
     };
-    let mut session = build(&graph, host_offer.clone(), &[&[neg]])
-        .expect("the Host region owns its private symbolic coordinates");
-    let plan = session.heterogeneous_plan().unwrap();
-    let [device_region, host_region] = plan.partitions.as_slice() else {
-        panic!("keep the requested Device and Host regions");
-    };
-    assert!(device_region.is_compiled_device());
-    assert_eq!(device_region.nodes, [neg]);
-    assert_eq!(host_region.nodes, [nonzero, shape]);
-    assert_eq!(plan.transfers.len(), 1);
-    assert_eq!(plan.transfers[0].value, negated);
-    for (value, count) in [(0., 0), (3., 1)] {
-        let x = Tensor::from_f32(&[1], &[value]).unwrap();
-        let outputs = session.run(&[("x", &x)]).unwrap();
-        assert_eq!(outputs[0].to_vec_i64(), [1, count]);
+    let cuts: &[&[NodeId]] = &[&[neg]];
+    for requested in [Some(cuts), None] {
+        let before = stats();
+        let mut session = build(&graph, host_offer.clone(), requested)
+            .expect("the Host region owns its private symbolic coordinates");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [device_region, host_region] = plan.partitions.as_slice() else {
+            panic!("keep the selected Device and Host regions");
+        };
+        assert!(device_region.is_compiled_device());
+        assert_eq!(device_region.nodes, [neg]);
+        assert_eq!(host_region.nodes, [nonzero, shape]);
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(plan.transfers[0].value, negated);
+        for (value, count) in [(0., 0), (3., 1)] {
+            let x = Tensor::from_f32(&[1], &[value]).unwrap();
+            let outputs = session.run(&[("x", &x)]).unwrap();
+            assert_eq!(outputs[0].to_vec_i64(), [1, count]);
+        }
+        assert_eq!(stats()[2], before[2] + 1);
     }
 
     let before = stats();
-    let error = build(
-        &graph,
-        SourceRegionClaim {
-            node_ids: vec![shape],
-            input_values: vec![coords],
-            output_values: vec![output],
-            lowered_work: None,
-        },
-        &[&[neg, nonzero]],
-    )
-    .err()
-    .expect("the same coordinates cannot become a cross-provider port");
-    assert!(matches!(
-        &error,
-        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-            if placement_summary.contains("coords") && placement_summary.contains("symbolic shape")
-    ));
+    let cuts: &[&[NodeId]] = &[&[neg, nonzero]];
+    for requested in [Some(cuts), None] {
+        let error = build(
+            &graph,
+            SourceRegionClaim {
+                node_ids: vec![shape],
+                input_values: vec![coords],
+                output_values: vec![output],
+                lowered_work: None,
+            },
+            requested,
+        )
+        .err()
+        .expect("the same coordinates cannot become a cross-provider port");
+        assert!(matches!(
+            &error,
+            SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("coords") && placement_summary.contains("symbolic shape")
+        ));
+    }
     assert_eq!(stats(), before, "reject the cut before querying the Device");
 
     let mut shared_symbol = graph.clone();
@@ -16341,19 +16349,26 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
         vec![temporary],
     ));
     shared_symbol.replace_input(neg, 0, Some(temporary));
-    let error = build(&shared_symbol, host_offer.clone(), &[&[identity, neg]])
-        .err()
-        .expect("fixed ports do not make a shared shape symbol private");
-    assert!(matches!(
-        &error,
-        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-            if placement_summary.contains("spans selected regions")
-    ));
+    let cuts: &[&[NodeId]] = &[&[identity, neg]];
+    for requested in [Some(cuts), None] {
+        let error = build(&shared_symbol, host_offer.clone(), requested)
+            .err()
+            .expect("fixed ports do not make a shared shape symbol private");
+        assert!(matches!(
+            &error,
+            SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("spans selected regions")
+        ));
+    }
     assert_eq!(stats(), before);
 
-    let error = build(&shared_symbol, host_offer.clone(), &[&[identity], &[neg]])
-        .err()
-        .expect("a symbolic Device-to-Device port must also be rejected");
+    let error = build(
+        &shared_symbol,
+        host_offer.clone(),
+        Some(&[&[identity], &[neg]]),
+    )
+    .err()
+    .expect("a symbolic Device-to-Device port must also be rejected");
     assert!(matches!(
         &error,
         SessionError::HeterogeneousExecutionUnsupported { placement_summary }
@@ -16362,16 +16377,18 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
 
     let mut unknown_rank = graph.clone();
     unknown_rank.value_mut(coords).clear_shape();
-    let error = build(&unknown_rank, host_offer, &[&[neg]])
-        .err()
-        .expect("the exact cover still requires known-rank private tensors");
-    assert!(matches!(
-        &error,
-        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-            if placement_summary.contains("coords") && placement_summary.contains("must be a tensor with known rank")
-    ));
+    let cuts: &[&[NodeId]] = &[&[neg]];
+    for requested in [Some(cuts), None] {
+        let error = build(&unknown_rank, host_offer.clone(), requested)
+            .err()
+            .expect("the mixed cover still requires known-rank private tensors");
+        assert!(matches!(
+            &error,
+            SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("coords") && placement_summary.contains("must be a tensor with known rank")
+        ));
+    }
     assert_eq!(stats(), before);
-    drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
