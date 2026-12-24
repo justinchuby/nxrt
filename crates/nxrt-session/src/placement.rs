@@ -1472,13 +1472,14 @@ impl PlacementPlanner {
         };
         let mut requires_priced_cover =
             !region_only_comparison && (unpinned || excluded_exclusive) && fixed_owner.is_none();
-        // Exclusive providers cannot donate independent work. Compare their
-        // whole programs without dropping any eligible owner from the baseline.
-        if !whole_program_owners.is_empty()
-            && !offers.retain_exact_whole_offers(&whole_program_owners)?
-        {
-            tracing::trace!("keeping legacy placement for incomplete whole Host offers");
-            return Ok(None);
+        // A whole-only owner cannot donate partial work. If it has no exact
+        // offer, only a cohort with a standalone baseline needs another path.
+        if !whole_program_owners.is_empty() {
+            let all_whole_offered = offers.retain_exact_whole_offers(&whole_program_owners)?;
+            if !all_whole_offered && !region_only_comparison {
+                tracing::trace!("keeping legacy placement for incomplete whole Host offers");
+                return Ok(None);
+            }
         }
         if !region_only_comparison
             && !ownership_pinned
