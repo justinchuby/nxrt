@@ -4307,7 +4307,16 @@ fn reshape_validates_static_target_values_without_guessing_dynamic_targets() {
         vec![f32in(vec![c(2), c(3)]), tin(DataType::Int64, vec![c(2)])],
         13,
     );
-    assert!(dynamic[0].type_info.is_none());
+    let shape = out_shape(&dynamic);
+    assert_eq!(shape.len(), 2);
+    assert!(shape.iter().all(|d| d.as_const().is_none()));
+
+    let dynamic_rank = run(
+        &n,
+        vec![f32in(vec![c(2), c(3)]), tin(DataType::Int64, vec![sym(0)])],
+        13,
+    );
+    assert!(dynamic_rank[0].type_info.is_none());
 }
 
 #[test]

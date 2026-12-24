@@ -1,5 +1,6 @@
 //! Packed patch transformer with axial rotary embeddings and frame-local attention.
 pub mod downsample;
+pub mod hybrid;
 
 use super::{
     grid_rotary_positions::interpolate,
@@ -7,9 +8,9 @@ use super::{
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::{LinearWeights, TensorBinding},
-    nn::{Activation, LayerNorm, Linear, read_parameter, split_last},
+    nn::{Activation, LayerNorm, Linear, read_parameter, split_last, unit_rms_norm},
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use std::collections::BTreeMap;
@@ -184,6 +185,72 @@ fn round_source(op: &mut OpBuilder<'_>, x: Value, dtype: DataType) -> Result<Val
     }
     let rounded = op.cast(&x, dtype)?;
     op.cast(&rounded, F32)
+}
+
+fn linear_source(
+    op: &mut OpBuilder<'_>,
+    layer: &Linear,
+    x: Value,
+    dtype: DataType,
+) -> Result<Value> {
+    let x = layer.forward(op, x)?;
+    round_source(op, x, dtype)
+}
+
+/// RMS normalization that casts the normalized rows before applying the scale.
+pub struct AxialRmsNorm {
+    pub weight: Parameter,
+    pub epsilon: f32,
+}
+
+impl AxialRmsNorm {
+    fn forward_source(&self, op: &mut OpBuilder<'_>, x: Value, dtype: DataType) -> Result<Value> {
+        let x = unit_rms_norm(op, &x, self.epsilon)?;
+        let x = round_source(op, x, dtype)?;
+        let scale = read_parameter(op, &self.weight, F32)?;
+        let x = op.mul(&x, &scale)?;
+        round_source(op, x, dtype)
+    }
+}
+
+pub struct GatedVisionMlp {
+    pub gate: Linear,
+    pub up: Linear,
+    pub down: Linear,
+    pub activation: Activation,
+    pub clamp: Option<f32>,
+}
+
+impl GatedVisionMlp {
+    fn forward_source(&self, op: &mut OpBuilder<'_>, x: Value, dtype: DataType) -> Result<Value> {
+        let gate = linear_source(op, &self.gate, x.clone(), dtype)?;
+        let up = linear_source(op, &self.up, x, dtype)?;
+        let (gate, up) = if let Some(limit) = self.clamp {
+            if !limit.is_finite() || limit <= 0. {
+                return Err(invalid(format!(
+                    "gated vision clamp {limit} must be finite and positive"
+                )));
+            }
+            let gate = op.onnx(
+                "Clip",
+                &[(&gate).into(), Input::Missing, Input::F32(limit)],
+                &[],
+            )?;
+            let up = op.onnx(
+                "Clip",
+                &[(&up).into(), Input::F32(-limit), Input::F32(limit)],
+                &[],
+            )?;
+            (round_source(op, gate, dtype)?, round_source(op, up, dtype)?)
+        } else {
+            (gate, up)
+        };
+        let gate = self.activation.forward(op, gate)?;
+        let gate = round_source(op, gate, dtype)?;
+        let product = op.mul(&gate, &up)?;
+        let product = round_source(op, product, dtype)?;
+        linear_source(op, &self.down, product, dtype)
+    }
 }
 
 struct FrameGeometry {

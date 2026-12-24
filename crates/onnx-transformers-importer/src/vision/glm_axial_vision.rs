@@ -12,8 +12,8 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     builder::Parameter,
     models::grid_rotary_vision::{
-        GridRotaryLayout,
-        downsample::{AxialDownsampleTower, AxialRmsBlock, AxialRmsNorm, GatedVisionMlp},
+        AxialRmsNorm, GatedVisionMlp, GridRotaryLayout,
+        downsample::{AxialDownsampleTower, AxialRmsBlock},
     },
     nn::{Activation, LayerNorm, Linear},
 };
@@ -418,7 +418,7 @@ impl Config {
             up: affine(roles, &format!("{name}.up_proj"), inner, h, bias)?,
             down: affine(roles, &format!("{name}.down_proj"), h, inner, bias)?,
             activation: g.activation,
-            clamp: g.clamp,
+            clamp: Some(g.clamp),
         })
     }
 }
