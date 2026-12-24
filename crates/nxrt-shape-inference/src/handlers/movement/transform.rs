@@ -4,7 +4,7 @@ use crate::context::InferenceContext;
 use crate::dim_expr::DimExpr;
 use crate::error::ShapeInferError;
 use crate::handlers::checked_axis;
-use crate::shape_data::ShapeData;
+use crate::shape_data::{MAX_SHAPE_DATA_ELEMS, ShapeData};
 
 use super::concat_slice::vector_length;
 use super::{checked_extent, const_ints, validate_vector_input};
@@ -119,8 +119,14 @@ pub fn reshape(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
         != 0;
 
     let Some(target) = ctx.input_shape_data(1).map(ShapeData::as_shape) else {
-        // A runtime target has unknown values, so even a known target-vector
-        // length cannot establish the output dimensions.
+        // The vector length fixes the output rank even when none of its
+        // elements (and thus none of the extents) are known.
+        if ctx.input_dtype(1) == Some(DataType::Int64)
+            && let Some(rank) = vector_length(ctx, 1).filter(|&n| n <= MAX_SHAPE_DATA_ELEMS)
+        {
+            let shape = (0..rank).map(|_| ctx.fresh_dim()).collect();
+            ctx.set_output(0, dtype, shape);
+        }
         return Ok(());
     };
 
