@@ -990,12 +990,7 @@ fn ep_get_capability_inner(
         .collect();
 
     if exported.device_region_proposals_only
-        && let Err(reason) = append_legacy_device_proposals(
-            exported,
-            &view,
-            reader.constant_initializer_names(),
-            &mut claims,
-        )
+        && let Err(reason) = append_legacy_device_proposals(exported, &view, &reader, &mut claims)
     {
         return fail_status(&format!("GetCapability: Device source proposals: {reason}"));
     }
@@ -1236,7 +1231,7 @@ fn is_standard_bitshift(node: &nxrt_ir::Node) -> bool {
 fn append_legacy_device_proposals(
     exported: &ExportedEp,
     view: &nxrt_ir::GraphView<'_>,
-    initializer_names: &std::collections::HashSet<String>,
+    reader: &OutboundGraphReader,
     claims: &mut Vec<nxrt_ep_api::abi::SubgraphClaim>,
 ) -> Result<(), String> {
     let graph = view.graph();
@@ -1277,29 +1272,43 @@ fn append_legacy_device_proposals(
         .map(|index| {
             nxrt_ep_api::SourceRegionClaim::from_membership(view, &[index], |n| n == index)
         })
-        .filter(|claim| {
-            !claim.output_values.is_empty()
-                && claim.input_values.iter().all(|&id| {
-                    !graph.is_initializer(id)
-                        && graph
-                            .value(id)
-                            .name
-                            .as_ref()
-                            .is_none_or(|name| !initializer_names.contains(name))
-                })
+        .filter_map(|claim| {
+            if claim.output_values.is_empty() {
+                return None;
+            }
+            let mut owned = Vec::new();
+            for &id in &claim.input_values {
+                if reader.source_initializer_ownership(id)? {
+                    owned.push(id);
+                } else if graph.is_initializer(id) {
+                    return None;
+                }
+            }
+            Some((claim, owned))
         });
     // Each private proof clones source arenas. Older graphs with many misses
     // still have the ordinary bounded singleton compatibility search.
     const MAX_METADATA_ONLY_DEVICE_PROBES: usize = 8;
-    for candidate in candidates.take(MAX_METADATA_ONLY_DEVICE_PROBES) {
-        let region = graph
+    for (candidate, owned) in candidates.take(MAX_METADATA_ONLY_DEVICE_PROBES) {
+        let mut region = graph
             .isolate_region(
                 &candidate.node_ids,
                 &candidate.input_values,
                 &candidate.output_values,
             )
             .map_err(|error| error.to_string())?;
-        if exported.lower_device_region(&region, &[])?.is_some() {
+        // Owned initializers are source dependencies, not invocation ports.
+        if !owned.is_empty() {
+            region.set_inputs(
+                candidate
+                    .input_values
+                    .iter()
+                    .copied()
+                    .filter(|id| !graph.is_initializer(*id))
+                    .collect(),
+            );
+        }
+        if exported.lower_device_region(&region, &owned)?.is_some() {
             claims.push(nxrt_ep_api::abi::SubgraphClaim {
                 ep_id: nxrt_ep_api::EpId(0),
                 node_ids: candidate.node_ids,
@@ -3805,11 +3814,11 @@ mod tests {
             miri,
             ignore = "isolates the process-global callback API in a test child"
         )]
-        fn device_region_operation_failure_is_not_missing_coverage() {
+        fn device_region_probes_use_declarations_and_keep_lowering_errors() {
             const CHILD: &str = "DEVICE_REGION_OPERATION_FAILURE_TEST_CHILD";
             if std::env::var_os(CHILD).is_none() {
                 let result = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "ep::tests::owned_axes::device_region_operation_failure_is_not_missing_coverage", "--nocapture"])
+                    .args(["--exact", "ep::tests::owned_axes::device_region_probes_use_declarations_and_keep_lowering_errors", "--nocapture"])
                     .env(CHILD, "1")
                     .output().unwrap();
                 let stdout = String::from_utf8_lossy(&result.stdout);
@@ -3821,11 +3830,11 @@ mod tests {
                 return;
             }
             for owns_initializer in [false, true] {
-                assert_device_lowering_failure(owns_initializer);
+                assert_device_proposal_and_lowering_failure(owns_initializer);
             }
         }
 
-        fn assert_device_lowering_failure(owns_initializer: bool) {
+        fn assert_device_proposal_and_lowering_failure(owns_initializer: bool) {
             let mut graph = Graph::new();
             graph.set_opset_import("", 13);
             let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
@@ -3868,9 +3877,32 @@ mod tests {
                 ep.device_initializer_ownership =
                     crate::factory::DeviceInitializerOwnership::Governed;
                 ep.inventories_node_run_state = true;
-                let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
                 let path = std::path::Path::new("Device region probe");
                 let mut claim = (0usize, false);
+                let proposal_api = Box::leak(Box::new(ort::OrtApi {
+                    ValueInfo_GetInitializerValue: None,
+                    GetTensorData: None,
+                    ..*api
+                }));
+                ep.device_region_proposals_only = true;
+                unsafe {
+                    crate::status::set_host_api(proposal_api);
+                    let status = ep_get_capability(
+                        ptr::from_mut(&mut ep).cast(),
+                        raw,
+                        ptr::from_mut(&mut claim).cast(),
+                    );
+                    nxrt_ep_api::abi::check_host_status(path, "source proposals", status).unwrap();
+                    assert_eq!(
+                        claim,
+                        (1, owns_initializer),
+                        "metadata-only source proposal"
+                    );
+                }
+
+                ep.device_region_proposals_only = false;
+                let ep = ptr::from_mut(&mut ep).cast::<ort::OrtEp>();
+                claim = (0, false);
                 unsafe {
                     crate::status::set_host_api(api);
                     let status = ep_get_capability(ep, raw, ptr::from_mut(&mut claim).cast());
