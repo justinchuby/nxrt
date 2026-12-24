@@ -629,12 +629,15 @@ fn build_ordered_with_policy(
     }
     let graph = Arc::new(graph);
     let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;
-    let can_recover_cover = !primary_has_legacy_whole_fallback
-        && selected.fallback_ep.is_none()
-        && selected.execution_resources.is_none();
+    let no_terminal_whole_fallback =
+        !primary_has_legacy_whole_fallback && selected.fallback_ep.is_none();
+    let can_recover_host_cover =
+        no_terminal_whole_fallback && selected.execution_resources.is_none();
     // Private bodies prohibit cuts, not an exact whole Host offer. Keep
     // the existing whole-probe priority and do not replace a fallback.
-    if (split_eligible && !hetero_enabled) || (can_recover_cover && !graph.subgraphs().is_empty()) {
+    if (split_eligible && !hetero_enabled)
+        || (can_recover_host_cover && !graph.subgraphs().is_empty())
+    {
         for (index, provider) in std::iter::once(&primary).chain(&additional).enumerate() {
             let ep = EpId(index as u32);
             if let Some(exec) = mixed::try_build_homogeneous_host_cover(
@@ -679,7 +682,7 @@ fn build_ordered_with_policy(
             return Ok(exec);
         }
         let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
-        let only_implicit_cpu = can_recover_cover
+        let only_implicit_cpu = no_terminal_whole_fallback
             && matches!(
                 &discovery,
                 Ok(PlacementDecision::SingleProvider(ep))
@@ -687,6 +690,7 @@ fn build_ordered_with_policy(
             );
         if compiled_host_eligible
             && only_implicit_cpu
+            && selected.execution_resources.is_none()
             && slots
                 .iter()
                 .any(|slot| !slot.provider.device_id().is_host_accessible())
@@ -704,7 +708,8 @@ fn build_ordered_with_policy(
             }
         }
         // The implicit completion CPU is not an ordered whole candidate.
-        // Its leaf coverage does not rule out a closed Device/Host cover.
+        // Its leaf coverage does not rule out a closed Device/Host cover
+        // under the exact Host context and resource envelope.
         if (only_implicit_cpu || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
             && let Some(exec) = mixed::try_build_ordered_device_host_cover(
                 &graph,
