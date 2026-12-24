@@ -213,6 +213,8 @@ On an unbudgeted strict Device plan, effective partial pins to one Device
 slot also require that slot to cover the graph. The original factory,
 geometry, and resource admission rules still apply. The plan cannot enlist
 Host regions to complete its cover.
+The placement report distinguishes explicitly pinned regions from regions
+that inherit the pinned provider because mixed placement is disabled.
 The session test suite runs these opt-out cases in a separate process so the
 rest of the suite retains its normal placement settings.
 For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work
