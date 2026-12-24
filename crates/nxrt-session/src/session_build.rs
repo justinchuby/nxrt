@@ -747,6 +747,9 @@ fn build_ordered_with_policy(
             return Ok(exec);
         }
         let try_device_cover = || {
+            #[cfg(test)]
+            crate::hetero::ORDERED_DEVICE_COVER_ATTEMPTS
+                .set(crate::hetero::ORDERED_DEVICE_COVER_ATTEMPTS.get() + 1);
             mixed::try_build_ordered_device_host_cover(
                 &graph,
                 &weights,
@@ -755,6 +758,7 @@ fn build_ordered_with_policy(
                 &selected,
             )
         };
+        let mut custom_device_declined = false;
         if !primary_has_legacy_whole_fallback
             && let Some((requested, plain_source)) =
                 ordered_closed_region_candidates(&graph, &slots)
@@ -767,6 +771,27 @@ fn build_ordered_with_policy(
                 }
                 // The implicit CPU cannot run the graph alone.
                 return try_device_cover()?.ok_or(primary_decline);
+            }
+            if no_terminal_whole_fallback
+                && compiled_host_eligible
+                && requested.iter().any(|slot| {
+                    crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_some()
+                })
+            {
+                match crate::hetero::validate_execution_subset(&graph) {
+                    Ok(()) => {
+                        nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
+                            .graph(&graph, 0)?;
+                        if let Some(exec) = try_device_cover()? {
+                            return Ok(exec);
+                        }
+                        // Keep the legacy custom-source diagnostic on a clean
+                        // decline, but don't query the same Device again.
+                        custom_device_declined = true;
+                    }
+                    Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {}
+                    Err(error) => return Err(error),
+                }
             }
             if compiled_host_eligible && !no_terminal_whole_fallback {
                 let fallback_is_compile_only = selected
@@ -848,9 +873,10 @@ fn build_ordered_with_policy(
         // placement or transfer contract cannot be executed. The legacy
         // planner requires static interiors; a closed cover proves its cuts
         // instead. A configured whole fallback keeps its existing priority.
-        if (only_implicit_cpu
-            || (legacy_split_unusable && no_terminal_whole_fallback)
-            || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
+        if !custom_device_declined
+            && (only_implicit_cpu
+                || (legacy_split_unusable && no_terminal_whole_fallback)
+                || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
             && let Some(exec) = try_device_cover()?
         {
             return Ok(exec);

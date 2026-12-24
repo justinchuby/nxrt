@@ -22879,6 +22879,83 @@ fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-custom-device-without-terminal-fallback",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (graph, [writer, relu]) = deferred_device_host_relu_graph();
+    let deferred = graph.node(writer).outputs()[0].unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let host: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let order = crate::ExecutionProviderOrder::new(host.clone()).then(device);
+    let build = |source| {
+        crate::session_build::build_ordered_with_mode(
+            source,
+            weights.clone(),
+            order.clone(),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        )
+    };
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
+    let mut session = build(graph.clone()).unwrap();
+    assert!(Arc::ptr_eq(session.allocation_provider(), &host));
+    let plan = &session.routing().unwrap().program.plan;
+    let [device, host_region] = plan.partitions.as_slice() else {
+        panic!("expected Device and listed Host regions");
+    };
+    assert_eq!(
+        (device.ep, device.nodes.as_slice()),
+        (EpId(1), &[writer][..])
+    );
+    assert!(device.is_compiled_device());
+    assert_eq!(
+        (host_region.ep, host_region.nodes.as_slice()),
+        (EpId(0), &[relu][..])
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("expected one fixed Device-to-Host transfer");
+    };
+    assert_eq!(
+        (transfer.from_ep, transfer.to_ep, transfer.value),
+        (EpId(1), EpId(0), deferred)
+    );
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    assert_eq!(stats()[3], 1);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 1);
+
+    let mut uncovered = graph;
+    uncovered.node_mut(writer).set_op_type("Unclaimed");
+    assert!(matches!(
+        build(uncovered),
+        Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
+            if domain == "fixture" && op_type == "Unclaimed"
+                && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
+    ));
+    assert_eq!(stats()[3], 1, "an unclaimed source must not reach Compile");
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 2);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordered_compile_only_fallback_completes_custom_device_cover_without_leaf_discovery() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "ordered-custom-device-with-fallback",
