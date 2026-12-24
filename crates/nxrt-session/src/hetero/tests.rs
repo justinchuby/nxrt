@@ -2499,6 +2499,47 @@ fn default_explicit_placement_keeps_single_owner_closed_regions() {
         assert_eq!(outputs[1].to_vec_f32(), [1., -2., 3., -4.]);
     }
 
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let pin = PlacementControl::new()
+            .pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(1));
+        for (control, expected) in [
+            (
+                pin.clone(),
+                crate::PlacementRationale::HomogeneousPinRequirement,
+            ),
+            (
+                pin.exclude_ep(EpId(0)),
+                crate::PlacementRationale::DeclaredHostCover,
+            ),
+        ] {
+            let session = builder(cpu.clone())
+                .execution_providers(
+                    crate::ExecutionProviderOrder::new(cpu.clone())
+                        .then(linked_compile_only_cpu(&weights, limits)),
+                )
+                .placement_control(control)
+                .build()
+                .expect("an effective Host pin selects the complete same-provider cover");
+            let report = session.placement_plan().unwrap();
+            let remainder = report
+                .partitions
+                .iter()
+                .find(|p| p.nodes == [head])
+                .unwrap();
+            let pinned = report
+                .partitions
+                .iter()
+                .find(|p| p.nodes == [tail])
+                .unwrap();
+            assert_eq!((remainder.ep, pinned.ep), (EpId(1), EpId(1)));
+            assert_eq!(remainder.rationale, expected);
+            assert!(matches!(
+                pinned.rationale,
+                crate::PlacementRationale::PinnedByCaller { .. }
+            ));
+        }
+    }
+
     let costed = builder(cpu.clone())
         .option("optimization", "none")
         .placement_control(PlacementControl::new())
@@ -8765,6 +8806,19 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             );
             assert!(plan.is_compiled_host_cover());
             assert!(plan.transfers.is_empty());
+            if pin {
+                let pinned = session
+                    .placement_plan()
+                    .unwrap()
+                    .partitions
+                    .iter()
+                    .find(|region| region.nodes.contains(&shape))
+                    .unwrap();
+                assert!(matches!(
+                    pinned.rationale,
+                    crate::PlacementRationale::PinnedByCaller { .. }
+                ));
+            }
             let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
             assert_eq!(
                 session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
@@ -17951,6 +18005,27 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
             .heterogeneous
             .node_placement
     );
+    if !mixed_enabled {
+        let report = session.placement_plan().unwrap();
+        let pinned = report
+            .partitions
+            .iter()
+            .find(|p| p.nodes == [first])
+            .unwrap();
+        let remainder = report
+            .partitions
+            .iter()
+            .find(|p| p.nodes == [second])
+            .unwrap();
+        assert!(matches!(
+            pinned.rationale,
+            crate::PlacementRationale::PinnedByCaller { .. }
+        ));
+        assert_eq!(
+            remainder.rationale,
+            crate::PlacementRationale::HomogeneousPinRequirement
+        );
+    }
     let outputs = session.run(&[("x", &x)]).unwrap();
     assert_eq!(outputs[0].to_vec_f32(), [3.]);
     assert_eq!(outputs[1].to_vec_f32(), [3.]);

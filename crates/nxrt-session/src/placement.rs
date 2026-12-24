@@ -342,6 +342,8 @@ impl PlacementControl {
 pub enum PlacementRationale {
     /// Pinned by a hard caller [`RegionSelector`] constraint.
     PinnedByCaller { selector: String },
+    /// Assigned to the effective pinned provider because mixed placement is disabled.
+    HomogeneousPinRequirement,
     /// Forced by `PlacementControl::require_exclusive`.
     ExclusiveRequirement,
     /// Assigned as part of a complete declared Host cover.
@@ -384,6 +386,12 @@ impl fmt::Display for PlacementRationale {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PinnedByCaller { selector } => write!(f, "pinned by caller ({selector})"),
+            Self::HomogeneousPinRequirement => {
+                write!(
+                    f,
+                    "effective pin fixes the provider with mixed placement disabled"
+                )
+            }
             Self::ExclusiveRequirement => write!(f, "exclusive EP requirement"),
             Self::DeclaredHostCover => write!(f, "complete declared Host cover"),
             Self::CheaperRegionCover => {
@@ -721,7 +729,7 @@ struct PricedRegionCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
     analyses: HashMap<NodeId, NodeWorkloadAnalysis>,
-    selected_by_cost: bool,
+    rationale: Option<PlacementRationale>,
 }
 
 #[derive(Clone, Debug)]
@@ -1326,7 +1334,8 @@ impl PlacementPlanner {
                         plan,
                         cost,
                         analyses: source_analyses.clone(),
-                        selected_by_cost,
+                        rationale: selected_by_cost
+                            .then_some(PlacementRationale::CheaperRegionCover),
                     }));
                 }
             }
@@ -1600,11 +1609,18 @@ impl PlacementPlanner {
                     return Ok(None);
                 }
                 let (plan, cost) = selected.into_costed_plan();
+                let narrowed_by_pin = pinned_homogeneous_host
+                    && !already_pinned
+                    && !pinned_exclusive
+                    && self.candidates.iter().any(|candidate| {
+                        !hard.excluded.contains(&candidate.ep) && !owners.contains(&candidate.ep)
+                    });
                 Ok(Some(PricedRegionCover {
                     plan,
                     cost,
                     analyses,
-                    selected_by_cost: false,
+                    rationale: narrowed_by_pin
+                        .then_some(PlacementRationale::HomogeneousPinRequirement),
                 }))
             }
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
@@ -1848,7 +1864,7 @@ impl PlacementPlanner {
             });
             let first = available.next();
             if available.next().is_none() {
-                first
+                first.map(|slot| (slot, false))
             } else if provider_slots.iter().any(|slot| {
                 hard.pins.iter().any(|(_, ep)| *ep == slot.ep)
                     && resident_device_plugin(slot.provider.as_ref()).is_some()
@@ -1864,8 +1880,9 @@ impl PlacementPlanner {
                             .and_then(|(ep, _)| provider_slots.iter().find(|slot| slot.ep == *ep));
                         // A partial pin can fix the entire Device cover only
                         // when splits are forbidden and no budget can alter custody.
+                        let partial = pinned.len() < graph.num_nodes();
                         let owner = owner.filter(|slot| {
-                            pinned.len() == graph.num_nodes()
+                            !partial
                                 || (!crate::session_build::hetero_placement_env_enabled(true)
                                     && resident_device_plugin(slot.provider.as_ref()).is_some()
                                     && crate::hetero::requires_closed_source_regions(
@@ -1877,7 +1894,7 @@ impl PlacementPlanner {
                                     }))
                         });
                         source_pin_analysis = Some((analyses, pinned));
-                        owner
+                        owner.map(|slot| (slot, partial))
                     }
                     Err(error) => {
                         tracing::trace!(%error, "leaving pin validation to legacy placement");
@@ -1892,7 +1909,7 @@ impl PlacementPlanner {
         };
         // For a fixed owner the session, not the legacy leaf scorer, checks
         // Device coverage against the original source before Compile.
-        let assigned_device = if let Some(slot) = fixed_slot
+        let assigned_device = if let Some((slot, _)) = fixed_slot
             && effective_budgets[&slot.ep].is_none()
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
@@ -2016,7 +2033,7 @@ impl PlacementPlanner {
             )? {
                 (
                     Some(cover.plan),
-                    Some((cover.cost, cover.analyses, cover.selected_by_cost)),
+                    Some((cover.cost, cover.analyses, cover.rationale)),
                 )
             } else {
                 (None, None)
@@ -2073,18 +2090,11 @@ impl PlacementPlanner {
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
-        let (selected_cost, analyses, mut resolved_pins, selected_by_cost) = match priced_analysis {
-            Some((cost, analyses, selected_by_cost)) => {
-                (Some(cost), analyses, None, selected_by_cost)
-            }
+        let (selected_cost, analyses, mut resolved_pins, region_rationale) = match priced_analysis {
+            Some((cost, analyses, rationale)) => (Some(cost), analyses, None, rationale),
             None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
-                Some((analyses, pinned)) => (None, analyses, Some(pinned), false),
-                None => (
-                    None,
-                    analyze_graph(&planned_graph, phase).nodes,
-                    None,
-                    false,
-                ),
+                Some((analyses, pinned)) => (None, analyses, Some(pinned), None),
+                None => (None, analyze_graph(&planned_graph, phase).nodes, None, None),
             },
         };
         let mut init_weight_ids: HashMap<ValueId, WeightId> = HashMap::new();
@@ -2132,20 +2142,28 @@ impl PlacementPlanner {
         // Pass 1: per-node eligibility + scoring in topological order.
         let mut decisions: HashMap<NodeId, NodeDecision> = HashMap::with_capacity(topo_order.len());
         let mut value_producer_ep: HashMap<ValueId, EpId> = HashMap::new();
+        let selected_by_cost = matches!(
+            region_rationale,
+            Some(PlacementRationale::CheaperRegionCover)
+        );
         let bound_rationale = if hard.exclusive.is_some() {
             PlacementRationale::ExclusiveRequirement
+        } else if let Some(rationale) = region_rationale {
+            rationale
         } else if let Some((ep, _)) = assigned_device {
-            self.candidates
-                .iter()
-                .take_while(|candidate| candidate.ep != ep)
-                .find(|candidate| excluded.contains(&candidate.ep))
-                .map_or(PlacementRationale::PriorityFallback, |excluded| {
-                    PlacementRationale::ExcludedEpFallback {
-                        excluded_ep: excluded.ep,
-                    }
-                })
-        } else if selected_by_cost {
-            PlacementRationale::CheaperRegionCover
+            if fixed_slot.is_some_and(|(_, partial)| partial) {
+                PlacementRationale::HomogeneousPinRequirement
+            } else {
+                self.candidates
+                    .iter()
+                    .take_while(|candidate| candidate.ep != ep)
+                    .find(|candidate| excluded.contains(&candidate.ep))
+                    .map_or(PlacementRationale::PriorityFallback, |excluded| {
+                        PlacementRationale::ExcludedEpFallback {
+                            excluded_ep: excluded.ep,
+                        }
+                    })
+            }
         } else if declared_cover
             .as_ref()
             .is_some_and(HeterogeneousPlan::has_compiled_device_regions)
@@ -2877,17 +2895,17 @@ impl PlacementPlanner {
                     has_spilled = true;
                     partition_rationale = Some(dec.rationale.clone());
                 } else if partition_rationale.is_none()
-                    || (declared
-                        && matches!(
-                            partition_rationale,
+                    || (matches!(dec.rationale, PlacementRationale::PinnedByCaller { .. })
+                        && match partition_rationale {
+                            Some(PlacementRationale::HomogeneousPinRequirement) => true,
                             Some(
                                 PlacementRationale::ExclusiveRequirement
-                                    | PlacementRationale::DeclaredHostCover
-                                    | PlacementRationale::PriorityFallback
-                                    | PlacementRationale::CheaperRegionCover
-                            )
-                        )
-                        && matches!(dec.rationale, PlacementRationale::PinnedByCaller { .. }))
+                                | PlacementRationale::DeclaredHostCover
+                                | PlacementRationale::PriorityFallback
+                                | PlacementRationale::CheaperRegionCover,
+                            ) => declared,
+                            _ => false,
+                        })
                 {
                     partition_rationale = Some(dec.rationale.clone());
                 }
