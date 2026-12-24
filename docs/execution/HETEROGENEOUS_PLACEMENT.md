@@ -188,12 +188,13 @@ fallback can still complete retained regions. If that closed cover declines,
 the fallback tries the whole graph directly: no requested provider can
 contribute a standalone region to a legacy split or retry a resident Device
 cover. The same rule applies to unprepared custom-domain source without live
-function calls. Eligibility for the ordered Device retry is unchanged.
+function calls.
 When both the requested providers and the configured fallback are compile-only,
 an eligible governed Device can retry with its exact Host context before
-whole fallback without running legacy per-node discovery. This preserves
-the ordered Device retry's existing source eligibility; an unsupported
-geometry still goes to the configured whole fallback.
+whole fallback without running legacy per-node discovery. This applies to
+unprepared custom-domain source as well as standard source. The same static
+source check still applies; unsupported geometry goes to the configured
+whole fallback.
 Ordered Device/Host recovery keeps both original provider slots and requires
 mixed placement without shared weights. An already governed Device may
 complete a cover under the caller's resource scope: its original Host context

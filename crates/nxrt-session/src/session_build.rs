@@ -773,7 +773,7 @@ fn build_ordered_with_policy(
                     .fallback_ep
                     .as_deref()
                     .is_some_and(crate::hetero::requires_closed_source_regions);
-                if fallback_is_compile_only && plain_source {
+                if fallback_is_compile_only {
                     // This cohort has no standalone assignment. Preserve the
                     // eligibility of the optional Device retry, not the probe.
                     match crate::hetero::validate_execution_subset(&graph) {
