@@ -690,6 +690,13 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_qwen4_vision_checkpoint` imports the packed vision tower from Qwen4,
+Qwen4-MoE, or Qwen4-Exp standalone or parent checkpoints with scalar patch
+sizes. Pass Float32 CTHW patch rows in merge-block order and Int64 `grid_thw`,
+after checking the geometry and attention budget with `layout.validate_inputs`.
+The original stored dtype is retained for weights and returned patch and merger
+features. This interface does not import the parent text decoder or media fusion.
+
 `import_nemotron_rotary_audio_checkpoint` imports the Nemotron 3.5 Transcribe
 ASR, diarization, or word-timestamp feature transformer from a standalone or
 parent checkpoint. The parent defaults to ASR; choose another tower with

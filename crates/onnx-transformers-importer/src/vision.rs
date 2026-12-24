@@ -11,6 +11,7 @@ pub(crate) mod mobilenet_v1;
 pub(crate) mod mobilevit;
 pub(crate) mod poolformer;
 pub(crate) mod qwen2_vl_tower;
+pub(crate) mod qwen4_vision;
 pub(crate) mod regnet;
 pub(crate) mod relative_bias;
 pub(crate) mod resnet;

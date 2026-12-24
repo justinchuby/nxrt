@@ -85,6 +85,8 @@ mod pretraining;
 mod qa;
 #[path = "support/qwen2_vl_tower_native.rs"]
 mod qwen2_vl_tower;
+#[path = "support/qwen4_vision_native.rs"]
+mod qwen4_vision;
 #[path = "support/regnet_native.rs"]
 mod regnet;
 #[path = "support/rembert_native.rs"]

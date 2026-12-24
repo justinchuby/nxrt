@@ -1,10 +1,13 @@
 //! Packed patch transformer with axial rotary embeddings and frame-local attention.
-use super::spatial_conv::{parameter, shaped_parameter};
+use super::{
+    grid_rotary_positions::interpolate,
+    spatial_conv::{parameter, shaped_parameter},
+};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
     component::{LinearWeights, TensorBinding},
-    nn::{Activation, LayerNorm, Linear, split_last},
+    nn::{Activation, LayerNorm, Linear, read_parameter, split_last},
 };
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use std::collections::BTreeMap;
@@ -122,6 +125,13 @@ pub struct GridRotaryMerger {
     pub mlp_out: LinearWeights,
 }
 
+/// Original biased patch projection and square learned position table.
+pub struct GridRotaryPositioned {
+    pub patch_bias: String,
+    pub positions: String,
+    pub side: usize,
+}
+
 pub struct GridRotaryVision {
     pub layout: GridRotaryLayout,
     /// Row-major patch projection; its binding can declare an original higher-rank storage shape.
@@ -173,6 +183,14 @@ struct FrameGeometry {
     keep_values: Value,
     cos: Value,
     sin: Value,
+    positions: Option<PositionCoordinates>,
+}
+
+struct PositionCoordinates {
+    row: Value,
+    col: Value,
+    height: Value,
+    width: Value,
 }
 
 impl FrameGeometry {
@@ -182,6 +200,7 @@ impl FrameGeometry {
         merge: i64,
         head: i64,
         theta: f32,
+        learned: bool,
     ) -> Result<Self> {
         let t = gather(op, grid, Input::I64(0), 1)?;
         let h = gather(op, grid, Input::I64(1), 1)?;
@@ -265,16 +284,32 @@ impl FrameGeometry {
             let position = unsqueeze(op, &position, &[2])?;
             op.mul(&position, &inv_freq)
         };
-        let h = angles(&pos_h)?;
-        let w = angles(&pos_w)?;
+        let h_phase = angles(&pos_h)?;
+        let w_phase = angles(&pos_w)?;
         let frequencies = op.onnx(
             "Concat",
-            &[(&h).into(), (&w).into(), (&h).into(), (&w).into()],
+            &[
+                (&h_phase).into(),
+                (&w_phase).into(),
+                (&h_phase).into(),
+                (&w_phase).into(),
+            ],
             &[("axis", Attribute::Int(-1))],
         )?;
         let frequencies = unsqueeze(op, &frequencies, &[1])?;
         let cos = op.unary("Cos", &frequencies)?;
         let sin = op.unary("Sin", &frequencies)?;
+        let positions = if learned {
+            let frame_height = gather(op, &h, (&media).into(), 0)?;
+            Some(PositionCoordinates {
+                row: pos_h,
+                col: pos_w,
+                height: unsqueeze(op, &frame_height, &[1])?,
+                width: unsqueeze(op, &frame_width, &[1])?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             padded_indices,
             compact_indices,
@@ -282,6 +317,7 @@ impl FrameGeometry {
             keep_values,
             cos,
             sin,
+            positions,
         })
     }
 
@@ -396,6 +432,22 @@ impl GridRotaryVision {
     }
 
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        self.build_with_positions(None, limits)
+    }
+
+    pub fn build_positioned(
+        &self,
+        positioned: &GridRotaryPositioned,
+        limits: Limits,
+    ) -> Result<Graph> {
+        self.build_with_positions(Some(positioned), limits)
+    }
+
+    fn build_with_positions(
+        &self,
+        positioned: Option<&GridRotaryPositioned>,
+        limits: Limits,
+    ) -> Result<Graph> {
         let layout = self.layout;
         let width = dim(layout.hidden_width)?;
         let heads = dim(layout.heads)?;
@@ -431,14 +483,51 @@ impl GridRotaryVision {
         )?;
         let grid = graph.input("grid_thw", DataType::Int64, vec![items, 3usize.into()])?;
         let (hidden, merged) = graph.ops().with_scope("visual", |op| {
-            let geometry = FrameGeometry::new(op, &grid, merge, head, self.rotary_theta)?;
+            let geometry = FrameGeometry::new(
+                op,
+                &grid,
+                merge,
+                head,
+                self.rotary_theta,
+                positioned.is_some(),
+            )?;
             let patch = LinearWeights {
                 weight: self.patch_weight.clone(),
-                bias: None,
+                bias: positioned.map(|p| p.patch_bias.clone()),
                 scale: None,
             };
             let pixels = self.round(op, pixels)?;
             let mut x = self.linear(op, pixels, &patch)?;
+            if let Some(positioned) = positioned {
+                let coords = geometry
+                    .positions
+                    .as_ref()
+                    .ok_or_else(|| invalid("learned position geometry is missing"))?;
+                let rows = positioned
+                    .side
+                    .checked_mul(positioned.side)
+                    .ok_or_else(|| {
+                        invalid("learned position table row count exceeds the platform limit")
+                    })?;
+                let table = shaped_parameter(
+                    &self.tensors,
+                    &positioned.positions,
+                    &[rows, layout.hidden_width],
+                )?;
+                let table = read_parameter(op, &table, F32)?;
+                let position = interpolate(
+                    op,
+                    &table,
+                    dim(positioned.side)?,
+                    (&coords.row, &coords.height),
+                    (&coords.col, &coords.width),
+                )?;
+                let position = op.reshape_to(&position, &[-1, width])?;
+                let position = gather(op, &position, (&geometry.compact_indices).into(), 0)?;
+                let position = self.round(op, position)?;
+                let positioned = op.add(&x, &position)?;
+                x = self.round(op, positioned)?;
+            }
             for (index, block) in self.blocks.iter().enumerate() {
                 x = op.with_scope(format!("blocks/{index}"), |op| {
                     let attn_input = self.norm(op, x.clone(), &block.attention_norm)?;
