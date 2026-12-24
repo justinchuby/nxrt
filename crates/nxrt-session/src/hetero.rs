@@ -1986,8 +1986,7 @@ impl SessionPlan {
             }
             Ok(Some(offers))
         };
-        let reuse_device_offers =
-            probe_device_first && placement.values().any(|&ep| ep == device.ep);
+        let reuse_device_offers = probe_device_first && !placement.is_empty();
         let mut confirmed_cuts = HashMap::new();
         let mut confirm = |claims: Vec<SourceRegionClaim>,
                            host_regions: Option<Vec<Partition>>,
@@ -2175,8 +2174,8 @@ impl SessionPlan {
             && ((placement.is_empty() && !admitted_host_first) || reuse_device_offers)
             && remaining > usize::from(!reuse_device_offers)
         {
-            // Host-first discovery reserves the pinned Device members, but
-            // they need not delimit the Device's own proposed region.
+            // Pins constrain ownership, not the extent of the Device
+            // proposal. A Host-only pin can leave an unpinned Host tail.
             remaining -= 1;
             let claims = plugin.source_device_candidates(graph, &resolver, build.model_path)?;
             let device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;

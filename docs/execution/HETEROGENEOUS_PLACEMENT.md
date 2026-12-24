@@ -240,11 +240,15 @@ unpinned whole Host offer with a mixed ROCm/Host cover. If Host-first search
 finds no split in an unpinned calibrated comparison, the planner can use
 Device source proposals and ask Host to offer the remainder. It confirms
 the exact cuts before Compile and uses the existing Device probe budget.
-For a calibrated partial Device pin, that proposal may also extend the
-Device region beyond the pinned nodes, even if a Host-first split was
-admitted. The alternative must honor every resolved pin and must not
-duplicate an admitted cover. Already confirmed Device cuts can be reused
-without treating different Host partitions as equivalent.
+For calibrated partial pins, that proposal may also discover a Device
+region around a Host pin or extend a Device region beyond pinned nodes,
+even if a Host-first split was admitted. The alternative must honor every
+resolved pin and must not duplicate an admitted cover. Already confirmed
+Device cuts can be reused without treating different Host partitions as
+equivalent.
+When the current best cover is fully priced, Device-first discovery also
+requires calibrated Device dispatch overhead: an unpriced dispatch
+cannot displace that cover.
 The fixture's synthetic link costs distinguish the one public upload and
 the one Device-to-Host edge; missing calibration or an expensive readback
 keeps the whole Host cover.

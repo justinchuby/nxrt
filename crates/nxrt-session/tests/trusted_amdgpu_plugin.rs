@@ -1244,6 +1244,59 @@ fn check_rocm_unpinned_covers(
             drop(session);
             assert_eq!(ledgers[0].used(nxrt_memory_api::Tier::Device), 0);
         }
+
+        // Relu is Host-only too, but only Neg is pinned. The whole-Device
+        // remainder must decline; the Device's own source offer can leave
+        // both Host operators together.
+        let relu_out = source.create_named_value("relu_out", DataType::Float32, static_shape([2]));
+        let relu = source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![relu_out]));
+        source.replace_input(tail, 0, Some(relu_out));
+        for (calibrated, pin_host_root, mixed) in [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let mut control =
+                PlacementControl::new().pin_region(RegionSelector::Nodes([tail].into()), EpId(0));
+            if pin_host_root {
+                control = control.pin_region(RegionSelector::Nodes([root].into()), EpId(0));
+            }
+            let mut builder = InferenceSession::builder()
+                .model_graph(source.clone(), weights.clone())
+                .execution_providers(order.clone())
+                .option("optimization", "none")
+                .placement_control(control);
+            if calibrated {
+                builder = builder.placement_cost_model(cheap.clone());
+            }
+            let mut session = builder.build()?;
+            let plan = session.heterogeneous_plan().unwrap();
+            assert_eq!(plan.node_placement[&tail], EpId(0));
+            assert_eq!(plan.node_placement[&relu], EpId(0));
+            assert_eq!(plan.node_placement[&root], EpId(u32::from(mixed)));
+            assert_eq!(plan.transfers.len(), usize::from(mixed));
+            let report = session.placement_plan().unwrap();
+            assert_eq!(report.selected_by_region_cost, mixed);
+            assert_eq!(report.public_device_copies.len(), usize::from(mixed));
+            if mixed {
+                let [device, host] = plan.partitions.as_slice() else {
+                    panic!("expected a Device prefix and one Host remainder");
+                };
+                assert_eq!(device.device, priced_device);
+                assert_eq!(host.nodes, [tail, relu]);
+            } else {
+                assert_eq!(plan.partitions.len(), 1);
+                assert_eq!(plan.partitions[0].device, DeviceId::cpu());
+            }
+            let input = Tensor::from_f32(&[2], &[-3., 2.])?;
+            let output = session.run(&[("x", &input)])?[0].to_vec_f32();
+            assert_eq!(output.len(), 2);
+            for (actual, expected) in output.iter().zip([-54_f32.sqrt(), -8_f32.sqrt()]) {
+                assert!((actual - expected).abs() <= 2e-6);
+            }
+            drop(session);
+            assert_eq!(ledgers[0].used(nxrt_memory_api::Tier::Device), 0);
+        }
     }
     Ok(())
 }

@@ -989,6 +989,30 @@ impl PlacementPlanner {
         }
     }
 
+    fn region_dispatch_overhead(&self, cand: &EpCandidate, device: DeviceId) -> Option<Duration> {
+        cand.hardware_profile.dispatch_overhead.or_else(|| {
+            self.cost_model
+                .hardware_profile(&DeviceKey::from(device))
+                .and_then(|profile| profile.dispatch_overhead)
+        })
+    }
+
+    fn can_price_device_dispatch(&self, slot: &ProviderPlacement) -> Result<bool> {
+        let Some(plugin) = resident_device_plugin(slot.provider.as_ref()) else {
+            return Ok(false);
+        };
+        let Some(physical) =
+            plugin.region_device(crate::hetero::DeviceCoverPolicy::DeviceOnly(slot.ep))?
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .candidates
+            .iter()
+            .find(|candidate| candidate.ep == slot.ep)
+            .is_some_and(|candidate| self.region_dispatch_overhead(candidate, physical).is_some()))
+    }
+
     /// Constrain every candidate EP's budget using live available bytes from
     /// `governor` (`Tier::Host` for host-accessible EPs, `Tier::Device` for
     /// discrete device EPs).
@@ -1297,6 +1321,14 @@ impl PlacementPlanner {
                         return Ok(None);
                     }
                     let mut admitted = false;
+                    // Even a launch-free Device region needs one calibrated
+                    // dispatch to beat an already priced complete cover.
+                    let probe_device_first = compare
+                        && remainder.is_none()
+                        && (!best
+                            .as_ref()
+                            .is_some_and(|(_, winner)| winner.comparable_time().is_some())
+                            || self.can_price_device_dispatch(device)?);
                     // Pin propagation fixed every owner; no remainder or
                     // standalone alternative can repair a failed cut proof.
                     let attempt = if required {
@@ -1304,7 +1336,7 @@ impl PlacementPlanner {
                     } else {
                         crate::hetero::PinnedDeviceHostAssignment::Trial {
                             owners: &assignment,
-                            probe_device_first: compare && remainder.is_none(),
+                            probe_device_first,
                         }
                     };
                     let keep_searching = SessionPlan::visit_pinned_device_host_covers(
@@ -1748,11 +1780,7 @@ impl PlacementPlanner {
                     kernels,
                     self.effective_device_profile(candidate, partition.device),
                     candidate.hardware_profile.effective_parallelism(),
-                    candidate.hardware_profile.dispatch_overhead.or_else(|| {
-                        self.cost_model
-                            .hardware_profile(&DeviceKey::from(partition.device))
-                            .and_then(|profile| profile.dispatch_overhead)
-                    }),
+                    self.region_dispatch_overhead(candidate, partition.device),
                 )
             });
             regions.push(price);
