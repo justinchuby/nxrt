@@ -2462,16 +2462,20 @@ impl HostRegionOffers {
             &constraints,
             allow_split,
             &BTreeSet::new(),
+            false,
             admit_resources,
         )
     }
 
+    /// With `priority_only`, keep the first admitted cover and do not request
+    /// optional work estimates from providers.
     pub(crate) fn search_with_constraints(
         &self,
         planner: &PlacementPlanner,
         constraints: &crate::placement::HostCoverConstraints<'_>,
         allow_split: bool,
         reserved_whole_owners: &BTreeSet<EpId>,
+        priority_only: bool,
         mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
         let cache = source_view_cache(&self.source)?;
@@ -2537,17 +2541,19 @@ impl HostRegionOffers {
                 Err(error) => return Err(error),
             };
             if admit_resources(&candidate)? {
-                if !self.required_work_collected
+                if !priority_only
+                    && !self.required_work_collected
                     && self.preparation.level == crate::OptimizationLevel::None
                 {
                     self.collect_admitted_work(&mut candidate, &mut work_cache)?;
                 }
                 self.consider_cover(planner, &mut best, candidate)?;
             }
-            // An unpriced or lower-bound winner can never be displaced.
+            // Priority-only results and unpriced or lower-bound winners
+            // cannot be displaced.
             Ok(best
                 .as_ref()
-                .is_none_or(|winner| winner.comparable_time().is_some()))
+                .is_none_or(|winner| !priority_only && winner.comparable_time().is_some()))
         };
         let mut reached_whole_owners = HashSet::new();
         let limit_reached = visit_disjoint_covers(

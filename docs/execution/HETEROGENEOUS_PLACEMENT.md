@@ -178,15 +178,17 @@ for the first uncovered node if no cover is found. The legacy cost-aware
 scorer also excludes these providers and uses their compile-only contract to
 explain the rejection rather than invoking a leaf probe. This does not change
 compiled-cover pricing.
-When cost-aware Host comparison is requested for plain source and all eligible
-providers are compile-only, there is no standalone assignment to preserve.
-Complete closed covers can compete without independent singleton offers. If the
-first admitted cover in discovery order has unknown or lower-bound cost, it
+When an explicit placement control applies to plain source and all eligible
+Host providers are compile-only, there is no standalone assignment to preserve.
+Complete closed covers can compete without independent singleton offers.
+Without an explicit lowered-cost comparison, an unpinned list keeps its first
+admitted cover and does not request optional work estimates. During cost
+comparison, if the first admitted cover has unknown or lower-bound cost, it
 keeps priority even over a later priced cover; missing work is not estimated
 from the source nodes. Resource, geometry, and graph-ownership checks still
-apply. A partial pin filters incompatible offers; unpinned nodes in the selected
-fused region stay with the pinned node. Pruning an exclusive candidate keeps
-the existing comparison safeguards.
+apply. A partial pin filters incompatible offers; unpinned nodes in the
+selected fused region stay with the pinned node. Pruning an exclusive
+candidate keeps the existing comparison safeguards.
 This keeps both original provider slots and requires mixed placement without
 shared weights. An already governed Device may complete a cover under the
 caller's resource scope: its original Host context and all compiled regions
