@@ -406,6 +406,24 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         Ok(Some(graph))
     }
 
+    fn lowered_device_region_work(
+        &self,
+        lowered: &Graph,
+    ) -> Option<Vec<nxrt_ep_api::KernelStructure>> {
+        if self.governed.is_none()
+            || self.masked_flash_aggregate
+            || !lowered.initializers().is_empty()
+        {
+            return None;
+        }
+        lowered
+            .topological_order()
+            .ok()?
+            .into_iter()
+            .map(|id| pointwise::lowered_arithmetic_work(lowered, lowered.node(id)))
+            .collect()
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,
