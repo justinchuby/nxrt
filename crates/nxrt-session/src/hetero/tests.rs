@@ -14350,6 +14350,135 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
 }
 
 #[test]
+fn ordered_homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
+    struct OverlappingOffers {
+        native: nxrt_executor::NativeGraphCompiler,
+        compiled: Arc<AtomicUsize>,
+    }
+
+    impl nxrt_ep_api::GraphKernelCompiler for OverlappingOffers {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            _: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            _: nxrt_ep_api::TensorBodyOutputStorage,
+            _: nxrt_ep_api::GraphKernelScope,
+            _: nxrt_ep_api::HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            if !retained.is_empty() || !nxrt_executor::contains_model_function_calls(graph) {
+                return Ok(Vec::new());
+            }
+            let cache = GraphViewCache::build(graph).unwrap();
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            let nodes: Vec<_> = view.nodes().collect();
+            assert_eq!(nodes.len(), 3);
+            Ok([&nodes[..2], &nodes[..1], &nodes[1..]]
+                .into_iter()
+                .map(|members| {
+                    SourceRegionClaim::from_membership(&view, members, |node| {
+                        members.contains(&node)
+                    })
+                })
+                .collect())
+        }
+
+        fn compile_host_region(
+            &self,
+            request: nxrt_ep_api::TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.compiled.fetch_add(1, Ordering::SeqCst);
+            self.native.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: nxrt_ep_api::GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    let mut graph = kept_fused_add_relu_graph(true);
+    let call = graph.nodes().keys().next().unwrap();
+    let activated = graph.outputs()[0];
+    let negative = graph.create_named_value("negative", DataType::Float32, static_shape([4]));
+    let magnitude = graph.create_named_value("magnitude", DataType::Float32, static_shape([4]));
+    let neg = graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(activated)],
+        vec![negative],
+    ));
+    let abs = graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(negative)],
+        vec![magnitude],
+    ));
+    graph.set_outputs(vec![magnitude]);
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let cpu: Arc<dyn ExecutionProvider> = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(OverlappingOffers {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                compiled: compiled.clone(),
+            })),
+    );
+    let order =
+        crate::ExecutionProviderOrder::new(cpu.clone()).then(accel_slot(1, vec![]).provider);
+    let build = |limits| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.clone(),
+            false,
+            false,
+            None,
+            None,
+            limits,
+        )
+    };
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(8).unwrap(),
+        ..limits
+    };
+    let mut session =
+        build(&limits).expect("homogeneous placement may select multiple closed regions");
+    let plan = &session.routing().unwrap().program.plan;
+    let [prefix, tail] = plan.partitions.as_slice() else {
+        panic!("expected the schedulable same-provider cover");
+    };
+    assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &[call][..]));
+    assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(0), &[neg, abs][..]));
+    assert!(plan.transfers.is_empty());
+    assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
+    assert_eq!(compiled.load(Ordering::SeqCst), 2);
+    let x = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 1., 5., 80.]
+    );
+    assert!(matches!(
+        build(&limited),
+        Err(SessionError::OrderedProviderDeclined { .. })
+    ));
+    assert_eq!(compiled.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     let mut graph = kept_fused_add_relu_graph(true);
     let call = graph.nodes().keys().next().unwrap();
