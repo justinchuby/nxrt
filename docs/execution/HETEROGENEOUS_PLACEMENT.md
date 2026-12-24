@@ -235,6 +235,11 @@ unset or set to `0`. Their synthetic calibration checks owner selection,
 not throughput. `governed_cuda_whole_cover_keeps_default_capture` checks
 warmup, recording, and replay for a selected all-Device cover without an
 explicit capture request.
+`governed_rocm_prices_a_mixed_cover_with_a_host_negation_tail` compares an
+unpinned whole Host offer with a mixed ROCm/Host cover around an explicitly
+offered CPU tail. Its synthetic link costs distinguish the one public
+upload and the one Device-to-Host edge, while missing calibration or an
+expensive readback keeps the whole Host cover.
 On an unbudgeted strict Device plan, effective partial pins to one Device
 slot also require that slot to cover the graph. The original factory,
 geometry, and resource admission rules still apply. The plan cannot enlist

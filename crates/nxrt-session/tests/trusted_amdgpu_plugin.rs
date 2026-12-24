@@ -122,6 +122,7 @@ fn governed_rocm_orders_device_regions_around_a_listed_host()
 struct HostGapCompiler {
     native: nxrt_executor::NativeGraphCompiler,
     only_neg: bool,
+    offer_whole: bool,
 }
 
 impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
@@ -142,11 +143,15 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         scope: nxrt_ep_api::GraphKernelScope,
         search: nxrt_ep_api::HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
-        // Make the listed CPU decline the whole probe, but compile genuine
-        // Native CPU regions when the Device provider needs completion.
-        if retained.is_empty() {
+        if retained.is_empty() && !self.offer_whole {
             return Ok(Vec::new());
         }
+        let mut whole = if retained.is_empty() {
+            self.native
+                .claim_host_regions(graph, leaf, retained, storage, scope, search)?
+        } else {
+            Vec::new()
+        };
         let reserved: Vec<_> = if self.only_neg {
             graph
                 .nodes()
@@ -180,7 +185,16 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
             });
             offers.insert(0, prefix);
         }
-        Ok(offers)
+        whole.extend(offers);
+        Ok(whole)
+    }
+
+    fn prepare_required_host_work(
+        &self,
+        request: nxrt_ep_api::TensorBodyRequest<'_>,
+        leaf: &dyn nxrt_ep_api::ExecutionProvider,
+    ) -> nxrt_ep_api::Result<Option<Graph>> {
+        self.native.prepare_required_host_work(request, leaf)
     }
 
     fn compile_host_region(
@@ -191,6 +205,7 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
     ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
         assert!(
             !self.only_neg
+                || (self.offer_whole && request.nodes.len() == request.graph.num_nodes())
                 || request
                     .nodes
                     .iter()
@@ -253,6 +268,7 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
                         Default::default(),
                     ),
                     only_neg: false,
+                    offer_whole: false,
                 })),
         );
         let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
@@ -635,6 +651,7 @@ fn check_rocm_partially_pinned_remainder(
                     Default::default(),
                 ),
                 only_neg: true,
+                offer_whole: false,
             })),
     );
     let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
@@ -985,20 +1002,28 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::error::Error>> {
-    check_rocm_unpinned_whole_covers(&[0], 17)
+    check_rocm_unpinned_covers(&[0], 17, false)
 }
 
 #[test]
 #[ignore = "requires two visible ROCm devices and the AMD GPU plugin cdylib"]
 fn governed_rocm_compares_covers_on_distinct_devices() -> Result<(), Box<dyn std::error::Error>> {
-    check_rocm_unpinned_whole_covers(&[0, 1], 29)
+    check_rocm_unpinned_covers(&[0, 1], 29, false)
 }
 
-fn check_rocm_unpinned_whole_covers(
+#[test]
+#[ignore = "requires ROCm, default mixed placement, and the matching AMD GPU plugin cdylib"]
+fn governed_rocm_prices_a_mixed_cover_with_a_host_negation_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_unpinned_covers(&[0], 17, true)
+}
+
+fn check_rocm_unpinned_covers(
     ordinals: &[u32],
     opset: u64,
+    with_host_tail: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_cost_model::{DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
+    use nxrt_cost_model::{Cost, DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
     use nxrt_ir::DeviceId;
     use nxrt_session::{
         EpHardwareProfile, ExecutionProviderOrder, PlacementControl, PlacementCostModel,
@@ -1006,12 +1031,19 @@ fn check_rocm_unpinned_whole_covers(
     use std::time::Duration;
 
     let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let native = nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default());
+    let compiler: Arc<dyn nxrt_ep_api::GraphKernelCompiler> = if with_host_tail {
+        Arc::new(HostGapCompiler {
+            native,
+            only_neg: true,
+            offer_whole: true,
+        })
+    } else {
+        Arc::new(native)
+    };
     let host = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())?
-            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
-                weights.clone(),
-                Default::default(),
-            ))),
+            .with_host_region_compiler(compiler),
     );
     let mut order = ExecutionProviderOrder::new(host.clone());
     let mut ledgers = Vec::new();
@@ -1048,12 +1080,24 @@ fn check_rocm_unpinned_whole_covers(
     };
     model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
     let incomplete = model.clone();
-    model.set_transfer_profile(host_key.clone(), device_key, link.clone());
+    model.set_transfer_profile(host_key.clone(), device_key.clone(), link.clone());
     let mut cases = vec![
         (None, false),
         (Some(incomplete), false),
         (Some(model.clone()), true),
     ];
+    if with_host_tail {
+        let mut expensive = model.clone();
+        expensive.set_transfer_profile(
+            device_key,
+            host_key.clone(),
+            TransferProfile {
+                latency_base: Some(Duration::from_secs(1)),
+                ..link.clone()
+            },
+        );
+        cases.push((Some(expensive), false));
+    }
     if ordinals.len() > 1 {
         for key in other_keys {
             model.set_transfer_profile(host_key.clone(), key.clone(), link.clone());
@@ -1083,6 +1127,11 @@ fn check_rocm_unpinned_whole_covers(
         ));
     }
     source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(product)], vec![y]));
+    let tail = with_host_tail.then(|| {
+        let negative = source.create_named_value("negative", DataType::Float32, static_shape([2]));
+        source.set_outputs(vec![negative]);
+        source.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![negative]))
+    });
     for (calibration, on_device) in cases {
         let comparison_requested = calibration.is_some();
         let mut builder = InferenceSession::builder()
@@ -1096,10 +1145,28 @@ fn check_rocm_unpinned_whole_covers(
         let mut session = builder.build()?;
         let plan = session.heterogeneous_plan().unwrap();
         let report = session.placement_plan().unwrap();
-        let [part] = plan.partitions.as_slice() else {
-            panic!("expected a complete Host or Device region");
+        let selected_device = if let (true, Some(tail)) = (on_device, tail) {
+            let [device, host] = plan.partitions.as_slice() else {
+                panic!("expected a ROCm region and a CPU negation");
+            };
+            assert_eq!(device.nodes.len() + 1, source.num_nodes());
+            assert_eq!(host.device, DeviceId::cpu());
+            assert_eq!(host.nodes, [tail]);
+            let [edge] = plan.transfers.as_slice() else {
+                panic!("the mixed cover needs one Device-to-Host copy");
+            };
+            assert_eq!(
+                (edge.value, edge.from, edge.to),
+                (y, priced_device, DeviceId::cpu())
+            );
+            device.device
+        } else {
+            let [part] = plan.partitions.as_slice() else {
+                panic!("expected a complete Host or Device region");
+            };
+            assert!(plan.transfers.is_empty());
+            part.device
         };
-        let selected_device = part.device;
         assert_eq!(
             selected_device,
             if on_device {
@@ -1114,9 +1181,19 @@ fn check_rocm_unpinned_whole_covers(
         }
         assert_eq!(
             report.public_device_copies.len(),
-            if on_device { 2 } else { 0 }
+            if on_device {
+                if with_host_tail { 1 } else { 2 }
+            } else {
+                0
+            }
         );
-        assert!(plan.transfers.is_empty());
+        if on_device && with_host_tail {
+            let copy_cost = Some(Cost::estimate(Duration::from_nanos(1_008), 8));
+            assert_eq!(report.public_device_copies[0].value, x);
+            assert_eq!(report.public_device_copies[0].to, priced_device);
+            assert_eq!(report.public_device_copies[0].cost, copy_cost);
+            assert_eq!(report.partitions[1].estimated_transfer_in_cost, copy_cost);
+        }
         assert!(
             ledgers[..ledgers.len() - 1]
                 .iter()
@@ -1125,7 +1202,9 @@ fn check_rocm_unpinned_whole_covers(
         let x = Tensor::from_f32(&[2], &[-3., 2.])?;
         let output = session.run(&[("x", &x)])?[0].to_vec_f32();
         assert_eq!(output.len(), 2);
-        for (actual, expected) in output.iter().zip([54_f32.sqrt(), 8_f32.sqrt()]) {
+        let expected =
+            [54_f32.sqrt(), 8_f32.sqrt()].map(|value| if with_host_tail { -value } else { value });
+        for (actual, expected) in output.iter().zip(expected) {
             assert!(
                 (actual - expected).abs() <= 2e-6,
                 "opset {opset} on {selected_device:?}: got {actual}, expected {expected}",
