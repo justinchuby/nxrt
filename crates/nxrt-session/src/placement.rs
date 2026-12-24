@@ -1067,10 +1067,6 @@ impl PlacementPlanner {
             tracing::trace!("keeping legacy placement for budgeted or governed Host custody");
             return Ok(None);
         }
-        let fixed_owner = owners
-            .first()
-            .copied()
-            .filter(|_| owners.len() == 1 && (ownership_pinned || self.candidates.len() > 1));
         if owners.is_empty() {
             return Ok(None);
         }
@@ -1084,15 +1080,22 @@ impl PlacementPlanner {
             .iter()
             .map(|candidate| (candidate.ep, candidate))
             .collect();
-        // A compile-only cohort has no legacy leaf assignment to preserve.
-        // Compare its complete covers even when an EP only offers fused
-        // regions or cannot report comparable work.
-        let region_only_comparison = fixed_owner.is_none()
-            && !excluded_exclusive
+        let region_only_owners = !excluded_exclusive
             && crate::hetero::is_plain_region_source(&source)
             && owners.iter().all(|ep| {
                 crate::hetero::requires_closed_source_regions(candidates[ep].provider.as_ref())
             });
+        // A sole compile-only provider already fixes ownership without a
+        // pin. Its complete cover can still contain several closed regions.
+        let sole_compile_only =
+            self.candidates.len() == 1 && region_only_owners && !source.nodes().is_empty();
+        let fixed_owner = owners.first().copied().filter(|_| {
+            owners.len() == 1
+                && (ownership_pinned || self.candidates.len() > 1 || sole_compile_only)
+        });
+        // A compile-only cohort has no legacy leaf assignment to preserve.
+        // Compare its complete covers even without singleton offers or prices.
+        let region_only_comparison = fixed_owner.is_none() && region_only_owners;
         if fixed_owner.is_none()
             && (!can_compare_covers
                 || (unpinned
@@ -1101,7 +1104,9 @@ impl PlacementPlanner {
         {
             return Ok(None);
         }
-        let priority_only = region_only_comparison && unpinned && !context.compare_unpinned_covers;
+        let priority_only = (region_only_comparison || sole_compile_only)
+            && unpinned
+            && !context.compare_unpinned_covers;
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
@@ -1496,11 +1501,10 @@ impl PlacementPlanner {
                 || !hard.pins.is_empty()
                 || !hard.excluded.is_empty()
                 || context.compare_unpinned_covers
-                || (provider_slots.len() > 1
-                    && provider_slots.iter().all(|slot| {
-                        implicit_host_compiler(slot.provider.as_ref())
-                            && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                    }))) {
+                || provider_slots.iter().all(|slot| {
+                    implicit_host_compiler(slot.provider.as_ref())
+                        && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
+                })) {
             if let Some(ep) = hard.exclusive {
                 if effective_budgets[&ep].is_none()
                     && let Some(slot) = provider_slots.iter().find(|slot| {
