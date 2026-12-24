@@ -159,6 +159,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     hifi_gan::LEGACY,
     waveform::HUBERT,
     idefics3::REGISTRATION,
+    crate::muse_spark_audio::REGISTRATION,
+    crate::muse_spark_audio::PARENT,
     FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
     layoutlm::REGISTRATION,
     levit::REGISTRATION,
