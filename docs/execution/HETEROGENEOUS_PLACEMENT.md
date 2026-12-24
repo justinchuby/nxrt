@@ -953,6 +953,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   sibling lanes record independently on the same mixed program. Retiring
   and dropping the verify lane leaves the primary replaying, and outputs
   already returned to the caller remain valid.
+  The GPU-free `declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry`
+  fixture checks a separate case: a clean verify recording decline leaves
+  the primary replaying, while an explicit verify retry reuses its prepared
+  bindings and does not change outputs published by either lane.
 - `enable_fixed_sequence_reuse` cancels a pending default recording and
   keeps fixed eager execution, including eligible cuts that cross an earlier
   eager release. It does not retire already captured graphs.
