@@ -155,12 +155,14 @@ All Device covers that need resident inputs require a
 stream-aware factory, including mixed covers and those that reuse an upload.
 Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
-probe. After all whole candidates decline, if legacy discovery cannot cover
-the graph or only finds the implicit completion CPU without an existing whole
-fallback, an opted-in governed Device can use closed Host regions from its
-original CPU context. If a fallback is configured, it must be that exact
-context; otherwise the context must be a provider in the caller's ordered
-list. The implicit completion CPU does not authorize this retry.
+probe. After all whole candidates decline, an opted-in governed Device can
+retry with closed Host regions if legacy discovery cannot cover the graph.
+The same retry is allowed when legacy discovery only finds the implicit
+completion CPU, provided there is no configured whole fallback or CUDA primary.
+The retry uses the Device provider's original CPU context. If a fallback is
+configured, it must be that exact context; otherwise the context must be a
+provider in the caller's ordered list. The implicit completion CPU is not
+eligible as the Host context.
 This keeps both original provider slots and requires mixed placement without
 caller resources or shared weights. The
 `governed_rocm_orders_device_regions_around_a_listed_host` fixture checks the
