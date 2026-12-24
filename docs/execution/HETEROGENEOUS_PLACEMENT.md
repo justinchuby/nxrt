@@ -288,6 +288,9 @@ Host calls cumulatively while leaving verified Device calls unexpanded.
 A failed audit leaves compatibility placement available.
 `governed_cuda_charges_only_portable_host_calls_in_a_pinned_q8_cover` checks
 this boundary with two Host calls on a physical CUDA/CPU cover.
+With no pins, a compile-only cohort can search closed covers of a flat live
+function source after the full portable expansion audit. Whole and Host-first
+priority remain unchanged; no unassigned call is exempted from the audit.
 For unprepared sources without live function calls, legacy priority and scored
 discovery skip compile-only leaf queries, including for custom-domain operators
 and when reporting the first uncovered node. Runtime artifacts and markers
