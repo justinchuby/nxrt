@@ -202,7 +202,6 @@ impl ExecutionProvider for AcceleratorEp {
     }
 
     fn resource_domain(&self) -> Option<&nxrt_ep_api::resources::ResourceDomain> {
-        self.host_compiler_forks.as_ref()?;
         self.inner.resource_domain()
     }
 
@@ -16379,6 +16378,11 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
+    use nxrt_ep_api::resources::ExecutionResources;
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
     let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
     let values: Vec<_> = graph.values().keys().collect();
     for id in values {
@@ -16392,40 +16396,70 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
         output_values: bridge.output_values().collect(),
         lowered_work: None,
     };
-    let make_host = || {
+    let make_host = |memory: Option<&CpuMemoryResources>| {
         let mut host = AcceleratorEp::new(vec![]);
         host.device = DeviceId::cpu();
         host.host_model_paths = Some(ModelPathLog::default());
         host.host_offers = Some(Vec::new());
         host.host_retained_offers = Some(vec![bridge_offer.clone()]);
         host.return_host_artifact = true;
+        if let Some(memory) = memory {
+            host.inner = CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap();
+        }
         Arc::new(host)
     };
-    for (hetero, same_host, whole_fallback) in [
-        (true, true, false),
-        (false, true, false),
-        (true, false, false),
-        (true, true, true),
+    for (hetero, same_host, whole_fallback, scoped) in [
+        (true, true, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+        (true, false, false, true),
+        (true, true, true, true),
     ] {
-        let label = format!("ordered-implicit-cpu-{hetero}-{same_host}-{whole_fallback}");
+        let label = format!("ordered-implicit-cpu-{hetero}-{same_host}-{whole_fallback}-{scoped}");
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
             &label,
             "plugin_ordered_regions.c",
         );
         let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
-        let context = make_host();
+        let memory = scoped.then(|| {
+            let manager = ProcessMemoryManager::new().unwrap();
+            let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                DeviceKey::HOST,
+                0,
+                1 << 20,
+                0,
+            )));
+            CpuMemoryResources::default()
+                .with_buffer_memory(CpuBufferMemory::governed(&manager, governor).unwrap())
+                .unwrap()
+        });
+        let context = make_host(memory.as_ref());
         let listed = if same_host {
             context.clone()
         } else {
-            make_host()
+            make_host(memory.as_ref())
         };
+        let resources = scoped.then(|| {
+            Arc::new(
+                ExecutionResources::new(context.resource_domain().unwrap().clone(), Vec::new())
+                    .unwrap(),
+            )
+        });
         let plugin = Arc::new(
             crate::PluginExecutionProvider::new(fixture.spec().clone(), context.clone())
                 .unwrap()
                 .with_mixed_device_placement(0)
                 .unwrap(),
         );
-        let fallback = whole_fallback.then(|| cpu_slot(2).provider);
+        let fallback = whole_fallback.then(|| -> Arc<dyn ExecutionProvider> {
+            if let Some(memory) = &memory {
+                Arc::new(CpuExecutionProvider::initialized_with_resources(memory.clone()).unwrap())
+            } else {
+                cpu_slot(2).provider
+            }
+        });
         if hetero && same_host && !whole_fallback {
             let slots = [
                 ProviderPlacement {
@@ -16446,17 +16480,24 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
         let built = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights(),
-            crate::ExecutionProviderOrder::new(listed).then(plugin),
+            crate::ExecutionProviderOrder::new(listed.clone()).then(plugin),
             false,
             hetero,
             fallback.clone(),
-            None,
+            resources.clone(),
             &OnnxLoadLimits::default(),
         );
         if hetero && same_host && !whole_fallback {
             let mut session = built.expect("the implicit CPU cannot mask a listed closed cover");
             let owner: Arc<dyn ExecutionProvider> = context.clone();
             assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+            if let Some(resources) = &resources {
+                let host = session.native_regions().next().unwrap();
+                assert!(
+                    host.execution_resources()
+                        .is_some_and(|bound| Arc::ptr_eq(bound, resources))
+                );
+            }
             let plan = &session.routing().unwrap().program.plan;
             assert_eq!(plan.partitions.len(), 3);
             assert_eq!(
@@ -16506,6 +16547,7 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
                 );
             }
             assert!(context.compiled_host_claims.lock().unwrap().is_empty());
+            assert!(listed.compiled_host_claims.lock().unwrap().is_empty());
             assert_eq!(stats()[3], 0);
         }
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);

@@ -715,11 +715,7 @@ pub(super) fn try_build_ordered_device_host_cover(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> Result<Option<SessionPlan>> {
-    if !mode.hetero_enabled
-        || mode.require_cuda
-        || selected.execution_resources.is_some()
-        || selected.shared_weights.is_some()
-    {
+    if !mode.hetero_enabled || mode.require_cuda || selected.shared_weights.is_some() {
         return Ok(None);
     }
     let Some((fallback_slot, requested)) = slots.split_last() else {
@@ -737,14 +733,6 @@ pub(super) fn try_build_ordered_device_host_cover(
     if explicit_mixed_cpu_owner(hosts).is_none() {
         return Ok(None);
     }
-    let build = DeviceBuild {
-        shared_weights: None,
-        limits: &selected.load_limits,
-        model_path: selected.model_path.as_deref(),
-        preparation: mode.preparation,
-        log_growing_symbols: mode.log_growing_symbols,
-        resources: None,
-    };
     for slot in requested {
         let Some(CertifiedDevice {
             plugin,
@@ -767,6 +755,20 @@ pub(super) fn try_build_ordered_device_host_cover(
             .find(|host| Arc::ptr_eq(plugin.host_context(), &host.provider))
         else {
             continue;
+        };
+        // The plugin delegates its resource domain to this exact Host
+        // context. A private compiler fork must preserve that domain.
+        let build = DeviceBuild {
+            shared_weights: None,
+            limits: &selected.load_limits,
+            model_path: selected.model_path.as_deref(),
+            preparation: mode.preparation,
+            log_growing_symbols: mode.log_growing_symbols,
+            resources: crate::executor::bind_execution_resources(
+                slot.provider.as_ref(),
+                weights,
+                selected.execution_resources.as_ref(),
+            )?,
         };
         nxrt_loader::validate_native_operators(graph)?;
         // Rediscover after the whole declines; their temporary offers do not
