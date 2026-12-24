@@ -3788,6 +3788,87 @@ fn check_governed_cuda_relu_work(
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_whole_cover_keeps_default_capture() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+    use nxrt_session::{ExecutionProviderOrder, PlacementControl};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let cuda = Arc::new(
+        governed_legacy_provider_with_host(
+            ledger.clone(),
+            PluginDeviceGeometry::Static,
+            host.clone(),
+        )?
+        .with_mixed_device_placement(64 << 10)?,
+    );
+    let mut graph = relu_graph(2);
+    graph.set_opset_import("", 29);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(cuda).then(host))
+        .placement_control(PlacementControl::new())
+        .build()?;
+    let plan = session.heterogeneous_plan().unwrap();
+    let [region] = plan.partitions.as_slice() else {
+        panic!("one closed CUDA region should cover the full graph");
+    };
+    assert_eq!(region.ep, EpId(0));
+    assert_eq!(region.device.device_type, DeviceType::Cuda);
+    assert!(plan.transfers.is_empty());
+
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let _span = trace.span("test.governed_whole_cuda_default_capture", "test");
+    let mut lane = session.execution_lane();
+    let phases = [
+        "session.fixed_device_sequence_run",
+        "session.fixed_device_sequence_prepare",
+        "session.device_sequence_replay",
+    ];
+    for (index, values) in [[-1., 3.], [4., -2.], [7., -5.]].into_iter().enumerate() {
+        let x = Tensor::from_f32(&[2], &values)?;
+        assert_eq!(
+            lane.run(&[("x", &x)])?[0].to_vec_f32(),
+            values.map(|x| x.max(0.)),
+        );
+        assert_eq!(
+            lane.captured_device_sequence_count(),
+            usize::from(index > 0)
+        );
+        let recorded = events.events();
+        let dispatch: Vec<_> = recorded
+            .iter()
+            .filter(|event| {
+                phases.contains(&event.name.as_str()) || event.name == "session.device_sequence"
+            })
+            .collect();
+        assert_eq!(dispatch.len(), index + 1);
+        assert_eq!(dispatch[index].name, phases[index]);
+        let args = dispatch[index].args.as_ref().unwrap();
+        assert_eq!(args["calls"].as_u64(), Some(1));
+        if index == 1 {
+            assert_eq!(args["captured"].as_bool(), Some(true));
+        }
+    }
+    assert!(ledger.used(Tier::Device) > 0);
+    drop(lane);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_compares_costed_unary_region_with_host() -> Result<(), Box<dyn std::error::Error>>
 {
     use nxrt_cost_model::{DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
