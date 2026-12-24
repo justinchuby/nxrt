@@ -1977,15 +1977,21 @@ impl SessionPlan {
                         budget: Option<&mut usize>,
                         raw_candidates: bool|
          -> Result<Option<Vec<_>>> {
-            if geometry.needs_cut_proof()
+            let ports = claims
+                .iter()
+                .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
+                .copied();
+            if budget.is_some() && !raw_candidates && !require_complete_cover {
+                // This entire complement must be bindable. Unlike raw
+                // recovery, we cannot drop a Device region from the batch.
+                if let Err(reason) = StrictDeviceProbe::validate_static_ports(graph, ports) {
+                    tracing::trace!(%reason, "declining unbindable Host-first Device complement");
+                    return Ok(None);
+                }
+            } else if !raw_candidates
+                && geometry.needs_cut_proof()
                 && assignment
-                    .admit_geometry(validate_static_values(
-                        graph,
-                        claims
-                            .iter()
-                            .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
-                            .copied(),
-                    ))?
+                    .admit_geometry(validate_static_values(graph, ports))?
                     .is_none()
             {
                 return Ok(None);
