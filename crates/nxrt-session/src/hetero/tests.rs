@@ -2453,7 +2453,7 @@ fn fixed_host_placement_does_not_retry_a_selected_compile_failure() {
 }
 
 #[test]
-fn default_explicit_placement_keeps_a_sole_compile_only_host_on_closed_regions() {
+fn default_explicit_placement_keeps_single_owner_closed_regions() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
 
@@ -2473,24 +2473,31 @@ fn default_explicit_placement_keeps_a_sole_compile_only_host_on_closed_regions()
             .model_graph(graph.clone(), weights.clone())
             .execution_provider(provider)
     };
-    let mut session = builder(cpu.clone())
-        .placement_control(PlacementControl::new())
-        .build()
-        .expect("an explicit default control can select a complete cover from the only owner");
-    let plan = session.heterogeneous_plan().unwrap();
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(
-        plan.partitions
-            .iter()
-            .map(|part| (part.ep, part.nodes.as_slice()))
-            .collect::<Vec<_>>(),
-        [(EpId(0), &[head][..]), (EpId(0), &[tail])]
-    );
-    assert!(plan.transfers.is_empty());
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    let outputs = session.run(&[("x", &input)]).unwrap();
-    assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 4.]);
-    assert_eq!(outputs[1].to_vec_f32(), [1., -2., 3., -4.]);
+    let order = crate::ExecutionProviderOrder::new(cpu.clone());
+    for order in [
+        order.clone(),
+        order.then(linked_compile_only_cpu(&weights, limits)),
+    ] {
+        let mut session = builder(cpu.clone())
+            .execution_providers(order)
+            .placement_control(PlacementControl::new())
+            .build()
+            .expect("one provider can cover the graph with multiple compiled regions");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.partitions
+                .iter()
+                .map(|part| (part.ep, part.nodes.as_slice()))
+                .collect::<Vec<_>>(),
+            [(EpId(0), &[head][..]), (EpId(0), &[tail])]
+        );
+        assert!(plan.transfers.is_empty());
+        let outputs = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 4.]);
+        assert_eq!(outputs[1].to_vec_f32(), [1., -2., 3., -4.]);
+    }
 
     let costed = builder(cpu.clone())
         .option("optimization", "none")
@@ -2567,17 +2574,12 @@ fn default_explicit_placement_prefers_closed_regions_for_standard_onnx_ml() {
         if candidate_count == 2 {
             order = order.then(linked_compile_only_cpu(&weights, limits));
         }
-        let built = crate::InferenceSession::builder()
+        let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order)
             .placement_control(PlacementControl::new())
-            .build();
-        if candidate_count == 2 && !crate::session_build::hetero_placement_env_enabled(true) {
-            assert!(matches!(built, Err(SessionError::UnsupportedOp { .. })));
-            continue;
-        }
-        let mut session =
-            built.expect("standard ONNX-ML should use the first complete closed cover");
+            .build()
+            .expect("standard ONNX-ML should use the first complete closed cover");
         let plan = session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert_eq!(plan.node_placement[&scale], EpId(0));
@@ -2823,11 +2825,17 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     };
     let result = build(order.clone(), PlacementControl::new());
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
-        assert!(matches!(
-            builder(order, PlacementControl::new()).build(),
-            Err(SessionError::UnsupportedOp { .. })
-        ));
+        let unpriced = builder(order, PlacementControl::new()).build();
+        for result in [result, unpriced] {
+            let error = result.err().expect("a split-only cover must decline");
+            assert!(
+                matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                    if placement_summary.contains("forbids mixed covers")),
+                "{error}"
+            );
+        }
+        assert_eq!(counts(), [0; 3]);
+        assert_eq!(work_requests.load(Ordering::SeqCst), 0);
         return;
     }
     let mut session =
@@ -3272,12 +3280,9 @@ fn compile_only_host_placement_preserves_covers_without_exclusive_offers() {
         if calibrated {
             builder = builder.placement_cost_model(PlacementCostModel::new());
         }
-        let result = builder.build();
-        if !private_body && !crate::session_build::hetero_placement_env_enabled(true) {
-            assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
-            continue;
-        }
-        let mut session = result.expect("a declined exclusive offer cannot block a Host cover");
+        let mut session = builder
+            .build()
+            .expect("a declined exclusive offer cannot block a single-provider Host cover");
         let plan = session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert!(plan.partitions.iter().all(|region| region.ep == EpId(1)));
@@ -8497,6 +8502,114 @@ fn private_symbolic_host_graph() -> Graph {
 }
 
 #[test]
+fn costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cover() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut graph = private_symbolic_host_graph();
+    let x = graph.inputs()[0];
+    let negated = graph.create_named_value("negated", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![negated]));
+    graph.add_output(negated);
+
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
+                .then(linked_compile_only_cpu(&weights, limits)),
+        )
+        .option("optimization", "none")
+        .placement_cost_model(PlacementCostModel::new())
+        .placement_control(PlacementControl::new())
+        .build()
+        .expect("pricing cannot require a whole offer when one owner covers both branches");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(plan.partitions.len(), 2);
+    assert!(plan.partitions.iter().all(|region| region.ep == EpId(0)));
+    assert!(plan.transfers.is_empty());
+    let input = Tensor::from_f32(&[4], &[-1., 0., 2., 0.]).unwrap();
+    let output = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(output[0].to_vec_i64(), [1, 2]);
+    assert_eq!(output[1].to_vec_f32(), [1., 0., -2., 0.]);
+}
+
+#[test]
+fn homogeneous_host_search_reserves_a_later_whole_offer() {
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+
+    struct IncompleteOffers;
+    impl nxrt_ep_api::GraphKernelCompiler for IncompleteOffers {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            _: &dyn ExecutionProvider,
+            _: &[&[NodeId]],
+            _: nxrt_ep_api::TensorBodyOutputStorage,
+            _: nxrt_ep_api::GraphKernelScope,
+            _: nxrt_ep_api::HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            let prefix = graph
+                .nodes()
+                .values()
+                .find(|node| node.op_type == "Neg")
+                .unwrap();
+            let offer = SourceRegionClaim {
+                node_ids: vec![prefix.id()],
+                input_values: prefix.input_values().collect(),
+                output_values: prefix.output_values().collect(),
+                lowered_work: None,
+            };
+            Ok(vec![offer; 80])
+        }
+
+        fn compile(
+            &self,
+            _: nxrt_ep_api::GraphKernelRequest<'_>,
+            _: Arc<dyn ExecutionProvider>,
+            _: &[Vec<usize>],
+            _: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            panic!("an incomplete provider must not compile");
+        }
+    }
+
+    let (graph, _) = private_symbolic_host_graph_with_negation();
+    let weights = weights();
+    let first = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(IncompleteOffers)),
+    );
+    let second = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(crate::ExecutionProviderOrder::new(first).then(second))
+        .option("optimization", "none")
+        .placement_cost_model(PlacementCostModel::new())
+        .placement_control(PlacementControl::new())
+        .build()
+        .expect("an earlier slot exhausting local search must not hide a later whole offer");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [region] = plan.partitions.as_slice() else {
+        panic!("the later provider offered a whole program");
+    };
+    assert_eq!(region.ep, EpId(1));
+    assert!(plan.is_compiled_host_cover());
+    assert!(plan.transfers.is_empty());
+    let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+        [1, 1]
+    );
+}
+
+#[test]
 fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
     let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
     let coords = graph.node(nonzero).output_values().next().unwrap();
@@ -8591,19 +8704,21 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             .placement_control(control)
             .build();
         let mixed = crate::session_build::hetero_placement_env_enabled(true);
-        if !mixed && optimization == "none" && !pin && !exposed && !related {
+        if !mixed && !pin && !exposed && !related {
             let session = result.expect("opting out of mixed placement still allows a whole cover");
             let plan = session.heterogeneous_plan().unwrap();
-            let [region] = plan.partitions.as_slice() else {
-                panic!("opt-out requires one whole region for the private dynamic edge");
-            };
-            assert_eq!(region.ep, EpId(1));
+            assert!(plan.partitions.iter().all(|region| region.ep == EpId(1)));
+            assert!(
+                plan.partitions
+                    .iter()
+                    .any(|region| region.nodes.contains(&nonzero) && region.nodes.contains(&shape))
+            );
             assert!(plan.is_compiled_host_cover());
             assert!(plan.transfers.is_empty());
             assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
             continue;
         }
-        if mixed && (exposed || related) {
+        if exposed || related {
             let error = result
                 .err()
                 .expect("invalid Host geometry must reject the cover");
