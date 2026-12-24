@@ -14,8 +14,8 @@ use nxrt_session::hetero::{
     plan_with_selected_host_regions,
 };
 use nxrt_session::{
-    EpCandidate, ExecutionProviderOrder, InferenceSession, OnnxLoadLimits, PluginExecutionProvider,
-    SessionError, Tensor,
+    EpCandidate, ExecutionProviderOrder, InferenceSession, OnnxLoadLimits, PlacementControl,
+    PluginExecutionProvider, RegionSelector, SessionError, Tensor,
 };
 
 struct InlineInitializers;
@@ -505,6 +505,8 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     assert_eq!(outputs[1].to_vec_f32(), [5., 1.]);
     assert_eq!(unsafe { compiled() } - before, 23);
 
+    check_host_cover_storage_context(provider.clone(), &providers[1])?;
+
     let mut automatic = InferenceSession::from_graph_with_provider(
         private_nonzero_graph(),
         Arc::new(Default::default()),
@@ -523,6 +525,82 @@ fn host_offers_compile_only_when_placement_accepts_them() -> Result<(), Box<dyn 
     assert_eq!(automatic.run(&[("x", &x)])?[0].to_vec_f32(), [2., 4.]);
     let x = Tensor::from_f32(&[4], &[1., 1., 0., 1.])?;
     assert_eq!(automatic.run(&[("x", &x)])?[0].to_vec_f32(), [2., 6.]);
+    Ok(())
+}
+
+fn check_host_cover_storage_context(
+    plugin: Arc<PluginExecutionProvider>,
+    exact_host: &ProviderPlacement,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, sum, negated, y] = ["x", "sum", "negated", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.add_input(x);
+    graph.add_output(y);
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(x)],
+        vec![sum],
+    ));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sum)], vec![negated]));
+    let mul = graph.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(negated), Some(x)],
+        vec![y],
+    ));
+    let plugin_ep = EpId(0);
+    let host_ep = exact_host.ep;
+    let control = PlacementControl::new()
+        .pin_region(RegionSelector::Nodes([add, mul].into()), plugin_ep)
+        .pin_region(RegionSelector::Nodes([neg].into()), host_ep);
+    let independent_host = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    for (cpu, expected_copies) in [
+        (exact_host.provider.clone(), Vec::new()),
+        (
+            independent_host,
+            vec![(sum, plugin_ep, host_ep), (negated, host_ep, plugin_ep)],
+        ),
+    ] {
+        assert_eq!(cpu.device_id(), exact_host.provider.device_id());
+        let offers = HostRegionOffers::query_with_control(
+            &graph,
+            Arc::new(Default::default()),
+            None,
+            vec![
+                EpCandidate::from_provider(plugin_ep, plugin.clone()),
+                EpCandidate::from_provider(host_ep, cpu),
+            ],
+            &OnnxLoadLimits::default(),
+            control.clone(),
+        )?;
+        #[allow(
+            clippy::result_large_err,
+            reason = "Host cover admission callbacks use the session's error type"
+        )]
+        let cover = offers.search(Default::default(), control.clone(), |_| Ok(true))?;
+        let plan = cover.plan();
+        assert_eq!(plan.partitions.len(), 3);
+        assert_eq!(plan.node_placement[&add], plugin_ep);
+        assert_eq!(plan.node_placement[&neg], host_ep);
+        assert_eq!(plan.node_placement[&mul], plugin_ep);
+        assert_eq!(
+            plan.transfers
+                .iter()
+                .map(|edge| (edge.value, edge.from_ep, edge.to_ep))
+                .collect::<Vec<_>>(),
+            expected_copies
+        );
+        let mut session = cover.into_session()?;
+        for (x, y) in [([1., -2.], [-2., -8.]), ([3., 0.], [-18., 0.])] {
+            let x = Tensor::from_f32(&[2], &x)?;
+            assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), y);
+        }
+    }
     Ok(())
 }
 

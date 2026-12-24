@@ -1,3 +1,4 @@
+use nxrt_ep_api::EpId;
 use nxrt_ep_api::abi::{NativePluginSpec, PluginPlacement, is_plugin_fused_node};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
@@ -105,8 +106,14 @@ fn cost_declined_host_regions_do_not_compile() -> Result<(), Box<dyn std::error:
     assert_eq!(outputs[1].to_vec_f32(), [32., 75.]);
 
     let mut whole = build(0)?;
-    assert!(whole.heterogeneous_placement_report().is_none());
-    assert!(whole.graph().nodes().values().all(is_plugin_fused_node));
+    let plan = whole
+        .heterogeneous_plan()
+        .expect("both accepted offers form one provider's compiled cover");
+    assert_eq!(plan.partitions.len(), 2);
+    assert_eq!(plan.node_placement.len(), graph.num_nodes());
+    assert!(plan.node_placement.values().all(|&ep| ep == EpId(0)));
+    assert!(plan.transfers.is_empty());
+    assert!(!whole.graph().nodes().values().any(is_plugin_fused_node));
     assert_eq!(unsafe { compiled() } - before, 5);
     let outputs = whole.run(&inputs)?;
     assert_eq!(outputs[0].to_vec_f32(), [6., 8.]);

@@ -959,6 +959,10 @@ Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
 the producer's allocation and owner.
+The shared mock plugin exercises the same closed cover with both allocator
+relationships. A fork of the plugin's configured CPU context borrows both
+boundaries with no planned transfers. An independent CPU at the same device ID
+plans two Host boundary copies.
 
 Native regions borrow dense interior buffers directly from their owners.
 The compiler checks output order before slot-based writes. Inputs carry the
