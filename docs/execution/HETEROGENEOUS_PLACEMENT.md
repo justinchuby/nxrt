@@ -281,6 +281,8 @@ With mixed placement enabled, a compile-only cohort can also compare closed
 split covers if every live function call is pinned to one Device that verifies
 it natively. The Host remainder has no calls to expand and can keep private
 symbolic values behind proved fixed cuts.
+`governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail` checks this
+CUDA/Native CPU cover against the source budget and one fixed transfer.
 For unprepared sources without live function calls, legacy priority and scored
 discovery skip compile-only leaf queries, including for custom-domain operators
 and when reporting the first uncovered node. Runtime artifacts and markers

@@ -3798,8 +3798,6 @@ fn governed_cuda_completes_partially_pinned_custom_source_cover()
     use nxrt_session::{
         DevicePreference, ExecutionProviderOrder, PlacementControl, RegionSelector,
     };
-    use std::time::{Duration, Instant};
-
     let weights = Arc::new(nxrt_loader::WeightStore::new());
     let host = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())?
@@ -3909,17 +3907,191 @@ fn governed_cuda_completes_partially_pinned_custom_source_cover()
         }
     }
     assert!(ledger.used(Tier::Device) > before_runs);
-    let wait_for_charge = |expected| {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while ledger.used(Tier::Device) != expected && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert_eq!(ledger.used(Tier::Device), expected);
-    };
     drop(lane);
-    wait_for_charge(before_runs);
+    wait_for_device_charge(&ledger, before_runs);
     drop(session);
-    wait_for_charge(0);
+    wait_for_device_charge(&ledger, 0);
+    Ok(())
+}
+
+fn wait_for_device_charge(ledger: &nxrt_memory_governor::LeaseLedger, expected: u64) {
+    use nxrt_memory_api::Tier;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ledger.used(Tier::Device) != expected && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(ledger.used(Tier::Device), expected);
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::{EpId, abi::GovernedDeviceMemory};
+    use nxrt_ir::{DeviceId, Dim, dequantize_packed::Format, gguf_functions};
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_session::{ExecutionProviderOrder, OnnxLoadLimits, PlacementControl, RegionSelector};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 32]));
+    let w = graph.create_named_value("packed", DataType::Uint8, static_shape([68]));
+    let projected = graph.create_named_value("projected", DataType::Float32, static_shape([2, 2]));
+    let count = graph.intern_symbol("nonzeros");
+    let coords = graph.create_named_value(
+        "coordinates",
+        DataType::Int64,
+        vec![Dim::Static(2), Dim::Symbolic(count)],
+    );
+    let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    graph.add_input(x);
+    graph.set_outputs(vec![projected, shape]);
+    let mut bytes = Vec::new();
+    for code in [1, 2] {
+        bytes.extend_from_slice(&0x3c00_u16.to_le_bytes());
+        bytes.extend([code; 32]);
+    }
+    graph.set_initializer(
+        w,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![bytes.len()],
+            bytes,
+        ))),
+    );
+    let declaration = gguf_functions::packed_mul_mat(Format::Q8_0, 2, 32).unwrap();
+    let mut call = Node::new(
+        NodeId(0),
+        &declaration.name,
+        vec![Some(x), Some(w)],
+        vec![projected],
+    );
+    call.set_domain(&declaration.domain);
+    call.overload.clone_from(&declaration.overload);
+    call.version = Some(gguf_functions::VERSION);
+    let projection = graph.insert_node(call);
+    let nonzero = graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(projected)],
+        vec![coords],
+    ));
+    let shape_node = graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(coords)],
+        vec![shape],
+    ));
+    let function = nxrt_loader::build_model_function(&declaration, Some(12), Arc::from([]))?;
+    let source_nodes =
+        graph.num_nodes() + function.declaration.node.len() + function.body.num_nodes();
+    graph.model_functions.insert(function.key(), function);
+    let limits = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
+        ..OnnxLoadLimits::default()
+    };
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let memory = GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?;
+    // SAFETY: the hardware runner supplies the matching first-party CUDA plugin.
+    let spec = unsafe {
+        nxrt_session::plugin_interop::cuda::configured_device_spec(
+            cuda_plugin_path()?,
+            memory,
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let cuda = Arc::new(
+        PluginExecutionProvider::new(spec, host.clone())?.with_mixed_device_placement(64 << 10)?,
+    );
+    let mut reference = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .device(nxrt_session::DevicePreference::Cpu)
+        .build()?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(cuda))
+        .load_limits(limits)
+        .option("optimization", "none")
+        .placement_control(
+            PlacementControl::new().pin_region(RegionSelector::Nodes([projection].into()), EpId(1)),
+        )
+        .build()?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("expected the closed CUDA/Host cover");
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected the original packed call and one Host remainder");
+    };
+    assert_eq!(
+        (device.ep, device.device, device.nodes.as_slice()),
+        (
+            EpId(1),
+            DeviceId::new(DeviceType::Cuda, 0),
+            &[projection][..]
+        ),
+    );
+    assert_eq!(
+        (host.ep, host.device, host.nodes.as_slice()),
+        (EpId(0), DeviceId::cpu(), &[nonzero, shape_node][..]),
+    );
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("only the fixed projection output can cross from CUDA to Host");
+    };
+    assert_eq!(
+        (edge.value, edge.from_ep, edge.to_ep),
+        (projected, EpId(1), EpId(0))
+    );
+    let [upload] = session
+        .placement_plan()
+        .unwrap()
+        .public_device_copies
+        .as_slice()
+    else {
+        panic!("the Host tail's copy also serves the public projection");
+    };
+    assert_eq!(
+        (upload.value, upload.from, upload.to, upload.device_ep),
+        (x, DeviceId::cpu(), device.device, EpId(1))
+    );
+    assert_eq!(
+        session.graph().node(projection).domain(),
+        gguf_functions::DOMAIN
+    );
+    assert_eq!(
+        session.graph().value(coords).shape(),
+        [Dim::Static(2), Dim::Symbolic(count)]
+    );
+
+    let before_runs = ledger.used(Tier::Device);
+    let mut lane = session.execution_lane();
+    for (rows, expected_count) in [([0., 0.], 0), ([1., 0.], 2), ([1., -2.], 4)] {
+        let x = Tensor::from_f32(&[2, 32], &rows.map(|value| [value; 32]).concat())?;
+        let actual = lane.run(&[("x", &x)])?;
+        let expected = reference.run(&[("x", &x)])?;
+        assert_eq!(actual[1].to_vec_i64(), [2, expected_count]);
+        assert_eq!(actual.len(), expected.len());
+        for (device, cpu) in actual.iter().zip(&expected) {
+            assert_eq!(device.shape, cpu.shape);
+            assert_eq!(device.as_bytes(), cpu.as_bytes());
+        }
+    }
+    drop(lane);
+    wait_for_device_charge(&ledger, before_runs);
+    drop(session);
+    wait_for_device_charge(&ledger, 0);
     Ok(())
 }
 
