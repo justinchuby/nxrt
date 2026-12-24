@@ -3,7 +3,9 @@
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
 static bool allow_record;
-static uint8_t independent(void) { return 1; }
+static bool independent_enabled = true;
+void fixture_disable_independent_compute_infos(void) { independent_enabled = false; }
+static uint8_t independent(void) { return independent_enabled ? 1 : 0; }
 
 static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
     return mode == 20 && !dynamic_scratch && !deferred_negates && !deferred_relu && actual == &info && stream;

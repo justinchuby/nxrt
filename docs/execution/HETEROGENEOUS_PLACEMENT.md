@@ -244,8 +244,10 @@ Explicit placement can also use this search without pins or with multiple
 governed static Device registrations. For work not fully pinned, every
 non-excluded provider must belong to this cohort: the one compile-only Host
 registration or a governed static Device configured for mixed placement
-with that exact Host. If any slot needs a separate placement memory ceiling
-or governed Host custody, this search does not replace existing placement.
+with that exact Host. Each Device that can satisfy the pins must certify
+independent Compile batches before the search starts. If any slot needs a
+separate placement memory ceiling or governed Host custody, this search
+does not replace existing placement.
 The planner tries whole-remainder owners in provider order, then searches
 each eligible Device's split alternatives in order. Every proposal uses at
 most one Device registration and never introduces a Device-to-Device

@@ -837,6 +837,27 @@ fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
             || governed_device_cohort_host(providers.iter()).is_some())
 }
 
+fn certify_governed_cover_devices<'a>(
+    devices: impl Iterator<Item = &'a ProviderPlacement>,
+) -> Result<bool> {
+    for slot in devices {
+        let Some(plugin) = resident_device_plugin(slot.provider.as_ref()) else {
+            return Ok(false);
+        };
+        if !matches!(
+            plugin.device_placement()?,
+            Some(crate::plugin_provider::DevicePlacement::Governed(_))
+        ) {
+            tracing::trace!(
+                ep = slot.ep.0,
+                "keeping existing placement for a Device without independent Compile"
+            );
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
     provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
 }
@@ -1167,6 +1188,7 @@ impl PlacementPlanner {
                     .copied()
                     .filter(|slot| slot.ep != host.ep && fits_pins(host.ep, slot.ep))
                 && let Some(first_device) = devices.clone().next()
+                && certify_governed_cover_devices(devices.clone())?
             {
                 nxrt_loader::validate_native_source(&source)?;
                 let source_analyses = &*analyses

@@ -17110,17 +17110,17 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
             label,
             "plugin_ordered_regions.c",
         );
-        let (fixture, ledger, stats) = deferred_region_provider(path, profile);
+        let (fixture, ledger, stats) = deferred_region_provider(path.clone(), profile);
         let device = Arc::new(
             crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
                 .unwrap()
                 .with_mixed_device_placement(0)
                 .unwrap(),
         );
-        (dir, device, ledger, stats)
+        (dir, path, device, ledger, stats)
     };
-    let (_neg_dir, neg, neg_ledger, neg_stats) = make_device("cohort-neg", "priced-negating");
-    let (_relu_dir, relu, relu_ledger, relu_stats) = make_device("cohort-relu", "priced-relu");
+    let (_neg_dir, _, neg, neg_ledger, neg_stats) = make_device("cohort-neg", "priced-negating");
+    let (_relu_dir, _, relu, relu_ledger, relu_stats) = make_device("cohort-relu", "priced-relu");
     let mut graph = build_chain(&["Relu"]);
     for id in graph.values().keys().collect::<Vec<_>>() {
         graph.value_mut(id).set_shape(static_shape([1]));
@@ -17176,6 +17176,42 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+
+    let (_uncertified_dir, path, uncertified, _, uncertified_stats) =
+        make_device("cohort-uncertified", "priced-relu");
+    // SAFETY: this test owns the image; this setter changes only its
+    // independent Compile certification and retains no external data.
+    let image = unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_disable_independent_compute_infos\0")
+            .unwrap()();
+        image
+    };
+    assert!(matches!(
+        crate::InferenceSession::builder()
+            .model_graph(graph, weights)
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(uncertified)
+                    .then(cpu)
+                    .then(relu),
+            )
+            .placement_control(PlacementControl::new())
+            .build(),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(uncertified_stats()[3], 0);
+    let mut build_stats = [0; 3];
+    // SAFETY: the live fixture writes exactly three counters.
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+            .unwrap()(build_stats.as_mut_ptr());
+    }
+    assert_eq!(
+        build_stats[1], 0,
+        "uncertified Device received a region probe"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
