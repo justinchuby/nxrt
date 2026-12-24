@@ -104,6 +104,7 @@ pub use vision::clip_vision::{ImportedClipVision, import_clip_vision_checkpoint}
 pub use vision::dinov3_convnext::{
     ImportedDinov3ConvNextBackbone, import_dinov3_convnext_backbone_checkpoint,
 };
+pub use vision::glm_axial_vision::{ImportedGlm5NextVision, import_glm5_next_vision_checkpoint};
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
 pub use vision::qwen4_vision::{ImportedQwen4Vision, import_qwen4_vision_checkpoint};

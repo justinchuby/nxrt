@@ -1,4 +1,6 @@
 //! Packed patch transformer with axial rotary embeddings and frame-local attention.
+pub mod downsample;
+
 use super::{
     grid_rotary_positions::interpolate,
     spatial_conv::{parameter, shaped_parameter},
@@ -176,6 +178,14 @@ fn range(op: &mut OpBuilder<'_>, end: &Value) -> Result<Value> {
     op.onnx("Range", &[Input::I64(0), end.into(), Input::I64(1)], &[])
 }
 
+fn round_source(op: &mut OpBuilder<'_>, x: Value, dtype: DataType) -> Result<Value> {
+    if dtype == F32 {
+        return Ok(x);
+    }
+    let rounded = op.cast(&x, dtype)?;
+    op.cast(&rounded, F32)
+}
+
 struct FrameGeometry {
     padded_indices: Value,
     compact_indices: Value,
@@ -333,16 +343,73 @@ impl FrameGeometry {
         let cross = op.mul(&rotated, &self.sin)?;
         op.add(&direct, &cross)
     }
+
+    fn split_qkv(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        heads: i64,
+        head: i64,
+    ) -> Result<[Value; 3]> {
+        let packed = gather(op, x, (&self.padded_indices).into(), 0)?;
+        let qkv = op.reshape_to(&packed, &[0, 0, 3, heads, head])?;
+        let mut field = |i: i64| {
+            let x = gather(op, &qkv, i.into(), 2)?;
+            op.transpose(&x, &[0, 2, 1, 3])
+        };
+        Ok([field(0)?, field(1)?, field(2)?])
+    }
+
+    fn attend(
+        &self,
+        op: &mut OpBuilder<'_>,
+        [q, k, v]: [Value; 3],
+        head: i64,
+        hidden: i64,
+        dtype: DataType,
+    ) -> Result<Value> {
+        let q = self.rotate(op, &q, head)?;
+        let q = round_source(op, q, dtype)?;
+        let k = self.rotate(op, &k, head)?;
+        let k = round_source(op, k, dtype)?;
+        let k = op.transpose(&k, &[0, 1, 3, 2])?;
+        let score = op.matmul(&q, &k)?;
+        let score = round_source(op, score, dtype)?;
+        let scale = (head as f64).sqrt().recip() as f32;
+        let score = op.onnx("Mul", &[(&score).into(), scale.into()], &[])?;
+        let score = round_source(op, score, dtype)?;
+        let score = op.onnx(
+            "Where",
+            &[
+                (&self.keep_keys).into(),
+                (&score).into(),
+                f32::NEG_INFINITY.into(),
+            ],
+            &[],
+        )?;
+        let probability = op.onnx(
+            "Softmax",
+            &[(&score).into()],
+            &[("axis", Attribute::Int(-1))],
+        )?;
+        let probability = round_source(op, probability, dtype)?;
+        let v = op.onnx(
+            "Where",
+            &[(&self.keep_values).into(), (&v).into(), 0.0f32.into()],
+            &[],
+        )?;
+        let y = op.matmul(&probability, &v)?;
+        let y = round_source(op, y, dtype)?;
+        let y = op.transpose(&y, &[0, 2, 1, 3])?;
+        let y = op.reshape_to(&y, &[-1, hidden])?;
+        gather(op, &y, (&self.compact_indices).into(), 0)
+    }
 }
 
 impl GridRotaryVision {
     /// Implement the original floating storage/output boundaries while accumulating in Float32.
     fn round(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
-        if self.dtype == F32 {
-            return Ok(x);
-        }
-        let rounded = op.cast(&x, self.dtype)?;
-        op.cast(&rounded, F32)
+        round_source(op, x, self.dtype)
     }
 
     fn norm(&self, op: &mut OpBuilder<'_>, x: Value, norm: &GridRotaryNorm) -> Result<Value> {
@@ -386,48 +453,8 @@ impl GridRotaryVision {
         head: i64,
     ) -> Result<Value> {
         let qkv = self.linear(op, x, &block.qkv)?;
-        let packed = gather(op, &qkv, (&geometry.padded_indices).into(), 0)?;
-        let qkv = op.reshape_to(&packed, &[0, 0, 3, dim(self.layout.heads)?, head])?;
-        let mut field = |index: i64| {
-            let x = gather(op, &qkv, index.into(), 2)?;
-            op.transpose(&x, &[0, 2, 1, 3])
-        };
-        let (q, k, v) = (field(0)?, field(1)?, field(2)?);
-        let q = geometry.rotate(op, &q, head)?;
-        let q = self.round(op, q)?;
-        let k = geometry.rotate(op, &k, head)?;
-        let k = self.round(op, k)?;
-        let k = op.transpose(&k, &[0, 1, 3, 2])?;
-        let score = op.matmul(&q, &k)?;
-        let score = self.round(op, score)?;
-        let scale = (head as f64).sqrt().recip() as f32;
-        let score = op.onnx("Mul", &[(&score).into(), scale.into()], &[])?;
-        let score = self.round(op, score)?;
-        let score = op.onnx(
-            "Where",
-            &[
-                (&geometry.keep_keys).into(),
-                (&score).into(),
-                f32::NEG_INFINITY.into(),
-            ],
-            &[],
-        )?;
-        let probability = op.onnx(
-            "Softmax",
-            &[(&score).into()],
-            &[("axis", Attribute::Int(-1))],
-        )?;
-        let probability = self.round(op, probability)?;
-        let v = op.onnx(
-            "Where",
-            &[(&geometry.keep_values).into(), (&v).into(), 0.0f32.into()],
-            &[],
-        )?;
-        let y = op.matmul(&probability, &v)?;
-        let y = self.round(op, y)?;
-        let y = op.transpose(&y, &[0, 2, 1, 3])?;
-        let y = op.reshape_to(&y, &[-1, dim(self.layout.hidden_width)?])?;
-        let y = gather(op, &y, (&geometry.compact_indices).into(), 0)?;
+        let qkv = geometry.split_qkv(op, &qkv, dim(self.layout.heads)?, head)?;
+        let y = geometry.attend(op, qkv, head, dim(self.layout.hidden_width)?, self.dtype)?;
         self.linear(op, y, &block.attention_out)
     }
 
