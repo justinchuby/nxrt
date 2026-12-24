@@ -182,9 +182,10 @@ extracted split, and its implicit completion CPU is not authorized to execute
 alone. This shortcut requires no terminal whole fallback. If no closed
 cover is admitted, the session reports the primary provider's whole-graph
 decline without retrying per-node discovery.
-An equivalent static custom-domain source can try the Device cover before
-legacy discovery as well. If the cover declines, the session keeps the legacy
-custom-source diagnostic without repeating the Device retry.
+An equivalent custom-domain source can try the Device cover before legacy
+discovery as well, including private symbolic shapes behind proved fixed cuts.
+If the cover declines, the session keeps the existing diagnostic without
+repeating the Device retry.
 When ordered Host cover discovery is eligible on plain source and all
 requested candidates offer only compiled Host regions, an explicit Host
 fallback can still complete retained regions. If that closed cover declines,
