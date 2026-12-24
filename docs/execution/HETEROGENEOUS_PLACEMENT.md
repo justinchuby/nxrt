@@ -197,9 +197,12 @@ there is no finite placement budget, governed Host allocation, or soft
 placement preference. A fully pinned graph queries only assigned providers.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph,
-independent closed offers must preserve every hardware-eligible assignment
-before the planner compares larger covers. An incomplete cover or missing
-independent offer leaves the existing planner in charge.
+the planner requires an independent closed offer for every hardware-eligible
+assignment of unpinned nodes. Pinned nodes can use a schedulable set of closed
+offers containing only work pinned to each offering provider. Without that
+baseline, the existing planner remains in charge. A cover admitted this way
+instead of through independent pinned offers must also have a complete cost
+estimate to replace legacy placement.
 Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
