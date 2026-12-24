@@ -237,7 +237,7 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
 enum FunctionBodyScope<'a> {
     WithSubgraphs,
     StraightLineHost(&'a str),
-    BudgetOnly,
+    BudgetOnly(&'a HashSet<NodeId>),
 }
 
 fn inline_model_function_node(
@@ -465,7 +465,12 @@ fn legalize_function_fallbacks(
     let mut changed = false;
     let mut expansion_depths = HashMap::new();
     for iteration in 0..=max_iterations {
-        let declined = declined_function_calls(graph, providers, executor_owns_node);
+        let mut declined = declined_function_calls(graph, providers, executor_owns_node);
+        if depth == 0
+            && let FunctionBodyScope::BudgetOnly(retained) = scope
+        {
+            declined.retain(|node| !retained.contains(node));
+        }
         if declined.is_empty() {
             let mut inheritors = graph
                 .subgraphs()
@@ -522,7 +527,7 @@ fn legalize_function_fallbacks(
                 scope,
             )?;
         }
-        if !matches!(scope, FunctionBodyScope::BudgetOnly) {
+        if !matches!(scope, FunctionBodyScope::BudgetOnly(_)) {
             refresh_shapes(graph)?;
         }
         changed = true;
@@ -688,6 +693,29 @@ pub fn legalize_for_placement(
 /// disposable graph, without shape inference, provider queries, or a rewrite
 /// of the source that will be offered to providers.
 pub fn validate_portable_function_expansion(graph: &Graph, limits: &OnnxLoadLimits) -> Result<()> {
+    validate_portable_function_expansion_with_retained(graph, limits, &HashSet::new())
+}
+
+/// Bound portable expansion while retaining caller-verified native calls in
+/// the root scope. The original source, including its catalog, is still
+/// charged in full. Retained IDs do not apply to child graphs.
+pub fn validate_portable_function_expansion_with_retained(
+    graph: &Graph,
+    limits: &OnnxLoadLimits,
+    retained: &HashSet<NodeId>,
+) -> Result<()> {
+    if let Some(id) = retained.iter().find(|&&id| {
+        !graph.try_node(id).is_some_and(|node| {
+            graph
+                .model_functions
+                .contains_key(&model_function_key(node))
+        })
+    }) {
+        return Err(PreparationError::Internal(format!(
+            "retained root node #{} is not a live model-function call; verify retained calls on the original source graph",
+            id.0,
+        )));
+    }
     let mut budget = IrFunctionExpansionBudget::new(limits);
     budget.graph(graph, 0)?;
     let mut scratch = graph.clone();
@@ -698,7 +726,7 @@ pub fn validate_portable_function_expansion(graph: &Graph, limits: &OnnxLoadLimi
         &mut budget,
         0,
         |_| false,
-        FunctionBodyScope::BudgetOnly,
+        FunctionBodyScope::BudgetOnly(retained),
     )?;
     Ok(())
 }

@@ -436,13 +436,24 @@ pub(crate) fn resident_device_plugin(
 
 impl PluginExecutionProvider {
     pub(crate) fn verifies_live_device_functions(&self, graph: &Graph) -> bool {
+        self.verifies_device_function_members(graph, graph.nodes().keys())
+    }
+
+    pub(crate) fn verifies_device_function_members(
+        &self,
+        graph: &Graph,
+        members: impl IntoIterator<Item = NodeId>,
+    ) -> bool {
         if !graph.subgraphs().is_empty() {
             return false;
         }
         let matcher = self
             .function_matcher
             .get_or_init(|| self.identity.function_matcher());
-        graph.nodes().iter().all(|(id, node)| {
+        members.into_iter().all(|id| {
+            let Some(node) = graph.try_node(id) else {
+                return false;
+            };
             let key = nxrt_ir::ModelFunctionKey::from_node(node);
             if !graph.model_functions.contains_key(&key) {
                 return true;
