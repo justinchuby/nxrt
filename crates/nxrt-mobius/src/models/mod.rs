@@ -40,6 +40,7 @@ pub mod sigmoid_vision_classifier;
 pub mod spatial_conv;
 pub mod spatial_fold_projection;
 pub mod spatial_reduction_vision;
+pub mod spatial_stack;
 pub mod spectrogram_patches;
 pub mod squeeze_excited_mbconv;
 pub mod trajectory_transformer;

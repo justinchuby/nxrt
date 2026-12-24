@@ -220,6 +220,209 @@ fn reference(
     reference_layer(weights, &x, tail, tf)
 }
 
+fn v1_fixture() -> (Weights, Vec<Layer>) {
+    let pairs = [
+        (2, 1),
+        (2, 2),
+        (2, 1),
+        (4, 2),
+        (4, 1),
+        (8, 2),
+        (8, 1),
+        (8, 1),
+        (8, 1),
+        (8, 1),
+        (8, 1),
+        (16, 2),
+        (16, 1),
+    ];
+    let mut layers = vec![layer("conv_stem", 1, 2, 3, 2, 1, true)];
+    let mut width = 2;
+    for (i, (out, stride)) in pairs.into_iter().enumerate() {
+        layers.push(layer(
+            &format!("layer.{}", 2 * i),
+            width,
+            width,
+            3,
+            stride,
+            width,
+            true,
+        ));
+        layers.push(layer(
+            &format!("layer.{}", 2 * i + 1),
+            width,
+            out,
+            1,
+            1,
+            1,
+            true,
+        ));
+        width = out;
+    }
+    let mut weights = Weights::new();
+    let mut put = |name: String, shape: &[usize], values: Vec<f32>| {
+        weights.insert(
+            name,
+            SourceTensor {
+                shape: shape.to_vec(),
+                values,
+            },
+        );
+    };
+    for spec in &layers {
+        let [out, inp, k, _] = spec.shape;
+        let mut kernel = vec![0.; out * inp * k * k];
+        for i in 0..out {
+            kernel[(i * inp + i % inp) * k * k + (k * k) / 2] = 0.94 + (i % 3) as f32 * 0.025;
+        }
+        put(
+            format!("{}.convolution.weight", spec.name),
+            &spec.shape,
+            kernel,
+        );
+        for (role, value) in [
+            ("weight", 1.),
+            ("bias", 0.03),
+            ("running_mean", 0.),
+            ("running_var", 0.999),
+        ] {
+            put(
+                format!("{}.normalization.{role}", spec.name),
+                &[out],
+                vec![value; out],
+            );
+        }
+    }
+    put(
+        "classifier.weight".into(),
+        &[LABELS, width],
+        (0..LABELS * width)
+            .map(|i| (i as f32 * 0.59).sin() * 0.2)
+            .collect(),
+    );
+    put("classifier.bias".into(), &[LABELS], vec![0.05, 0.02, -0.07]);
+    (weights, layers)
+}
+
+#[test]
+fn mobilenet_v1_features_and_classification_preserve_both_padding_modes() {
+    let (source, layers) = v1_fixture();
+    let width = 16;
+    for (tf, classify, wrapped, has_head) in [
+        (true, true, true, true),
+        (true, false, false, false),
+        (false, false, true, true),
+        (false, true, true, true),
+        (true, true, true, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = json!({
+            "model_type":"mobilenet_v1", "dtype":"float32",
+            "architectures":[if wrapped { "MobileNetV1ForImageClassification" } else { "MobileNetV1Model" }],
+            "num_channels":1, "depth_multiplier":0.015625,
+            "min_depth":2, "tf_padding":tf, "hidden_act":"relu6",
+        });
+        if has_head {
+            cfg["num_labels"] = json!(LABELS);
+        } else if classify {
+            cfg["id2label"] = json!({});
+        }
+        write_mapped_checkpoint(
+            dir.path(),
+            &source,
+            &cfg,
+            |name| {
+                if name.starts_with("classifier.") {
+                    has_head.then(|| name.to_owned())
+                } else {
+                    Some(if wrapped {
+                        format!("mobilenet_v1.{name}")
+                    } else {
+                        name.into()
+                    })
+                }
+            },
+            &[],
+        );
+        let args = (dir.path(), Arc::new(Admission), ImportOptions::default());
+        let (graph, weights) = if classify {
+            let m = import_image_classification_checkpoint(args.0, args.1, args.2)
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(m.num_labels, if has_head { LABELS } else { width });
+            (m.graph, m.weights)
+        } else {
+            let m = import_image_feature_checkpoint(args.0, args.1, args.2)
+                .unwrap_or_else(|e| panic!("{e:#}"));
+            assert_eq!(m.layout, ImageFeatureLayout::Nchw { channels: width });
+            assert!(m.weights.named_initializer("classifier.weight").is_none());
+            (m.graph, m.weights)
+        };
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.nodes().values().all(|n| n.is_default_domain()));
+        let last = if wrapped {
+            "mobilenet_v1.layer.25.convolution.weight"
+        } else {
+            "layer.25.convolution.weight"
+        };
+        let bound = weights.named_initializer(last).unwrap();
+        assert!(weights.external_mmap_provenance(bound.weight()).is_some());
+        for opt in ["none", "all"] {
+            let mut session = InferenceSession::builder()
+                .model_graph(graph.clone(), weights.clone())
+                .device(DevicePreference::Cpu)
+                .option("optimization", opt)
+                .build()
+                .unwrap();
+            for (h, w) in [(34, 64), (35, 65)] {
+                let values: Vec<_> = (0..h * w).map(|i| (i as f32 * 0.217).cos() + 1.1).collect();
+                let input = Tensor::from_f32(&[1, 1, h, w], &values).unwrap();
+                let mut m = Map {
+                    channels: 1,
+                    h,
+                    w,
+                    values,
+                };
+                for spec in &layers {
+                    m = reference_layer(&source, &m, spec, tf);
+                }
+                let area = m.h * m.w;
+                let pooled: Vec<_> = m
+                    .values
+                    .chunks_exact(area)
+                    .map(|x| x.iter().sum::<f32>() / area as f32)
+                    .collect();
+                let out = session.run(&[("pixel_values", &input)]).unwrap();
+                let close = |actual: Vec<f32>, expected: &[f32]| {
+                    assert_eq!(actual.len(), expected.len());
+                    for (a, &b) in actual.into_iter().zip(expected) {
+                        assert!(
+                            (a - b).abs() < 5e-5,
+                            "tf={tf} classify={classify} {opt} {h}x{w}: {a} != {b}"
+                        );
+                    }
+                };
+                if classify {
+                    assert_eq!(session.outputs()[0].name, "logits");
+                    if has_head {
+                        assert_eq!(out[0].shape, [1, LABELS]);
+                        close(out[0].to_vec_f32(), &linear(&source, "classifier", &pooled));
+                    } else {
+                        assert_eq!(out[0].shape, [1, width]);
+                        close(out[0].to_vec_f32(), &pooled);
+                    }
+                } else {
+                    assert_eq!(session.outputs()[0].name, "hidden_states");
+                    assert_eq!(session.outputs()[1].name, "pooler_output");
+                    assert_eq!(out[0].shape, [1, width, m.h, m.w]);
+                    assert_eq!(out[1].shape, [1, width]);
+                    close(out[0].to_vec_f32(), &m.values);
+                    close(out[1].to_vec_f32(), &pooled);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn mobilenet_v2_preserves_depthwise_logits_and_tensorflow_padding_at_odd_and_even_sizes() {
     for tf in [false, true] {
