@@ -16377,6 +16377,156 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_unsupported_legacy_transfers_allow_a_closed_device_host_cover() {
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let nodes = graph.topological_order().unwrap();
+    let bridge = graph.node(nodes[1]);
+    let offer = SourceRegionClaim {
+        node_ids: vec![bridge.id()],
+        input_values: bridge.input_values().collect(),
+        output_values: bridge.output_values().collect(),
+        lowered_work: None,
+    };
+    for (device_peer, fallback, governed_cuts) in [
+        (true, false, true),
+        (false, false, true),
+        (true, true, true),
+        (true, false, false),
+    ] {
+        let label =
+            format!("ordered-unavailable-transfer-{device_peer}-{fallback}-{governed_cuts}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+        let mut host = AcceleratorEp::new(vec![]);
+        host.device = DeviceId::cpu();
+        host.host_model_paths = Some(ModelPathLog::default());
+        host.host_offers = Some(Vec::new());
+        host.host_retained_offers = Some(vec![offer.clone()]);
+        host.return_host_artifact = true;
+        let host = Arc::new(host);
+        let completion = cpu_slot(4);
+        let context: Arc<dyn ExecutionProvider> = if fallback {
+            completion.provider.clone()
+        } else {
+            host.clone()
+        };
+        let device = crate::PluginExecutionProvider::new(fixture.spec().clone(), context).unwrap();
+        let device = Arc::new(if governed_cuts {
+            device.with_mixed_device_placement(0).unwrap()
+        } else {
+            device
+        });
+        let mut head = AcceleratorEp::new(vec!["Neg"]);
+        head.device = DeviceId::new(
+            if device_peer {
+                DeviceType::Custom(24)
+            } else {
+                DeviceType::Mlx
+            },
+            0,
+        );
+        let mut middle = AcceleratorEp::new(vec!["Relu"]);
+        middle.device = if device_peer {
+            DeviceId::new(DeviceType::Custom(25), 0)
+        } else {
+            DeviceId::cpu()
+        };
+        let head = Arc::new(head);
+        let middle = Arc::new(middle);
+        let limits = OnnxLoadLimits::default();
+        let providers: [Arc<dyn ExecutionProvider>; 4] =
+            [head.clone(), middle.clone(), device.clone(), host.clone()];
+        let slots: Vec<_> = providers
+            .into_iter()
+            .zip(0_u32..)
+            .map(|(provider, id)| ProviderPlacement {
+                provider,
+                ep: EpId(id),
+            })
+            .chain(std::iter::once(completion.clone()))
+            .collect();
+        let PlacementDecision::Heterogeneous(legacy) =
+            classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap()
+        else {
+            panic!("the legacy providers must cover the source");
+        };
+        assert_eq!(legacy.transfers.len(), 2);
+        assert_eq!(
+            legacy
+                .transfers
+                .iter()
+                .all(|edge| !edge.from.is_host_accessible() && !edge.to.is_host_accessible()),
+            device_peer
+        );
+        let built = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(head)
+                .then(middle)
+                .then(device)
+                .then(host.clone()),
+            false,
+            true,
+            fallback.then(|| completion.provider.clone()),
+            None,
+            &limits,
+        );
+        if !governed_cuts {
+            assert!(
+                matches!(built, Err(SessionError::OrderedProviderDeclined { reason })
+                    if reason.contains("unsupported operator ai.onnx::Relu")),
+                "{label}: keep the original primary decline without a certified cover"
+            );
+            assert_eq!(stats()[3], 0);
+            continue;
+        }
+        let mut session = built.unwrap_or_else(|error| panic!("{label}: {error}"));
+        let plan = session.routing().map(|routes| &routes.program.plan);
+        if fallback {
+            assert!(plan.is_none());
+            assert!(Arc::ptr_eq(
+                session.allocation_provider(),
+                &completion.provider
+            ));
+        } else {
+            let plan = plan.unwrap();
+            let [first, middle, last] = plan.partitions.as_slice() else {
+                panic!("{label}: expected three regions");
+            };
+            let owners = if device_peer {
+                [EpId(2), EpId(3), EpId(2)]
+            } else {
+                [EpId(0), EpId(1), EpId(0)]
+            };
+            assert_eq!([first.ep, middle.ep, last.ep], owners);
+            assert_eq!(plan.transfers.len(), 2);
+        }
+        let expect_device_cover = device_peer && !fallback;
+        assert_eq!(stats()[3], if expect_device_cover { 2 } else { 0 });
+        assert_eq!(
+            host.compiled_host_claims.lock().unwrap().len(),
+            usize::from(expect_device_cover)
+        );
+        for value in [-4., 3.] {
+            let input = Tensor::from_f32(&[1], &[value]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [value.min(0.)]
+            );
+        }
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
     use nxrt_ep_api::resources::ExecutionResources;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};

@@ -688,6 +688,15 @@ fn build_ordered_with_policy(
                 Ok(PlacementDecision::SingleProvider(ep))
                     if slots.last().is_some_and(|completion| completion.ep == *ep)
             );
+        let unsupported_legacy_transfers = matches!(
+            &discovery,
+            Ok(PlacementDecision::Heterogeneous(plan))
+                if plan.transfers.iter().any(|transfer| {
+                    !(transfer.from.is_host_accessible() && transfer.to.is_host_accessible())
+                        && transfer.from.device_type != DeviceType::Cpu
+                        && transfer.to.device_type != DeviceType::Cpu
+                })
+        );
         if compiled_host_eligible
             && only_implicit_cpu
             && selected.execution_resources.is_none()
@@ -707,10 +716,11 @@ fn build_ordered_with_policy(
                 return Ok(exec);
             }
         }
-        // The implicit completion CPU is not an ordered whole candidate.
-        // Its leaf coverage does not rule out a closed Device/Host cover
-        // under the exact Host context and resource envelope.
-        if (only_implicit_cpu || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
+        // A legacy assignment is not an executable cover if it nominates
+        // the implicit CPU alone or requires an unavailable transfer.
+        if (only_implicit_cpu
+            || (unsupported_legacy_transfers && no_terminal_whole_fallback)
+            || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
             && let Some(exec) = mixed::try_build_ordered_device_host_cover(
                 &graph,
                 &weights,
@@ -722,13 +732,7 @@ fn build_ordered_with_policy(
             return Ok(exec);
         }
         let mixed = match discovery {
-            Ok(PlacementDecision::Heterogeneous(plan))
-                if plan.transfers.iter().all(|transfer| {
-                    (transfer.from.is_host_accessible() && transfer.to.is_host_accessible())
-                        || transfer.from.device_type == DeviceType::Cpu
-                        || transfer.to.device_type == DeviceType::Cpu
-                }) =>
-            {
+            Ok(PlacementDecision::Heterogeneous(plan)) if !unsupported_legacy_transfers => {
                 mixed::build(
                     *plan,
                     &graph,
