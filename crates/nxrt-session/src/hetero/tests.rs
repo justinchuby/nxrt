@@ -22045,6 +22045,7 @@ fn automatic_device_cuts_keep_budget_for_bindable_offers() {
                 None,
                 DeviceCoverPolicy::SuppliedHostCompiler,
                 true,
+                crate::plugin_provider::WholeDeviceAdmission::Probe,
             )
             .unwrap()
         else {
@@ -22113,6 +22114,7 @@ fn automatic_device_cuts_keep_budget_for_verified_function_members() {
             None,
             DeviceCoverPolicy::SuppliedHostCompiler,
             true,
+            crate::plugin_provider::WholeDeviceAdmission::Probe,
         )
         .unwrap()
     else {
@@ -22212,6 +22214,7 @@ fn automatic_device_discovery_skips_the_exact_runtime_without_bindable_cuts() {
             None,
             DeviceCoverPolicy::SuppliedHostCompiler,
             true,
+            crate::plugin_provider::WholeDeviceAdmission::Probe,
         )
         .unwrap()
     else {
@@ -22260,6 +22263,7 @@ fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
             None,
             DeviceCoverPolicy::SuppliedHostCompiler,
             true,
+            crate::plugin_provider::WholeDeviceAdmission::Probe,
         )
         .unwrap()
     else {
@@ -22316,6 +22320,7 @@ fn automatic_device_coalescing_does_not_repeat_a_declined_raw_pair() {
             None,
             DeviceCoverPolicy::SuppliedHostCompiler,
             true,
+            crate::plugin_provider::WholeDeviceAdmission::Probe,
         )
         .unwrap()
     else {
@@ -22934,6 +22939,7 @@ fn automatic_device_discovery_rejects_a_cyclic_raw_cut_before_geometry() {
         None,
         DeviceCoverPolicy::SuppliedHostCompiler,
         true,
+        crate::plugin_provider::WholeDeviceAdmission::Probe,
     );
     assert!(
         matches!(&result, Err(EpError::KernelFailed(reason))
@@ -25544,7 +25550,17 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
         "ordered-custom-device-without-terminal-fallback",
         "plugin_ordered_regions.c",
     );
-    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "ordered");
+    // SAFETY: the per-test image supplies a synchronous callback that writes three counters.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let build_stats =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let capability_calls = || {
+        let mut counts = [0; 3];
+        // SAFETY: the image stays live and the slice has room for all three counters.
+        unsafe { build_stats(counts.as_mut_ptr()) };
+        counts[1]
+    };
     let (graph, [writer, relu]) = deferred_device_host_relu_graph();
     let deferred = graph.node(writer).outputs()[0].unwrap();
     let weights = weights();
@@ -25571,7 +25587,13 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
     };
     let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
     let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
+    let before_capability = capability_calls();
     let mut session = build(graph.clone()).unwrap();
+    assert_eq!(
+        capability_calls() - before_capability,
+        8,
+        "mixed recovery must reuse the earlier whole Device decline"
+    );
     assert!(Arc::ptr_eq(session.allocation_provider(), &host));
     let plan = &session.routing().unwrap().program.plan;
     let [device, host_region] = plan.partitions.as_slice() else {

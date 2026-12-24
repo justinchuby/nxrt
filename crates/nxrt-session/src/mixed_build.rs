@@ -3,6 +3,7 @@ use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, Partition,
     PlacementDecision, PrepareHostFallback, ProviderPlacement, bind_discovered_host_cover,
 };
+use crate::plugin_provider::WholeDeviceAdmission;
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
 
 pub(crate) fn compiled_host_fallback(
@@ -553,7 +554,7 @@ pub(super) fn build_with_placement(
     if ep.requires_exclusive_graph_claim()
         || matches!(environment.placement_mode.selection, Selection::Assigned(_))
     {
-        return build_whole_candidate(graph, weights, ep, environment);
+        return build_whole_candidate(graph, weights, ep, environment, None);
     }
     let graph = Arc::new(graph);
     if !environment.placement_mode.hetero_enabled
@@ -741,6 +742,7 @@ pub(super) fn build_whole_candidate(
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     environment: SessionBuildEnvironment,
+    whole_decline: Option<&std::cell::OnceCell<String>>,
 ) -> Result<SessionPlan> {
     let Some(CertifiedDevice {
         plugin,
@@ -781,7 +783,7 @@ pub(super) fn build_whole_candidate(
     // The strict plugin has no host-side optimization hook. Keep Native
     // operator validation ahead of the first GetCapability, as in selection.
     nxrt_loader::validate_native_operators(&graph)?;
-    let plan = |device, scratch_bytes, policy| {
+    let plan = |device, scratch_bytes, policy, whole| {
         // SAFETY: whole-only placement compiles once. Splitting requires
         // independent Compile batches on this exact pinned image.
         let result = unsafe {
@@ -793,6 +795,7 @@ pub(super) fn build_whole_candidate(
                 scratch_bytes,
                 &build,
                 policy,
+                whole,
             )
         };
         match result {
@@ -805,8 +808,16 @@ pub(super) fn build_whole_candidate(
         }
     };
     let cover = match memory {
-        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy),
-        DevicePlacement::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy),
+        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy, WholeDeviceAdmission::Probe),
+        DevicePlacement::Governed(scratch_bytes) => plan(
+            ep.clone(),
+            scratch_bytes,
+            policy,
+            whole_decline.map_or(
+                WholeDeviceAdmission::Probe,
+                WholeDeviceAdmission::RecordDecline,
+            ),
+        ),
         #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         DevicePlacement::Probe { ordinal } => {
             // The standard factory owns its allocations and may support kernels
@@ -816,6 +827,7 @@ pub(super) fn build_whole_candidate(
                 ep.clone(),
                 usize::MAX,
                 DeviceCoverPolicy::WholeDevice(policy.device_slot()),
+                WholeDeviceAdmission::Probe,
             ) {
                 Ok(cover) => return Ok(cover),
                 Err(
@@ -849,7 +861,12 @@ pub(super) fn build_whole_candidate(
                     SessionError::ExecutionProviderUnavailable(reason)
                 });
             };
-            plan(Arc::new(governed), scratch_bytes, policy)
+            plan(
+                Arc::new(governed),
+                scratch_bytes,
+                policy,
+                WholeDeviceAdmission::Probe,
+            )
         }
     };
     cover.map_err(|error| ordered_device_decline(mode.selection, error))
@@ -862,6 +879,7 @@ pub(super) fn try_build_ordered_device_host_cover(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
     audit_function_cuts: bool,
+    whole_declines: &[std::cell::OnceCell<String>],
 ) -> Result<Option<SessionPlan>> {
     if !mode.hetero_enabled || mode.require_cuda || selected.shared_weights.is_some() {
         return Ok(None);
@@ -887,7 +905,8 @@ pub(super) fn try_build_ordered_device_host_cover(
     {
         return Ok(None);
     }
-    for slot in requested {
+    debug_assert_eq!(requested.len(), whole_declines.len());
+    for (slot, whole_decline) in requested.iter().zip(whole_declines) {
         let Some(CertifiedDevice {
             plugin,
             memory: DevicePlacement::Governed(scratch_bytes),
@@ -926,9 +945,8 @@ pub(super) fn try_build_ordered_device_host_cover(
             )?,
         };
         nxrt_loader::validate_native_operators(graph)?;
-        // Rediscover after the whole declines; their temporary offers do not
-        // outlive the probes. Strict Device geometry verifies live functions
-        // on each isolated candidate against its canonical body and image tag.
+        // Only a recorded decline from this governed registration can skip
+        // whole admission. Smaller cuts still need exact confirmation.
         // SAFETY: the Governed arm excludes standard factories and certifies
         // independent Compile batches on this exact pinned image.
         let cover = unsafe {
@@ -943,6 +961,11 @@ pub(super) fn try_build_ordered_device_host_cover(
                     host: completion.ep,
                     device: device_slot,
                 },
+                whole_decline
+                    .get()
+                    .map_or(WholeDeviceAdmission::Probe, |reason| {
+                        WholeDeviceAdmission::PreviousDecline(reason)
+                    }),
             )
         };
         match cover {
