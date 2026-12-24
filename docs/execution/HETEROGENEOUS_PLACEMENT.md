@@ -239,7 +239,9 @@ lowered work: calibrated transfers are reported but do not decide ownership.
 If neither provider can take the entire remainder, the planner covers Host
 pins before adding optional Host offers, then asks Device to confirm the exact
 complement. Device pins reserve nodes without forcing them into one region.
-This recovery preserves every pin and bounds the search and Device probes.
+If a complement declines, the planner can try another Host selection that
+covers the pins. Recovery alternatives share one Device probe budget, and no
+region compiles until a complete cover is admitted.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured

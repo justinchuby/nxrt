@@ -1114,23 +1114,21 @@ impl PlacementPlanner {
                             log_growing_symbols: false,
                             resources: None,
                         };
-                        let admits_hardware = |assignment: &HashMap<NodeId, EpId>| {
-                            assignment.iter().all(|(node, ep)| {
-                                self.candidates
-                                    .iter()
-                                    .find(|candidate| candidate.ep == *ep)
-                                    .is_some_and(|candidate| {
-                                        hardware_rejection(
-                                            &source_analyses[node],
-                                            &candidate.hardware_profile,
-                                            ShapeAdmission::StaticRegionPorts,
-                                        )
-                                        .is_none()
-                                    })
-                            })
+                        let admits_hardware = |node, ep| {
+                            self.candidates
+                                .iter()
+                                .find(|candidate| candidate.ep == ep)
+                                .is_some_and(|candidate| {
+                                    hardware_rejection(
+                                        &source_analyses[&node],
+                                        &candidate.hardware_profile,
+                                        ShapeAdmission::StaticRegionPorts,
+                                    )
+                                    .is_none()
+                                })
                         };
-                        // Try each owner in priority order, then let actual Host
-                        // offers cut the remainder once if neither can take it all.
+                        // Try each owner in priority order, then search compatible
+                        // Host offers if neither can take the entire remainder.
                         let proposals = [Some(first.ep), Some(second.ep), None];
                         for remainder in
                             proposals
@@ -1144,7 +1142,10 @@ impl PlacementPlanner {
                                     assignment.remove(&node);
                                 }
                             }
-                            if !admits_hardware(&assignment) {
+                            if !assignment
+                                .iter()
+                                .all(|(&node, &ep)| admits_hardware(node, ep))
+                            {
                                 continue;
                             }
                             let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
@@ -1154,6 +1155,7 @@ impl PlacementPlanner {
                                 device,
                                 &assignment,
                                 &build,
+                                admits_hardware,
                             )?
                             else {
                                 tracing::trace!(
@@ -1162,12 +1164,6 @@ impl PlacementPlanner {
                                 );
                                 continue;
                             };
-                            if remainder.is_none() && !admits_hardware(&plan.node_placement) {
-                                tracing::trace!(
-                                    "declining split remainder outside a hardware profile"
-                                );
-                                continue;
-                            }
                             // Device offers do not yet report lowered work. Price
                             // known components for the report, not for ranking.
                             let cost = self.lowered_cover_cost(&source, &plan)?;

@@ -1674,6 +1674,7 @@ impl SessionPlan {
         device: &ProviderPlacement,
         placement: &HashMap<NodeId, EpId>,
         build: &DeviceBuild<'_>,
+        admits_hardware: impl Fn(NodeId, EpId) -> bool,
     ) -> Result<Option<HeterogeneousPlan>> {
         let Some((plugin, device_id, _)) = Self::pinned_device_registration(device)? else {
             return Ok(None);
@@ -1699,7 +1700,111 @@ impl SessionPlan {
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let ports = OrtGraphView::new(&view);
-        let (claims, host_regions) = if placement.len() == graph.num_nodes() {
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let mut confirm = |claims: Vec<SourceRegionClaim>,
+                           host_regions: Option<Vec<Partition>>,
+                           budget: Option<&mut usize>|
+         -> Result<Option<HeterogeneousPlan>> {
+            if geometry.needs_cut_proof()
+                && !Self::accept_pinned_geometry(validate_static_values(
+                    graph,
+                    claims
+                        .iter()
+                        .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
+                        .copied(),
+                ))?
+            {
+                return Ok(None);
+            }
+            let expected = claims.len();
+            if let Some(budget) = budget {
+                // Reserve the entire batch even if confirmation declines early.
+                let Some(remaining) = budget.checked_sub(expected) else {
+                    tracing::trace!(
+                        regions = expected,
+                        "Device complement exceeds remaining probe budget"
+                    );
+                    return Ok(None);
+                };
+                *budget = remaining;
+            }
+            let offers =
+                plugin.assigned_device_offers(graph, &resolver, build.model_path, claims, false)?;
+            if offers.len() != expected {
+                return Ok(None);
+            }
+            let mut partitions = if let Some(regions) = host_regions {
+                regions
+            } else {
+                let Some(regions) = Self::complete_device_cuts(
+                    graph,
+                    weights,
+                    &mut providers,
+                    &offers,
+                    build,
+                    DeviceCoverPolicy::SuppliedHostCompiler,
+                )?
+                else {
+                    return Ok(None);
+                };
+                regions
+            };
+            if geometry.needs_cut_proof()
+                && !Self::accept_pinned_geometry(validate_device_host_cut_shapes(
+                    graph,
+                    &partitions,
+                    offers.iter().map(|offer| offer.claim()),
+                ))?
+            {
+                return Ok(None);
+            }
+            partitions.extend(offers.iter().map(|offer| {
+                compiled_partition(
+                    device,
+                    offer.claim().clone(),
+                    Some(graph),
+                    device_id,
+                    PartitionExecution::CompiledDevice,
+                )
+            }));
+            let mut plan = plan_selected_regions(Arc::clone(graph), true, partitions)?;
+            if placement
+                .iter()
+                .any(|(node, owner)| plan.node_placement.get(node) != Some(owner))
+            {
+                return Err(SessionError::Internal(
+                    "selected Device/Host offers changed a pinned source assignment; supply closed offers that respect every pin".into(),
+                ));
+            }
+            if !crate::plugin_interop::StrictDeviceRegionOffer::batch_stream_support(&offers)? {
+                let bindings = offers
+                    .iter()
+                    .map(|offer| {
+                        (
+                            *offer
+                                .claim()
+                                .node_ids
+                                .iter()
+                                .min()
+                                .expect("nonempty exact Device region"),
+                            offer.runtime_inputs().to_vec(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(value) = synchronous_device_cut_resident_input(&plan, graph, &bindings)?
+                {
+                    tracing::trace!(
+                        value = value.0,
+                        "declining pinned cover without a Device stream"
+                    );
+                    return Ok(None);
+                }
+            }
+            plan.host_model_path = build.model_path.map(Path::to_path_buf);
+            plan.retain_host_discovery_context(weights, build.preparation)?;
+            Ok(Some(plan))
+        };
+        if placement.len() == graph.num_nodes() {
             let claims = ports
                 .partition_selected_nodes(|index| {
                     placement.get(&view.node_id(index)) == Some(&device.ep)
@@ -1707,130 +1812,57 @@ impl SessionPlan {
                 .into_iter()
                 .map(SourceRegionClaim::from)
                 .collect();
-            (claims, None)
-        } else {
-            // Reserve members without imposing a Device region boundary.
-            let pinned_device: Vec<_> = view
-                .nodes()
-                .map(|index| view.node_id(index))
-                .filter(|node| placement.get(node) == Some(&device.ep))
-                .collect();
-            let retained: Vec<_> = pinned_device.iter().map(std::slice::from_ref).collect();
-            let occupied = pinned_device.iter().copied().collect();
-            let pinned_host: Vec<_> = view
-                .nodes()
-                .map(|index| view.node_id(index))
-                .filter(|node| placement.get(node) == Some(&host.ep))
-                .collect();
-            let offers = Self::query_host_cut_offers(graph, weights, host, &retained, build)?;
-            let Some(regions) =
-                select_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers)?
-            else {
-                tracing::trace!(
-                    ep = host.ep.0,
-                    "no schedulable Host offers cover the pinned source members"
-                );
-                return Ok(None);
-            };
+            return confirm(claims, None, None);
+        }
+
+        // Reserve members without imposing a Device region boundary.
+        let pinned_device: Vec<_> = view
+            .nodes()
+            .map(|index| view.node_id(index))
+            .filter(|node| placement.get(node) == Some(&device.ep))
+            .collect();
+        let retained: Vec<_> = pinned_device.iter().map(std::slice::from_ref).collect();
+        let occupied = pinned_device.iter().copied().collect();
+        let pinned_host: Vec<_> = view
+            .nodes()
+            .map(|index| view.node_id(index))
+            .filter(|node| placement.get(node) == Some(&host.ep))
+            .collect();
+        let offers = Self::query_host_cut_offers(graph, weights, host, &retained, build)?;
+        let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
+        let mut winner = None;
+        visit_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers, |regions| {
             let retained: Vec<_> = regions.iter().map(|part| part.nodes.as_slice()).collect();
             let claims =
                 crate::plugin_provider::propose_remaining_device_regions(&ports, &retained)?;
-            if claims.len() > crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES {
-                tracing::trace!(
-                    regions = claims.len(),
-                    "split remainder exceeds Device probe limit"
-                );
-                return Ok(None);
-            }
-            (claims, Some(regions))
-        };
-        if geometry.needs_cut_proof()
-            && !Self::accept_pinned_geometry(validate_static_values(
-                graph,
-                claims
-                    .iter()
-                    .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
-                    .copied(),
-            ))?
-        {
-            return Ok(None);
-        }
-        let expected = claims.len();
-        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let offers =
-            plugin.assigned_device_offers(graph, &resolver, build.model_path, claims, false)?;
-        if offers.len() != expected {
-            return Ok(None);
-        }
-        let mut partitions = if let Some(regions) = host_regions {
-            regions
-        } else {
-            let Some(regions) = Self::complete_device_cuts(
-                graph,
-                weights,
-                &mut providers,
-                &offers,
-                build,
-                DeviceCoverPolicy::SuppliedHostCompiler,
-            )?
-            else {
-                return Ok(None);
-            };
-            regions
-        };
-        if geometry.needs_cut_proof()
-            && !Self::accept_pinned_geometry(validate_device_host_cut_shapes(
-                graph,
-                &partitions,
-                offers.iter().map(|offer| offer.claim()),
-            ))?
-        {
-            return Ok(None);
-        }
-        partitions.extend(offers.iter().map(|offer| {
-            compiled_partition(
-                device,
-                offer.claim().clone(),
-                Some(graph),
-                device_id,
-                PartitionExecution::CompiledDevice,
-            )
-        }));
-        let mut plan = plan_selected_regions(Arc::clone(graph), true, partitions)?;
-        if placement
-            .iter()
-            .any(|(node, owner)| plan.node_placement.get(node) != Some(owner))
-        {
-            return Err(SessionError::Internal(
-                "selected Device/Host offers changed a pinned source assignment; supply closed offers that respect every pin".into(),
-            ));
-        }
-        if !crate::plugin_interop::StrictDeviceRegionOffer::batch_stream_support(&offers)? {
-            let bindings = offers
+            if regions
                 .iter()
-                .map(|offer| {
-                    (
-                        *offer
-                            .claim()
-                            .node_ids
-                            .iter()
-                            .min()
-                            .expect("nonempty exact Device region"),
-                        offer.runtime_inputs().to_vec(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            if let Some(value) = synchronous_device_cut_resident_input(&plan, graph, &bindings)? {
-                tracing::trace!(
-                    value = value.0,
-                    "declining pinned cover without a Device stream"
-                );
-                return Ok(None);
+                .flat_map(|part| part.nodes.iter().copied())
+                .any(|node| !admits_hardware(node, host.ep))
+                || claims
+                    .iter()
+                    .flat_map(|claim| claim.node_ids.iter().copied())
+                    .any(|node| !admits_hardware(node, device.ep))
+            {
+                tracing::trace!("declining split remainder outside a hardware profile");
+                return Ok(true);
             }
+            if let Some(plan) = confirm(claims, Some(regions), Some(&mut remaining))? {
+                winner = Some(plan);
+                return Ok(false);
+            }
+            if remaining == 0 {
+                tracing::debug!("split remainder exhausted the Device probe budget");
+            }
+            Ok(remaining != 0)
+        })?;
+        if winner.is_none() {
+            tracing::trace!(
+                ep = host.ep.0,
+                "no schedulable Host offers and Device complement cover the pinned source members"
+            );
         }
-        plan.host_model_path = build.model_path.map(Path::to_path_buf);
-        plan.retain_host_discovery_context(weights, build.preparation)?;
-        Ok(Some(plan))
+        Ok(winner)
     }
 
     fn accept_pinned_geometry(result: Result<()>) -> Result<bool> {
@@ -3434,13 +3466,14 @@ fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
         .map_err(|error| SessionError::Internal(format!("graph view: {error}")))
 }
 
-fn select_pinned_host_cuts(
+fn visit_pinned_host_cuts(
     ports: &OrtGraphView<'_, '_>,
     host: &ProviderPlacement,
     occupied: &HashSet<NodeId>,
     pins: &[NodeId],
     offers: &[SourceRegionClaim],
-) -> Result<Option<Vec<Partition>>> {
+    mut visit: impl FnMut(Vec<Partition>) -> Result<bool>,
+) -> Result<()> {
     let eligible = || {
         offers.iter().filter(|claim| {
             claim.node_ids.iter().all(|node| !occupied.contains(node))
@@ -3455,7 +3488,6 @@ fn select_pinned_host_cuts(
             }
         }
     }
-    let mut selected = None;
     let limit_reached = visit_disjoint_covers(
         pins,
         &by_node,
@@ -3467,13 +3499,19 @@ fn select_pinned_host_cuts(
             ) {
                 return Ok(true);
             }
-            selected = Some(
-                offers
-                    .iter()
-                    .map(|&claim| compiled_host_partition(host, claim.clone(), None))
-                    .collect::<Vec<_>>(),
+            let mut selected: Vec<_> = offers
+                .iter()
+                .map(|&claim| compiled_host_partition(host, claim.clone(), None))
+                .collect();
+            let mut covered = occupied.clone();
+            covered.extend(selected.iter().flat_map(|part| part.nodes.iter().copied()));
+            let optional = select_host_offers(ports, &selected, &covered, eligible(), None)?;
+            selected.extend(
+                optional
+                    .into_iter()
+                    .map(|claim| compiled_host_partition(host, claim.clone(), None)),
             );
-            Ok(false)
+            visit(selected)
         },
     )?;
     if limit_reached {
@@ -3482,18 +3520,7 @@ fn select_pinned_host_cuts(
             "pinned Host cover reached its trial limit"
         );
     }
-    let Some(mut selected) = selected else {
-        return Ok(None);
-    };
-    let mut covered = occupied.clone();
-    covered.extend(selected.iter().flat_map(|part| part.nodes.iter().copied()));
-    let optional = select_host_offers(ports, &selected, &covered, eligible(), None)?;
-    selected.extend(
-        optional
-            .into_iter()
-            .map(|claim| compiled_host_partition(host, claim.clone(), None)),
-    );
-    Ok(Some(selected))
+    Ok(())
 }
 
 enum PriorityRegionSelection<'a> {
