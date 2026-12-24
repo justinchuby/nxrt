@@ -3601,6 +3601,31 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert_closed_region_decline(build(PlacementControl::new()));
         assert_eq!(compiled.load(Ordering::SeqCst), 0);
+
+        let all_host = linked_compile_only_cpu(&weights, limits);
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(provider("Neg")).then(all_host.clone()),
+            )
+            .option("optimization", "none")
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(1)),
+            )
+            .build()
+            .expect("one pinned Host can compile the complete custom source under opt-out");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(plan.node_placement[&inv], EpId(1));
+        assert_eq!(plan.node_placement[&neg], EpId(1));
+        assert!(plan.transfers.is_empty());
+        assert_eq!(compiled.load(Ordering::SeqCst), 0);
+        let input = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [-0.5, 0., 0., -0.25]
+        );
         assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
         return;
     }
@@ -15561,6 +15586,7 @@ fn compile_only_host_covers_opt_out_child() {
     assert!(!crate::session_build::hetero_placement_env_enabled(true));
     default_explicit_placement_keeps_single_owner_closed_regions();
     default_explicit_placement_prefers_closed_regions_for_standard_onnx_ml();
+    controlled_compile_only_hosts_select_closed_custom_source_offers();
     compile_only_host_placement_names_required_hardware_limits();
     costed_compile_only_hosts_select_unpriced_fused_offers_by_priority();
     costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cover();
@@ -15568,6 +15594,7 @@ fn compile_only_host_covers_opt_out_child() {
     homogeneous_host_search_reserves_a_later_whole_offer();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
+        controlled_device_host_cover_accepts_custom_source_offers();
         compile_only_host_placement_preserves_covers_without_exclusive_offers();
         partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover();
         partially_pinned_device_cover_allows_a_standard_onnx_ml_host_region();
@@ -18976,15 +19003,37 @@ fn controlled_device_host_cover_accepts_custom_source_offers() {
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let built = build(graph.clone(), PlacementControl::new());
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        for result in [built, build(graph, pin(writer, EpId(1)))] {
-            assert!(matches!(
-                result,
-                Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
-                    if domain == "fixture" && op_type == "Deferred"
-                        && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
-            ));
+        assert!(matches!(
+            built,
+            Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
+                if domain == "fixture" && op_type == "Deferred"
+                    && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
+        ));
+        let mut all_device = graph.clone();
+        all_device.node_mut(relu).set_op_type("Deferred");
+        all_device.node_mut(relu).set_domain("fixture");
+        let mut session = build(all_device, pin(writer, EpId(1)))
+            .expect("one pinned Device can compile the complete custom source under opt-out");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.transfers.is_empty());
+        assert_eq!(plan.partitions.len(), 2);
+        for (partition, node) in plan.partitions.iter().zip([writer, relu]) {
+            assert_eq!(partition.ep, EpId(1));
+            assert_eq!(partition.nodes, [node]);
+            assert!(partition.is_compiled_device());
         }
-        assert_eq!(stats()[3], 0);
+        let input = Tensor::from_f32(&[1], &[2.]).unwrap();
+        assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [4.]);
+        drop(session);
+        assert_eq!(stats()[3], 2);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+        assert!(matches!(
+            build(graph, pin(writer, EpId(1))),
+            Err(SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }))
+                if reason.contains("No permitted region cover was found")
+        ));
+        assert_eq!(stats()[3], 2);
         assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
         return;
     }

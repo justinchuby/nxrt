@@ -224,6 +224,8 @@ An unpinned or partially pinned governed Device and its exact compile-only
 Host context can also compete for such a cover, using the Device's confirmed
 claims. Partial pins propagate across non-fixed edges that cannot be cut;
 conflicting owners on such an edge still decline before compilation.
+With mixed placement disabled, one effective compile-only owner pin can
+instead require that provider to prove a complete custom-source cover.
 The `governed_rocm_selects_unpinned_custom_source_cover` hardware test checks
 this path with ROCm `Abs` feeding Native CPU `pkg.torch.aten::linalg_inv`.
 Under explicit placement control with no pins, compile-only Host providers
