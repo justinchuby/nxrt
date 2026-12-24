@@ -158,17 +158,18 @@ cover cannot enlist Host regions during the ordered
 probe. After all whole candidates decline, an opted-in governed Device can
 retry with closed Host regions if legacy discovery cannot cover the graph.
 The same retry is allowed when legacy discovery only finds the implicit
-completion CPU, provided there is neither a configured whole fallback nor a
-CUDA primary.
+completion CPU or proposes a split requiring an unsupported transfer, provided
+there is neither a configured whole fallback nor a CUDA primary. It does not
+supplant an executable legacy split.
 The retry uses the Device provider's original CPU context. If a fallback is
 configured, it must be that exact context; otherwise the context must be a
 provider in the caller's ordered list. The implicit completion CPU is not
 eligible as the Host context.
 This keeps both original provider slots and requires mixed placement without
 shared weights. An already governed Device may complete a cover under the
-caller's resource scope after either discovery outcome: its original Host
-context and all compiled regions use the same prepared envelope, without
-opening a replacement Device factory. The GPU-free
+caller's resource scope: its original Host context and all compiled regions
+use the same prepared envelope without opening a replacement Device factory.
+The GPU-free
 `ordered_governed_cover_keeps_the_caller_resource_envelope` regression checks
 this path separately, including rejection of a different Host context in the
 same resource domain.
