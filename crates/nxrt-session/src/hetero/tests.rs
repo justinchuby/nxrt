@@ -2676,10 +2676,13 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let split_pin = pin
         .clone()
         .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0));
-    assert!(matches!(
-        build(order.clone(), split_pin),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    let error = build(order.clone(), split_pin).err().unwrap();
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("no compatible closed Host offer covers source node")
+                && placement_summary.contains("Relu")),
+        "{error}"
+    );
     for control in [
         PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
         pin.clone().max_device_bytes(EpId(1), 1 << 20),
@@ -8154,7 +8157,24 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
             assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
             continue;
         }
-        if exposed || related || !mixed {
+        if mixed && (exposed || related) {
+            let error = result
+                .err()
+                .expect("invalid Host geometry must reject the cover");
+            let expected = if exposed {
+                "(coords) has unknown rank or symbolic shape"
+            } else {
+                "is not private to one Host region"
+            };
+            assert!(
+                matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                    if placement_summary.contains(expected)),
+                "{error}"
+            );
+            assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
+            continue;
+        }
+        if !mixed {
             assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
             assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
             continue;

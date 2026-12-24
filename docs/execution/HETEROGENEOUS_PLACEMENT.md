@@ -195,6 +195,8 @@ compiled-cover pricing.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.
+If that comparison cannot admit a cover, it reports the region discovery
+or selection failure instead of retrying standalone placement.
 An intermediate with symbolic extents does not force whole-graph placement:
 it can stay private to a selected region with fixed ports. A symbolic port
 or a shape symbol or relation spanning regions still prevents that cut.
