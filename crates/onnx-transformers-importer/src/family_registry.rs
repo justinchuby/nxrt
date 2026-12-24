@@ -152,6 +152,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("gpt_neo").with_causal(|bytes, _| gpt_neo::prepare(bytes)),
     FamilyRegistration::new("gpt_neox").with_causal(|bytes, _| gpt_neox::prepare(bytes)),
     FamilyRegistration::new("gptj").with_causal(|bytes, _| gpt::prepare_gptj(bytes)),
+    crate::glm_image_vq::REGISTRATION,
     hifi_gan::LEGACY,
     waveform::HUBERT,
     idefics3::REGISTRATION,
