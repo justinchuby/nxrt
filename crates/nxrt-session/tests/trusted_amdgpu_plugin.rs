@@ -910,14 +910,20 @@ fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::err
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
     source.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
-    for (calibration, on_device) in [(incomplete, false), (model, true)] {
-        let mut session = InferenceSession::builder()
+    for (calibration, on_device) in [
+        (None, false),
+        (Some(incomplete), false),
+        (Some(model), true),
+    ] {
+        let mut builder = InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(ExecutionProviderOrder::new(host.clone()).then(device.clone()))
             .option("optimization", "none")
-            .placement_cost_model(calibration)
-            .placement_control(PlacementControl::new())
-            .build()?;
+            .placement_control(PlacementControl::new());
+        if let Some(model) = calibration {
+            builder = builder.placement_cost_model(model);
+        }
+        let mut session = builder.build()?;
         let plan = session.heterogeneous_plan().unwrap();
         let report = session.placement_plan().unwrap();
         let [part] = plan.partitions.as_slice() else {
