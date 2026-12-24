@@ -2573,6 +2573,7 @@ type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[Kerne
 struct RankedHostCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
+    selected_by_cost: bool,
 }
 
 impl RankedHostCover {
@@ -2586,6 +2587,7 @@ impl RankedHostCover {
 pub struct SelectedHostCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
+    selected_by_cost: bool,
     weights: Arc<WeightStore>,
     providers: Vec<ProviderPlacement>,
     limits: OnnxLoadLimits,
@@ -2619,8 +2621,8 @@ impl SelectedHostCover {
         &self.cost
     }
 
-    pub(crate) fn into_costed_plan(self) -> (HeterogeneousPlan, LoweredCoverCost) {
-        (self.plan, self.cost)
+    pub(crate) fn into_costed_plan(self) -> (HeterogeneousPlan, LoweredCoverCost, bool) {
+        (self.plan, self.cost, self.selected_by_cost)
     }
 
     /// Compile the selected offers once into a reusable Native session.
@@ -3361,21 +3363,26 @@ impl HostRegionOffers {
         {
             return Ok(());
         }
-        let candidate = RankedHostCover {
-            cost: planner.lowered_cover_cost(&self.source, &candidate)?,
-            plan: candidate,
-        };
+        let cost = planner.lowered_cover_cost(&self.source, &candidate)?;
         if best
             .as_ref()
-            .is_none_or(|winner| candidate.cost.is_cheaper_than(&winner.cost))
+            .is_none_or(|winner| cost.is_cheaper_than(&winner.cost))
         {
-            *best = Some(candidate);
+            *best = Some(RankedHostCover {
+                plan: candidate,
+                cost,
+                selected_by_cost: best.is_some(),
+            });
         }
         Ok(())
     }
 
     fn bind_plan(&self, selected: RankedHostCover) -> SelectedHostCover {
-        let RankedHostCover { mut plan, cost } = selected;
+        let RankedHostCover {
+            mut plan,
+            cost,
+            selected_by_cost,
+        } = selected;
         plan.host_model_path = self.model_path.clone();
         plan.host_offer_weights = Some(Arc::downgrade(&self.weights));
         let selected_eps: HashSet<_> = plan
@@ -3386,6 +3393,7 @@ impl HostRegionOffers {
         SelectedHostCover {
             plan,
             cost,
+            selected_by_cost,
             weights: self.weights.clone(),
             providers: self
                 .candidates

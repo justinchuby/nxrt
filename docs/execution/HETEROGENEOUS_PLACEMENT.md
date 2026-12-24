@@ -470,7 +470,10 @@ The comparison rejects memory ceilings and soft preferences rather than
 pretending to price memory it does not know. It neither rediscovers nor
 compiles the offers. A calibrated alternative must be strictly faster
 to displace a priced priority cover; missing work, lower bounds, and ties
-preserve priority. `HostRegionOffers::search` can enumerate alternatives from
+preserve priority. An explicit placement report sets `selected_by_region_cost`
+only when a complete calibrated cover displaces the first admitted one.
+Direct pins still explain ownership in the partition rationale.
+`HostRegionOffers::search` can enumerate alternatives from
 the same snapshot, using provider order at each uncovered source node. It
 bounds the additional trials, skips unschedulable covers, and checks memory
 and residency with the caller's admission callback before comparing costs.
