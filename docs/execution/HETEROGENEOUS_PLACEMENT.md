@@ -220,6 +220,13 @@ the other providers still require independent coverage. If mixed search
 reaches its trial limit, it gives each unreached whole-program provider one
 trial. Only a strictly better comparable estimate displaces the best cover
 already reached.
+An effective pin to an exclusive Host provider fixes the whole owner unless
+another effective pin conflicts. When pins target only nonexclusive
+providers, an exclusive Host cannot participate. In that case, any cover
+that still has competing owners must have a complete cost estimate before
+replacing legacy placement. Inferring ownership from these pins does not
+displace a budgeted or governed Host allocation context; reported hardware
+capacity also counts as a placement budget.
 Assignments with EPContext cache or export configuration keep their existing
 placement and export path.
 Compiled EPContext artifacts are restored on the primary and do not participate
