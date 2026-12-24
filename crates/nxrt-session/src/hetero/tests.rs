@@ -2453,6 +2453,105 @@ fn fixed_host_placement_does_not_retry_a_selected_compile_failure() {
 }
 
 #[test]
+fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
+    let graph = build_chain(&["Relu", "Relu", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let compiles = [
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicUsize::new(0)),
+    ];
+    let make_host = |op, count: &Arc<AtomicUsize>| {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op,
+                    requires_retained: false,
+                    compiled: count.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                })),
+        )
+    };
+    let preferred = make_host("Relu", &compiles[0]);
+    let alternate = make_host("Relu", &compiles[1]);
+    let tail = make_host("Neg", &compiles[2]);
+    let order = crate::ExecutionProviderOrder::new(preferred.clone())
+        .then(alternate.clone())
+        .then(tail.clone());
+    let build = |order, control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .option("optimization", "none")
+            .placement_control(control)
+            .placement_cost_model(PlacementCostModel::new())
+            .build()
+    };
+    let counts = || {
+        compiles
+            .each_ref()
+            .map(|count| count.load(Ordering::SeqCst))
+    };
+    let result = build(order.clone(), PlacementControl::new());
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+        return;
+    }
+    let mut session =
+        result.expect("a compiled cohort can place closed offers without a leaf baseline");
+    let plan = session.placement_plan().unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    let [first, second] = plan.heterogeneous.partitions.as_slice() else {
+        panic!("keep the preferred fused offer and the tail closed");
+    };
+    assert_eq!((first.ep, first.nodes.as_slice()), (EpId(0), &nodes[..2]));
+    assert_eq!((second.ep, second.nodes.as_slice()), (EpId(2), &nodes[2..]));
+    assert_eq!(plan.total_estimated_time, None);
+    assert_eq!(counts(), [1, 0, 1]);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
+    );
+
+    let reversed = crate::ExecutionProviderOrder::new(alternate)
+        .then(preferred)
+        .then(tail);
+    let reversed = build(reversed, PlacementControl::new()).unwrap();
+    assert!(
+        reversed
+            .heterogeneous_plan()
+            .unwrap()
+            .is_compiled_host_cover()
+    );
+    assert_eq!(counts(), [1, 1, 2]);
+
+    let before = counts();
+    let budgeted = build(
+        order.clone(),
+        PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
+    );
+    assert!(matches!(budgeted, Err(SessionError::UnsupportedOp { .. })));
+
+    let mut legacy = AcceleratorEp::new(vec!["Relu", "Neg"]);
+    legacy.device = DeviceId::cpu();
+    legacy.host_model_paths = Some(ModelPathLog::default());
+    let fallback = build(order.then(Arc::new(legacy)), PlacementControl::new()).unwrap();
+    let plan = fallback.placement_plan().unwrap();
+    assert!(!plan.heterogeneous.is_compiled_host_cover());
+    assert!(
+        nodes
+            .iter()
+            .all(|node| plan.heterogeneous.node_placement[node] == EpId(3))
+    );
+    assert_eq!(counts(), before);
+}
+
+#[test]
 fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_costs() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
