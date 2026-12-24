@@ -1055,10 +1055,22 @@ impl PlacementPlanner {
                 && implicit_host_compiler(candidate.provider.as_ref())
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
+        let fully_pinned = pinned.len() == source.num_nodes();
+        let can_infer_fixed_cut_owners = || {
+            !whole_only
+                && crate::hetero::is_plain_region_source(&source)
+                && providers
+                    .iter()
+                    .filter(|slot| !hard.excluded.contains(&slot.ep))
+                    .all(|slot| {
+                        pinned_owners.contains(&slot.ep)
+                            && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
+                    })
+        };
         if can_compete
-            && pinned.len() == source.num_nodes()
             && pinned_owners.len() == 2
             && let Some(source_analyses) = &analyses
+            && (fully_pinned || can_infer_fixed_cut_owners())
         {
             let assigned: Vec<_> = providers
                 .iter()
@@ -1075,45 +1087,53 @@ impl PlacementPlanner {
                     && [host, device]
                         .iter()
                         .all(|slot| !restricted_resources(slot.ep, slot.provider.as_ref()))
-                    && pinned.iter().all(|(node, (ep, _))| {
-                        self.candidates
-                            .iter()
-                            .find(|candidate| candidate.ep == *ep)
-                            .is_some_and(|candidate| {
-                                hardware_rejection(
-                                    &source_analyses[node],
-                                    &candidate.hardware_profile,
-                                    ShapeAdmission::StaticRegionPorts,
-                                )
-                                .is_none()
-                            })
-                    })
                 {
                     nxrt_loader::validate_native_source(&source)?;
                     let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
-                    let source = Arc::new(source.clone());
-                    let build = DeviceBuild {
-                        shared_weights: None,
-                        limits,
-                        model_path: context.model_path,
-                        preparation: context.preparation,
-                        log_growing_symbols: false,
-                        resources: None,
+                    let assignment = if fully_pinned {
+                        Some(assignment)
+                    } else {
+                        crate::hetero::complete_fixed_cut_assignment(&source, assignment)
                     };
-                    if let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
-                        &source,
-                        context.weights,
-                        host,
-                        device,
-                        &assignment,
-                        &build,
-                    )? {
-                        let cost = self.lowered_cover_cost(&source, &plan)?;
-                        return Ok(Some(PricedRegionCover {
-                            plan,
-                            cost,
-                            analyses: source_analyses.clone(),
-                        }));
+                    if let Some(assignment) = assignment
+                        && assignment.iter().all(|(node, ep)| {
+                            self.candidates
+                                .iter()
+                                .find(|candidate| candidate.ep == *ep)
+                                .is_some_and(|candidate| {
+                                    hardware_rejection(
+                                        &source_analyses[node],
+                                        &candidate.hardware_profile,
+                                        ShapeAdmission::StaticRegionPorts,
+                                    )
+                                    .is_none()
+                                })
+                        })
+                    {
+                        let source = Arc::new(source.clone());
+                        let build = DeviceBuild {
+                            shared_weights: None,
+                            limits,
+                            model_path: context.model_path,
+                            preparation: context.preparation,
+                            log_growing_symbols: false,
+                            resources: None,
+                        };
+                        if let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
+                            &source,
+                            context.weights,
+                            host,
+                            device,
+                            &assignment,
+                            &build,
+                        )? {
+                            let cost = self.lowered_cover_cost(&source, &plan)?;
+                            return Ok(Some(PricedRegionCover {
+                                plan,
+                                cost,
+                                analyses: source_analyses.clone(),
+                            }));
+                        }
                     }
                 }
             }
@@ -1128,7 +1148,7 @@ impl PlacementPlanner {
         }
         // A private-body graph or a pinned exclusive Host cannot split,
         // so an effective pin can fix the owner of the complete graph.
-        let already_pinned = pinned.len() == source.num_nodes() || (whole_only && !unpinned);
+        let already_pinned = fully_pinned || (whole_only && !unpinned);
         let ownership_pinned = already_pinned || pinned_exclusive;
         let mut excluded_exclusive = false;
         let owners: BTreeSet<_> = if ownership_pinned {

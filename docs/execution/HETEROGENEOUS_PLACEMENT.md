@@ -231,7 +231,10 @@ for those assignments without asking for standalone kernels. This path
 requires fixed cut ports, region-local symbols and shape relations, no
 additional memory ceiling, and the original provider resource authority. It
 does not spill pinned work, enlist another provider, or open a replacement
-factory.
+factory. When those are the only eligible providers and both require closed
+regions, partial pins can use the same path if every unpinned node is connected
+to a pinned node by non-fixed tensor edges that cannot cross a cut. This
+does not choose an owner for any remaining unpinned work.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured

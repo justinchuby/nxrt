@@ -605,6 +605,65 @@ fn validate_static_values(graph: &Graph, ids: impl IntoIterator<Item = ValueId>)
     Ok(())
 }
 
+/// Extend pins only where a symbolic edge rules out a fixed-port cut.
+pub(crate) fn complete_fixed_cut_assignment(
+    graph: &Graph,
+    mut assignment: HashMap<NodeId, EpId>,
+) -> Option<HashMap<NodeId, EpId>> {
+    let mut pending: Vec<_> = assignment.keys().copied().collect();
+    let mut visited = HashSet::new();
+    while let Some(node) = pending.pop() {
+        let ep = assignment[&node];
+        let node = graph.node(node);
+        for id in node
+            .inputs()
+            .iter()
+            .flatten()
+            .copied()
+            .chain(node.output_values())
+        {
+            let value = graph.value(id);
+            let Some(producer) = value.producer() else {
+                continue;
+            };
+            if value
+                .tensor_shape()
+                .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+                || !visited.insert(id)
+            {
+                continue;
+            }
+            for member in std::iter::once(producer).chain(graph.consumers(id)) {
+                match assignment.entry(member) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(ep);
+                        pending.push(member);
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != ep => {
+                        tracing::trace!(
+                            value = id.0,
+                            name = value.name.as_deref(),
+                            owner = ep.0,
+                            conflicting_owner = entry.get().0,
+                            "pins would split a non-fixed port"
+                        );
+                        return None;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if assignment.len() != graph.num_nodes() {
+        tracing::trace!(
+            unassigned = graph.num_nodes() - assignment.len(),
+            "pins and fixed cut ports do not determine every source owner"
+        );
+        return None;
+    }
+    Some(assignment)
+}
+
 fn static_region_value_shape(graph: &Graph, id: ValueId) -> Result<Vec<usize>> {
     let value = graph.value(id);
     value
