@@ -286,6 +286,8 @@ CUDA/Native CPU cover against the source budget and one fixed transfer.
 If live calls are pinned to both owners, the compile-only cover audits the
 Host calls cumulatively while leaving verified Device calls unexpanded.
 A failed audit leaves compatibility placement available.
+`governed_cuda_charges_only_portable_host_calls_in_a_pinned_q8_cover` checks
+this boundary with two Host calls on a physical CUDA/CPU cover.
 For unprepared sources without live function calls, legacy priority and scored
 discovery skip compile-only leaf queries, including for custom-domain operators
 and when reporting the first uncovered node. Runtime artifacts and markers
