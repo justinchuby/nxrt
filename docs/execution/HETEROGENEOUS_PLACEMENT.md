@@ -298,6 +298,8 @@ cannot bind static Device tensors or its members violate a pin or hardware
 constraint. It still checks the complete cut and never splits a provider offer.
 Raw Device proposals that are not schedulable as indivisible regions fail
 with an error before any offer is filtered out or confirmed.
+First-party exporters group ordinary proposals around existing packed offers
+so the two sets remain schedulable together.
 An optional Host-first trial skips the entire Device complement before
 reserving confirmations if a port is unbindable or a live call cannot be
 retained on Device. Another Host cut can still be tried.

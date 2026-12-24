@@ -794,12 +794,21 @@ fn ep_get_capability_inner(
                 .iter()
                 .flat_map(|claim| claim.node_ids.iter().copied()),
         );
+        let retained: Vec<_> = if exported.device_region_proposals_only {
+            rewritten_regions
+                .iter()
+                .map(|claim| claim.node_ids.as_slice())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let ordinary_claims = exported.ep.with(|ep| {
-            query_plugin_capabilities(
+            query_remaining_plugin_capabilities(
                 &view,
                 ep,
                 &exported.registry_entries,
                 exclusions,
+                &retained,
                 |node, graph_kernel| {
                     let ir_node = view.node(node);
                     if rewritten_nodes.contains(&ir_node.id()) {
@@ -1298,10 +1307,22 @@ pub(crate) fn query_plugin_capabilities(
     ep: &dyn ExecutionProvider,
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
+    node_admissible: impl FnMut(NodeIndex, bool) -> bool,
+) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::abi::SubgraphClaim>> {
+    query_remaining_plugin_capabilities(view, ep, entries, exclusions, &[], node_admissible)
+}
+
+fn query_remaining_plugin_capabilities(
+    view: &nxrt_ir::GraphView<'_>,
+    ep: &dyn ExecutionProvider,
+    entries: &[KernelRegistryEntry],
+    exclusions: OperatorExclusions,
+    retained: &[&[nxrt_ir::NodeId]],
     mut node_admissible: impl FnMut(NodeIndex, bool) -> bool,
 ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::abi::SubgraphClaim>> {
-    nxrt_ep_api::abi::OrtGraphView::new(view).query_capabilities_filtered(
+    nxrt_ep_api::abi::OrtGraphView::new(view).query_remaining_capabilities_filtered(
         ep,
+        retained,
         |index, graph_kernel| {
             let node = view.node(index);
             // Exclude before partitioning so an unsupported node cannot take
@@ -4668,6 +4689,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ordinary_device_proposals_partition_around_indivisible_packed_hints() {
+        use nxrt_ir::{Graph, GraphView, GraphViewCache, Node, NodeId, static_shape};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, a, b, c, d] = ["x", "a", "b", "c", "d"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+        graph.add_input(x);
+        graph.set_outputs(vec![c, d]);
+        // Each group is convex by itself. Fusing both groups would create
+        // a cycle: packed_first -> ordinary_last and ordinary_first -> packed_last.
+        let packed_first = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![a]));
+        let ordinary_first = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![b]));
+        let packed_last =
+            graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![c]));
+        let ordinary_last =
+            graph.insert_node(Node::new(NodeId(0), "Add", vec![Some(a), Some(b)], vec![d]));
+        let packed = [packed_first, packed_last];
+        let cache = GraphViewCache::build(&graph).unwrap();
+        let view = GraphView::new(&graph, &cache);
+        let ports = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap();
+        let without_retained =
+            super::query_plugin_capabilities(&view, &cpu, &[], &[], |index, _| {
+                !packed.contains(&view.node_id(index))
+            })
+            .unwrap();
+        assert_eq!(
+            without_retained[0].node_ids,
+            [ordinary_first, ordinary_last]
+        );
+        assert!(
+            !ports.source_regions_are_schedulable(
+                std::iter::once(packed.as_slice()).chain(
+                    without_retained
+                        .iter()
+                        .map(|claim| claim.node_ids.as_slice())
+                )
+            )
+        );
+
+        let ordinary = super::query_remaining_plugin_capabilities(
+            &view,
+            &cpu,
+            &[],
+            &[],
+            &[&packed],
+            |_, _| true,
+        )
+        .unwrap();
+        assert_eq!(
+            ordinary
+                .iter()
+                .map(|claim| claim.node_ids.as_slice())
+                .collect::<Vec<_>>(),
+            [&[ordinary_first][..], &[ordinary_last][..]]
+        );
+        assert!(
+            ports.source_regions_are_schedulable(
+                std::iter::once(packed.as_slice())
+                    .chain(ordinary.iter().map(|claim| claim.node_ids.as_slice()))
+            )
+        );
     }
 
     #[test]

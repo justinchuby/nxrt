@@ -2045,13 +2045,27 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
     pub fn query_capabilities_filtered<F>(
         &self,
         ep: &dyn ExecutionProvider,
+        node_admissible: F,
+    ) -> Result<Vec<SubgraphClaim>>
+    where
+        F: FnMut(NodeIndex, bool) -> bool,
+    {
+        self.query_remaining_capabilities_filtered(ep, &[], node_admissible)
+    }
+
+    /// Query and group supported nodes around already retained, indivisible
+    /// claims. Returned claims and retained claims must be schedulable together.
+    pub fn query_remaining_capabilities_filtered<F>(
+        &self,
+        ep: &dyn ExecutionProvider,
+        retained: &[&[NodeId]],
         mut node_admissible: F,
     ) -> Result<Vec<SubgraphClaim>>
     where
         F: FnMut(NodeIndex, bool) -> bool,
     {
         let graph_claims = crate::GraphKernelClaims::query(ep, self.view.graph())?;
-        Ok(self.partition_selected_nodes(|node| {
+        self.partition_remaining_nodes(retained, |node| {
             let graph_kernel = graph_claims.contains(self.view.node(node).id());
             if !node_admissible(node, graph_kernel) {
                 return false;
@@ -2062,7 +2076,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
                 .effective_opset(self.view.node(node))
                 .unwrap_or(0);
             graph_kernel || ep.supports_node(self.view, node, opset).is_supported()
-        }))
+        })
     }
 
     /// Adapt native leaf support into closed source offers for the existing
