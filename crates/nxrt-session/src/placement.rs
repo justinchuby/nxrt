@@ -1001,6 +1001,12 @@ impl PlacementPlanner {
         };
         let unpinned = pinned.is_empty();
         let whole_only = !source.subgraphs().is_empty();
+        let compare_whole_programs = whole_only
+            || (unpinned
+                && context.compare_unpinned_covers
+                && !restricted_allocator
+                && !nxrt_executor::contains_model_function_calls(&source)
+                && crate::hetero::has_private_dynamic_host_geometry(&source));
         let exclusive_host = |candidate: &EpCandidate| {
             candidate.provider.requires_exclusive_graph_claim()
                 && implicit_host_compiler(candidate.provider.as_ref())
@@ -1059,7 +1065,11 @@ impl PlacementPlanner {
         if owners.is_empty() {
             return Ok(None);
         }
-        let can_compare_covers = if whole_only { unpinned } else { can_compete };
+        let can_compare_covers = if compare_whole_programs {
+            unpinned
+        } else {
+            can_compete
+        };
         if fixed_owner.is_none()
             && (!can_compare_covers
                 || (unpinned && (!context.compare_unpinned_covers || owners.len() < 2)))
@@ -1080,7 +1090,7 @@ impl PlacementPlanner {
                 return Ok(None);
             }
             if fixed_owner.is_none()
-                && (whole_only || candidate.provider.requires_exclusive_graph_claim())
+                && (compare_whole_programs || candidate.provider.requires_exclusive_graph_claim())
             {
                 if !unpinned {
                     return Ok(None);
@@ -1090,7 +1100,7 @@ impl PlacementPlanner {
         }
         nxrt_loader::validate_native_source(&source)?;
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
-        let shapes = if fixed_owner.is_some() || whole_only {
+        let shapes = if fixed_owner.is_some() || compare_whole_programs {
             // Host cover validation proves all exposed ports static before
             // compilation. Each provider owns its private symbolic geometry.
             ShapeAdmission::StaticHostPorts
@@ -1186,7 +1196,7 @@ impl PlacementPlanner {
         match offers.search_with_constraints(
             self,
             &constraints,
-            fixed_owner.is_none() && !whole_only,
+            fixed_owner.is_none() && !compare_whole_programs,
             &whole_program_owners,
             |_| Ok(true),
         ) {

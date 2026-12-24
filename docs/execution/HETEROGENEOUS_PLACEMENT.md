@@ -224,6 +224,10 @@ existing planner remains in charge. For a graph with private control-flow bodies
 the comparison requires an exact whole offer from every eligible owner instead
 of independent node offers. It compares the declared whole programs without cuts
 or transfers, even when mixed placement is disabled.
+An unpinned graph with fixed, addressable Host ports can also compare exact
+whole offers when dynamic geometry is private to the program and disqualifies
+legacy mixed execution. The providers own that private geometry; a symbolic
+public port still requires a different execution path.
 With mixed placement enabled, providers requiring exclusive ownership can
 also compete on an unpinned graph with exact whole offers. Their partial offers
 never enter a mixed cover. A missing exact offer keeps legacy placement, and
