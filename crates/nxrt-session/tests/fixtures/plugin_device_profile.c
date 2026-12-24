@@ -21,6 +21,8 @@ static size_t staged_compute_calls;
 static size_t deferred_compiles;
 static bool synchronous_deferred;
 static bool deferred_negates;
+static bool offer_empty_claim;
+void fixture_offer_empty_claim(void) { offer_empty_claim = true; }
 static bool deferred_relu;
 static bool reports_device_work;
 static bool fail_priced_split;
@@ -171,6 +173,8 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (offer_empty_claim)
+        return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, NULL, 0, NULL);
     if (reports_device_work && deferred_relu && count == 1) {
         const char *name;
         CHECK(api->Node_GetName(nodes[0], &name));

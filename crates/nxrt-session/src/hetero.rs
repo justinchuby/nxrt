@@ -1760,7 +1760,10 @@ enum DeviceSelection<'a> {
 pub(crate) enum PinnedDeviceHostAssignment<'a> {
     /// Pins fix every owner and there is no standalone alternative.
     Required(&'a HashMap<NodeId, EpId>),
-    Trial(&'a HashMap<NodeId, EpId>),
+    Trial {
+        owners: &'a HashMap<NodeId, EpId>,
+        probe_device_first: bool,
+    },
 }
 
 impl PinnedDeviceHostAssignment<'_> {
@@ -1768,7 +1771,7 @@ impl PinnedDeviceHostAssignment<'_> {
         match result {
             Ok(value) => Ok(Some(value)),
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-                if matches!(self, Self::Trial(_)) =>
+                if matches!(self, Self::Trial { .. }) =>
             {
                 tracing::trace!(%placement_summary, "declining trial Device/Host geometry");
                 Ok(None)
@@ -1776,6 +1779,25 @@ impl PinnedDeviceHostAssignment<'_> {
             Err(error) => Err(error),
         }
     }
+}
+
+fn checked_device_proposal_members(
+    ports: &OrtGraphView<'_, '_>,
+    provider: &str,
+    claims: &[SourceRegionClaim],
+) -> Result<HashSet<NodeId>> {
+    let mut members = HashSet::new();
+    for claim in claims {
+        if !ports.exact_source_ports(claim) {
+            return Err(EpError::KernelFailed(format!(
+                "provider '{provider}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
+                claim.node_ids,
+            ))
+            .into());
+        }
+        members.extend(claim.node_ids.iter().copied());
+    }
+    Ok(members)
 }
 
 struct AutomaticDeviceCoverDecline {
@@ -1836,9 +1858,12 @@ impl SessionPlan {
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
         mut visit: impl FnMut(HeterogeneousPlan) -> Result<bool>,
     ) -> Result<bool> {
-        let (placement, require_complete_cover) = match assignment {
-            PinnedDeviceHostAssignment::Required(owners) => (owners, true),
-            PinnedDeviceHostAssignment::Trial(owners) => (owners, false),
+        let (placement, require_complete_cover, probe_device_first) = match assignment {
+            PinnedDeviceHostAssignment::Required(owners) => (owners, true, false),
+            PinnedDeviceHostAssignment::Trial {
+                owners,
+                probe_device_first,
+            } => (owners, false, probe_device_first),
         };
         if host.provider.requires_exclusive_graph_claim() {
             return Ok(true);
@@ -2043,6 +2068,7 @@ impl SessionPlan {
         let offers = Self::query_host_cut_offers(graph, weights, host, &retained, build)?;
         let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
         let mut keep_searching = true;
+        let mut admitted_host_first = false;
         visit_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers, |regions| {
             if regions.is_empty() {
                 // Empty Host selection would repeat the all-Device proposal.
@@ -2068,6 +2094,7 @@ impl SessionPlan {
                 return Ok(true);
             }
             if let Some(plan) = confirm(claims, Some(regions), Some(&mut remaining))? {
+                admitted_host_first = true;
                 keep_searching = visit(plan)?;
                 if !keep_searching {
                     return Ok(false);
@@ -2078,6 +2105,29 @@ impl SessionPlan {
             }
             Ok(remaining != 0)
         })?;
+        if keep_searching && !admitted_host_first && probe_device_first && remaining > 1 {
+            // A whole-only Host offer may expose a closed remainder once
+            // the Device declares what it can own. Use the same probe budget.
+            remaining -= 1;
+            let claims = plugin.source_device_candidates(graph, &resolver, build.model_path)?;
+            let device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
+            if !device_nodes.is_empty()
+                && device_nodes.len() < graph.num_nodes()
+                && graph.nodes().keys().all(|node| {
+                    admits_hardware(
+                        node,
+                        if device_nodes.contains(&node) {
+                            device.ep
+                        } else {
+                            host.ep
+                        },
+                    )
+                })
+                && let Some(plan) = confirm(claims, None, Some(&mut remaining))?
+            {
+                return visit(plan);
+            }
+        }
         Ok(keep_searching)
     }
 
