@@ -3006,7 +3006,7 @@ impl InferenceSession {
             fallback_provider,
             execution_resources,
             shared_weights,
-            placement_plan,
+            mut placement_plan,
         } = execution;
         // Establish the canonical-domain invariant for programmatically built
         // graphs (the loader already normalizes at proto-materialization time):
@@ -3084,6 +3084,11 @@ impl InferenceSession {
             }
             exec
         };
+        if let Some(report) = &mut placement_plan
+            && let Some(routing) = exec.routing()
+        {
+            routing.record_whole_device(report)?;
+        }
         Ok(Self {
             // A complete Device region retains the caller's strict policy.
             runtime_policy: runtime_policy

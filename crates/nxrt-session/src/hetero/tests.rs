@@ -16236,7 +16236,7 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
+fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal() {
     use crate::plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
     };
@@ -16292,40 +16292,50 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
         plugin_with_geometry(enumeration, PluginDeviceGeometry::Static, ordinal)
     };
     let slot = EpId(1);
-    let build = |graph, plugin| {
+    let build_with_control = |graph, plugin, control| {
         crate::InferenceSession::builder()
             .model_graph(graph, Default::default())
             .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(plugin))
-            .placement_control(PlacementControl::new().require_exclusive(slot))
+            .placement_control(control)
             .build()
+    };
+    let build = |graph, plugin| {
+        build_with_control(
+            graph,
+            plugin,
+            PlacementControl::new().require_exclusive(slot),
+        )
     };
 
     let (graph, writer) = deferred_device_graph();
     let self_enumerated = PluginDeviceEnumeration::Plugin;
-    assert!(matches!(
-        build(graph.clone(), plugin(self_enumerated, None)),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
-    assert_eq!(
-        stats(),
-        [0; 3],
-        "a registration without a bound ordinal stays on the legacy route"
-    );
-    let bound = plugin(self_enumerated, Some(7));
-    let mut session = build(graph.clone(), bound.clone())
-        .expect("a bound standard Device provider owns whole-program admission");
     let device = DeviceId::new(DeviceType::Custom(42), 7);
-    let report = session.placement_plan().unwrap();
-    assert_eq!(report.heterogeneous.node_placement[&writer], slot);
-    assert_eq!(report.partitions[0].device, device);
-    assert!(report.total_estimated_time.is_none());
-    let cover = session.heterogeneous_plan().unwrap();
-    assert_eq!(cover.partitions[0].device, device);
-    assert_eq!(cover.partitions.len(), 1);
     let input = Tensor::from_f32(&[1], &[4.]).unwrap();
-    assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [5.]);
-    drop(session);
-    assert_eq!(stats(), [1, 1, 1]);
+    for hint in [None, Some(7)] {
+        let before = stats();
+        let mut session = build(graph.clone(), plugin(self_enumerated, hint))
+            .expect("an assigned standard Device does not need a caller-bound ordinal");
+        let report = session.placement_plan().unwrap();
+        assert_eq!(report.heterogeneous.node_placement[&writer], slot);
+        assert_eq!(report.heterogeneous.partitions[0].device, device);
+        assert_eq!(report.partitions[0].device, device);
+        assert_eq!(
+            report
+                .ep_summaries
+                .iter()
+                .find(|summary| summary.ep == slot)
+                .unwrap()
+                .device,
+            device
+        );
+        assert!(report.total_estimated_time.is_none());
+        let cover = session.heterogeneous_plan().unwrap();
+        assert_eq!(cover.partitions[0].device, device);
+        assert_eq!(cover.partitions.len(), 1);
+        assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [5.]);
+        drop(session);
+        assert_eq!(stats(), before.map(|count| count + 1));
+    }
 
     let mut chain = graph.clone();
     let y = chain.outputs()[0];
@@ -16334,17 +16344,49 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     tail.set_domain("fixture");
     chain.insert_node(tail);
     chain.set_outputs(vec![z]);
-    let decline = build(chain.clone(), bound)
-        .err()
-        .expect("assignment does not authorize a new factory");
-    assert!(
-        matches!(
-            decline,
-            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. })
+    let before = stats();
+    for (source, control) in [
+        (
+            graph.clone(),
+            PlacementControl::new()
+                .require_exclusive(slot)
+                .max_device_bytes(slot, 1 << 20),
         ),
-        "{decline}"
+        (
+            chain.clone(),
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([writer].into()), slot),
+        ),
+    ] {
+        assert!(matches!(
+            build_with_control(source, plugin(self_enumerated, None), control),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+    }
+    assert_eq!(
+        stats(),
+        before,
+        "a memory ceiling or partial pin cannot admit whole compilation"
     );
-    assert_eq!(stats(), [2, 2, 1], "the partial claim must not Compile");
+    for hint in [None, Some(7)] {
+        let before = stats();
+        let decline = build(chain.clone(), plugin(self_enumerated, hint))
+            .err()
+            .expect("assignment does not authorize a new factory");
+        assert!(
+            matches!(
+                decline,
+                SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                )
+            ),
+            "{decline}"
+        );
+        assert_eq!(
+            stats(),
+            [before[0] + 1, before[1] + 1, before[2]],
+            "a partial whole claim must not Compile"
+        );
+    }
 
     let wrong = build(graph.clone(), plugin(self_enumerated, Some(6)))
         .err()
@@ -16353,7 +16395,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
         wrong.to_string().contains("different Device ordinal"),
         "{wrong}"
     );
-    assert_eq!(stats(), [3, 3, 2]);
+    assert_eq!(stats(), [5, 5, 3]);
 
     let hardware = |ordinal| {
         PluginDeviceEnumeration::Explicit(PluginHardwareDevice::new(
@@ -16373,7 +16415,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     assert_eq!(cover.partitions.len(), 1);
     assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [5.]);
     drop(session);
-    assert_eq!(stats(), [4, 4, 3]);
+    assert_eq!(stats(), [6, 6, 4]);
     assert!(matches!(
         build(chain.clone(), explicit(7)),
         Err(SessionError::Optimize(
@@ -16382,7 +16424,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     ));
     assert_eq!(
         stats(),
-        [5, 5, 3],
+        [7, 7, 4],
         "an explicit candidate cannot Compile a partial claim"
     );
     let tagged = plugin(hardware(7), Some(7));
@@ -16404,7 +16446,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     ));
     assert_eq!(
         stats(),
-        [6, 6, 3],
+        [8, 8, 4],
         "an explicit candidate does not opt into a replacement factory"
     );
     let error = build(graph.clone(), explicit(6))
@@ -16418,7 +16460,7 @@ fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
     );
     assert_eq!(
         stats(),
-        [7, 6, 3],
+        [9, 8, 4],
         "a rejected candidate cannot reach GetCapability or Compile"
     );
     let mut symbolic = graph;
