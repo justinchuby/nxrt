@@ -1281,6 +1281,8 @@ impl crate::InferenceSession {
     /// regions. Otherwise it must admit each proposed Device region exactly,
     /// without regrouping, before any region compiles. The Host and Device
     /// regions must cover the source once and remain schedulable.
+    /// With exact cuts, symbolic extents and their relations may stay private
+    /// to a region. Every exposed port still requires fixed geometry.
     /// `scratch_bytes_per_region` bounds each dynamic region's scratch requests
     /// on every invocation, including loans reused by an execution lane.
     ///
@@ -1308,7 +1310,13 @@ impl crate::InferenceSession {
             DeviceCoverPolicy::SuppliedHostCompiler,
         )?;
         validate_region_source(graph, &providers, limits)?;
-        validate_execution_subset(graph)?;
+        let needs_cut_geometry_proof =
+            if device_regions.is_some() && !device.spec().contract().uses_symbolic_geometry() {
+                !validate_device_source(graph, &device)?.permits_cuts()
+            } else {
+                validate_execution_subset(graph)?;
+                false
+            };
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let host_boundary = OrtGraphView::new(&view);
@@ -1335,11 +1343,13 @@ impl crate::InferenceSession {
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let offers = match device_regions {
             None => device.strict_device_cover_offers(graph, &resolver, &retained)?,
-            Some(requested) => device.strict_exact_device_offers(
-                graph,
-                &resolver,
-                Self::exact_device_claims(&view, &retained, requested)?,
-            )?,
+            Some(requested) => {
+                let claims = Self::exact_device_claims(&view, &retained, requested)?;
+                if needs_cut_geometry_proof {
+                    validate_exact_device_host_shapes(graph, &partitions, &claims)?;
+                }
+                device.strict_exact_device_offers(graph, &resolver, claims)?
+            }
         };
         if offers.is_empty() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
@@ -3744,6 +3754,31 @@ fn finalize_host_cover<'a>(
     Ok(plan)
 }
 
+fn validate_exact_device_host_shapes(
+    graph: &Graph,
+    host: &[Partition],
+    device: &[SourceRegionClaim],
+) -> Result<()> {
+    validate_host_region_ports(
+        graph,
+        host.iter()
+            .flat_map(|region| region.inputs.iter().chain(&region.outputs))
+            .copied(),
+    )?;
+    validate_static_values(
+        graph,
+        device
+            .iter()
+            .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
+            .copied(),
+    )?;
+    let members = host
+        .iter()
+        .map(|part| part.nodes.as_slice())
+        .chain(device.iter().map(|offer| offer.node_ids.as_slice()));
+    validate_region_shape_relations(graph, members, "selected")
+}
+
 fn validate_host_cover_shapes<'a>(
     graph: &Graph,
     partitions: impl Iterator<Item = &'a Partition> + Clone,
@@ -3761,13 +3796,11 @@ fn validate_host_cover_shapes<'a>(
             .flat_map(|region| region.inputs.iter().chain(&region.outputs))
             .copied(),
     )?;
-    let ownership = partitions.enumerate().flat_map(|(index, region)| {
-        region
-            .nodes
-            .iter()
-            .flat_map(move |&node| output_symbols(graph, node).map(move |symbol| (symbol, index)))
-    });
-    validate_host_shape_relations(graph, ownership)
+    validate_region_shape_relations(
+        graph,
+        partitions.map(|region| region.nodes.as_slice()),
+        "Host",
+    )
 }
 
 fn output_symbols(graph: &Graph, node: NodeId) -> impl Iterator<Item = nxrt_ir::SymbolId> + '_ {
@@ -3838,7 +3871,7 @@ impl<'a> HostShapeCuts<'a> {
             return Ok(());
         }
         if let Some((a, b)) = self.unbound_relation {
-            return Err(host_shape_relation_crosses_cut(a, b));
+            return Err(shape_relation_crosses_cut(a, b, "Host"));
         }
         // A cut is valid only if every symbol and relation touched by the
         // offer is wholly inside it. The remainder need not be scanned again.
@@ -3852,7 +3885,7 @@ impl<'a> HostShapeCuts<'a> {
         }
         for (&symbol, &count) in &inside {
             if self.occurrences[&symbol] != count {
-                return Err(host_shape_symbol_crosses_cut(symbol, 0, 1));
+                return Err(shape_symbol_crosses_cut(symbol, 0, 1, "Host"));
             }
             if let Some(other) = self
                 .related
@@ -3861,43 +3894,56 @@ impl<'a> HostShapeCuts<'a> {
                 .flatten()
                 .find(|&other| !inside.contains_key(other))
             {
-                return Err(host_shape_relation_crosses_cut(symbol, *other));
+                return Err(shape_relation_crosses_cut(symbol, *other, "Host"));
             }
         }
         Ok(())
     }
 }
 
-fn host_shape_symbol_crosses_cut(
+fn shape_symbol_crosses_cut(
     symbol: nxrt_ir::SymbolId,
     previous: usize,
     index: usize,
+    region_kind: &str,
 ) -> SessionError {
     SessionError::HeterogeneousExecutionUnsupported {
         placement_summary: format!(
-            "source shape symbol {symbol:?} spans Host regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
+            "source shape symbol {symbol:?} spans {region_kind} regions #{previous} and #{index}; specialize the symbol or keep its values in one compiled region",
         ),
     }
 }
 
-fn host_shape_relation_crosses_cut(a: nxrt_ir::SymbolId, b: nxrt_ir::SymbolId) -> SessionError {
+fn shape_relation_crosses_cut(
+    a: nxrt_ir::SymbolId,
+    b: nxrt_ir::SymbolId,
+    region_kind: &str,
+) -> SessionError {
     SessionError::HeterogeneousExecutionUnsupported {
         placement_summary: format!(
-            "the source shape relation {a:?} to {b:?} is not private to one Host region; specialize the related shapes or keep them in one compiled region",
+            "the source shape relation {a:?} to {b:?} is not private to one {region_kind} region; specialize the related shapes or keep them in one compiled region",
         ),
     }
 }
 
-fn validate_host_shape_relations(
+fn validate_region_shape_relations<'a>(
     graph: &Graph,
-    ownership: impl Iterator<Item = (nxrt_ir::SymbolId, usize)>,
+    members: impl Iterator<Item = &'a [NodeId]>,
+    region_kind: &str,
 ) -> Result<()> {
     let mut owners = HashMap::new();
-    for (symbol, index) in ownership {
-        if let Some(previous) = owners.insert(symbol, index)
-            && previous != index
-        {
-            return Err(host_shape_symbol_crosses_cut(symbol, previous, index));
+    for (index, nodes) in members.enumerate() {
+        for symbol in nodes.iter().flat_map(|&node| output_symbols(graph, node)) {
+            if let Some(previous) = owners.insert(symbol, index)
+                && previous != index
+            {
+                return Err(shape_symbol_crosses_cut(
+                    symbol,
+                    previous,
+                    index,
+                    region_kind,
+                ));
+            }
         }
     }
     for &(a, b) in graph
@@ -3906,7 +3952,7 @@ fn validate_host_shape_relations(
         .chain(&graph.symbol_derivations)
     {
         if owners.get(&a) != owners.get(&b) {
-            return Err(host_shape_relation_crosses_cut(a, b));
+            return Err(shape_relation_crosses_cut(a, b, region_kind));
         }
     }
     Ok(())

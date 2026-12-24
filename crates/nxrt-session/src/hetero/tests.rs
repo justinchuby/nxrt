@@ -16236,6 +16236,147 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "exact-device-host-private-symbol",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture and the synchronous counter callback
+    // writes three values without retaining the supplied pointer.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let stats = || {
+        let mut result = [0; 3];
+        unsafe { counts(result.as_mut_ptr()) };
+        result
+    };
+    let (device, ledger, _) = deferred_region_provider(path, "negating");
+    let mut graph = private_symbolic_host_graph();
+    let input = graph.inputs()[0];
+    graph.value_mut(input).set_shape(static_shape([1]));
+    let [nonzero, shape] = graph.topological_order().unwrap().try_into().unwrap();
+    let coords = graph.node(nonzero).outputs()[0].unwrap();
+    let output = graph.outputs()[0];
+    let negated = graph.create_named_value("negated", DataType::Float32, static_shape([1]));
+    let neg = graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(input)],
+        vec![negated],
+    ));
+    graph.replace_input(nonzero, 0, Some(negated));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let host = linked_compile_only_cpu(&weights, limits);
+    let build = |source: &Graph, host_offer, device_regions: &[&[NodeId]]| {
+        // SAFETY: this fixture certifies independent ComputeInfos, and the
+        // governed registration remains the same throughout compilation.
+        unsafe {
+            crate::InferenceSession::from_selected_device_regions(
+                source,
+                &weights,
+                host.clone(),
+                vec![host_offer],
+                device.clone(),
+                Some(device_regions),
+                0,
+                &limits,
+            )
+        }
+    };
+    let host_offer = SourceRegionClaim {
+        node_ids: vec![nonzero, shape],
+        input_values: vec![negated],
+        output_values: vec![output],
+        lowered_work: None,
+    };
+    let mut session = build(&graph, host_offer.clone(), &[&[neg]])
+        .expect("the Host region owns its private symbolic coordinates");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device_region, host_region] = plan.partitions.as_slice() else {
+        panic!("keep the requested Device and Host regions");
+    };
+    assert!(device_region.is_compiled_device());
+    assert_eq!(device_region.nodes, [neg]);
+    assert_eq!(host_region.nodes, [nonzero, shape]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, negated);
+    for (value, count) in [(0., 0), (3., 1)] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        let outputs = session.run(&[("x", &x)]).unwrap();
+        assert_eq!(outputs[0].to_vec_i64(), [1, count]);
+    }
+
+    let before = stats();
+    let error = build(
+        &graph,
+        SourceRegionClaim {
+            node_ids: vec![shape],
+            input_values: vec![coords],
+            output_values: vec![output],
+            lowered_work: None,
+        },
+        &[&[neg, nonzero]],
+    )
+    .err()
+    .expect("the same coordinates cannot become a cross-provider port");
+    assert!(matches!(
+        &error,
+        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("coords") && placement_summary.contains("symbolic shape")
+    ));
+    assert_eq!(stats(), before, "reject the cut before querying the Device");
+
+    let mut shared_symbol = graph.clone();
+    let temporary = shared_symbol.create_named_value(
+        "temporary",
+        DataType::Float32,
+        vec![graph.value(coords).shape()[1]],
+    );
+    let identity = shared_symbol.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(input)],
+        vec![temporary],
+    ));
+    shared_symbol.replace_input(neg, 0, Some(temporary));
+    let error = build(&shared_symbol, host_offer.clone(), &[&[identity, neg]])
+        .err()
+        .expect("fixed ports do not make a shared shape symbol private");
+    assert!(matches!(
+        &error,
+        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("spans selected regions")
+    ));
+    assert_eq!(stats(), before);
+
+    let error = build(&shared_symbol, host_offer.clone(), &[&[identity], &[neg]])
+        .err()
+        .expect("a symbolic Device-to-Device port must also be rejected");
+    assert!(matches!(
+        &error,
+        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("temporary") && placement_summary.contains("symbolic shape")
+    ));
+
+    let mut unknown_rank = graph.clone();
+    unknown_rank.value_mut(coords).clear_shape();
+    let error = build(&unknown_rank, host_offer, &[&[neg]])
+        .err()
+        .expect("the exact cover still requires known-rank private tensors");
+    assert!(matches!(
+        &error,
+        SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("coords") && placement_summary.contains("must be a tensor with known rank")
+    ));
+    assert_eq!(stats(), before);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports() {
     use crate::plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
