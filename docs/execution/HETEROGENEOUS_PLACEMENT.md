@@ -329,8 +329,9 @@ Automatic discovery and controlled Device-first recovery also skip offers
 containing a live function the strict Device ABI cannot retain, before
 spending exact confirmation probes.
 Governed first-party Device adapters also try private lowering for up to eight
-older standard ONNX singletons not already claimed, in source order. This check
-skips source initializer inputs; the offers still need exact confirmation.
+older standard ONNX singletons not already claimed, in source order. This
+check uses only the declarations of owned source initializers, not their
+payloads. Offers still need exact confirmation.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
 After whole providers decline in an ordered cohort of compile-only providers

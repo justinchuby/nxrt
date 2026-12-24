@@ -655,12 +655,7 @@ impl OutboundGraphReader {
         let mut seen = HashSet::new();
         for id in graph.nodes().values().flat_map(|node| node.input_values()) {
             let value = graph.value(id);
-            if value
-                .name
-                .as_ref()
-                .is_some_and(|name| self.constant_initializer_names.contains(name))
-            {
-                self.ownable_initializer(id)?;
+            if self.source_initializer_ownership(id)? {
                 if seen.insert(id) {
                     constants.push(id);
                 }
@@ -695,27 +690,26 @@ impl OutboundGraphReader {
             .iter()
             .flat_map(|&node| self.graph.node(node).input_values())
         {
-            if self
-                .graph
-                .value(id)
-                .name
-                .as_ref()
-                .is_some_and(|name| self.constant_initializer_names.contains(name))
-            {
-                self.ownable_initializer(id)?;
-                owns = true;
-            }
+            owns |= self.source_initializer_ownership(id)?;
         }
         Some(owns)
     }
 
-    fn ownable_initializer(&self, id: ValueId) -> Option<()> {
+    /// Nonconstant values need no ownership; unusable constant declarations decline.
+    pub(crate) fn source_initializer_ownership(&self, id: ValueId) -> Option<bool> {
+        let value = self.graph.value(id);
+        if !value
+            .name
+            .as_ref()
+            .is_some_and(|name| self.constant_initializer_names.contains(name))
+        {
+            return Some(false);
+        }
         if self.graph.inputs().contains(&id) || !self.graph.initializers().contains_key(&id) {
             return None;
         }
-        let value = self.graph.value(id);
         let dims = nxrt_ir::as_static_shape(value.tensor_shape()?)?;
-        (Self::weight_layout(value.dtype(), dims)?.bytes != 0).then_some(())
+        (Self::weight_layout(value.dtype(), dims)?.bytes != 0).then_some(true)
     }
 
     fn weight_layout(dtype: DataType, dims: Vec<usize>) -> Option<MetadataLayout> {
