@@ -271,8 +271,12 @@ A successful ordinary program still wins; a failed accepted compile does not ret
 For a fixed strict Device owner, the plugin can verify live function calls and
 offer the original whole source without going through legacy leaf admission.
 Unverified calls and structural pins keep the compatibility path.
+With mixed placement disabled, one effective source-node pin can fix the
+whole strict Device owner for a verified function graph.
 The fixed ROCm Q8 source-budget tests check exclusive and exact node-ID
 assignment with a sole strict ROCm provider, against Native CPU.
+`partial_rocm_pin_keeps_a_verified_q8_cover_under_the_opt_out` checks the
+single-owner rule with a competing CPU and an unpinned tail.
 For unprepared sources without live function calls, legacy priority and scored
 discovery skip compile-only leaf queries, including for custom-domain operators
 and when reporting the first uncovered node. Runtime artifacts and markers

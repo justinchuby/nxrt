@@ -3032,12 +3032,8 @@ fn pinned_rocm_cover_retains_q8_projection_within_source_budget()
     ))
 }
 
-fn check_fixed_rocm_q8_source_budget(
-    control: nxrt_session::PlacementControl,
-) -> Result<(), Box<dyn std::error::Error>> {
-    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
-    use nxrt_session::OnnxLoadLimits;
-
+fn fixed_rocm_q8_model() -> Vec<u8> {
+    use nxrt_ir::dequantize_packed::Format;
     let mut packed = Vec::new();
     for column in 0..Q8_WIDTH {
         for _ in 0..(Q8_DEPTH / 32) {
@@ -3045,25 +3041,35 @@ fn check_fixed_rocm_q8_source_budget(
             packed.extend([(column + 1) as u8; 32]);
         }
     }
-    let model = packed_projection_model(
+    packed_projection_model(
         Format::Q8_0,
         [Q8_ROWS, Q8_WIDTH, Q8_DEPTH],
         false,
         packed.len(),
         Some(&packed),
-    );
-    let (graph, weights) =
-        nxrt_loader::load_model_ir_bytes_with_weights(&model, ".", &OnnxLoadLimits::default())?;
+    )
+}
+
+fn flat_q8_source_budget(graph: &Graph) -> nxrt_session::OnnxLoadLimits {
     let source_nodes = graph.num_nodes()
         + graph
             .model_functions
             .values()
             .map(|f| f.declaration.node.len() + f.body.num_nodes())
             .sum::<usize>();
-    let limits = OnnxLoadLimits {
+    nxrt_session::OnnxLoadLimits {
         expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
-        ..OnnxLoadLimits::default()
-    };
+        ..Default::default()
+    }
+}
+
+fn check_fixed_rocm_q8_source_budget(
+    control: nxrt_session::PlacementControl,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let model = fixed_rocm_q8_model();
+    let (graph, weights) =
+        nxrt_loader::load_model_ir_bytes_with_weights(&model, ".", &Default::default())?;
+    let limits = flat_q8_source_budget(&graph);
     let mut reference = InferenceSession::builder()
         .model_bytes(model)
         .device(DevicePreference::Cpu)
@@ -3088,7 +3094,7 @@ fn check_fixed_rocm_q8_source_budget(
     assert_eq!(session.graph().num_nodes(), 1);
     assert_eq!(
         session.graph().node(NodeId(0)).domain(),
-        gguf_functions::DOMAIN
+        nxrt_ir::gguf_functions::DOMAIN
     );
     for rows in [[1., -2., 0.5], [3., 1., -0.5]] {
         let expected: Vec<_> = rows
@@ -3102,6 +3108,113 @@ fn check_fixed_rocm_q8_source_budget(
         assert_eq!(output[0].to_vec_f32(), expected);
         assert_eq!(output[0].as_bytes(), reference[0].as_bytes());
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm/HIPRTC and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn partial_rocm_pin_keeps_a_verified_q8_cover_under_the_opt_out()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_ep_api::abi::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, PluginSessionOptions,
+        StrictDevicePluginSpec,
+    };
+    use nxrt_ir::DeviceId;
+    use nxrt_session::plugin_interop::amdgpu::{
+        AMDGPU_ORDINAL_OPTION, AMDGPU_PROVIDER_NAME, discover_amdgpu_plugin_library,
+    };
+    use nxrt_session::{
+        ExecutionProviderOrder, PlacementControl, PluginExecutionProvider, RegionSelector,
+    };
+
+    if std::env::var("NXRT_HETERO").as_deref() != Ok("0") {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .env("NXRT_HETERO", "0")
+            .args([
+                "partial_rocm_pin_keeps_a_verified_q8_cover_under_the_opt_out",
+                "--ignored",
+                "--exact",
+                "--nocapture",
+            ])
+            .output()?;
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("1 passed;"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return Ok(());
+    }
+
+    let (mut graph, weights) = nxrt_loader::load_model_ir_bytes_with_weights(
+        &fixed_rocm_q8_model(),
+        ".",
+        &Default::default(),
+    )?;
+    let projection = graph.nodes().keys().next().unwrap();
+    let projection_output = graph.outputs()[0];
+    let y = graph.create_named_value(
+        "absolute",
+        DataType::Float32,
+        static_shape([Q8_ROWS, Q8_WIDTH]),
+    );
+    let tail = graph.insert_node(Node::new(
+        NodeId(0),
+        "Abs",
+        vec![Some(projection_output)],
+        vec![y],
+    ));
+    graph.set_outputs(vec![y]);
+    let limits = flat_q8_source_budget(&graph);
+    let cpu = Arc::new(CpuExecutionProvider::initialized_with_resources(
+        Default::default(),
+    )?);
+    let options = PluginSessionOptions::new([(
+        format!("nxrt.pre_factory.{AMDGPU_ORDINAL_OPTION}"),
+        "0".to_string(),
+    )])?;
+    // SAFETY: the test loads the matching first-party ROCm plugin supplied by the runner.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            discover_amdgpu_plugin_library()?,
+            None,
+            AMDGPU_PROVIDER_NAME,
+            DeviceType::Rocm,
+            options,
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }?;
+    let device = PluginExecutionProvider::new(spec, cpu.clone())?;
+    let mut reference = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .device(DevicePreference::Cpu)
+        .build()?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(cpu).then(Arc::new(device)))
+        .load_limits(limits)
+        .placement_control(
+            PlacementControl::new().pin_region(RegionSelector::Nodes([projection].into()), EpId(1)),
+        )
+        .option("optimization", "none")
+        .build()?;
+    assert_whole_rocm(&session);
+    let region = &session.heterogeneous_plan().unwrap().partitions[0];
+    assert_eq!(region.ep, EpId(1));
+    assert_eq!(region.device, DeviceId::new(DeviceType::Rocm, 0));
+    assert_eq!(region.nodes, [projection, tail]);
+    assert!(session.execution_provider_fallback_report().is_none());
+    assert_eq!(
+        session.graph().node(projection).domain(),
+        nxrt_ir::gguf_functions::DOMAIN
+    );
+    let x = Tensor::from_f32(&[Q8_ROWS, Q8_DEPTH], &[-1.; Q8_ROWS * Q8_DEPTH])?;
+    let actual = session.run(&[("x", &x)])?;
+    let expected = reference.run(&[("x", &x)])?;
+    assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
     Ok(())
 }
 
