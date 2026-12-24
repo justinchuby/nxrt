@@ -201,6 +201,8 @@ symbolic tensors, a compile-only Host fallback still tries the whole graph
 first. Only a clean preparation decline permits a governed Device retry
 with proved fixed cuts; if no cover is admitted, the original decline is
 returned. Other unsupported geometry keeps the whole-fallback path.
+`governed_rocm_recovers_private_symbols_after_whole_host_fallback_declines`
+exercises this path with the configured fallback in the final Host slot.
 Ordered Device/Host recovery keeps both original provider slots and requires
 mixed placement without shared weights. An already governed Device may
 complete a cover under the caller's resource scope: its original Host context
