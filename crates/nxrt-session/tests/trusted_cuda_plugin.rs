@@ -2862,30 +2862,55 @@ fn mixed_cuda_capture_cost_probe() -> Result<(), Box<dyn std::error::Error>> {
                 ARMS[arm]
             );
         }
-        for rep in 0..REPS {
-            assert!(lanes[2].retire_fixed_sequence_capture(0)?);
-            let input = rep % 2;
-            let start = Instant::now();
-            let output = lanes[2].run(&[("x", &inputs[input])])?;
-            let no_record = start.elapsed().as_nanos();
-            check_outputs(&output, input);
-            drop(output);
-            assert!(lanes[2].request_fixed_sequence_recapture(0)?);
-            let start = Instant::now();
-            let output = lanes[2].run(&[("x", &inputs[input])])?;
-            let recapture = start.elapsed().as_nanos();
-            assert_eq!(lanes[2].captured_device_sequence_count(), 1);
-            check_outputs(&output, input);
-            drop(output);
-            for changed in [1 - input, input] {
-                check_outputs(&lanes[2].run(&[("x", &inputs[changed])])?, changed);
+        // Exercise both retirement paths before taking any warm-pair samples.
+        for rep in std::iter::once(None).chain((0..REPS).map(Some)) {
+            let index = rep.unwrap_or(0);
+            let input = (index / 2) % 2;
+            let recapture_first = index % 2 == 1;
+            let mut observations = [("", 0); 2];
+            for (position, recapture) in [recapture_first, !recapture_first].into_iter().enumerate()
+            {
+                // Give both arms the same lead-in, ending on the alternate input.
+                for lead_in in [input, 1 - input] {
+                    check_outputs(&lanes[2].run(&[("x", &inputs[lead_in])])?, lead_in);
+                }
+                assert!(lanes[2].retire_fixed_sequence_capture(0)?);
+                assert_eq!(ledgers[2].used(Tier::Device), live[2]);
+                if recapture {
+                    assert!(lanes[2].request_fixed_sequence_recapture(0)?);
+                }
+                // Time the first synchronous invocation after retirement.
+                // Retirement, request, validation, and output drop are outside the timer.
+                let start = Instant::now();
+                let output = lanes[2].run(&[("x", &inputs[input])])?;
+                let ns = start.elapsed().as_nanos();
+                assert_eq!(
+                    lanes[2].captured_device_sequence_count(),
+                    usize::from(recapture),
+                );
+                check_outputs(&output, input);
+                drop(output);
+                assert_eq!(ledgers[2].used(Tier::Device), live[2]);
+                let arm = if recapture {
+                    "warm_recapture_run"
+                } else {
+                    // Restore the starting state outside the timed interval;
+                    // both arms must retire an installed capture first.
+                    assert!(lanes[2].request_fixed_sequence_recapture(0)?);
+                    check_outputs(&lanes[2].run(&[("x", &inputs[input])])?, input);
+                    assert_eq!(lanes[2].captured_device_sequence_count(), 1);
+                    assert_eq!(ledgers[2].used(Tier::Device), live[2]);
+                    "warm_no_record_run"
+                };
+                observations[position] = (arm, ns);
             }
-            println!(
-                "mixed_capture_sample width={width} rep={rep} arm=warm_no_record_run ns_per_run={no_record}"
-            );
-            println!(
-                "mixed_capture_sample width={width} rep={rep} arm=warm_recapture_run ns_per_run={recapture}"
-            );
+            if let Some(rep) = rep {
+                for (position, (arm, ns)) in observations.into_iter().enumerate() {
+                    println!(
+                        "mixed_capture_sample width={width} rep={rep} arm={arm} ns_per_run={ns} pair_position={position}"
+                    );
+                }
+            }
         }
         drop(lanes);
         assert_eq!(
