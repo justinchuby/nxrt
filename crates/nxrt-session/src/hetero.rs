@@ -3795,6 +3795,8 @@ pub(crate) fn requires_closed_source_regions(provider: &dyn ExecutionProvider) -
     })
 }
 
+pub(crate) const CLOSED_SOURCE_REGION_REQUIRED: &str = "requires a closed source region; supply a compatible offer or select a provider with standalone kernels";
+
 fn recover_priority_host_cover(
     graph: &Graph,
     view: &OrtGraphView<'_, '_>,
@@ -4054,7 +4056,7 @@ fn select_priority_regions<'a>(
             && requires_closed_source_regions(slot.provider.as_ref())
             && *plain_source.get_or_init(|| is_plain_region_source(graph))
         {
-            closed_only.push((index, slot.provider.as_ref()));
+            closed_only.push((index, slot.provider.name()));
             continue;
         }
         #[cfg(test)]
@@ -4100,22 +4102,11 @@ fn select_priority_regions<'a>(
         }
         let mut reasons = declines.remove(&id).unwrap_or_default();
         if !closed_only.is_empty() {
-            // These providers cannot place an ordinary source node. Query
-            // only the uncovered node, to keep the original diagnostics.
             for (index, provider) in closed_only {
-                let nxrt_ep_api::KernelMatch::Unsupported { reason } =
-                    nxrt_executor::node_capability(graph, node, provider)
-                else {
-                    return Err(SessionError::Internal(format!(
-                        "compile-only provider '{}' reported a standalone kernel for source node #{}; use the provider's closed region offers",
-                        provider.name(),
-                        id.0,
-                    )));
-                };
                 reasons.push(LeafDecline {
                     slot_index: index,
-                    provider: provider.name(),
-                    reason,
+                    provider,
+                    reason: CLOSED_SOURCE_REGION_REQUIRED.into(),
                 });
             }
             reasons.sort_unstable_by_key(|decline| decline.slot_index);

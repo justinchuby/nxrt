@@ -19717,8 +19717,8 @@ fn ordered_compile_only_candidates_can_select_a_cover_without_legacy_discovery()
         let complete_cover = host_op == "Relu";
         assert_eq!(
             ORDERED_LEGACY_DISCOVERY_CALLS.get() - before,
-            usize::from(!complete_cover || legacy_candidate),
-            "{label}: skip legacy discovery only for a successful all-compiled cohort"
+            usize::from(legacy_candidate),
+            "{label}: compile-only cohorts must not run legacy discovery, even after a decline"
         );
         if complete_cover {
             let mut session = built.unwrap_or_else(|error| panic!("{label}: {error}"));
@@ -19759,7 +19759,7 @@ fn ordered_compile_only_candidates_can_select_a_cover_without_legacy_discovery()
                 assert_eq!(
                     Some(builds),
                     decline_builds,
-                    "the early Device decline must not be retried after legacy discovery"
+                    "the compile-only cohort must not retry the Device decline"
                 );
             }
         }
@@ -19820,8 +19820,8 @@ fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
         };
         assert_eq!(op_type, uncovered);
         assert_eq!(execution_providers, "cpu_ep, fixture, accel_ep");
-        assert!(reason.contains("compile-only CPU requires a selected Host region"));
-        assert!(reason.contains("CPU fallback is disabled"));
+        assert!(reason.contains("cpu_ep: requires a closed source region"));
+        assert!(reason.contains("fixture: requires a closed source region"));
         assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, 1);
     }
 

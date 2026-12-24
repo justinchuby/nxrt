@@ -1933,13 +1933,15 @@ impl PlacementPlanner {
             self.candidates
                 .iter()
                 .map(|candidate| {
-                    crate::hetero::requires_closed_source_regions(candidate.provider.as_ref())
-                        .then(|| {
+                    crate::hetero::requires_closed_source_regions(candidate.provider.as_ref()).then(
+                        || {
                             format!(
-                                "{} requires a closed source region; query region offers or select a provider with standalone kernels",
-                                candidate.provider.name()
+                                "{} {}",
+                                candidate.provider.name(),
+                                crate::hetero::CLOSED_SOURCE_REGION_REQUIRED
                             )
-                        })
+                        },
+                    )
                 })
                 .collect::<Vec<_>>()
         } else {
