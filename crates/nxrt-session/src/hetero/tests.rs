@@ -16828,6 +16828,74 @@ fn ordered_compile_only_candidates_can_select_a_cover_without_legacy_discovery()
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "closed-source-leaf-discovery",
+        "plugin_ordered_regions.c",
+    );
+    let (device, _, stats) = deferred_region_provider(path, "negating");
+    let graph = build_chain(&["Neg", "Relu"]);
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let mut slots = [
+        ProviderPlacement {
+            ep: EpId(4),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+        ProviderPlacement {
+            ep: EpId(2),
+            provider: device,
+        },
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(AcceleratorEp::new(vec!["Neg", "Relu"])),
+        },
+    ];
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    assert!(matches!(
+        classify_ordered_mixed_placement(&graph, &slots, &limits),
+        Ok(OrderedMixedPlacement::Admitted(
+            PlacementDecision::SingleProvider(EpId(0))
+        ))
+    ));
+    assert_eq!(
+        SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
+        1,
+        "only the legacy provider can make a standalone claim"
+    );
+
+    for (available, uncovered) in [(vec![], "Neg"), (vec!["Neg"], "Relu")] {
+        slots[2].provider = Arc::new(AcceleratorEp::new(available));
+        let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let error = classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap_err();
+        let SessionError::UnsupportedOp {
+            op_type,
+            execution_providers,
+            reason,
+            ..
+        } = error
+        else {
+            panic!("keep the unsupported source diagnostic: {error}");
+        };
+        assert_eq!(op_type, uncovered);
+        assert_eq!(execution_providers, "cpu_ep, fixture, accel_ep");
+        assert!(reason.contains("compile-only CPU requires a selected Host region"));
+        assert!(reason.contains("CPU fallback is disabled"));
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, 1);
+    }
+
+    let (custom_source, _) = deferred_device_graph();
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    assert!(matches!(
+        classify_ordered_mixed_placement(&custom_source, &slots, &limits),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, slots.len());
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
     use nxrt_ep_api::resources::ExecutionResources;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};

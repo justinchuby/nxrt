@@ -3017,6 +3017,32 @@ struct HostRecoveryBatch<'a> {
     unseeded_offers: Option<Vec<SourceRegionClaim>>,
 }
 
+struct LeafDecline<'a> {
+    slot_index: usize,
+    provider: &'a str,
+    reason: Cow<'static, str>,
+}
+
+pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
+    graph.model_functions.is_empty()
+        && graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain() && !node.has_runtime_artifact())
+}
+
+pub(crate) fn requires_closed_source_regions(provider: &dyn ExecutionProvider) -> bool {
+    provider.as_any().is_some_and(|provider| {
+        if let Some(plugin) = provider.downcast_ref::<crate::PluginExecutionProvider>() {
+            !plugin.spec().contract().allows_cpu_fallback()
+        } else if let Some(cpu) = provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>() {
+            cpu.registry().is_none()
+        } else {
+            false
+        }
+    })
+}
+
 fn recover_priority_host_cover(
     graph: &Graph,
     view: &OrtGraphView<'_, '_>,
@@ -3162,7 +3188,9 @@ fn select_priority_regions<'a>(
     let offer_view = OrtGraphView::new(&view);
     let mut covered = HashSet::with_capacity(graph.num_nodes());
     covered.extend(regions.iter().flat_map(|part| part.nodes.iter().copied()));
-    let mut declines: HashMap<NodeId, Vec<(&str, Cow<'static, str>)>> = HashMap::new();
+    let mut declines: HashMap<NodeId, Vec<LeafDecline<'_>>> = HashMap::new();
+    let mut closed_only = Vec::new();
+    let plain_source = std::cell::OnceCell::new();
     let shape_cuts = std::cell::OnceCell::new();
     let mut recovery_batches = (regions.is_empty()
         && host_discovery
@@ -3261,23 +3289,34 @@ fn select_priority_regions<'a>(
                 });
             }
             for id in graph.nodes().keys().filter(|id| !covered.contains(id)) {
-                declines.entry(id).or_default().push((
-                    slot.provider.name(),
-                    "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) and compatible geometry covers this node".into(),
-                ));
+                declines.entry(id).or_default().push(LeafDecline {
+                    slot_index: index,
+                    provider: slot.provider.name(),
+                    reason: "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) and compatible geometry covers this node".into(),
+                });
             }
             continue;
         }
         recovery_batches = None;
+        if providers.len() > 1
+            && requires_closed_source_regions(slot.provider.as_ref())
+            && *plain_source.get_or_init(|| is_plain_region_source(graph))
+        {
+            closed_only.push((index, slot.provider.as_ref()));
+            continue;
+        }
+        #[cfg(test)]
+        SOURCE_LEAF_DISCOVERY_CALLS.set(SOURCE_LEAF_DISCOVERY_CALLS.get() + 1);
         let offers = offer_view.offer_native_leaf_regions(
             slot.provider.as_ref(),
             regions.iter().map(|region| region.nodes.as_slice()),
             |node| providers.len() == 1 && executor_owns_node(node),
             |node, reason| {
-                declines
-                    .entry(node)
-                    .or_default()
-                    .push((slot.provider.name(), reason))
+                declines.entry(node).or_default().push(LeafDecline {
+                    slot_index: index,
+                    provider: slot.provider.name(),
+                    reason,
+                })
             },
         )?;
         let offers = match offers {
@@ -3307,24 +3346,46 @@ fn select_priority_regions<'a>(
         {
             return Ok(PriorityRegionSelection::Cover(recovered));
         }
-        let reasons = declines.remove(&id).ok_or_else(|| {
-            SessionError::Internal(format!(
+        let mut reasons = declines.remove(&id).unwrap_or_default();
+        if !closed_only.is_empty() {
+            // These providers cannot place an ordinary source node. Query
+            // only the uncovered node, to keep the original diagnostics.
+            for (index, provider) in closed_only {
+                let nxrt_ep_api::KernelMatch::Unsupported { reason } =
+                    nxrt_executor::node_capability(graph, node, provider)
+                else {
+                    return Err(SessionError::Internal(format!(
+                        "compile-only provider '{}' reported a standalone kernel for source node #{}; use the provider's closed region offers",
+                        provider.name(),
+                        id.0,
+                    )));
+                };
+                reasons.push(LeafDecline {
+                    slot_index: index,
+                    provider: provider.name(),
+                    reason,
+                });
+            }
+            reasons.sort_unstable_by_key(|decline| decline.slot_index);
+        }
+        if reasons.is_empty() {
+            return Err(SessionError::Internal(format!(
                 "source node #{} has neither a selected native region nor a leaf decline",
                 id.0,
-            ))
-        })?;
+            )));
+        }
         return Err(SessionError::unsupported_op(
             node,
             id,
             graph.effective_opset(node).unwrap_or(u64::MAX),
             reasons
                 .iter()
-                .map(|(ep, _)| *ep)
+                .map(|decline| decline.provider)
                 .collect::<Vec<_>>()
                 .join(", "),
             reasons
                 .into_iter()
-                .map(|(ep, reason)| format!("{ep}: {reason}"))
+                .map(|decline| format!("{}: {}", decline.provider, decline.reason))
                 .collect::<Vec<_>>()
                 .join("; "),
         ));
@@ -3861,6 +3922,7 @@ pub(crate) enum OrderedMixedPlacement {
 #[cfg(test)]
 std::thread_local! {
     static ORDERED_LEGACY_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SOURCE_LEAF_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Extracted partitions use per-op kernels, not graph-backed claim artifacts.
