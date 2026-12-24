@@ -327,8 +327,9 @@ only a pre-Compile decline can start an automatic cut search.
 Ordered mixed recovery reuses a recorded whole-graph decline from the same
 governed Device registration, without reusing any unconfirmed cut offers.
 The cut search opens its exact Device runtime only when a candidate passes
-geometry checks. Exact confirmations in a Device-first batch reuse that
-runtime without reusing claims or invoking Compile.
+geometry checks. Exact confirmations in Device-first batches and governed
+static assignments reuse that runtime without reusing claims or invoking
+Compile.
 Automatic discovery and controlled Device-first recovery also skip offers
 containing a live function the strict Device ABI cannot retain, before
 spending exact confirmation probes.

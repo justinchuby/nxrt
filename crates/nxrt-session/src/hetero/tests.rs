@@ -20639,9 +20639,10 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
     let control = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([first, last].into()), EpId(1))
         .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0));
+    let graph = Arc::new(graph);
     let build = |host, control| {
         crate::InferenceSession::builder()
-            .model_graph(graph.clone(), weights.clone())
+            .model_graph(graph.as_ref().clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(host).then(device.clone()))
             .placement_control(control)
             .build()
@@ -20656,6 +20657,49 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         assert_eq!(stats()[3], 0);
         return;
     }
+    let slots = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: cpu.clone(),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: device.clone(),
+        },
+    ];
+    let build_context = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let before_exact = counts();
+    let mut selected = None;
+    let owners = HashMap::from([(first, EpId(1)), (bridge, EpId(0)), (last, EpId(1))]);
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights,
+        [&slots[0], &slots[1]],
+        PinnedDeviceHostAssignment::Required(&owners),
+        &build_context,
+        &mut 0,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let selected = selected.expect("both exact pinned Device regions must be offered");
+    assert_eq!(selected.node_placement, owners);
+    let after_exact = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after_exact[i] - before_exact[i]),
+        [1, 2, 0],
+        "required Device cuts share a runtime and do not invoke Compile during discovery"
+    );
     let before_rejection = counts();
     let restricted = PlacementPlanner::new(vec![
         EpCandidate::from_provider(EpId(0), cpu.clone()),
@@ -27277,8 +27321,8 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
         "plugin_ordered_regions.c",
     );
     let (changed, _, changed_stats) = deferred_region_provider(changed_path, "stream-change");
-    // SAFETY: this fixture retains each ComputeInfo; only the third factory
-    // stops advertising streams, after the two discovery factories agreed.
+    // SAFETY: this fixture retains each ComputeInfo; the compilation factory
+    // stops advertising streams after both cuts share one discovery factory.
     let error = unsafe {
         InferenceSession::from_selected_device_regions(
             &graph,
@@ -27292,7 +27336,7 @@ fn device_only_cuts_preserve_resident_edges_and_refuse_incomplete_placement() {
         )
     }
     .err()
-    .expect("the batch factory must agree with the discovery factories");
+    .expect("the batch factory must agree with the discovery factory");
     assert!(
         matches!(
             error,

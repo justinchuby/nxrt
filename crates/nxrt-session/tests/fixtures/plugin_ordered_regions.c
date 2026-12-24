@@ -148,7 +148,7 @@ static OrtStatus *governed(const void *memory, const char *name,
     CHECK(nxrt_ep_create_governed_factory_v1(
         memory, queues || dynamic_scratch || deferred_negates || deferred_relu || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
-    if (stream_change && factory_calls == 3) (*out)->IsStreamAware = NULL;
+    if (stream_change && factory_calls == 2) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
     if (synchronous_deferred) {
         (*out)->IsStreamAware = NULL;
