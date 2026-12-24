@@ -246,7 +246,8 @@ rest of the suite retains its normal placement settings.
 For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work
 from both the CPU Host compiler and a governed CUDA registration. For CPU
 and ROCm, comparable work includes dense FP32 `Abs` and `Sqrt`, plus dense, equal-shape
-FP32 `Add`, `Sub`, and `Mul`.
+FP32 `Add`, `Sub`, and `Mul`. The CPU Host compiler also reports dense FP32
+`Neg`.
 If that comparison cannot admit a cover, it reports the region discovery
 or selection failure instead of retrying standalone placement.
 An intermediate with symbolic extents does not force whole-graph placement:
@@ -462,7 +463,8 @@ placement summaries price the physical copies that were actually selected.
 
 For required-only explicit Host covers, the linked CPU provider reports
 modeled tensor traffic and work for privately prepared bodies consisting only
-of dense FP32 `Add` and `Relu`, which the required CPU passes do not fuse.
+of dense FP32 `Add`, `Sub`, `Mul`, `Abs`, `Neg`, `Relu`, and `Sqrt`, which the
+required CPU passes do not fuse in these bodies.
 The report lists each kernel in execution order with no Device launches.
 Broadcasting, unknown geometry, or an unmodeled kernel leaves the entire
 offer unpriced.

@@ -7563,7 +7563,7 @@ fn host_cover_discovery_keeps_one_residual_for_identical_members_and_ports() {
 
 #[test]
 fn linked_cpu_host_work_prices_dense_unary_arithmetic() {
-    let graph = build_chain(&["Abs", "Relu", "Sqrt"]);
+    let graph = build_chain(&["Abs", "Relu", "Sqrt", "Neg"]);
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let offers = HostRegionOffers::query(
@@ -7578,14 +7578,14 @@ fn linked_cpu_host_work_prices_dense_unary_arithmetic() {
     )
     .unwrap();
     let [offer] = offers.offers() else {
-        panic!("one closed CPU offer should cover Abs, ReLU, and Sqrt");
+        panic!("one closed CPU offer should cover Abs, ReLU, Sqrt, and Neg");
     };
     let work = offer
         .claim()
         .lowered_work
         .as_deref()
         .expect("all CPU unary kernels report work");
-    assert_eq!(work.len(), 3);
+    assert_eq!(work.len(), 4);
     for kernel in work {
         assert_eq!(kernel.bytes_moved, 32);
         assert_eq!(kernel.flops, Some(4));
@@ -7599,8 +7599,12 @@ fn linked_cpu_host_work_prices_dense_unary_arithmetic() {
     let mut session = chosen.into_session().unwrap();
     let x = Tensor::from_f32(&[4], &[-1., 0., 4., 9.]).unwrap();
     assert_eq!(
-        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [1., 0., 2., 3.]
+        session.run(&[("x", &x)]).unwrap()[0]
+            .to_vec_f32()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect::<Vec<_>>(),
+        [-1., -0., -2., -3.].map(f32::to_bits)
     );
 }
 
@@ -7784,21 +7788,20 @@ fn linked_cpu_host_work_prices_only_supported_private_bodies() {
     );
     assert_eq!(session.graph().opset_import(""), Some(13));
 
-    let unmodeled = HostRegionOffers::query(
-        &build_chain(&["Relu", "Neg"]),
-        weights,
-        None,
-        candidates,
-        &limits,
-    )
-    .unwrap();
-    assert_eq!(unmodeled.offers().len(), 2);
-    assert!(
-        unmodeled
-            .offers()
-            .iter()
-            .all(|offer| offer.claim().node_ids.len() == 2 && offer.claim().lowered_work.is_none())
-    );
+    let mut wide = build_chain(&["Neg"]);
+    for id in wide.values().keys().collect::<Vec<_>>() {
+        wide.value_mut(id).set_dtype(DataType::Float64);
+    }
+    for source in [build_chain(&["Relu", "Tanh"]), wide] {
+        let unmodeled =
+            HostRegionOffers::query(&source, weights.clone(), None, candidates.clone(), &limits)
+                .unwrap();
+        assert_eq!(unmodeled.offers().len(), 2);
+        assert!(unmodeled.offers().iter().all(|offer| {
+            offer.claim().node_ids.len() == source.num_nodes()
+                && offer.claim().lowered_work.is_none()
+        }));
+    }
 }
 
 #[test]
