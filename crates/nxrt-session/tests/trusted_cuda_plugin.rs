@@ -3703,6 +3703,71 @@ fn governed_cuda_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error
 
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_reports_lowered_relu_work() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_memory_api::{DeviceKey, Tier};
+    use nxrt_memory_governor::LeaseLedger;
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
+    let mut source = Graph::new();
+    source.set_opset_import("", 17);
+    let [x, y] = ["x", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([4])));
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    let node = source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let offers = provider.strict_device_region_offers(&source, &resolver, None, &[])?;
+    let [offer] = offers.as_slice() else {
+        panic!("expected one closed CUDA region");
+    };
+    assert_eq!(offer.claim().node_ids, [node]);
+    let [work] = offer
+        .claim()
+        .lowered_work
+        .as_deref()
+        .expect("CUDA reports its lowered ReLU")
+    else {
+        panic!("one ReLU executes one CUDA launch");
+    };
+    assert_eq!(work.bytes_moved, 32);
+    assert_eq!(work.flops, Some(4));
+    assert_eq!(work.compute_dtype, Some(DataType::Float32));
+    assert_eq!(work.launch_count, 1);
+    drop(offers);
+
+    let mut other = source.clone();
+    let result = other.create_named_value("sqrt", DataType::Float32, static_shape([4]));
+    other.set_outputs(vec![result]);
+    other.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(y)], vec![result]));
+    let offers = provider.strict_device_region_offers(&other, &resolver, None, &[])?;
+    let [offer] = offers.as_slice() else {
+        panic!("the mixed CUDA recipe must still be admitted");
+    };
+    assert_eq!(offer.claim().node_ids.len(), 2);
+    assert!(offer.claim().lowered_work.is_none());
+    assert_eq!(ledger.used(Tier::Device), 0);
+    drop(offers);
+
+    let mut session = InferenceSession::builder()
+        .model_graph(source, weights)
+        .execution_provider(provider)
+        .option("optimization", "none")
+        .build()?;
+    assert_eq!(session.graph().opset_import(""), Some(17));
+    let input = Tensor::from_f32(&[4], &[-3., 1., 0., 4.])?;
+    assert_eq!(
+        session.run(&[("x", &input)])?[0].to_vec_f32(),
+        [0., 1., 0., 4.]
+    );
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_plugin_lowers_legacy_region_privately() -> Result<(), Box<dyn std::error::Error>> {
     check_governed_cuda_legacy_region(false, false)
 }
