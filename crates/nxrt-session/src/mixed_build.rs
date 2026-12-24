@@ -50,17 +50,8 @@ pub(crate) fn compiled_host_fallback(
 }
 
 fn audit_portable_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
-    if !crate::hetero::is_flat_host_region_source(graph) {
-        return false;
-    }
-    #[cfg(test)]
-    crate::hetero::PORTABLE_HOST_SOURCE_AUDITS
-        .set(crate::hetero::PORTABLE_HOST_SOURCE_AUDITS.get() + 1);
-    if let Err(error) = nxrt_executor::validate_portable_function_expansion(graph, limits) {
-        tracing::trace!(%error, "leaving live function expansion to compatibility placement");
-        return false;
-    }
-    true
+    crate::hetero::is_flat_host_region_source(graph)
+        && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
 }
 
 #[allow(

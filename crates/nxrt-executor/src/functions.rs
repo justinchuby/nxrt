@@ -467,6 +467,9 @@ fn legalize_function_fallbacks(
     for iteration in 0..=max_iterations {
         let declined = declined_function_calls(graph, providers, executor_owns_node);
         if declined.is_empty() {
+            if graph.subgraphs().is_empty() {
+                return Ok(changed);
+            }
             for function in graph.model_functions.values() {
                 budget.function(function, depth + 1)?;
             }

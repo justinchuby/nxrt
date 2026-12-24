@@ -1542,6 +1542,91 @@ fn live_function_host_placement_checks_the_cumulative_session_expansion_budget()
 }
 
 #[test]
+fn exclusive_native_cpu_retains_a_verified_gguf_call_within_the_source_budget() {
+    use nxrt_ir::{dequantize_packed::Format, gguf_functions};
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import(gguf_functions::DOMAIN, gguf_functions::VERSION as u64);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1, 32]));
+    let w = graph.create_named_value("packed", DataType::Uint8, static_shape([34]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 1]));
+    graph.add_input(x);
+    graph.add_output(y);
+    let mut bytes = vec![0, 0x3c];
+    bytes.extend([2; 32]);
+    graph.set_initializer(
+        w,
+        WeightRef::Inline(Arc::new(TensorData::from_raw(
+            DataType::Uint8,
+            vec![34],
+            bytes,
+        ))),
+    );
+    let declaration = gguf_functions::packed_mul_mat(Format::Q8_0, 1, 32).unwrap();
+    let mut node = Node::new(
+        NodeId(0),
+        &declaration.name,
+        vec![Some(x), Some(w)],
+        vec![y],
+    );
+    node.set_domain(&declaration.domain);
+    node.overload.clone_from(&declaration.overload);
+    node.version = Some(gguf_functions::VERSION);
+    let call = graph.insert_node(node);
+    let mut function =
+        nxrt_loader::build_model_function(&declaration, Some(12), Arc::from([])).unwrap();
+    function.declaration = declaration;
+    let source_nodes =
+        graph.num_nodes() + function.declaration.node.len() + function.body.num_nodes();
+    graph.model_functions.insert(function.key(), function);
+    graph.refresh_model_function_specializations();
+    assert!(
+        graph
+            .node(call)
+            .verified_function_specialization()
+            .is_some()
+    );
+    let limits = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
+        ..OnnxLoadLimits::default()
+    };
+    assert!(matches!(
+        nxrt_executor::validate_portable_function_expansion(&graph, &limits),
+        Err(nxrt_executor::PreparationError::Load(
+            nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                maximum,
+                ..
+            }
+        )) if maximum == source_nodes
+    ));
+
+    let weights = weights();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
+                .then(linked_compile_only_cpu(&weights, limits)),
+        )
+        .load_limits(limits)
+        .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+        .build()
+        .expect("the verified native call does not expand");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [region] = plan.partitions.as_slice() else {
+        panic!("expected one closed Host offer over the packed projection");
+    };
+    assert_eq!((region.ep, region.nodes.as_slice()), (EpId(1), &[call][..]));
+    assert!(plan.is_compiled_host_cover());
+    let input = Tensor::from_f32(&[1, 32], &[1.; 32]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [64.]
+    );
+}
+
+#[test]
 fn closed_host_work_does_not_price_a_live_function_as_a_standard_kernel() {
     let mut graph = build_chain(&["Relu"]);
     let call = graph.nodes().keys().next().unwrap();
