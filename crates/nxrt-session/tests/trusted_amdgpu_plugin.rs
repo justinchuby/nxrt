@@ -862,6 +862,91 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_cost_model::{DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
+    use nxrt_ir::DeviceId;
+    use nxrt_session::{
+        EpHardwareProfile, ExecutionProviderOrder, PlacementControl, PlacementCostModel,
+    };
+    use std::time::Duration;
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let host_key = DeviceKey::cpu();
+    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Rocm, 0));
+    let mut model = PlacementCostModel::new();
+    for (key, bandwidth) in [(host_key.clone(), 1.0e3), (device_key.clone(), 1.0e9)] {
+        let mut profile = DeviceProfile::new("synthetic arbitration calibration");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e9);
+        profile.launch_overhead = Some(Duration::from_micros(1));
+        model.set_hardware_profile(
+            key,
+            EpHardwareProfile::from_device_profile(profile)
+                .with_dispatch_overhead(Duration::from_micros(1)),
+        );
+    }
+    let link = TransferProfile {
+        latency_base: Some(Duration::from_micros(1)),
+        pageable_bandwidth: Some(1.0e9),
+        ..Default::default()
+    };
+    model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
+    let incomplete = model.clone();
+    model.set_transfer_profile(host_key, device_key, link);
+
+    let mut source = Graph::new();
+    source.set_opset_import("", 17);
+    let [x, y] = ["x", "y"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+    source.set_inputs(vec![x]);
+    source.set_outputs(vec![y]);
+    source.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+    for (calibration, on_device) in [(incomplete, false), (model, true)] {
+        let mut session = InferenceSession::builder()
+            .model_graph(source.clone(), weights.clone())
+            .execution_providers(ExecutionProviderOrder::new(host.clone()).then(device.clone()))
+            .option("optimization", "none")
+            .placement_cost_model(calibration)
+            .placement_control(PlacementControl::new())
+            .build()?;
+        let plan = session.heterogeneous_plan().unwrap();
+        let report = session.placement_plan().unwrap();
+        let [part] = plan.partitions.as_slice() else {
+            panic!("expected a complete Host or Device region");
+        };
+        assert_eq!(
+            part.device,
+            if on_device {
+                DeviceId::new(DeviceType::Rocm, 0)
+            } else {
+                DeviceId::cpu()
+            },
+        );
+        assert_eq!(report.selected_by_region_cost, on_device);
+        assert_eq!(
+            report.public_device_copies.len(),
+            if on_device { 2 } else { 0 }
+        );
+        assert!(plan.transfers.is_empty());
+        let x = Tensor::from_f32(&[2], &[-3., 2.])?;
+        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-6., 4.]);
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
 -> Result<(), Box<dyn std::error::Error>> {
     check_governed_rocm_pointwise(GovernedFixture::Pointwise)
