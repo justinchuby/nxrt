@@ -4956,6 +4956,7 @@ pub fn classify_placement(
 #[derive(Debug)]
 pub(crate) enum OrderedMixedPlacement {
     Admitted(PlacementDecision),
+    NonStaticSource { placement_summary: String },
     GraphClaimConflict { placement_summary: String },
 }
 
@@ -4975,7 +4976,14 @@ pub(crate) fn classify_ordered_mixed_placement(
 ) -> Result<OrderedMixedPlacement> {
     #[cfg(test)]
     ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
-    validate_execution_subset(graph)?;
+    validate_mixed_tensor_graph(graph)?;
+    match validate_static_values(graph, graph.values().keys()) {
+        Ok(()) => {}
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+            return Ok(OrderedMixedPlacement::NonStaticSource { placement_summary });
+        }
+        Err(error) => return Err(error),
+    }
     let decision = classify_placement(graph, providers, limits)?;
     if let PlacementDecision::Heterogeneous(plan) = &decision
         && let Some(placement_summary) = extracted_graph_claim_conflict(

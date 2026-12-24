@@ -162,9 +162,11 @@ probe. After all whole candidates decline, an opted-in governed Device can
 retry with closed Host regions if legacy discovery cannot cover the graph.
 The same retry is allowed when legacy discovery only finds the implicit
 completion CPU or proposes an unusable split: one that requires an unsupported
-transfer or assigns a graph-backed claim to a standalone kernel. These
-recoveries require no configured whole fallback or CUDA primary and do not
-supplant an executable legacy split.
+transfer or assigns a graph-backed claim to a standalone kernel. A refusal
+from the legacy splitter's static geometry requirement also permits a retry:
+the governed cover must prove that symbolic extents stay private behind fixed
+ports. These recoveries require no configured whole fallback or CUDA primary
+and do not supplant an executable legacy split.
 The retry uses the Device provider's original CPU context. If a fallback is
 configured, it must be that exact context; otherwise the context must be a
 provider in the caller's ordered list. The implicit completion CPU is not

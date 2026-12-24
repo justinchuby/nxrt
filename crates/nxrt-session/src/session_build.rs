@@ -835,10 +835,13 @@ fn build_ordered_with_policy(
         let legacy_split_unusable = unsupported_legacy_transfers
             || matches!(
                 &discovery,
-                Ok(OrderedMixedPlacement::GraphClaimConflict { .. })
+                Ok(OrderedMixedPlacement::GraphClaimConflict { .. }
+                    | OrderedMixedPlacement::NonStaticSource { .. })
             );
         // A legacy assignment does not block a closed cover when its
-        // placement or transfer contract cannot be executed.
+        // placement or transfer contract cannot be executed. The legacy
+        // planner requires static interiors; a closed cover proves its cuts
+        // instead. A configured whole fallback keeps its existing priority.
         if (only_implicit_cpu
             || (legacy_split_unusable && no_terminal_whole_fallback)
             || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
@@ -864,9 +867,10 @@ fn build_ordered_with_policy(
                 )
                 .map(Some)
             }
-            Ok(OrderedMixedPlacement::GraphClaimConflict { placement_summary }) => {
-                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-            }
+            Ok(
+                OrderedMixedPlacement::GraphClaimConflict { placement_summary }
+                | OrderedMixedPlacement::NonStaticSource { placement_summary },
+            ) => Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }),
             Err(error @ SessionError::UnsupportedOp { .. }) => {
                 if selected.fallback_ep.is_some() {
                     tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");

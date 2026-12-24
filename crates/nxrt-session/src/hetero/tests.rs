@@ -15819,6 +15819,11 @@ fn planner_declines_device_string_claims_and_rejects_cross_provider_string_trans
         .to_string();
     assert!(error.contains("tensor(string) 'joined'"), "{error}");
     assert!(error.contains("crosses EpId(1) -> EpId(0)"), "{error}");
+    assert!(matches!(
+        classify_ordered_mixed_placement(&graph, &providers, &OnnxLoadLimits::default()),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("tensor(string) 'joined'")
+    ));
 }
 
 #[test]
@@ -18745,6 +18750,114 @@ fn automatic_governed_cover_keeps_private_symbols_and_rejects_unproved_relations
     assert!(declined.is_none());
     assert_eq!(stats()[3], 1);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_governed_cover_can_keep_symbols_private_when_legacy_cannot_split() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-private-symbolic-host",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut host = AcceleratorEp::new(vec![]);
+    host.device = DeviceId::cpu();
+    host.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+            weights.clone(),
+            limits,
+        )));
+    host.legacy_optimizer_decline = Some("fixture Host compiler needs a retained Device region");
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_retained_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![nonzero, shape],
+        input_values: graph.node(neg).output_values().collect(),
+        output_values: graph.outputs().to_vec(),
+        lowered_work: None,
+    }]);
+    host.return_host_artifact = true;
+    let host = Arc::new(host);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let build = |source, mixed, fallback| {
+        crate::session_build::build_ordered_with_mode(
+            source,
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
+            false,
+            mixed,
+            fallback,
+            None,
+            &limits,
+        )
+    };
+    let primary_declined = |result| {
+        assert!(matches!(
+            result,
+            Err(SessionError::OrderedProviderDeclined { reason })
+                if reason.contains("fixture Host compiler needs a retained Device region")
+        ));
+    };
+    primary_declined(build(graph.clone(), false, None));
+    let fallback = cpu_slot(2).provider;
+    let selected = build(graph.clone(), true, Some(fallback.clone())).unwrap();
+    assert!(Arc::ptr_eq(selected.allocation_provider(), &fallback));
+    assert!(selected.single().is_some());
+    assert!(matches!(
+        build(graph.clone(), true, Some(host.clone())),
+        Err(SessionError::Optimize(
+            nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. }
+        )) if reason.contains("fixture Host compiler needs a retained Device region")
+    ));
+    assert_eq!(stats()[3], 0);
+
+    let mut session = build(graph.clone(), true, None).expect("the visible cut is fixed");
+    let plan = &session.routing().unwrap().program.plan;
+    let [device_region, host_region] = plan.partitions.as_slice() else {
+        panic!("expected one Device and one Host region");
+    };
+    assert_eq!(device_region.ep, EpId(1));
+    assert_eq!(device_region.nodes, [neg]);
+    assert!(device_region.is_compiled_device());
+    assert_eq!(host_region.ep, EpId(0));
+    assert_eq!(host_region.nodes, [nonzero, shape]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(
+        plan.transfers[0].value,
+        graph.node(neg).outputs()[0].unwrap()
+    );
+    for (value, count) in [(0., 0), (3., 1)] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+            [1, count]
+        );
+    }
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let mut related = graph;
+    let coords = related.node(nonzero).outputs()[0].unwrap();
+    let nxrt_ir::Dim::Symbolic(count) = related.value(coords).shape()[1] else {
+        panic!("the Host coordinates must have a private symbol");
+    };
+    let unowned = related.intern_symbol("unowned");
+    related.symbol_unifications.push((count, unowned));
+    primary_declined(build(related, true, None));
+    assert_eq!(
+        stats()[3],
+        1,
+        "an unproved cut must not reach Device Compile"
+    );
+    assert_eq!(host.compiled_host_claims.lock().unwrap().len(), 1);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
