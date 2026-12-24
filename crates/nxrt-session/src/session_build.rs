@@ -725,6 +725,15 @@ fn build_ordered_with_policy(
                 .map(Some)
             }
             Err(error @ SessionError::UnsupportedOp { .. }) if selected.fallback_ep.is_some() => {
+                if let Some(exec) = mixed::try_build_ordered_device_host_cover(
+                    &graph,
+                    &weights,
+                    &slots,
+                    placement_mode,
+                    &selected,
+                )? {
+                    return Ok(exec);
+                }
                 tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");
                 use_configured_whole_fallback = true;
                 Ok(None)

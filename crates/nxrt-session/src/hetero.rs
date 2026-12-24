@@ -1423,14 +1423,24 @@ pub(crate) enum DeviceCoverPolicy {
     WholeDevice(EpId),
     DeviceOnly(EpId),
     SuppliedHostCompiler,
-    AllowHostCompilerFork,
+    AllowHostCompilerFork { host: EpId, device: EpId },
 }
 
 impl DeviceCoverPolicy {
     pub(crate) fn device_slot(self) -> EpId {
         match self {
-            Self::WholeDevice(slot) | Self::DeviceOnly(slot) => slot,
-            Self::SuppliedHostCompiler | Self::AllowHostCompilerFork => EpId(1),
+            Self::WholeDevice(device)
+            | Self::DeviceOnly(device)
+            | Self::AllowHostCompilerFork { device, .. } => device,
+            Self::SuppliedHostCompiler => EpId(1),
+        }
+    }
+
+    fn host_slot(self) -> EpId {
+        match self {
+            Self::AllowHostCompilerFork { host, .. } => host,
+            // The private Host context must not share the assigned Device slot.
+            _ => EpId(u32::from(self.device_slot() == EpId(0))),
         }
     }
 }
@@ -1578,7 +1588,7 @@ impl SessionPlan {
                 return Ok(None);
             }
             DeviceCoverPolicy::SuppliedHostCompiler => {}
-            DeviceCoverPolicy::AllowHostCompilerFork => {
+            DeviceCoverPolicy::AllowHostCompilerFork { .. } => {
                 let Some(compiler) = crate::session_build::compiled_host_fallback(
                     &providers[0].provider,
                     weights,
@@ -1776,18 +1786,15 @@ impl SessionPlan {
             });
         }
 
-        // The Host context is private for a whole program. Keep its slot
-        // distinct even if the caller assigned the Device to slot zero.
-        let device_slot = policy.device_slot();
         let host = ProviderPlacement {
-            ep: EpId(u32::from(device_slot == EpId(0))),
+            ep: policy.host_slot(),
             provider: host,
         };
         Ok((
             [
                 host,
                 ProviderPlacement {
-                    ep: device_slot,
+                    ep: policy.device_slot(),
                     provider: device,
                 },
             ],

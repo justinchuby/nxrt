@@ -501,10 +501,9 @@ struct CertifiedDevice<'a> {
 fn certified_device_settings<'a>(
     graph: &Graph,
     ep: &'a dyn ExecutionProvider,
-    environment: &SessionBuildEnvironment,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
 ) -> Result<Option<CertifiedDevice<'a>>> {
-    let mode = environment.placement_mode;
-    let selected = &environment.selected;
     if (mode.require_cuda && ep.device_type() != DeviceType::Cuda)
         || mode.preserve_single_opset
         || selected.node_state_scope.is_some()
@@ -555,7 +554,10 @@ fn certified_device_settings<'a>(
     {
         single_device(EpId(1))
     } else {
-        DeviceCoverPolicy::AllowHostCompilerFork
+        DeviceCoverPolicy::AllowHostCompilerFork {
+            host: EpId(0),
+            device: EpId(1),
+        }
     };
     if graph
         .nodes()
@@ -586,8 +588,8 @@ fn certified_device_settings<'a>(
     }))
 }
 
-/// Compile a prepared candidate. Only automatic placement may complete a
-/// partial Device claim with Host regions.
+/// Compile a prepared candidate. An ordered whole-provider probe may not
+/// complete a partial Device claim with Host regions.
 pub(super) fn build_whole_candidate(
     graph: Graph,
     weights: Arc<WeightStore>,
@@ -598,7 +600,12 @@ pub(super) fn build_whole_candidate(
         plugin,
         memory,
         policy,
-    }) = certified_device_settings(&graph, ep.as_ref(), &environment)?
+    }) = certified_device_settings(
+        &graph,
+        ep.as_ref(),
+        environment.placement_mode,
+        &environment.selected,
+    )?
     else {
         return build_selected_for_session(
             graph,
@@ -670,7 +677,8 @@ pub(super) fn build_whole_candidate(
                     ),
                 ) if matches!(
                     policy,
-                    DeviceCoverPolicy::AllowHostCompilerFork | DeviceCoverPolicy::DeviceOnly(_)
+                    DeviceCoverPolicy::AllowHostCompilerFork { .. }
+                        | DeviceCoverPolicy::DeviceOnly(_)
                 ) =>
                 {
                     decline
@@ -698,6 +706,91 @@ pub(super) fn build_whole_candidate(
         }
     };
     cover.map_err(|error| ordered_device_decline(mode.selection, error))
+}
+
+pub(super) fn try_build_ordered_device_host_cover(
+    graph: &Graph,
+    weights: &Arc<WeightStore>,
+    slots: &[ProviderPlacement],
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<Option<SessionPlan>> {
+    if !mode.hetero_enabled
+        || mode.require_cuda
+        || selected.execution_resources.is_some()
+        || selected.shared_weights.is_some()
+    {
+        return Ok(None);
+    }
+    let Some((completion, requested)) = slots.split_last() else {
+        return Ok(None);
+    };
+    if !selected
+        .fallback_ep
+        .as_ref()
+        .is_some_and(|host| Arc::ptr_eq(host, &completion.provider))
+    {
+        return Ok(None);
+    }
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &selected.load_limits,
+        model_path: selected.model_path.as_deref(),
+        preparation: mode.preparation,
+        log_growing_symbols: mode.log_growing_symbols,
+        resources: None,
+    };
+    for slot in requested {
+        let Some(CertifiedDevice {
+            plugin,
+            memory: DevicePlacement::Governed(scratch_bytes),
+            policy: DeviceCoverPolicy::DeviceOnly(device_slot),
+        }) = certified_device_settings(
+            graph,
+            slot.provider.as_ref(),
+            BuildPlacement {
+                selection: Selection::Ordered(slot.ep),
+                ..mode
+            },
+            selected,
+        )?
+        else {
+            continue;
+        };
+        if !Arc::ptr_eq(plugin.host_context(), &completion.provider) {
+            continue;
+        }
+        nxrt_loader::validate_native_operators(graph)?;
+        // Rediscover after the whole declines; their temporary offers do not
+        // outlive the probes.
+        // SAFETY: the Governed arm excludes standard factories and certifies
+        // independent Compile batches on this exact pinned image.
+        let cover = unsafe {
+            SessionPlan::build_automatic_for_session(
+                graph,
+                weights,
+                completion.provider.clone(),
+                slot.provider.clone(),
+                scratch_bytes,
+                &build,
+                DeviceCoverPolicy::AllowHostCompilerFork {
+                    host: completion.ep,
+                    device: device_slot,
+                },
+            )
+        };
+        match cover {
+            Ok(Some(cover)) => return Ok(Some(cover)),
+            Ok(None) => {}
+            Err(
+                error @ SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
+                ),
+            ) => tracing::trace!(%error, "ordered Device/Host coverage declined"),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 fn ordered_device_decline(selection: Selection, error: SessionError) -> SessionError {

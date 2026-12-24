@@ -155,8 +155,13 @@ All Device covers that need resident inputs require a
 stream-aware factory, including mixed covers and those that reuse an upload.
 Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
-probe. A whole-graph assignment from the planner is binding. Only the assigned
-provider may offer a private Host root or compile the graph. An already
+probe. After all whole candidates decline, if legacy discovery cannot cover
+the graph, an opted-in governed Device can use closed Host regions from its
+original CPU context when that exact context is the configured fallback.
+This keeps both original provider slots and requires mixed placement without
+caller resources or shared weights. A whole-graph assignment from the
+planner is binding. Only the assigned provider may offer a private Host
+root or compile the graph. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
