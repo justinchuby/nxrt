@@ -399,6 +399,13 @@ It preserves the original convolutions and inference BatchNorm statistics
 for basic and bottleneck stages, then globally averages the final feature
 map before returning raw classifier logits.
 
+`MobileNetV1Model` and `MobileNetV1ForImageClassification` use original
+Float32 weights and accept variable-size, batch-one NCHW pixels. The feature
+import returns the final `hidden_states` map and `pooler_output`; the
+classification import returns raw `logits`, or the pooled rows when the source
+classifier is an identity (`num_labels=0`). Both preserve the configured
+TensorFlow `SAME_UPPER` or symmetric convolution padding.
+
 `MobileNetV2ForImageClassification` uses the checkpoint's inverted residual
 blocks with ReLU6 and inference BatchNorm. Its TensorFlow padding mode uses
 standard ONNX `SAME_UPPER` for symbolic image sizes. `MobileNetV2Model` and
