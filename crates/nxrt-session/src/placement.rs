@@ -1461,10 +1461,11 @@ impl PlacementPlanner {
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
+        let host_region_source = crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
         let host_function_source = hard.pins.is_empty()
-            && !plain_source
+            && !host_region_source
             && crate::hetero::is_flat_host_region_source(&source);
-        let region_only_cohort = (plain_source || host_function_source)
+        let region_only_cohort = (host_region_source || host_function_source)
             && self
                 .candidates
                 .iter()
@@ -1477,7 +1478,7 @@ impl PlacementPlanner {
                 })
                 .all(|candidate| {
                     let provider = candidate.provider.as_ref();
-                    if plain_source {
+                    if host_region_source {
                         crate::hetero::requires_closed_source_regions(provider)
                     } else {
                         compile_only_host_compiler(provider)
@@ -1498,8 +1499,8 @@ impl PlacementPlanner {
         // single-provider covers in an otherwise unpinned compile-only cohort.
         let compare_homogeneous = allow_homogeneous_comparison && region_only_comparison;
         let search_host_regions = can_compete || compare_homogeneous;
-        // A live function may still need the compatibility legalizer if
-        // no provider offers a complete cover in the original coordinates.
+        // Keep the existing decline path for a custom source or live
+        // function when no provider offers a complete original-source cover.
         let region_only_admission =
             plain_source && region_only_cohort && !self.has_executor_placement_fallback(&source);
         // The private-edge shortcut avoids rebuilding a standalone baseline
