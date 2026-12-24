@@ -403,6 +403,7 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
     let count = nxrt_ir::Dim::Symbolic(graph.intern_symbol("count"));
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     let absolute = graph.create_named_value("absolute", DataType::Float32, static_shape([2]));
+    let doubled = graph.create_named_value("doubled", DataType::Float32, static_shape([2]));
     let coords = graph.create_named_value(
         "coords",
         DataType::Int64,
@@ -410,46 +411,73 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
     );
     let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
     graph.set_inputs(vec![x]);
-    graph.set_outputs(vec![y]);
+    graph.set_outputs(vec![y, doubled]);
     let device_node = graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![absolute]));
+    let remainder = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(absolute), Some(absolute)],
+        vec![doubled],
+    ));
     let host_nodes = [
         graph.insert_node(Node::new(
             NodeId(0),
             "NonZero",
-            vec![Some(absolute)],
+            vec![Some(doubled)],
             vec![coords],
         )),
         graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(coords)], vec![y])),
     ];
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(ExecutionProviderOrder::new(host).then(device))
-        .placement_control(
-            PlacementControl::new()
-                .pin_region(RegionSelector::Nodes([device_node].into()), EpId(1))
-                .pin_region(RegionSelector::Nodes([host_nodes[1]].into()), EpId(0)),
-        )
-        .build()?;
-    let plan = session.heterogeneous_plan().unwrap();
-    let [device, host] = plan.partitions.as_slice() else {
-        panic!("keep the two pinned regions");
-    };
-    assert_eq!(device.nodes, [device_node]);
-    assert_eq!(device.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
-    assert_eq!(host.nodes, host_nodes);
-    assert_eq!(host.ep, EpId(0));
-    assert_eq!(plan.transfers.len(), 1);
-    assert_eq!(plan.transfers[0].value, absolute);
-    assert_eq!(
-        session.graph().value(coords).shape(),
-        [nxrt_ir::Dim::Static(1), count]
-    );
-    for (values, expected) in [([-3., 0.], [1, 1]), ([-3., -2.], [1, 2])] {
-        let x = Tensor::from_f32(&[2], &values)?;
-        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_i64(), expected);
+    for device_first in [false, true] {
+        let host_ep = EpId(u32::from(device_first));
+        let device_ep = EpId(u32::from(!device_first));
+        let order = if device_first {
+            ExecutionProviderOrder::new(device.clone()).then(host.clone())
+        } else {
+            ExecutionProviderOrder::new(host.clone()).then(device.clone())
+        };
+        let mut session = InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(RegionSelector::Nodes([device_node].into()), device_ep)
+                    .pin_region(RegionSelector::Nodes([host_nodes[1]].into()), host_ep),
+            )
+            .build()?;
+        let plan = session.heterogeneous_plan().unwrap();
+        let [device, host] = plan.partitions.as_slice() else {
+            panic!("keep the two pinned regions");
+        };
+        assert_eq!(device.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
+        assert_eq!(device.ep, device_ep);
+        assert_eq!(host.ep, host_ep);
+        assert_eq!(plan.node_placement[&device_node], device_ep);
+        for node in host_nodes {
+            assert_eq!(plan.node_placement[&node], host_ep);
+        }
+        assert_eq!(plan.node_placement[&remainder], EpId(0));
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(
+            plan.transfers[0].value,
+            if device_first { doubled } else { absolute }
+        );
+        assert_eq!(
+            session.graph().value(coords).shape(),
+            [nxrt_ir::Dim::Static(1), count]
+        );
+        for (values, expected, twice) in [
+            ([-3., 0.], [1, 1], [6., 0.]),
+            ([-3., -2.], [1, 2], [6., 4.]),
+        ] {
+            let x = Tensor::from_f32(&[2], &values)?;
+            let outputs = session.run(&[("x", &x)])?;
+            assert_eq!(outputs[0].to_vec_i64(), expected);
+            assert_eq!(outputs[1].to_vec_f32(), twice);
+        }
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    drop(session);
-    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     Ok(())
 }
 

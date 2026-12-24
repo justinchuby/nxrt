@@ -606,7 +606,7 @@ fn validate_static_values(graph: &Graph, ids: impl IntoIterator<Item = ValueId>)
 }
 
 /// Extend pins only where a symbolic edge rules out a fixed-port cut.
-pub(crate) fn complete_fixed_cut_assignment(
+pub(crate) fn propagate_fixed_cut_pins(
     graph: &Graph,
     mut assignment: HashMap<NodeId, EpId>,
 ) -> Option<HashMap<NodeId, EpId>> {
@@ -653,13 +653,6 @@ pub(crate) fn complete_fixed_cut_assignment(
                 }
             }
         }
-    }
-    if assignment.len() != graph.num_nodes() {
-        tracing::trace!(
-            unassigned = graph.num_nodes() - assignment.len(),
-            "pins and fixed cut ports do not determine every source owner"
-        );
-        return None;
     }
     Some(assignment)
 }

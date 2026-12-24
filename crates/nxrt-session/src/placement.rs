@@ -1056,7 +1056,7 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
-        let can_infer_fixed_cut_owners = || {
+        let can_choose_fixed_cut_owners = || {
             !whole_only
                 && crate::hetero::is_plain_region_source(&source)
                 && providers
@@ -1070,7 +1070,7 @@ impl PlacementPlanner {
         if can_compete
             && pinned_owners.len() == 2
             && let Some(source_analyses) = &analyses
-            && (fully_pinned || can_infer_fixed_cut_owners())
+            && (fully_pinned || can_choose_fixed_cut_owners())
         {
             let assigned: Vec<_> = providers
                 .iter()
@@ -1093,23 +1093,24 @@ impl PlacementPlanner {
                     let assignment = if fully_pinned {
                         Some(assignment)
                     } else {
-                        crate::hetero::complete_fixed_cut_assignment(&source, assignment)
+                        crate::hetero::propagate_fixed_cut_pins(&source, assignment)
                     };
-                    if let Some(assignment) = assignment
-                        && assignment.iter().all(|(node, ep)| {
-                            self.candidates
-                                .iter()
-                                .find(|candidate| candidate.ep == *ep)
-                                .is_some_and(|candidate| {
-                                    hardware_rejection(
-                                        &source_analyses[node],
-                                        &candidate.hardware_profile,
-                                        ShapeAdmission::StaticRegionPorts,
-                                    )
-                                    .is_none()
-                                })
-                        })
-                    {
+                    if let Some(mut assignment) = assignment {
+                        let unassigned: Vec<_> = if assignment.len() == source.num_nodes() {
+                            Vec::new()
+                        } else {
+                            source
+                                .nodes()
+                                .keys()
+                                .filter(|id| !assignment.contains_key(id))
+                                .collect()
+                        };
+                        // Try the entire unassigned remainder with each eligible
+                        // owner, in provider order, without enumerating leaf assignments.
+                        let remainder_owners = [
+                            Some(first.ep),
+                            (!unassigned.is_empty()).then_some(second.ep),
+                        ];
                         let source = Arc::new(source.clone());
                         let build = DeviceBuild {
                             shared_weights: None,
@@ -1119,14 +1120,42 @@ impl PlacementPlanner {
                             log_growing_symbols: false,
                             resources: None,
                         };
-                        if let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
-                            &source,
-                            context.weights,
-                            host,
-                            device,
-                            &assignment,
-                            &build,
-                        )? {
+                        for remainder in remainder_owners.into_iter().flatten() {
+                            for &node in &unassigned {
+                                assignment.insert(node, remainder);
+                            }
+                            if !assignment.iter().all(|(node, ep)| {
+                                self.candidates
+                                    .iter()
+                                    .find(|candidate| candidate.ep == *ep)
+                                    .is_some_and(|candidate| {
+                                        hardware_rejection(
+                                            &source_analyses[node],
+                                            &candidate.hardware_profile,
+                                            ShapeAdmission::StaticRegionPorts,
+                                        )
+                                        .is_none()
+                                    })
+                            }) {
+                                continue;
+                            }
+                            let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
+                                &source,
+                                context.weights,
+                                host,
+                                device,
+                                &assignment,
+                                &build,
+                            )?
+                            else {
+                                tracing::trace!(
+                                    ep = remainder.0,
+                                    "no closed Device/Host cover for the pinned remainder"
+                                );
+                                continue;
+                            };
+                            // Device offers do not yet report lowered work. Price
+                            // known components for the report, not for ranking.
                             let cost = self.lowered_cover_cost(&source, &plan)?;
                             return Ok(Some(PricedRegionCover {
                                 plan,
@@ -1786,6 +1815,11 @@ impl PlacementPlanner {
                         excluded_ep: excluded.ep,
                     }
                 })
+        } else if declared_cover
+            .as_ref()
+            .is_some_and(HeterogeneousPlan::has_compiled_device_regions)
+        {
+            PlacementRationale::PriorityFallback
         } else {
             PlacementRationale::DeclaredHostCover
         };
@@ -2517,7 +2551,8 @@ impl PlacementPlanner {
                             partition_rationale,
                             Some(
                                 PlacementRationale::ExclusiveRequirement
-                                    | PlacementRationale::DeclaredHostCover,
+                                    | PlacementRationale::DeclaredHostCover
+                                    | PlacementRationale::PriorityFallback,
                             )
                         )
                         && matches!(dec.rationale, PlacementRationale::PinnedByCaller { .. }))
