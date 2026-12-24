@@ -811,6 +811,12 @@ fn implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
             )
 }
 
+pub(crate) fn compile_only_host_compiler(provider: &dyn ExecutionProvider) -> bool {
+    implicit_host_compiler(provider)
+        && crate::hetero::requires_closed_source_regions(provider)
+        && resident_device_plugin(provider).is_none()
+}
+
 fn governed_device_cohort_host<'a>(
     providers: impl Iterator<Item = &'a ProviderPlacement> + Clone,
 ) -> Option<&'a ProviderPlacement> {
@@ -1470,9 +1476,12 @@ impl PlacementPlanner {
                     }
                 })
                 .all(|candidate| {
-                    crate::hetero::requires_closed_source_regions(candidate.provider.as_ref())
-                        && (plain_source
-                            || resident_device_plugin(candidate.provider.as_ref()).is_none())
+                    let provider = candidate.provider.as_ref();
+                    if plain_source {
+                        crate::hetero::requires_closed_source_regions(provider)
+                    } else {
+                        compile_only_host_compiler(provider)
+                    }
                 });
         // A sole compile-only provider already fixes ownership without a
         // pin. Its complete cover can still contain several closed regions.

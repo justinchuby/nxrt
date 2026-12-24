@@ -817,10 +817,12 @@ fn build_ordered_with_policy(
             && slots
                 .iter()
                 .any(|slot| !slot.provider.device_id().is_host_accessible())
+            && !nxrt_executor::contains_model_function_calls(&graph)
         {
             // Legacy discovery found only the completion-only CPU, which
             // cannot win by itself. Try the Host slots before reporting the
             // original decline, without displacing an existing fallback.
+            // Live function offers require the original, unfiltered cohort.
             let hosts: Vec<_> = slots
                 .iter()
                 .filter(|slot| slot.provider.device_id().is_host_accessible())

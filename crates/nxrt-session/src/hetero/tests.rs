@@ -14350,6 +14350,125 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
 }
 
 #[test]
+fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
+    let mut graph = kept_fused_add_relu_graph(true);
+    let call = graph.nodes().keys().next().unwrap();
+    let activated = graph.outputs()[0];
+    let negative = graph.create_named_value("negative", DataType::Float32, static_shape([4]));
+    let neg = graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(activated)],
+        vec![negative],
+    ));
+    graph.set_outputs(vec![negative]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiles = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+    let provider = |op, count: &Arc<AtomicUsize>| {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op,
+                    requires_retained: false,
+                    compiled: count.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                })),
+        )
+    };
+    let order = crate::ExecutionProviderOrder::new(provider("OuterFusedAddRelu", &compiles[0]))
+        .then(provider("Neg", &compiles[1]));
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph.clone(),
+        weights.clone(),
+        order.clone(),
+        false,
+        true,
+        None,
+        None,
+        &limits,
+    )
+    .expect("ordered Host covers can contain privately expanded live functions");
+    let plan = &session.routing().unwrap().program.plan;
+    let [prefix, tail] = plan.partitions.as_slice() else {
+        panic!("expected two disjoint closed Host regions");
+    };
+    assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &[call][..]));
+    assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(1), &[neg][..]));
+    assert_eq!(
+        op_count(
+            plan.legalized_graph.as_deref().unwrap(),
+            "OuterFusedAddRelu"
+        ),
+        1
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert!(
+        compiles
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == 1)
+    );
+    let input = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+    assert!(matches!(
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.clone(),
+            false,
+            false,
+            None,
+            None,
+            &limits,
+        ),
+        Err(SessionError::OrderedProviderDeclined { .. })
+    ));
+
+    let mut device = AcceleratorEp::new(vec![]);
+    device.device = DeviceId::new(DeviceType::Custom(42), 0);
+    assert!(matches!(
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.clone().then(Arc::new(device)),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        ),
+        Err(SessionError::OrderedProviderDeclined { .. })
+    ));
+
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(8).unwrap(),
+        ..limits
+    };
+    assert!(matches!(
+        crate::session_build::build_ordered_with_mode(
+            graph, weights, order, false, true, None, None, &limited,
+        ),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            maximum: 8,
+            ..
+        }))
+    ));
+    assert!(
+        compiles
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == 1)
+    );
+}
+
+#[test]
 fn ordered_compile_only_hosts_keep_the_configured_fallback_without_leaf_discovery() {
     let graph = build_chain(&["Neg", "Relu"]);
     let weights = weights();
