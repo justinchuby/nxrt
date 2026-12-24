@@ -17760,6 +17760,16 @@ fn deferred_device_graph() -> (Graph, NodeId) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn deferred_device_host_relu_graph() -> (Graph, [NodeId; 2]) {
+    let (mut graph, writer) = deferred_device_graph();
+    let deferred = graph.outputs()[0];
+    let y = graph.create_named_value("relu", DataType::Float32, static_shape([1]));
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(deferred)], vec![y]));
+    graph.set_outputs(vec![y]);
+    (graph, [writer, relu])
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn ordered_device_region_forwards_unpublished_outputs_across_certified_queues() {
     use nxrt_ep_api::abi::{DeviceDispatchInput, PluginOutputDisposition};
@@ -19044,11 +19054,8 @@ fn controlled_device_host_cover_accepts_custom_source_offers() {
         "plugin_ordered_regions.c",
     );
     let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
-    let (mut graph, writer) = deferred_device_graph();
-    let deferred = graph.outputs()[0];
-    let y = graph.create_named_value("relu", DataType::Float32, static_shape([1]));
-    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(deferred)], vec![y]));
-    graph.set_outputs(vec![y]);
+    let (graph, [writer, relu]) = deferred_device_host_relu_graph();
+    let deferred = graph.node(writer).outputs()[0].unwrap();
     let weights = weights();
     let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
     let device = Arc::new(
@@ -22868,6 +22875,95 @@ fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
         drop(session);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_compile_only_fallback_completes_custom_device_cover_without_leaf_discovery() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-custom-device-with-fallback",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (graph, [writer, relu]) = deferred_device_host_relu_graph();
+    let deferred = graph.node(writer).outputs()[0].unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let fallback: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), fallback.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let requested = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Abs",
+                requires_retained: true,
+                compiled: Arc::new(Default::default()),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let order = crate::ExecutionProviderOrder::new(requested).then(device);
+    let build = |source| {
+        crate::session_build::build_ordered_with_mode(
+            source,
+            weights.clone(),
+            order.clone(),
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            &limits,
+        )
+    };
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let mut session = build(graph).unwrap();
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let plan = &session.routing().unwrap().program.plan;
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected Device and terminal Host fallback regions");
+    };
+    assert_eq!(
+        (device.ep, device.nodes.as_slice()),
+        (EpId(1), &[writer][..])
+    );
+    assert!(device.is_compiled_device());
+    assert_eq!((host.ep, host.nodes.as_slice()), (EpId(2), &[relu][..]));
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("expected one fixed Device-to-Host transfer");
+    };
+    assert_eq!(
+        (transfer.from_ep, transfer.to_ep, transfer.value),
+        (EpId(1), EpId(2), deferred)
+    );
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    assert_eq!(stats()[3], 1);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+
+    // The Device/Host cut is fixed; only the Host's NonZero output is symbolic.
+    let (mut symbolic, [writer, ..]) = private_symbolic_host_graph_with_negation();
+    symbolic.set_opset_import("fixture", 1);
+    symbolic.node_mut(writer).set_op_type("Deferred");
+    symbolic.node_mut(writer).set_domain("fixture");
+    assert!(matches!(
+        build(symbolic),
+        Err(SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { provider, reason }))
+            if provider == "cpu_ep" && reason.contains("Deferred")
+    ));
+    assert_eq!(
+        stats()[3],
+        1,
+        "symbolic geometry must not add another Device Compile"
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
