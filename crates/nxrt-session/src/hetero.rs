@@ -2095,6 +2095,7 @@ impl SessionPlan {
                     offers,
                     build,
                     DeviceCoverPolicy::SuppliedHostCompiler,
+                    geometry.needs_cut_proof(),
                 )?
                 else {
                     if require_complete_cover {
@@ -2460,6 +2461,7 @@ impl SessionPlan {
                     &offers,
                     build,
                     policy,
+                    geometry.needs_cut_proof(),
                 )?
                 else {
                     let recovery = if !permit_cuts {
@@ -2525,6 +2527,7 @@ impl SessionPlan {
         offers: &[crate::plugin_interop::StrictDeviceRegionOffer<'_>],
         build: &DeviceBuild<'_>,
         policy: DeviceCoverPolicy,
+        needs_cut_proof: bool,
     ) -> Result<Option<Vec<Partition>>> {
         let occupied: HashSet<_> = offers
             .iter()
@@ -2571,22 +2574,66 @@ impl SessionPlan {
             .iter()
             .map(|offer| partition_from_offer(&providers[1], offer.claim().clone()))
             .collect();
-        let selected = select_host_offers(
-            &ports,
-            &retained,
-            &occupied,
+        let exact = || {
             host_offers
                 .iter()
-                .filter(|offer| ports.exact_source_ports(offer)),
-            Some((graph, &providers[0])),
-        )?;
-        if occupied.len()
-            + selected
-                .iter()
-                .map(|claim| claim.node_ids.len())
-                .sum::<usize>()
-            != graph.num_nodes()
-        {
+                .filter(|offer| ports.exact_source_ports(offer))
+        };
+        let complete = |selected: &[&SourceRegionClaim]| {
+            occupied.len()
+                + selected
+                    .iter()
+                    .map(|claim| claim.node_ids.len())
+                    .sum::<usize>()
+                == graph.num_nodes()
+        };
+        let validate_completion = |candidate: &[&SourceRegionClaim]| {
+            validate_region_shape_relations(
+                graph,
+                retained_members
+                    .iter()
+                    .copied()
+                    .chain(candidate.iter().map(|claim| claim.node_ids.as_slice())),
+                "selected",
+            )
+        };
+        let mut rejected_shape = false;
+        let mut selected = Vec::new();
+        if needs_cut_proof {
+            let shape_cuts = HostShapeCuts::new(graph);
+            let eligible: Vec<_> = exact()
+                .filter(|offer| match shape_cuts.validate(offer) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        rejected_shape = true;
+                        tracing::trace!(%error, "declining a Host offer for Device completion");
+                        false
+                    }
+                })
+                .collect();
+            selected = select_host_offers(
+                &ports,
+                &retained,
+                &occupied,
+                eligible.into_iter(),
+                Some((graph, &validate_completion)),
+            )?;
+        }
+        if !needs_cut_proof || (rejected_shape && !complete(&selected)) {
+            // If no better cut exists, preserve the original complete
+            // candidate so the caller can report its precise geometry error.
+            let validate_completion = |candidate: &[&SourceRegionClaim]| {
+                validate_host_completion(graph, &providers[0], &retained, candidate)
+            };
+            selected = select_host_offers(
+                &ports,
+                &retained,
+                &occupied,
+                exact(),
+                Some((graph, &validate_completion)),
+            )?;
+        }
+        if !complete(&selected) {
             return Ok(None);
         }
         Ok(Some(
@@ -3789,12 +3836,27 @@ fn validate_region_source(
     })
 }
 
+type HostCompletionCheck<'a> = dyn Fn(&[&SourceRegionClaim]) -> Result<()> + 'a;
+
+fn validate_host_completion(
+    graph: &Graph,
+    provider: &ProviderPlacement,
+    retained: &[Partition],
+    candidate: &[&SourceRegionClaim],
+) -> Result<()> {
+    let tail: Vec<_> = candidate
+        .iter()
+        .map(|&offer| compiled_host_partition(provider, offer.clone(), None))
+        .collect();
+    validate_host_cover_shapes(graph, retained.iter().chain(&tail))
+}
+
 fn select_host_offers<'a>(
     view: &OrtGraphView<'_, '_>,
     retained: &[Partition],
     covered: &HashSet<NodeId>,
     offers: impl Iterator<Item = &'a SourceRegionClaim> + Clone,
-    completion: Option<(&Graph, &ProviderPlacement)>,
+    completion: Option<(&Graph, &HostCompletionCheck<'_>)>,
 ) -> Result<Vec<&'a SourceRegionClaim>> {
     let eligible = || {
         offers.clone().filter(|offer| {
@@ -3839,7 +3901,7 @@ fn select_host_offers<'a>(
 
     // At the last provider a partial greedy result cannot execute. Keep the
     // earlier providers' regions fixed and retry whole offers for the remainder.
-    if let Some((graph, provider)) = completion
+    if let Some((graph, validate_completion)) = completion
         && covered.len() + occupied.len() < graph.num_nodes()
     {
         let mut by_node = HashMap::<_, Vec<_>>::new();
@@ -3860,11 +3922,7 @@ fn select_host_offers<'a>(
                     if !schedulable(candidate) {
                         return Ok(true);
                     }
-                    let tail: Vec<_> = candidate
-                        .iter()
-                        .map(|&offer| compiled_host_partition(provider, offer.clone(), None))
-                        .collect();
-                    match validate_host_cover_shapes(graph, retained.iter().chain(&tail)) {
+                    match validate_completion(candidate) {
                         Ok(()) => {}
                         Err(SessionError::HeterogeneousExecutionUnsupported {
                             placement_summary,
@@ -4423,12 +4481,15 @@ fn select_priority_regions<'a>(
                     rejected_host_boundaries.remove(id);
                 }
             }
+            let validate_completion = |candidate: &[&SourceRegionClaim]| {
+                validate_host_completion(graph, slot, &regions, candidate)
+            };
             let selected = select_host_offers(
                 &offer_view,
                 &regions,
                 &covered,
                 offers.iter(),
-                last.then_some((graph, slot)),
+                last.then_some((graph, &validate_completion as &HostCompletionCheck<'_>)),
             )?;
             for offer in selected {
                 for id in &offer.node_ids {
