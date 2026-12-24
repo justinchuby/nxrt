@@ -223,6 +223,8 @@ apply to the original source nodes; a declined cover keeps existing diagnostics.
 An unpinned governed Device and its exact compile-only Host context can also
 compete for such a cover, using the Device's confirmed claims. Existing Device
 pin admission and propagation rules are unchanged.
+The `governed_rocm_selects_unpinned_custom_source_cover` hardware test checks
+this path with ROCm `Abs` feeding Native CPU `pkg.torch.aten::linalg_inv`.
 Under explicit placement control with no pins, compile-only Host providers
 can select closed offers for a flat graph with model-local calls before
 compatibility legalization. A budget-only expansion check charges the

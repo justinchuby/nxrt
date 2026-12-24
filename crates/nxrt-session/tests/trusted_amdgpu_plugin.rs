@@ -121,7 +121,8 @@ fn governed_rocm_orders_device_regions_around_a_listed_host()
 
 struct HostGapCompiler {
     native: nxrt_executor::NativeGraphCompiler,
-    only_neg: bool,
+    op_filter: Option<&'static str>,
+    requires_device_offer: bool,
 }
 
 impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
@@ -142,17 +143,16 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         scope: nxrt_ep_api::GraphKernelScope,
         search: nxrt_ep_api::HostRegionSearch,
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
-        // Make the listed CPU decline the whole probe, but compile genuine
-        // Native CPU regions when the Device provider needs completion.
-        if retained.is_empty() {
+        // A retained-only Host supplies a remainder after Device discovery.
+        if self.requires_device_offer && retained.is_empty() {
             return Ok(Vec::new());
         }
-        let reserved: Vec<_> = if self.only_neg {
+        let reserved: Vec<_> = if let Some(op) = self.op_filter {
             graph
                 .nodes()
                 .iter()
                 .filter(|(id, node)| {
-                    node.op_type != "Neg" && !retained.iter().any(|region| region.contains(id))
+                    node.op_type != op && !retained.iter().any(|region| region.contains(id))
                 })
                 .map(|(id, _)| [id])
                 .collect()
@@ -167,7 +167,7 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         let mut offers = self
             .native
             .claim_host_regions(graph, leaf, &retained, storage, scope, search)?;
-        if self.only_neg
+        if self.op_filter.is_some()
             && let Some(offer) = offers.iter().find(|offer| offer.node_ids.len() > 1)
         {
             let cache = nxrt_ir::GraphViewCache::build(graph)?;
@@ -190,12 +190,12 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         context: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
         assert!(
-            !self.only_neg
-                || request
+            self.op_filter
+                .is_none_or(|op| request
                     .nodes
                     .iter()
-                    .all(|&id| request.graph.node(id).op_type == "Neg"),
-            "only a selected Neg region should compile"
+                    .all(|&id| request.graph.node(id).op_type == op)),
+            "only the requested Host operators should compile"
         );
         self.native.compile_host_region(request, leaf, context)
     }
@@ -252,7 +252,8 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
                         weights.clone(),
                         Default::default(),
                     ),
-                    only_neg: false,
+                    op_filter: None,
+                    requires_device_offer: true,
                 })),
         );
         let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
@@ -676,7 +677,8 @@ fn governed_rocm_retries_ordered_cover_with_private_symbols()
                     weights.clone(),
                     Default::default(),
                 ),
-                only_neg: false,
+                op_filter: None,
+                requires_device_offer: true,
             })),
     );
     let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
@@ -771,6 +773,101 @@ fn governed_rocm_retries_ordered_cover_with_private_symbols()
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_selects_unpinned_custom_source_cover() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_ir::{DeviceId, linalg_ops::TORCH_ATEN_DOMAIN};
+    use nxrt_memory_api::Tier;
+    use nxrt_session::{ExecutionProviderOrder, PlacementControl};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(HostGapCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                op_filter: Some("linalg_inv"),
+                requires_device_offer: false,
+            })),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    graph.set_opset_import(TORCH_ATEN_DOMAIN, 1);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let magnitude = graph.create_named_value("magnitude", DataType::Float32, static_shape([2, 2]));
+    let y = graph.create_named_value("inverse", DataType::Float32, static_shape([2, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y, magnitude]);
+    let abs = graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![magnitude]));
+    let mut inv = Node::new(NodeId(0), "linalg_inv", vec![Some(magnitude)], vec![y]);
+    inv.set_domain(TORCH_ATEN_DOMAIN);
+    let inv = graph.insert_node(inv);
+    let mut reference = InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Cpu,
+            index: 0,
+        })
+        .build()?;
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(device))
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new())
+        .build()?;
+    let plan = session
+        .heterogeneous_plan()
+        .expect("expected an unpinned Device/Host cover");
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected a ROCm region and a Native CPU inverse region");
+    };
+    assert_eq!(
+        (device.ep, device.device, device.nodes.as_slice()),
+        (EpId(1), DeviceId::new(DeviceType::Rocm, 0), &[abs][..])
+    );
+    assert_eq!(
+        (host.ep, host.device, host.nodes.as_slice()),
+        (EpId(0), DeviceId::cpu(), &[inv][..])
+    );
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("only the fixed magnitude tensor may cross from ROCm to Host");
+    };
+    assert_eq!(
+        (edge.value, edge.from_ep, edge.to_ep),
+        (magnitude, device.ep, host.ep)
+    );
+    assert_eq!(session.graph().node(inv).domain(), TORCH_ATEN_DOMAIN);
+
+    let before_runs = ledger.used(Tier::Device);
+    let mut lane = session.execution_lane();
+    for (input, expected_inverse) in [
+        ([-2., 0., 0., -4.], [0.5, 0., 0., 0.25]),
+        ([-4., 2., 0., -2.], [0.25, -0.25, 0., 0.5]),
+    ] {
+        let x = Tensor::from_f32(&[2, 2], &input)?;
+        let outputs = lane.run(&[("x", &x)])?;
+        let expected = reference.run(&[("x", &x)])?;
+        assert_eq!(outputs.len(), 2);
+        assert_eq!(outputs.len(), expected.len());
+        assert_eq!(outputs[0].to_vec_f32(), expected_inverse);
+        assert_eq!(outputs[1].to_vec_f32(), input.map(f32::abs));
+        for (device, cpu) in outputs.iter().zip(&expected) {
+            assert_eq!(device.shape, cpu.shape);
+            assert_eq!(device.as_bytes(), cpu.as_bytes());
+        }
+    }
+    assert!(ledger.used(Tier::Device) > before_runs);
+    drop(lane);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std::error::Error>> {
     check_rocm_partially_pinned_remainder(
         &["Abs", "Neg", "Abs", "Neg"],
@@ -816,7 +913,8 @@ fn check_rocm_partially_pinned_remainder(
                     weights.clone(),
                     Default::default(),
                 ),
-                only_neg: true,
+                op_filter: Some("Neg"),
+                requires_device_offer: true,
             })),
     );
     let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
