@@ -7883,6 +7883,115 @@ fn private_symbolic_host_graph() -> Graph {
 }
 
 #[test]
+fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
+    let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let coords = graph.node(nonzero).output_values().next().unwrap();
+    let negated = graph.node(neg).output_values().next().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiled_neg = Arc::new(AtomicUsize::new(0));
+    let prefix = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Neg",
+                requires_retained: false,
+                compiled: compiled_neg.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let full = linked_compile_only_cpu(&weights, limits);
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let fixed_ports = EpHardwareProfile::new("fixed Host region ports")
+            .with_dynamic_shape_support(crate::DynamicShapeSupport::FixedOnly);
+        let plan = PlacementPlanner::new(vec![
+            EpCandidate::new(EpId(0), prefix.clone(), fixed_ports.clone()),
+            EpCandidate::new(EpId(1), full.clone(), fixed_ports),
+        ])
+        .plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                weights: &weights,
+                compare_unpinned_covers: false,
+            }),
+        )
+        .expect("fixed shape applies to region ports, not a private tensor");
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        assert_eq!(plan.heterogeneous.node_placement[&neg], EpId(0));
+        assert_eq!(plan.heterogeneous.node_placement[&nonzero], EpId(1));
+    }
+    for (optimization, pin, exposed, related) in [
+        ("all", false, false, false),
+        ("none", false, false, false),
+        ("all", true, false, false),
+        ("none", true, false, false),
+        ("none", false, true, false),
+        ("all", false, false, true),
+    ] {
+        let mut graph = graph.clone();
+        if exposed {
+            graph.add_output(coords);
+        }
+        if related {
+            let nxrt_ir::Dim::Symbolic(count) = graph.value(coords).shape()[1] else {
+                panic!("expected a private count symbol");
+            };
+            let outside = graph.intern_symbol("outside");
+            graph.symbol_unifications.push((count, outside));
+        }
+        let control = if pin {
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(1))
+        } else {
+            PlacementControl::new()
+        };
+        let previously_compiled = compiled_neg.load(Ordering::SeqCst);
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(prefix.clone()).then(full.clone()),
+            )
+            .option("optimization", optimization)
+            .placement_cost_model(PlacementCostModel::new())
+            .placement_control(control)
+            .build();
+        if exposed || related || !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+            assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled);
+            continue;
+        }
+        let mut session = result.expect("the intermediate is private to the Host region");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.partitions
+                .iter()
+                .map(|part| (part.ep, part.nodes.as_slice()))
+                .collect::<Vec<_>>(),
+            [(EpId(0), &[neg][..]), (EpId(1), &[nonzero, shape])]
+        );
+        let [transfer] = plan.transfers.as_slice() else {
+            panic!("only the fixed Neg result crosses the Host boundary");
+        };
+        assert_eq!(transfer.value, negated);
+        let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+            [1, 1]
+        );
+        assert_eq!(compiled_neg.load(Ordering::SeqCst), previously_compiled + 1);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
 fn cost_aware_host_placement_compares_private_symbolic_programs() {
     let graph = private_symbolic_host_graph();
     let nodes = graph.topological_order().unwrap();
@@ -16234,8 +16343,7 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn private_symbolic_device_host_graph() -> (Graph, [NodeId; 3]) {
+fn private_symbolic_host_graph_with_negation() -> (Graph, [NodeId; 3]) {
     let mut graph = private_symbolic_host_graph();
     let input = graph.inputs()[0];
     graph.value_mut(input).set_shape(static_shape([1]));
@@ -16266,7 +16374,7 @@ fn automatic_governed_cover_keeps_private_symbols_and_rejects_unproved_relations
             .with_mixed_device_placement(0)
             .unwrap(),
     );
-    let (graph, [neg, nonzero, shape]) = private_symbolic_device_host_graph();
+    let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
     let build = |source| {
         crate::InferenceSession::builder()
             .model_graph(source, weights())
@@ -16355,7 +16463,7 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
         result
     };
     let (device, ledger, _) = deferred_region_provider(path, "negating");
-    let (graph, [neg, nonzero, shape]) = private_symbolic_device_host_graph();
+    let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
     let input = graph.inputs()[0];
     let coords = graph.node(nonzero).outputs()[0].unwrap();
     let negated = graph.node(neg).outputs()[0].unwrap();
@@ -18201,7 +18309,7 @@ fn fully_pinned_device_host_placement_keeps_private_symbolic_geometry() {
             .with_mixed_device_placement(0)
             .unwrap(),
     );
-    let (graph, [neg, nonzero, shape]) = private_symbolic_device_host_graph();
+    let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
     let control = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1))
         .pin_region(
