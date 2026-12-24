@@ -44,6 +44,7 @@ use crate::hetero::{
     DeviceBuild, HeterogeneousPlan, HostRegionOffers, MixedHostWorkCache, ProviderPlacement,
     plan_assigned,
 };
+use crate::plugin_provider::resident_device_plugin;
 use crate::session_plan::SessionPlan;
 
 #[cfg(test)]
@@ -808,15 +809,6 @@ fn implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
                 || !provider.handles_ep_context_in_custom_passes(),
                 |plugin| !plugin.has_ep_context_configuration(),
             )
-}
-
-fn resident_device_plugin(
-    provider: &dyn ExecutionProvider,
-) -> Option<&crate::PluginExecutionProvider> {
-    provider
-        .as_any()?
-        .downcast_ref::<crate::PluginExecutionProvider>()
-        .filter(|plugin| plugin.spec().contract().resident_binding().is_some())
 }
 
 fn governed_device_cohort_host<'a>(

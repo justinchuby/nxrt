@@ -176,6 +176,12 @@ extracted split, and its implicit completion CPU is not authorized to execute
 alone. This shortcut requires no terminal whole fallback. If no closed
 cover is admitted, the session reports the primary provider's whole-graph
 decline without retrying per-node discovery.
+When ordered Host cover discovery is eligible on plain source and all
+requested candidates offer only compiled Host regions, an explicit Host
+fallback can still complete retained regions. If that closed cover declines,
+the fallback tries the whole graph directly: no requested provider can
+contribute a standalone region to a legacy split or retry a resident Device
+cover.
 Ordered Device/Host recovery keeps both original provider slots and requires
 mixed placement without shared weights. An already governed Device may
 complete a cover under the caller's resource scope: its original Host context
