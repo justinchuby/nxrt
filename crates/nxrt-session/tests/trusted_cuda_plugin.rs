@@ -3749,9 +3749,9 @@ fn check_governed_cuda_relu_work(
     drop(offers);
 
     let mut other = source.clone();
-    let result = other.create_named_value("sigmoid", dtype, static_shape([4]));
+    let result = other.create_named_value("absolute", dtype, static_shape([4]));
     other.set_outputs(vec![result]);
-    other.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(y)], vec![result]));
+    other.insert_node(Node::new(NodeId(0), "Abs", vec![Some(y)], vec![result]));
     let offers = provider.strict_device_region_offers(&other, &resolver, None, &[])?;
     let [offer] = offers.as_slice() else {
         panic!("the mixed CUDA recipe must still be admitted");

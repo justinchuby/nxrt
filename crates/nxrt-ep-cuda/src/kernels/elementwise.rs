@@ -436,6 +436,8 @@ pub(crate) fn lowered_unary_work(
     if !node.is_default_domain()
         || graph.effective_opset(node) != Some(nxrt_ep_ops::current_node::CURRENT_OPSET)
         || node.has_runtime_artifact()
+        || !node.attributes.is_empty()
+        || !node.overload.is_empty()
     {
         return None;
     }
@@ -1337,6 +1339,7 @@ mod tests {
             ("Relu", DataType::Float32, 4.into(), false, Some(32)),
             ("Sqrt", DataType::Float16, 4.into(), true, Some(16)),
             ("Relu", DataType::BFloat16, 4.into(), true, Some(16)),
+            ("Abs", DataType::Float32, 4.into(), false, None),
             ("Sqrt", DataType::Float16, 4.into(), false, None),
             ("Sqrt", DataType::Float32, 0.into(), true, None),
             ("Relu", DataType::Float32, dynamic.into(), true, None),
@@ -1357,6 +1360,32 @@ mod tests {
                 assert_eq!(work.flops, Some(4));
                 assert_eq!(work.launch_count, 1);
             }
+        }
+    }
+
+    #[test]
+    fn lowered_unary_work_requires_an_attribute_free_standard_call() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", nxrt_ep_ops::current_node::CURRENT_OPSET);
+        let input = graph.create_value(DataType::Float32, vec![4.into()]);
+        let output = graph.create_value(DataType::Float32, vec![4.into()]);
+        let node = graph.insert_node(Node::new(
+            nxrt_ir::NodeId(0),
+            "Relu",
+            vec![Some(input)],
+            vec![output],
+        ));
+        let valid = graph.node(node).clone();
+        assert!(lowered_unary_work(&graph, &valid, || false).is_some());
+
+        let mut attributed = valid.clone();
+        attributed
+            .attributes
+            .insert("alpha".into(), Attribute::Float(0.1));
+        let mut overloaded = valid;
+        overloaded.overload = "local".into();
+        for node in [attributed, overloaded] {
+            assert!(lowered_unary_work(&graph, &node, || false).is_none());
         }
     }
 
