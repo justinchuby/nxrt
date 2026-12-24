@@ -115,7 +115,8 @@ static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
     bool queues = name && !strcmp(name, "queues");
     dynamic_scratch = name && !strcmp(name, "dynamic");
-    deferred_negates = name && !strcmp(name, "negating");
+    priced_negating = name && !strcmp(name, "priced-negating");
+    deferred_negates = priced_negating || (name && !strcmp(name, "negating"));
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");

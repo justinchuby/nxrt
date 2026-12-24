@@ -224,7 +224,18 @@ without calling Compile. Given already retained source regions, the provider
 can offer complete strict Device claims for the remaining closed components
 in the original graph's IDs. `strict_device_region_offers` binds each offer to
 that provider, its verified graph projection, and the original initializer
-resolver. Compiling a selected offer validates that same complete region
+resolver.
+
+An EP can negotiate `GetExecutionProviderApi("nxrt.device_region_work", 1, …)`
+and use `add_nodes_with_work` in place of `AddNodesToFuse` for a claim. The
+Native host copies the records into the same claim; incomplete Device
+proposals are still not executable. Report the exact lowered memory traffic,
+compute and launches, excluding host-planned transfers. If lowering work is
+unknown or the host lacks the extension, use the standard unpriced claim.
+This is cost metadata, not permission to compile, allocate, or execute.
+The ORT ABI and ordinary claim callback are unchanged.
+
+Compiling a selected offer validates that same complete region
 again and never substitutes another offer or provider. The resulting kernel
 supports the existing resident invocation path. Its prebound dispatch path
 also accepts an explicit stream, completed resident inputs, and exclusive

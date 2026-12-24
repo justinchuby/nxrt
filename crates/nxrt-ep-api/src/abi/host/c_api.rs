@@ -2148,6 +2148,16 @@ pub(super) unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
     num_nodes: usize,
     options: *const ort::OrtNodeFusionOptions,
 ) -> ort::OrtStatusPtr {
+    unsafe { add_graph_support_claim(support, nodes, num_nodes, options, None) }
+}
+
+pub(in crate::abi) unsafe fn add_graph_support_claim(
+    support: *mut ort::OrtEpGraphSupportInfo,
+    nodes: *const *const ort::OrtNode,
+    num_nodes: usize,
+    options: *const ort::OrtNodeFusionOptions,
+    lowered_work: Option<Arc<[crate::KernelStructure]>>,
+) -> ort::OrtStatusPtr {
     if support.is_null() {
         return status_error(
             "EpGraphSupportInfo_AddNodesToFuse failed: support pointer was null; fix the plugin to pass ORT's support info",
@@ -2173,7 +2183,11 @@ pub(super) unsafe extern "C" fn host_ep_graph_support_info_add_nodes_to_fuse(
     let owns_initializers = unsafe { options.as_ref() }.is_some_and(|options| {
         options.ort_version_supported >= 23 && options.drop_constant_initializers
     });
-    support.fused_groups.push((group, owns_initializers));
+    support.fused_groups.push(FusedGroup {
+        nodes: group,
+        owns_initializers,
+        lowered_work,
+    });
     ptr::null_mut()
 }
 

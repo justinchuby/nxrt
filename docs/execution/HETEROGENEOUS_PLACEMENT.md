@@ -234,8 +234,8 @@ does not spill pinned work, enlist another provider, or open a replacement
 factory. When those are the only eligible providers and both require closed
 regions, partial pins keep non-fixed tensor edges together. For work still
 unassigned, the planner tries the entire remainder with each provider in
-order and keeps the first admitted cover. Device offers do not yet report
-lowered work: calibrated transfers are reported but do not decide ownership.
+order and keeps the first admitted cover. Known lowered work and calibrated
+transfers are reported, but incomplete estimates do not decide ownership.
 If neither provider can take the entire remainder, the planner covers Host
 pins before adding optional Host offers, then asks Device to confirm the exact
 complement. Device pins reserve nodes without forcing them into one region.

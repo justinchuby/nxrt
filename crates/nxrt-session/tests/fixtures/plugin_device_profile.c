@@ -1,4 +1,5 @@
 #include "onnxruntime_c_api.h"
+#include "../../../nxrt-ep-api/include/nxrt_device_region_work.h"
 #include "../../../nxrt-ep-api/include/nxrt_resources.h"
 #include <string.h>
 #include <stdlib.h>
@@ -20,6 +21,7 @@ static size_t staged_compute_calls;
 static size_t deferred_compiles;
 static bool synchronous_deferred;
 static bool deferred_negates;
+static bool priced_negating;
 static bool duplicate_deferred_claim;
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
@@ -177,8 +179,24 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
             }
             const char *supported = mode == 19 ? "TestAppend" :
                 mode == 20 ? (deferred_negates ? "Neg" : "Deferred") : "Add";
-            if (!strcmp(op, supported))
+            if (!strcmp(op, supported)) {
+                if (priced_negating) {
+                    const void *table = NULL;
+                    CHECK(api->GetExecutionProviderApi("nxrt.device_region_work",
+                                                       NXRT_DEVICE_REGION_WORK_API_VERSION, &table));
+                    const NxrtDeviceRegionWorkApiV1 *work_api = table;
+                    if (!work_api || work_api->struct_size < sizeof(*work_api)
+                        || work_api->version != NXRT_DEVICE_REGION_WORK_API_VERSION)
+                        return api->CreateStatus(ORT_FAIL, "fixture requires v1 Device region work reporting");
+                    const NxrtDeviceKernelWorkV1 work[] = {
+                        {17, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED, 2},
+                        {11, 0, ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED, 1},
+                    };
+                    return work_api->add_nodes_with_work(support, &nodes[i], 1, NULL, work,
+                                                         sizeof(work) / sizeof(work[0]));
+                }
                 return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
+            }
         }
         return NULL;
     }
