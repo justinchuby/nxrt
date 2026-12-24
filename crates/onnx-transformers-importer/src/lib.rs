@@ -19,6 +19,7 @@ mod gpt_neox;
 mod hifi_gan;
 mod idefics3;
 mod mpt;
+mod muse_spark_audio;
 mod openai_gpt;
 mod opt;
 mod qwen3_5;
@@ -90,6 +91,7 @@ pub use encoder::{
 pub use glm_image_vq::{ImportedGlmImageVqEncoder, import_glm_image_vq_encoder_checkpoint};
 pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
+pub use muse_spark_audio::{ImportedMuseSparkAudio, import_muse_spark_audio_checkpoint};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};
 pub use t5::{ImportedEncoderDecoderCheckpoint, import_encoder_decoder_checkpoint};

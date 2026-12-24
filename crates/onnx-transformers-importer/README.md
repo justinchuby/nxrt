@@ -690,6 +690,13 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_muse_spark_audio_checkpoint` imports the Muse Spark waveform tower
+from standalone or parent SafeTensors. Pass preprocessed mono `input_values`
+as `[batch, samples]` in the returned Float32 or BFloat16 dtype. Every chunk
+must be a nonempty multiple of `samples_per_token`. The streaming graph
+returns the next raw convolution histories; the stateless graph supplies its
+own zero padding. Only waveform features are imported from a parent model.
+
 `import_glm_image_vq_encoder_checkpoint` imports standalone `GlmImageVQVAE`
 latent encoding from original Float32 SafeTensors. Feed NCHW `hidden_states`
 (latent features, not RGB); the graph returns the input features, quantized
