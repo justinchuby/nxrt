@@ -592,6 +592,19 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_retries_ordered_cover_with_private_symbols()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_ordered_private_symbols(false)
+}
+
+#[test]
+#[ignore = "requires ROCm, mixed placement, and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_recovers_private_symbols_after_whole_host_fallback_declines()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_rocm_ordered_private_symbols(true)
+}
+
+fn check_governed_rocm_ordered_private_symbols(
+    configured_fallback: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::{
         DeviceBuffer, EpConfig, EpError, EpId, ExecutionProvider, Fence, Kernel, KernelMatch,
     };
@@ -711,14 +724,22 @@ fn governed_rocm_retries_ordered_cover_with_private_symbols()
             index: 0,
         })
         .build()?;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(
-            ExecutionProviderOrder::new(host)
-                .then(device)
-                .then(Arc::new(DecliningLegacyProvider)),
+    let order = ExecutionProviderOrder::new(host.clone()).then(device);
+    let builder = InferenceSession::builder().model_graph(graph, weights);
+    let (builder, host_ep) = if configured_fallback {
+        (
+            builder
+                .execution_providers(order)
+                .cpu_fallback_provider(host),
+            EpId(2),
         )
-        .build()?;
+    } else {
+        (
+            builder.execution_providers(order.then(Arc::new(DecliningLegacyProvider))),
+            EpId(0),
+        )
+    };
+    let mut session = builder.build()?;
     let plan = session
         .heterogeneous_plan()
         .expect("expected the ordered Device/Host retry");
@@ -731,7 +752,7 @@ fn governed_rocm_retries_ordered_cover_with_private_symbols()
     );
     assert_eq!(
         (host.ep, host.device, host.nodes.as_slice()),
-        (EpId(0), DeviceId::cpu(), &[nonzero, shape][..])
+        (host_ep, DeviceId::cpu(), &[nonzero, shape][..])
     );
     let [transfer] = plan.transfers.as_slice() else {
         panic!("only the fixed tensor may cross from ROCm to Host");
