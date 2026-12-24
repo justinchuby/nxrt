@@ -2453,6 +2453,87 @@ fn fixed_host_placement_does_not_retry_a_selected_compile_failure() {
 }
 
 #[test]
+fn default_explicit_placement_keeps_a_sole_compile_only_host_on_closed_regions() {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 17);
+    let [x, positive, negated] = ["x", "positive", "negated"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![positive, negated]);
+    let head = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![positive]));
+    let tail = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![negated]));
+    let builder = |provider: Arc<CpuExecutionProvider>| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_provider(provider)
+    };
+    let mut session = builder(cpu.clone())
+        .placement_control(PlacementControl::new())
+        .build()
+        .expect("an explicit default control can select a complete cover from the only owner");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [(EpId(0), &[head][..]), (EpId(0), &[tail])]
+    );
+    assert!(plan.transfers.is_empty());
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [0., 2., 0., 4.]);
+    assert_eq!(outputs[1].to_vec_f32(), [1., -2., 3., -4.]);
+
+    let costed = builder(cpu.clone())
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new())
+        .placement_cost_model(PlacementCostModel::new())
+        .build()
+        .unwrap();
+    let costed_plan = costed.placement_plan().unwrap();
+    assert!(costed_plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(costed_plan.total_estimated_time, None);
+
+    let budgeted = builder(cpu)
+        .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 1 << 20))
+        .build();
+    assert!(matches!(budgeted, Err(SessionError::UnsupportedOp { .. })));
+
+    let manager = ProcessMemoryManager::new().unwrap();
+    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        nxrt_memory_api::DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, governor).unwrap())
+        .unwrap();
+    let governed = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(memory)
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    assert!(matches!(
+        builder(governed)
+            .placement_control(PlacementControl::new())
+            .build(),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+}
+
+#[test]
 fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let graph = build_chain(&["Relu", "Relu", "Neg"]);
     let nodes = graph.topological_order().unwrap();

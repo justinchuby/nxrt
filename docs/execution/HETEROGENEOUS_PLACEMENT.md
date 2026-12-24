@@ -172,6 +172,20 @@ Device/Host cover before legacy mixed discovery. Such a list cannot form an
 extracted split, and its implicit completion CPU is not authorized to execute
 alone. This shortcut requires no terminal whole fallback; a clean decline
 still uses legacy discovery for diagnostics.
+Ordered Device/Host recovery keeps both original provider slots and requires
+mixed placement without shared weights. An already governed Device may
+complete a cover under the caller's resource scope: its original Host context
+and all compiled regions use the same prepared envelope without opening a
+replacement Device factory. The GPU-free
+`ordered_governed_cover_keeps_the_caller_resource_envelope` regression checks
+this path separately, including rejection of a different Host context in the
+same resource domain.
+The `governed_rocm_orders_device_regions_around_a_listed_host` fixture checks the
+listed-CPU route against Native CPU on a real ROCm device, including both
+transfers and lease retirement. A GPU-free fixture checks the same placement
+trigger and preserves the mixed opt-out, exact context matching, and explicit
+whole fallback. Its Device regions use ordinary compute and flush, not batching.
+
 In plain-source legacy mixed discovery with multiple providers, compile-only
 providers are not queried for leaf coverage. They still report their decline
 for the first uncovered node if no cover is found. The legacy cost-aware
@@ -189,19 +203,10 @@ from the source nodes. Resource, geometry, and graph-ownership checks still
 apply. A partial pin filters incompatible offers; unpinned nodes in the
 selected fused region stay with the pinned node. Pruning an exclusive
 candidate keeps the existing comparison safeguards.
-This keeps both original provider slots and requires mixed placement without
-shared weights. An already governed Device may complete a cover under the
-caller's resource scope: its original Host context and all compiled regions
-use the same prepared envelope without opening a replacement Device factory.
-The GPU-free
-`ordered_governed_cover_keeps_the_caller_resource_envelope` regression checks
-this path separately, including rejection of a different Host context in the
-same resource domain.
-The `governed_rocm_orders_device_regions_around_a_listed_host` fixture checks the
-listed-CPU route against Native CPU on a real ROCm device, including both
-transfers and lease retirement. A GPU-free fixture checks the same placement
-trigger and preserves the mixed opt-out, exact context matching, and explicit
-whole fallback. Its Device regions use ordinary compute and flush, not batching.
+A sole compile-only Host already fixes ownership: default explicit control can
+select its complete cover, including multiple regions on that provider with
+mixed placement disabled.
+
 A whole-graph assignment from the
 planner is binding. Only the assigned provider may offer a private Host
 root or compile the graph. An already
