@@ -2534,6 +2534,79 @@ fn default_explicit_placement_keeps_a_sole_compile_only_host_on_closed_regions()
 }
 
 #[test]
+fn legacy_placement_keeps_executor_owned_ops_for_a_sole_compile_only_provider() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let slots = [ProviderPlacement {
+        ep: EpId(0),
+        provider: linked_compile_only_cpu(&weights, limits),
+    }];
+    let mut structural = Graph::new();
+    structural.set_opset_import("", 17);
+    let sequence = structural.create_named_value("sequence", DataType::Undefined, vec![]);
+    let length = structural.create_named_value("length", DataType::Int64, static_shape([]));
+    structural.insert_node(Node::new(
+        NodeId(0),
+        "SequenceEmpty",
+        vec![],
+        vec![sequence],
+    ));
+    structural.insert_node(Node::new(
+        NodeId(0),
+        "SequenceLength",
+        vec![Some(sequence)],
+        vec![length],
+    ));
+    structural.set_outputs(vec![length]);
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    assert!(matches!(
+        classify_placement(&structural, &slots, &limits),
+        Ok(PlacementDecision::SingleProvider(EpId(0)))
+    ));
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+    let planner = PlacementPlanner::new(vec![EpCandidate::from_provider(
+        EpId(0),
+        slots[0].provider.clone(),
+    )]);
+    let structural_plan = planner
+        .plan(&structural, Some(&weights), &limits)
+        .expect("executor-owned operators do not require provider leaf support");
+    assert_eq!(
+        structural_plan.heterogeneous.node_placement,
+        structural.nodes().keys().map(|id| (id, EpId(0))).collect()
+    );
+
+    let input = structural.create_named_value("x", DataType::Float32, static_shape([1]));
+    let output = structural.create_named_value("y", DataType::Float32, static_shape([1]));
+    structural.add_input(input);
+    structural.add_output(output);
+    structural.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(input)],
+        vec![output],
+    ));
+    let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for error in [
+        classify_placement(&structural, &slots, &limits).unwrap_err(),
+        planner
+            .plan(&structural, Some(&weights), &limits)
+            .unwrap_err(),
+    ] {
+        assert!(
+            matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
+                if op_type == "Relu" && reason.contains("requires a closed source region")),
+            "{error}"
+        );
+    }
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+        scored_before
+    );
+}
+
+#[test]
 fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let graph = build_chain(&["Relu", "Relu", "Neg"]);
     let nodes = graph.topological_order().unwrap();

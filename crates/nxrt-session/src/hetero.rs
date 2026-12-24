@@ -4087,10 +4087,25 @@ fn select_priority_regions<'a>(
             continue;
         }
         recovery_batches = None;
-        if providers.len() > 1
-            && requires_closed_source_regions(slot.provider.as_ref())
+        // A sole remaining provider with seeded regions still goes through
+        // the adapter, which validates the retained region DAG.
+        if requires_closed_source_regions(slot.provider.as_ref())
             && *plain_source.get_or_init(|| is_plain_region_source(graph))
+            && (providers.len() > 1 || regions.is_empty())
         {
+            if providers.len() == 1 {
+                // A sole provider can use executor-owned structural nodes
+                // without granting it any authority over the other nodes.
+                covered.extend(
+                    graph
+                        .nodes()
+                        .iter()
+                        .filter_map(|(id, node)| executor_owns_node(node).then_some(id)),
+                );
+                if covered.len() == graph.num_nodes() {
+                    return Ok(PriorityRegionSelection::Whole(slot));
+                }
+            }
             closed_only.push((index, slot.provider.name()));
             continue;
         }
