@@ -742,19 +742,16 @@ impl PluginExecutionProvider {
                 )));
             }
             if geometry == PluginDeviceGeometry::Static
-                && let Some(id) =
+                && let Err(reason) = StrictDeviceProbe::validate_static_ports(
+                    &projection,
                     claim
                         .input_values
                         .iter()
                         .chain(&claim.output_values)
-                        .find(|&&id| {
-                            projection
-                                .value(id)
-                                .tensor_shape()
-                                .is_none_or(|shape| !nxrt_ir::is_fully_static(shape))
-                        })
+                        .copied(),
+                )
             {
-                tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, value = id.0, "declining non-fixed Device cut before exact probing");
+                tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining unbindable Device cut before exact probing");
                 return Ok(None);
             }
             *remaining_probes -= 1;

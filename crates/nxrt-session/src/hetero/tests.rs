@@ -21474,7 +21474,7 @@ fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn automatic_device_cuts_keep_budget_for_fixed_offers() {
+fn automatic_device_cuts_keep_budget_for_bindable_offers() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-fixed-offer-budget",
         "plugin_ordered_regions.c",
@@ -21494,6 +21494,7 @@ fn automatic_device_cuts_keep_budget_for_fixed_offers() {
     let count = graph.intern_symbol("count");
     let coordinate_shape = vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)];
     let mut coordinate = graph.create_value(DataType::Int64, coordinate_shape.clone());
+    let mut coordinates = vec![coordinate];
     graph.insert_node(Node::new(
         NodeId(0),
         "NonZero",
@@ -21502,6 +21503,7 @@ fn automatic_device_cuts_keep_budget_for_fixed_offers() {
     ));
     for _ in 0..crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES {
         let next = graph.create_value(DataType::Int64, coordinate_shape.clone());
+        coordinates.push(next);
         graph.insert_node(Node::new(
             NodeId(0),
             "Neg",
@@ -21522,24 +21524,31 @@ fn automatic_device_cuts_keep_budget_for_fixed_offers() {
     graph.set_outputs(vec![shape, y]);
     let weights = weights();
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = plugin
-        .automatic_device_offers(
-            &graph,
-            &resolver,
-            None,
-            DeviceCoverPolicy::SuppliedHostCompiler,
-            true,
-        )
-        .unwrap()
-    else {
-        panic!("the plugin cannot own the whole source");
+    let check = |graph: &Graph, boundary: &str| {
+        let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = plugin
+            .automatic_device_offers(
+                graph,
+                &resolver,
+                None,
+                DeviceCoverPolicy::SuppliedHostCompiler,
+                true,
+            )
+            .unwrap()
+        else {
+            panic!("the plugin cannot own the whole source");
+        };
+        let [accepted] = offers.as_slice() else {
+            panic!("{boundary} raw cuts must not exhaust the bindable offer's probe budget");
+        };
+        assert_eq!(accepted.claim().node_ids, [fixed]);
+        assert_eq!(accepted.claim().input_values, [x]);
+        assert_eq!(accepted.claim().output_values, [y]);
     };
-    let [accepted] = offers.as_slice() else {
-        panic!("non-fixed raw cuts must not exhaust the fixed offer's probe budget");
-    };
-    assert_eq!(accepted.claim().node_ids, [fixed]);
-    assert_eq!(accepted.claim().input_values, [x]);
-    assert_eq!(accepted.claim().output_values, [y]);
+    check(&graph, "symbolic");
+    for value in coordinates {
+        graph.value_mut(value).set_shape(static_shape([1, 0]));
+    }
+    check(&graph, "empty");
     assert_eq!(stats()[3], 0);
 }
 

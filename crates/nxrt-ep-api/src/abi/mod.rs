@@ -980,6 +980,24 @@ impl StrictDeviceProbe {
         })
     }
 
+    /// Check that each supplied port has a nonempty, addressable static
+    /// Device tensor representation. This does not prove a complete region
+    /// or authorize compilation. Port IDs must come from the supplied graph.
+    pub fn validate_static_ports(
+        graph: &Graph,
+        ports: impl IntoIterator<Item = ValueId>,
+    ) -> Result<()> {
+        for id in ports {
+            if graph.try_value(id).is_none() {
+                return Err(device::kernel_error(format!(
+                    "Device port {id:?} is absent from the source graph; validate the source claim first"
+                )));
+            }
+            device::TensorSpec::new(graph, id)?;
+        }
+        Ok(())
+    }
+
     /// Ask for candidate regions without the normal whole-graph publication
     /// gate. This query-only registration is never passed to Compile.
     pub fn source_candidates(
