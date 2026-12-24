@@ -1633,16 +1633,16 @@ impl SessionPlan {
         }
         let mut providers = [host.clone(), device.clone()];
         validate_region_source(graph, &providers, build.limits)?;
-        match Self::validate_device_cover_owners(host.provider.as_ref(), plugin)
-            .and_then(|()| validate_execution_subset(graph))
+        let geometry = match Self::validate_device_cover_owners(host.provider.as_ref(), plugin)
+            .and_then(|()| validate_device_source(graph, plugin))
         {
-            Ok(()) => {}
+            Ok(geometry) => geometry,
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                 tracing::trace!(%placement_summary, "declining pinned Device/Host geometry");
                 return Ok(None);
             }
             Err(error) => return Err(error),
-        }
+        };
         nxrt_loader::validate_native_operators(graph)?;
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
@@ -1651,6 +1651,17 @@ impl SessionPlan {
             .into_iter()
             .map(SourceRegionClaim::from)
             .collect();
+        if geometry.needs_cut_proof()
+            && !Self::accept_pinned_geometry(validate_static_values(
+                graph,
+                claims
+                    .iter()
+                    .flat_map(|claim| claim.input_values.iter().chain(&claim.output_values))
+                    .copied(),
+            ))?
+        {
+            return Ok(None);
+        }
         let expected = claims.len();
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let offers =
@@ -1669,6 +1680,15 @@ impl SessionPlan {
         else {
             return Ok(None);
         };
+        if geometry.needs_cut_proof()
+            && !Self::accept_pinned_geometry(validate_device_host_cut_shapes(
+                graph,
+                &partitions,
+                offers.iter().map(|offer| offer.claim()),
+            ))?
+        {
+            return Ok(None);
+        }
         partitions.extend(offers.iter().map(|offer| {
             compiled_partition(
                 device,
@@ -1710,6 +1730,17 @@ impl SessionPlan {
         plan.host_model_path = build.model_path.map(Path::to_path_buf);
         plan.retain_host_discovery_context(weights, build.preparation)?;
         Ok(Some(plan))
+    }
+
+    fn accept_pinned_geometry(result: Result<()>) -> Result<bool> {
+        match result {
+            Ok(()) => Ok(true),
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                tracing::trace!(%placement_summary, "declining pinned Device/Host cuts");
+                Ok(false)
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) fn compile_pinned_device_host_cover(

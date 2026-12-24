@@ -762,7 +762,7 @@ fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
 #[derive(Clone, Copy)]
 enum ShapeAdmission {
     SourceNodes,
-    StaticHostPorts,
+    StaticRegionPorts,
 }
 
 fn hardware_rejection(
@@ -1083,7 +1083,7 @@ impl PlacementPlanner {
                                 hardware_rejection(
                                     &source_analyses[node],
                                     &candidate.hardware_profile,
-                                    ShapeAdmission::SourceNodes,
+                                    ShapeAdmission::StaticRegionPorts,
                                 )
                                 .is_none()
                             })
@@ -1226,7 +1226,7 @@ impl PlacementPlanner {
         let shapes = if fixed_owner.is_some() || compare_whole_programs {
             // Host cover validation proves all exposed ports static before
             // compilation. Each provider owns its private symbolic geometry.
-            ShapeAdmission::StaticHostPorts
+            ShapeAdmission::StaticRegionPorts
         } else {
             ShapeAdmission::SourceNodes
         };
@@ -1673,7 +1673,7 @@ impl PlacementPlanner {
             (std::borrow::Cow::Owned(planned), legalized)
         };
         let shapes = if declared_cover.is_some() {
-            ShapeAdmission::StaticHostPorts
+            ShapeAdmission::StaticRegionPorts
         } else {
             ShapeAdmission::SourceNodes
         };

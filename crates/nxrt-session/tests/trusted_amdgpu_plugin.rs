@@ -383,6 +383,78 @@ fn check_governed_rocm_mixed_cover(
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let count = nxrt_ir::Dim::Symbolic(graph.intern_symbol("count"));
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let absolute = graph.create_named_value("absolute", DataType::Float32, static_shape([2]));
+    let coords = graph.create_named_value(
+        "coords",
+        DataType::Int64,
+        vec![nxrt_ir::Dim::Static(1), count],
+    );
+    let y = graph.create_named_value("y", DataType::Int64, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let device_node = graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![absolute]));
+    let host_nodes = [
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(absolute)],
+            vec![coords],
+        )),
+        graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(coords)], vec![y])),
+    ];
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(device))
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(RegionSelector::Nodes([device_node].into()), EpId(1))
+                .pin_region(RegionSelector::Nodes(host_nodes.into()), EpId(0)),
+        )
+        .build()?;
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("keep the two pinned regions");
+    };
+    assert_eq!(device.nodes, [device_node]);
+    assert_eq!(device.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
+    assert_eq!(host.nodes, host_nodes);
+    assert_eq!(host.ep, EpId(0));
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, absolute);
+    assert_eq!(
+        session.graph().value(coords).shape(),
+        [nxrt_ir::Dim::Static(1), count]
+    );
+    for (values, expected) in [([-3., 0.], [1, 1]), ([-3., -2.], [1, 2])] {
+        let x = Tensor::from_f32(&[2], &values)?;
+        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_i64(), expected);
+    }
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_pointwise_refuses_unfunded_device_io_and_releases_leases()
 -> Result<(), Box<dyn std::error::Error>> {
     check_governed_rocm_pointwise(GovernedFixture::Pointwise)
