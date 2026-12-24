@@ -209,6 +209,9 @@ restrict the entire cover to that slot, even if the pins name only part of
 the graph. If the bounded search hits its limit, an exact whole offer can
 still win from a provider allowed by the ownership rules. The opt-out does
 not make individually offered pieces into a cross-provider cover.
+An unpinned governed Device cohort with its original compile-only Host can
+likewise compare complete all-Host and all-Device covers under the opt-out,
+without querying mixed alternatives. Missing costs still preserve priority.
 On an unbudgeted strict Device plan, effective partial pins to one Device
 slot also require that slot to cover the graph. The original factory,
 geometry, and resource admission rules still apply. The plan cannot enlist

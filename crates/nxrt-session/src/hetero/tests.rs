@@ -14166,6 +14166,9 @@ fn compile_only_host_covers_opt_out_child() {
         partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover();
         partially_pinned_device_cover_allows_a_standard_onnx_ml_host_region();
         partially_pinned_device_placement_does_not_require_a_host_pin();
+        unpinned_device_host_placement_can_select_a_calibrated_whole_cover();
+        unpinned_governed_devices_keep_whole_cover_priority();
+        unpinned_device_host_placement_compares_splits_with_whole_covers();
     }
 }
 
@@ -18424,11 +18427,6 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
             .placement_cost_model(calibration)
             .placement_control(PlacementControl::new())
             .build();
-        if !crate::session_build::hetero_placement_env_enabled(true) {
-            assert!(result.is_err());
-            assert_eq!(stats()[3], compiled_before);
-            continue;
-        }
         let mut session = result.expect("the unpinned cohort can choose a complete region");
         let plan = session.heterogeneous_plan().unwrap();
         let report = session.placement_plan().unwrap();
@@ -18450,39 +18448,37 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
         assert_eq!(stats()[3] - compiled_before, usize::from(on_device));
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    if crate::session_build::hetero_placement_env_enabled(true) {
-        for (optimization, calibration, device_first) in [
-            ("none", None, false),
-            ("all", Some(model), false),
-            ("all", None, true),
-        ] {
-            let before_caps = capability_calls();
-            let before_compile = stats()[3];
-            let order = if device_first {
-                crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone())
-            } else {
-                crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone())
-            };
-            let mut builder = crate::InferenceSession::builder()
-                .model_graph(graph.clone(), weights.clone())
-                .execution_providers(order)
-                .option("optimization", optimization)
-                .placement_control(PlacementControl::new());
-            if let Some(model) = calibration {
-                builder = builder.placement_cost_model(model);
-            }
-            let session = builder
-                .build()
-                .expect("without cost comparison, the first valid closed cover still runs");
-            let plan = session.heterogeneous_plan().unwrap();
-            assert_eq!(plan.has_compiled_device_regions(), device_first);
-            assert_eq!(plan.is_compiled_host_cover(), !device_first);
-            assert!(!session.placement_plan().unwrap().selected_by_region_cost);
-            if !device_first {
-                assert_eq!(capability_calls(), before_caps);
-            }
-            assert_eq!(stats()[3] - before_compile, usize::from(device_first));
+    for (optimization, calibration, device_first) in [
+        ("none", None, false),
+        ("all", Some(model), false),
+        ("all", None, true),
+    ] {
+        let before_caps = capability_calls();
+        let before_compile = stats()[3];
+        let order = if device_first {
+            crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone())
+        };
+        let mut builder = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .option("optimization", optimization)
+            .placement_control(PlacementControl::new());
+        if let Some(model) = calibration {
+            builder = builder.placement_cost_model(model);
         }
+        let session = builder
+            .build()
+            .expect("without cost comparison, the first valid closed cover still runs");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.has_compiled_device_regions(), device_first);
+        assert_eq!(plan.is_compiled_host_cover(), !device_first);
+        assert!(!session.placement_plan().unwrap().selected_by_region_cost);
+        if !device_first {
+            assert_eq!(capability_calls(), before_caps);
+        }
+        assert_eq!(stats()[3] - before_compile, usize::from(device_first));
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
@@ -18491,9 +18487,6 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn unpinned_governed_devices_keep_whole_cover_priority() {
-    if !crate::session_build::hetero_placement_env_enabled(true) {
-        return;
-    }
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
     let make_device = |label, profile| {
@@ -19114,8 +19107,25 @@ fn check_calibrated_split_covers(require_split: bool, with_pins: bool) {
         let before_work = requests.load(Ordering::SeqCst);
         let built = build(calibration);
         if !crate::session_build::hetero_placement_env_enabled(true) {
-            assert!(built.is_err());
+            if with_pins {
+                assert!(built.is_err());
+                assert_eq!(host_compiles.load(Ordering::SeqCst), before_host_compile);
+            } else {
+                let mut session = built.expect("opt-out can still choose the complete Host cover");
+                let plan = session.heterogeneous_plan().unwrap();
+                assert!(plan.is_compiled_host_cover());
+                assert!(plan.partitions.iter().all(|region| region.ep == EpId(1)));
+                assert!(plan.transfers.is_empty());
+                assert!(!session.placement_plan().unwrap().selected_by_region_cost);
+                let x = Tensor::from_f32(&[1], &[2.]).unwrap();
+                assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [16.]);
+            }
             assert_eq!(stats()[3], before_compile);
+            assert_eq!(
+                unsafe { claims() },
+                before_claims,
+                "opt-out must not query split offers"
+            );
             continue;
         }
         let mut session = built.expect("both candidates split the work into closed regions");
