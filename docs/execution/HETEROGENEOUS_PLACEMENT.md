@@ -217,6 +217,10 @@ checked, and unreported lowered work stays unknown. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
+A strict static Device may admit a whole program with fixed public ports,
+static initializers, and known-rank private tensors with symbolic extents.
+The plugin owns that internal geometry; a declined whole program cannot expose
+those values as new Device cuts.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured

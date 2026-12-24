@@ -16236,6 +16236,184 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports() {
+    use crate::plugin_interop::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+    };
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-private-symbolic-edge",
+        "plugin_device_profile.c",
+    );
+    // SAFETY: this test owns the fixture and the synchronous counter callback
+    // writes three values without retaining the supplied pointer.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let stats = |image: &libloading::Library| {
+        let counts =
+            unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }
+                .unwrap();
+        let mut result = [0; 3];
+        unsafe { counts(result.as_mut_ptr()) };
+        result
+    };
+    // SAFETY: the fixture owns its Device allocations and completes writes on Flush.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            path.clone(),
+            Some("whole".into()),
+            "fixture",
+            DeviceType::Custom(42),
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }
+    .unwrap();
+    let device = Arc::new(crate::PluginExecutionProvider::new(spec, cpu_slot(1).provider).unwrap());
+    let mut graph = build_chain(&["Deferred", "Deferred"]);
+    graph.set_opset_import("fixture", 1);
+    let nodes = graph.topological_order().unwrap();
+    for &node in &nodes {
+        graph.node_mut(node).set_domain("fixture");
+    }
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([2]));
+    }
+    let private = graph.node(nodes[0]).outputs()[0].unwrap();
+    let dynamic = nxrt_ir::Dim::Symbolic(graph.intern_symbol("private_rows"));
+    graph.value_mut(private).set_shape(vec![dynamic]);
+    let build = |source| {
+        crate::InferenceSession::builder()
+            .model_graph(source, weights())
+            .execution_provider(device.clone())
+            .placement_control(PlacementControl::new())
+            .build()
+    };
+    let mut session = build(graph.clone())
+        .expect("static public ports can enclose provider-owned dynamic geometry");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.partitions.len(), 1);
+    assert!(plan.partitions[0].is_compiled_device());
+    assert_eq!(plan.partitions[0].nodes, nodes);
+    assert_eq!(session.graph().value(private).shape(), [dynamic]);
+    let input = Tensor::from_f32(&[2], &[5., 2.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [6., 2.]
+    );
+    assert_eq!(stats(&image), [1, 1, 1]);
+    drop(session);
+
+    for port in [graph.inputs()[0], graph.outputs()[0]] {
+        let mut exposed = graph.clone();
+        exposed.value_mut(port).set_shape(vec![dynamic]);
+        assert!(matches!(
+            validate_device_source(&exposed, &device),
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                if placement_summary.contains(exposed.value(port).name.as_ref().unwrap())
+        ));
+        assert!(build(exposed).is_err());
+    }
+
+    let mut unknown_rank = graph.clone();
+    unknown_rank.value_mut(private).clear_shape();
+    let mut container = graph.clone();
+    container
+        .value_mut(private)
+        .set_declared_type(Some(nxrt_ir::onnx::TypeProto {
+            value: Some(nxrt_ir::onnx::type_proto::Value::SequenceType(
+                Default::default(),
+            )),
+            ..Default::default()
+        }));
+    for invalid in [unknown_rank, container] {
+        assert!(matches!(
+            validate_device_source(&invalid, &device),
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                if placement_summary.contains("must be a tensor with known rank")
+        ));
+        assert!(build(invalid).is_err());
+    }
+    let mut unknown_weight = graph.clone();
+    let weight = unknown_weight.create_named_value("weight", DataType::Float32, static_shape([2]));
+    unknown_weight.set_initializer(weight, inline_f32(&[2], &[0., 0.]));
+    unknown_weight.value_mut(weight).set_shape(vec![dynamic]);
+    assert!(matches!(
+        validate_device_source(&unknown_weight, &device),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("weight")
+    ));
+    assert!(build(unknown_weight).is_err());
+    assert_eq!(
+        stats(&image),
+        [1, 1, 1],
+        "invalid boundaries do not reach the factory"
+    );
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-private-symbolic-edge-cuts",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the separate fixture for governed cuts.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let (governed, ledger, _) = deferred_region_provider(path, "ordered");
+    let (mut partial, _) = deferred_device_graph();
+    let private = partial.outputs()[0];
+    let dynamic = nxrt_ir::Dim::Symbolic(partial.intern_symbol("private_rows"));
+    partial.value_mut(private).set_shape(vec![dynamic]);
+    let output = partial.create_named_value("public", DataType::Float32, static_shape([1]));
+    partial.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(private)],
+        vec![output],
+    ));
+    partial.set_outputs(vec![output]);
+    let governed = Arc::new(governed.with_mixed_device_placement(0).unwrap());
+    let builder = |source| {
+        crate::InferenceSession::builder()
+            .model_graph(source, weights())
+            .execution_provider(governed.clone())
+    };
+    for assigned in [false, true] {
+        let before = stats(&image);
+        let builder = builder(partial.clone());
+        let result = if assigned {
+            builder.placement_control(PlacementControl::new()).build()
+        } else {
+            builder.build()
+        };
+        let error = result
+            .err()
+            .expect("private symbolic geometry cannot become a cut");
+        assert!(matches!(
+            &error,
+            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { reason, .. })
+                if reason.contains("geometry requires a complete Device program")
+        ));
+        assert_eq!(
+            stats(&image),
+            [before[0] + 1, before[1] + 1, before[2]],
+            "only ask whether the whole program is admitted"
+        );
+    }
+    partial.value_mut(private).set_shape(static_shape([1]));
+    let before = stats(&image);
+    assert!(
+        builder(partial)
+            .placement_control(PlacementControl::new())
+            .build()
+            .is_err()
+    );
+    assert!(
+        stats(&image)[1] > before[1] + 1,
+        "fixed geometry still allows cut probes"
+    );
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal() {
     use crate::plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,

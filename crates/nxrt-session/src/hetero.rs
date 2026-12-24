@@ -518,15 +518,54 @@ pub(crate) fn has_private_dynamic_host_edge(graph: &Graph) -> bool {
         })
 }
 
+pub(crate) enum DeviceSourceGeometry {
+    Fixed,
+    WholeOnly,
+}
+
+impl DeviceSourceGeometry {
+    pub(crate) fn permits_cuts(&self) -> bool {
+        matches!(self, Self::Fixed)
+    }
+}
+
 pub(crate) fn validate_device_source(
     graph: &Graph,
     plugin: &crate::PluginExecutionProvider,
-) -> Result<()> {
+) -> Result<DeviceSourceGeometry> {
+    validate_mixed_tensor_graph(graph)?;
     if plugin.spec().contract().uses_symbolic_geometry() {
-        validate_mixed_tensor_graph(graph)
-    } else {
-        validate_execution_subset(graph)
+        // Explicit extents are currently certified only for whole programs.
+        return Ok(DeviceSourceGeometry::WholeOnly);
     }
+    // The strict ABI binds only the public ports of a whole program. Its
+    // provider owns the private geometry, but splitting would need a new
+    // proof for every exposed cut.
+    validate_static_values(
+        graph,
+        graph
+            .inputs()
+            .iter()
+            .chain(graph.outputs())
+            .chain(graph.initializers().keys())
+            .copied(),
+    )?;
+    let mut geometry = DeviceSourceGeometry::Fixed;
+    for (id, value) in graph.values().iter() {
+        let Some(shape) = value.tensor_shape() else {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "Device value #{} ({}) must be a tensor with known rank; declare its tensor shape or use a compatible Host provider",
+                    id.0,
+                    value.name.as_deref().unwrap_or("<unnamed>"),
+                ),
+            });
+        };
+        if !nxrt_ir::is_fully_static(shape) {
+            geometry = DeviceSourceGeometry::WholeOnly;
+        }
+    }
+    Ok(geometry)
 }
 
 fn validate_mixed_tensor_graph(graph: &Graph) -> Result<()> {
@@ -1526,21 +1565,25 @@ impl SessionPlan {
         // fork. The session's allocation owner remains the supplied Host.
         let (mut providers, device_id) =
             Self::device_cover_providers(host.clone(), device.clone(), plugin, policy)?;
-        match validate_region_source(graph, &providers, limits)
+        let geometry = match validate_region_source(graph, &providers, limits)
             .and_then(|()| validate_device_source(graph, plugin))
         {
-            Ok(()) => {}
+            Ok(geometry) => geometry,
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                 tracing::trace!(%placement_summary, "declining automatic Device cover");
                 return Ok(None);
             }
             Err(error) => return Err(error),
-        }
+        };
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         use crate::plugin_provider::DeviceOffers;
-        let (offers, partitions) = match plugin
-            .automatic_device_offers(graph, &resolver, model_path, policy)?
-        {
+        let (offers, partitions) = match plugin.automatic_device_offers(
+            graph,
+            &resolver,
+            model_path,
+            policy,
+            geometry.permits_cuts(),
+        )? {
             DeviceOffers::Whole(claim, kernel) => {
                 (DeviceSelection::Complete(claim, kernel), Vec::new())
             }
@@ -1560,7 +1603,9 @@ impl SessionPlan {
                     if matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler) {
                         return Ok(None);
                     }
-                    let recovery = if matches!(policy, DeviceCoverPolicy::DeviceOnly(_)) {
+                    let recovery = if !geometry.permits_cuts() {
+                        "This geometry requires a complete Device program; specialize the source dimensions before selecting cuts or use a compatible whole provider"
+                    } else if matches!(policy, DeviceCoverPolicy::DeviceOnly(_)) {
                         "This candidate cannot use Host completion; select a provider or profile that covers the graph on Device"
                     } else {
                         "Select a provider that covers the graph or configure a compatible Host compiler"

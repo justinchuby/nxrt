@@ -1516,7 +1516,7 @@ impl PlacementPlanner {
             match crate::hetero::validate_device_source(graph, plugin) {
                 // A standard factory can enumerate its ordinal during
                 // compilation. Its owner is fixed even before then.
-                Ok(()) => Some((
+                Ok(_) => Some((
                     slot.ep,
                     plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(slot.ep))?,
                 )),
