@@ -4,7 +4,7 @@
 #include <stdlib.h>
 
 static const OrtApi *api;
-static OrtHardwareDevice *advertised;
+static const OrtHardwareDevice *advertised;
 static int mode;
 static bool dynamic_scratch;
 static bool packed_projection;
@@ -889,15 +889,27 @@ int32_t nxrt_get_semantic_state_api(uint32_t version, const struct SemanticApi *
 
 static OrtStatus *discover(OrtEpFactory *factory, const OrtHardwareDevice *const *devices,
                            size_t count, OrtEpDevice **out, size_t capacity, size_t *written) {
-    if (count || !capacity)
-        return api->CreateStatus(ORT_FAIL, "fixture expected empty enumeration");
+    if (!capacity || (count && (mode != 20 || count != 1)))
+        return api->CreateStatus(ORT_FAIL, "fixture expected room to enumerate a device");
     const OrtEpApi *ep_api = api->GetEpApi();
-    OrtStatus *status = ep_api->CreateHardwareDevice(
-        OrtHardwareDeviceType_GPU, 42, 7, "Fixture", NULL, &advertised);
-    if (status)
-        return status;
+    OrtStatus *status;
+    OrtHardwareDevice *owned = NULL;
+    if (count) {
+        if (api->HardwareDevice_Type(devices[0]) != OrtHardwareDeviceType_GPU ||
+            api->HardwareDevice_VendorId(devices[0]) != 42 ||
+            api->HardwareDevice_DeviceId(devices[0]) != 7)
+            return api->CreateStatus(ORT_FAIL, "fixture expects an explicit GPU candidate for vendor 42 at ordinal 7");
+        advertised = devices[0];
+    } else {
+        status = ep_api->CreateHardwareDevice(
+            OrtHardwareDeviceType_GPU, 42, 7, "Fixture", NULL, &owned);
+        if (status)
+            return status;
+        advertised = owned;
+    }
     status = ep_api->CreateEpDevice(factory, advertised, NULL, NULL, out);
-    ep_api->ReleaseHardwareDevice(advertised);
+    if (owned)
+        ep_api->ReleaseHardwareDevice(owned);
     if (!status && mode) {
         OrtMemoryInfo *memory = NULL;
         status = api->CreateMemoryInfo_V2("Fixture", OrtMemoryInfoDeviceType_GPU, 42, 7,
