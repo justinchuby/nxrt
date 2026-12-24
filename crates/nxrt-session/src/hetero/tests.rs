@@ -3494,7 +3494,7 @@ fn legacy_placement_keeps_executor_owned_ops_for_a_sole_compile_only_provider() 
 }
 
 #[test]
-fn legacy_leaf_discovery_distinguishes_custom_source_from_runtime_markers() {
+fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let slots = [
@@ -3504,6 +3504,12 @@ fn legacy_leaf_discovery_distinguishes_custom_source_from_runtime_markers() {
         },
         accel_slot(1, vec![]),
     ];
+    let planner = PlacementPlanner::new(
+        slots
+            .iter()
+            .map(|slot| EpCandidate::from_provider(slot.ep, slot.provider.clone()))
+            .collect(),
+    );
     for (domain, op, expected_reason, expected_probes) in [
         (
             "fixture.custom",
@@ -3523,13 +3529,22 @@ fn legacy_leaf_discovery_distinguishes_custom_source_from_runtime_markers() {
         let node = graph.nodes().keys().next().unwrap();
         graph.node_mut(node).set_domain(domain);
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
-        let error = classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap_err();
-        assert!(
-            matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
-                if op_type == op && reason.contains(expected_reason)),
-            "{error}"
-        );
+        let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        for error in [
+            classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap_err(),
+            planner.plan(&graph, None, &limits).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
+                    if op_type == op && reason.contains(expected_reason)),
+                "{error}"
+            );
+        }
         assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, expected_probes);
+        assert_eq!(
+            crate::placement::SCORED_SOURCE_LEAF_PROBES.get() - scored_before,
+            expected_probes
+        );
     }
 }
 

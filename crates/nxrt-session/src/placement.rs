@@ -2153,7 +2153,7 @@ impl PlacementPlanner {
         let topo_order = planned_graph.topological_order()?;
         let closed_only_rejections = if declared_cover.is_none()
             && assigned_device.is_none()
-            && crate::hetero::is_plain_region_source(&planned_graph)
+            && crate::hetero::can_skip_closed_provider_leaf_discovery(&planned_graph)
         {
             self.candidates
                 .iter()
@@ -3483,8 +3483,23 @@ mod tests {
         graph.set_opset_import("fixture", 1);
         graph.node_mut(first).set_domain("fixture");
         let before = SCORED_SOURCE_LEAF_PROBES.get();
-        planner.plan(&graph, None, &limits).unwrap();
-        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get() - before, 4);
+        let plan = planner.plan(&graph, None, &limits).unwrap();
+        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get() - before, 2);
+        for node in [first, second] {
+            assert_eq!(plan.heterogeneous.node_placement[&node], EpId(1));
+        }
+        assert!(plan.summary().contains("requires a closed source region"));
+        let error = pinned.plan(&graph, None, &limits).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot satisfy PlacementControl::pin_region")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("requires a closed source region")
+        );
     }
 
     fn zero_weight(dtype: DataType, dims: Vec<usize>) -> WeightRef {
