@@ -157,7 +157,9 @@ Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
 probe. After all whole candidates decline, if legacy discovery cannot cover
 the graph, an opted-in governed Device can use closed Host regions from its
-original CPU context when that exact context is the configured fallback.
+original CPU context. If a fallback is configured, it must be that exact
+context; otherwise the context must be a provider in the caller's ordered
+list. The implicit completion CPU does not authorize this retry.
 This keeps both original provider slots and requires mixed placement without
 caller resources or shared weights. A whole-graph assignment from the
 planner is binding. Only the assigned provider may offer a private Host
@@ -195,9 +197,12 @@ there is no finite placement budget, governed Host allocation, or soft
 placement preference. A fully pinned graph queries only assigned providers.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph,
-independent closed offers must preserve every hardware-eligible assignment
-before the planner compares larger covers. An incomplete cover or missing
-independent offer leaves the existing planner in charge.
+the planner requires an independent closed offer for every hardware-eligible
+assignment of unpinned nodes. Pinned nodes can use a schedulable set of closed
+offers containing only work pinned to each offering provider. Without that
+baseline, the existing planner remains in charge. A cover admitted this way
+instead of through independent pinned offers must also have a complete cost
+estimate to replace legacy placement.
 Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.

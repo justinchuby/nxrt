@@ -724,7 +724,7 @@ fn build_ordered_with_policy(
                 )
                 .map(Some)
             }
-            Err(error @ SessionError::UnsupportedOp { .. }) if selected.fallback_ep.is_some() => {
+            Err(error @ SessionError::UnsupportedOp { .. }) => {
                 if let Some(exec) = mixed::try_build_ordered_device_host_cover(
                     &graph,
                     &weights,
@@ -734,9 +734,13 @@ fn build_ordered_with_policy(
                 )? {
                     return Ok(exec);
                 }
-                tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");
-                use_configured_whole_fallback = true;
-                Ok(None)
+                if selected.fallback_ep.is_some() {
+                    tracing::trace!(%error, "letting the configured whole fallback prepare an unclaimed source");
+                    use_configured_whole_fallback = true;
+                    Ok(None)
+                } else {
+                    Err(error)
+                }
             }
             Ok(_) => Ok(None),
             Err(error) => Err(error),

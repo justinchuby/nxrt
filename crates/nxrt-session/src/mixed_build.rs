@@ -722,14 +722,19 @@ pub(super) fn try_build_ordered_device_host_cover(
     {
         return Ok(None);
     }
-    let Some((completion, requested)) = slots.split_last() else {
+    let Some((fallback_slot, requested)) = slots.split_last() else {
         return Ok(None);
     };
-    if !selected
-        .fallback_ep
-        .as_ref()
-        .is_some_and(|host| Arc::ptr_eq(host, &completion.provider))
-    {
+    // The appended CPU can complete a Device cover only when the caller
+    // supplied it. With no explicit fallback, only ordered slots are eligible.
+    let hosts = match &selected.fallback_ep {
+        Some(host) if Arc::ptr_eq(host, &fallback_slot.provider) => {
+            std::slice::from_ref(fallback_slot)
+        }
+        Some(_) => return Ok(None),
+        None => requested,
+    };
+    if explicit_mixed_cpu_owner(hosts).is_none() {
         return Ok(None);
     }
     let build = DeviceBuild {
@@ -757,9 +762,12 @@ pub(super) fn try_build_ordered_device_host_cover(
         else {
             continue;
         };
-        if !Arc::ptr_eq(plugin.host_context(), &completion.provider) {
+        let Some(completion) = hosts
+            .iter()
+            .find(|host| Arc::ptr_eq(plugin.host_context(), &host.provider))
+        else {
             continue;
-        }
+        };
         nxrt_loader::validate_native_operators(graph)?;
         // Rediscover after the whole declines; their temporary offers do not
         // outlive the probes.

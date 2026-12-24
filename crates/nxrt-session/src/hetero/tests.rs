@@ -2099,6 +2099,102 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
 }
 
 #[test]
+fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let offer = |members: &[nxrt_ir::NodeIndex], bytes| {
+        let mut offer =
+            SourceRegionClaim::from_membership(&view, members, |n| members.contains(&n));
+        offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)]));
+        offer
+    };
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let hardware =
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO);
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let control = PlacementControl::new().pin_region(
+        crate::RegionSelector::Nodes(nodes[..2].iter().copied().collect()),
+        EpId(0),
+    );
+    for (pinned, independent, priced, can_compare) in [
+        (true, true, true, true),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, true, false, false),
+    ] {
+        let provider = |offers| {
+            let mut provider = AcceleratorEp::new(vec![]);
+            provider.device = DeviceId::cpu();
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_offers = Some(offers);
+            Arc::new(provider)
+        };
+        let prefix = if pinned { &members[..2] } else { &members };
+        let mut prefix = offer(prefix, 40);
+        if !priced {
+            prefix.lowered_work = None;
+        }
+        let mut primary_offers = vec![prefix];
+        if independent {
+            primary_offers.push(offer(&members[2..], 100));
+        }
+        let first = provider(primary_offers);
+        let second = provider(vec![offer(&members[2..], 5)]);
+        let plan = PlacementPlanner::new(vec![
+            EpCandidate::new(EpId(0), first.clone(), hardware.clone()),
+            EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
+        ])
+        .with_control(control.clone())
+        .with_cost_model(model.clone())
+        .plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                weights: &weights,
+                compare_unpinned_covers: true,
+            }),
+        );
+        if can_compare && crate::session_build::hetero_placement_env_enabled(true) {
+            let plan = plan.expect("the closed pinned region leaves unpinned alternatives open");
+            let [prefix, tail] = plan.heterogeneous.partitions.as_slice() else {
+                panic!("expected the pinned region and the selected unpinned offer");
+            };
+            assert!(plan.heterogeneous.is_compiled_host_cover());
+            assert_eq!(prefix.nodes, nodes[..2]);
+            assert_eq!(prefix.ep, EpId(0));
+            assert_eq!(tail.nodes, nodes[2..]);
+            assert_eq!(tail.ep, EpId(1));
+            assert_eq!(plan.heterogeneous.transfers.len(), 1);
+            assert_eq!(plan.total_estimated_time, Some(Duration::from_micros(64)));
+        } else {
+            assert!(matches!(plan, Err(SessionError::UnsupportedOp { .. })));
+        }
+        assert!(first.compiled_host_claims.lock().unwrap().is_empty());
+        assert!(second.compiled_host_claims.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn fixed_host_placement_applies_pins_and_exclusions_to_whole_offers() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
@@ -15606,13 +15702,20 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
     node.set_domain("fixture");
     let tail = graph.insert_node(node);
     graph.set_outputs(vec![out]);
-    for (profile, hetero_enabled, matching_host) in [
-        ("ordered", true, true),
-        ("ordered", false, true),
-        ("ordered", true, false),
-        ("fail-compile", true, true),
+    for (profile, hetero_enabled, listed_host, fallback_matches, expected_host_slot) in [
+        ("ordered", true, false, Some(true), Some(4)),
+        ("ordered", false, false, Some(true), None),
+        ("ordered", true, false, Some(false), None),
+        ("ordered", true, true, Some(false), None),
+        ("ordered", true, true, Some(true), Some(4)),
+        ("fail-compile", true, false, Some(true), Some(4)),
+        ("ordered", true, true, None, Some(3)),
+        ("fail-compile", true, true, None, Some(3)),
+        ("ordered", true, false, None, None),
     ] {
-        let label = format!("ordered-host-completion-{profile}-{hetero_enabled}-{matching_host}");
+        let label = format!(
+            "ordered-host-completion-{profile}-{hetero_enabled}-{listed_host}-{fallback_matches:?}"
+        );
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
             &label,
             "plugin_ordered_regions.c",
@@ -15625,44 +15728,44 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
         let order = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
             .then(Arc::new(AcceleratorEp::new(vec![])))
             .then(device)
-            .then(Arc::new(AcceleratorEp::new(vec![])));
-        let fallback = if matching_host {
-            host.clone()
-        } else {
-            cpu_slot(4).provider
-        };
+            .then(if listed_host {
+                host.clone()
+            } else {
+                Arc::new(AcceleratorEp::new(vec![]))
+            });
+        let fallback = fallback_matches.map(|matching| {
+            if matching {
+                host.clone()
+            } else {
+                cpu_slot(4).provider
+            }
+        });
         let built = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights(),
             order,
             false,
             hetero_enabled,
-            Some(fallback),
+            fallback,
             None,
             &OnnxLoadLimits::default(),
         );
-        if !hetero_enabled || !matching_host {
-            let error = built
-                .err()
-                .expect("retain the configured whole CPU fallback");
-            assert!(
-                matches!(&error, SessionError::UnsupportedOp { op_type, .. }
-                if op_type == "Deferred"),
-                "{label}: {error}"
-            );
-            assert_eq!(stats()[3], 0, "{label}");
-        } else if profile == "fail-compile" {
-            let error = built
-                .err()
-                .expect("an accepted mixed Compile failure is terminal");
-            assert!(
-                error
-                    .to_string()
-                    .contains("injected Deferred Compile failure"),
-                "{error}"
-            );
-            assert_eq!(stats()[3], 1);
-        } else {
+        if let Some(host_slot) = expected_host_slot {
+            let host_slot = EpId(host_slot);
+            if profile == "fail-compile" {
+                let error = built
+                    .err()
+                    .expect("an accepted mixed Compile failure is terminal");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("injected Deferred Compile failure"),
+                    "{error}"
+                );
+                assert_eq!(stats()[3], 1);
+                assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+                continue;
+            }
             let mut session =
                 built.expect("the configured Host can complete the ordered Device cover");
             assert!(Arc::ptr_eq(session.allocation_provider(), &host));
@@ -15675,7 +15778,7 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
                 assert_eq!(region.nodes, [id]);
                 assert_eq!(region.execution, PartitionExecution::CompiledDevice);
             }
-            assert_eq!(middle.ep, EpId(4));
+            assert_eq!(middle.ep, host_slot);
             assert_eq!(middle.nodes, [bridge]);
             assert!(matches!(
                 middle.execution,
@@ -15686,7 +15789,7 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
                     .iter()
                     .map(|edge| (edge.value, edge.from_ep, edge.to_ep))
                     .collect::<Vec<_>>(),
-                [(y, EpId(2), EpId(4)), (z, EpId(4), EpId(2))]
+                [(y, EpId(2), host_slot), (z, host_slot, EpId(2))]
             );
             for (value, expected) in [(-4., 1.), (3., 5.)] {
                 let input = Tensor::from_f32(&[1], &[value]).unwrap();
@@ -15697,6 +15800,16 @@ fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_decline
             }
             assert_eq!(stats()[3], 2);
             drop(session);
+        } else {
+            let error = built
+                .err()
+                .expect("an unauthorized Host context must not complete the Device cover");
+            assert!(
+                matches!(&error, SessionError::UnsupportedOp { op_type, .. }
+                if op_type == "Deferred"),
+                "{label}: {error}"
+            );
+            assert_eq!(stats()[3], 0, "{label}");
         }
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
