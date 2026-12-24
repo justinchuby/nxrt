@@ -21348,7 +21348,7 @@ fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() 
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
+fn device_first_drops_an_unbindable_offer_with_only_one_confirmation_left() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "device-first-nonfixed-offer",
         "plugin_ordered_regions.c",
@@ -21422,10 +21422,10 @@ fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
         resources: None,
     };
     let owners = HashMap::new();
-    let search = |remaining: &mut usize| {
+    let search = |graph: &Arc<Graph>, remaining: &mut usize| {
         let mut selected = None;
         SessionPlan::visit_pinned_device_host_covers(
-            &graph,
+            graph,
             &weights,
             [&providers[0], &providers[1]],
             PinnedDeviceHostAssignment::Trial {
@@ -21444,10 +21444,11 @@ fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
         selected
     };
     let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
-    assert!(search(&mut 1).is_none());
+    assert!(search(&graph, &mut 1).is_none());
     assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before);
     let mut remaining = 2;
-    let plan = search(&mut remaining).expect("two probes fund discovery and the surviving offer");
+    let plan =
+        search(&graph, &mut remaining).expect("two probes fund discovery and the surviving offer");
     assert_eq!(remaining, 0);
     assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before + 1);
     let [device, host] = plan.partitions.as_slice() else {
@@ -21470,6 +21471,21 @@ fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
     drop(session);
     assert_eq!(stats()[3], 1);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    // The same Host-only island can also have fixed, empty geometry.
+    // Fixed extents alone were enough to include its Neg in the raw batch
+    // and incorrectly require a second exact confirmation.
+    let mut empty = graph.as_ref().clone();
+    for value in [coords, negative] {
+        empty.value_mut(value).set_shape(static_shape([1, 0]));
+    }
+    let mut remaining = 2;
+    let plan = search(&Arc::new(empty), &mut remaining)
+        .expect("an empty Device offer must not claim the remaining confirmation budget");
+    assert_eq!(remaining, 0);
+    assert_eq!(plan.node_placement[&device_node], EpId(1));
+    assert_eq!(plan.node_placement[&host_neg], EpId(0));
+    assert_eq!(stats()[3], 1, "the search does not compile either offer");
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
