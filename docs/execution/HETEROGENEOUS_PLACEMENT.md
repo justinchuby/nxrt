@@ -224,6 +224,13 @@ existing planner remains in charge. For a graph with private control-flow bodies
 the comparison requires an exact whole offer from every eligible owner instead
 of independent node offers. It compares the declared whole programs without cuts
 or transfers, even when mixed placement is disabled.
+An unpinned graph without model-local function calls or exclusive candidates can
+also compare exact whole offers when its Host ports are fixed and a private
+dynamic edge prevents independent offers. Exclusive providers retain their
+existing whole-offer path. An unused symbolic result does not disable split comparison.
+This keeps budgeted or governed allocation on its existing path and can run
+with mixed placement disabled. An unpriced priority cover leaves legacy
+placement in charge; an unpriced alternative cannot displace a priced winner.
 With mixed placement enabled, providers requiring exclusive ownership can
 also compete on an unpinned graph with exact whole offers. Their partial offers
 never enter a mixed cover. A missing exact offer keeps legacy placement, and

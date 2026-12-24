@@ -476,6 +476,21 @@ pub(crate) fn validate_execution_subset(graph: &Graph) -> Result<()> {
     validate_static_values(graph, graph.values().keys())
 }
 
+/// Detect a dynamic edge that cannot be represented by independent Host
+/// offers. A dead dynamic result is not a cut and does not qualify.
+pub(crate) fn has_private_dynamic_host_edge(graph: &Graph) -> bool {
+    validate_host_region_ports(graph, graph.inputs().iter().chain(graph.outputs()).copied()).is_ok()
+        && graph.nodes().values().any(|node| {
+            node.output_values().any(|id| {
+                !graph.uses(id).is_empty()
+                    && graph
+                        .value(id)
+                        .tensor_shape()
+                        .is_none_or(|shape| !nxrt_ir::is_fully_static(shape))
+            })
+        })
+}
+
 pub(crate) fn validate_device_source(
     graph: &Graph,
     plugin: &crate::PluginExecutionProvider,
