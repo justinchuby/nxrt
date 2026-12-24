@@ -8160,6 +8160,31 @@ fn selected_host_regions_discover_compiled_fallback_without_reassigning_the_seed
     );
     let outputs = execute(&plan, &graph, &weights, &providers, &inputs, &limits).unwrap();
     assert_eq!(outputs[0].to_vec_f32(), [0., 1., 0., 10.]);
+
+    let tail = SourceRegionClaim::query_with_retained_regions(
+        providers[0].provider.as_ref(),
+        &graph,
+        &resolver,
+        Some(&path),
+        &[&[*add]],
+    )
+    .unwrap()
+    .pop()
+    .unwrap();
+    assert_eq!(tail.node_ids, [*relu]);
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(providers[0].ep, tail)],
+        &weights,
+        Some(&path),
+        &limits,
+    )
+    .expect("a retained input may come from an unassigned producer");
+    assert_eq!(plan.node_placement[add], providers[1].ep);
+    assert_eq!(plan.node_placement[relu], providers[0].ep);
+    let outputs = execute(&plan, &graph, &weights, &providers, &inputs, &limits).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [0., 1., 0., 10.]);
 }
 
 #[test]
@@ -8190,6 +8215,10 @@ fn malformed_selected_host_regions_fail_before_querying_fallback() {
             SourceRegionClaim::from_membership(&view, &members, |node| members.contains(&node)),
         )
     };
+    let mut missing_output = offer(&nodes[..1]);
+    let escaping = missing_output.1.output_values.pop().unwrap();
+    let mut missing_input = offer(&nodes[..1]);
+    let external = missing_input.1.input_values.pop().unwrap();
     for (selected, reason) in [
         (
             vec![offer(&nodes[..1]), offer(&nodes[..1])],
@@ -8198,6 +8227,20 @@ fn malformed_selected_host_regions_fail_before_querying_fallback() {
         (
             vec![offer(&[nodes[0], nodes[2]])],
             "form a cyclic partition graph".into(),
+        ),
+        (
+            vec![missing_output],
+            format!(
+                "escaping value #{} is missing from the output ports",
+                escaping.0
+            ),
+        ),
+        (
+            vec![missing_input],
+            format!(
+                "external value #{} that is missing from the input ports",
+                external.0
+            ),
         ),
     ] {
         let error =
