@@ -649,6 +649,9 @@ fn build_ordered_with_policy(
             Err(error) => return Err(error),
         }
     }
+    let primary_decline = primary_decline.ok_or_else(|| {
+        SessionError::Internal("ordered placement did not record the primary decline".into())
+    })?;
 
     // Whole-graph coverage and partition eligibility are independent.
     // Keep managed strings on the existing primary/host placement path.
@@ -731,13 +734,11 @@ fn build_ordered_with_policy(
                 &selected,
             )
         };
-        // If none of the listed providers can offer source leaves, only
-        // the implicit CPU could win legacy discovery. It is not authorized
-        // to execute alone, so try a closed cover before legacy discovery.
-        let tried_device_cover =
-            no_terminal_whole_fallback && ordered_source_requires_closed_regions(&graph, &slots);
-        if tried_device_cover && let Some(exec) = try_device_cover()? {
-            return Ok(exec);
+        // A compile-only list cannot form an extracted split, and the implicit
+        // CPU has no authority to run the graph alone. Once closed offers
+        // decline, report the original provider decline instead of probing it.
+        if no_terminal_whole_fallback && ordered_source_requires_closed_regions(&graph, &slots) {
+            return try_device_cover()?.ok_or(primary_decline);
         }
         let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
         let only_implicit_cpu = no_terminal_whole_fallback
@@ -781,10 +782,9 @@ fn build_ordered_with_policy(
             );
         // A legacy assignment does not block a closed cover when its
         // placement or transfer contract cannot be executed.
-        if !tried_device_cover
-            && (only_implicit_cpu
-                || (legacy_split_unusable && no_terminal_whole_fallback)
-                || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
+        if (only_implicit_cpu
+            || (legacy_split_unusable && no_terminal_whole_fallback)
+            || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
             && let Some(exec) = try_device_cover()?
         {
             return Ok(exec);
@@ -854,9 +854,7 @@ fn build_ordered_with_policy(
             },
         )
     } else {
-        Err(primary_decline.ok_or_else(|| {
-            SessionError::Internal("ordered placement did not record the primary decline".into())
-        })?)
+        Err(primary_decline)
     }
 }
 

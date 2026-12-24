@@ -170,8 +170,9 @@ After the Host cover search, a plain-source ordered list made entirely of
 compile-only providers with Host-facing bindings can try the governed
 Device/Host cover before legacy mixed discovery. Such a list cannot form an
 extracted split, and its implicit completion CPU is not authorized to execute
-alone. This shortcut requires no terminal whole fallback; a clean decline
-still uses legacy discovery for diagnostics.
+alone. This shortcut requires no terminal whole fallback. If no closed
+cover is admitted, the session reports the primary provider's whole-graph
+decline without retrying per-node discovery.
 Ordered Device/Host recovery keeps both original provider slots and requires
 mixed placement without shared weights. An already governed Device may
 complete a cover under the caller's resource scope: its original Host context
@@ -187,10 +188,9 @@ trigger and preserves the mixed opt-out, exact context matching, and explicit
 whole fallback. Its Device regions use ordinary compute and flush, not batching.
 
 In plain-source legacy mixed discovery with multiple providers, compile-only
-providers are not queried for leaf coverage. They still report their decline
-for the first uncovered node if no cover is found. The legacy cost-aware
-scorer also excludes these providers and uses their compile-only contract to
-explain the rejection rather than invoking a leaf probe. This does not change
+providers are not queried for leaf coverage, even when reporting the first
+uncovered node. Both legacy planners explain the rejection from the
+compile-only contract rather than invoking a leaf probe. This does not change
 compiled-cover pricing.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
