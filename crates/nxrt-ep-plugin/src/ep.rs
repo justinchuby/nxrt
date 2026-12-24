@@ -739,7 +739,7 @@ fn ep_get_capability_inner(
     let claims = if let Some(claim) = rewritten {
         Ok(vec![claim])
     } else {
-        let rewritten_regions = if exported.host_accessible {
+        let mut rewritten_regions = if exported.host_accessible {
             match exported.ep.with(|ep| {
                 crate::compile_optimizer::rewritten_region_claims(
                     ir_graph,
@@ -759,6 +759,36 @@ fn ep_get_capability_inner(
         } else {
             Vec::new()
         };
+        if exported.device_region_proposals_only
+            && exported.inventories_node_run_state
+            && owns_initializers
+        {
+            // These are only source hints: the exact cut still has to pass
+            // normal Device discovery before any weights can reach Compile.
+            let names = reader.constant_initializer_names();
+            rewritten_regions.extend(
+                nxrt_ep_api::abi::OrtGraphView::new(&view).partition_selected_nodes(|index| {
+                    let node = view.node(index);
+                    if excludes_schema_revision(exclusions, node)
+                        || node.verified_function_specialization().is_none()
+                    {
+                        return false;
+                    }
+                    let owned: Vec<_> = node
+                        .input_values()
+                        .filter(|&id| {
+                            ir_graph
+                                .value(id)
+                                .name
+                                .as_ref()
+                                .is_some_and(|name| names.contains(name))
+                        })
+                        .collect();
+                    verified_owned_packed_call(node, ir_graph, &owned)
+                        .is_some_and(|check| check.is_ok())
+                }),
+            );
+        }
         rewritten_nodes.extend(
             rewritten_regions
                 .iter()
