@@ -1258,23 +1258,45 @@ fn closed_host_regions_expand_portable_functions_privately() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let candidates = || {
-        vec![EpCandidate::from_provider(
-            EpId(0),
-            linked_compile_only_cpu(&weights, limits),
-        )]
+        [(0, 1.0e6), (1, 2.0e6)]
+            .into_iter()
+            .map(|(ep, rate)| {
+                let mut profile = DeviceProfile::new("synthetic host profile");
+                profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, rate)]);
+                profile.compute_throughput.set(DataType::Float32, rate);
+                EpCandidate::new(
+                    EpId(ep),
+                    linked_compile_only_cpu(&weights, limits),
+                    EpHardwareProfile::from_device_profile(profile)
+                        .with_dispatch_overhead(Duration::ZERO),
+                )
+            })
+            .collect()
     };
     let offers =
         HostRegionOffers::query(&graph, weights.clone(), None, candidates(), &limits).unwrap();
-    let [offer] = offers.offers() else {
-        panic!("one closed CPU offer should own the original function call");
-    };
-    assert_eq!(offer.claim().node_ids, [call]);
-    assert_eq!(offer.claim().output_values, graph.outputs());
+    assert_eq!(offers.offers().len(), 2);
+    for offer in offers.offers() {
+        assert_eq!(offer.claim().node_ids, [call]);
+        assert_eq!(offer.claim().output_values, graph.outputs());
+        let [add, relu] = offer
+            .claim()
+            .lowered_work
+            .as_deref()
+            .expect("price the two lowered kernels, not the source call")
+        else {
+            panic!("expected exactly Add and Relu work");
+        };
+        assert_eq!((add.bytes_moved, relu.bytes_moved), (48, 32));
+        assert_eq!((add.flops, relu.flops), (Some(4), Some(4)));
+        assert_eq!((add.launch_count, relu.launch_count), (0, 0));
+    }
     let selected = offers
         .search(PlacementCostModel::new(), PlacementControl::new(), |_| {
             Ok(true)
         })
         .unwrap();
+    assert_eq!(selected.plan().partitions[0].ep, EpId(1));
     let mut session = selected.into_session().unwrap();
     assert_eq!(op_count(session.graph(), "OuterFusedAddRelu"), 1);
     assert_eq!(session.graph().opset_import(""), Some(17));
@@ -1297,6 +1319,62 @@ fn closed_host_regions_expand_portable_functions_privately() {
         offers.offers().is_empty(),
         "function expansion must not hide stateful random work in a stateless region"
     );
+}
+
+#[test]
+fn closed_host_work_does_not_price_a_live_function_as_a_standard_kernel() {
+    let mut graph = build_chain(&["Relu"]);
+    let call = graph.nodes().keys().next().unwrap();
+    graph.node_mut(call).set_overload("local");
+    let body = build_chain(&["Neg"]);
+    graph.model_functions.insert(
+        ModelFunctionKey::new("", "Relu", "local"),
+        ModelFunction {
+            declaration: onnx::FunctionProto {
+                name: "Relu".into(),
+                overload: "local".into(),
+                input: vec![body.value(body.inputs()[0]).name.clone().unwrap()],
+                output: vec![body.value(body.outputs()[0]).name.clone().unwrap()],
+                opset_import: vec![onnx::OperatorSetIdProto {
+                    domain: String::new(),
+                    version: 17,
+                }],
+                ..Default::default()
+            },
+            body,
+        },
+    );
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let query = |source: &Graph| {
+        HostRegionOffers::query(
+            source,
+            weights.clone(),
+            None,
+            vec![EpCandidate::from_provider(
+                EpId(0),
+                linked_compile_only_cpu(&weights, limits),
+            )],
+            &limits,
+        )
+        .unwrap()
+    };
+    let offers = query(&graph);
+    let [offer] = offers.offers() else {
+        panic!("expected a closed offer containing the retained call");
+    };
+    assert_eq!(offer.claim().node_ids, [call]);
+    assert!(offer.claim().lowered_work.is_none());
+
+    graph.node_mut(call).set_overload("");
+    let offers = query(&graph);
+    let [offer] = offers.offers() else {
+        panic!("expected a closed offer containing the standard Relu");
+    };
+    let [relu] = offer.claim().lowered_work.as_deref().unwrap() else {
+        panic!("an unused overload must not obscure the live Relu's work");
+    };
+    assert_eq!(relu.bytes_moved, 32);
 }
 
 #[test]
