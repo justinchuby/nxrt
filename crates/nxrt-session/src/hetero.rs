@@ -1281,8 +1281,9 @@ impl crate::InferenceSession {
     /// regions. Otherwise it must admit each proposed Device region exactly,
     /// without regrouping, before any region compiles. The Host and Device
     /// regions must cover the source once and remain schedulable.
-    /// With exact cuts, symbolic extents and their relations may stay private
-    /// to a region. Every exposed port still requires fixed geometry.
+    /// With exact cuts or supplied Host regions, symbolic extents and their
+    /// relations may stay private to a region. Every exposed port still
+    /// requires fixed geometry.
     /// `scratch_bytes_per_region` bounds each dynamic region's scratch requests
     /// on every invocation, including loans reused by an execution lane.
     ///
@@ -1310,13 +1311,14 @@ impl crate::InferenceSession {
             DeviceCoverPolicy::SuppliedHostCompiler,
         )?;
         validate_region_source(graph, &providers, limits)?;
-        let needs_cut_geometry_proof =
-            if device_regions.is_some() && !device.spec().contract().uses_symbolic_geometry() {
-                !validate_device_source(graph, &device)?.permits_cuts()
-            } else {
-                validate_execution_subset(graph)?;
-                false
-            };
+        let needs_cut_geometry_proof = if (device_regions.is_some() || !host_offers.is_empty())
+            && !device.spec().contract().uses_symbolic_geometry()
+        {
+            !validate_device_source(graph, &device)?.permits_cuts()
+        } else {
+            validate_execution_subset(graph)?;
+            false
+        };
         let cache = source_view_cache(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let host_boundary = OrtGraphView::new(&view);
@@ -1341,12 +1343,21 @@ impl crate::InferenceSession {
             .map(|part| part.nodes.as_slice())
             .collect();
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let offers = match device_regions {
+        let proposed = match device_regions {
+            Some(requested) => Some(Self::exact_device_claims(&view, &retained, requested)?),
+            None if needs_cut_geometry_proof => {
+                Some(crate::plugin_provider::propose_remaining_device_regions(
+                    &host_boundary,
+                    &retained,
+                )?)
+            }
+            None => None,
+        };
+        let offers = match proposed {
             None => device.strict_device_cover_offers(graph, &resolver, &retained)?,
-            Some(requested) => {
-                let claims = Self::exact_device_claims(&view, &retained, requested)?;
+            Some(claims) => {
                 if needs_cut_geometry_proof {
-                    validate_exact_device_host_shapes(graph, &partitions, &claims)?;
+                    validate_device_host_cut_shapes(graph, &partitions, &claims)?;
                 }
                 device.strict_exact_device_offers(graph, &resolver, claims)?
             }
@@ -3754,7 +3765,7 @@ fn finalize_host_cover<'a>(
     Ok(plan)
 }
 
-fn validate_exact_device_host_shapes(
+fn validate_device_host_cut_shapes(
     graph: &Graph,
     host: &[Partition],
     device: &[SourceRegionClaim],

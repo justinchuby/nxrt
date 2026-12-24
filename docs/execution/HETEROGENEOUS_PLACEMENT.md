@@ -222,7 +222,8 @@ static initializers, and known-rank private tensors with symbolic extents.
 The plugin owns that internal geometry; a declined whole program cannot expose
 those values as new automatic Device cuts. A caller-selected exact mixed cover
 may keep symbols private to a region when all its cut ports are fixed and no
-source shape symbol or relationship spans regions.
+source shape symbol or relationship spans regions. The same proof applies to
+the Device remainder derived around caller-selected Host regions.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured

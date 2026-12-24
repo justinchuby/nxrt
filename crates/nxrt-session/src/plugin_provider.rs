@@ -104,6 +104,17 @@ enum StrictDeviceRegions<'a> {
     Exact(Vec<SourceRegionClaim>),
 }
 
+pub(crate) fn propose_remaining_device_regions(
+    ports: &nxrt_ep_api::abi::OrtGraphView<'_, '_>,
+    retained: &[&[NodeId]],
+) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
+    Ok(ports
+        .partition_remaining_nodes(retained, |_| true)?
+        .into_iter()
+        .map(Into::into)
+        .collect())
+}
+
 impl StrictDeviceRegionOffer<'_> {
     pub fn claim(&self) -> &SourceRegionClaim {
         &self.claim
@@ -823,13 +834,10 @@ impl PluginExecutionProvider {
             )]);
         }
         let claims: Vec<SourceRegionClaim> = match selection {
-            StrictDeviceRegions::Remaining { retained, .. } => {
-                nxrt_ep_api::abi::OrtGraphView::new(&view)
-                    .partition_remaining_nodes(retained, |_| true)?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect()
-            }
+            StrictDeviceRegions::Remaining { retained, .. } => propose_remaining_device_regions(
+                &nxrt_ep_api::abi::OrtGraphView::new(&view),
+                retained,
+            )?,
             StrictDeviceRegions::Exact(claims) => claims,
         };
         let mut offers = Vec::new();

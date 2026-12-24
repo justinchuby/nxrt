@@ -11,14 +11,25 @@ use nxrt_session::{
     ExecutionProviderOrder, InferenceSession, PluginExecutionProvider, SessionError, Tensor,
 };
 
+#[allow(
+    dead_code,
+    reason = "The CUDA and ROCm test targets use different cover cases"
+)]
+pub enum CoverDiscovery {
+    Selected,
+    SelectedWithPrivateSymbol,
+    Automatic,
+}
+
 /// # Safety
 /// The test runner must supply the matching first-party Device plugin, whose
 /// separate Compile calls retain independent compute infos on the same EP.
 pub unsafe fn check(
     provider: Arc<PluginExecutionProvider>,
     ledger: Arc<LeaseLedger>,
-    automatic: bool,
+    discovery: CoverDiscovery,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let automatic = matches!(discovery, CoverDiscovery::Automatic);
     let device_type = provider.spec().device_type();
     let mut source = Graph::new();
     source.set_opset_import("", 11);
@@ -82,16 +93,18 @@ pub unsafe fn check(
             ))),
     );
     let mut symbolic = source.clone();
-    let extent = symbolic.intern_symbol("expanded_width");
+    let extent = symbolic.intern_symbol("dynamic_width");
+    // Keep the automatic private-geometry decline check, but exercise a
+    // genuinely exposed cut in the caller-selected cover.
     symbolic
-        .value_mut(expanded)
+        .value_mut(if automatic { expanded } else { a })
         .set_shape(vec![Dim::Static(1), Dim::Symbolic(extent)]);
     if automatic {
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
         assert!(
             unsafe {
                 InferenceSession::try_from_device_regions(
-                    &symbolic,
+                    &source,
                     &weights,
                     host.clone(),
                     provider.clone(),
@@ -109,6 +122,8 @@ pub unsafe fn check(
             None,
             &[&first, &second],
         )?;
+        assert_eq!(host_offers.len(), 1);
+        assert_eq!(host_offers[0].node_ids, [retained]);
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
         assert!(matches!(
             unsafe {
@@ -124,10 +139,19 @@ pub unsafe fn check(
                 )
             },
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-                if placement_summary.contains("(expanded)")
+                if placement_summary.contains("(a)")
         ));
     }
 
+    let private_extent = if matches!(discovery, CoverDiscovery::SelectedWithPrivateSymbol) {
+        let extent = Dim::Symbolic(source.intern_symbol("private_expanded_width"));
+        source
+            .value_mut(expanded)
+            .set_shape(vec![Dim::Static(1), extent]);
+        Some(extent)
+    } else {
+        None
+    };
     let mut cover = if automatic {
         let library = provider.library()?;
         let proposals = nxrt_ep_api::abi::StrictDeviceProbe::source_candidates(
@@ -195,6 +219,12 @@ pub unsafe fn check(
         }?
     };
     let plan = cover.heterogeneous_plan().expect("mixed Device placement");
+    if let Some(extent) = private_extent {
+        assert_eq!(
+            cover.graph().value(expanded).shape(),
+            [Dim::Static(1), extent]
+        );
+    }
     assert_eq!(plan.partitions.len(), 3);
     assert_eq!(plan.node_placement[&retained], nxrt_ep_api::EpId(0));
     assert!(
