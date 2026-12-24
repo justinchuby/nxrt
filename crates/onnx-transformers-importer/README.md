@@ -683,6 +683,12 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_glm_image_vq_encoder_checkpoint` imports standalone `GlmImageVQVAE`
+latent encoding from original Float32 SafeTensors. Feed NCHW `hidden_states`
+(latent features, not RGB); the graph returns the input features, quantized
+features, flat batch-height-width `image_tokens`, and scalar `embedding_loss`.
+This route does not import the parent GLM Image model or decode pixels.
+
 `import_idefics3_connector_checkpoint` imports Idefics3's original
 bias-free post-vision-tower projection. Pass `vision_features` as
 `[images, side, side, vision_hidden_size]` with a positive side divisible

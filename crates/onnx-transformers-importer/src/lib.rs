@@ -12,6 +12,7 @@ mod encodec;
 mod encoder;
 mod falcon;
 mod family_registry;
+mod glm_image_vq;
 mod gpt;
 mod gpt_neo;
 mod gpt_neox;
@@ -86,6 +87,7 @@ pub use encoder::{
     import_replaced_token_detection_checkpoint, import_sequence_classification_checkpoint,
     import_token_classification_checkpoint,
 };
+pub use glm_image_vq::{ImportedGlmImageVqEncoder, import_glm_image_vq_encoder_checkpoint};
 pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};

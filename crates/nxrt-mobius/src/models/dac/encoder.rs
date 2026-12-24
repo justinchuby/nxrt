@@ -2,6 +2,7 @@ use super::{AudioConvolution, DacCodebook, DacResidual, FLOAT, embedding, invali
 use crate::{
     Result,
     builder::{GraphBuilder, Input, Limits, OpBuilder, Parameter, Value},
+    models::codebook::{normalize_rows, squared_row_norms},
 };
 use nxrt_ir::{Attribute, Graph};
 
@@ -120,10 +121,10 @@ impl DacQuantizer {
         let (table, _, dim) = self.codebook.read(op)?;
         let latents = self.input.same_length(op, residual, [width, dim], 1)?;
         let projected_rows = op.transpose(&latents, &[0, 2, 1])?;
-        let unit_rows = normalize(op, &projected_rows)?;
-        let unit_table = normalize(op, &table)?;
-        let left_norm = squared_norm(op, &unit_rows, true)?;
-        let right_norm = squared_norm(op, &unit_table, false)?;
+        let unit_rows = normalize_rows(op, &projected_rows)?;
+        let unit_table = normalize_rows(op, &table)?;
+        let left_norm = squared_row_norms(op, &unit_rows, true)?;
+        let right_norm = squared_row_norms(op, &unit_table, false)?;
         let doubled = op.onnx("Mul", &[Input::F32(2.), (&unit_rows).into()], &[])?;
         let transposed = op.transpose(&unit_table, &[1, 0])?;
         let cross = op.matmul(&doubled, &transposed)?;
@@ -150,21 +151,6 @@ impl DacQuantizer {
         let codes = op.onnx("Unsqueeze", &[(&codes).into(), Input::Ints(&[1])], &[])?;
         Ok((selected, codes, latents))
     }
-}
-
-fn normalize(op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
-    let norms = op.onnx("ReduceL2", &[x.into(), Input::Ints(&[-1])], &[])?;
-    let denom = op.onnx("Max", &[(&norms).into(), Input::F32(1e-12)], &[])?;
-    op.div(x, &denom)
-}
-
-fn squared_norm(op: &mut OpBuilder<'_>, x: &Value, keepdims: bool) -> Result<Value> {
-    let squares = op.mul(x, x)?;
-    op.onnx(
-        "ReduceSum",
-        &[(&squares).into(), Input::Ints(&[-1])],
-        &[("keepdims", Attribute::Int(i64::from(keepdims)))],
-    )
 }
 
 fn concatenate(op: &mut OpBuilder<'_>, values: &[Value]) -> Result<Value> {
