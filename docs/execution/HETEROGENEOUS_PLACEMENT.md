@@ -237,10 +237,12 @@ unassigned, the planner tries the entire remainder with each provider in
 order. With an explicit cost model and `optimization=none`, it can prefer
 the second admitted whole-remainder assignment when both complete lowered
 region and transfer totals are comparable and the second is cheaper.
-Public Device uploads and readbacks are not included in those totals, so
-comparison requires the same public Device copies in both covers. Missing
-or lower-bound estimates cannot replace the priority winner. The plan
-reports a cost-selected cover separately from its partition pin rationale.
+The totals include pageable uploads and readbacks for ordinary Host-facing
+Device I/O. A public result already materialized for a Host consumer uses
+that mirror; it does not incur another readback. Missing or lower-bound
+estimates cannot replace the priority winner. The plan reports public copies
+and a cost-selected cover separately from inter-provider transfers and
+partition pin rationale.
 If neither provider can take the entire remainder, the planner covers Host
 pins before adding optional Host offers, then asks Device to confirm the exact
 complement. Device pins reserve nodes without forcing them into one region.

@@ -302,44 +302,37 @@ impl HeterogeneousPlan {
         self.partitions.iter().any(Partition::is_compiled_device)
     }
 
-    pub(crate) fn has_same_public_device_copies(&self, source: &Graph, other: &Self) -> bool {
-        let inputs: HashSet<_> = source.inputs().iter().copied().collect();
-        let outputs: HashSet<_> = source.outputs().iter().copied().collect();
-        let copies = |plan: &Self| {
-            // The routed runner uploads a public input once per Device owner.
-            // A Device result with an existing Host mirror needs no extra
-            // readback at publication (see plan_outputs).
-            let mut uploads = HashSet::new();
-            let mut readbacks = HashSet::new();
-            let mirrors: HashSet<_> = plan
-                .transfers
-                .iter()
-                .filter(|edge| edge.to.is_host_accessible())
-                .map(|edge| (edge.value, edge.from_ep))
-                .collect();
-            for part in plan
-                .partitions
-                .iter()
-                .filter(|part| part.is_compiled_device())
-            {
-                uploads.extend(
-                    part.inputs
-                        .iter()
-                        .filter(|&&value| inputs.contains(&value))
-                        .map(|&value| (value, part.ep, part.device)),
-                );
-                readbacks.extend(
-                    part.outputs
-                        .iter()
-                        .filter(|&&value| {
-                            outputs.contains(&value) && !mirrors.contains(&(value, part.ep))
-                        })
-                        .map(|&value| (value, part.ep, part.device)),
-                );
+    pub(crate) fn visit_public_device_copies(
+        &self,
+        source: &Graph,
+        mut visit: impl FnMut(ValueId, EpId, DeviceId, DeviceId),
+    ) {
+        if !self.has_compiled_device_regions() {
+            return;
+        }
+        let host = DeviceId::cpu();
+        let mirrors = public_output_host_mirrors(source, self.transfers.iter().copied());
+        let mut uploads = HashSet::new();
+        let mut readbacks = HashSet::new();
+        for part in self
+            .partitions
+            .iter()
+            .filter(|part| part.is_compiled_device())
+        {
+            for &value in &part.inputs {
+                if source.value(value).is_graph_input() && uploads.insert((value, part.ep)) {
+                    visit(value, part.ep, host, part.device);
+                }
             }
-            (uploads, readbacks)
-        };
-        copies(self) == copies(other)
+            for &value in &part.outputs {
+                if source.value(value).is_graph_output()
+                    && !mirrors.contains_key(&value)
+                    && readbacks.insert((value, part.ep))
+                {
+                    visit(value, part.ep, part.device, host);
+                }
+            }
+        }
     }
 
     pub(crate) fn collect_mixed_host_work(&mut self, source: &Graph) -> Result<()> {
@@ -5616,20 +5609,33 @@ struct Publication<'a, 'ports> {
     outputs: RegionOutputs<'a>,
 }
 
-fn plan_outputs(graph: &Graph, parts: &[RegionStep]) -> Result<Box<[OutputSlot]>> {
+fn public_output_host_mirrors(
+    graph: &Graph,
+    transfers: impl Iterator<Item = Transfer>,
+) -> HashMap<ValueId, EpId> {
     // Only a materialized Host copy of a Device result is a readback
     // destination. Never infer a mirror from matching device labels.
     let mut mirrors = HashMap::new();
-    for part in parts {
-        for feed in &part.input_feeds {
-            if let InputSource::Materialize(transfer) = feed.source
-                && transfer.to.is_host_accessible()
-                && graph.value(feed.value).is_graph_output()
-            {
-                mirrors.entry(feed.value).or_insert(transfer.to_ep);
-            }
+    for transfer in transfers {
+        if transfer.to.is_host_accessible() && graph.value(transfer.value).is_graph_output() {
+            mirrors.entry(transfer.value).or_insert(transfer.to_ep);
         }
     }
+    mirrors
+}
+
+fn plan_outputs(graph: &Graph, parts: &[RegionStep]) -> Result<Box<[OutputSlot]>> {
+    let mirrors = public_output_host_mirrors(
+        graph,
+        parts.iter().flat_map(|part| {
+            part.input_feeds
+                .iter()
+                .filter_map(|input| match input.source {
+                    InputSource::Materialize(transfer) => Some(transfer),
+                    _ => None,
+                })
+        }),
+    );
     let mut owners = HashMap::new();
     for part in parts {
         for &value in &part.output_values {

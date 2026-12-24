@@ -771,10 +771,10 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
 
     let mut source = Graph::new();
     source.set_opset_import("", 17);
-    let [x, doubled, positive, second, y] = ["x", "doubled", "positive", "second", "y"]
+    let [x, doubled, positive, second] = ["x", "doubled", "positive", "second"]
         .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
     source.set_inputs(vec![x]);
-    source.set_outputs(vec![y]);
+    source.set_outputs(vec![second]);
     let head = source.insert_node(Node::new(
         NodeId(0),
         "Add",
@@ -793,20 +793,35 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
         vec![Some(positive), Some(positive)],
         vec![second],
     ));
-    let end = source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(second)], vec![y]));
-    for (calibration, tail_owner) in [
-        (None, EpId(0)),
-        (Some(incomplete), EpId(0)),
-        (Some(model), EpId(1)),
+    for (calibration, tail_owner, host_end) in [
+        (None, EpId(0), true),
+        (Some(incomplete), EpId(0), true),
+        (Some(model.clone()), EpId(1), true),
+        (Some(model), EpId(1), false),
     ] {
+        let mut graph = source.clone();
+        let mut host_nodes = vec![bridge];
+        if host_end {
+            let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+            host_nodes.push(graph.insert_node(Node::new(
+                NodeId(0),
+                "Relu",
+                vec![Some(second)],
+                vec![y],
+            )));
+            graph.set_outputs(vec![y]);
+        }
         let mut builder = InferenceSession::builder()
-            .model_graph(source.clone(), weights.clone())
+            .model_graph(graph, weights.clone())
             .execution_providers(ExecutionProviderOrder::new(device.clone()).then(host.clone()))
             .option("optimization", "none")
             .placement_control(
                 PlacementControl::new()
                     .pin_region(RegionSelector::Nodes([head].into()), EpId(0))
-                    .pin_region(RegionSelector::Nodes([bridge, end].into()), EpId(1)),
+                    .pin_region(
+                        RegionSelector::Nodes(host_nodes.into_iter().collect()),
+                        EpId(1),
+                    ),
             );
         if let Some(model) = calibration {
             builder = builder.placement_cost_model(model);
@@ -821,6 +836,9 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
         assert_eq!(plan.node_placement[&tail], tail_owner);
         let ranked = tail_owner == EpId(1);
         assert_eq!(plan.transfers.len(), if ranked { 1 } else { 3 });
+        assert_eq!(report.public_device_copies.len(), 1);
+        assert_eq!(report.public_device_copies[0].value, x);
+        assert_eq!(report.public_device_copies[0].cost.is_some(), ranked);
         assert_eq!(report.total_estimated_time.is_some(), ranked);
         assert_eq!(report.selected_by_region_cost, ranked);
         if ranked {
