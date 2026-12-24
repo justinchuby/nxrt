@@ -18695,6 +18695,145 @@ fn fixed_device_placement_retains_verified_functions_without_leaf_discovery() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn mixed_partial_pin_keeps_verified_functions_on_device_and_completes_the_host_tail() {
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "mixed-pinned-device-function",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "ordered");
+    let source_with_tail = |tamper| {
+        let (mut graph, call) = retained_device_projection_source(tamper);
+        let projection = graph.outputs()[0];
+        let count = graph.intern_symbol("nonzeros");
+        let coordinates = graph.create_named_value(
+            "coordinates",
+            DataType::Int64,
+            vec![nxrt_ir::Dim::Static(2), nxrt_ir::Dim::Symbolic(count)],
+        );
+        let y = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+        let nonzero = graph.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(projection)],
+            vec![coordinates],
+        ));
+        let shape = graph.insert_node(Node::new(
+            NodeId(0),
+            "Shape",
+            vec![Some(coordinates)],
+            vec![y],
+        ));
+        graph.set_outputs(vec![y]);
+        (graph, [call, nonzero, shape], projection)
+    };
+    let (source, [call, nonzero, shape], projection) = source_with_tail(false);
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let pin =
+        |ep| PlacementControl::new().pin_region(crate::RegionSelector::Nodes([call].into()), ep);
+    let build = |source: Graph, control| {
+        let function = source.model_functions.values().next().unwrap();
+        let source_nodes =
+            source.num_nodes() + function.declaration.node.len() + function.body.num_nodes();
+        crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
+            )
+            .load_limits(OnnxLoadLimits {
+                expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
+                ..OnnxLoadLimits::default()
+            })
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let mut session = build(source.clone(), pin(EpId(1)))
+        .expect("pinned native function needs only the original source budget");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected a fixed Device call and an unpinned Native CPU tail");
+    };
+    assert_eq!((device.ep, device.nodes.as_slice()), (EpId(1), &[call][..]));
+    assert!(device.is_compiled_device());
+    assert_eq!(
+        (host.ep, host.nodes.as_slice()),
+        (EpId(0), &[nonzero, shape][..])
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("only the fixed projection can cross the cut");
+    };
+    assert_eq!(
+        (transfer.from_ep, transfer.to_ep, transfer.value),
+        (EpId(1), EpId(0), projection)
+    );
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    for (input, count) in [(0., 0), (3., 1)] {
+        let x = Tensor::from_f32(&[1, 32], &[input; 32]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+            [2, count]
+        );
+    }
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    assert_eq!(stats()[3], 1);
+    for (source, control) in [
+        (source.clone(), PlacementControl::new()),
+        (source.clone(), pin(EpId(0))),
+        (source_with_tail(true).0, pin(EpId(1))),
+    ] {
+        let Err(error) = build(source, control) else {
+            panic!("a live call without verified Device ownership cannot bypass compatibility");
+        };
+        assert!(
+            matches!(
+                error,
+                SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+    }
+    // SAFETY: this test owns the matching fixture image and the hook has no arguments.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        let decline_projection = image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_neg_pair\0")
+            .unwrap();
+        decline_projection();
+    }
+    let full_after_propagation =
+        pin(EpId(1)).pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(0));
+    let Err(error) = build(source, full_after_propagation) else {
+        panic!("a clean Device decline must leave the compatibility diagnostic");
+    };
+    assert!(
+        matches!(
+            error,
+            SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(stats()[3], 1);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_symbolic_device_binds_current_rows_before_upload() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
