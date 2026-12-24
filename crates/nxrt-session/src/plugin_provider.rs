@@ -932,13 +932,15 @@ impl PluginExecutionProvider {
             StrictDeviceRegions::RawCandidates(_) => false,
         };
         let exact = matches!(&selection, StrictDeviceRegions::Exact { .. });
-        let mut raw_probe = matches!(&selection, StrictDeviceRegions::RawCandidates(_))
+        let reuse_probe = matches!(&selection, StrictDeviceRegions::RawCandidates(_))
+            || (exact && self.is_governed_static_device());
+        let mut batch_probe = reuse_probe
             .then(|| StrictDeviceProbe::new(&library, spec.registration(), geometry))
             .transpose()?;
         let mut discover = |candidate: &Graph,
                             proposed: Option<(usize, &[NodeId])>|
          -> nxrt_ep_api::Result<_> {
-            let result = match &mut raw_probe {
+            let result = match &mut batch_probe {
                 Some(probe) => probe.confirm(
                     candidate,
                     Some(initializers),
