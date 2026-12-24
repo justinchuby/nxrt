@@ -15340,6 +15340,129 @@ fn exclusive_device_policy_defers_admission_to_assigned_regions() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn exclusive_standard_device_with_bound_ordinal_keeps_its_factory() {
+    use crate::plugin_interop::{
+        PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
+    };
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "exclusive-standard-device",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: the fixture is owned by this test, and both counter callbacks
+    // stay borrowed from the loaded image.
+    let fixture = unsafe { libloading::Library::new(&path) }.unwrap();
+    let (counts, probes) = unsafe {
+        (
+            fixture
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+                .unwrap(),
+            fixture
+                .get::<unsafe extern "C" fn() -> usize>(b"fixture_memory_probes\0")
+                .unwrap(),
+        )
+    };
+    let stats = || {
+        let mut result = [0; 3];
+        // SAFETY: the fixture writes exactly three counters before returning.
+        unsafe { counts(result.as_mut_ptr()) };
+        result
+    };
+    // SAFETY: the fixture allocates its own ports and completes stream writes on Flush.
+    let spec = unsafe {
+        StrictDevicePluginSpec::new(
+            path,
+            Some("ordered".into()),
+            "fixture",
+            DeviceType::Custom(42),
+            Default::default(),
+            PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+            PluginDeviceGeometry::Static,
+        )
+    }
+    .unwrap();
+    let cpu =
+        Arc::new(CpuExecutionProvider::initialized_with_resources(Default::default()).unwrap());
+    let plugin = |ordinal| {
+        let ep = crate::PluginExecutionProvider::new(spec.clone(), cpu.clone()).unwrap();
+        Arc::new(if let Some(ordinal) = ordinal {
+            ep.prefer_probed_mixed_device_placement(ordinal)
+        } else {
+            ep
+        })
+    };
+    let slot = EpId(1);
+    let build = |graph, plugin| {
+        crate::InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(plugin))
+            .placement_control(PlacementControl::new().require_exclusive(slot))
+            .build()
+    };
+
+    let (graph, writer) = deferred_device_graph();
+    assert!(matches!(
+        build(graph.clone(), plugin(None)),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(
+        stats(),
+        [0; 3],
+        "a registration without a bound ordinal stays on the legacy route"
+    );
+    let bound = plugin(Some(7));
+    let mut session = build(graph.clone(), bound.clone())
+        .expect("a bound standard Device provider owns whole-program admission");
+    let device = DeviceId::new(DeviceType::Custom(42), 7);
+    let report = session.placement_plan().unwrap();
+    assert_eq!(report.heterogeneous.node_placement[&writer], slot);
+    assert_eq!(report.partitions[0].device, device);
+    assert!(report.total_estimated_time.is_none());
+    let cover = session.heterogeneous_plan().unwrap();
+    assert_eq!(cover.partitions[0].device, device);
+    assert_eq!(cover.partitions.len(), 1);
+    let input = Tensor::from_f32(&[1], &[4.]).unwrap();
+    assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [5.]);
+    drop(session);
+    assert_eq!(stats(), [1, 1, 1]);
+
+    let mut chain = graph;
+    let y = chain.outputs()[0];
+    let z = chain.create_named_value("z", DataType::Float32, static_shape([1]));
+    let mut tail = Node::new(NodeId(0), "Deferred", vec![Some(y)], vec![z]);
+    tail.set_domain("fixture");
+    chain.insert_node(tail);
+    chain.set_outputs(vec![z]);
+    let decline = build(chain, bound)
+        .err()
+        .expect("assignment does not authorize a new factory");
+    assert!(
+        matches!(
+            decline,
+            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. })
+        ),
+        "{decline}"
+    );
+    assert_eq!(stats(), [2, 2, 1], "the partial claim must not Compile");
+
+    let wrong = build(deferred_device_graph().0, plugin(Some(6)))
+        .err()
+        .expect("a compile on a different ordinal cannot satisfy the assignment");
+    assert!(
+        wrong.to_string().contains("different Device ordinal"),
+        "{wrong}"
+    );
+    assert_eq!(stats(), [3, 3, 2]);
+    // SAFETY: this callback only reads a fixture-global counter.
+    assert_eq!(
+        unsafe { probes() },
+        0,
+        "assignment must not probe or replace the factory"
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_governed_compile_failure_never_retries_or_falls_back() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "ordinary-failure",
