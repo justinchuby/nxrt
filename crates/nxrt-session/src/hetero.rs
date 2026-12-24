@@ -4173,6 +4173,7 @@ fn select_priority_regions<'a>(
     let mut closed_only = Vec::new();
     let skip_closed_leaf_discovery = std::cell::OnceCell::new();
     let shape_cuts = std::cell::OnceCell::new();
+    let mut rejected_host_boundaries = HashMap::<NodeId, Arc<str>>::new();
     for (index, region) in regions.iter().enumerate() {
         if let PartitionExecution::CompiledHost(offer) = &region.execution {
             shape_cuts
@@ -4247,6 +4248,19 @@ fn select_priority_regions<'a>(
                         .validate(offer)
                     {
                         tracing::trace!(provider = slot.provider.name(), %error, "declining Host offer before retaining source nodes");
+                        if providers.len() == 1
+                            && offer_view.closed_source_ports(offer)
+                            && let SessionError::HeterogeneousExecutionUnsupported {
+                                placement_summary,
+                            } = error
+                        {
+                            let detail = Arc::<str>::from(placement_summary);
+                            for &id in &offer.node_ids {
+                                rejected_host_boundaries
+                                    .entry(id)
+                                    .or_insert_with(|| Arc::clone(&detail));
+                            }
+                        }
                         return false;
                     }
                     true
@@ -4264,6 +4278,15 @@ fn select_priority_regions<'a>(
                 }
                 // The remaining whole offers are not closed.
                 offers.retain(|offer| offer.node_ids.len() != graph.num_nodes());
+            }
+            if !rejected_host_boundaries.is_empty() {
+                for id in offers
+                    .iter()
+                    .filter(|offer| offer_view.closed_source_ports(offer))
+                    .flat_map(|offer| offer.node_ids.iter())
+                {
+                    rejected_host_boundaries.remove(id);
+                }
             }
             let selected = select_host_offers(
                 &offer_view,
@@ -4357,6 +4380,19 @@ fn select_priority_regions<'a>(
             )?
         {
             return Ok(PriorityRegionSelection::Cover(recovered));
+        }
+        if let [owner] = providers
+            && let Some(detail) = rejected_host_boundaries.remove(&id)
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "Host provider '{}' (EpId({})) cannot cover source node #{} ({}): {detail}",
+                    owner.provider.name(),
+                    owner.ep.0,
+                    id.0,
+                    node.op_type,
+                ),
+            });
         }
         let mut reasons = declines.remove(&id).unwrap_or_default();
         if !closed_only.is_empty() {
