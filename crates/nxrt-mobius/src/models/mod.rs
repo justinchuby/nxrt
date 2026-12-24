@@ -29,6 +29,7 @@ pub mod grouped_bottleneck_vision;
 pub mod hifi_gan;
 pub mod hybrid;
 pub mod mobilenet;
+pub mod patch_audio_encoder;
 pub mod patch_fold_vision;
 pub mod patch_scene_text;
 pub mod patch_token_encoder;
