@@ -85,22 +85,44 @@ fn model_function_key(node: &Node) -> ModelFunctionKey {
     ModelFunctionKey::from_node(node)
 }
 
-fn function_like_node_bound(graph: &Graph) -> usize {
-    let mut count = graph
-        .nodes()
-        .iter()
-        .filter(|(_, node)| {
-            let key = model_function_key(node);
-            graph.model_functions.contains_key(&key)
-        })
-        .count();
-    for subgraph in graph.subgraphs().values() {
-        count += function_like_node_bound(subgraph);
+fn lexical_function_catalog<'a>(graph: &'a Graph, inherited: &'a Graph) -> &'a Graph {
+    if graph.model_functions.is_empty() {
+        inherited
+    } else {
+        graph
     }
-    for function in graph.model_functions.values() {
-        count += function_like_node_bound(&function.body);
+}
+
+fn function_legalization_bound(graph: &Graph) -> usize {
+    fn bound(graph: &Graph, inherited: &Graph) -> usize {
+        let catalog_graph = lexical_function_catalog(graph, inherited);
+        let catalog = &catalog_graph.model_functions;
+        // Count declarations once at their owner, and calls against the
+        // catalog visible to the lexical body, including nested graphs.
+        let calls = if catalog.is_empty() {
+            0
+        } else {
+            graph
+                .nodes()
+                .values()
+                .filter(|node| catalog.contains_key(&model_function_key(node)))
+                .count()
+        };
+        calls
+            + graph.model_functions.len()
+            + graph
+                .subgraphs()
+                .values()
+                .chain(
+                    graph
+                        .model_functions
+                        .values()
+                        .map(|function| &function.body),
+                )
+                .map(|body| bound(body, catalog_graph))
+                .sum::<usize>()
     }
-    count
+    bound(graph, graph)
 }
 
 fn unsupported_function_nodes(
@@ -525,19 +547,17 @@ fn legalize_function_fallbacks(
 
 pub fn contains_model_function_calls(graph: &Graph) -> bool {
     fn contains(graph: &Graph, inherited_catalog: &Graph) -> bool {
-        let catalog = if graph.model_functions.is_empty() {
-            inherited_catalog
-        } else {
-            graph
-        };
-        graph.nodes().values().any(|node| {
-            catalog
-                .model_functions
-                .contains_key(&model_function_key(node))
-        }) || graph
-            .subgraphs()
-            .values()
-            .any(|subgraph| contains(subgraph, catalog))
+        let catalog = lexical_function_catalog(graph, inherited_catalog);
+        (!catalog.model_functions.is_empty()
+            && graph.nodes().values().any(|node| {
+                catalog
+                    .model_functions
+                    .contains_key(&model_function_key(node))
+            }))
+            || graph
+                .subgraphs()
+                .values()
+                .any(|subgraph| contains(subgraph, catalog))
     }
     contains(graph, graph)
 }
@@ -595,7 +615,7 @@ pub fn legalize_declined_model_functions(
     }];
     let mut budget = IrFunctionExpansionBudget::new(limits);
     budget.graph(graph, 0)?;
-    let bound = function_like_node_bound(graph) + graph.model_functions.len();
+    let bound = function_legalization_bound(graph);
     legalize_function_fallbacks(graph, &providers, bound, &mut budget, 0, executor_owns_node)
 }
 
@@ -613,8 +633,8 @@ pub fn legalize_for_placement(
     let mut budget = IrFunctionExpansionBudget::new(limits);
     budget.graph(graph, 0)?;
     let mut planned_graph = graph.clone();
-    let bound = function_like_node_bound(&planned_graph) + planned_graph.model_functions.len();
-    let legalized = if bound > 0 {
+    let legalized = if contains_model_function_calls(&planned_graph) {
+        let bound = function_legalization_bound(&planned_graph);
         legalize_function_fallbacks(
             &mut planned_graph,
             providers,

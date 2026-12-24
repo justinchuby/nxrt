@@ -202,7 +202,8 @@ trigger and preserves the mixed opt-out, exact context matching, and explicit
 whole fallback. Its Device regions use ordinary compute and flush, not batching.
 
 Plain sources can use the default ONNX and `ai.onnx.ml` domains without
-model-local functions or runtime artifacts. For these sources, legacy
+model-local function calls or runtime artifacts. Unused function declarations
+remain in the source catalog and count toward source load limits. For plain sources, legacy
 discovery skips compile-only leaf queries, including when reporting the first
 uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
