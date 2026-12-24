@@ -16988,6 +16988,239 @@ fn partially_pinned_device_host_placement_can_rank_public_io_alone() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn partially_pinned_device_host_placement_ranks_calibrated_split_covers() {
+    use nxrt_ep_api::{
+        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
+        TensorBodyOutputStorage, TensorBodyRequest,
+    };
+
+    struct SplitCostCompiler {
+        native: nxrt_executor::NativeGraphCompiler,
+        denied: [NodeId; 1],
+        optional: [NodeId; 1],
+        work_requests: Arc<AtomicUsize>,
+        compiles: Arc<AtomicUsize>,
+    }
+
+    impl GraphKernelCompiler for SplitCostCompiler {
+        fn claim_graph(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+        ) -> EpResult<Vec<NodeId>> {
+            self.native.claim_graph(graph, leaf)
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: TensorBodyOutputStorage,
+            scope: GraphKernelScope,
+            search: HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            let mut retained = retained.to_vec();
+            if !retained
+                .iter()
+                .any(|region| region.contains(&self.denied[0]))
+            {
+                retained.push(&self.denied);
+            }
+            let mut offers = self
+                .native
+                .claim_host_regions(graph, leaf, &retained, storage, scope, search)?;
+            if !retained
+                .iter()
+                .any(|region| region.contains(&self.optional[0]))
+            {
+                retained.push(&self.optional);
+                let alternate = self
+                    .native
+                    .claim_host_regions(graph, leaf, &retained, storage, scope, search)?;
+                for offer in alternate {
+                    if !offers.contains(&offer) {
+                        offers.push(offer);
+                    }
+                }
+            }
+            Ok(offers)
+        }
+
+        fn prepare_required_host_work(
+            &self,
+            request: TensorBodyRequest<'_>,
+            leaf: &dyn ExecutionProvider,
+        ) -> EpResult<Option<Graph>> {
+            self.work_requests.fetch_add(1, Ordering::SeqCst);
+            self.native.prepare_required_host_work(request, leaf)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.compiles.fetch_add(1, Ordering::SeqCst);
+            self.native.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "priced-mixed-split-covers",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture, and the callback writes exactly
+    // three counters during the call without retaining the pointer.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let claims = || {
+        let mut result = [0; 3];
+        unsafe { counts(result.as_mut_ptr()) };
+        result[1]
+    };
+    let (fixture, ledger, stats) = deferred_region_provider(path, "priced-relu");
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    graph.add_input(x);
+    let mut input = x;
+    let [head, bridge, denied, _, optional, end] = ["Relu", "Add", "Relu", "Add", "Relu", "Add"]
+        .map(|op| {
+            let output = graph.create_named_value(
+                format!("edge_{}", input.0),
+                DataType::Float32,
+                static_shape([1]),
+            );
+            let inputs = vec![Some(input); if op == "Add" { 2 } else { 1 }];
+            let node = graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
+            input = output;
+            node
+        });
+    graph.add_output(input);
+    let weights = weights();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let host_compiles = Arc::new(AtomicUsize::new(0));
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SplitCostCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                denied: [denied],
+                optional: [optional],
+                work_requests: requests.clone(),
+                compiles: host_compiles.clone(),
+            })),
+    );
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let host_key = DeviceKey::from(DeviceId::cpu());
+    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Custom(42), 7));
+    let mut model = PlacementCostModel::new();
+    for (key, bandwidth) in [(host_key.clone(), 1.0e3), (device_key.clone(), 1.0e9)] {
+        let mut profile = DeviceProfile::new("synthetic arbitration calibration");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e9);
+        profile.launch_overhead = Some(Duration::ZERO);
+        model.set_hardware_profile(
+            key,
+            EpHardwareProfile::from_device_profile(profile)
+                .with_dispatch_overhead(Duration::from_micros(1)),
+        );
+    }
+    let link = TransferProfile {
+        latency_base: Some(Duration::from_micros(1)),
+        pageable_bandwidth: Some(1.0e9),
+        ..Default::default()
+    };
+    model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
+    let incomplete = model.clone();
+    model.set_transfer_profile(host_key, device_key, link);
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let mut priority_claims = None;
+    for (calibration, ranked) in [
+        (None, false),
+        (Some(incomplete), false),
+        (Some(model), true),
+    ] {
+        let before_compile = stats()[3];
+        let before_host_compile = host_compiles.load(Ordering::SeqCst);
+        let before_claim = claims();
+        let before_work = requests.load(Ordering::SeqCst);
+        let mut builder = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
+            )
+            .option("optimization", "none")
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([head].into()), EpId(0))
+                    .pin_region(crate::RegionSelector::Nodes([bridge, end].into()), EpId(1)),
+            );
+        if let Some(model) = calibration {
+            builder = builder.placement_cost_model(model);
+        }
+        let built = builder.build();
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(built.is_err());
+            assert_eq!(stats()[3], before_compile);
+            continue;
+        }
+        let mut session = built.expect("both candidates split the work into closed regions");
+        let plan = session.heterogeneous_plan().unwrap();
+        let report = session.placement_plan().unwrap();
+        assert_eq!(plan.node_placement, report.heterogeneous.node_placement);
+        assert_eq!(plan.node_placement[&denied], EpId(0));
+        assert_eq!(plan.node_placement[&optional], EpId(u32::from(!ranked)));
+        assert_eq!(report.selected_by_region_cost, ranked);
+        assert_eq!(report.total_estimated_time.is_some(), ranked);
+        assert_eq!(
+            requests.load(Ordering::SeqCst) - before_work,
+            if ranked { 4 } else { 0 }
+        );
+        let x = Tensor::from_f32(&[1], &[2.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [16.]);
+        drop(session);
+        assert_eq!(stats()[3] - before_compile, if ranked { 3 } else { 2 });
+        assert_eq!(
+            host_compiles.load(Ordering::SeqCst) - before_host_compile,
+            if ranked { 3 } else { 2 },
+        );
+        if !ranked {
+            let count = claims() - before_claim;
+            assert_eq!(
+                count,
+                *priority_claims.get_or_insert(count),
+                "incomplete calibration must not probe alternate split covers"
+            );
+        }
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn partially_pinned_device_host_placement_can_split_the_remainder() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "partial-pins-split-remainder",

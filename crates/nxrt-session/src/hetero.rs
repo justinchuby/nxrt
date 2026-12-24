@@ -335,13 +335,34 @@ impl HeterogeneousPlan {
         }
     }
 
-    pub(crate) fn collect_mixed_host_work(&mut self, source: &Graph) -> Result<()> {
+    pub(crate) fn collect_mixed_host_work(
+        &mut self,
+        source: &Graph,
+        cache: &mut MixedHostWorkCache,
+    ) -> Result<()> {
         for region in &mut self.partitions {
-            if let PartitionExecution::CompiledHost(offer) = &mut region.execution
-                && offer.claim.lowered_work.is_none()
-                && let Some(work) = offer.required_host_work(source)?
-            {
-                Arc::make_mut(&mut offer.claim).lowered_work = Some(work);
+            let PartitionExecution::CompiledHost(offer) = &mut region.execution else {
+                continue;
+            };
+            if offer.claim.lowered_work.is_some() {
+                continue;
+            }
+            // Exact assignments can query the same offer again. Cache its
+            // ordered source boundary, not the identity of the new allocation.
+            let key = MixedHostWorkKey {
+                ep: offer.ep,
+                nodes: offer.claim.node_ids.clone(),
+                inputs: offer.claim.input_values.clone(),
+                outputs: offer.claim.output_values.clone(),
+            };
+            let work = match cache.entries.entry(key) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(offer.required_host_work(source)?)
+                }
+            };
+            if let Some(work) = work {
+                Arc::make_mut(&mut offer.claim).lowered_work = Some(Arc::clone(work));
             }
         }
         Ok(())
@@ -367,6 +388,20 @@ impl HeterogeneousPlan {
         self.host_preparation = Some(preparation);
         Ok(())
     }
+}
+
+/// Scoped to one mixed comparison and its immutable source and providers.
+#[derive(Default)]
+pub(crate) struct MixedHostWorkCache {
+    entries: HashMap<MixedHostWorkKey, Option<Arc<[KernelStructure]>>>,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct MixedHostWorkKey {
+    ep: EpId,
+    nodes: Vec<NodeId>,
+    inputs: Vec<ValueId>,
+    outputs: Vec<ValueId>,
 }
 
 fn shares_host_boundary(
@@ -1728,22 +1763,24 @@ impl SessionPlan {
         Ok(Some((plugin, device, scratch)))
     }
 
-    pub(crate) fn plan_pinned_device_host_cover(
+    /// Visit admitted covers without compiling. A false visitor result stops
+    /// both recovery and the caller's remaining assignment proposals.
+    pub(crate) fn visit_pinned_device_host_covers(
         graph: &Arc<Graph>,
         weights: &Arc<WeightStore>,
-        host: &ProviderPlacement,
-        device: &ProviderPlacement,
+        [host, device]: [&ProviderPlacement; 2],
         placement: &HashMap<NodeId, EpId>,
         build: &DeviceBuild<'_>,
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
-    ) -> Result<Option<HeterogeneousPlan>> {
+        mut visit: impl FnMut(HeterogeneousPlan) -> Result<bool>,
+    ) -> Result<bool> {
         let Some((plugin, device_id, _)) = Self::pinned_device_registration(device)? else {
-            return Ok(None);
+            return Ok(true);
         };
         if !Arc::ptr_eq(plugin.host_context(), &host.provider)
             || host.provider.requires_exclusive_graph_claim()
         {
-            return Ok(None);
+            return Ok(true);
         }
         let mut providers = [host.clone(), device.clone()];
         validate_region_source(graph, &providers, build.limits)?;
@@ -1753,7 +1790,7 @@ impl SessionPlan {
             Ok(geometry) => geometry,
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                 tracing::trace!(%placement_summary, "declining pinned Device/Host geometry");
-                return Ok(None);
+                return Ok(true);
             }
             Err(error) => return Err(error),
         };
@@ -1873,7 +1910,10 @@ impl SessionPlan {
                 .into_iter()
                 .map(SourceRegionClaim::from)
                 .collect();
-            return confirm(claims, None, None);
+            return match confirm(claims, None, None)? {
+                Some(plan) => visit(plan),
+                None => Ok(true),
+            };
         }
 
         // Reserve members without imposing a Device region boundary.
@@ -1891,7 +1931,7 @@ impl SessionPlan {
             .collect();
         let offers = Self::query_host_cut_offers(graph, weights, host, &retained, build)?;
         let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
-        let mut winner = None;
+        let mut keep_searching = true;
         visit_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers, |regions| {
             let retained: Vec<_> = regions.iter().map(|part| part.nodes.as_slice()).collect();
             let claims =
@@ -1909,21 +1949,17 @@ impl SessionPlan {
                 return Ok(true);
             }
             if let Some(plan) = confirm(claims, Some(regions), Some(&mut remaining))? {
-                winner = Some(plan);
-                return Ok(false);
+                keep_searching = visit(plan)?;
+                if !keep_searching {
+                    return Ok(false);
+                }
             }
             if remaining == 0 {
                 tracing::debug!("split remainder exhausted the Device probe budget");
             }
             Ok(remaining != 0)
         })?;
-        if winner.is_none() {
-            tracing::trace!(
-                ep = host.ep.0,
-                "no schedulable Host offers and Device complement cover the pinned source members"
-            );
-        }
-        Ok(winner)
+        Ok(keep_searching)
     }
 
     fn accept_pinned_geometry(result: Result<()>) -> Result<bool> {

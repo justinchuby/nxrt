@@ -246,11 +246,12 @@ partition pin rationale.
 If neither provider can take the entire remainder, the planner covers Host
 pins before adding optional Host offers, then asks Device to confirm the exact
 complement. Device pins reserve nodes without forcing them into one region.
-If a complement declines, the planner can try another Host selection that
-covers the pins. After the greedy extensions decline, bounded recovery may
-choose different optional Host offers or leave that work for Device. Recovery
-alternatives share one Device probe budget, and no region compiles until a
-complete cover is admitted.
+Bounded recovery can try other Host selections covering the pins or leave
+optional work to Device. When an explicit model can price the first admitted
+split cover completely, recovery can select a cheaper complete split under
+the same comparison rules. Otherwise the first admitted cover wins. All
+recovery alternatives share one Device probe budget, and no region compiles
+until that search selects a complete cover.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured

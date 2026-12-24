@@ -41,7 +41,8 @@ use nxrt_memory_governor::MemoryGovernor;
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
-    DeviceBuild, HeterogeneousPlan, HostRegionOffers, ProviderPlacement, plan_assigned,
+    DeviceBuild, HeterogeneousPlan, HostRegionOffers, MixedHostWorkCache, ProviderPlacement,
+    plan_assigned,
 };
 use crate::session_plan::SessionPlan;
 
@@ -1181,6 +1182,7 @@ impl PlacementPlanner {
                         let compare = context.compare_unpinned_covers && !unassigned.is_empty();
                         let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
                         let mut selected_by_cost = false;
+                        let mut host_work = MixedHostWorkCache::default();
                         for remainder in
                             proposals
                                 .into_iter()
@@ -1202,37 +1204,40 @@ impl PlacementPlanner {
                             {
                                 continue;
                             }
-                            let Some(mut plan) = SessionPlan::plan_pinned_device_host_cover(
+                            let mut admitted = false;
+                            let keep_searching = SessionPlan::visit_pinned_device_host_covers(
                                 &source,
                                 context.weights,
-                                host,
-                                device,
+                                [host, device],
                                 &assignment,
                                 &build,
                                 admits_hardware,
-                            )?
-                            else {
+                                |mut plan| {
+                                    admitted = true;
+                                    let mut cost = self.lowered_cover_cost(&source, &plan)?;
+                                    if compare && Self::can_complete_mixed_cost(&plan, &cost) {
+                                        plan.collect_mixed_host_work(&source, &mut host_work)?;
+                                        cost = self.lowered_cover_cost(&source, &plan)?;
+                                    }
+                                    if best.as_ref().is_none_or(|(_, winner)| {
+                                        compare && cost.is_cheaper_than(winner)
+                                    }) {
+                                        selected_by_cost = best.is_some();
+                                        best = Some((plan, cost));
+                                    }
+                                    Ok(compare
+                                        && best.as_ref().is_some_and(|(_, winner)| {
+                                            winner.comparable_time().is_some()
+                                        }))
+                                },
+                            )?;
+                            if !admitted {
                                 tracing::trace!(
                                     ep = ?remainder,
                                     "no closed Device/Host cover for the pinned remainder"
                                 );
-                                continue;
-                            };
-                            let mut cost = self.lowered_cover_cost(&source, &plan)?;
-                            let compare = compare && remainder.is_some();
-                            if compare && Self::can_complete_mixed_cost(&plan, &cost) {
-                                plan.collect_mixed_host_work(&source)?;
-                                cost = self.lowered_cover_cost(&source, &plan)?;
                             }
-                            let comparable = cost.comparable_time().is_some();
-                            if best
-                                .as_ref()
-                                .is_none_or(|(_, winner)| compare && cost.is_cheaper_than(winner))
-                            {
-                                selected_by_cost = best.is_some();
-                                best = Some((plan, cost));
-                            }
-                            if !compare || !comparable {
+                            if !keep_searching {
                                 break;
                             }
                         }
