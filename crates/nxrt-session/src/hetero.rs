@@ -1139,6 +1139,30 @@ pub fn plan_with_selected_host_regions(
                 }
                 other => SessionError::from(other),
             })?;
+        let mut retained_nodes = HashSet::new();
+        let mut value_to_partition = HashMap::new();
+        for (index, region) in regions.iter().enumerate() {
+            for &node in &region.nodes {
+                retained_nodes.insert(node);
+                for output in source.node(node).output_values() {
+                    value_to_partition.insert(output, index);
+                }
+            }
+        }
+        validate_partition_ports(
+            &source,
+            &regions,
+            &value_to_partition,
+            source
+                .nodes()
+                .keys()
+                .filter(|id| !retained_nodes.contains(id)),
+        )
+        .map_err(
+            |placement_summary| SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary,
+            },
+        )?;
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         select_priority_regions(
             &source,
@@ -4226,12 +4250,13 @@ fn validate_partition_ports(
     graph: &Graph,
     partitions: &[Partition],
     value_to_partition: &HashMap<ValueId, usize>,
-) -> Result<()> {
+    uncovered_nodes: impl Iterator<Item = NodeId>,
+) -> std::result::Result<(), String> {
     let invalid = |index: usize, reason: String| {
-        SessionError::Internal(format!(
+        format!(
             "selected region #{index} on EpId({}) has an invalid source boundary: {reason}",
             partitions[index].ep.0,
-        ))
+        )
     };
     let mut inputs = Vec::with_capacity(partitions.len());
     let mut outputs = Vec::with_capacity(partitions.len());
@@ -4287,14 +4312,16 @@ fn validate_partition_ports(
         Ok(())
     };
     let captures = graph.captured_inputs_by_node();
+    let dependencies = |node| {
+        graph
+            .node(node)
+            .input_values()
+            .chain(captures.get(&node).into_iter().flatten().copied())
+    };
     for (index, part) in partitions.iter().enumerate() {
         let mut read_ports = HashSet::with_capacity(part.inputs.len());
         for &node in &part.nodes {
-            for id in graph
-                .node(node)
-                .input_values()
-                .chain(captures.get(&node).into_iter().flatten().copied())
-            {
+            for id in dependencies(node) {
                 let producer = value_to_partition.get(&id).copied();
                 if producer == Some(index) {
                     continue;
@@ -4323,6 +4350,11 @@ fn validate_partition_ports(
                     id.0,
                 ),
             ));
+        }
+    }
+    for id in uncovered_nodes.flat_map(dependencies) {
+        if let Some(&producer) = value_to_partition.get(&id) {
+            require_output(producer, id)?;
         }
     }
     for &output in graph.outputs() {
@@ -4382,7 +4414,8 @@ fn plan_selected_regions(
         )));
     }
 
-    validate_partition_ports(graph, &partitions, &value_to_partition)?;
+    validate_partition_ports(graph, &partitions, &value_to_partition, std::iter::empty())
+        .map_err(SessionError::Internal)?;
     let partitions = order_partitions(graph, partitions, &value_to_partition)?;
 
     // Rebuild the value→partition map against the topological order.
