@@ -96,6 +96,8 @@ pub(crate) enum DeviceOffers<'a> {
     },
 }
 
+pub(crate) const MAX_OPTIONAL_DEVICE_REGION_PROBES: usize = 64;
+
 enum StrictDeviceRegions<'a> {
     Remaining {
         retained: &'a [&'a [NodeId]],
@@ -641,7 +643,7 @@ impl PluginExecutionProvider {
         )?;
         // Isolating a proposal currently clones source arenas; bound this
         // optional search rather than probing every leaf of a large miss.
-        let mut remaining_probes = 64;
+        let mut remaining_probes = MAX_OPTIONAL_DEVICE_REGION_PROBES;
         let mut confirm = |candidate: &SubgraphClaim| -> nxrt_ep_api::Result<_> {
             if remaining_probes == 0 {
                 return Ok(None);
@@ -865,6 +867,8 @@ impl PluginExecutionProvider {
                     false,
                     stream_aware,
                 ));
+            } else if exact {
+                break;
             }
         }
         Ok(offers)

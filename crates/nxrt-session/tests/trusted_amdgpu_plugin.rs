@@ -119,7 +119,10 @@ fn governed_rocm_orders_device_regions_around_a_listed_host()
     check_rocm_device_host_device(true)
 }
 
-struct HostGapCompiler(nxrt_executor::NativeGraphCompiler);
+struct HostGapCompiler {
+    native: nxrt_executor::NativeGraphCompiler,
+    only_neg: bool,
+}
 
 impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
     fn claim_graph(
@@ -127,7 +130,7 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         graph: &Graph,
         leaf: &dyn nxrt_ep_api::ExecutionProvider,
     ) -> nxrt_ep_api::Result<Vec<NodeId>> {
-        self.0.claim_graph(graph, leaf)
+        self.native.claim_graph(graph, leaf)
     }
 
     fn claim_host_regions(
@@ -144,8 +147,25 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         if retained.is_empty() {
             return Ok(Vec::new());
         }
-        self.0
-            .claim_host_regions(graph, leaf, retained, storage, scope, search)
+        let reserved: Vec<_> = if self.only_neg {
+            graph
+                .nodes()
+                .iter()
+                .filter(|(id, node)| {
+                    node.op_type != "Neg" && !retained.iter().any(|region| region.contains(id))
+                })
+                .map(|(id, _)| [id])
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let retained: Vec<_> = retained
+            .iter()
+            .copied()
+            .chain(reserved.iter().map(|nodes| nodes.as_slice()))
+            .collect();
+        self.native
+            .claim_host_regions(graph, leaf, &retained, storage, scope, search)
     }
 
     fn compile_host_region(
@@ -154,7 +174,15 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         leaf: Arc<dyn nxrt_ep_api::ExecutionProvider>,
         context: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
-        self.0.compile_host_region(request, leaf, context)
+        assert!(
+            !self.only_neg
+                || request
+                    .nodes
+                    .iter()
+                    .all(|&id| request.graph.node(id).op_type == "Neg"),
+            "only a selected Neg region should compile"
+        );
+        self.native.compile_host_region(request, leaf, context)
     }
 
     fn compile(
@@ -164,7 +192,7 @@ impl nxrt_ep_api::GraphKernelCompiler for HostGapCompiler {
         shapes: &[Vec<usize>],
         opset: u64,
     ) -> nxrt_ep_api::Result<Box<dyn nxrt_ep_api::Kernel>> {
-        self.0.compile(request, leaf, shapes, opset)
+        self.native.compile(request, leaf, shapes, opset)
     }
 }
 
@@ -204,9 +232,13 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
         let weights = Arc::new(nxrt_loader::WeightStore::new());
         let host = Arc::new(
             CpuExecutionProvider::initialized_with_resources(Default::default())?
-                .with_host_region_compiler(Arc::new(HostGapCompiler(
-                    nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default()),
-                ))),
+                .with_host_region_compiler(Arc::new(HostGapCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(
+                        weights.clone(),
+                        Default::default(),
+                    ),
+                    only_neg: false,
+                })),
         );
         let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
         let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
@@ -478,6 +510,73 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         drop(session);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(HostGapCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                only_neg: true,
+            })),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    let mut input = x;
+    let nodes = ["Abs", "Neg", "Abs", "Neg"].map(|op| {
+        let output = graph.create_named_value(
+            format!("edge_{}", input.0),
+            DataType::Float32,
+            static_shape([2]),
+        );
+        let node = graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+        input = output;
+        node
+    });
+    graph.set_outputs(vec![input]);
+    let mut session = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(device))
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+                .pin_region(RegionSelector::Nodes([nodes[1]].into()), EpId(0)),
+        )
+        .build()?;
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.transfers.len(), 3);
+    assert_eq!(plan.partitions.len(), nodes.len());
+    for (index, part) in plan.partitions.iter().enumerate() {
+        let on_device = index % 2 == 0;
+        assert_eq!(part.nodes, [nodes[index]]);
+        assert_eq!(part.ep, EpId(u32::from(on_device)));
+        assert_eq!(
+            part.device,
+            if on_device {
+                nxrt_ir::DeviceId::new(DeviceType::Rocm, 0)
+            } else {
+                nxrt_ir::DeviceId::cpu()
+            }
+        );
+    }
+    let x = Tensor::from_f32(&[2], &[-3., 2.])?;
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-3., -2.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     Ok(())
 }
 
