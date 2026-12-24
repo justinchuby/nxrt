@@ -254,7 +254,9 @@ declared Float32 weights. Its classifier averages final patch tokens, excluding
 the class token.
 
 `import_clip_vision_checkpoint` accepts original Float32 `CLIPVisionModel`,
-`CLIPVisionModelWithProjection`, or the vision tower of a paired `CLIPModel`.
+`CLIPVisionModelWithProjection`, standalone `ChineseCLIPVisionModel`, or the
+vision tower of a paired `CLIPModel`. The ChineseCLIP route returns unprojected
+features and does not import the paired retrieval model.
 Supply normalized square RGB pixels at the original size. The graph returns
 all final token rows without post-normalization, and either a normalized CLS
 pooler row or its raw `image_embeds` projection. These are not L2-normalized

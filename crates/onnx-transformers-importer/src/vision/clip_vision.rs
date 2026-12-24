@@ -27,6 +27,8 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("clip_vision_model")
     .with_explicit_component("import_clip_vision_checkpoint");
+pub(crate) const CHINESE: FamilyRegistration = FamilyRegistration::new("chinese_clip_vision_model")
+    .with_explicit_component("import_clip_vision_checkpoint");
 
 const MODEL: &str = "CLIPForImageClassification";
 const PATCH: &str = "embeddings.patch_embedding.weight";
@@ -39,8 +41,9 @@ pub struct ImportedClipVision {
     pub projected_width: Option<usize>,
 }
 
-/// Import standalone CLIP vision features or the vision tower of a paired
-/// checkpoint. `pixel_values` is normalized Float32 `[batch, 3, size, size]`.
+/// Import standalone CLIP or ChineseCLIP vision features, or the vision tower
+/// of a paired CLIP checkpoint. `pixel_values` is normalized Float32
+/// `[batch, 3, size, size]`.
 /// The vision backbone emits the full, unnormalized token sequence. A separate
 /// CLS-only LayerNorm and optional projection produce the pooled output.
 pub fn import_clip_vision_checkpoint(
@@ -140,8 +143,28 @@ impl TowerProfile {
                 };
                 (geometry(c, None, model)?, projected_width, false)
             }
+            "chinese_clip_vision_model" => {
+                let c: VisionConfig = serde_json::from_slice(bytes)
+                    .context("read standalone ChineseCLIPVisionModel config.json")?;
+                ensure!(
+                    c.architectures
+                        .as_deref()
+                        .is_none_or(|names| names == ["ChineseCLIPVisionModel"]),
+                    "chinese_clip_vision_model requires ChineseCLIPVisionModel, not a paired retrieval checkpoint"
+                );
+                (
+                    geometry_for(
+                        c,
+                        None,
+                        "ChineseCLIPVisionModel",
+                        "chinese_clip_vision_model",
+                    )?,
+                    None,
+                    false,
+                )
+            }
             model => anyhow::bail!(
-                "CLIP vision model_type={model:?} is unsupported; supply an original standalone CLIP vision tower or paired CLIPModel"
+                "CLIP vision model_type={model:?} is unsupported; supply an original standalone CLIP or ChineseCLIP vision tower or paired CLIPModel"
             ),
         };
         ensure!(
@@ -358,6 +381,15 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
 }
 
 fn geometry(v: VisionConfig, outer_dtype: Option<DataType>, model: &str) -> Result<Geometry> {
+    geometry_for(v, outer_dtype, model, "clip_vision_model")
+}
+
+fn geometry_for(
+    v: VisionConfig,
+    outer_dtype: Option<DataType>,
+    model: &str,
+    expected_model_type: &str,
+) -> Result<Geometry> {
     if let Some(key) = v
         .metadata
         .keys()
@@ -370,8 +402,8 @@ fn geometry(v: VisionConfig, outer_dtype: Option<DataType>, model: &str) -> Resu
     ensure!(
         v.model_type
             .as_deref()
-            .is_none_or(|t| t == "clip_vision_model"),
-        "{model} vision model_type must be \"clip_vision_model\"; restore the original CLIP tower"
+            .is_none_or(|t| t == expected_model_type),
+        "{model} vision model_type must be {expected_model_type:?}; restore the original vision tower"
     );
     ensure!(
         v.output_attentions != Some(true)

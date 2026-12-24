@@ -122,6 +122,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     clip::REGISTRATION,
     clip_text::REGISTRATION,
     clip_vision::REGISTRATION,
+    clip_vision::CHINESE,
     convbert::REGISTRATION,
     FamilyRegistration::new("convnext").with_vision(convnext::prepare),
     FamilyRegistration::new("convnextv2").with_vision(convnext::prepare_v2),
