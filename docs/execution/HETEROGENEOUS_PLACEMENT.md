@@ -195,6 +195,9 @@ compiled-cover pricing.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.
+An intermediate with symbolic extents does not force whole-graph placement:
+it can stay private to a selected region with fixed ports. A symbolic port
+or a shape symbol or relation spanning regions still prevents that cut.
 Without an explicit lowered-cost comparison, an unpinned list keeps its first
 admitted cover and does not request optional work estimates. During cost
 comparison, if the first admitted cover has unknown or lower-bound cost, it
@@ -314,13 +317,15 @@ existing planner remains in charge. For a graph with private control-flow bodies
 the comparison requires an exact whole offer from every eligible owner instead
 of independent node offers. It compares the declared whole programs without cuts
 or transfers, even when mixed placement is disabled.
-An unpinned graph without model-local function calls or exclusive candidates can
-also compare exact whole offers when its Host ports are fixed and a private
-dynamic edge prevents independent offers. Exclusive providers retain their
+When standalone alternatives must be preserved, an unpinned graph without
+model-local function calls or exclusive candidates can also compare exact
+whole offers when its Host ports are fixed and a private dynamic edge
+prevents independent offers. Exclusive providers retain their
 existing whole-offer path. An unused symbolic result does not disable split comparison.
-This keeps budgeted or governed allocation on its existing path and can run
-with mixed placement disabled. An unpriced priority cover leaves legacy
-placement in charge; an unpriced alternative cannot displace a priced winner.
+That whole-offer shortcut keeps budgeted or governed allocation on its existing
+path and can run with mixed placement disabled. An unpriced priority cover
+leaves legacy placement in charge on that path. Compile-only cohorts can still
+select an unpriced split cover by priority.
 With mixed placement enabled, providers requiring exclusive ownership can
 also compete on an unpinned graph with exact whole offers. Their partial offers
 never enter a mixed cover. A missing exact offer keeps legacy placement, and

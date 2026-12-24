@@ -1141,18 +1141,6 @@ impl PlacementPlanner {
         };
         let unpinned = pinned.is_empty();
         let whole_only = !source.subgraphs().is_empty();
-        let compare_whole_programs = whole_only
-            || (unpinned
-                && context.compare_unpinned_covers
-                && !restricted_allocator
-                && !nxrt_executor::contains_model_function_calls(&source)
-                // Exclusive candidates can already supply a whole offer
-                // without independent node offers, even on a dynamic graph.
-                && !self.candidates.iter().any(|candidate| {
-                    !hard.excluded.contains(&candidate.ep)
-                        && candidate.provider.requires_exclusive_graph_claim()
-                })
-                && crate::hetero::has_private_dynamic_host_edge(&source));
         let exclusive_host = |candidate: &EpCandidate| {
             candidate.provider.requires_exclusive_graph_claim()
                 && implicit_host_compiler(candidate.provider.as_ref())
@@ -1360,11 +1348,6 @@ impl PlacementPlanner {
         if owners.is_empty() {
             return Ok(None);
         }
-        let can_compare_covers = if compare_whole_programs {
-            unpinned
-        } else {
-            can_compete
-        };
         let candidates: HashMap<_, _> = self
             .candidates
             .iter()
@@ -1386,6 +1369,24 @@ impl PlacementPlanner {
         // A compile-only cohort has no legacy leaf assignment to preserve.
         // Compare its complete covers even without singleton offers or prices.
         let region_only_comparison = fixed_owner.is_none() && region_only_owners;
+        // The private-edge shortcut avoids rebuilding a standalone baseline
+        // for legacy candidates. It must not forbid closed split offers when
+        // the compile-only cohort already checks its region boundaries.
+        let compare_whole_programs = whole_only
+            || (unpinned
+                && context.compare_unpinned_covers
+                && !restricted_allocator
+                && !(can_compete && region_only_comparison)
+                && !nxrt_executor::contains_model_function_calls(&source)
+                && !owners
+                    .iter()
+                    .any(|ep| candidates[ep].provider.requires_exclusive_graph_claim())
+                && crate::hetero::has_private_dynamic_host_edge(&source));
+        let can_compare_covers = if compare_whole_programs {
+            unpinned
+        } else {
+            can_compete
+        };
         if fixed_owner.is_none()
             && (!can_compare_covers
                 || (unpinned
@@ -1416,7 +1417,7 @@ impl PlacementPlanner {
         }
         nxrt_loader::validate_native_source(&source)?;
         let analyses = analyses.unwrap_or_else(|| analyze_graph(&source, self.control.phase).nodes);
-        let shapes = if fixed_owner.is_some() || compare_whole_programs {
+        let shapes = if fixed_owner.is_some() || compare_whole_programs || region_only_comparison {
             // Host cover validation proves all exposed ports static before
             // compilation. Each provider owns its private symbolic geometry.
             ShapeAdmission::StaticRegionPorts
