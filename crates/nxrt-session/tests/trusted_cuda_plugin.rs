@@ -2432,7 +2432,7 @@ fn check_mixed_capture_host_consumer(
     }
     graph.set_outputs(outputs);
 
-    let (mut cover, _) = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
+    let (mut cover, ledger) = build_mixed_capture_fixture(&graph, &device_regions, consumer, None)?;
     let plan = cover.heterogeneous_plan().expect("mixed Device placement");
     let transfers = &plan.transfers;
     assert_eq!(transfers.len(), 1 + usize::from(later_device_consumer));
@@ -2446,14 +2446,14 @@ fn check_mixed_capture_host_consumer(
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
     for (run, values) in [[-1_f32, 1.], [2., -2.], [0., 4.]].into_iter().enumerate() {
-        if run == 1 {
+        if later_device_consumer && run == 1 {
             lane.enable_fixed_sequence_capture()?;
         }
         let _span = trace.span("test.mixed_capture", "test");
         let x = Tensor::from_f32(&[2], &values)?;
         let outputs = if run == 2 {
             assert!(lane.run(&[]).is_err());
-            lane.run_host_inputs(&[("x", x.borrow_host()?)])?
+            lane.run_scoped_host_inputs(&[("x", x.borrow_host()?)])?
         } else {
             lane.run(&[("x", &x)])?
         };
@@ -2527,6 +2527,40 @@ fn check_mixed_capture_host_consumer(
         if later_device_consumer { 0 } else { 2 * calls },
         "one readback per captured output; Relu publication reuses the Host consumer's readback"
     );
+    if !later_device_consumer {
+        assert!(lane.retire_fixed_sequence_capture(0)?);
+        let before = events.events().len();
+        let span = trace.span("test.mixed_capture_after_retirement", "test");
+        let x = Tensor::from_f32(&[2], &[-3., 2.])?;
+        let outputs = lane.run_scoped_host_inputs(&[("x", x.borrow_host()?)])?;
+        drop(span);
+        assert_eq!(outputs[1].to_vec_f32(), [0., 2.]);
+        for (actual, expected) in outputs[2]
+            .to_vec_f32()
+            .into_iter()
+            .zip([0_f32, 2.].map(|x| x.exp().ln_1p()))
+        {
+            assert!((actual - expected).abs() <= 2e-6);
+        }
+        assert_eq!(lane.captured_device_sequence_count(), 0);
+        let events = events.events();
+        let dispatches: Vec<_> = events[before..]
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event.name.as_str(),
+                    "session.fixed_device_sequence_run"
+                        | "session.fixed_device_sequence_prepare"
+                        | "session.device_sequence_replay"
+                )
+            })
+            .map(|event| event.name.as_str())
+            .collect();
+        assert_eq!(dispatches, ["session.fixed_device_sequence_run"]);
+    }
+    drop(lane);
+    drop(cover);
+    wait_for_device_charge(&ledger, 0);
     Ok(())
 }
 
