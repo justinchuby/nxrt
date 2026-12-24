@@ -22363,6 +22363,16 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
             .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
             .unwrap()
     };
+    let read_build_counts = unsafe {
+        image
+            .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+            .unwrap()
+    };
+    let build_counts = || {
+        let mut counts = [0; 3];
+        unsafe { read_build_counts(counts.as_mut_ptr()) };
+        counts
+    };
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let [x, z, left, right, clamped] = ["x", "z", "left", "right", "clamped"]
@@ -22451,9 +22461,16 @@ fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
 
     unsafe { set_decline(0) };
     let mut remaining = 3;
+    let before = build_counts();
     let recovered = search(&full, &unpinned, &mut remaining)
         .unwrap()
         .expect("one exact decline in a full raw union leaves a Host remainder");
+    let after = build_counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [2, 3, 0],
+        "raw discovery and both exact callbacks need two runtimes and no Compile"
+    );
     assert_eq!(remaining, 0);
     assert_eq!(recovered.node_placement[&order[0]], EpId(0));
     assert_eq!(recovered.node_placement[&order[1]], EpId(1));
