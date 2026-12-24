@@ -3977,10 +3977,27 @@ struct LeafDecline<'a> {
     reason: Cow<'static, str>,
 }
 
+fn standard_region_domain(node: &Node) -> bool {
+    node.is_default_domain() || node.domain() == "ai.onnx.ml"
+}
+
 pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
-    graph.nodes().values().all(|node| {
-        (node.is_default_domain() || node.domain() == "ai.onnx.ml") && !node.has_runtime_artifact()
-    }) && !nxrt_executor::contains_model_function_calls(graph)
+    graph
+        .nodes()
+        .values()
+        .all(|node| standard_region_domain(node) && !node.has_runtime_artifact())
+        && !nxrt_executor::contains_model_function_calls(graph)
+}
+
+pub(crate) fn is_flat_host_region_source(graph: &Graph) -> bool {
+    graph.subgraphs().is_empty()
+        && graph.nodes().values().all(|node| {
+            !node.has_runtime_artifact()
+                && (standard_region_domain(node)
+                    || graph
+                        .model_functions
+                        .contains_key(&nxrt_ir::ModelFunctionKey::from_node(node)))
+        })
 }
 
 pub(crate) fn requires_closed_source_regions(provider: &dyn ExecutionProvider) -> bool {
