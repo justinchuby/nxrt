@@ -248,6 +248,7 @@ pub(super) fn explicit_mixed_cpu_owner(
 fn ordered_closed_region_candidates<'a>(
     graph: &Graph,
     slots: &'a [ProviderPlacement],
+    allow_live_functions: bool,
 ) -> Option<(&'a [ProviderPlacement], bool)> {
     let (_, requested) = slots.split_last()?;
     // A non-Host binding could trigger a separate Host retry.
@@ -263,9 +264,14 @@ fn ordered_closed_region_candidates<'a>(
         return None;
     }
     let plain_source = crate::hetero::is_plain_region_source(graph);
-    // Private artifacts and model-local functions need the compatibility path.
-    (plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(graph))
-        .then_some((requested, plain_source))
+    // Private artifacts still use compatibility. Only an audited retry
+    // without a terminal fallback can split a live function source.
+    (plain_source
+        || crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
+        || (allow_live_functions
+            && crate::hetero::is_unprepared_region_source(graph)
+            && crate::hetero::is_flat_host_region_source(graph)))
+    .then_some((requested, plain_source))
 }
 
 #[cfg(test)]
@@ -746,7 +752,7 @@ fn build_ordered_with_policy(
         if compiled_host_eligible && let Some(exec) = try_host_cover(&slots)? {
             return Ok(exec);
         }
-        let try_device_cover = || {
+        let try_device_cover = |audit_function_cuts| {
             #[cfg(test)]
             crate::hetero::note_ordered_device_cover_attempt();
             mixed::try_build_ordered_device_host_cover(
@@ -755,12 +761,13 @@ fn build_ordered_with_policy(
                 &slots,
                 placement_mode,
                 &selected,
+                audit_function_cuts,
             )
         };
         let mut custom_device_declined = false;
         if !primary_has_legacy_whole_fallback
             && let Some((requested, plain_source)) =
-                ordered_closed_region_candidates(&graph, &slots)
+                ordered_closed_region_candidates(&graph, &slots, no_terminal_whole_fallback)
         {
             let has_resident_device = || {
                 requested.iter().any(|slot| {
@@ -780,7 +787,7 @@ fn build_ordered_with_policy(
                         .graph(&graph, 0)?;
                 }
                 // The implicit CPU cannot run the graph alone.
-                return try_device_cover()?.ok_or(primary_decline);
+                return try_device_cover(false)?.ok_or(primary_decline);
             }
             if no_terminal_whole_fallback && compiled_host_eligible && has_resident_device() {
                 match crate::hetero::ordered_legacy_shape_refusal(&graph) {
@@ -792,7 +799,9 @@ fn build_ordered_with_policy(
                             nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                                 .graph(&graph, 0)?;
                         }
-                        if let Some(exec) = try_device_cover()? {
+                        if let Some(exec) =
+                            try_device_cover(nxrt_executor::contains_model_function_calls(&graph))?
+                        {
                             return Ok(exec);
                         }
                         // Keep the legacy custom-source diagnostic on a clean
@@ -817,7 +826,7 @@ fn build_ordered_with_policy(
                         Ok(None) => {
                             nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                                 .graph(&graph, 0)?;
-                            if let Some(exec) = try_device_cover()? {
+                            if let Some(exec) = try_device_cover(false)? {
                                 return Ok(exec);
                             }
                         }
@@ -850,7 +859,7 @@ fn build_ordered_with_policy(
                             ) {
                                 return Err(decline);
                             }
-                            return try_device_cover()?.ok_or(decline);
+                            return try_device_cover(false)?.ok_or(decline);
                         }
                         Ok(Some(placement_summary)) => {
                             tracing::trace!(%placement_summary, "keeping the configured whole fallback without an eligible ordered Device retry");
@@ -923,7 +932,7 @@ fn build_ordered_with_policy(
             && (only_implicit_cpu
                 || (legacy_split_unusable && no_terminal_whole_fallback)
                 || matches!(&discovery, Err(SessionError::UnsupportedOp { .. })))
-            && let Some(exec) = try_device_cover()?
+            && let Some(exec) = try_device_cover(false)?
         {
             return Ok(exec);
         }
