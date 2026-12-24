@@ -1149,6 +1149,7 @@ impl PlacementPlanner {
             self,
             &constraints,
             fixed_owner.is_none() && !whole_only,
+            &whole_program_owners,
             |_| Ok(true),
         ) {
             Ok(selected) => {

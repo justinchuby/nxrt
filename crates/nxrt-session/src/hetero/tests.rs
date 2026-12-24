@@ -2583,19 +2583,6 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
 
 #[test]
 fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() {
-    let graph = build_chain(&["Neg", "Relu"]);
-    let cache = source_view_cache(&graph).unwrap();
-    let view = nxrt_ir::GraphView::new(&graph, &cache);
-    let members: Vec<_> = view.nodes().collect();
-    let nodes = graph.topological_order().unwrap();
-    let offer = |members: &[nxrt_ir::NodeIndex], bytes| {
-        let mut offer =
-            SourceRegionClaim::from_membership(&view, members, |n| members.contains(&n));
-        offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
-            .with_flops(0)
-            .with_launch_count(0)]));
-        offer
-    };
     let provider = |offers, exclusive| {
         let mut provider = AcceleratorEp::new(vec![]);
         provider.device = DeviceId::cpu();
@@ -2620,19 +2607,41 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
     );
     let weights = weights();
     let limits = OnnxLoadLimits::default();
-    for (whole_bytes, expected) in [
-        (Some(10), Some(([EpId(2), EpId(2)], 10))),
-        (Some(300), Some(([EpId(0), EpId(1)], 79))),
-        (None, None),
+    for (len, whole_bytes, expected) in [
+        (2, Some(10), Some(([EpId(2), EpId(2)], 10))),
+        (2, Some(300), Some(([EpId(0), EpId(1)], 79))),
+        (2, None, None),
+        (12, Some(10), Some(([EpId(2), EpId(2)], 10))),
     ] {
-        let first = provider(
-            vec![offer(&members[..1], 30), offer(&members[1..], 200)],
-            false,
-        );
-        let second = provider(
-            vec![offer(&members[..1], 200), offer(&members[1..], 30)],
-            false,
-        );
+        let mut ops = vec!["Relu"; len];
+        ops[0] = "Neg";
+        let graph = build_chain(&ops);
+        let cache = source_view_cache(&graph).unwrap();
+        let view = nxrt_ir::GraphView::new(&graph, &cache);
+        let members: Vec<_> = view.nodes().collect();
+        let nodes = graph.topological_order().unwrap();
+        let offer = |members: &[nxrt_ir::NodeIndex], bytes| {
+            let mut offer =
+                SourceRegionClaim::from_membership(&view, members, |n| members.contains(&n));
+            offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
+                .with_flops(0)
+                .with_launch_count(0)]));
+            offer
+        };
+        let independent = |head, rest| {
+            members
+                .iter()
+                .enumerate()
+                .map(|(i, member)| {
+                    offer(
+                        std::slice::from_ref(member),
+                        if i == 0 { head } else { rest },
+                    )
+                })
+                .collect()
+        };
+        let first = provider(independent(30, 200), false);
+        let second = provider(independent(200, 30), false);
         let mut extra_output = offer(&members, 2);
         extra_output
             .output_values
@@ -2671,7 +2680,10 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
                     .iter()
                     .map(|node| plan.heterogeneous.node_placement[node])
                     .collect::<Vec<_>>(),
-                owners
+                std::iter::once(owners[0])
+                    .chain(std::iter::repeat_n(owners[1], len - 1))
+                    .collect::<Vec<_>>(),
+                "owner selection on the {len}-node graph"
             );
             assert_eq!(
                 plan.total_estimated_time,

@@ -2409,7 +2409,13 @@ impl HostRegionOffers {
             .with_cost_model(model)
             .with_control(control);
         let constraints = planner.host_cover_constraints(&self.source)?;
-        self.search_with_constraints(&planner, &constraints, allow_split, admit_resources)
+        self.search_with_constraints(
+            &planner,
+            &constraints,
+            allow_split,
+            &BTreeSet::new(),
+            admit_resources,
+        )
     }
 
     pub(crate) fn search_with_constraints(
@@ -2417,6 +2423,7 @@ impl HostRegionOffers {
         planner: &PlacementPlanner,
         constraints: &crate::placement::HostCoverConstraints<'_>,
         allow_split: bool,
+        reserved_whole_owners: &BTreeSet<EpId>,
         mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
         let cache = source_view_cache(&self.source)?;
@@ -2456,6 +2463,45 @@ impl HostRegionOffers {
         let mut exclusive_decline = None;
         let mut blocked_split = false;
         let mut work_cache = HostWorkCache::new();
+        let mut evaluate = |selected: &[&HostRegionOffer]| {
+            if !ports.source_regions_are_schedulable(
+                selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
+            ) {
+                return Ok(true);
+            }
+            let regions = selected
+                .iter()
+                .map(|offer| {
+                    compiled_host_partition(
+                        &offer.provider,
+                        offer.claim.clone(),
+                        Some(&self.source),
+                    )
+                })
+                .collect();
+            let mut candidate = match self.finalize_cover(regions) {
+                Ok(candidate) => candidate,
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                    tracing::trace!(%placement_summary, "declining a complete Host cover");
+                    first_decline.get_or_insert(placement_summary);
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            };
+            if admit_resources(&candidate)? {
+                if !self.required_work_collected
+                    && self.preparation.level == crate::OptimizationLevel::None
+                {
+                    self.collect_admitted_work(&mut candidate, &mut work_cache)?;
+                }
+                self.consider_cover(planner, &mut best, candidate)?;
+            }
+            // An unpriced or lower-bound winner can never be displaced.
+            Ok(best
+                .as_ref()
+                .is_none_or(|winner| winner.comparable_time().is_some()))
+        };
+        let mut reached_whole_owners = HashSet::new();
         let limit_reached = visit_disjoint_covers(
             &nodes,
             &by_node,
@@ -2482,42 +2528,12 @@ impl HostRegionOffers {
                 true
             },
             |selected| {
-                if !ports.source_regions_are_schedulable(
-                    selected.iter().map(|offer| offer.claim.node_ids.as_slice()),
-                ) {
-                    return Ok(true);
+                if let [offer] = selected
+                    && reserved_whole_owners.contains(&offer.ep())
+                {
+                    reached_whole_owners.insert(offer.ep());
                 }
-                let regions = selected
-                    .iter()
-                    .map(|offer| {
-                        compiled_host_partition(
-                            &offer.provider,
-                            offer.claim.clone(),
-                            Some(&self.source),
-                        )
-                    })
-                    .collect();
-                let mut candidate = match self.finalize_cover(regions) {
-                    Ok(candidate) => candidate,
-                    Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
-                        tracing::trace!(%placement_summary, "declining a complete Host cover");
-                        first_decline.get_or_insert(placement_summary);
-                        return Ok(true);
-                    }
-                    Err(error) => return Err(error),
-                };
-                if admit_resources(&candidate)? {
-                    if !self.required_work_collected
-                        && self.preparation.level == crate::OptimizationLevel::None
-                    {
-                        self.collect_admitted_work(&mut candidate, &mut work_cache)?;
-                    }
-                    self.consider_cover(planner, &mut best, candidate)?;
-                }
-                // An unpriced or lower-bound winner can never be displaced.
-                Ok(best
-                    .as_ref()
-                    .is_none_or(|winner| winner.comparable_time().is_some()))
+                evaluate(selected)
             },
         )?;
         if limit_reached {
@@ -2525,6 +2541,20 @@ impl HostRegionOffers {
                 source_nodes = nodes.len(),
                 "Host cover search reached its trial limit"
             );
+            // A large mixed subtree must not use up the opportunity to price
+            // at least one exact offer per whole-only owner. Keep the existing
+            // cost and priority rules by evaluating only unreached owners.
+            if let Some(first) = nodes.first() {
+                for &offer in &by_node[first] {
+                    if offer.claim.node_ids.len() == nodes.len()
+                        && reserved_whole_owners.contains(&offer.ep())
+                        && reached_whole_owners.insert(offer.ep())
+                        && !evaluate(&[offer])?
+                    {
+                        break;
+                    }
+                }
+            }
         }
         best.map(|selected| self.bind_plan(selected)).ok_or_else(|| {
             let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
