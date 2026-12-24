@@ -758,8 +758,9 @@ fn check_governed_rocm_arithmetic_work(opset: u64) -> Result<(), Box<dyn std::er
     let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
     let mut source = Graph::new();
     source.set_opset_import("", opset);
-    let [x, doubled, squared, root, y] = ["x", "doubled", "squared", "root", "y"]
-        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+    let [x, doubled, magnitude, root, squared, y] =
+        ["x", "doubled", "magnitude", "root", "squared", "y"]
+            .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
     let add = source.insert_node(Node::new(
@@ -768,32 +769,38 @@ fn check_governed_rocm_arithmetic_work(opset: u64) -> Result<(), Box<dyn std::er
         vec![Some(x), Some(x)],
         vec![doubled],
     ));
-    let mul = source.insert_node(Node::new(
+    let abs = source.insert_node(Node::new(
         NodeId(0),
-        "Mul",
-        vec![Some(doubled), Some(doubled)],
-        vec![squared],
+        "Abs",
+        vec![Some(doubled)],
+        vec![magnitude],
     ));
     let sqrt = source.insert_node(Node::new(
         NodeId(0),
         "Sqrt",
-        vec![Some(squared)],
+        vec![Some(magnitude)],
         vec![root],
     ));
-    let neg = source.insert_node(Node::new(NodeId(0), "Neg", vec![Some(root)], vec![y]));
+    let mul = source.insert_node(Node::new(
+        NodeId(0),
+        "Mul",
+        vec![Some(root), Some(root)],
+        vec![squared],
+    ));
+    let neg = source.insert_node(Node::new(NodeId(0), "Neg", vec![Some(squared)], vec![y]));
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
     let offers = device.strict_device_region_offers(&source, &resolver, None, &[&[neg]])?;
     let [offer] = offers.as_slice() else {
-        panic!("one closed ROCm region for the three arithmetic nodes");
+        panic!("one closed ROCm region for the four arithmetic nodes");
     };
-    assert_eq!(offer.claim().node_ids, [add, mul, sqrt]);
+    assert_eq!(offer.claim().node_ids, [add, abs, sqrt, mul]);
     let work = offer
         .claim()
         .lowered_work
         .as_deref()
         .unwrap_or_else(|| panic!("AMD reports its lowered recipe at source opset {opset}"));
-    assert_eq!(work.len(), 3);
-    for (kernel, bytes) in work.iter().zip([24, 24, 16]) {
+    assert_eq!(work.len(), 4);
+    for (kernel, bytes) in work.iter().zip([24, 16, 16, 24]) {
         assert_eq!(kernel.bytes_moved, bytes);
         assert_eq!(kernel.flops, Some(2));
         assert_eq!(kernel.compute_dtype, Some(DataType::Float32));
@@ -803,12 +810,12 @@ fn check_governed_rocm_arithmetic_work(opset: u64) -> Result<(), Box<dyn std::er
     drop(offers);
 
     let mut other = source.clone();
-    other.node_mut(neg).set_op_type("Abs");
+    other.node_mut(neg).set_op_type("Log");
     let offers = device.strict_device_region_offers(&other, &resolver, None, &[])?;
     let [offer] = offers.as_slice() else {
         panic!("the mixed ROCm recipe must still be admitted");
     };
-    assert_eq!(offer.claim().node_ids.len(), 4);
+    assert_eq!(offer.claim().node_ids.len(), 5);
     assert!(offer.claim().lowered_work.is_none());
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     drop(offers);
@@ -819,7 +826,7 @@ fn check_governed_rocm_arithmetic_work(opset: u64) -> Result<(), Box<dyn std::er
         .option("optimization", "none")
         .placement_control(
             PlacementControl::new()
-                .pin_region(RegionSelector::Nodes([add, mul, sqrt].into()), EpId(1))
+                .pin_region(RegionSelector::Nodes([add, abs, sqrt, mul].into()), EpId(1))
                 .pin_region(RegionSelector::Nodes([neg].into()), EpId(0)),
         )
         .build()?;
@@ -827,13 +834,17 @@ fn check_governed_rocm_arithmetic_work(opset: u64) -> Result<(), Box<dyn std::er
     let [device, host] = plan.partitions.as_slice() else {
         panic!("expected the reported Device region and the pinned Host complement");
     };
-    assert_eq!(device.nodes, [add, mul, sqrt]);
+    assert_eq!(device.nodes, [add, abs, sqrt, mul]);
     assert_eq!(device.device, nxrt_ir::DeviceId::new(DeviceType::Rocm, 0));
     assert_eq!(host.nodes, [neg]);
     assert_eq!(plan.transfers.len(), 1);
     assert_eq!(session.graph().opset_import(""), Some(opset));
     let x = Tensor::from_f32(&[2], &[-3., 2.])?;
-    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-6., -4.]);
+    let actual = session.run(&[("x", &x)])?[0].to_vec_f32();
+    assert_eq!(actual.len(), 2);
+    for (actual, expected) in actual.iter().zip([-6., -4.]) {
+        assert!((actual - expected).abs() <= 2e-6);
+    }
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     Ok(())
@@ -1053,12 +1064,14 @@ fn check_rocm_unpinned_whole_covers(
 
     let mut source = Graph::new();
     source.set_opset_import("", opset);
-    let [x, doubled, difference, product, y] = ["x", "doubled", "difference", "product", "y"]
-        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+    let [x, magnitude, doubled, difference, product, y] =
+        ["x", "magnitude", "doubled", "difference", "product", "y"]
+            .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
+    source.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![magnitude]));
     for (op, inputs, output) in [
-        ("Add", [x, x], doubled),
+        ("Add", [magnitude, magnitude], doubled),
         ("Sub", [doubled, x], difference),
         ("Mul", [difference, doubled], product),
     ] {
@@ -1086,8 +1099,9 @@ fn check_rocm_unpinned_whole_covers(
         let [part] = plan.partitions.as_slice() else {
             panic!("expected a complete Host or Device region");
         };
+        let selected_device = part.device;
         assert_eq!(
-            part.device,
+            selected_device,
             if on_device {
                 priced_device
             } else {
@@ -1111,8 +1125,11 @@ fn check_rocm_unpinned_whole_covers(
         let x = Tensor::from_f32(&[2], &[-3., 2.])?;
         let output = session.run(&[("x", &x)])?[0].to_vec_f32();
         assert_eq!(output.len(), 2);
-        for (actual, expected) in output.iter().zip([18_f32.sqrt(), 8_f32.sqrt()]) {
-            assert!((actual - expected).abs() <= 2e-6);
+        for (actual, expected) in output.iter().zip([54_f32.sqrt(), 8_f32.sqrt()]) {
+            assert!(
+                (actual - expected).abs() <= 2e-6,
+                "opset {opset} on {selected_device:?}: got {actual}, expected {expected}",
+            );
         }
         drop(session);
         assert!(

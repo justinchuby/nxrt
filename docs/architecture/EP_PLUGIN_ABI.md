@@ -234,11 +234,12 @@ compute and launches, excluding host-planned transfers. If lowering work is
 unknown or the host lacks the extension, use the standard unpriced claim.
 This is cost metadata, not permission to compile, allocate, or execute.
 The ORT ABI and ordinary claim callback are unchanged.
-ROCm reports same-shape floating-point `Add`, `Sub`, `Mul`, and `Sqrt` when its
-admitted private lowering consists entirely of those kernels and has no
-initializers. Eligible current-opset source uses the same validated recipe.
-Its report describes each single-launch dispatch, not the unlowered graph.
-Other ROCm recipes remain unpriced.
+ROCm reports nonempty, fixed, equal-shape dense FP32 and FP64 `Add`, `Sub`,
+`Mul`, `Abs`, and `Sqrt` when the entire admitted recipe uses those kernels
+without initializers. Eligible current-opset source uses the same validated
+recipe. Each record describes one actual launch, logical tensor traffic, and
+modeled arithmetic, not measured bandwidth or hardware FLOPs. Other ROCm
+recipes remain unpriced.
 CUDA reports dense, fixed-shape `Relu` and `Sqrt` when the entire admitted
 private lowering consists of those unary kernels and has no initializers.
 Each dispatch reports a read and write at its FP32, FP16, or BF16 storage
