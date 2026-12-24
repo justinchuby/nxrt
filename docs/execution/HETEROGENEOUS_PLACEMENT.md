@@ -303,6 +303,9 @@ reprobed here. Several disjoint offers may cover the entire source and spend
 one confirmation probe per offer even if all confirm and leave no Host remainder.
 Automatic Device discovery retains the legacy singleton probe for unadvertised
 regions but does not repeat a clean decline on identical ordered ports.
+Governed first-party Device adapters also try private lowering for up to eight
+older standard ONNX singletons not already claimed, in source order. This check
+skips source initializer inputs; the offers still need exact confirmation.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
 For unprepared sources without live function calls, legacy priority and scored
