@@ -171,11 +171,20 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
-        let std::borrow::Cow::Owned(mut graph) =
-            nxrt_ep_ops::optimize::current_opset(source, self.name())?
-                .into_graph_with_static_shape_literals()
-        else {
-            return Ok(None);
+        let mut graph = match nxrt_ep_ops::optimize::current_opset(source, self.name())?
+            .into_graph_with_static_shape_literals()
+        {
+            std::borrow::Cow::Owned(graph) => graph,
+            std::borrow::Cow::Borrowed(graph) => {
+                // Discovery and Compile both validate this private recipe.
+                // Don't clone unrelated current-opset sources just to price them.
+                let reportable = graph.initializers().is_empty()
+                    && !graph.nodes().is_empty()
+                    && graph.nodes().values().all(|node| {
+                        crate::kernels::elementwise::lowered_relu_work(graph, node).is_some()
+                    });
+                return Ok(reportable.then(|| graph.clone()));
+            }
         };
         use nxrt_ep_api::shape_operands::{ImmutableI64Operand, reduction_axes_are_input};
         let proofs: Vec<_> = graph

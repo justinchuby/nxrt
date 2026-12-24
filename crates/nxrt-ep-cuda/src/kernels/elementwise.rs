@@ -434,7 +434,8 @@ pub(crate) fn lowered_relu_work(graph: &Graph, node: &Node) -> Option<KernelStru
     let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
         return None;
     };
-    let [input, output] = [*input, *output].map(|id| graph.value(id));
+    let input = graph.values().get(*input)?;
+    let output = graph.values().get(*output)?;
     let shape = input.tensor_shape()?;
     if [input, output].iter().any(|value| {
         value.tensor_dtype() != Some(DataType::Float32)
