@@ -561,7 +561,7 @@ fn certified_device_settings<'a>(
             DeviceCoverPolicy::WholeDevice(slot)
         }
     };
-    let policy = if let Selection::Assigned(slot) | Selection::Ordered(slot) = mode.selection {
+    let mut policy = if let Selection::Assigned(slot) | Selection::Ordered(slot) = mode.selection {
         single_device(slot)
     } else if matches!(memory, DevicePlacement::Whole)
         // The plugin's allocator still owns its complete program. A different
@@ -586,7 +586,11 @@ fn certified_device_settings<'a>(
         return Ok(None);
     }
     match crate::hetero::validate_device_source(graph, plugin) {
-        Ok(()) => {}
+        Ok(geometry) => {
+            if !geometry.permits_cuts() {
+                policy = DeviceCoverPolicy::WholeDevice(policy.device_slot());
+            }
+        }
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
             tracing::trace!(%placement_summary, "keeping strict Device placement for this source graph");
             return Ok(None);

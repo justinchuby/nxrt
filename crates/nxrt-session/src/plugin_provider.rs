@@ -507,6 +507,7 @@ impl PluginExecutionProvider {
         initializers: &'a dyn InitializerResolver,
         model_path: Option<&Path>,
         policy: crate::hetero::DeviceCoverPolicy,
+        permit_cuts: bool,
     ) -> nxrt_ep_api::Result<DeviceOffers<'a>> {
         use crate::hetero::DeviceCoverPolicy;
         use nxrt_ep_api::abi::{OrtGraphView, SubgraphClaim};
@@ -597,7 +598,7 @@ impl PluginExecutionProvider {
                 Err(error) => return Err(error),
             }
         };
-        if matches!(policy, DeviceCoverPolicy::WholeDevice(_)) {
+        if !permit_cuts || matches!(policy, DeviceCoverPolicy::WholeDevice(_)) {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
