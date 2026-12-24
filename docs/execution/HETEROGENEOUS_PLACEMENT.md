@@ -160,11 +160,15 @@ provider may offer a private Host root or compile the graph. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
-When the placement planner has only one possible owner (a sole configured
-provider or the survivor of exclusivity or exclusions), a Device provider
+When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
-proves coverage during session construction. The planner records the owner
-without asking for standalone kernels or estimating work from source nodes.
+proves coverage during session construction. This includes a sole configured
+provider, the survivor of exclusivity or exclusions, and effective pins that
+assign every source node to the same provider. Partial, split, or
+not-yet-valid source pins do not fix the whole-graph owner by themselves.
+The planner records a fixed owner without asking for standalone kernels
+or estimating work from source nodes. An incomplete assigned cover
+declines before compilation, without falling back to another provider.
 A bound standard factory still has to claim the whole graph and is not
 probed or replaced to recover a partial claim.
 An eligible exclusive Host assignment without a finite budget can keep a

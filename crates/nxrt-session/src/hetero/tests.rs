@@ -15288,13 +15288,24 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
 
     let slot = EpId(1);
     let exclusive = PlacementControl::new().require_exclusive(slot);
-    let undecided = build(graph.clone(), PlacementControl::new());
-    assert!(matches!(undecided, Err(SessionError::UnsupportedOp { .. })));
-    assert!(
-        !probes.lock().unwrap().is_empty(),
-        "two candidates still require a placement decision"
-    );
-    probes.lock().unwrap().clear();
+    let pins = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first, second].into()), slot);
+    let split = pins
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([second].into()), EpId(0));
+    for unfixed in [
+        PlacementControl::new(),
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), slot),
+        split.clone(),
+    ] {
+        let undecided = build(graph.clone(), unfixed);
+        assert!(matches!(undecided, Err(SessionError::UnsupportedOp { .. })));
+        assert!(
+            !probes.lock().unwrap().is_empty(),
+            "partial or split Device pins still require the existing placement path"
+        );
+        probes.lock().unwrap().clear();
+    }
     let rejected = build(graph.clone(), exclusive.clone().max_device_bytes(slot, 1));
     assert!(
         rejected.is_err(),
@@ -15302,6 +15313,9 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
     );
     assert_eq!(stats()[3], 0);
 
+    let mut incomplete = graph.clone();
+    incomplete.node_mut(second).set_op_type("Relu");
+    incomplete.node_mut(second).set_domain("");
     let device = DeviceId::new(DeviceType::Custom(42), 7);
     for (control, rationale) in [
         (exclusive, PlacementRationale::ExclusiveRequirement),
@@ -15309,6 +15323,27 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
             PlacementControl::new().exclude_ep(EpId(0)),
             PlacementRationale::ExcludedEpFallback {
                 excluded_ep: EpId(0),
+            },
+        ),
+        (
+            pins,
+            PlacementRationale::PinnedByCaller {
+                selector: "Nodes(2 nodes)".into(),
+            },
+        ),
+        (
+            split.phase_override(
+                crate::PhaseKind::General,
+                crate::PhasePlacementOverride {
+                    pinned_regions: vec![(
+                        crate::RegionSelector::TopologicalSlice { start: 0, end: 2 },
+                        slot,
+                    )],
+                    ..Default::default()
+                },
+            ),
+            PlacementRationale::PinnedByCaller {
+                selector: "TopologicalSlice(0..2)".into(),
             },
         ),
         (
@@ -15357,9 +15392,9 @@ fn fixed_device_policy_defers_admission_to_assigned_regions() {
         drop(session);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 
-        let error = build(build_chain(&["Relu"]), control)
+        let error = build(incomplete.clone(), control)
             .err()
-            .expect("an unclaimed graph must not advance to the earlier provider");
+            .expect("an incomplete cover must not advance to the earlier provider");
         assert!(
             matches!(
                 error,

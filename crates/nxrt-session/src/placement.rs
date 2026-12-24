@@ -707,6 +707,15 @@ fn implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
             )
 }
 
+fn resident_device_plugin(
+    provider: &dyn ExecutionProvider,
+) -> Option<&crate::PluginExecutionProvider> {
+    provider
+        .as_any()?
+        .downcast_ref::<crate::PluginExecutionProvider>()
+        .filter(|plugin| plugin.spec().contract().resident_binding().is_some())
+}
+
 fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
     provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
 }
@@ -1289,24 +1298,52 @@ impl PlacementPlanner {
                     .values()
                     .any(|node| node.has_runtime_artifact())
         });
-        let fixed_slot = region_planning.as_ref().and_then(|_| {
+        let mut source_pin_analysis = None;
+        let fixed_slot = if region_planning.is_some()
+            && provider_slots
+                .iter()
+                .any(|slot| resident_device_plugin(slot.provider.as_ref()).is_some())
+            && self.validate_region_cover_control().is_ok()
+            && !graph.nodes().is_empty()
+            && !nxrt_executor::contains_model_function_calls(graph)
+        {
             let mut available = provider_slots.iter().filter(|slot| {
                 hard.exclusive.is_none_or(|ep| slot.ep == ep) && !excluded.contains(&slot.ep)
             });
-            let first = available.next()?;
-            available.next().is_none().then_some(first)
-        });
+            let first = available.next();
+            if available.next().is_none() {
+                first
+            } else if provider_slots.iter().any(|slot| {
+                hard.pins.iter().any(|(_, ep)| *ep == slot.ep)
+                    && resident_device_plugin(slot.provider.as_ref()).is_some()
+            }) {
+                match hard.validate_source(graph) {
+                    Ok(()) => {
+                        let analyses = analyze_graph(graph, phase).nodes;
+                        let pinned = hard.resolve_pins(graph, &analyses)?;
+                        let owner = pinned.values().next().map(|(ep, _)| *ep).filter(|ep| {
+                            pinned.len() == graph.num_nodes()
+                                && pinned.values().all(|(pinned, _)| pinned == ep)
+                        });
+                        source_pin_analysis = Some((analyses, pinned));
+                        owner.and_then(|ep| provider_slots.iter().find(|slot| slot.ep == ep))
+                    }
+                    Err(error) => {
+                        tracing::trace!(%error, "leaving pin validation to legacy placement");
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // For a fixed owner the session, not the legacy leaf scorer, checks
         // Device coverage against the original source before Compile.
         let assigned_device = if let Some(slot) = fixed_slot
             && effective_budgets[&slot.ep].is_none()
-            && self.validate_region_cover_control().is_ok()
-            && !graph.nodes().is_empty()
-            && !nxrt_executor::contains_model_function_calls(graph)
-            && let Some(plugin) = slot
-                .provider
-                .as_any()
-                .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
+            && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
             && plugin.device_placement()?.is_some()
             && let Some(device) =
@@ -1407,9 +1444,12 @@ impl PlacementPlanner {
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
-        let (selected_cost, analyses) = match priced_analysis {
-            Some((cost, analyses)) => (Some(cost), analyses),
-            None => (None, analyze_graph(&planned_graph, phase).nodes),
+        let (selected_cost, analyses, mut resolved_pins) = match priced_analysis {
+            Some((cost, analyses)) => (Some(cost), analyses, None),
+            None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
+                Some((analyses, pinned)) => (None, analyses, Some(pinned)),
+                None => (None, analyze_graph(&planned_graph, phase).nodes, None),
+            },
         };
         let mut init_weight_ids: HashMap<ValueId, WeightId> = HashMap::new();
         let mut init_byte_sizes: HashMap<ValueId, u64> = HashMap::new();
@@ -1476,8 +1516,10 @@ impl PlacementPlanner {
             let node = planned_graph.node(nid);
             let analysis = &analyses[&nid];
 
-            let pinned_target =
-                hard.pin_for(&planned_graph, nid, topo_idx, analysis.workload_class);
+            let pinned_target = match &mut resolved_pins {
+                Some(pinned) => pinned.remove(&nid),
+                None => hard.pin_for(&planned_graph, nid, topo_idx, analysis.workload_class),
+            };
             let bound_owner = if let Some(cover) = &declared_cover {
                 Some(*cover.node_placement.get(&nid).ok_or_else(|| {
                     SessionError::Internal(format!(
