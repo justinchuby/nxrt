@@ -50,7 +50,7 @@ pub use nxrt_ep_api::{
 pub use placement::{
     EpCandidate, EpResourceSummary, KvPlacementPreference, LoweredCoverCost,
     PartitionPlacementRecord, PhasePlacementOverride, PlacementControl, PlacementPlan,
-    PlacementPlanner, PlacementRationale, RegionSelector,
+    PlacementPlanner, PlacementRationale, PublicDeviceCopyCost, RegionSelector,
 };
 pub mod diagnostics {
     //! Process-wide executor profiling, dense-weight prefetch telemetry, and

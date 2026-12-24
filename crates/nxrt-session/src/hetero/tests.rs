@@ -16756,15 +16756,17 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
     let incomplete = model.clone();
     model.set_transfer_profile(host_key, device_key, link);
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    for (model, same_public_io, ranked, priced) in [
-        (incomplete, true, false, false),
-        (model.clone(), true, true, true),
-        (model, false, false, true),
+    for (model, host_end, optimization, ranked, total_us) in [
+        (incomplete, true, "none", false, None),
+        (model.clone(), false, "none", true, Some(88)),
+        (model.clone(), true, "none", true, Some(96)),
+        (model, false, "all", false, None),
     ] {
         let compiled_before = stats()[3];
         let mut source = graph.clone();
         let mut host_nodes = vec![bridge];
-        if same_public_io {
+        let mirrored_output = host_end && !ranked;
+        if host_end {
             let output = source.create_named_value("public", DataType::Float32, static_shape([1]));
             host_nodes.push(source.insert_node(Node::new(
                 NodeId(0),
@@ -16772,14 +16774,18 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
                 vec![Some(y)],
                 vec![output],
             )));
-            source.set_outputs(vec![output]);
+            source.set_outputs(if mirrored_output {
+                vec![output, y, y]
+            } else {
+                vec![output]
+            });
         }
         let result = crate::InferenceSession::builder()
             .model_graph(source, weights.clone())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(device.clone()).then(cpu.clone()),
             )
-            .option("optimization", "none")
+            .option("optimization", optimization)
             .placement_cost_model(model)
             .placement_control(
                 PlacementControl::new()
@@ -16800,7 +16806,10 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
         let report = session.placement_plan().unwrap();
         assert_eq!(plan.node_placement, report.heterogeneous.node_placement);
         assert_eq!(plan.node_placement[&tail], EpId(u32::from(ranked)));
-        assert_eq!(report.total_estimated_time.is_some(), priced);
+        assert_eq!(
+            report.total_estimated_time,
+            total_us.map(Duration::from_micros)
+        );
         assert_eq!(report.selected_by_region_cost, ranked);
         assert_eq!(
             report
@@ -16809,7 +16818,6 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
             ranked
         );
         if ranked {
-            assert_eq!(report.total_estimated_time, Some(Duration::from_micros(82)));
             assert!(report.partitions.iter().any(|part| {
                 part.nodes.contains(&tail)
                     && matches!(
@@ -16818,12 +16826,34 @@ fn partially_pinned_device_host_placement_ranks_only_complete_costs() {
                     )
             }));
         }
+        let host_id = DeviceId::cpu();
+        let device_id = DeviceId::new(DeviceType::Custom(42), 7);
+        let upload = crate::PublicDeviceCopyCost {
+            value: x,
+            device_ep: EpId(0),
+            from: host_id,
+            to: device_id,
+            cost: (!mirrored_output)
+                .then_some(PlacementCost::estimate(Duration::from_micros(14), 4)),
+        };
+        let mut public_copies = vec![upload];
+        if !host_end && !ranked {
+            public_copies.push(crate::PublicDeviceCopyCost {
+                value: y,
+                device_ep: EpId(0),
+                from: device_id,
+                to: host_id,
+                cost: Some(PlacementCost::estimate(Duration::from_micros(14), 4)),
+            });
+        }
+        assert_eq!(report.public_device_copies, public_copies);
         for (input, expected) in [(3., 6.), (-3., 0.)] {
             let x = Tensor::from_f32(&[1], &[input]).unwrap();
-            assert_eq!(
-                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-                [expected]
-            );
+            let outputs = session.run(&[("x", &x)]).unwrap();
+            assert_eq!(outputs.len(), if mirrored_output { 3 } else { 1 });
+            for output in outputs {
+                assert_eq!(output.to_vec_f32(), [expected]);
+            }
         }
         drop(session);
         assert_eq!(stats()[3] - compiled_before, if ranked { 1 } else { 2 });

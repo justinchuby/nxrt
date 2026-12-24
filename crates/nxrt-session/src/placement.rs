@@ -492,8 +492,10 @@ pub struct PlacementPlan {
     pub partitions: Vec<PartitionPlacementRecord>,
     /// Per-EP resource consumption and budget utilization summary.
     pub ep_summaries: Vec<EpResourceSummary>,
-    /// Sum of partition and transfer estimates. `None` if any required cost
-    /// is unknown. A sum of lower bounds is also a lower bound.
+    /// Uploads and readbacks at the Host-facing API, not cross-EP edges.
+    pub public_device_copies: Vec<PublicDeviceCopyCost>,
+    /// Sum of partition, transfer, and public Device copy estimates. `None`
+    /// if any required cost is unknown. A sum of lower bounds is a lower bound.
     pub total_estimated_time: Option<Duration>,
     /// `true` if any partition or transfer estimate was an optimistic lower
     /// bound ([`Cost::is_lower_bound`]).
@@ -506,6 +508,17 @@ pub struct PlacementPlan {
     pub kv_placement: KvPlacementPreference,
 }
 
+/// One public Device copy required by ordinary Host-facing tensor execution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PublicDeviceCopyCost {
+    pub value: ValueId,
+    /// Owner of the Device-side realization.
+    pub device_ep: EpId,
+    pub from: DeviceId,
+    pub to: DeviceId,
+    pub cost: Option<Cost>,
+}
+
 /// Cost of the lowered program and its realized boundary copies. These are
 /// sequential model estimates, not measured latency or admitted storage.
 #[derive(Clone, Debug, PartialEq)]
@@ -514,6 +527,8 @@ pub struct LoweredCoverCost {
     pub regions: Vec<Option<Cost>>,
     /// Costs in `HeterogeneousPlan::transfers` order. Each realized copy is counted once.
     pub transfers: Vec<Option<Cost>>,
+    /// Public Device copies not included in the cross-provider transfer DAG.
+    pub public_device_copies: Vec<PublicDeviceCopyCost>,
     /// `None` if any component or the sum is unknown. A known lower bound
     /// is flagged and must not decide placement.
     pub total: Option<Cost>,
@@ -580,6 +595,13 @@ impl PlacementPlan {
         );
         if self.selected_by_region_cost {
             let _ = writeln!(out, "  selection: lower calibrated region-cover cost");
+        }
+        if !self.public_device_copies.is_empty() {
+            let _ = writeln!(
+                out,
+                "  public Device copies: {}",
+                self.public_device_copies.len()
+            );
         }
         for rec in &self.partitions {
             let time_str = rec
@@ -1196,13 +1218,7 @@ impl PlacementPlanner {
                                 continue;
                             };
                             let mut cost = self.lowered_cover_cost(&source, &plan)?;
-                            // Region totals exclude public Device I/O. Compare
-                            // only when those uploads and readbacks cancel.
-                            let compare = compare
-                                && remainder.is_some()
-                                && best.as_ref().is_none_or(|(winner, _)| {
-                                    plan.has_same_public_device_copies(&source, winner)
-                                });
+                            let compare = compare && remainder.is_some();
                             if compare && Self::can_complete_mixed_cost(&plan, &cost) {
                                 plan.collect_mixed_host_work(&source)?;
                                 cost = self.lowered_cover_cost(&source, &plan)?;
@@ -1483,6 +1499,10 @@ impl PlacementPlanner {
         let complete = |cost: &Option<Cost>| cost.is_some_and(|cost| !cost.is_lower_bound);
         cost.total.is_none()
             && cost.transfers.iter().all(complete)
+            && cost
+                .public_device_copies
+                .iter()
+                .all(|copy| complete(&copy.cost))
             && cover
                 .partitions
                 .iter()
@@ -1580,13 +1600,31 @@ impl PlacementPlanner {
             };
             transfers.push(self.estimate_realized_copy(value, transfer.from, transfer.to, host));
         }
+        let mut public_device_copies = Vec::new();
+        cover.visit_public_device_copies(graph, |value, device_ep, from, to| {
+            public_device_copies.push(PublicDeviceCopyCost {
+                value,
+                device_ep,
+                from,
+                to,
+                cost: self.estimate_realized_copy(
+                    graph.value(value),
+                    from,
+                    to,
+                    HostMemoryKind::Pageable,
+                ),
+            });
+        });
         let total = regions
             .iter()
             .chain(&transfers)
-            .try_fold(Cost::zero(), |total, price| total.checked_add((*price)?));
+            .copied()
+            .chain(public_device_copies.iter().map(|copy| copy.cost))
+            .try_fold(Cost::zero(), |total, price| total.checked_add(price?));
         Ok(LoweredCoverCost {
             regions,
             transfers,
+            public_device_copies,
             total,
         })
     }
@@ -2800,14 +2838,22 @@ impl PlacementPlanner {
             })
             .collect();
 
+        let (total_estimated_time, public_device_copies) = match lowered_cost {
+            Some(cost) => (
+                cost.total.map(|total| total.time),
+                cost.public_device_copies,
+            ),
+            None => (all_partitions_timed.then_some(total_time), Vec::new()),
+        };
+        has_lower_bound |= public_device_copies
+            .iter()
+            .any(|copy| copy.cost.is_some_and(|cost| cost.is_lower_bound));
         Ok(PlacementPlan {
             heterogeneous,
             partitions: partition_records,
             ep_summaries,
-            total_estimated_time: match lowered_cost {
-                Some(cost) => cost.total.map(|total| total.time),
-                None => all_partitions_timed.then_some(total_time),
-            },
+            public_device_copies,
+            total_estimated_time,
             has_lower_bound_estimates: has_lower_bound,
             selected_by_region_cost: selected_by_cost,
             phase,
@@ -2975,6 +3021,7 @@ mod tests {
         let cover = |total| LoweredCoverCost {
             regions: Vec::new(),
             transfers: Vec::new(),
+            public_device_copies: Vec::new(),
             total,
         };
         let priority = cover(Some(Cost::estimate(Duration::from_micros(20), 8)));
