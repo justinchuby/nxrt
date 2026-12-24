@@ -181,7 +181,7 @@ impl ExecutionProvider for CudaExecutionProvider {
                 let reportable = graph.initializers().is_empty()
                     && !graph.nodes().is_empty()
                     && graph.nodes().values().all(|node| {
-                        crate::kernels::elementwise::lowered_relu_work(graph, node).is_some()
+                        crate::kernels::elementwise::lowered_unary_work(graph, node).is_some()
                     });
                 return Ok(reportable.then(|| graph.clone()));
             }
@@ -219,7 +219,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             .topological_order()
             .ok()?
             .into_iter()
-            .map(|id| crate::kernels::elementwise::lowered_relu_work(lowered, lowered.node(id)))
+            .map(|id| crate::kernels::elementwise::lowered_unary_work(lowered, lowered.node(id)))
             .collect()
     }
 

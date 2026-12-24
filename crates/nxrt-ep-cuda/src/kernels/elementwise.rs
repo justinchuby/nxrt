@@ -423,9 +423,9 @@ impl UnaryOp {
     }
 }
 
-pub(crate) fn lowered_relu_work(graph: &Graph, node: &Node) -> Option<KernelStructure> {
+pub(crate) fn lowered_unary_work(graph: &Graph, node: &Node) -> Option<KernelStructure> {
     if !node.is_default_domain()
-        || node.op_type != UnaryOp::Relu.op_name()
+        || !matches!(node.op_type.as_str(), "Relu" | "Sqrt")
         || graph.effective_opset(node) != Some(nxrt_ep_ops::current_node::CURRENT_OPSET)
         || node.has_runtime_artifact()
     {
@@ -1316,26 +1316,32 @@ mod tests {
     use nxrt_ir::DeviceId;
 
     #[test]
-    fn lowered_relu_work_requires_nonempty_fixed_fp32_tensors() {
+    fn lowered_unary_work_requires_nonempty_fixed_fp32_tensors() {
         let mut graph = Graph::new();
         graph.set_opset_import("", nxrt_ep_ops::current_node::CURRENT_OPSET);
         let dynamic = graph.intern_symbol("rows");
-        for (dtype, dim, reports_work) in [
-            (DataType::Float32, nxrt_ir::Dim::Static(4), true),
-            (DataType::Float32, nxrt_ir::Dim::Static(0), false),
-            (DataType::Float32, nxrt_ir::Dim::Symbolic(dynamic), false),
-            (DataType::Float16, nxrt_ir::Dim::Static(4), false),
+        for (op, dtype, dim, reports_work) in [
+            ("Relu", DataType::Float32, nxrt_ir::Dim::Static(4), true),
+            ("Sqrt", DataType::Float32, nxrt_ir::Dim::Static(4), true),
+            ("Sqrt", DataType::Float32, nxrt_ir::Dim::Static(0), false),
+            (
+                "Relu",
+                DataType::Float32,
+                nxrt_ir::Dim::Symbolic(dynamic),
+                false,
+            ),
+            ("Relu", DataType::Float16, nxrt_ir::Dim::Static(4), false),
         ] {
             let input = graph.create_value(dtype, vec![dim]);
             let output = graph.create_value(dtype, vec![dim]);
             let node = graph.insert_node(Node::new(
                 nxrt_ir::NodeId(0),
-                "Relu",
+                op,
                 vec![Some(input)],
                 vec![output],
             ));
             assert_eq!(
-                lowered_relu_work(&graph, graph.node(node)).is_some(),
+                lowered_unary_work(&graph, graph.node(node)).is_some(),
                 reports_work
             );
         }
