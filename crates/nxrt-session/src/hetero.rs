@@ -46,7 +46,7 @@ use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{
     NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation, PluginDevicePorts,
-    PluginOutputDisposition,
+    PluginOutputDisposition, StrictDeviceProbe,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{
@@ -2246,8 +2246,9 @@ impl SessionPlan {
                     placement.get(node) == Some(&host.ep) || !admits_hardware(*node, device.ep)
                 }) {
                     Some("Device offer conflicts with a Host pin or hardware constraint".into())
-                } else if geometry.needs_cut_proof() {
-                    validate_static_values(
+                } else {
+                    // Pinned region placement only admits governed static registrations.
+                    StrictDeviceProbe::validate_static_ports(
                         graph,
                         claim
                             .input_values
@@ -2257,8 +2258,6 @@ impl SessionPlan {
                     )
                     .err()
                     .map(|error| error.to_string())
-                } else {
-                    None
                 };
                 if let Some(reason) = rejection {
                     tracing::trace!(%reason, "leaving the ineligible Device proposal to Host");

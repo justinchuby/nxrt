@@ -293,9 +293,9 @@ function source after the full portable expansion audit. Whole and Host-first
 priority remain unchanged; no unassigned call is exempted from the audit.
 Verified packed calls with ownable initializer metadata can appear in raw
 Device proposals. These proposals still need exact region confirmation.
-Device-first recovery can leave an entire raw offer to Host when its boundary
-isn't fixed or its members violate a pin or hardware constraint. It still
-checks the complete cut and never splits a provider offer.
+Device-first recovery can leave an entire raw offer to Host when its ports
+cannot bind static Device tensors or its members violate a pin or hardware
+constraint. It still checks the complete cut and never splits a provider offer.
 A clean exact decline can likewise leave that raw offer to Host while
 confirming the rest, provided the batch fits the remaining probe budget and
 the resulting cover still honors every pin. A single whole-source offer is not
