@@ -708,8 +708,9 @@ fn validate_static_values(graph: &Graph, ids: impl IntoIterator<Item = ValueId>)
 pub(crate) fn propagate_fixed_cut_pins(
     graph: &Graph,
     mut assignment: HashMap<NodeId, EpId>,
-) -> Option<HashMap<NodeId, EpId>> {
+) -> Result<HashMap<NodeId, EpId>> {
     let mut pending: Vec<_> = assignment.keys().copied().collect();
+    pending.sort_unstable_by_key(|node| std::cmp::Reverse(node.0));
     let mut visited = HashSet::new();
     while let Some(node) = pending.pop() {
         let ep = assignment[&node];
@@ -739,21 +740,24 @@ pub(crate) fn propagate_fixed_cut_pins(
                         pending.push(member);
                     }
                     std::collections::hash_map::Entry::Occupied(entry) if *entry.get() != ep => {
-                        tracing::trace!(
-                            value = id.0,
-                            name = value.name.as_deref(),
-                            owner = ep.0,
-                            conflicting_owner = entry.get().0,
-                            "pins would split a non-fixed port"
-                        );
-                        return None;
+                        return Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: format!(
+                                "pins would split non-fixed source value #{} ({}) between node #{} on EpId({}) and node #{} on EpId({}); specialize its shape or keep its producer and consumers on one provider",
+                                id.0,
+                                value.name.as_deref().unwrap_or("<unnamed>"),
+                                node.id().0,
+                                ep.0,
+                                member.0,
+                                entry.get().0,
+                            ),
+                        });
                     }
                     _ => {}
                 }
             }
         }
     }
-    Some(assignment)
+    Ok(assignment)
 }
 
 fn static_region_value_shape(graph: &Graph, id: ValueId) -> Result<Vec<usize>> {

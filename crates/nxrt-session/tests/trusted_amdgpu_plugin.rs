@@ -540,6 +540,25 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
         drop(session);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+    let conflicting = InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(ExecutionProviderOrder::new(host).then(device))
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(RegionSelector::Nodes([host_nodes[0]].into()), EpId(1))
+                .pin_region(RegionSelector::Nodes([host_nodes[1]].into()), EpId(0)),
+        )
+        .build();
+    let Err(error) = conflicting else {
+        panic!("pins cannot expose a symbolic cut to ROCm");
+    };
+    assert!(
+        matches!(&error, nxrt_session::SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("(coords)") && placement_summary.contains("EpId(0)")
+                && placement_summary.contains("EpId(1)")),
+        "{error}"
+    );
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     Ok(())
 }
 

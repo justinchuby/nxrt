@@ -18697,10 +18697,18 @@ fn fully_pinned_device_host_placement_keeps_private_symbolic_geometry() {
     let conflicting = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([nonzero].into()), EpId(1))
         .pin_region(crate::RegionSelector::Nodes([shape].into()), EpId(0));
-    assert!(matches!(
-        build(graph.clone(), conflicting),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    let assert_pin_cut_error = |result: Result<crate::InferenceSession>| {
+        let error = result
+            .err()
+            .expect("a symbolic tensor cannot cross a pinned cut");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("(coords)") && placement_summary.contains("EpId(0)")
+                    && placement_summary.contains("EpId(1)") && placement_summary.contains("specialize")),
+            "{error}"
+        );
+    };
+    assert_pin_cut_error(build(graph.clone(), conflicting));
     assert_eq!(
         stats(),
         before,
@@ -18709,10 +18717,7 @@ fn fully_pinned_device_host_placement_keeps_private_symbolic_geometry() {
     let exposed = control
         .clone()
         .pin_region(crate::RegionSelector::Nodes([nonzero].into()), EpId(1));
-    assert!(matches!(
-        build(graph.clone(), exposed),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    assert_pin_cut_error(build(graph.clone(), exposed));
     assert_eq!(
         stats(),
         before,
