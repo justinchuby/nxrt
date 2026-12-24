@@ -520,7 +520,7 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
         graph: &Graph,
         claim: &SourceRegionClaim,
         context: &nxrt_ir::graph_rewrite::PassContext,
-        _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
+        resources: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
     ) -> EpResult<Node> {
         if let Some(addresses) = &self.host_source_addresses {
             addresses
@@ -546,6 +546,9 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
             .lock()
             .unwrap()
             .push(context.model_path().map(Path::to_path_buf));
+        if let Some(compiler) = self.inner.host_region_compiler() {
+            return compiler.compile_selected_host_region(graph, claim, context, resources);
+        }
         if let [member] = claim.node_ids.as_slice()
             && (self.return_host_artifact
                 || self
@@ -16607,6 +16610,106 @@ fn ordered_unexecutable_legacy_splits_allow_a_closed_device_host_cover() {
             usize::from(expect_device_cover)
         );
         for value in [-4., 3.] {
+            let input = Tensor::from_f32(&[1], &[value]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [value.min(0.)]
+            );
+        }
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [first, second, third] = graph.topological_order().unwrap().try_into().unwrap();
+    let offer = |node_ids: Vec<NodeId>| SourceRegionClaim {
+        input_values: graph.node(node_ids[0]).input_values().collect(),
+        output_values: graph
+            .node(*node_ids.last().unwrap())
+            .output_values()
+            .collect(),
+        node_ids,
+        lowered_work: None,
+    };
+    for allow_cuts in [false, true] {
+        let label = format!("strict-device-between-host-offers-{allow_cuts}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+        let weights = weights();
+        let limits = OnnxLoadLimits::default();
+        let mut head = AcceleratorEp::new(vec![]);
+        head.host_model_paths = Some(ModelPathLog::default());
+        head.host_offers = Some(vec![offer(vec![first, second]), offer(vec![first])]);
+        head.return_host_artifact = true;
+        let mut completion = AcceleratorEp::new(vec![]);
+        completion.device = DeviceId::cpu();
+        completion.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            )));
+        completion.host_model_paths = Some(ModelPathLog::default());
+        completion.host_retained_offers = Some(vec![offer(vec![second])]);
+        completion.host_offers = Some(vec![offer(vec![second, third])]);
+        completion.return_host_artifact = true;
+        let head = Arc::new(head);
+        let completion = Arc::new(completion);
+        let device =
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), completion.clone())
+                .unwrap();
+        assert!(device.device_id().is_host_accessible());
+        let device = Arc::new(if allow_cuts {
+            device.with_mixed_device_placement(0).unwrap()
+        } else {
+            device
+        });
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights,
+            crate::ExecutionProviderOrder::new(head.clone()).then(device),
+            false,
+            true,
+            Some(completion.clone()),
+            None,
+            &limits,
+        )
+        .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let plan = &session.routing().unwrap().program.plan;
+        let expected = if allow_cuts {
+            vec![
+                (EpId(1), vec![first]),
+                (EpId(2), vec![second]),
+                (EpId(1), vec![third]),
+            ]
+        } else {
+            vec![(EpId(0), vec![first]), (EpId(2), vec![second, third])]
+        };
+        assert_eq!(plan.is_compiled_host_cover(), !allow_cuts);
+        assert_eq!(
+            plan.partitions
+                .iter()
+                .map(|part| (part.ep, part.nodes.clone()))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            head.compiled_host_claims.lock().unwrap().len(),
+            usize::from(!allow_cuts)
+        );
+        assert_eq!(completion.compiled_host_claims.lock().unwrap().len(), 1);
+        assert_eq!(stats()[3], if allow_cuts { 2 } else { 0 });
+        for value in [-1., 2.] {
             let input = Tensor::from_f32(&[1], &[value]).unwrap();
             assert_eq!(
                 session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),

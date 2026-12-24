@@ -274,6 +274,11 @@ cross-provider transfer. The sole provider owns output storage, including
 forwarded outputs; ordered placement only prepares the fallback compiler
 if the requested providers leave work uncovered.
 
+Host-only ordered discovery omits a declined whole-only strict Device slot.
+Its Host-facing tensor binding does not confer Host offers or standalone
+kernels, so it cannot interrupt search across alternate Host cuts. A Device
+registration that can still offer cuts keeps its previous selection priority.
+
 Mixed placement is not a speed guarantee: numeric splitting needs
 transfer-cost and end-to-end measurements across representative graphs and devices.
 `PlacementPlanner::estimate_lowered_cover` prices a finalized cover from
