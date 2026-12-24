@@ -1329,7 +1329,6 @@ impl PlacementPlanner {
                         owner.and_then(|ep| provider_slots.iter().find(|slot| slot.ep == ep))
                     }
                     Err(error) => {
-                        // Legacy legalization can introduce a pinned node.
                         tracing::trace!(%error, "leaving pin validation to legacy placement");
                         None
                     }

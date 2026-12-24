@@ -164,9 +164,11 @@ When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured
 provider, the survivor of exclusivity or exclusions, and effective pins that
-assign every source node to the same provider. Partial or split pins do not
-fix the whole-graph owner by themselves. The planner records a fixed owner without asking
-for standalone kernels or estimating work from source nodes.
+assign every source node to the same provider. Partial, split, or
+not-yet-valid source pins do not fix the whole-graph owner by themselves.
+The planner records a fixed owner without asking for standalone kernels
+or estimating work from source nodes. An incomplete assigned cover
+declines before compilation, without falling back to another provider.
 A bound standard factory still has to claim the whole graph and is not
 probed or replaced to recover a partial claim.
 An eligible exclusive Host assignment without a finite budget can keep a
