@@ -2195,8 +2195,39 @@ impl SessionPlan {
             *remaining -= 1;
             #[cfg(test)]
             OPTIONAL_DEVICE_FIRST_PROBES.set(OPTIONAL_DEVICE_FIRST_PROBES.get() + 1);
-            let claims = plugin.source_device_candidates(graph, &resolver, build.model_path)?;
-            let device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
+            let mut claims = plugin.source_device_candidates(graph, &resolver, build.model_path)?;
+            let mut device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
+            claims.retain(|claim| {
+                let rejection = if claim.node_ids.iter().any(|node| {
+                    placement.get(node) == Some(&host.ep) || !admits_hardware(*node, device.ep)
+                }) {
+                    Some("Device offer conflicts with a Host pin or hardware constraint".into())
+                } else if geometry.needs_cut_proof() {
+                    validate_static_values(
+                        graph,
+                        claim
+                            .input_values
+                            .iter()
+                            .chain(&claim.output_values)
+                            .copied(),
+                    )
+                    .err()
+                    .map(|error| error.to_string())
+                } else {
+                    None
+                };
+                if let Some(reason) = rejection {
+                    tracing::trace!(%reason, "leaving the ineligible Device proposal to Host");
+                    // Raw offers are indivisible. Removing a hint does not
+                    // authorize a split of its members.
+                    for node in &claim.node_ids {
+                        device_nodes.remove(node);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
             let proposed_owner = |node| {
                 if device_nodes.contains(&node) {
                     device.ep

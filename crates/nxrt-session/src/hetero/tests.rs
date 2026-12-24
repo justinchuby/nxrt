@@ -21162,7 +21162,7 @@ fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() 
     let image = unsafe { libloading::Library::new(&path) }.unwrap();
     unsafe {
         image
-            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_deferred\0")
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
             .unwrap()();
     }
     let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
@@ -21265,6 +21265,132 @@ fn partially_pinned_priority_device_cover_can_recover_after_a_host_first_miss() 
         assert_eq!(compiles.load(Ordering::SeqCst), 2);
         assert_eq!(stats()[3], 4);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-first-nonfixed-offer",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the matching fixture image; the hook takes no arguments.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    let negated = graph.create_named_value("negated", DataType::Float32, static_shape([1]));
+    let count = graph.intern_symbol("count");
+    let coordinate_shape = vec![nxrt_ir::Dim::Static(1), nxrt_ir::Dim::Symbolic(count)];
+    let coords = graph.create_named_value("coordinates", DataType::Int64, coordinate_shape.clone());
+    let negative =
+        graph.create_named_value("negative_coordinates", DataType::Int64, coordinate_shape);
+    let y = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+    graph.add_input(input);
+    graph.set_outputs(vec![negated, y]);
+    let device_node = graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(input)],
+        vec![negated],
+    ));
+    let nonzero = graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(negated)],
+        vec![coords],
+    ));
+    let host_neg = graph.insert_node(Node::new(
+        NodeId(0),
+        "Neg",
+        vec![Some(coords)],
+        vec![negative],
+    ));
+    let shape = graph.insert_node(Node::new(NodeId(0), "Shape", vec![Some(negative)], vec![y]));
+    let graph = Arc::new(graph);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let host = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: host,
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: device,
+        },
+    ];
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let owners = HashMap::new();
+    let search = |remaining: &mut usize| {
+        let mut selected = None;
+        SessionPlan::visit_pinned_device_host_covers(
+            &graph,
+            &weights,
+            [&providers[0], &providers[1]],
+            PinnedDeviceHostAssignment::Trial {
+                owners: &owners,
+                order: DeviceHostTrialOrder::DeviceFirstOnly,
+            },
+            &build,
+            remaining,
+            |_, _| true,
+            |plan| {
+                selected = Some(plan);
+                Ok(false)
+            },
+        )
+        .unwrap();
+        selected
+    };
+    let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    assert!(search(&mut 1).is_none());
+    assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before);
+    let mut remaining = 2;
+    let plan = search(&mut remaining).expect("two probes fund discovery and the surviving offer");
+    assert_eq!(remaining, 0);
+    assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before + 1);
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("the non-fixed Neg belongs with both of its Host neighbors");
+    };
+    assert_eq!(device.nodes.as_slice(), &[device_node]);
+    assert!(device.is_compiled_device());
+    assert_eq!(host.nodes.as_slice(), &[nonzero, host_neg, shape]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, negated);
+    assert_eq!(stats()[3], 0);
+    let mut session =
+        SessionPlan::compile_pinned_device_host_cover(plan, &weights, &providers, &build).unwrap();
+    for (x, count) in [(0., 0), (3., 1)] {
+        let input = Tensor::from_f32(&[1], &[x]).unwrap();
+        let actual = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(actual[0].to_vec_f32(), [-x]);
+        assert_eq!(actual[1].to_vec_i64(), [1, count]);
+    }
+    drop(session);
+    assert_eq!(stats()[3], 1);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
