@@ -9875,35 +9875,43 @@ fn fixed_compile_only_host_placement_preserves_region_boundary_errors() {
     let [nonzero, _] = graph.topological_order().unwrap().try_into().unwrap();
     let coords = graph.node(nonzero).output_values().next().unwrap();
     graph.add_output(coords);
+    let (mut custom, _) = custom_inverse_negation_graph();
+    let rows = nxrt_ir::Dim::Symbolic(custom.intern_symbol("rows"));
+    custom
+        .value_mut(custom.inputs()[0])
+        .set_shape(vec![rows, rows]);
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    for (providers, control) in [
-        (
-            crate::ExecutionProviderOrder::new(cpu.clone()),
-            PlacementControl::new(),
-        ),
-        (
-            crate::ExecutionProviderOrder::new(cpu.clone()).then(cpu_slot(1).provider),
-            PlacementControl::new().exclude_ep(EpId(1)),
-        ),
-        (
-            crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(cpu.clone()),
-            PlacementControl::new().require_exclusive(EpId(1)),
-        ),
-    ] {
-        let error = crate::InferenceSession::builder()
-            .model_graph(graph.clone(), weights.clone())
-            .execution_providers(providers)
-            .placement_control(control)
-            .build()
-            .err()
-            .expect("an exposed symbolic port cannot bind a fixed Host cover");
-        assert!(
-            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                if placement_summary.contains("(coords) has unknown rank or symbolic shape")),
-            "{error}"
-        );
+    for (source, value) in [(graph, "coords"), (custom, "x")] {
+        for (providers, control) in [
+            (
+                crate::ExecutionProviderOrder::new(cpu.clone()),
+                PlacementControl::new(),
+            ),
+            (
+                crate::ExecutionProviderOrder::new(cpu.clone()).then(cpu_slot(1).provider),
+                PlacementControl::new().exclude_ep(EpId(1)),
+            ),
+            (
+                crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(cpu.clone()),
+                PlacementControl::new().require_exclusive(EpId(1)),
+            ),
+        ] {
+            let error = crate::InferenceSession::builder()
+                .model_graph(source.clone(), weights.clone())
+                .execution_providers(providers)
+                .placement_control(control)
+                .build()
+                .err()
+                .expect("an exposed symbolic port cannot bind a fixed Host cover");
+            let expected = format!("({value}) has unknown rank or symbolic shape");
+            assert!(
+                matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                    if placement_summary.contains(&expected)),
+                "{error}"
+            );
+        }
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
@@ -9930,6 +9938,10 @@ fn exclusive_compile_only_host_placement_explains_incomplete_offers() {
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     for (graph, reason) in [
         (primitive_add_relu_graph(), "Add"),
+        (
+            custom_inverse_negation_graph().0,
+            "pkg.torch.aten::linalg_inv",
+        ),
         (fixed_private_if_graph(), "no exact whole Host offer"),
     ] {
         let error = crate::InferenceSession::builder()
@@ -9948,6 +9960,84 @@ fn exclusive_compile_only_host_placement_explains_incomplete_offers() {
         );
     }
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
+fn exclusive_custom_host_placement_names_a_rejected_internal_cut() {
+    struct SingletonOffers;
+
+    impl nxrt_ep_api::GraphKernelCompiler for SingletonOffers {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            _: &dyn ExecutionProvider,
+            _: &[&[NodeId]],
+            _: nxrt_ep_api::TensorBodyOutputStorage,
+            _: nxrt_ep_api::GraphKernelScope,
+            _: nxrt_ep_api::HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            let cache = GraphViewCache::build(graph).unwrap();
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            let mut offers: Vec<_> = view
+                .nodes()
+                .map(|node| {
+                    SourceRegionClaim::from_membership(&view, &[node], |other| node == other)
+                })
+                .collect();
+            let mut incomplete = offers[0].clone();
+            incomplete.output_values.clear();
+            offers.push(incomplete);
+            Ok(offers)
+        }
+
+        fn compile_host_region(
+            &self,
+            _: nxrt_ep_api::TensorBodyRequest<'_>,
+            _: Arc<dyn ExecutionProvider>,
+            _: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            panic!("a rejected symbolic cut must not reach Compile");
+        }
+
+        fn compile(
+            &self,
+            _: nxrt_ep_api::GraphKernelRequest<'_>,
+            _: Arc<dyn ExecutionProvider>,
+            _: &[Vec<usize>],
+            _: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            panic!("a rejected symbolic cut must not reach Compile");
+        }
+    }
+
+    let mut graph = private_symbolic_host_graph();
+    let nonzero = graph.topological_order().unwrap()[0];
+    graph.set_opset_import("fixture.custom", 1);
+    graph.node_mut(nonzero).set_domain("fixture.custom");
+    let cpu = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SingletonOffers)),
+    );
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let error = crate::InferenceSession::builder()
+        .model_graph(graph, weights())
+        .execution_providers(crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(cpu))
+        .placement_control(PlacementControl::new().require_exclusive(EpId(1)))
+        .build()
+        .err()
+        .expect("symbolic coordinates cannot cross the offered region boundary");
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("EpId(1)")
+                && placement_summary.contains("(coords) has unknown rank or symbolic shape")),
+        "{error}"
+    );
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
 

@@ -225,7 +225,9 @@ an isolated offer. It preserves the original claim and ordered ports,
 then checks the expanded body against the same storage and state rules.
 Explicit placement can compare closed Host covers for unprepared custom-domain
 source when all eligible providers are compile-only. Owners and pins still
-apply to the original source nodes; a declined cover keeps existing diagnostics.
+apply to the original source nodes. A fixed or exclusive compile-only Host
+reports the cover's boundary or coverage error instead of falling back to a
+generic missing-leaf diagnostic.
 An unpinned or partially pinned governed Device and its exact compile-only
 Host context can also compete for such a cover, using the Device's confirmed
 claims. Partial pins propagate across non-fixed edges that cannot be cut;

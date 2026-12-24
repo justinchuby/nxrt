@@ -1503,10 +1503,13 @@ impl PlacementPlanner {
         // single-provider covers in an otherwise unpinned compile-only cohort.
         let compare_homogeneous = allow_homogeneous_comparison && region_only_comparison;
         let search_host_regions = can_compete || compare_homogeneous;
-        // Keep the existing decline path for a custom source or live
-        // function when no provider offers a complete original-source cover.
-        let region_only_admission =
-            plain_source && region_only_cohort && !self.has_executor_placement_fallback(&source);
+        // A fixed compile-only owner cannot repair an unprepared source's
+        // rejected cover through leaf discovery. Keep compatibility when
+        // comparing custom-source owners or when live calls can still expand.
+        let region_only_admission = unprepared_source
+            && (plain_source || fixed_owner.is_some())
+            && region_only_cohort
+            && !self.has_executor_placement_fallback(&source);
         // The private-edge shortcut avoids rebuilding a standalone baseline
         // for legacy candidates. It must not forbid closed split offers when
         // the compile-only cohort already checks its region boundaries.
@@ -2056,9 +2059,12 @@ impl PlacementPlanner {
                         .normalize_validate_source(&mut source, false)?;
                     // A complete cover by the exclusive EP satisfies every valid pin.
                     hard.validate_source(&source)?;
-                    let region_only_admission = crate::hetero::is_plain_region_source(&source)
-                        && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                        && !self.has_executor_placement_fallback(&source);
+                    let region_only_admission =
+                        crate::hetero::can_skip_closed_provider_leaf_discovery(&source)
+                            && crate::hetero::requires_closed_source_regions(
+                                slot.provider.as_ref(),
+                            )
+                            && !self.has_executor_placement_fallback(&source);
                     let whole_only = !source.subgraphs().is_empty();
                     let cover_failure = |detail: &str| {
                         SessionError::HeterogeneousExecutionUnsupported {
