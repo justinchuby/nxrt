@@ -11593,86 +11593,85 @@ fn ordered_host_resources_allow_compiled_offers_without_funding_an_unused_fallba
     assert_eq!(books.used(Tier::Host), 0);
 }
 
+struct SubsetCompiler {
+    native: nxrt_executor::NativeGraphCompiler,
+    op: &'static str,
+    requires_retained: bool,
+    compiled: Arc<AtomicUsize>,
+    fail_compile: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl nxrt_ep_api::GraphKernelCompiler for SubsetCompiler {
+    fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+        Ok(Vec::new())
+    }
+
+    fn claim_host_regions(
+        &self,
+        graph: &Graph,
+        leaf: &dyn ExecutionProvider,
+        retained: &[&[NodeId]],
+        storage: nxrt_ep_api::TensorBodyOutputStorage,
+        scope: nxrt_ep_api::GraphKernelScope,
+        search: nxrt_ep_api::HostRegionSearch,
+    ) -> EpResult<Vec<SourceRegionClaim>> {
+        if self.requires_retained && retained.is_empty() {
+            return Ok(Vec::new());
+        }
+        let blocked: Vec<_> = graph
+            .nodes()
+            .iter()
+            .filter(|(id, node)| {
+                node.op_type != self.op && !retained.iter().any(|region| region.contains(id))
+            })
+            .map(|(id, _)| [id])
+            .collect();
+        let retained: Vec<_> = retained
+            .iter()
+            .copied()
+            .chain(blocked.iter().map(|one| one.as_slice()))
+            .collect();
+        self.native
+            .claim_host_regions(graph, leaf, &retained, storage, scope, search)
+    }
+
+    fn compile_host_region(
+        &self,
+        request: nxrt_ep_api::TensorBodyRequest<'_>,
+        leaf: Arc<dyn ExecutionProvider>,
+        context: &nxrt_ir::graph_rewrite::PassContext,
+    ) -> EpResult<Box<dyn Kernel>> {
+        assert!(
+            request
+                .nodes
+                .iter()
+                .all(|&id| request.graph.node(id).op_type == self.op)
+        );
+        self.compiled.fetch_add(1, Ordering::SeqCst);
+        if self.fail_compile.load(Ordering::SeqCst) {
+            return Err(nxrt_ep_api::EpError::KernelFailed(
+                "fixture accepted a region but its compiler failed".into(),
+            ));
+        }
+        self.native.compile_host_region(request, leaf, context)
+    }
+
+    fn compile(
+        &self,
+        request: nxrt_ep_api::GraphKernelRequest<'_>,
+        leaf: Arc<dyn ExecutionProvider>,
+        shapes: &[Vec<usize>],
+        opset: u64,
+    ) -> EpResult<Box<dyn Kernel>> {
+        self.native.compile(request, leaf, shapes, opset)
+    }
+}
+
 fn check_ordered_host_offers(
     resources: Option<Arc<nxrt_ep_api::resources::ExecutionResources>>,
     memory: nxrt_ep_cpu::CpuMemoryResources,
 ) {
     use std::sync::atomic::AtomicBool;
-
-    use nxrt_ep_api::{
-        GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
-        TensorBodyOutputStorage, TensorBodyRequest,
-    };
-
-    struct SubsetCompiler {
-        native: nxrt_executor::NativeGraphCompiler,
-        op: &'static str,
-        compiled: Arc<AtomicUsize>,
-        fail_compile: Arc<AtomicBool>,
-    }
-
-    impl GraphKernelCompiler for SubsetCompiler {
-        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
-            Ok(Vec::new())
-        }
-
-        fn claim_host_regions(
-            &self,
-            graph: &Graph,
-            leaf: &dyn ExecutionProvider,
-            retained: &[&[NodeId]],
-            storage: TensorBodyOutputStorage,
-            scope: GraphKernelScope,
-            search: HostRegionSearch,
-        ) -> EpResult<Vec<SourceRegionClaim>> {
-            let blocked: Vec<_> = graph
-                .nodes()
-                .iter()
-                .filter(|(id, node)| {
-                    node.op_type != self.op && !retained.iter().any(|region| region.contains(id))
-                })
-                .map(|(id, _)| [id])
-                .collect();
-            let retained: Vec<_> = retained
-                .iter()
-                .copied()
-                .chain(blocked.iter().map(|one| one.as_slice()))
-                .collect();
-            self.native
-                .claim_host_regions(graph, leaf, &retained, storage, scope, search)
-        }
-
-        fn compile_host_region(
-            &self,
-            request: TensorBodyRequest<'_>,
-            leaf: Arc<dyn ExecutionProvider>,
-            context: &nxrt_ir::graph_rewrite::PassContext,
-        ) -> EpResult<Box<dyn Kernel>> {
-            assert!(
-                request
-                    .nodes
-                    .iter()
-                    .all(|&id| request.graph.node(id).op_type == self.op)
-            );
-            self.compiled.fetch_add(1, Ordering::SeqCst);
-            if self.fail_compile.load(Ordering::SeqCst) {
-                return Err(nxrt_ep_api::EpError::KernelFailed(
-                    "fixture accepted a region but its compiler failed".into(),
-                ));
-            }
-            self.native.compile_host_region(request, leaf, context)
-        }
-
-        fn compile(
-            &self,
-            request: GraphKernelRequest<'_>,
-            leaf: Arc<dyn ExecutionProvider>,
-            shapes: &[Vec<usize>],
-            opset: u64,
-        ) -> EpResult<Box<dyn Kernel>> {
-            self.native.compile(request, leaf, shapes, opset)
-        }
-    }
 
     let graph = primitive_add_relu_graph();
     let weights = weights();
@@ -11686,6 +11685,7 @@ fn check_ordered_host_offers(
                 .with_host_region_compiler(Arc::new(SubsetCompiler {
                     native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
                     op,
+                    requires_retained: false,
                     compiled: count.clone(),
                     fail_compile: if op == "Relu" {
                         fail_compile.clone()
@@ -16719,6 +16719,179 @@ fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
         drop(session);
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_compile_only_candidates_can_select_a_cover_without_legacy_discovery() {
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let mut decline_builds = None;
+    for (host_op, legacy_candidate) in [
+        ("Relu", false),
+        ("Relu", true),
+        ("Abs", true),
+        ("Abs", false),
+    ] {
+        let label = format!("ordered-compiled-only-{host_op}-{legacy_candidate}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
+        let compiled = Arc::new(AtomicUsize::new(0));
+        let cpu = Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op: host_op,
+                    requires_retained: true,
+                    compiled: compiled.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                })),
+        );
+        let plugin =
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone()).unwrap();
+        let device = Arc::new(plugin.with_mixed_device_placement(0).unwrap());
+        let mut order = crate::ExecutionProviderOrder::new(cpu.clone()).then(device);
+        if legacy_candidate {
+            order = order.then(Arc::new(AcceleratorEp::new(vec![])));
+        }
+        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let built = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order,
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        );
+        let complete_cover = host_op == "Relu";
+        assert_eq!(
+            ORDERED_LEGACY_DISCOVERY_CALLS.get() - before,
+            usize::from(!complete_cover || legacy_candidate),
+            "{label}: skip legacy discovery only for a successful all-compiled cohort"
+        );
+        if complete_cover {
+            let mut session = built.unwrap_or_else(|error| panic!("{label}: {error}"));
+            let owner: Arc<dyn ExecutionProvider> = cpu;
+            assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+            let plan = &session.routing().unwrap().program.plan;
+            assert_eq!(plan.transfers.len(), 2);
+            assert_eq!(
+                plan.partitions.iter().map(|p| p.ep).collect::<Vec<_>>(),
+                [EpId(1), EpId(0), EpId(1)]
+            );
+            assert_eq!(compiled.load(Ordering::SeqCst), 1);
+            assert_eq!(stats()[3], 2);
+            let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [-3.]
+            );
+        } else {
+            assert!(matches!(
+                built,
+                Err(SessionError::OrderedProviderDeclined { .. })
+            ));
+            assert_eq!(stats()[3], 0);
+            // SAFETY: this test owns the fixture and the synchronous
+            // callback fills exactly three counts while the image is live.
+            let image = unsafe { libloading::Library::new(&path) }.unwrap();
+            let mut builds = [0; 3];
+            unsafe {
+                image
+                    .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+                    .unwrap()(builds.as_mut_ptr());
+            }
+            if legacy_candidate {
+                assert!(builds[1] > 0);
+                decline_builds = Some(builds);
+            } else {
+                assert_eq!(
+                    Some(builds),
+                    decline_builds,
+                    "the early Device decline must not be retried after legacy discovery"
+                );
+            }
+        }
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn legacy_mixed_discovery_does_not_probe_compile_only_source_leaves() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "closed-source-leaf-discovery",
+        "plugin_ordered_regions.c",
+    );
+    let (device, _, stats) = deferred_region_provider(path, "negating");
+    let graph = build_chain(&["Neg", "Relu"]);
+    let limits = OnnxLoadLimits::default();
+    let weights = weights();
+    let mut slots = [
+        ProviderPlacement {
+            ep: EpId(4),
+            provider: linked_compile_only_cpu(&weights, limits),
+        },
+        ProviderPlacement {
+            ep: EpId(2),
+            provider: device,
+        },
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(AcceleratorEp::new(vec!["Neg", "Relu"])),
+        },
+    ];
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    assert!(matches!(
+        classify_ordered_mixed_placement(&graph, &slots, &limits),
+        Ok(OrderedMixedPlacement::Admitted(
+            PlacementDecision::SingleProvider(EpId(0))
+        ))
+    ));
+    assert_eq!(
+        SOURCE_LEAF_DISCOVERY_CALLS.get() - before,
+        1,
+        "only the legacy provider can make a standalone claim"
+    );
+
+    for (available, uncovered) in [(vec![], "Neg"), (vec!["Neg"], "Relu")] {
+        slots[2].provider = Arc::new(AcceleratorEp::new(available));
+        let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let error = classify_ordered_mixed_placement(&graph, &slots, &limits).unwrap_err();
+        let SessionError::UnsupportedOp {
+            op_type,
+            execution_providers,
+            reason,
+            ..
+        } = error
+        else {
+            panic!("keep the unsupported source diagnostic: {error}");
+        };
+        assert_eq!(op_type, uncovered);
+        assert_eq!(execution_providers, "cpu_ep, fixture, accel_ep");
+        assert!(reason.contains("compile-only CPU requires a selected Host region"));
+        assert!(reason.contains("CPU fallback is disabled"));
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, 1);
+    }
+
+    let (custom_source, _) = deferred_device_graph();
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    assert!(matches!(
+        classify_ordered_mixed_placement(&custom_source, &slots, &limits),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, slots.len());
+    assert_eq!(stats()[3], 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

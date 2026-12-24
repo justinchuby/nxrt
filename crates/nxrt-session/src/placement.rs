@@ -42,6 +42,11 @@ use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{HeterogeneousPlan, HostRegionOffers, ProviderPlacement, plan_assigned};
 
+#[cfg(test)]
+std::thread_local! {
+    static SCORED_SOURCE_LEAF_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// One execution provider candidate participating in placement planning.
 #[derive(Clone)]
 pub struct EpCandidate {
@@ -1547,6 +1552,26 @@ impl PlacementPlanner {
             ShapeAdmission::SourceNodes
         };
         let topo_order = planned_graph.topological_order()?;
+        let closed_only_rejections = if declared_cover.is_none()
+            && assigned_device.is_none()
+            && self.candidates.len() > 1
+            && crate::hetero::is_plain_region_source(&planned_graph)
+        {
+            self.candidates
+                .iter()
+                .map(|candidate| {
+                    crate::hetero::requires_closed_source_regions(candidate.provider.as_ref())
+                        .then(|| {
+                            format!(
+                                "{} requires a closed source region; query region offers or select a provider with standalone kernels",
+                                candidate.provider.name()
+                            )
+                        })
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
 
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
@@ -1671,6 +1696,15 @@ impl PlacementPlanner {
                     continue;
                 }
                 if bound_owner.is_none() {
+                    if let Some(reason) = closed_only_rejections
+                        .get(cand_idx)
+                        .and_then(Option::as_ref)
+                    {
+                        rejections.push((cand.ep, reason.clone()));
+                        continue;
+                    }
+                    #[cfg(test)]
+                    SCORED_SOURCE_LEAF_PROBES.set(SCORED_SOURCE_LEAF_PROBES.get() + 1);
                     let cap = node_capability(&planned_graph, node, cand.provider.as_ref());
                     if !cap.is_supported() {
                         rejections.push((
@@ -2736,6 +2770,70 @@ mod tests {
         fn sync(&self) -> EpResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn legacy_scoring_excludes_compile_only_candidates_without_leaf_probes() {
+        let (mut graph, first, second) = make_two_matmul_graph(1, 16, 16);
+        let limits = OnnxLoadLimits::default();
+        let weights = Arc::new(WeightStore::new());
+        let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights, limits,
+            )));
+        let candidates = [
+            EpCandidate::from_provider(EpId(3), Arc::new(cpu)),
+            EpCandidate::from_provider(
+                EpId(1),
+                MockEp::new("legacy", DeviceId::cpu(), &["MatMul"]),
+            ),
+        ];
+        let planner = PlacementPlanner::new(candidates.to_vec());
+        let before = SCORED_SOURCE_LEAF_PROBES.get();
+        let plan = planner.plan(&graph, None, &limits).unwrap();
+        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get() - before, 2);
+        for node in [first, second] {
+            assert_eq!(plan.heterogeneous.node_placement[&node], EpId(1));
+        }
+        assert!(plan.summary().contains("requires a closed source region"));
+
+        let pinned = PlacementPlanner::new(candidates.to_vec()).with_control(
+            PlacementControl::new().pin_region(RegionSelector::Nodes([first].into()), EpId(3)),
+        );
+        let error = pinned.plan(&graph, None, &limits).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("cannot satisfy PlacementControl::pin_region")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("requires a closed source region")
+        );
+
+        let excluded = PlacementPlanner::new(candidates.to_vec())
+            .with_control(PlacementControl::new().exclude_ep(EpId(3)))
+            .plan(&graph, None, &limits)
+            .unwrap();
+        let summary = excluded.summary();
+        assert!(summary.contains("EpId(3) excluded by caller"));
+        assert!(!summary.contains("requires a closed source region"));
+
+        let before = SCORED_SOURCE_LEAF_PROBES.get();
+        let single = PlacementPlanner::new(vec![candidates[0].clone()]);
+        assert!(matches!(
+            single.plan(&graph, None, &limits),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get() - before, 1);
+
+        graph.set_opset_import("fixture", 1);
+        graph.node_mut(first).set_domain("fixture");
+        let before = SCORED_SOURCE_LEAF_PROBES.get();
+        planner.plan(&graph, None, &limits).unwrap();
+        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get() - before, 4);
     }
 
     fn zero_weight(dtype: DataType, dims: Vec<usize>) -> WeightRef {
