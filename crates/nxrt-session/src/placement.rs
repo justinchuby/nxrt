@@ -729,7 +729,14 @@ struct PricedRegionCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
     analyses: HashMap<NodeId, NodeWorkloadAnalysis>,
-    rationale: Option<PlacementRationale>,
+    selection: RegionCoverSelection,
+}
+
+#[derive(Default)]
+struct RegionCoverSelection {
+    // Pricing may choose a different grouping without changing a pinned owner.
+    by_cost: bool,
+    by_homogeneous_pin: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1335,8 +1342,10 @@ impl PlacementPlanner {
                         plan,
                         cost,
                         analyses: source_analyses.clone(),
-                        rationale: selected_by_cost
-                            .then_some(PlacementRationale::CheaperRegionCover),
+                        selection: RegionCoverSelection {
+                            by_cost: selected_by_cost,
+                            by_homogeneous_pin: false,
+                        },
                     }));
                 }
             }
@@ -1608,7 +1617,7 @@ impl PlacementPlanner {
                     tracing::trace!("keeping legacy placement without a priced Host cover");
                     return Ok(None);
                 }
-                let (plan, cost) = selected.into_costed_plan();
+                let (plan, cost, selected_by_cost) = selected.into_costed_plan();
                 let narrowed_by_pin = pinned_homogeneous_host
                     && !already_pinned
                     && !pinned_exclusive
@@ -1619,8 +1628,10 @@ impl PlacementPlanner {
                     plan,
                     cost,
                     analyses,
-                    rationale: narrowed_by_pin
-                        .then_some(PlacementRationale::HomogeneousPinRequirement),
+                    selection: RegionCoverSelection {
+                        by_cost: selected_by_cost,
+                        by_homogeneous_pin: narrowed_by_pin,
+                    },
                 }))
             }
             Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
@@ -2033,7 +2044,7 @@ impl PlacementPlanner {
             )? {
                 (
                     Some(cover.plan),
-                    Some((cover.cost, cover.analyses, cover.rationale)),
+                    Some((cover.cost, cover.analyses, cover.selection)),
                 )
             } else {
                 (None, None)
@@ -2090,11 +2101,21 @@ impl PlacementPlanner {
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
-        let (selected_cost, analyses, mut resolved_pins, region_rationale) = match priced_analysis {
-            Some((cost, analyses, rationale)) => (Some(cost), analyses, None, rationale),
+        let (selected_cost, analyses, mut resolved_pins, cover_selection) = match priced_analysis {
+            Some((cost, analyses, selection)) => (Some(cost), analyses, None, selection),
             None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
-                Some((analyses, pinned)) => (None, analyses, Some(pinned), None),
-                None => (None, analyze_graph(&planned_graph, phase).nodes, None, None),
+                Some((analyses, pinned)) => (
+                    None,
+                    analyses,
+                    Some(pinned),
+                    RegionCoverSelection::default(),
+                ),
+                None => (
+                    None,
+                    analyze_graph(&planned_graph, phase).nodes,
+                    None,
+                    RegionCoverSelection::default(),
+                ),
             },
         };
         let mut init_weight_ids: HashMap<ValueId, WeightId> = HashMap::new();
@@ -2142,14 +2163,12 @@ impl PlacementPlanner {
         // Pass 1: per-node eligibility + scoring in topological order.
         let mut decisions: HashMap<NodeId, NodeDecision> = HashMap::with_capacity(topo_order.len());
         let mut value_producer_ep: HashMap<ValueId, EpId> = HashMap::new();
-        let selected_by_cost = matches!(
-            region_rationale,
-            Some(PlacementRationale::CheaperRegionCover)
-        );
         let bound_rationale = if hard.exclusive.is_some() {
             PlacementRationale::ExclusiveRequirement
-        } else if let Some(rationale) = region_rationale {
-            rationale
+        } else if cover_selection.by_homogeneous_pin {
+            PlacementRationale::HomogeneousPinRequirement
+        } else if cover_selection.by_cost {
+            PlacementRationale::CheaperRegionCover
         } else if let Some((ep, _)) = assigned_device {
             if fixed_slot.is_some_and(|(_, partial)| partial) {
                 PlacementRationale::HomogeneousPinRequirement
@@ -3071,7 +3090,7 @@ impl PlacementPlanner {
             public_device_copies,
             total_estimated_time,
             has_lower_bound_estimates: has_lower_bound,
-            selected_by_region_cost: selected_by_cost,
+            selected_by_region_cost: cover_selection.by_cost,
             phase,
             kv_placement: kv_pref,
         })

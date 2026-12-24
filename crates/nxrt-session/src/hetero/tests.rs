@@ -2061,9 +2061,14 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
                 (EpId(2), 74)
             };
             assert_eq!(plan.heterogeneous.node_placement[&nodes[1]], winner);
+            assert!(plan.selected_by_region_cost);
+            assert!(matches!(
+                plan.partitions[0].rationale,
+                crate::PlacementRationale::PinnedByCaller { .. }
+            ));
             assert_eq!(
                 plan.partitions[1].rationale,
-                crate::PlacementRationale::DeclaredHostCover
+                crate::PlacementRationale::CheaperRegionCover
             );
             assert_eq!(
                 plan.total_estimated_time,
@@ -3037,6 +3042,7 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
     #[derive(Debug, PartialEq, Eq)]
     enum Case {
         Calibrated,
+        Tied,
         LowerBound,
         Unknown,
         NoModel,
@@ -3046,6 +3052,7 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
     }
     for case in [
         Case::Calibrated,
+        Case::Tied,
         Case::LowerBound,
         Case::Unknown,
         Case::NoModel,
@@ -3054,7 +3061,7 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         Case::MissingOffer,
     ] {
         let query = enabled && !matches!(case, Case::NoModel | Case::Basic | Case::Budgeted);
-        let compiled = query && case == Case::Calibrated;
+        let compiled = query && matches!(case, Case::Calibrated | Case::Tied);
         let provider = |bytes: [u64; 2], first: bool| {
             let mut provider = AcceleratorEp::new(if compiled {
                 vec![]
@@ -3100,8 +3107,22 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
             );
             Arc::new(provider)
         };
-        let neg = provider([10, 200], true);
-        let relu = provider([200, 15], false);
+        let neg = provider(
+            if case == Case::Tied {
+                [10, 15]
+            } else {
+                [10, 200]
+            },
+            true,
+        );
+        let relu = provider(
+            if case == Case::Tied {
+                [10, 15]
+            } else {
+                [200, 15]
+            },
+            false,
+        );
         let mut builder = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_providers(crate::ExecutionProviderOrder::new(neg.clone()).then(relu.clone()))
@@ -3121,10 +3142,26 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
             "{case:?}"
         );
         if compiled {
+            let ranked = case == Case::Calibrated;
             assert_eq!(plan.heterogeneous.node_placement[&nodes[0]], EpId(0));
-            assert_eq!(plan.heterogeneous.node_placement[&nodes[1]], EpId(1));
-            assert_eq!(plan.total_estimated_time, Some(Duration::from_micros(44)));
+            assert_eq!(
+                plan.heterogeneous.node_placement[&nodes[1]],
+                EpId(u32::from(ranked))
+            );
+            assert_eq!(
+                plan.total_estimated_time,
+                Some(Duration::from_micros(if ranked { 44 } else { 25 }))
+            );
             assert!(!plan.has_lower_bound_estimates);
+            assert_eq!(plan.selected_by_region_cost, ranked);
+            assert!(plan.partitions.iter().all(|partition| {
+                partition.rationale
+                    == if ranked {
+                        crate::PlacementRationale::CheaperRegionCover
+                    } else {
+                        crate::PlacementRationale::DeclaredHostCover
+                    }
+            }));
         } else {
             for provider in [neg, relu] {
                 assert_eq!(
@@ -3518,6 +3555,17 @@ fn partial_pins_respect_exclusive_host_ownership() {
                 plan.transfers.len(),
                 usize::from(expected[0] != expected[1])
             );
+            let report = session.placement_plan().unwrap();
+            assert_eq!(report.selected_by_region_cost, expected[0] != expected[1]);
+            let pinned = report
+                .partitions
+                .iter()
+                .find(|region| region.nodes.contains(&nodes[0]))
+                .unwrap();
+            assert!(matches!(
+                pinned.rationale,
+                crate::PlacementRationale::PinnedByCaller { .. }
+            ));
             for (index, provider) in [first, second, exclusive].into_iter().enumerate() {
                 let ep = EpId(index as u32);
                 assert_eq!(
