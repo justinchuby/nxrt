@@ -977,11 +977,13 @@ impl PlacementPlanner {
         source.normalize_domains();
         // Only a competing cover can use a separate Host allocation owner.
         // Without a configured CPU slot that owner would be the ordinary CPU.
-        let can_compete = crate::session_build::hetero_placement_env_enabled(true)
-            && !crate::session_build::explicit_mixed_cpu_owner(providers).is_some_and(|owner| {
-                effective_budgets[&owner.ep].is_some()
-                    || has_governed_host_resources(owner.provider.as_ref())
-            });
+        let restricted_resources = |ep, provider: &dyn ExecutionProvider| {
+            effective_budgets[&ep].is_some() || has_governed_host_resources(provider)
+        };
+        let restricted_allocator = crate::session_build::explicit_mixed_cpu_owner(providers)
+            .is_some_and(|owner| restricted_resources(owner.ep, owner.provider.as_ref()));
+        let can_compete =
+            crate::session_build::hetero_placement_env_enabled(true) && !restricted_allocator;
         if let Err(error) = hard.validate_source(&source) {
             if can_compete {
                 return Err(error);
@@ -999,20 +1001,57 @@ impl PlacementPlanner {
         };
         let unpinned = pinned.is_empty();
         let whole_only = !source.subgraphs().is_empty();
-        // A private-body graph cannot split, so any effective pin constrains
-        // the owner of the whole graph, not just its pinned nodes.
-        let ownership_pinned = pinned.len() == source.num_nodes() || (whole_only && !unpinned);
+        let exclusive_host = |candidate: &EpCandidate| {
+            candidate.provider.requires_exclusive_graph_claim()
+                && implicit_host_compiler(candidate.provider.as_ref())
+        };
+        let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
+        let pinned_exclusive = self
+            .candidates
+            .iter()
+            .any(|candidate| pinned_owners.contains(&candidate.ep) && exclusive_host(candidate));
+        if pinned_exclusive && pinned_owners.len() > 1 {
+            tracing::trace!("keeping legacy placement for conflicting exclusive Host pins");
+            return Ok(None);
+        }
+        // A private-body graph or a pinned exclusive Host cannot split,
+        // so an effective pin can fix the owner of the complete graph.
+        let already_pinned = pinned.len() == source.num_nodes() || (whole_only && !unpinned);
+        let ownership_pinned = already_pinned || pinned_exclusive;
+        let mut excluded_exclusive = false;
         let owners: BTreeSet<_> = if ownership_pinned {
-            pinned.values().map(|(ep, _)| *ep).collect()
+            pinned_owners
         } else {
-            // Any non-excluded provider can own unpinned work. Do not silently
-            // drop candidates that still need the legacy placement contract.
+            // An exclusive Host cannot join work pinned to another owner.
+            // Keep every other candidate available for unpinned work.
             self.candidates
                 .iter()
+                .filter(|candidate| {
+                    if hard.excluded.contains(&candidate.ep) {
+                        return false;
+                    }
+                    if !unpinned && exclusive_host(candidate) {
+                        excluded_exclusive = true;
+                        return false;
+                    }
+                    true
+                })
                 .map(|candidate| candidate.ep)
-                .filter(|ep| !hard.excluded.contains(ep))
                 .collect()
         };
+        // Inferred ownership must not discard the resource checks that
+        // applied when a partial pin left all candidates in scope.
+        if !already_pinned
+            && (pinned_exclusive || excluded_exclusive)
+            && (restricted_allocator
+                || self.candidates.iter().any(|candidate| {
+                    !hard.excluded.contains(&candidate.ep)
+                        && restricted_resources(candidate.ep, candidate.provider.as_ref())
+                }))
+        {
+            tracing::trace!("keeping legacy placement for budgeted or governed Host custody");
+            return Ok(None);
+        }
         let fixed_owner = owners
             .first()
             .copied()
@@ -1035,9 +1074,8 @@ impl PlacementPlanner {
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
-            if effective_budgets[&ep].is_some()
+            if restricted_resources(ep, candidate.provider.as_ref())
                 || !implicit_host_compiler(candidate.provider.as_ref())
-                || has_governed_host_resources(candidate.provider.as_ref())
             {
                 return Ok(None);
             }
@@ -1105,7 +1143,7 @@ impl PlacementPlanner {
             }
             Err(error) => return Err(error),
         };
-        let mut requires_priced_cover = unpinned && fixed_owner.is_none();
+        let mut requires_priced_cover = (unpinned || excluded_exclusive) && fixed_owner.is_none();
         // Exclusive providers cannot donate independent work. Compare their
         // whole programs without dropping any eligible owner from the baseline.
         if !whole_program_owners.is_empty()
