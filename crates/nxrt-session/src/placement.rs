@@ -1241,11 +1241,17 @@ impl PlacementPlanner {
                 && hard.pins_use_source_node_ids())
             .then(|| pinned_live_functions(&source, &pinned))
             .flatten();
+            let unpinned_portable_source = can_compete
+                && !unprepared_source
+                && !whole_only
+                && unpinned
+                && hard.pins_use_source_node_ids()
+                && crate::hetero::is_unprepared_region_source(&source);
             let region_only = !whole_only
                 && assigned.iter().all(|slot| {
                     crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
                 })
-                && (unprepared_source || pinned_calls.is_some());
+                && (unprepared_source || pinned_calls.is_some() || unpinned_portable_source);
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
             if (fully_pinned || region_only)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
@@ -1287,7 +1293,10 @@ impl PlacementPlanner {
                             },
                         )
                 } else {
-                    true
+                    !unpinned_portable_source
+                        || crate::hetero::host_source_fits_function_expansion_budget(
+                            &source, limits,
+                        )
                 }
                 && (defer_device_certification || certify_governed_cover_devices(devices.clone())?)
             {

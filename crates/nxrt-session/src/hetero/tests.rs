@@ -18997,6 +18997,102 @@ fn mixed_partial_pins_charge_portable_host_calls_but_not_retained_device_calls()
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn unpinned_live_function_cover_keeps_whole_host_and_device_recovery_priority() {
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "unpinned-live-function-cover",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (mut graph, call) = retained_device_projection_source(false);
+    let projection = graph.outputs()[0];
+    let y = graph.create_named_value("negative", DataType::Float32, static_shape([1, 1]));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(projection)], vec![y]));
+    graph.set_outputs(vec![y]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for requires_retained in [Some(true), Some(false), None] {
+        let host = if let Some(requires_retained) = requires_retained {
+            Arc::new(
+                CpuExecutionProvider::initialized_with_resources(Default::default())
+                    .unwrap()
+                    .with_host_region_compiler(Arc::new(SubsetCompiler {
+                        native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                        op: "Neg",
+                        requires_retained,
+                        compiled: Arc::new(Default::default()),
+                        fail_compile: Arc::new(Default::default()),
+                        work_requests: None,
+                    })),
+            )
+        } else {
+            linked_compile_only_cpu(&weights, limits)
+        };
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let before_probe = OPTIONAL_DEVICE_FIRST_PROBES.get();
+        let before_compile = stats()[3];
+        let before_leaf = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        let mut control = PlacementControl::new();
+        if requires_retained == Some(false) {
+            control = control.pin_region(crate::RegionSelector::Nodes(Default::default()), EpId(1));
+        }
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(host).then(device))
+            .option("optimization", "none")
+            .placement_control(control)
+            .build()
+            .expect("an audited unpinned live source should use closed region placement");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement[&neg], EpId(0));
+        if requires_retained.is_some() {
+            let [device, host] = plan.partitions.as_slice() else {
+                panic!("expected the original Device call and closed Host tail");
+            };
+            assert_eq!((device.ep, device.nodes.as_slice()), (EpId(1), &[call][..]));
+            assert!(device.is_compiled_device());
+            assert_eq!(host.nodes.as_slice(), &[neg]);
+            let [transfer] = plan.transfers.as_slice() else {
+                panic!("expected exactly one fixed transfer");
+            };
+            assert_eq!(transfer.value, projection);
+        } else {
+            assert!(plan.is_compiled_host_cover());
+            assert_eq!(plan.partitions.len(), 1);
+            assert_eq!(plan.node_placement[&call], EpId(0));
+            assert!(plan.transfers.is_empty());
+        }
+        assert_eq!(
+            crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+            before_leaf
+        );
+        assert_eq!(
+            OPTIONAL_DEVICE_FIRST_PROBES.get() - before_probe,
+            usize::from(requires_retained == Some(true))
+        );
+        let input = Tensor::from_f32(&[1, 32], &[-2.; 32]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [128.]
+        );
+        drop(session);
+        assert_eq!(
+            stats()[3] - before_compile,
+            usize::from(requires_retained.is_some())
+        );
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_symbolic_device_binds_current_rows_before_upload() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
