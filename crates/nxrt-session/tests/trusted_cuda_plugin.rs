@@ -3991,10 +3991,18 @@ fn governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail()
     check_governed_cuda_q8_cover(Q8Cover::Unpinned)
 }
 
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_recovers_an_ordered_q8_call_with_a_portable_host_tail()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_q8_cover(Q8Cover::Ordered)
+}
+
 enum Q8Cover {
     PinnedDevice,
     PinnedDeviceAndHost,
     Unpinned,
+    Ordered,
 }
 
 struct RetainedQ8Tail {
@@ -4058,7 +4066,8 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
     use nxrt_session::{ExecutionProviderOrder, OnnxLoadLimits, PlacementControl, RegionSelector};
 
     let portable_host_calls = matches!(cover, Q8Cover::PinnedDeviceAndHost);
-    let unpinned = matches!(cover, Q8Cover::Unpinned);
+    let ordered = matches!(cover, Q8Cover::Ordered);
+    let unpinned = matches!(cover, Q8Cover::Unpinned | Q8Cover::Ordered);
     let host_call_count = if unpinned {
         1
     } else {
@@ -4222,13 +4231,16 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
         .device(nxrt_session::DevicePreference::Cpu)
         .build()?;
     let build = |limits| {
-        InferenceSession::builder()
+        let builder = InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(ExecutionProviderOrder::new(host.clone()).then(cuda.clone()))
             .load_limits(limits)
-            .option("optimization", "none")
-            .placement_control(control.clone())
-            .build()
+            .option("optimization", "none");
+        if ordered {
+            builder.build()
+        } else {
+            builder.placement_control(control.clone()).build()
+        }
     };
     if portable_host_calls || unpinned {
         let Err(error) = build(OnnxLoadLimits {
@@ -4237,17 +4249,20 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
         }) else {
             panic!("portable expansion must not fit one node below its cumulative budget");
         };
-        assert!(
-            matches!(
-                error,
+        let budget_diagnostic = matches!(
+                &error,
                 nxrt_session::SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
                     limit: "expanded_nodes",
                     maximum,
                     ..
-                }) if maximum == max_nodes - 1
-            ),
-            "{error:?}"
+                }) if *maximum == max_nodes - 1
         );
+        // Ordered recovery is optional. A failed audit leaves the primary
+        // whole-provider diagnostic if legacy placement does not expand.
+        let ordered_decline = ordered
+            && matches!(&error, nxrt_session::SessionError::OrderedProviderDeclined { reason }
+                if reason.contains("MulMat") && reason.contains("is not covered"));
+        assert!(budget_diagnostic || ordered_decline, "{error:?}");
         wait_for_device_charge(&ledger, 0);
     }
     let mut session = build(limits)?;
@@ -4276,18 +4291,22 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
         (edge.value, edge.from_ep, edge.to_ep),
         (projected, EpId(1), EpId(0))
     );
-    let [upload] = session
-        .placement_plan()
-        .unwrap()
-        .public_device_copies
-        .as_slice()
-    else {
-        panic!("the Host tail's copy also serves the public projection");
-    };
-    assert_eq!(
-        (upload.value, upload.from, upload.to, upload.device_ep),
-        (x, DeviceId::cpu(), device.device, EpId(1))
-    );
+    if ordered {
+        assert!(session.placement_plan().is_none());
+    } else {
+        let [upload] = session
+            .placement_plan()
+            .unwrap()
+            .public_device_copies
+            .as_slice()
+        else {
+            panic!("the Host tail's copy also serves the public projection");
+        };
+        assert_eq!(
+            (upload.value, upload.from, upload.to, upload.device_ep),
+            (x, DeviceId::cpu(), device.device, EpId(1))
+        );
+    }
     assert_eq!(
         session.graph().node(projection).domain(),
         gguf_functions::DOMAIN
@@ -4300,6 +4319,7 @@ fn check_governed_cuda_q8_cover(cover: Q8Cover) -> Result<(), Box<dyn std::error
     }
 
     let before_runs = ledger.used(Tier::Device);
+    assert!(before_runs > 0, "the Device owns the packed initializer");
     let mut lane = session.execution_lane();
     for (rows, expected_count) in [([0., 0.], 0), ([1., 0.], 2), ([1., -2.], 4)] {
         let x = Tensor::from_f32(&[2, 32], &rows.map(|value| [value; 32]).concat())?;
