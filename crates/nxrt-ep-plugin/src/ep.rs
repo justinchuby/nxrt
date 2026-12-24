@@ -822,6 +822,17 @@ fn ep_get_capability_inner(
                     {
                         return false;
                     }
+                    if exported.device_region_proposals_only
+                        && (!has_resolved_output_dtypes(ir_node, ir_graph)
+                            || (!graph_kernel
+                                && !node_passes_dtype_filter(
+                                    ir_node,
+                                    ir_graph,
+                                    &exported.registry_entries,
+                                )))
+                    {
+                        return false;
+                    }
                     if graph_kernel {
                         if owns_initializers
                             || ep.executor_kernel_scope(ir_node)
@@ -835,7 +846,7 @@ fn ep_get_capability_inner(
                     if is_gpu_ep && !owns_initializers && !node_inputs_all_routable(&view, node) {
                         return false;
                     }
-                    if is_gpu_ep {
+                    if is_gpu_ep || exported.device_region_proposals_only {
                         let input_shapes: Vec<Vec<Option<usize>>> = view
                             .node_inputs(node)
                             .iter()
@@ -858,12 +869,15 @@ fn ep_get_capability_inner(
                             &input_shapes,
                             ir_node.outputs().len(),
                         );
-                        if shape_inference_reads_runtime_values(&strategy, ir_node)
-                            || (!exported.host_accessible
-                                && !exported.staged_device_partitions
-                                && exported.device_initializer_ownership
-                                    != crate::factory::DeviceInitializerOwnership::None
-                                && invalid_device_unsqueeze(ir_node, ir_graph, &strategy))
+                        if (exported.device_region_proposals_only
+                            && matches!(strategy, crate::compute::ShapeInference::Declined { .. }))
+                            || (is_gpu_ep
+                                && (shape_inference_reads_runtime_values(&strategy, ir_node)
+                                    || (!exported.host_accessible
+                                        && !exported.staged_device_partitions
+                                        && exported.device_initializer_ownership
+                                            != crate::factory::DeviceInitializerOwnership::None
+                                        && invalid_device_unsqueeze(ir_node, ir_graph, &strategy))))
                         {
                             return false;
                         }
@@ -896,7 +910,10 @@ fn ep_get_capability_inner(
         .into_iter()
         .filter(|claim| {
             claim.node_ids.iter().all(|&nid| {
-                if rewritten_nodes.contains(&nid) || graph_kernel_nodes.contains(&nid) {
+                if exported.device_region_proposals_only
+                    || rewritten_nodes.contains(&nid)
+                    || graph_kernel_nodes.contains(&nid)
+                {
                     return true;
                 }
                 let node = ir_graph.nodes().get(nid);
@@ -946,21 +963,14 @@ fn ep_get_capability_inner(
         .into_iter()
         .filter(|claim| {
             claim.node_ids.iter().all(|&nid| {
-                if rewritten_nodes.contains(&nid) {
+                if exported.device_region_proposals_only || rewritten_nodes.contains(&nid) {
                     return true;
                 }
                 let Some(node) = ir_graph.nodes().get(nid) else {
                     return false;
                 };
-                // Fail-closed: every output must have a resolved, producible dtype
-                // UNLESS it is an intentionally absent optional output slot.
-                for vid in node.output_values() {
-                    let Some(value) = ir_graph.values().get(vid) else {
-                        return false;
-                    };
-                    if value.dtype() == DataType::Undefined {
-                        return false;
-                    }
+                if !has_resolved_output_dtypes(node, ir_graph) {
+                    return false;
                 }
                 // A graph compiler proves the complete boundary/body contract;
                 // it need not advertise a separate leaf factory for its owner.
@@ -1443,6 +1453,14 @@ fn check_owned_packed_weight(
         return Err("packed initializer extent does not match the canonical function");
     }
     Ok(())
+}
+
+fn has_resolved_output_dtypes(node: &nxrt_ir::Node, graph: &nxrt_ir::Graph) -> bool {
+    node.output_values().all(|id| {
+        graph
+            .try_value(id)
+            .is_some_and(|value| value.dtype() != DataType::Undefined)
+    })
 }
 
 /// Check whether a node's input/output element types are all supported by the
@@ -3676,6 +3694,110 @@ mod tests {
                 EpGraphSupportInfo_AddNodesToFuse: Some(add_claim),
                 ..Default::default()
             })
+        }
+
+        #[test]
+        #[cfg_attr(
+            miri,
+            ignore = "isolates the process-global callback API in a test child"
+        )]
+        fn device_proposals_keep_a_neighbor_of_a_registry_decline() {
+            unsafe extern "C" fn record_claim(
+                support: *mut ort::OrtEpGraphSupportInfo,
+                nodes: *const *const ort::OrtNode,
+                count: usize,
+                _: *const ort::OrtNodeFusionOptions,
+            ) -> ort::OrtStatusPtr {
+                // SAFETY: the test supplies this Vec; the exporter supplies live nodes.
+                unsafe {
+                    let claims = &mut *support.cast::<Vec<Vec<*const ort::OrtNode>>>();
+                    claims.push(std::slice::from_raw_parts(nodes, count).to_vec());
+                }
+                ptr::null_mut()
+            }
+            unsafe extern "C" fn recording_api() -> *const ort::OrtEpApi {
+                static API: std::sync::OnceLock<ort::OrtEpApi> = std::sync::OnceLock::new();
+                API.get_or_init(|| ort::OrtEpApi {
+                    EpGraphSupportInfo_AddNodesToFuse: Some(record_claim),
+                    ..Default::default()
+                })
+            }
+            const CHILD: &str = "DEVICE_PROPOSAL_REGISTRY_TEST_CHILD";
+            if std::env::var_os(CHILD).is_none() {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "ep::tests::owned_axes::device_proposals_keep_a_neighbor_of_a_registry_decline", "--nocapture"])
+                    .env(CHILD, "1")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&result.stdout);
+                assert!(
+                    result.status.success() && stdout.contains("1 passed"),
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                return;
+            }
+            let mut graph = Graph::new();
+            graph.set_opset_import("", 29);
+            let [x, a, y] = ["x", "a", "y"]
+                .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+            graph.add_input(x);
+            graph.add_output(y);
+            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![a]));
+            graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(a)], vec![y]));
+            nxrt_ep_api::abi::with_ort_graph(&graph, |host, raw| {
+                let api = Box::leak(Box::new(ort::OrtApi {
+                    GetEpApi: Some(recording_api),
+                    ..*host
+                }));
+                let mut ep = ExportedEp::new(Box::new(DeviceProbe(
+                    nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
+                    None,
+                )));
+                ep.registry_entries = [("Relu", DataType::Float32), ("Neg", DataType::Float64)]
+                    .into_iter()
+                    .map(|(op_type, dtype)| KernelRegistryEntry {
+                        op_type,
+                        domain: "",
+                        since_version: 29,
+                        end_version: 29,
+                        supported_dtypes: if dtype == DataType::Float32 {
+                            &[DataType::Float32]
+                        } else {
+                            &[DataType::Float64]
+                        },
+                        input_dtype_constraints: &[],
+                        output_dtype_constraints: &[],
+                    })
+                    .collect();
+                ep.device_region_proposals_only = true;
+                let mut claims: Vec<Vec<*const ort::OrtNode>> = Vec::new();
+                // SAFETY: the child owns the installed callback table and the live graph.
+                unsafe {
+                    crate::status::set_host_api(api);
+                    let status = ep_get_capability(
+                        ptr::from_mut(&mut ep).cast(),
+                        raw,
+                        ptr::from_mut(&mut claims).cast(),
+                    );
+                    nxrt_ep_api::abi::check_host_status(
+                        std::path::Path::new("Device proposal registry"),
+                        "GetCapability",
+                        status,
+                    )
+                    .unwrap();
+                    let [claim] = claims.as_slice() else {
+                        panic!("the supported Relu must survive the Neg dtype decline");
+                    };
+                    let [node] = claim.as_slice() else {
+                        panic!("only Relu may be proposed");
+                    };
+                    let mut op = ptr::null();
+                    let status = host.Node_GetOperatorType.unwrap()(*node, &mut op);
+                    assert!(status.is_null() && !op.is_null());
+                    assert_eq!(std::ffi::CStr::from_ptr(op), c"Relu");
+                }
+            })
+            .unwrap();
         }
 
         #[test]
