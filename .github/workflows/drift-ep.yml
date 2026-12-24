@@ -27,6 +27,11 @@ on:
   schedule:
     - cron: "41 8 * * *"
   workflow_dispatch:
+    inputs:
+      metal_boundaries_only:
+        description: "Run only the mixed Native CPU / Metal boundary acceptance"
+        type: boolean
+        default: false
 
 concurrency:
   # A pull request keeps only its newest run. These jobs are heavy, so other
@@ -80,7 +85,9 @@ jobs:
       matrix:
         # The hosted macOS pool is the scarcest; Metal runs nightly and on demand.
         include: >-
-          ${{ fromJSON(github.event_name == 'pull_request'
+          ${{ fromJSON(inputs.metal_boundaries_only
+          && '[{"os":"macos-15","backend":"metal","library":"libnxrt_drift_metal.dylib"}]'
+          || github.event_name == 'pull_request'
           && '[{"os":"ubuntu-24.04","backend":"opencl","library":"libnxrt_drift_opencl.so"},{"os":"windows-2025","backend":"opencl","library":"nxrt_drift_opencl.dll"}]'
           || '[{"os":"ubuntu-24.04","backend":"opencl","library":"libnxrt_drift_opencl.so"},{"os":"windows-2025","backend":"opencl","library":"nxrt_drift_opencl.dll"},{"os":"macos-15","backend":"metal","library":"libnxrt_drift_metal.dylib"}]') }}
 
@@ -177,10 +184,15 @@ jobs:
         shell: bash
         env:
           NXRT_ML_DRIFT_TEST_DEVICE: metal
+          REQUIRE_METAL: ${{ inputs.metal_boundaries_only }}
         run: |
           metal="$(swift -e 'import Metal; if let d = MTLCreateSystemDefaultDevice() { print("\(d.name); unified_memory=\(d.hasUnifiedMemory)") } else { print("unavailable") }')"
           echo "Metal device: $metal"
           if [ "$metal" = unavailable ]; then
+            if [ "$REQUIRE_METAL" = true ]; then
+              echo "::error::Mixed boundary acceptance requires a Metal device."
+              exit 1
+            fi
             echo "::warning::This macOS runner has no Metal device; mixed boundary acceptance was not run."
             exit 0
           fi
@@ -194,7 +206,7 @@ jobs:
             grep -F 'test result: ok. 1 passed; 0 failed;' "$log"
           done
       - name: Exercise Metal graph diagnostics
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && !inputs.metal_boundaries_only
         shell: bash
         env:
           NXRT_ML_DRIFT_TEST_DEVICE: metal
@@ -299,7 +311,7 @@ jobs:
 
   ios:
     name: Drift iOS ARM64 (cross-build)
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !inputs.metal_boundaries_only
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -345,7 +357,7 @@ jobs:
   android:
     name: Drift Android ARM64 (cross-build)
     needs: gate
-    if: needs.gate.outputs.heavy != 'false'
+    if: needs.gate.outputs.heavy != 'false' && !inputs.metal_boundaries_only
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -410,7 +422,7 @@ jobs:
   browser:
     name: Drift browser WebGPU (package)
     needs: gate
-    if: needs.gate.outputs.heavy != 'false'
+    if: needs.gate.outputs.heavy != 'false' && !inputs.metal_boundaries_only
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
