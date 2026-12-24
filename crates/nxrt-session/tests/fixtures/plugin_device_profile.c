@@ -348,8 +348,10 @@ static OrtStatus *compute(OrtNodeComputeInfo *info, void *state, OrtKernelContex
             for (size_t port = 0; port < count; ++port) {
                 CHECK(api->KernelContext_GetOutput(context, port, shape, 1, &output));
                 CHECK(api->GetTensorMutableData(output, &y));
-                for (size_t i = 0; i < bytes / sizeof(float); ++i)
-                    ((float *)y)[i] = ((const float *)x)[i] + (float)(port + 1);
+                for (size_t i = 0; i < bytes / sizeof(float); ++i) {
+                    float v = ((const float *)x)[i];
+                    ((float *)y)[i] = deferred_relu ? (v > 0 ? v : 0) : v + (float)(port + 1);
+                }
             }
             return NULL;
         }

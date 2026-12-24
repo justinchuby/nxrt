@@ -119,12 +119,15 @@ static OrtStatus *governed(const void *memory, const char *name,
     dynamic_scratch = name && !strcmp(name, "dynamic");
     bool priced_negating = name && !strcmp(name, "priced-negating");
     deferred_negates = priced_negating || (name && !strcmp(name, "negating"));
-    deferred_relu = name && !strcmp(name, "priced-relu");
-    reports_device_work = priced_negating || deferred_relu;
+    bool priced_relu = name && !strcmp(name, "priced-relu");
+    bool synchronous_relu = name && !strcmp(name, "synchronous-relu");
+    deferred_relu = priced_relu || synchronous_relu;
+    reports_device_work = priced_negating || priced_relu;
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
-    synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
+    synchronous_deferred = synchronous_relu ||
+        (name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure")));
     bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(
         memory, queues || dynamic_scratch || deferred_negates || deferred_relu || allow_record || fail_deferred_compile || synchronous_deferred || stream_change

@@ -249,8 +249,9 @@ supplies allocation and transfer authority without executing any regions.
 Pins keep non-fixed tensor edges together. If pins in a compile-only cohort
 would cut one of these edges, placement names the value and conflicting
 providers before querying region coverage. If pins fix a Device/Host cut,
-placement reports incompatible geometry, a declined Device offer, or an
-incomplete Host remainder directly. A trial cover can still decline so
+placement reports incompatible geometry, a declined Device offer, an
+incomplete Host remainder, or a resident value needing an ordered stream
+directly. A trial cover can still decline so
 another owner or cut can be considered. For work still
 unassigned, the planner tries the entire remainder with each provider in
 order. With an explicit cost model and `optimization=none`, it compares
