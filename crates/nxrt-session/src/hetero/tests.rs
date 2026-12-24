@@ -15596,6 +15596,106 @@ fn ordinary_governed_distinct_fallback_authorizes_only_a_complete_program() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_governed_cover_reuses_the_configured_host_context_after_whole_declines() {
+    let (mut graph, head) = deferred_device_graph();
+    let y = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
+    let bridge = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(z)], vec![out]);
+    node.set_domain("fixture");
+    let tail = graph.insert_node(node);
+    graph.set_outputs(vec![out]);
+    for (profile, hetero_enabled, matching_host) in [
+        ("ordered", true, true),
+        ("ordered", false, true),
+        ("ordered", true, false),
+        ("fail-compile", true, true),
+    ] {
+        let label = format!("ordered-host-completion-{profile}-{hetero_enabled}-{matching_host}");
+        let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            &label,
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path, profile);
+        let host = cpu_slot(3).provider;
+        let provider =
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone()).unwrap();
+        let device = Arc::new(provider.with_mixed_device_placement(0).unwrap());
+        let order = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+            .then(Arc::new(AcceleratorEp::new(vec![])))
+            .then(device);
+        let fallback = if matching_host {
+            host.clone()
+        } else {
+            cpu_slot(3).provider
+        };
+        let built = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            hetero_enabled,
+            Some(fallback),
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        if !hetero_enabled || !matching_host {
+            assert!(built.is_err(), "{label}");
+            assert_eq!(stats()[3], 0, "{label}");
+        } else if profile == "fail-compile" {
+            let error = built
+                .err()
+                .expect("an accepted mixed Compile failure is terminal");
+            assert!(
+                error
+                    .to_string()
+                    .contains("injected Deferred Compile failure"),
+                "{error}"
+            );
+            assert_eq!(stats()[3], 1);
+        } else {
+            let mut session =
+                built.expect("the configured Host can complete the ordered Device cover");
+            assert!(Arc::ptr_eq(session.allocation_provider(), &host));
+            let plan = &session.routing().unwrap().program.plan;
+            let [first, middle, last] = plan.partitions.as_slice() else {
+                panic!("expected Device/Host/Device placement");
+            };
+            for (region, id) in [(first, head), (last, tail)] {
+                assert_eq!(region.ep, EpId(2));
+                assert_eq!(region.nodes, [id]);
+                assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+            }
+            assert_eq!(middle.ep, EpId(3));
+            assert_eq!(middle.nodes, [bridge]);
+            assert!(matches!(
+                middle.execution,
+                PartitionExecution::CompiledHost(_)
+            ));
+            assert_eq!(
+                plan.transfers
+                    .iter()
+                    .map(|edge| (edge.value, edge.from_ep, edge.to_ep))
+                    .collect::<Vec<_>>(),
+                [(y, EpId(2), EpId(3)), (z, EpId(3), EpId(2))]
+            );
+            for (value, expected) in [(-4., 1.), (3., 5.)] {
+                let input = Tensor::from_f32(&[1], &[value]).unwrap();
+                assert_eq!(
+                    session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                    [expected]
+                );
+            }
+            assert_eq!(stats()[3], 2);
+            drop(session);
+        }
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn region_inventory_compiles_only_uncovered_host_suffix_and_publishes_feedback() {
     use crate::state::{
         GraphStateBinding, StateDecision, StateExtent, TensorSlot, TensorStateSpec,
