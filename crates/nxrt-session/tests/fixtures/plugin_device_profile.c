@@ -171,13 +171,14 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     ++capability_calls;
     if (mode == 16)
         return api->CreateStatus(ORT_FAIL, "fixture without a release callback must not reach GetCapability");
-    const OrtNode *nodes[8];
+    const OrtNode *nodes[128];
     size_t count;
     OrtStatus *status = api->Graph_GetNumNodes(graph, &count);
     if (status)
         return status;
     if ((mode == 17 || mode == 19 || mode == 20)
-            ? count > (reports_device_work && deferred_relu ? 8 : 4)
+            ? count > (offer_all_profile_nodes ? sizeof(nodes) / sizeof(nodes[0])
+                : reports_device_work && deferred_relu ? 8 : 4)
             : count != (mode == 10 ? 4 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture received the wrong graph node count");
     if (mode == 13)
