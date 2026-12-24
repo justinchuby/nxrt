@@ -106,6 +106,7 @@ pub use vision::dinov3_convnext::{
 };
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
+pub use vision::qwen4_vision::{ImportedQwen4Vision, import_qwen4_vision_checkpoint};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
