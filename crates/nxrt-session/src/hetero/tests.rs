@@ -18644,7 +18644,8 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         );
         (dir, path, device, ledger, stats)
     };
-    let (_neg_dir, _, neg, neg_ledger, neg_stats) = make_device("cohort-neg", "priced-negating");
+    let (_neg_dir, neg_path, neg, neg_ledger, neg_stats) =
+        make_device("cohort-neg", "priced-negating");
     let (_relu_dir, _, relu, relu_ledger, relu_stats) = make_device("cohort-relu", "priced-relu");
     let mut graph = build_chain(&["Relu"]);
     for id in graph.values().keys().collect::<Vec<_>>() {
@@ -18713,6 +18714,93 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
             .unwrap()();
         image
     };
+    // SAFETY: this test owns both images; the callbacks read or copy
+    // synchronous counters and retain no pointer.
+    let neg_image = unsafe { libloading::Library::new(&neg_path) }.unwrap();
+    let capability_calls = |image: &libloading::Library| {
+        let mut counters = [0; 3];
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+                .unwrap()(counters.as_mut_ptr());
+        }
+        counters[1]
+    };
+    let uncertified_queries = unsafe {
+        image.get::<unsafe extern "C" fn() -> usize>(b"fixture_independent_compute_info_queries\0")
+    }
+    .unwrap();
+    let before_certification = unsafe { uncertified_queries() };
+    for device_first in [false, true] {
+        let compiled_before = relu_stats()[3];
+        let order = if device_first {
+            crate::ExecutionProviderOrder::new(relu.clone())
+                .then(uncertified.clone())
+                .then(cpu.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(cpu.clone())
+                .then(uncertified.clone())
+                .then(relu.clone())
+        };
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(PlacementControl::new())
+            .build()
+            .expect("an admitted priority cover does not need later Device certification");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [region] = plan.partitions.as_slice() else {
+            panic!("the preceding provider offered a whole program");
+        };
+        assert_eq!(region.ep, EpId(0));
+        assert_eq!(region.is_compiled_device(), device_first);
+        assert!(plan.transfers.is_empty());
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+        drop(session);
+        assert_eq!(relu_stats()[3] - compiled_before, usize::from(device_first));
+        assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(
+        unsafe { uncertified_queries() },
+        before_certification,
+        "accepted priority covers must not consult later Device certification"
+    );
+
+    let before_uncertified = |order| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(PlacementControl::new())
+    };
+    let before_neg = capability_calls(&neg_image);
+    assert!(matches!(
+        before_uncertified(
+            crate::ExecutionProviderOrder::new(neg.clone())
+                .then(uncertified.clone())
+                .then(cpu.clone()),
+        )
+        .build(),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert!(capability_calls(&neg_image) > before_neg);
+    let before_neg = capability_calls(&neg_image);
+    assert!(matches!(
+        before_uncertified(
+            crate::ExecutionProviderOrder::new(neg)
+                .then(uncertified.clone())
+                .then(cpu.clone()),
+        )
+        .option("optimization", "none")
+        .placement_cost_model(model)
+        .build(),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(
+        capability_calls(&neg_image),
+        before_neg,
+        "calibrated search must certify the cohort before discovering offers"
+    );
     assert!(matches!(
         crate::InferenceSession::builder()
             .model_graph(graph, weights)
@@ -18726,15 +18814,9 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         Err(SessionError::UnsupportedOp { .. })
     ));
     assert_eq!(uncertified_stats()[3], 0);
-    let mut build_stats = [0; 3];
-    // SAFETY: the live fixture writes exactly three counters.
-    unsafe {
-        image
-            .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
-            .unwrap()(build_stats.as_mut_ptr());
-    }
     assert_eq!(
-        build_stats[1], 0,
+        capability_calls(&image),
+        0,
         "uncertified Device received a region probe"
     );
 }

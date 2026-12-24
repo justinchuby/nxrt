@@ -5,13 +5,18 @@
 static bool allow_record;
 static size_t declined_recordings, graph_replays;
 static bool independent_enabled = true;
+static size_t independent_queries;
 void fixture_allow_recording(uint8_t allowed) { allow_record = allowed != 0; }
 void fixture_recording_stats(size_t *out) {
     out[0] = declined_recordings;
     out[1] = graph_replays;
 }
 void fixture_disable_independent_compute_infos(void) { independent_enabled = false; }
-static uint8_t independent(void) { return independent_enabled ? 1 : 0; }
+size_t fixture_independent_compute_info_queries(void) { return independent_queries; }
+static uint8_t independent(void) {
+    ++independent_queries;
+    return independent_enabled ? 1 : 0;
+}
 
 static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
     return mode == 20 && !dynamic_scratch && !deferred_negates && !deferred_relu && actual == &info && stream;
