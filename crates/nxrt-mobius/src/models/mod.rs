@@ -24,6 +24,7 @@ pub mod encodec;
 pub mod encoder;
 pub mod feature_transformer;
 mod fixed_attention;
+mod grid_rotary_positions;
 pub mod grid_rotary_vision;
 pub mod grouped_bottleneck_vision;
 pub mod hifi_gan;
