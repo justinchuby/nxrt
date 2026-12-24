@@ -7638,12 +7638,22 @@ fn cost_aware_host_placement_compares_private_symbolic_programs() {
         .with_dispatch_overhead(Duration::from_micros(7));
     let weights = weights();
     let limits = OnnxLoadLimits::default();
-    for (exposed, complete, first_bytes, expected) in [
-        (false, true, Some(100), Some((EpId(1), 27))),
-        (false, true, Some(10), Some((EpId(0), 17))),
-        (true, true, Some(100), None),
-        (false, false, Some(100), None),
-        (false, true, None, None),
+    for (exposed, complete, exclusive, first_bytes, second_bytes, expected) in [
+        (false, true, false, Some(100), Some(20), Some((EpId(1), 27))),
+        (false, true, false, Some(10), Some(20), Some((EpId(0), 17))),
+        (false, true, false, Some(20), Some(20), Some((EpId(0), 27))),
+        (false, true, false, Some(10), None, Some((EpId(0), 17))),
+        (true, true, false, Some(100), Some(20), None),
+        (false, false, false, Some(100), Some(20), None),
+        (false, true, false, None, Some(20), None),
+        (
+            false,
+            false,
+            true,
+            Some(100),
+            Some(20),
+            Some((EpId(0), 107)),
+        ),
     ] {
         let mut graph = graph.clone();
         if exposed {
@@ -7652,7 +7662,7 @@ fn cost_aware_host_placement_compares_private_symbolic_programs() {
         let cache = source_view_cache(&graph).unwrap();
         let view = nxrt_ir::GraphView::new(&graph, &cache);
         let members: Vec<_> = view.nodes().collect();
-        let provider = |members: &[nxrt_ir::NodeIndex], bytes: Option<u64>| {
+        let provider = |members: &[nxrt_ir::NodeIndex], bytes: Option<u64>, exclusive| {
             let mut offer =
                 SourceRegionClaim::from_membership(&view, members, |n| members.contains(&n));
             offer.lowered_work = bytes.map(|bytes| {
@@ -7662,14 +7672,29 @@ fn cost_aware_host_placement_compares_private_symbolic_programs() {
             });
             let mut provider = AcceleratorEp::new(vec![]);
             provider.device = DeviceId::cpu();
+            provider.exclusive_host = exclusive;
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.host_offers = Some(vec![offer]);
             Arc::new(provider)
         };
-        let first = provider(&members, first_bytes);
-        let second = provider(if complete { &members } else { &members[1..] }, Some(20));
+        let first = provider(&members, first_bytes, exclusive);
+        let second = provider(
+            if complete { &members } else { &members[1..] },
+            second_bytes,
+            false,
+        );
         let plan = PlacementPlanner::new(vec![
-            EpCandidate::new(EpId(0), first.clone(), hardware.clone()),
+            EpCandidate::new(
+                EpId(0),
+                first.clone(),
+                if exclusive {
+                    hardware
+                        .clone()
+                        .with_dynamic_shape_support(crate::DynamicShapeSupport::Full)
+                } else {
+                    hardware.clone()
+                },
+            ),
             EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
         ])
         .plan_for_session(
@@ -7683,7 +7708,9 @@ fn cost_aware_host_placement_compares_private_symbolic_programs() {
                 compare_unpinned_covers: true,
             }),
         );
-        if let Some((ep, micros)) = expected {
+        if let Some((ep, micros)) = expected
+            .filter(|_| !exclusive || crate::session_build::hetero_placement_env_enabled(true))
+        {
             let plan = plan.expect("the private symbolic value is not a Host boundary");
             let [region] = plan.heterogeneous.partitions.as_slice() else {
                 panic!("expected an exact whole Host program");
@@ -7701,6 +7728,97 @@ fn cost_aware_host_placement_compares_private_symbolic_programs() {
         }
         assert!(first.compiled_host_claims.lock().unwrap().is_empty());
         assert!(second.compiled_host_claims.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cost_aware_host_placement_keeps_split_offers_with_a_dead_symbolic_result() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let input = graph.create_named_value("input", DataType::Float32, static_shape([1, 1, 4]));
+    let pooled = graph.create_named_value("pooled", DataType::Float32, static_shape([1, 1, 3]));
+    let extent = graph.intern_symbol("dead_extent");
+    let indices = graph.create_named_value(
+        "unused_indices",
+        DataType::Int64,
+        vec![1.into(), 1.into(), extent.into()],
+    );
+    let output = graph.create_named_value("output", DataType::Float32, static_shape([1, 1, 3]));
+    graph.set_inputs(vec![input]);
+    graph.set_outputs(vec![output]);
+    let mut pool = Node::new(
+        NodeId(0),
+        "MaxPool",
+        vec![Some(input)],
+        vec![pooled, indices],
+    );
+    pool.attributes
+        .insert("kernel_shape".into(), Attribute::Ints(vec![2]));
+    let pool = graph.insert_node(pool);
+    let relu = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(pooled)],
+        vec![output],
+    ));
+    let make_offer = |id, from, to, bytes| SourceRegionClaim {
+        node_ids: vec![id],
+        input_values: vec![from],
+        output_values: vec![to],
+        lowered_work: Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)])),
+    };
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let hardware =
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO);
+    let candidates = [(10, 300), (300, 10)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (head, tail))| {
+            let mut provider = AcceleratorEp::new(vec![]);
+            provider.device = DeviceId::cpu();
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_offers = Some(vec![
+                make_offer(pool, input, pooled, head),
+                make_offer(relu, pooled, output, tail),
+            ]);
+            EpCandidate::new(EpId(i as u32), Arc::new(provider), hardware.clone())
+        })
+        .collect();
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let weights = weights();
+    let plan = PlacementPlanner::new(candidates)
+        .with_cost_model(model)
+        .plan_for_session(
+            &graph,
+            Some(&weights),
+            &OnnxLoadLimits::default(),
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                weights: &weights,
+                compare_unpinned_covers: true,
+            }),
+        );
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let plan = plan.expect("the unused symbolic result never needs an independent boundary");
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        assert_eq!(plan.heterogeneous.node_placement[&pool], EpId(0));
+        assert_eq!(plan.heterogeneous.node_placement[&relu], EpId(1));
+        assert_eq!(plan.total_estimated_time, Some(Duration::from_micros(35)));
+    } else {
+        assert!(matches!(plan, Err(SessionError::UnsupportedOp { .. })));
     }
 }
 

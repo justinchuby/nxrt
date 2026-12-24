@@ -1006,7 +1006,13 @@ impl PlacementPlanner {
                 && context.compare_unpinned_covers
                 && !restricted_allocator
                 && !nxrt_executor::contains_model_function_calls(&source)
-                && crate::hetero::has_private_dynamic_host_geometry(&source));
+                // Exclusive candidates can already supply a whole offer
+                // without independent node offers, even on a dynamic graph.
+                && !self.candidates.iter().any(|candidate| {
+                    !hard.excluded.contains(&candidate.ep)
+                        && candidate.provider.requires_exclusive_graph_claim()
+                })
+                && crate::hetero::has_private_dynamic_host_edge(&source));
         let exclusive_host = |candidate: &EpCandidate| {
             candidate.provider.requires_exclusive_graph_claim()
                 && implicit_host_compiler(candidate.provider.as_ref())
