@@ -1079,12 +1079,6 @@ impl PlacementPlanner {
         } else {
             can_compete
         };
-        if fixed_owner.is_none()
-            && (!can_compare_covers
-                || (unpinned && (!context.compare_unpinned_covers || owners.len() < 2)))
-        {
-            return Ok(None);
-        }
         let candidates: HashMap<_, _> = self
             .candidates
             .iter()
@@ -1099,6 +1093,15 @@ impl PlacementPlanner {
             && owners.iter().all(|ep| {
                 crate::hetero::requires_closed_source_regions(candidates[ep].provider.as_ref())
             });
+        if fixed_owner.is_none()
+            && (!can_compare_covers
+                || (unpinned
+                    && (owners.len() < 2
+                        || (!context.compare_unpinned_covers && !region_only_comparison))))
+        {
+            return Ok(None);
+        }
+        let priority_only = region_only_comparison && unpinned && !context.compare_unpinned_covers;
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
@@ -1221,6 +1224,7 @@ impl PlacementPlanner {
             &constraints,
             fixed_owner.is_none() && !compare_whole_programs,
             &whole_program_owners,
+            priority_only,
             |_| Ok(true),
         ) {
             Ok(selected) => {
@@ -1491,8 +1495,12 @@ impl PlacementPlanner {
             && (hard.exclusive.is_some()
                 || !hard.pins.is_empty()
                 || !hard.excluded.is_empty()
-                || context.compare_unpinned_covers)
-        {
+                || context.compare_unpinned_covers
+                || (provider_slots.len() > 1
+                    && provider_slots.iter().all(|slot| {
+                        implicit_host_compiler(slot.provider.as_ref())
+                            && crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
+                    }))) {
             if let Some(ep) = hard.exclusive {
                 if effective_budgets[&ep].is_none()
                     && let Some(slot) = provider_slots.iter().find(|slot| {

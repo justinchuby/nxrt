@@ -2463,6 +2463,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         Arc::new(AtomicUsize::new(0)),
         Arc::new(AtomicUsize::new(0)),
     ];
+    let work_requests = Arc::new(AtomicUsize::new(0));
     let make_host = |op, count: &Arc<AtomicUsize>| {
         Arc::new(
             CpuExecutionProvider::initialized_with_resources(Default::default())
@@ -2473,6 +2474,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
                     requires_retained: false,
                     compiled: count.clone(),
                     fail_compile: Arc::new(Default::default()),
+                    work_requests: Some(work_requests.clone()),
                 })),
         )
     };
@@ -2502,6 +2504,10 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let result = build(order.clone(), PlacementControl::new());
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
+        assert!(matches!(
+            builder(order, PlacementControl::new()).build(),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
         return;
     }
     let mut session =
@@ -2524,14 +2530,26 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let reversed = crate::ExecutionProviderOrder::new(alternate)
         .then(preferred)
         .then(tail);
-    let reversed = build(reversed, PlacementControl::new()).unwrap();
-    assert!(
-        reversed
-            .heterogeneous_plan()
-            .unwrap()
-            .is_compiled_host_cover()
-    );
-    assert_eq!(counts(), [1, 1, 2]);
+    let priced_requests = work_requests.load(Ordering::SeqCst);
+    assert!(priced_requests > 0);
+    for level in ["basic", "none"] {
+        let reversed = builder(reversed.clone(), PlacementControl::new())
+            .option("optimization", level)
+            .build()
+            .expect(
+                "an explicit default control should use closed-cover priority without a cost model",
+            );
+        let plan = reversed.placement_plan().unwrap();
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        let [first, second] = plan.heterogeneous.partitions.as_slice() else {
+            panic!("priority should retain the two closed offers");
+        };
+        assert_eq!((first.ep, first.nodes.as_slice()), (EpId(0), &nodes[..2]));
+        assert_eq!((second.ep, second.nodes.as_slice()), (EpId(2), &nodes[2..]));
+        assert_eq!(plan.total_estimated_time, None);
+        assert_eq!(work_requests.load(Ordering::SeqCst), priced_requests);
+    }
+    assert_eq!(counts(), [1, 2, 3]);
 
     let pin = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
@@ -2547,7 +2565,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         crate::PlacementRationale::PinnedByCaller { .. }
     ));
     assert_eq!(plan.total_estimated_time, None);
-    assert_eq!(counts(), [1, 2, 3]);
+    assert_eq!(counts(), [1, 3, 4]);
     assert_eq!(
         pinned.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         [0., -2., 0., -4.]
@@ -2566,7 +2584,11 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         pin.clone().max_device_bytes(EpId(1), 1 << 20),
     ] {
         assert!(matches!(
-            build(order.clone(), control),
+            build(order.clone(), control.clone()),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+        assert!(matches!(
+            builder(order.clone(), control).build(),
             Err(SessionError::UnsupportedOp { .. })
         ));
     }
@@ -2580,6 +2602,17 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         pinned_error
             .to_string()
             .contains("cannot satisfy PlacementControl::pin_region")
+    );
+    let default = builder(order.clone(), PlacementControl::new())
+        .option("optimization", "basic")
+        .build()
+        .unwrap();
+    assert!(
+        !default
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .is_compiled_host_cover()
     );
     let fallback = build(order, PlacementControl::new()).unwrap();
     let plan = fallback.placement_plan().unwrap();
@@ -11739,11 +11772,23 @@ struct SubsetCompiler {
     requires_retained: bool,
     compiled: Arc<AtomicUsize>,
     fail_compile: Arc<std::sync::atomic::AtomicBool>,
+    work_requests: Option<Arc<AtomicUsize>>,
 }
 
 impl nxrt_ep_api::GraphKernelCompiler for SubsetCompiler {
     fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
         Ok(Vec::new())
+    }
+
+    fn prepare_required_host_work(
+        &self,
+        _: nxrt_ep_api::TensorBodyRequest<'_>,
+        _: &dyn ExecutionProvider,
+    ) -> EpResult<Option<Graph>> {
+        if let Some(count) = &self.work_requests {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(None)
     }
 
     fn claim_host_regions(
@@ -11832,6 +11877,7 @@ fn check_ordered_host_offers(
                     } else {
                         Arc::new(AtomicBool::new(false))
                     },
+                    work_requests: None,
                 })),
         )
     };
@@ -16893,6 +16939,7 @@ fn ordered_compile_only_candidates_can_select_a_cover_without_legacy_discovery()
                     requires_retained: true,
                     compiled: compiled.clone(),
                     fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
                 })),
         );
         let plugin =
