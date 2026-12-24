@@ -760,6 +760,12 @@ struct HardPlacementConstraints<'a> {
 }
 
 impl HardPlacementConstraints<'_> {
+    fn pins_use_source_node_ids(&self) -> bool {
+        self.pins
+            .iter()
+            .all(|(selector, _)| matches!(selector, RegionSelector::Nodes(_)))
+    }
+
     fn validate_source(&self, graph: &Graph) -> Result<()> {
         for (selector, _) in &self.pins {
             selector.validate_against_graph(graph)?;
@@ -1435,10 +1441,7 @@ impl PlacementPlanner {
         // Explicit node identities are already resolved in source coordinates.
         // Structural selectors can also match nodes introduced by expansion.
         let host_function_source = !unprepared_source
-            && hard
-                .pins
-                .iter()
-                .all(|(selector, _)| matches!(selector, RegionSelector::Nodes(_)))
+            && hard.pins_use_source_node_ids()
             && crate::hetero::is_flat_host_region_source(&source);
         let pinned_exclusive = self
             .candidates
@@ -1978,6 +1981,7 @@ impl PlacementPlanner {
                     .values()
                     .any(|node| node.has_runtime_artifact())
         });
+        let live_functions = nxrt_executor::contains_model_function_calls(graph);
         let mut source_pin_analysis = None;
         let fixed_slot = if region_planning.is_some()
             && provider_slots
@@ -1985,7 +1989,7 @@ impl PlacementPlanner {
                 .any(|slot| resident_device_plugin(slot.provider.as_ref()).is_some())
             && self.validate_region_cover_control().is_ok()
             && !graph.nodes().is_empty()
-            && !nxrt_executor::contains_model_function_calls(graph)
+            && (!live_functions || hard.pins_use_source_node_ids())
         {
             let mut available = provider_slots.iter().filter(|slot| {
                 hard.exclusive.is_none_or(|ep| slot.ep == ep) && !excluded.contains(&slot.ep)
@@ -2043,6 +2047,11 @@ impl PlacementPlanner {
             && effective_budgets[&slot.ep].is_none()
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
+            // Only native retention can use the original function call in
+            // a fixed Device assignment. Preserve compatibility otherwise.
+            && (!live_functions
+                || (hard.validate_source(graph).is_ok()
+                    && plugin.verifies_live_device_functions(graph)))
             && plugin.device_placement()?.is_some()
         {
             match crate::hetero::validate_device_source(graph, plugin) {

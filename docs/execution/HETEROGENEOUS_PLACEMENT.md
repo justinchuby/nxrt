@@ -268,6 +268,9 @@ from different providers never combine.
 A sole compile-only Host provider with no configured fallback can also retry
 its original flat source with live calls after a clean whole-provider decline.
 A successful ordinary program still wins; a failed accepted compile does not retry.
+For a fixed strict Device owner, the plugin can verify live function calls and
+offer the original whole source without going through legacy leaf admission.
+Unverified calls and structural pins keep the compatibility path.
 For unprepared sources without live function calls, legacy priority and scored
 discovery skip compile-only leaf queries, including for custom-domain operators
 and when reporting the first uncovered node. Runtime artifacts and markers
