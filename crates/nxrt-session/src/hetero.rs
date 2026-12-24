@@ -769,7 +769,7 @@ fn static_region_value_shape(graph: &Graph, id: ValueId) -> Result<Vec<usize>> {
             placement_summary: format!(
                 "value {} ({}) has unknown rank or symbolic shape {:?}; mixed execution requires \
                  fixed shapes for caller-owned buffers. Specialize this value or keep it private \
-                 to a compiled Host region",
+                 to a compiled region",
                 id.0,
                 value.name.as_deref().unwrap_or("<unnamed>"),
                 value.shape()

@@ -1869,6 +1869,18 @@ impl PlacementPlanner {
                     slot.ep,
                     plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(slot.ep))?,
                 )),
+                Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
+                    if crate::hetero::is_plain_region_source(graph)
+                        && crate::hetero::requires_closed_source_regions(
+                            slot.provider.as_ref(),
+                        )
+                        && !self.has_executor_placement_fallback(graph) =>
+                {
+                    // This fixed owner has no standalone tensor path. Keep
+                    // pin diagnostics authoritative before reporting geometry.
+                    hard.validate_source(graph)?;
+                    return Err(error);
+                }
                 Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
                     tracing::trace!(%placement_summary, "keeping legacy placement for this Device assignment");
                     None
