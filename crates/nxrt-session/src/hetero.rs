@@ -4974,6 +4974,7 @@ pub(crate) enum OrderedMixedPlacement {
 #[cfg(test)]
 std::thread_local! {
     static ORDERED_LEGACY_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ORDERED_DEVICE_COVER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOURCE_LEAF_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static PORTABLE_HOST_SOURCE_AUDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
