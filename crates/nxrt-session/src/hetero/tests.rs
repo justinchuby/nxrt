@@ -4427,7 +4427,7 @@ fn controlled_host_placement_prices_only_complete_private_body_programs() {
             &graph,
             Some(&weights),
             &limits,
-            Some(crate::placement::DeclaredHostPlanning {
+            Some(crate::placement::SessionRegionPlanning {
                 model_path: None,
                 preparation: crate::PreparationOptions::DISABLED,
                 weights: &weights,
@@ -7280,7 +7280,7 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
     legacy_capable.device = DeviceId::cpu();
     legacy_capable.host_model_paths = Some(ModelPathLog::default());
     let legacy_capable = Arc::new(legacy_capable);
-    let context = || crate::placement::DeclaredHostPlanning {
+    let context = || crate::placement::SessionRegionPlanning {
         model_path: None,
         preparation: crate::PreparationOptions::DISABLED,
         weights: &weights,
@@ -15249,6 +15249,93 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
         ))
     ));
     assert_eq!(stats()[3], 3, "an incomplete assignment must not Compile");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn exclusive_device_policy_defers_admission_to_assigned_regions() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "exclusive-device-cover",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, ledger, stats) = deferred_region_provider(path, "ordered");
+    let plugin = Arc::new(plugin.with_mixed_device_placement(0).unwrap());
+    let mut earlier = AcceleratorEp::new(vec!["Relu"]);
+    earlier.must_not_probe.push("Deferred");
+    let order = crate::ExecutionProviderOrder::new(Arc::new(earlier)).then(plugin);
+    let build = |graph, control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_providers(order.clone())
+            .placement_control(control)
+            .build()
+    };
+    let (mut graph, first) = deferred_device_graph();
+    let intermediate = graph.outputs()[0];
+    let output = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+    let mut node = Node::new(
+        NodeId(0),
+        "Deferred",
+        vec![Some(intermediate)],
+        vec![output],
+    );
+    node.set_domain("fixture");
+    let second = graph.insert_node(node);
+    graph.set_outputs(vec![output]);
+
+    let slot = EpId(1);
+    let exclusive = PlacementControl::new().require_exclusive(slot);
+    let rejected = build(graph.clone(), exclusive.clone().max_device_bytes(slot, 1));
+    assert!(
+        rejected.is_err(),
+        "the deferred route cannot bypass a finite budget"
+    );
+    assert_eq!(stats()[3], 0);
+
+    let mut session = build(graph, exclusive.clone())
+        .expect("an exclusively assigned Device provider owns region admission");
+    let report = session.placement_plan().unwrap();
+    assert!(report.total_estimated_time.is_none());
+    let device = DeviceId::new(DeviceType::Custom(42), 7);
+    assert_eq!(report.partitions[0].device, device);
+    assert_eq!(
+        report
+            .ep_summaries
+            .iter()
+            .find(|summary| summary.ep == slot)
+            .unwrap()
+            .device,
+        device
+    );
+    for node in [first, second] {
+        assert_eq!(report.heterogeneous.node_placement[&node], slot);
+    }
+    let cover = session.heterogeneous_plan().unwrap();
+    assert_eq!(cover.partitions.len(), 2);
+    assert!(
+        cover
+            .partitions
+            .iter()
+            .all(|region| region.ep == slot
+                && region.execution == PartitionExecution::CompiledDevice)
+    );
+    assert!(cover.transfers.is_empty());
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [5.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let error = build(build_chain(&["Relu"]), exclusive)
+        .err()
+        .expect("an unclaimed graph must not advance to the earlier provider");
+    assert!(
+        matches!(
+            error,
+            SessionError::Optimize(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. })
+        ),
+        "{error}"
+    );
+    assert_eq!(stats()[3], 2);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

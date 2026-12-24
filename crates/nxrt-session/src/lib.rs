@@ -1781,11 +1781,11 @@ impl SessionBuilder {
             if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
-            let declared_host = (prefer_compiled_host_root
+            let region_planning = (prefer_compiled_host_root
                 && self.execution_resources.is_none()
                 && self.varying_boundary_extents.is_empty()
                 && self.ep_context_cache_dir.is_none())
-            .then_some(placement::DeclaredHostPlanning {
+            .then_some(placement::SessionRegionPlanning {
                 model_path: model_path.as_deref(),
                 weights: &weights,
                 compare_unpinned_covers,
@@ -1798,7 +1798,7 @@ impl SessionBuilder {
                 &graph,
                 Some(weights.as_ref()),
                 &self.load_limits,
-                declared_host,
+                region_planning,
             )?)
         } else {
             None
@@ -3132,9 +3132,10 @@ impl InferenceSession {
             .map(SharedWeightSessionGuard::group)
     }
 
-    /// Return the inspectable [`PlacementPlan`] from the legacy assignment
-    /// planner. Compiled Host placement uses [`Self::heterogeneous_plan`] and
-    /// [`Self::lowered_cover_cost`] instead.
+    /// Return the inspectable assignment and estimates from the placement
+    /// planner. For deferred Device admission, [`Self::heterogeneous_plan`]
+    /// describes the actual compiled cover. Explicit compiled Host placement
+    /// uses that view and [`Self::lowered_cover_cost`] instead.
     pub fn placement_plan(&self) -> Option<&PlacementPlan> {
         self.placement_plan.as_ref()
     }
