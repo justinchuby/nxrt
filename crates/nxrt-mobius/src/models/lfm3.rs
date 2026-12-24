@@ -207,7 +207,7 @@ pub struct Lfm3Definition {
     pub output: Linear,
     pub final_norm: RmsNorm,
     pub layers: Vec<Layer>,
-    pub rotary_factors: TensorBinding,
+    pub rotary_factors: Option<TensorBinding>,
     pub sources: Vec<TensorBinding>,
 }
 
@@ -297,8 +297,8 @@ impl Lfm3 {
         }
     }
 
-    pub fn rotary_factors(&self) -> &TensorBinding {
-        &self.0.rotary_factors
+    pub fn rotary_factors(&self) -> Option<&TensorBinding> {
+        self.0.rotary_factors.as_ref()
     }
 
     pub fn build_with_logits_indices(

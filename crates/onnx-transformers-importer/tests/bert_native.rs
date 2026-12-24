@@ -59,6 +59,8 @@ mod idefics3_connector_native;
 mod layoutlm;
 #[path = "support/levit_native.rs"]
 mod levit;
+#[path = "support/lfm3_decoder_native.rs"]
+mod lfm3_decoder;
 #[path = "support/longformer_native.rs"]
 mod longformer;
 #[path = "support/masked_lm_native.rs"]

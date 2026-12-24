@@ -2177,7 +2177,7 @@ impl Rotary {
         factors: Option<Parameter>,
         cos_sin_scale: f32,
     ) -> Result<Self> {
-        Self::with_frequency_map(width, base, scale, layout, factors, cos_sin_scale, |f| f)
+        Self::with_frequency_map(width, base, scale, layout, factors, cos_sin_scale, |_, f| f)
     }
 
     pub(crate) fn new_wavelength_ramp(
@@ -2188,9 +2188,42 @@ impl Rotary {
         ramp: WavelengthRamp,
         cos_sin_scale: f32,
     ) -> Result<Self> {
-        Self::with_frequency_map(width, base, scale, layout, None, cos_sin_scale, |f| {
+        Self::with_frequency_map(width, base, scale, layout, None, cos_sin_scale, |_, f| {
             ramp.apply(f)
         })
+    }
+
+    /// Rotate the first fraction of split-half frequency pairs using the full
+    /// head width for frequency progression; the remaining pairs do not rotate.
+    pub fn new_proportional(width: usize, base: f64, factor: f32, fraction: f64) -> Result<Self> {
+        if !fraction.is_finite()
+            || !(0. ..=1.).contains(&fraction)
+            || !factor.is_finite()
+            || factor <= 0.
+        {
+            return Err(invalid(
+                "proportional rotary geometry",
+                format!(
+                    "fraction {fraction} must be in [0, 1] and factor {factor} must be finite and positive"
+                ),
+            ));
+        }
+        let active = (width as f64 * fraction) as usize / 2;
+        Self::with_frequency_map(
+            width,
+            base,
+            1.,
+            RotaryLayout::SplitHalves,
+            None,
+            1.,
+            |i, freq| {
+                if i < active {
+                    freq / f64::from(factor)
+                } else {
+                    0.
+                }
+            },
+        )
     }
 
     fn with_frequency_map(
@@ -2200,7 +2233,7 @@ impl Rotary {
         layout: RotaryLayout,
         factors: Option<Parameter>,
         cos_sin_scale: f32,
-        map: impl Fn(f64) -> f64,
+        map: impl Fn(usize, f64) -> f64,
     ) -> Result<Self> {
         if !(width > 0
             && width.is_multiple_of(2)
@@ -2241,10 +2274,11 @@ impl Rotary {
                     format!("allocate bounded numeric scratch: {e}"),
                 )
             })?;
-        frequencies
-            .extend((0..width / 2).flat_map(|f| {
-                (map(base.powf(-2. * f as f64 / width as f64)) as f32).to_le_bytes()
-            }));
+        frequencies.extend(
+            (0..width / 2).flat_map(|f| {
+                (map(f, base.powf(-2. * f as f64 / width as f64)) as f32).to_le_bytes()
+            }),
+        );
         Ok(Self {
             frequencies: TensorData::from_raw(DataType::Float32, vec![width / 2], frequencies),
             factors,
