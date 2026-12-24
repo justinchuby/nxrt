@@ -41,10 +41,10 @@ use nxrt_memory_governor::MemoryGovernor;
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
-    DeviceBuild, HeterogeneousPlan, HostRegionOffers, MixedHostWorkCache, ProviderPlacement,
-    plan_assigned,
+    DeviceBuild, DeviceHostTrialOrder, HeterogeneousPlan, HostRegionOffers, MixedHostWorkCache,
+    ProviderPlacement, plan_assigned,
 };
-use crate::plugin_provider::resident_device_plugin;
+use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
 
 #[cfg(test)]
@@ -1291,19 +1291,33 @@ impl PlacementPlanner {
                 // permits searching a Device's split alternatives with its Host.
                 let whole = assigned.iter().copied().filter_map(|slot| {
                     if slot.ep == host.ep {
-                        Some((Some(host.ep), first_device))
+                        Some((Some(host.ep), first_device, DeviceHostTrialOrder::HostFirst))
                     } else {
-                        fits_pins(host.ep, slot.ep).then_some((Some(slot.ep), slot))
+                        fits_pins(host.ep, slot.ep).then_some((
+                            Some(slot.ep),
+                            slot,
+                            DeviceHostTrialOrder::HostFirst,
+                        ))
                     }
                 });
-                let splits = devices.filter(|_| can_compete).map(|device| (None, device));
-                let proposals = whole.chain(splits);
+                let splits = devices
+                    .clone()
+                    .filter(|_| can_compete)
+                    .map(|device| (None, device, DeviceHostTrialOrder::HostFirst));
                 let compare = context.compare_unpinned_covers && !unassigned.is_empty();
+                // Preserve priority over all existing Host-first covers, not
+                // just the current Device's alternatives.
+                let recover_priority = can_compete && unpinned && !compare;
+                let recovery = devices
+                    .filter(|_| recover_priority)
+                    .map(|device| (None, device, DeviceHostTrialOrder::DeviceFirstOnly));
+                let proposals = whole.chain(splits).chain(recovery);
                 let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
                 let mut selected_by_cost = false;
                 let mut host_work = MixedHostWorkCache::default();
                 let mut certified_devices = BTreeSet::new();
-                for (remainder, device) in
+                let mut priority_split_probes = HashMap::new();
+                for (remainder, device, order) in
                     proposals.take(if unassigned.is_empty() { 1 } else { usize::MAX })
                 {
                     for &node in &unassigned {
@@ -1334,12 +1348,28 @@ impl PlacementPlanner {
                     let mut admitted = false;
                     // Even a launch-free Device region needs one calibrated
                     // dispatch to beat an already priced complete cover.
-                    let probe_device_first = compare
+                    let order = if compare
                         && remainder.is_none()
                         && (!best
                             .as_ref()
                             .is_some_and(|(_, winner)| winner.comparable_time().is_some())
-                            || self.can_price_device_dispatch(device)?);
+                            || self.can_price_device_dispatch(device)?)
+                    {
+                        DeviceHostTrialOrder::HostThenDevice
+                    } else {
+                        order
+                    };
+                    let mut proposal_probes = MAX_OPTIONAL_DEVICE_REGION_PROBES;
+                    let remaining = if recover_priority && remainder.is_none() {
+                        priority_split_probes
+                            .entry(device.ep)
+                            .or_insert(MAX_OPTIONAL_DEVICE_REGION_PROBES)
+                    } else {
+                        &mut proposal_probes
+                    };
+                    if matches!(order, DeviceHostTrialOrder::DeviceFirstOnly) && *remaining <= 1 {
+                        continue;
+                    }
                     // Pin propagation fixed every owner; no remainder or
                     // standalone alternative can repair a failed cut proof.
                     let attempt = if required {
@@ -1347,7 +1377,7 @@ impl PlacementPlanner {
                     } else {
                         crate::hetero::PinnedDeviceHostAssignment::Trial {
                             owners: &assignment,
-                            probe_device_first,
+                            order,
                         }
                     };
                     let keep_searching = SessionPlan::visit_pinned_device_host_covers(
@@ -1356,6 +1386,7 @@ impl PlacementPlanner {
                         [host, device],
                         attempt,
                         &build,
+                        remaining,
                         admits_hardware,
                         |mut plan| {
                             admitted = true;

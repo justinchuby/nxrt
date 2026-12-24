@@ -1757,12 +1757,19 @@ enum DeviceSelection<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) enum DeviceHostTrialOrder {
+    HostFirst,
+    HostThenDevice,
+    DeviceFirstOnly,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) enum PinnedDeviceHostAssignment<'a> {
     /// Pins fix every owner and there is no standalone alternative.
     Required(&'a HashMap<NodeId, EpId>),
     Trial {
         owners: &'a HashMap<NodeId, EpId>,
-        probe_device_first: bool,
+        order: DeviceHostTrialOrder,
     },
 }
 
@@ -1884,21 +1891,25 @@ impl SessionPlan {
 
     /// Visit admitted covers without compiling. A false visitor result stops
     /// both recovery and the caller's remaining assignment proposals.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The caller shares the Device probe budget across priority phases"
+    )]
     pub(crate) fn visit_pinned_device_host_covers(
         graph: &Arc<Graph>,
         weights: &Arc<WeightStore>,
         [host, device]: [&ProviderPlacement; 2],
         assignment: PinnedDeviceHostAssignment<'_>,
         build: &DeviceBuild<'_>,
+        remaining: &mut usize,
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
         mut visit: impl FnMut(HeterogeneousPlan) -> Result<bool>,
     ) -> Result<bool> {
-        let (placement, require_complete_cover, probe_device_first) = match assignment {
-            PinnedDeviceHostAssignment::Required(owners) => (owners, true, false),
-            PinnedDeviceHostAssignment::Trial {
-                owners,
-                probe_device_first,
-            } => (owners, false, probe_device_first),
+        let (placement, require_complete_cover, trial_order) = match assignment {
+            PinnedDeviceHostAssignment::Required(owners) => {
+                (owners, true, DeviceHostTrialOrder::HostFirst)
+            }
+            PinnedDeviceHostAssignment::Trial { owners, order } => (owners, false, order),
         };
         if host.provider.requires_exclusive_graph_claim() {
             return Ok(true);
@@ -1986,7 +1997,8 @@ impl SessionPlan {
             }
             Ok(Some(offers))
         };
-        let reuse_device_offers = probe_device_first && !placement.is_empty();
+        let reuse_device_offers =
+            matches!(trial_order, DeviceHostTrialOrder::HostThenDevice) && !placement.is_empty();
         let mut confirmed_cuts = HashMap::new();
         let mut confirm = |claims: Vec<SourceRegionClaim>,
                            host_regions: Option<Vec<Partition>>,
@@ -2112,71 +2124,76 @@ impl SessionPlan {
             };
         }
 
-        // Reserve members without imposing a Device region boundary.
-        let pinned_device: Vec<_> = view
-            .nodes()
-            .map(|index| view.node_id(index))
-            .filter(|node| placement.get(node) == Some(&device.ep))
-            .collect();
-        let retained: Vec<_> = pinned_device.iter().map(std::slice::from_ref).collect();
-        let occupied = pinned_device.iter().copied().collect();
-        let pinned_host: Vec<_> = view
-            .nodes()
-            .map(|index| view.node_id(index))
-            .filter(|node| placement.get(node) == Some(&host.ep))
-            .collect();
-        let offers = Self::query_host_cut_offers(graph, weights, host, &retained, build)?;
-        let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
         let mut keep_searching = true;
         let mut admitted_host_first = false;
         let mut admitted_covers = HashSet::new();
-        visit_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers, |regions| {
-            if regions.is_empty() {
-                // Empty Host selection would repeat the all-Device proposal.
-                return Ok(true);
-            }
-            let retained: Vec<_> = regions.iter().map(|part| part.nodes.as_slice()).collect();
-            let claims =
-                crate::plugin_provider::propose_remaining_device_regions(&ports, &retained)?;
-            if claims.is_empty() {
-                // The all-Host assignment was already offered separately.
-                return Ok(true);
-            }
-            if regions
-                .iter()
-                .flat_map(|part| part.nodes.iter().copied())
-                .any(|node| !admits_hardware(node, host.ep))
-                || claims
+        if !matches!(trial_order, DeviceHostTrialOrder::DeviceFirstOnly) {
+            #[cfg(test)]
+            HOST_FIRST_SPLIT_QUERIES.set(HOST_FIRST_SPLIT_QUERIES.get() + 1);
+            // Reserve members without imposing a Device region boundary.
+            let pinned_device: Vec<_> = view
+                .nodes()
+                .map(|index| view.node_id(index))
+                .filter(|node| placement.get(node) == Some(&device.ep))
+                .collect();
+            let retained: Vec<_> = pinned_device.iter().map(std::slice::from_ref).collect();
+            let occupied = pinned_device.iter().copied().collect();
+            let pinned_host: Vec<_> = view
+                .nodes()
+                .map(|index| view.node_id(index))
+                .filter(|node| placement.get(node) == Some(&host.ep))
+                .collect();
+            let offers = Self::query_host_cut_offers(graph, weights, host, &retained, build)?;
+            visit_pinned_host_cuts(&ports, host, &occupied, &pinned_host, &offers, |regions| {
+                if regions.is_empty() {
+                    // Empty Host selection would repeat the all-Device proposal.
+                    return Ok(true);
+                }
+                let retained: Vec<_> = regions.iter().map(|part| part.nodes.as_slice()).collect();
+                let claims =
+                    crate::plugin_provider::propose_remaining_device_regions(&ports, &retained)?;
+                if claims.is_empty() {
+                    // The all-Host assignment was already offered separately.
+                    return Ok(true);
+                }
+                if regions
                     .iter()
-                    .flat_map(|claim| claim.node_ids.iter().copied())
-                    .any(|node| !admits_hardware(node, device.ep))
-            {
-                tracing::trace!("declining split remainder outside a hardware profile");
-                return Ok(true);
-            }
-            if let Some(plan) = confirm(claims, Some(regions), Some(&mut remaining))? {
-                admitted_host_first = true;
-                if reuse_device_offers {
-                    admitted_covers.insert(mixed_cover_key(&plan));
+                    .flat_map(|part| part.nodes.iter().copied())
+                    .any(|node| !admits_hardware(node, host.ep))
+                    || claims
+                        .iter()
+                        .flat_map(|claim| claim.node_ids.iter().copied())
+                        .any(|node| !admits_hardware(node, device.ep))
+                {
+                    tracing::trace!("declining split remainder outside a hardware profile");
+                    return Ok(true);
                 }
-                keep_searching = visit(plan)?;
-                if !keep_searching {
-                    return Ok(false);
+                if let Some(plan) = confirm(claims, Some(regions), Some(&mut *remaining))? {
+                    admitted_host_first = true;
+                    if reuse_device_offers {
+                        admitted_covers.insert(mixed_cover_key(&plan));
+                    }
+                    keep_searching = visit(plan)?;
+                    if !keep_searching {
+                        return Ok(false);
+                    }
                 }
-            }
-            if remaining == 0 {
-                tracing::debug!("split remainder exhausted the Device probe budget");
-            }
-            Ok(remaining != 0)
-        })?;
+                if *remaining == 0 {
+                    tracing::debug!("split remainder exhausted the Device probe budget");
+                }
+                Ok(*remaining != 0)
+            })?;
+        }
         if keep_searching
-            && probe_device_first
+            && !matches!(trial_order, DeviceHostTrialOrder::HostFirst)
             && ((placement.is_empty() && !admitted_host_first) || reuse_device_offers)
-            && remaining > usize::from(!reuse_device_offers)
+            && *remaining > usize::from(!reuse_device_offers)
         {
             // Pins constrain ownership, not the extent of the Device
             // proposal. A Host-only pin can leave an unpinned Host tail.
-            remaining -= 1;
+            *remaining -= 1;
+            #[cfg(test)]
+            OPTIONAL_DEVICE_FIRST_PROBES.set(OPTIONAL_DEVICE_FIRST_PROBES.get() + 1);
             let claims = plugin.source_device_candidates(graph, &resolver, build.model_path)?;
             let device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
             let proposed_owner = |node| {
@@ -2195,7 +2212,7 @@ impl SessionPlan {
                     .nodes()
                     .keys()
                     .all(|node| admits_hardware(node, proposed_owner(node)))
-                && let Some(plan) = confirm(claims, None, Some(&mut remaining))?
+                && let Some(plan) = confirm(claims, None, Some(remaining))?
                 && !admitted_covers.contains(&mixed_cover_key(&plan))
             {
                 return visit(plan);
@@ -5010,6 +5027,8 @@ pub(crate) enum OrderedMixedPlacement {
 #[cfg(test)]
 std::thread_local! {
     static ORDERED_LEGACY_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OPTIONAL_DEVICE_FIRST_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOST_FIRST_SPLIT_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ORDERED_DEVICE_COVER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOURCE_LEAF_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
