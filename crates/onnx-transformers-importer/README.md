@@ -690,6 +690,14 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_lfm3_vision_checkpoint` imports LFM3-VL packed vision. Supply Float32
+CTHW patches in merge-block order as `pixel_values` and one Int64 `grid_thw`
+row per invocation. Videos may contain multiple frames of that grid. Validate
+the patch count and attention budget with `layout.validate_inputs`. A parent
+LFM3-VL checkpoint also returns its language-space `pooler_output`; a standalone
+tower returns `last_hidden_state` only. Both retain the original weight and
+output dtype without loading checkpoint-supplied Python.
+
 `import_lfm3_checkpoint` imports the released LFM3 text decoder, including
 LFM3-1.7B, without loading checkpoint-supplied Python. It retains original
 SafeTensors weights and uses Float32 graph computation with explicit

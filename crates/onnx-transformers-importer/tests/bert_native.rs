@@ -61,6 +61,8 @@ mod layoutlm;
 mod levit;
 #[path = "support/lfm3_decoder_native.rs"]
 mod lfm3_decoder;
+#[path = "support/lfm3_vision_native.rs"]
+mod lfm3_vision;
 #[path = "support/longformer_native.rs"]
 mod longformer;
 #[path = "support/masked_lm_native.rs"]
