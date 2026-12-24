@@ -16596,6 +16596,115 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn fully_pinned_device_host_placement_keeps_private_symbolic_geometry() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-device-host-private-symbol",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture, and the callback writes three
+    // counters synchronously without retaining their address.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let stats = || {
+        let mut result = [0; 3];
+        unsafe { counts(result.as_mut_ptr()) };
+        result
+    };
+    let (fixture, ledger, _) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let (graph, [neg, nonzero, shape]) = private_symbolic_device_host_graph();
+    let control = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1))
+        .pin_region(
+            crate::RegionSelector::Nodes([nonzero, shape].into()),
+            EpId(0),
+        );
+    let build = |source, control| {
+        crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone()),
+            )
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let built = build(graph.clone(), control.clone());
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(built.is_err());
+        assert_eq!(stats(), [0; 3]);
+        return;
+    }
+    let mut session = built.expect("all pinned cuts have fixed ports");
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let report = &session.placement_plan().unwrap().heterogeneous;
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement, report.node_placement);
+    assert_eq!(plan.transfers, report.transfers);
+    let [device_region, host_region] = plan.partitions.as_slice() else {
+        panic!("keep the requested Device/Host cover");
+    };
+    assert_eq!(
+        (device_region.ep, device_region.nodes.as_slice()),
+        (EpId(1), &[neg][..])
+    );
+    assert_eq!(
+        (host_region.ep, host_region.nodes.as_slice()),
+        (EpId(0), &[nonzero, shape][..])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    for (value, count) in [(0., 0), (3., 1)] {
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+            [1, count]
+        );
+    }
+    drop(session);
+    assert_eq!(stats()[2], 1);
+    let before = stats();
+    let exposed = control
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([nonzero].into()), EpId(1));
+    assert!(matches!(
+        build(graph.clone(), exposed),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(
+        stats(),
+        before,
+        "reject a symbolic Device cut before querying the factory"
+    );
+
+    let mut related = graph;
+    let coords = related.node(nonzero).outputs()[0].unwrap();
+    let nxrt_ir::Dim::Symbolic(count) = related.value(coords).shape()[1] else {
+        panic!("expected private symbolic coordinates");
+    };
+    let unowned = related.intern_symbol("unowned");
+    related.symbol_unifications.push((count, unowned));
+    assert!(matches!(
+        build(related, control),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(
+        stats()[2],
+        before[2],
+        "reject an unproved shape relation before Compile"
+    );
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports() {
     use crate::plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
