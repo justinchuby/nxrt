@@ -1188,6 +1188,7 @@ impl PlacementPlanner {
                 && assigned.iter().all(|slot| {
                     crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
                 });
+            let defer_device_certification = unpinned && !context.compare_unpinned_covers;
             if (fully_pinned || region_only)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
                 && assigned
@@ -1198,7 +1199,7 @@ impl PlacementPlanner {
                     .copied()
                     .filter(|slot| slot.ep != host.ep && fits_pins(host.ep, slot.ep))
                 && let Some(first_device) = devices.clone().next()
-                && certify_governed_cover_devices(devices.clone())?
+                && (defer_device_certification || certify_governed_cover_devices(devices.clone())?)
             {
                 nxrt_loader::validate_native_source(&source)?;
                 let source_analyses = &*analyses
@@ -1274,6 +1275,7 @@ impl PlacementPlanner {
                 let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
                 let mut selected_by_cost = false;
                 let mut host_work = MixedHostWorkCache::default();
+                let mut certified_devices = BTreeSet::new();
                 for (remainder, device) in
                     proposals.take(if unassigned.is_empty() { 1 } else { usize::MAX })
                 {
@@ -1290,6 +1292,17 @@ impl PlacementPlanner {
                             .all(|(&node, &ep)| admits_hardware(node, ep))
                     {
                         continue;
+                    }
+                    // Priority search needs proof only for Device proposals
+                    // it reaches. A whole Host cover never calls the Device.
+                    if defer_device_certification
+                        && remainder != Some(host.ep)
+                        && certified_devices.insert(device.ep)
+                        && !certify_governed_cover_devices(std::iter::once(device))?
+                    {
+                        // This slot still precedes every untried alternative.
+                        // Keep compatibility placement rather than skipping it.
+                        return Ok(None);
                     }
                     let mut admitted = false;
                     // Pin propagation fixed every owner; no remainder or

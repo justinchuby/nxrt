@@ -215,6 +215,10 @@ not make individually offered pieces into a cross-provider cover.
 An unpinned governed Device cohort with its original compile-only Host can
 likewise compare complete all-Host and all-Device covers under the opt-out,
 without querying mixed alternatives. Missing costs still preserve priority.
+In an unpinned priority search, an admitted cover does not depend on
+independent Compile certification from later Device slots. If the search
+reaches an uncertified Device proposal, it keeps compatibility placement
+rather than skipping that slot.
 The trusted CUDA and ROCm whole-cover fixtures can run with `NXRT_HETERO`
 unset or set to `0`. Their synthetic calibration checks owner selection,
 not throughput. `governed_cuda_whole_cover_keeps_default_capture` checks
@@ -302,8 +306,9 @@ Explicit placement can also use this search without pins or with multiple
 governed static Device registrations. For work not fully pinned, every
 non-excluded provider must belong to this cohort: the one compile-only Host
 registration or a governed static Device configured for mixed placement
-with that exact Host. Each Device that can satisfy the pins must certify
-independent Compile batches before the search starts. If any slot needs a
+with that exact Host. Pinned and calibrated comparisons certify independent
+Compile batches before searching; unpinned priority searches certify each
+Device when they reach its proposal. If any slot needs a
 separate placement memory ceiling or governed Host custody, this search
 does not replace existing placement.
 The planner tries whole-remainder owners in provider order, then searches
