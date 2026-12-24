@@ -16488,6 +16488,114 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn fully_pinned_device_host_placement_uses_closed_offers() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "fully-pinned-device-host-cover",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [first, bridge, last] = graph.topological_order().unwrap().try_into().unwrap();
+    let control = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first, last].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0));
+    let build = |host, control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(host).then(device.clone()))
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let result = build(cpu.clone(), control.clone());
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            result.is_err(),
+            "opting out still forbids a mixed assignment"
+        );
+        assert_eq!(stats()[3], 0);
+        return;
+    }
+    let mut session = result.expect("hard pins can be satisfied by closed Device and Host offers");
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let report = session.placement_plan().unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(report.heterogeneous.node_placement, plan.node_placement);
+    assert_eq!(report.heterogeneous.transfers, plan.transfers);
+    assert_eq!(
+        report
+            .heterogeneous
+            .partitions
+            .iter()
+            .map(|part| (part.ep, part.device, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        plan.partitions
+            .iter()
+            .map(|part| (part.ep, part.device, part.nodes.as_slice()))
+            .collect::<Vec<_>>()
+    );
+    assert!(report.partitions.iter().all(|part| matches!(
+        part.rationale,
+        crate::PlacementRationale::PinnedByCaller { .. }
+    )));
+    let [head, middle, tail] = plan.partitions.as_slice() else {
+        panic!("expected Device/Host/Device placement");
+    };
+    assert_eq!([head.ep, middle.ep, tail.ep], [EpId(1), EpId(0), EpId(1)]);
+    assert!(head.is_compiled_device() && tail.is_compiled_device());
+    assert!(matches!(
+        middle.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    assert_eq!(plan.transfers.len(), 2);
+    assert_eq!(report.total_estimated_time, None);
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
+    drop(session);
+    assert_eq!(stats()[3], 2);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let other = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    assert!(matches!(
+        build(other, control.clone()),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert!(
+        build(
+            cpu.clone(),
+            control.clone().max_device_bytes(EpId(1), 1 << 20)
+        )
+        .is_err()
+    );
+    let incompatible = control
+        .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([last].into()), EpId(0));
+    assert!(matches!(
+        build(cpu.clone(), incompatible),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    let partial = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first, last].into()), EpId(1));
+    assert!(matches!(
+        build(cpu, partial),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(stats()[3], 2, "rejected assignments must not compile");
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports() {
     use crate::plugin_interop::{
         PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,

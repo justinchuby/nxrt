@@ -16,7 +16,7 @@ use crate::executor::{
     SelectedBuildFailure, SelectedBuildOptions, host_strings, prepare_execution,
     validate_cpu_fallback,
 };
-use crate::hetero::ProviderPlacement;
+use crate::hetero::{DeviceBuild, ProviderPlacement};
 use crate::session_plan::SessionPlan;
 use crate::{Result, SessionError};
 
@@ -483,6 +483,30 @@ fn build_ordered_with_policy(
                 provider,
             })
             .collect();
+        if plan.has_compiled_device_regions() {
+            if require_cuda
+                || preserve_single_opset
+                || selected.execution_resources.is_some()
+                || selected.shared_weights.is_some()
+            {
+                return Err(SessionError::Internal(
+                    "pinned Device/Host cover has incompatible session policies; replan with the requested resources, export and CUDA controls".into(),
+                ));
+            }
+            return SessionPlan::compile_pinned_device_host_cover(
+                plan,
+                &weights,
+                &slots,
+                &DeviceBuild {
+                    shared_weights: None,
+                    limits,
+                    model_path: selected.model_path.as_deref(),
+                    preparation,
+                    log_growing_symbols,
+                    resources: None,
+                },
+            );
+        }
         let distinct: std::collections::BTreeSet<EpId> =
             plan.node_placement.values().copied().collect();
         if distinct.len() <= 1 {

@@ -282,6 +282,10 @@ impl HeterogeneousPlan {
                 .all(|region| matches!(region.execution, PartitionExecution::CompiledHost(_)))
     }
 
+    pub(crate) fn has_compiled_device_regions(&self) -> bool {
+        self.partitions.iter().any(Partition::is_compiled_device)
+    }
+
     fn retain_host_discovery_context(
         &mut self,
         weights: &Arc<WeightStore>,
@@ -1587,6 +1591,211 @@ impl AutomaticDeviceCoverDecline {
 }
 
 impl SessionPlan {
+    fn pinned_device_registration(
+        slot: &ProviderPlacement,
+    ) -> Result<Option<(&crate::PluginExecutionProvider, DeviceId, usize)>> {
+        let Some(plugin) = slot
+            .provider
+            .as_any()
+            .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
+        else {
+            return Ok(None);
+        };
+        let Some(crate::plugin_provider::DevicePlacement::Governed(scratch)) =
+            plugin.device_placement()?
+        else {
+            return Ok(None);
+        };
+        let Some(device) = plugin.region_device(DeviceCoverPolicy::DeviceOnly(slot.ep))? else {
+            return Err(SessionError::Internal(format!(
+                "governed provider '{}' lost its assigned ordinal; use the original Device registration",
+                plugin.name(),
+            )));
+        };
+        Ok(Some((plugin, device, scratch)))
+    }
+
+    pub(crate) fn plan_pinned_device_host_cover(
+        graph: &Arc<Graph>,
+        weights: &Arc<WeightStore>,
+        host: &ProviderPlacement,
+        device: &ProviderPlacement,
+        placement: &HashMap<NodeId, EpId>,
+        build: &DeviceBuild<'_>,
+    ) -> Result<Option<HeterogeneousPlan>> {
+        let Some((plugin, device_id, _)) = Self::pinned_device_registration(device)? else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(plugin.host_context(), &host.provider)
+            || host.provider.requires_exclusive_graph_claim()
+        {
+            return Ok(None);
+        }
+        let mut providers = [host.clone(), device.clone()];
+        validate_region_source(graph, &providers, build.limits)?;
+        match Self::validate_device_cover_owners(host.provider.as_ref(), plugin)
+            .and_then(|()| validate_execution_subset(graph))
+        {
+            Ok(()) => {}
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                tracing::trace!(%placement_summary, "declining pinned Device/Host geometry");
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+        nxrt_loader::validate_native_operators(graph)?;
+        let cache = source_view_cache(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let claims: Vec<_> = OrtGraphView::new(&view)
+            .partition_selected_nodes(|index| placement[&view.node_id(index)] == device.ep)
+            .into_iter()
+            .map(SourceRegionClaim::from)
+            .collect();
+        let expected = claims.len();
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let offers =
+            plugin.assigned_device_offers(graph, &resolver, build.model_path, claims, false)?;
+        if offers.len() != expected {
+            return Ok(None);
+        }
+        let Some(mut partitions) = Self::complete_device_cuts(
+            graph,
+            weights,
+            &mut providers,
+            &offers,
+            build,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+        )?
+        else {
+            return Ok(None);
+        };
+        partitions.extend(offers.iter().map(|offer| {
+            compiled_partition(
+                device,
+                offer.claim().clone(),
+                Some(graph),
+                device_id,
+                PartitionExecution::CompiledDevice,
+            )
+        }));
+        let mut plan = plan_selected_regions(Arc::clone(graph), true, partitions)?;
+        if plan.node_placement != *placement {
+            return Err(SessionError::Internal(
+                "selected Device/Host offers changed a pinned source assignment; supply closed offers that respect every pin".into(),
+            ));
+        }
+        if !crate::plugin_interop::StrictDeviceRegionOffer::batch_stream_support(&offers)? {
+            let bindings = offers
+                .iter()
+                .map(|offer| {
+                    (
+                        *offer
+                            .claim()
+                            .node_ids
+                            .iter()
+                            .min()
+                            .expect("nonempty exact Device region"),
+                        offer.runtime_inputs().to_vec(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            if let Some(value) = synchronous_device_cut_resident_input(&plan, graph, &bindings)? {
+                tracing::trace!(
+                    value = value.0,
+                    "declining pinned cover without a Device stream"
+                );
+                return Ok(None);
+            }
+        }
+        plan.host_model_path = build.model_path.map(Path::to_path_buf);
+        plan.retain_host_discovery_context(weights, build.preparation)?;
+        Ok(Some(plan))
+    }
+
+    pub(crate) fn compile_pinned_device_host_cover(
+        plan: HeterogeneousPlan,
+        weights: &Arc<WeightStore>,
+        slots: &[ProviderPlacement],
+        build: &DeviceBuild<'_>,
+    ) -> Result<Self> {
+        let stale = || {
+            SessionError::Internal(
+            "pinned Device/Host cover lost its source, providers or initializer context; replan with the original selected offers"
+                .into(),
+        )
+        };
+        let graph = plan.legalized_graph.as_ref().ok_or_else(stale)?;
+        if !plan
+            .host_offer_weights
+            .as_ref()
+            .is_some_and(|owner| owner.ptr_eq(&Arc::downgrade(weights)))
+            || !plan.host_preparation.is_some_and(|preparation| {
+                preparation.level == build.preparation.level
+                    && preparation.conversion == build.preparation.conversion
+            })
+            || plan.host_model_path.as_deref() != build.model_path
+        {
+            return Err(stale());
+        }
+        let slot_for = |compiled_device| {
+            let ep = plan
+                .partitions
+                .iter()
+                .find(|part| part.is_compiled_device() == compiled_device)?
+                .ep;
+            slots.iter().find(|slot| slot.ep == ep).cloned()
+        };
+        let host = slot_for(false).ok_or_else(stale)?;
+        let device = slot_for(true).ok_or_else(stale)?;
+        let (plugin, device_id, scratch) =
+            Self::pinned_device_registration(&device)?.ok_or_else(stale)?;
+        if !Arc::ptr_eq(plugin.host_context(), &host.provider) {
+            return Err(stale());
+        }
+        Self::validate_device_cover_owners(host.provider.as_ref(), plugin)?;
+        let mut partitions = Vec::new();
+        let mut claims = Vec::new();
+        for region in &plan.partitions {
+            if region.is_compiled_device() && region.ep == device.ep && region.device == device_id {
+                let claim = region
+                    .selected_source_offer(graph, &device.provider)?
+                    .ok_or_else(stale)?;
+                claims.push(claim.clone());
+            } else if matches!(region.execution, PartitionExecution::CompiledHost(_))
+                && region.ep == host.ep
+            {
+                let claim = region
+                    .selected_source_offer(graph, &host.provider)?
+                    .ok_or_else(stale)?;
+                partitions.push(compiled_host_partition(&host, claim.clone(), None));
+            } else {
+                return Err(stale());
+            }
+        }
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let offers =
+            plugin.assigned_device_offers(graph, &resolver, build.model_path, claims, true)?;
+        // SAFETY: pinned_device_registration proved the governed image
+        // certifies repeated Compile, and the original source cuts are closed.
+        unsafe {
+            Self::compile_cover(
+                graph,
+                weights,
+                &[host.clone(), device.clone()],
+                &host.provider,
+                Some(device_id),
+                partitions,
+                DeviceSelection::Batch {
+                    offers,
+                    automatic: None,
+                },
+                scratch,
+                build,
+            )?
+            .ok_or_else(stale)
+        }
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "The session supplies its existing provider and preparation policies without changing default explicit-cover behavior"
@@ -1911,20 +2120,7 @@ impl SessionPlan {
         policy: DeviceCoverPolicy,
     ) -> Result<([ProviderPlacement; 2], Option<DeviceId>)> {
         let device_id = plugin.region_device(policy)?;
-        if host.device_type() != DeviceType::Cpu {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary:
-                    "select a caller-buffer CPU compiler for the Host part of the mixed cover"
-                        .into(),
-            });
-        }
-        if DeviceId::new(plugin.spec().device_type(), 0).is_host_accessible() {
-            return Err(SessionError::HeterogeneousExecutionUnsupported {
-                placement_summary:
-                    "the selected strict Device provider must declare a non-Host device".into(),
-            });
-        }
-
+        Self::validate_device_cover_owners(host.as_ref(), plugin)?;
         let host = ProviderPlacement {
             ep: policy.host_slot(),
             provider: host,
@@ -1939,6 +2135,27 @@ impl SessionPlan {
             ],
             device_id,
         ))
+    }
+
+    fn validate_device_cover_owners(
+        host: &dyn ExecutionProvider,
+        plugin: &crate::PluginExecutionProvider,
+    ) -> Result<()> {
+        if host.device_type() != DeviceType::Cpu {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary:
+                    "select a caller-buffer CPU compiler for the Host part of the mixed cover"
+                        .into(),
+            });
+        }
+        if DeviceId::new(plugin.spec().device_type(), 0).is_host_accessible() {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary:
+                    "the selected strict Device provider must declare a non-Host device".into(),
+            });
+        }
+
+        Ok(())
     }
 }
 
