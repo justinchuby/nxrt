@@ -313,6 +313,12 @@ older standard ONNX singletons not already claimed, in source order. This check
 skips source initializer inputs; the offers still need exact confirmation.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
+After whole providers decline in an ordered cohort of compile-only providers
+with no terminal fallback, a flat live-function source can also try a governed
+Device/Host cover after a cumulative portable expansion audit, provided the
+Device image verifies every live call's canonical declaration and body. Exact
+Device confirmation is still required. A clean miss leaves the original
+compatibility path available.
 After function legalization, legacy priority and scored discovery skip
 compile-only leaf queries for ordinary source nodes. Only runtime
 artifacts and markers, including `EPContext`, use provider leaf admission so

@@ -19172,6 +19172,113 @@ fn unpinned_live_function_cover_keeps_whole_host_and_device_recovery_priority() 
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_closed_device_cover_keeps_a_live_function_and_host_tail() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-live-function-cover",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let source = |tamper| {
+        let (mut graph, projection) = retained_device_projection_source(tamper);
+        let projected = graph.outputs()[0];
+        let y = graph.create_named_value("negative", DataType::Float32, static_shape([1, 1]));
+        let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(projected)], vec![y]));
+        graph.set_outputs(vec![y]);
+        (graph, projection, projected, neg)
+    };
+    let (graph, projection, projected, neg) = source(false);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiles = Arc::new(AtomicUsize::new(0));
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Neg",
+                requires_retained: true,
+                compiled: compiles.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let order = crate::ExecutionProviderOrder::new(host).then(device);
+    let build = |graph, limits| {
+        crate::session_build::build_ordered_with_mode(
+            graph,
+            weights.clone(),
+            order.clone(),
+            false,
+            true,
+            None,
+            None,
+            limits,
+        )
+    };
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let mut session = build(graph.clone(), &limits)
+        .expect("audited ordered recovery should keep the live Device source call");
+    let plan = &session.routing().unwrap().program.plan;
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("the Device call must feed one closed Host region");
+    };
+    assert!(device.is_compiled_device());
+    assert_eq!(
+        (device.ep, device.nodes.as_slice()),
+        (EpId(1), &[projection][..])
+    );
+    assert_eq!((host.ep, host.nodes.as_slice()), (EpId(0), &[neg][..]));
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("only the projection should cross to Host");
+    };
+    assert_eq!(
+        (edge.value, edge.from_ep, edge.to_ep),
+        (projected, device.ep, host.ep)
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+    assert!(PORTABLE_HOST_SOURCE_AUDITS.get() > audits);
+    assert_eq!(stats()[3], 1);
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    let x = Tensor::from_f32(&[1, 32], &[-2.; 32]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [128.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    assert!(build(source(true).0, &limits).is_err());
+    let function = graph.model_functions.values().next().unwrap();
+    let source_nodes =
+        graph.num_nodes() + function.declaration.node.len() + function.body.num_nodes();
+    let tight = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
+        ..limits
+    };
+    let Err(error) = build(graph, &tight) else {
+        panic!("an unaudited live function cannot enter ordered Device recovery");
+    };
+    assert!(
+        matches!(
+            &error,
+            SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 2);
+    assert_eq!(stats()[3], 1);
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn ordinary_symbolic_device_binds_current_rows_before_upload() {
     use nxrt_memory_api::Tier;
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(

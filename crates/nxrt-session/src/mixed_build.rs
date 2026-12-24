@@ -646,6 +646,7 @@ fn certified_device_settings<'a>(
     ep: &'a dyn ExecutionProvider,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
+    audited_function_cuts: bool,
 ) -> Result<Option<CertifiedDevice<'a>>> {
     if (mode.require_cuda && ep.device_type() != DeviceType::Cuda)
         || mode.preserve_single_opset
@@ -662,7 +663,8 @@ fn certified_device_settings<'a>(
     let cpu = plugin.host_context();
     // Splitting cannot change the verified function catalog. Shared weights
     // follow the session guard through both Device cuts and Host preparation.
-    let preserve_whole_program = nxrt_executor::contains_model_function_calls(graph);
+    let preserve_whole_program =
+        !audited_function_cuts && nxrt_executor::contains_model_function_calls(graph);
     let can_govern_cuts = match memory {
         DevicePlacement::Whole => false,
         DevicePlacement::Governed(_) => true,
@@ -749,6 +751,7 @@ pub(super) fn build_whole_candidate(
         ep.as_ref(),
         environment.placement_mode,
         &environment.selected,
+        false,
     )?
     else {
         return build_selected_for_session(
@@ -858,6 +861,7 @@ pub(super) fn try_build_ordered_device_host_cover(
     slots: &[ProviderPlacement],
     mode: BuildPlacement,
     selected: &BuildEnvironment,
+    audit_function_cuts: bool,
 ) -> Result<Option<SessionPlan>> {
     if !mode.hetero_enabled || mode.require_cuda || selected.shared_weights.is_some() {
         return Ok(None);
@@ -877,6 +881,12 @@ pub(super) fn try_build_ordered_device_host_cover(
     if explicit_mixed_cpu_owner(hosts).is_none() {
         return Ok(None);
     }
+    if audit_function_cuts
+        && (!crate::hetero::is_unprepared_region_source(graph)
+            || !audit_portable_host_source(graph, &selected.load_limits))
+    {
+        return Ok(None);
+    }
     for slot in requested {
         let Some(CertifiedDevice {
             plugin,
@@ -890,10 +900,18 @@ pub(super) fn try_build_ordered_device_host_cover(
                 ..mode
             },
             selected,
+            audit_function_cuts,
         )?
         else {
             continue;
         };
+        if audit_function_cuts && !plugin.verifies_live_device_functions(graph) {
+            tracing::trace!(
+                provider = plugin.name(),
+                "leaving unverified live functions to ordered compatibility placement"
+            );
+            continue;
+        }
         let Some(completion) = hosts
             .iter()
             .find(|host| Arc::ptr_eq(plugin.host_context(), &host.provider))
