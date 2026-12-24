@@ -302,9 +302,10 @@ requiring every interior value to have a fixed shape.
 Raw Device proposals that are not schedulable as indivisible regions fail
 with an error before any offer is filtered out or confirmed.
 First-party exporters group ordinary proposals around existing packed offers
-so the two sets remain schedulable together. In this proposal-only mode, an
-ordinary node that fails dtype or shape admission does not discard a
-supported neighbor. Ordinary ORT claims keep their existing admission rules.
+so the two sets remain schedulable together. In this proposal-only mode, a
+node that fails dtype, shape, or source initializer ownership admission does
+not discard a supported neighbor. Ordinary ORT claims keep their existing
+admission rules.
 An optional Host-first trial skips a cut before reserving Device confirmations
 if its ports or private shape relations are invalid, or if a live call cannot
 be retained on Device. Another Host cut can still be tried.
