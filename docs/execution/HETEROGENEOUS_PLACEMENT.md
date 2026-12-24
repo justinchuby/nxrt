@@ -156,12 +156,16 @@ stream-aware factory, including mixed covers and those that reuse an upload.
 Placement checks this before compiling any selected region. An incomplete
 cover cannot enlist Host regions during the ordered
 probe. After all whole candidates decline, if legacy discovery cannot cover
-the graph, an opted-in governed Device can use closed Host regions from its
+the graph or only finds the implicit completion CPU without an existing whole
+fallback, an opted-in governed Device can use closed Host regions from its
 original CPU context. If a fallback is configured, it must be that exact
 context; otherwise the context must be a provider in the caller's ordered
 list. The implicit completion CPU does not authorize this retry.
 This keeps both original provider slots and requires mixed placement without
-caller resources or shared weights. A whole-graph assignment from the
+caller resources or shared weights. The
+`governed_rocm_orders_device_regions_around_a_listed_host` fixture checks the
+listed-CPU route against Native CPU on a real ROCm device, including both
+transfers and lease retirement. A whole-graph assignment from the
 planner is binding. Only the assigned provider may offer a private Host
 root or compile the graph. An already
 governed Device registration can satisfy that assignment with a complete
