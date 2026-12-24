@@ -14057,26 +14057,60 @@ fn ordered_executor_splits_across_explicit_providers_and_cpu_only_when_enabled()
     ignore = "requires spawning a subprocess with an isolated environment"
 )]
 fn automatic_numeric_split_defaults_on_and_can_be_disabled() {
-    let exe = std::env::current_exe().unwrap();
     for setting in [None, Some("0")] {
-        let mut command = std::process::Command::new(&exe);
-        command.args([
-            "--exact",
-            "hetero::tests::automatic_numeric_split_child",
-            "--ignored",
-        ]);
-        if let Some(setting) = setting {
-            command.env("NXRT_HETERO", setting);
-        } else {
-            command.env_remove("NXRT_HETERO");
-        }
-        let output = command.output().unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "placement subprocess with NXRT_HETERO={setting:?}: {stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr),
-        );
+        run_placement_child("hetero::tests::automatic_numeric_split_child", setting);
+    }
+}
+
+fn run_placement_child(test: &str, hetero: Option<&str>) {
+    let exe =
+        std::env::current_exe().expect("resolve the test runner for isolated placement tests");
+    let mut command = std::process::Command::new(exe);
+    command.args(["--exact", test, "--ignored"]);
+    if let Some(hetero) = hetero {
+        command.env("NXRT_HETERO", hetero);
+    } else {
+        command.env_remove("NXRT_HETERO");
+    }
+    let output = command.output().unwrap_or_else(|error| {
+        panic!("could not run placement subprocess {test} with NXRT_HETERO={hetero:?}: {error}")
+    });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed;"),
+        "placement subprocess {test} with NXRT_HETERO={hetero:?} exited with {}: {stdout}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "requires spawning a subprocess with an isolated environment"
+)]
+fn compile_only_host_covers_respect_heterogeneous_opt_out() {
+    run_placement_child(
+        "hetero::tests::compile_only_host_covers_opt_out_child",
+        Some("0"),
+    );
+}
+
+#[test]
+#[ignore = "run in an isolated environment by compile_only_host_covers_respect_heterogeneous_opt_out"]
+fn compile_only_host_covers_opt_out_child() {
+    assert!(!crate::session_build::hetero_placement_env_enabled(true));
+    default_explicit_placement_keeps_single_owner_closed_regions();
+    default_explicit_placement_prefers_closed_regions_for_standard_onnx_ml();
+    costed_compile_only_hosts_select_unpriced_fused_offers_by_priority();
+    costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cover();
+    compile_only_host_placement_keeps_private_symbols_inside_selected_regions();
+    homogeneous_host_search_reserves_a_later_whole_offer();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        compile_only_host_placement_preserves_covers_without_exclusive_offers();
+        partially_pinned_host_placement_can_select_a_whole_or_mixed_closed_cover();
+        partially_pinned_device_cover_allows_a_standard_onnx_ml_host_region();
     }
 }
 
