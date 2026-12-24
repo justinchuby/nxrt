@@ -384,6 +384,13 @@ fn governed_rocm_discovers_mixed_device_cover() -> Result<(), Box<dyn std::error
 fn governed_rocm_cover_provider(
     cpu: Arc<CpuExecutionProvider>,
 ) -> Result<(nxrt_session::PluginExecutionProvider, Arc<LeaseLedger>), Box<dyn std::error::Error>> {
+    governed_rocm_cover_provider_on(cpu, 0)
+}
+
+fn governed_rocm_cover_provider_on(
+    cpu: Arc<CpuExecutionProvider>,
+    ordinal: u32,
+) -> Result<(nxrt_session::PluginExecutionProvider, Arc<LeaseLedger>), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
@@ -392,7 +399,7 @@ fn governed_rocm_cover_provider(
         PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
     };
 
-    let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 64 << 20, 0, 0);
+    let ledger = LeaseLedger::new_for_device(DeviceKey::device(ordinal), 64 << 20, 0, 0);
     // SAFETY: the runner supplies the matching first-party ROCm plugin.
     let spec = unsafe {
         StrictDevicePluginSpec::new_configured(
@@ -401,7 +408,7 @@ fn governed_rocm_cover_provider(
             "amdgpu_ep",
             DeviceType::Rocm,
             Default::default(),
-            GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+            GovernedDeviceMemory::new(ordinal, Arc::new(LedgerGovernor::new(ledger.clone())))?,
             PluginDeviceGeometry::Static,
         )
     }?;
@@ -863,6 +870,16 @@ fn governed_rocm_selects_a_cheaper_complete_calibrated_cover()
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_unpinned_whole_covers(&[0])
+}
+
+#[test]
+#[ignore = "requires two visible ROCm devices and the AMD GPU plugin cdylib"]
+fn governed_rocm_compares_covers_on_distinct_devices() -> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_unpinned_whole_covers(&[0, 1])
+}
+
+fn check_rocm_unpinned_whole_covers(ordinals: &[u32]) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_cost_model::{DeviceKey, DeviceProfile, MemoryBandwidth, TransferProfile};
     use nxrt_ir::DeviceId;
     use nxrt_session::{
@@ -878,12 +895,24 @@ fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::err
                 Default::default(),
             ))),
     );
-    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
-    let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
+    let mut order = ExecutionProviderOrder::new(host.clone());
+    let mut ledgers = Vec::new();
+    for &ordinal in ordinals {
+        let (device, ledger) = governed_rocm_cover_provider_on(host.clone(), ordinal)?;
+        order = order.then(Arc::new(device.with_mixed_device_placement(64 << 10)?));
+        ledgers.push(ledger);
+    }
     let host_key = DeviceKey::cpu();
-    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Rocm, 0));
+    let priced_device = DeviceId::new(DeviceType::Rocm, *ordinals.last().unwrap());
+    let device_key = DeviceKey::from(priced_device);
     let mut model = PlacementCostModel::new();
-    for (key, bandwidth) in [(host_key.clone(), 1.0e3), (device_key.clone(), 1.0e9)] {
+    let other_keys = ordinals[..ordinals.len() - 1]
+        .iter()
+        .map(|&ordinal| DeviceKey::from(DeviceId::new(DeviceType::Rocm, ordinal)));
+    let profiles = [(host_key.clone(), 1.0e3), (device_key.clone(), 1.0e9)]
+        .into_iter()
+        .chain(other_keys.clone().map(|key| (key, 1.0e5)));
+    for (key, bandwidth) in profiles {
         let mut profile = DeviceProfile::new("synthetic arbitration calibration");
         profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
         profile.compute_throughput.set(DataType::Float32, 1.0e9);
@@ -901,7 +930,19 @@ fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::err
     };
     model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
     let incomplete = model.clone();
-    model.set_transfer_profile(host_key, device_key, link);
+    model.set_transfer_profile(host_key.clone(), device_key, link.clone());
+    let mut cases = vec![
+        (None, false),
+        (Some(incomplete), false),
+        (Some(model.clone()), true),
+    ];
+    if ordinals.len() > 1 {
+        for key in other_keys {
+            model.set_transfer_profile(host_key.clone(), key.clone(), link.clone());
+            model.set_transfer_profile(key, host_key.clone(), link.clone());
+        }
+        cases.push((Some(model), true));
+    }
 
     let mut source = Graph::new();
     source.set_opset_import("", 17);
@@ -910,14 +951,10 @@ fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::err
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
     source.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
-    for (calibration, on_device) in [
-        (None, false),
-        (Some(incomplete), false),
-        (Some(model), true),
-    ] {
+    for (calibration, on_device) in cases {
         let mut builder = InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
-            .execution_providers(ExecutionProviderOrder::new(host.clone()).then(device.clone()))
+            .execution_providers(order.clone())
             .option("optimization", "none")
             .placement_control(PlacementControl::new());
         if let Some(model) = calibration {
@@ -932,7 +969,7 @@ fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::err
         assert_eq!(
             part.device,
             if on_device {
-                DeviceId::new(DeviceType::Rocm, 0)
+                priced_device
             } else {
                 DeviceId::cpu()
             },
@@ -943,10 +980,19 @@ fn governed_rocm_compares_unpinned_whole_covers() -> Result<(), Box<dyn std::err
             if on_device { 2 } else { 0 }
         );
         assert!(plan.transfers.is_empty());
+        assert!(
+            ledgers[..ledgers.len() - 1]
+                .iter()
+                .all(|ledger| ledger.used(nxrt_memory_api::Tier::Device) == 0)
+        );
         let x = Tensor::from_f32(&[2], &[-3., 2.])?;
         assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-6., 4.]);
         drop(session);
-        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert!(
+            ledgers
+                .iter()
+                .all(|ledger| ledger.used(nxrt_memory_api::Tier::Device) == 0)
+        );
     }
     Ok(())
 }

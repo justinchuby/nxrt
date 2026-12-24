@@ -16964,6 +16964,33 @@ fn partially_pinned_device_host_placement_selects_a_complete_remainder() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn relu_cover_calibration() -> (PlacementCostModel, PlacementCostModel) {
+    let host_key = DeviceKey::cpu();
+    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Custom(42), 7));
+    let mut model = PlacementCostModel::new();
+    for (key, bandwidth) in [(host_key.clone(), 1.0e3), (device_key.clone(), 1.0e9)] {
+        let mut profile = DeviceProfile::new("synthetic arbitration calibration");
+        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
+        profile.compute_throughput.set(DataType::Float32, 1.0e9);
+        profile.launch_overhead = Some(Duration::ZERO);
+        model.set_hardware_profile(
+            key,
+            EpHardwareProfile::from_device_profile(profile)
+                .with_dispatch_overhead(Duration::from_micros(1)),
+        );
+    }
+    let link = TransferProfile {
+        latency_base: Some(Duration::from_micros(1)),
+        pageable_bandwidth: Some(1.0e9),
+        ..Default::default()
+    };
+    model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
+    let incomplete = model.clone();
+    model.set_transfer_profile(host_key, device_key, link);
+    (incomplete, model)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -16993,28 +17020,7 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
     for id in graph.values().keys().collect::<Vec<_>>() {
         graph.value_mut(id).set_shape(static_shape([1]));
     }
-    let host_key = DeviceKey::cpu();
-    let device_key = DeviceKey::from(DeviceId::new(DeviceType::Custom(42), 7));
-    let mut model = PlacementCostModel::new();
-    for (key, bandwidth) in [(host_key.clone(), 1.0e3), (device_key.clone(), 1.0e9)] {
-        let mut profile = DeviceProfile::new("synthetic arbitration calibration");
-        profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, bandwidth)]);
-        profile.compute_throughput.set(DataType::Float32, 1.0e9);
-        profile.launch_overhead = Some(Duration::ZERO);
-        model.set_hardware_profile(
-            key,
-            EpHardwareProfile::from_device_profile(profile)
-                .with_dispatch_overhead(Duration::from_micros(1)),
-        );
-    }
-    let link = TransferProfile {
-        latency_base: Some(Duration::from_micros(1)),
-        pageable_bandwidth: Some(1.0e9),
-        ..Default::default()
-    };
-    model.set_transfer_profile(device_key.clone(), host_key.clone(), link.clone());
-    let incomplete = model.clone();
-    model.set_transfer_profile(host_key, device_key, link);
+    let (incomplete, model) = relu_cover_calibration();
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     for (calibration, on_device) in [(incomplete, false), (model.clone(), true)] {
         let compiled_before = stats()[3];
@@ -17089,6 +17095,123 @@ fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn unpinned_governed_devices_keep_whole_cover_priority() {
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+    let weights = weights();
+    let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let make_device = |label, profile| {
+        let (dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            label,
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path.clone(), profile);
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        (dir, path, device, ledger, stats)
+    };
+    let (_neg_dir, _, neg, neg_ledger, neg_stats) = make_device("cohort-neg", "priced-negating");
+    let (_relu_dir, _, relu, relu_ledger, relu_stats) = make_device("cohort-relu", "priced-relu");
+    let mut graph = build_chain(&["Relu"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let (_, model) = relu_cover_calibration();
+    let whole_only_device =
+        Arc::new(crate::PluginExecutionProvider::new(neg.spec().clone(), cpu.clone()).unwrap());
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for (first_device, exclude_first, host_before_relu, calibrated, winner, on_device) in [
+        (neg.clone(), false, false, false, EpId(1), true),
+        (neg.clone(), false, true, false, EpId(1), false),
+        (whole_only_device, true, false, false, EpId(1), true),
+        (neg.clone(), false, true, true, EpId(2), true),
+    ] {
+        let compiled_before = relu_stats()[3];
+        let order = crate::ExecutionProviderOrder::new(first_device);
+        let order = if host_before_relu {
+            order.then(cpu.clone()).then(relu.clone())
+        } else {
+            order.then(relu.clone()).then(cpu.clone())
+        };
+        let control = if exclude_first {
+            PlacementControl::new().exclude_ep(EpId(0))
+        } else {
+            PlacementControl::new()
+        };
+        let mut builder = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .option("optimization", "none")
+            .placement_control(control);
+        if calibrated {
+            builder = builder.placement_cost_model(model.clone());
+        }
+        let mut session = builder.build().expect("the cohort has a closed Relu cover");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [part] = plan.partitions.as_slice() else {
+            panic!("expected one compiled whole region");
+        };
+        assert_eq!(part.ep, winner);
+        assert_eq!(part.is_compiled_device(), on_device);
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            session.placement_plan().unwrap().selected_by_region_cost,
+            calibrated
+        );
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+        drop(session);
+        assert_eq!(neg_stats()[3], 0);
+        assert_eq!(relu_stats()[3] - compiled_before, usize::from(on_device));
+        assert_eq!(neg_ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+
+    let (_uncertified_dir, path, uncertified, _, uncertified_stats) =
+        make_device("cohort-uncertified", "priced-relu");
+    // SAFETY: this test owns the image; this setter changes only its
+    // independent Compile certification and retains no external data.
+    let image = unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_disable_independent_compute_infos\0")
+            .unwrap()();
+        image
+    };
+    assert!(matches!(
+        crate::InferenceSession::builder()
+            .model_graph(graph, weights)
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(uncertified)
+                    .then(cpu)
+                    .then(relu),
+            )
+            .placement_control(PlacementControl::new())
+            .build(),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert_eq!(uncertified_stats()[3], 0);
+    let mut build_stats = [0; 3];
+    // SAFETY: the live fixture writes exactly three counters.
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+            .unwrap()(build_stats.as_mut_ptr());
+    }
+    assert_eq!(
+        build_stats[1], 0,
+        "uncertified Device received a region probe"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -17767,28 +17890,61 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     } else {
         (bridge, EpId(0))
     };
-    for with_pin in [true, false]
-        .into_iter()
-        .take(if requires_retained { 1 } else { 2 })
+    let extra_device = (!requires_retained).then(|| {
+        let (dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+            "split-remainder-extra-device",
+            "plugin_ordered_regions.c",
+        );
+        let (fixture, ledger, stats) = deferred_region_provider(path, "priced-relu");
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        (dir, device, ledger, stats)
+    });
+    for (pin, extra) in [
+        (Some((pinned, owner)), None),
+        (None, None),
+        (None, extra_device.as_ref()),
+        (Some((first, EpId(2))), extra_device.as_ref()),
+    ]
+    .into_iter()
+    .take(if requires_retained { 1 } else { 4 })
     {
-        let builder = if with_pin {
-            builder(
-                PlacementControl::new()
-                    .pin_region(crate::RegionSelector::Nodes([pinned].into()), owner),
+        let control = if let Some((node, ep)) = pin {
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([node].into()), ep)
+        } else {
+            PlacementControl::new()
+        };
+        let (builder, device_ep) = if let Some((_, extra, _, _)) = extra {
+            (
+                builder(control).execution_providers(
+                    crate::ExecutionProviderOrder::new(cpu.clone())
+                        .then(extra.clone())
+                        .then(device.clone()),
+                ),
+                EpId(2),
             )
         } else {
-            builder(PlacementControl::new())
+            (builder(control), EpId(1))
         };
+        let leaf_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         let mut session = builder
             .build()
             .expect("split recovery discovers complementary claims");
+        assert_eq!(
+            crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+            leaf_before
+        );
         let plan = session.heterogeneous_plan().unwrap();
         assert_eq!(
             plan.node_placement,
             [
-                (first, EpId(1)),
+                (first, device_ep),
                 (bridge, EpId(0)),
-                (middle, EpId(1)),
+                (middle, device_ep),
                 (tail, EpId(0))
             ]
             .into()
@@ -17797,7 +17953,11 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
         assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
         drop(session);
     }
-    let expected = if requires_retained { 4 } else { 6 };
+    if let Some((_, _, extra_ledger, extra_stats)) = extra_device {
+        assert_eq!(extra_stats()[3], 0);
+        assert_eq!(extra_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    let expected = if requires_retained { 4 } else { 10 };
     assert_eq!(stats()[3], expected);
     assert_eq!(host_compiles.load(Ordering::SeqCst), expected);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
