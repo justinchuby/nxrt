@@ -15762,6 +15762,7 @@ fn compile_only_host_covers_opt_out_child() {
         unpinned_device_host_placement_can_select_a_calibrated_whole_cover();
         unpinned_governed_devices_keep_whole_cover_priority();
         unpinned_device_host_placement_compares_splits_with_whole_covers();
+        unpinned_priority_device_cover_recovers_only_after_a_host_first_miss();
     }
 }
 
@@ -20278,6 +20279,209 @@ fn relu_cover_calibration() -> (PlacementCostModel, PlacementCostModel) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn unpinned_priority_device_cover_recovers_only_after_a_host_first_miss() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "unpinned-priority-device-first-recovery",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    let (graph, [writer, relu]) = deferred_device_host_relu_graph();
+    let deferred = graph.node(writer).outputs()[0].unwrap();
+    let weights = weights();
+    let enabled = crate::session_build::hetero_placement_env_enabled(true);
+    for (run, requires_retained) in [false, true].into_iter().enumerate() {
+        let compiled = Arc::new(AtomicUsize::new(0));
+        let host = Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(
+                        weights.clone(),
+                        Default::default(),
+                    ),
+                    op: "Relu",
+                    requires_retained,
+                    compiled: compiled.clone(),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                })),
+        );
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
+        let host_first = HOST_FIRST_SPLIT_QUERIES.get();
+        let result = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(host).then(device))
+            .option("optimization", "none")
+            .placement_control(PlacementControl::new())
+            .build();
+        if !enabled {
+            assert!(matches!(
+                result,
+                Err(SessionError::UnsupportedOp { domain, op_type, .. })
+                    if domain == "fixture" && op_type == "Deferred"
+            ));
+            assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before);
+            assert_eq!(HOST_FIRST_SPLIT_QUERIES.get(), host_first);
+            assert_eq!(compiled.load(Ordering::SeqCst), 0);
+            assert_eq!(stats()[3], 0);
+            continue;
+        }
+
+        let mut session =
+            result.expect("priority can select a complete cover without calibrated costs");
+        let report = session.placement_plan().unwrap();
+        assert!(!report.selected_by_region_cost);
+        let plan = session.heterogeneous_plan().unwrap();
+        let [device, host] = plan.partitions.as_slice() else {
+            panic!("expected confirmed Device and Host offers");
+        };
+        assert_eq!(
+            (device.ep, device.nodes.as_slice()),
+            (EpId(1), &[writer][..])
+        );
+        assert!(device.is_compiled_device());
+        assert_eq!((host.ep, host.nodes.as_slice()), (EpId(0), &[relu][..]));
+        let [edge] = plan.transfers.as_slice() else {
+            panic!("expected one fixed cross-provider transfer");
+        };
+        assert_eq!(
+            (edge.value, edge.from_ep, edge.to_ep),
+            (deferred, EpId(1), EpId(0))
+        );
+        assert_eq!(
+            OPTIONAL_DEVICE_FIRST_PROBES.get(),
+            before + usize::from(requires_retained)
+        );
+        assert_eq!(HOST_FIRST_SPLIT_QUERIES.get(), host_first + 1);
+        assert_eq!(compiled.load(Ordering::SeqCst), 1);
+        assert_eq!(stats()[3], run + 1);
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4.]);
+        drop(session);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn unpinned_priority_device_recovery_waits_for_later_host_first_offers() {
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+
+    struct RetainedRemainder {
+        native: nxrt_executor::NativeGraphCompiler,
+        unseeded_gap: [NodeId; 1],
+    }
+
+    impl nxrt_ep_api::GraphKernelCompiler for RetainedRemainder {
+        fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
+            Ok(Vec::new())
+        }
+
+        fn claim_host_regions(
+            &self,
+            graph: &Graph,
+            leaf: &dyn ExecutionProvider,
+            retained: &[&[NodeId]],
+            storage: nxrt_ep_api::TensorBodyOutputStorage,
+            scope: nxrt_ep_api::GraphKernelScope,
+            search: nxrt_ep_api::HostRegionSearch,
+        ) -> EpResult<Vec<SourceRegionClaim>> {
+            let gap = [self.unseeded_gap.as_slice()];
+            let retained = if retained.is_empty() { &gap } else { retained };
+            self.native
+                .claim_host_regions(graph, leaf, retained, storage, scope, search)
+        }
+
+        fn compile_host_region(
+            &self,
+            request: nxrt_ep_api::TensorBodyRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            context: &nxrt_ir::graph_rewrite::PassContext,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile_host_region(request, leaf, context)
+        }
+
+        fn compile(
+            &self,
+            request: nxrt_ep_api::GraphKernelRequest<'_>,
+            leaf: Arc<dyn ExecutionProvider>,
+            shapes: &[Vec<usize>],
+            opset: u64,
+        ) -> EpResult<Box<dyn Kernel>> {
+            self.native.compile(request, leaf, shapes, opset)
+        }
+    }
+
+    let (_release_dir, release_path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "priority-later-host-first-relu",
+        "plugin_ordered_regions.c",
+    );
+    let (_neg_dir, neg_path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "priority-later-host-first-neg",
+        "plugin_ordered_regions.c",
+    );
+    let (release, release_ledger, release_stats) =
+        deferred_region_provider(release_path, "priced-relu");
+    let (negating, neg_ledger, neg_stats) = deferred_region_provider(neg_path, "negating");
+    let mut graph = build_chain(&["Relu", "Neg", "Abs"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [relu, neg, abs] = graph.topological_order().unwrap().try_into().unwrap();
+    let weights = weights();
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(RetainedRemainder {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                unseeded_gap: [neg],
+            })),
+    );
+    let device = |fixture: &crate::PluginExecutionProvider| {
+        Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        )
+    };
+    let order = crate::ExecutionProviderOrder::new(host.clone())
+        .then(device(&release))
+        .then(device(&negating));
+    let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(order)
+        .option("optimization", "none")
+        .placement_control(PlacementControl::new())
+        .build()
+        .expect("the later Device admits the Host-first remainder");
+    assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before);
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement[&relu], EpId(0));
+    assert_eq!(plan.node_placement[&neg], EpId(2));
+    assert_eq!(plan.node_placement[&abs], EpId(0));
+    assert_eq!((release_stats()[3], neg_stats()[3]), (0, 1));
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [3.]);
+    drop(session);
+    assert_eq!(release_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    assert_eq!(neg_ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn unpinned_device_host_placement_can_select_a_calibrated_whole_cover() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "priced-unpinned-device-host",
@@ -20492,13 +20696,14 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
     let owners = HashMap::from([(a, device.ep), (c, host.ep), (d, host.ep)]);
     let mut covers = Vec::new();
     let limits = OnnxLoadLimits::default();
+    let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
     SessionPlan::visit_pinned_device_host_covers(
         &graph,
         &weights(),
         [&host, &device],
         PinnedDeviceHostAssignment::Trial {
             owners: &owners,
-            probe_device_first: true,
+            order: DeviceHostTrialOrder::HostThenDevice,
         },
         &DeviceBuild {
             shared_weights: None,
@@ -20508,6 +20713,7 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
             log_growing_symbols: false,
             resources: None,
         },
+        &mut remaining,
         |_, _| true,
         |plan| {
             covers.push(

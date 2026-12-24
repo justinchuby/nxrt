@@ -293,9 +293,12 @@ warmup, recording, and replay for a selected all-Device cover without an
 explicit capture request.
 `governed_rocm_prices_a_mixed_cover_with_a_host_negation_tail` compares an
 unpinned whole Host offer with a mixed ROCm/Host cover. If Host-first search
-finds no split in an unpinned calibrated comparison, the planner can use
-Device source proposals and ask Host to offer the remainder. It confirms
+finds no split in an unpinned priority or calibrated search, the planner can
+use Device source proposals and ask Host to offer the remainder. It confirms
 the exact cuts before Compile and uses the existing Device probe budget.
+Priority search never replaces an admitted Host-first cover.
+It tries Host-first across all eligible Device candidates before starting
+Device-first recovery, which uses the remaining budget for that candidate.
 For calibrated partial pins, that proposal may also discover a Device
 region around a Host pin or extend a Device region beyond pinned nodes,
 even if a Host-first split was admitted. The alternative must honor every
