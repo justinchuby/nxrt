@@ -1973,6 +1973,7 @@ impl SessionPlan {
                     .keys()
                     .all(|node| admits_hardware(node, proposed_owner(node)))
         };
+        let function_projection = std::cell::OnceCell::new();
         let discover = |claims: Vec<SourceRegionClaim>,
                         budget: Option<&mut usize>,
                         raw_candidates: bool|
@@ -1986,6 +1987,18 @@ impl SessionPlan {
                 // recovery, we cannot drop a Device region from the batch.
                 if let Err(reason) = StrictDeviceProbe::validate_static_ports(graph, ports) {
                     tracing::trace!(%reason, "declining unbindable Host-first Device complement");
+                    return Ok(None);
+                }
+                if !graph.model_functions.is_empty()
+                    && let Err(reason) = StrictDeviceProbe::validate_retained_functions(
+                        function_projection
+                            .get_or_init(|| plugin.device_proposal_projection(graph)),
+                        claims
+                            .iter()
+                            .flat_map(|claim| claim.node_ids.iter().copied()),
+                    )
+                {
+                    tracing::trace!(%reason, "declining Host-first Device complement with unverified functions");
                     return Ok(None);
                 }
             } else if !raw_candidates

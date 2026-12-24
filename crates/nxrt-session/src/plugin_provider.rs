@@ -555,10 +555,7 @@ impl PluginExecutionProvider {
         let (spec, library) = self
             .identity
             .effective_configuration(self.ep_context_override.as_ref())?;
-        let matcher = self
-            .function_matcher
-            .get_or_init(|| self.identity.function_matcher());
-        let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
+        let projection = self.device_proposal_projection(graph);
         let claims = StrictDeviceProbe::source_candidates(
             &projection,
             Some(initializers),
@@ -571,6 +568,13 @@ impl PluginExecutionProvider {
         .map(Into::into)
         .collect();
         Ok((projection, claims))
+    }
+
+    pub(crate) fn device_proposal_projection<'g>(&self, graph: &'g Graph) -> Cow<'g, Graph> {
+        let matcher = self
+            .function_matcher
+            .get_or_init(|| self.identity.function_matcher());
+        verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref())
     }
 
     fn compile_device_region<'g>(
