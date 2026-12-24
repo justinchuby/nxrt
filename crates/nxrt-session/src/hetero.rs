@@ -1834,6 +1834,11 @@ pub struct HostRegionOffers {
     required_work_collected: bool,
 }
 
+pub(crate) struct HostAssignmentBasis {
+    pub independent: HashSet<(EpId, NodeId)>,
+    pub uses_fused_pins: bool,
+}
+
 type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
 
 struct RankedHostCover {
@@ -2204,9 +2209,16 @@ impl HostRegionOffers {
         &self.offers
     }
 
-    pub(crate) fn independent_node_offers(&self) -> HashSet<(EpId, NodeId)> {
+    /// Keep a schedulable baseline for pinned nodes while allowing every
+    /// unpinned node to be assigned independently. Pinned offers may be fused
+    /// but must not consume any work whose owner is still open.
+    pub(crate) fn independent_node_offers(
+        &self,
+        pinned: &HashMap<NodeId, (EpId, String)>,
+    ) -> Result<Option<HostAssignmentBasis>> {
         let shape_cuts = HostShapeCuts::new(&self.source);
-        self.offers
+        let independent: HashSet<_> = self
+            .offers
             .iter()
             .filter_map(|offer| {
                 let [node] = offer.claim.node_ids.as_slice() else {
@@ -2215,7 +2227,61 @@ impl HostRegionOffers {
                 (offer.closed && shape_cuts.validate(&offer.claim).is_ok())
                     .then_some((offer.ep(), *node))
             })
-            .collect()
+            .collect();
+        if pinned
+            .iter()
+            .all(|(&node, &(ep, _))| independent.contains(&(ep, node)))
+        {
+            return Ok(Some(HostAssignmentBasis {
+                independent,
+                uses_fused_pins: false,
+            }));
+        }
+
+        let mut by_node = HashMap::<_, Vec<_>>::new();
+        for offer in &self.offers {
+            let claim = offer.claim.as_ref();
+            if offer.closed
+                && claim
+                    .node_ids
+                    .iter()
+                    .all(|id| pinned.get(id).is_some_and(|(ep, _)| *ep == offer.ep()))
+                && shape_cuts.validate(claim).is_ok()
+            {
+                for &node in &claim.node_ids {
+                    by_node.entry(node).or_default().push(claim);
+                }
+            }
+        }
+        if pinned.keys().any(|node| !by_node.contains_key(node)) {
+            return Ok(None);
+        }
+        let nodes: Vec<_> = self
+            .source
+            .topological_order()?
+            .into_iter()
+            .filter(|node| pinned.contains_key(node))
+            .collect();
+        let cache = source_view_cache(&self.source)?;
+        let view = nxrt_ir::GraphView::new(&self.source, &cache);
+        let ports = OrtGraphView::new(&view);
+        let mut covered = false;
+        visit_disjoint_covers(
+            &nodes,
+            &by_node,
+            |offer| &offer.node_ids,
+            |_, _| true,
+            |selected| {
+                covered = ports.source_regions_are_schedulable(
+                    selected.iter().map(|offer| offer.node_ids.as_slice()),
+                );
+                Ok(!covered)
+            },
+        )?;
+        Ok(covered.then_some(HostAssignmentBasis {
+            independent,
+            uses_fused_pins: true,
+        }))
     }
 
     /// Choose among complete covers of this snapshot's offers in priority

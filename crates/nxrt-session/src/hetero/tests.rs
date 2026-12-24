@@ -2099,6 +2099,102 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
 }
 
 #[test]
+fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let offer = |members: &[nxrt_ir::NodeIndex], bytes| {
+        let mut offer =
+            SourceRegionClaim::from_membership(&view, members, |n| members.contains(&n));
+        offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)]));
+        offer
+    };
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let hardware =
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO);
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let control = PlacementControl::new().pin_region(
+        crate::RegionSelector::Nodes(nodes[..2].iter().copied().collect()),
+        EpId(0),
+    );
+    for (pinned, independent, priced, can_compare) in [
+        (true, true, true, true),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, true, false, false),
+    ] {
+        let provider = |offers| {
+            let mut provider = AcceleratorEp::new(vec![]);
+            provider.device = DeviceId::cpu();
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_offers = Some(offers);
+            Arc::new(provider)
+        };
+        let prefix = if pinned { &members[..2] } else { &members };
+        let mut prefix = offer(prefix, 40);
+        if !priced {
+            prefix.lowered_work = None;
+        }
+        let mut primary_offers = vec![prefix];
+        if independent {
+            primary_offers.push(offer(&members[2..], 100));
+        }
+        let first = provider(primary_offers);
+        let second = provider(vec![offer(&members[2..], 5)]);
+        let plan = PlacementPlanner::new(vec![
+            EpCandidate::new(EpId(0), first.clone(), hardware.clone()),
+            EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
+        ])
+        .with_control(control.clone())
+        .with_cost_model(model.clone())
+        .plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                weights: &weights,
+                compare_unpinned_covers: true,
+            }),
+        );
+        if can_compare && crate::session_build::hetero_placement_env_enabled(true) {
+            let plan = plan.expect("the closed pinned region leaves unpinned alternatives open");
+            let [prefix, tail] = plan.heterogeneous.partitions.as_slice() else {
+                panic!("expected the pinned region and the selected unpinned offer");
+            };
+            assert!(plan.heterogeneous.is_compiled_host_cover());
+            assert_eq!(prefix.nodes, nodes[..2]);
+            assert_eq!(prefix.ep, EpId(0));
+            assert_eq!(tail.nodes, nodes[2..]);
+            assert_eq!(tail.ep, EpId(1));
+            assert_eq!(plan.heterogeneous.transfers.len(), 1);
+            assert_eq!(plan.total_estimated_time, Some(Duration::from_micros(64)));
+        } else {
+            assert!(matches!(plan, Err(SessionError::UnsupportedOp { .. })));
+        }
+        assert!(first.compiled_host_claims.lock().unwrap().is_empty());
+        assert!(second.compiled_host_claims.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn fixed_host_placement_applies_pins_and_exclusions_to_whole_offers() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();

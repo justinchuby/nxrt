@@ -1097,6 +1097,7 @@ impl PlacementPlanner {
             }
             Err(error) => return Err(error),
         };
+        let mut requires_priced_cover = unpinned && fixed_owner.is_none();
         if whole_only && fixed_owner.is_none() {
             // A private-body program has no independent assignments. Keep
             // the candidate set intact by requiring one exact whole offer
@@ -1109,8 +1110,15 @@ impl PlacementPlanner {
         } else if !ownership_pinned && owners.len() > 1 {
             // Prove the region search can represent the existing independent
             // assignments without asking providers about standalone kernels.
-            let independent = offers.independent_node_offers();
+            let Some(basis) = offers.independent_node_offers(&constraints.pinned_nodes)? else {
+                tracing::trace!("keeping legacy placement without a schedulable pinned Host cover");
+                return Ok(None);
+            };
+            requires_priced_cover |= basis.uses_fused_pins;
             for (&node, analysis) in &analyses {
+                if constraints.pinned_nodes.contains_key(&node) {
+                    continue;
+                }
                 if owners.iter().any(|&ep| {
                     constraints.region_violation(ep, &[node]).is_none()
                         && hardware_rejection(
@@ -1119,7 +1127,7 @@ impl PlacementPlanner {
                             ShapeAdmission::SourceNodes,
                         )
                         .is_none()
-                        && !independent.contains(&(ep, node))
+                        && !basis.independent.contains(&(ep, node))
                 }) {
                     tracing::trace!(
                         node = node.0,
@@ -1136,13 +1144,12 @@ impl PlacementPlanner {
             |_| Ok(true),
         ) {
             Ok(selected) => {
-                if unpinned
-                    && fixed_owner.is_none()
+                if requires_priced_cover
                     && selected
                         .estimated_cost()
                         .is_none_or(|cost| cost.is_lower_bound)
                 {
-                    tracing::trace!("keeping legacy placement for unpriced unpinned Host covers");
+                    tracing::trace!("keeping legacy placement without a priced Host cover");
                     return Ok(None);
                 }
                 let (plan, cost) = selected.into_costed_plan();
