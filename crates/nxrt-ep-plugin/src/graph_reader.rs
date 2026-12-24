@@ -19,6 +19,21 @@ pub(crate) struct BorrowedWeight<'a> {
     pub bytes: &'a [u8],
 }
 
+impl BorrowedWeight<'_> {
+    pub(crate) fn matches_metadata(&self, fact: &nxrt_ir::TensorData) -> bool {
+        if self.dtype != fact.dtype || self.dims != fact.dims || self.bytes.len() != fact.data.len()
+        {
+            return false;
+        }
+        if cfg!(target_endian = "little") {
+            return self.bytes == fact.data.as_slice();
+        }
+        let mut bytes = self.bytes.to_vec();
+        metadata_to_little_endian(self.dtype, &mut bytes, true);
+        bytes == fact.data.as_slice()
+    }
+}
+
 // A cold-path optimization budget, not a restriction on executable tensors.
 const MAX_METADATA_BYTES: usize = 512;
 const MAX_METADATA_RANK: usize = 64;

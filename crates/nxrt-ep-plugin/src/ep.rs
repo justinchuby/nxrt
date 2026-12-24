@@ -357,6 +357,26 @@ impl Drop for OrtKernelRegistryHolder {
 }
 
 impl ExportedEp {
+    fn device_lowering_source<'a>(
+        &self,
+        source: &'a nxrt_ir::Graph,
+        shape_metadata: Option<&std::collections::HashMap<String, Arc<nxrt_ir::TensorData>>>,
+    ) -> std::borrow::Cow<'a, nxrt_ir::Graph> {
+        if let Some(metadata) = shape_metadata.filter(|metadata| !metadata.is_empty())
+            && self.ep.with(|ep| {
+                source.nodes().values().any(|node| {
+                    ep.can_lower_with_owned_shape_operand(
+                        node,
+                        source.effective_opset(node).unwrap_or(0),
+                    )
+                })
+            })
+        {
+            return crate::initializer_metadata::seed_metadata(source, metadata);
+        }
+        std::borrow::Cow::Borrowed(source)
+    }
+
     fn lower_device_region(
         &self,
         source: &nxrt_ir::Graph,
@@ -714,7 +734,10 @@ fn ep_get_capability_inner(
             if rewrite.is_some()
                 || (owns_initializers
                     && exported
-                        .lower_device_region(ir_graph, &strict_initializers)?
+                        .lower_device_region(
+                            &exported.device_lowering_source(ir_graph, owned_axes.as_ref()),
+                            &strict_initializers,
+                        )?
                         .is_some())
             {
                 crate::compile_optimizer::whole_graph_claim(ir_graph)
@@ -849,6 +872,7 @@ fn ep_get_capability_inner(
                         return false;
                     }
                     if is_gpu_ep || exported.device_region_proposals_only {
+                        let opset = ir_graph.effective_opset(ir_node).unwrap_or(0);
                         let input_shapes: Vec<Vec<Option<usize>>> = view
                             .node_inputs(node)
                             .iter()
@@ -886,13 +910,8 @@ fn ep_get_capability_inner(
                                 && !exported.host_accessible
                                 && !exported.staged_device_partitions
                                 && reader.owned_shape_operand(ir_node).is_some()
-                                && ep
-                                    .supports_node(
-                                        &view,
-                                        node,
-                                        ir_graph.effective_opset(ir_node).unwrap_or(0),
-                                    )
-                                    .is_supported()
+                                && (ep.supports_node(&view, node, opset).is_supported()
+                                    || ep.can_lower_with_owned_shape_operand(ir_node, opset))
                             {
                                 deferred_shape_nodes.push(node);
                             }
@@ -1991,8 +2010,12 @@ fn ep_compile_inner(
         } else {
             None
         };
+        let mut lowering_source = std::borrow::Cow::Borrowed(source);
         if owns_initializers && device_rewrite.is_none() {
-            lowered_region = match exported.lower_device_region(source, &owned_initializers) {
+            lowering_source = exported.device_lowering_source(source, owned_axes.as_ref());
+            lowered_region = match exported
+                .lower_device_region(&lowering_source, &owned_initializers)
+            {
                 Ok(candidate) => candidate,
                 Err(reason) => {
                     cleanup_partial_infos(out_infos, i);
@@ -2042,8 +2065,12 @@ fn ep_compile_inner(
         };
         let ir_graph = optimized.as_ref();
         let weight_plan = match if binds_private_device_literals {
-            crate::weights::WeightPlan::for_device_region(source, ir_graph, &owned_initializers)
-                .map(Some)
+            crate::weights::WeightPlan::for_device_region(
+                &lowering_source,
+                ir_graph,
+                &owned_initializers,
+            )
+            .map(Some)
         } else if owns_initializers {
             Ok(None)
         } else {
@@ -2455,6 +2482,19 @@ fn ep_compile_inner(
         if owns_initializers {
             let result = unsafe {
                 reader.with_weight_bytes(graph_ptr, &owned_initializers, |weights| {
+                    if binds_private_device_literals {
+                        for weight in &weights {
+                            if let Some(nxrt_ir::WeightRef::Inline(fact)) =
+                                lowering_source.initializers().get(&weight.id)
+                                && !weight.matches_metadata(fact)
+                            {
+                                return Err(format!(
+                                    "owned shape initializer {:?} changed during private Device lowering; supply an immutable operand",
+                                    weight.id,
+                                ));
+                            }
+                        }
+                    }
                     proved_weights = zero_operands
                         .iter()
                         .map(|operand| operand.verify(&weights))

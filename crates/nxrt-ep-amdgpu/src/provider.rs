@@ -399,12 +399,24 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             std::borrow::Cow::Borrowed(graph) => {
                 // Use the same privately validated recipe for discovery and
                 // Compile. Leave other current-opset sources on their existing path.
+                let uses_owned_axes = graph.nodes().values().any(|node| {
+                    crate::unsqueeze::matches(node)
+                        && node.inputs().get(1).copied().flatten().is_some_and(|id| {
+                            matches!(
+                                graph.initializers().get(&id),
+                                Some(nxrt_ir::WeightRef::Inline(_))
+                            )
+                        })
+                });
                 let reportable = self.accounts_arithmetic_region_work(graph)
                     && graph
                         .nodes()
                         .values()
                         .all(|node| pointwise::lowered_arithmetic_work(graph, node).is_some());
-                return Ok(reportable.then(|| graph.clone()));
+                if !uses_owned_axes {
+                    return Ok(reportable.then(|| graph.clone()));
+                }
+                graph.clone()
             }
         };
         let proofs = graph
@@ -1224,6 +1236,16 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             );
         }
         dense_output_match(1)
+    }
+
+    fn can_lower_with_owned_shape_operand(&self, node: &Node, opset: u64) -> bool {
+        self.governed.is_some()
+            && crate::unsqueeze::matches(node)
+            && opset == crate::ONNX_OPSET
+            && node.attributes.is_empty()
+            && node.overload.is_empty()
+            && matches!(node.inputs(), [Some(_), Some(_)])
+            && matches!(node.outputs(), [Some(_)])
     }
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {

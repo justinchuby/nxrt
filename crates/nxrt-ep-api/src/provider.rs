@@ -2345,6 +2345,13 @@ pub trait ExecutionProvider: Send + Sync {
         layouts: &[TensorLayout],
     ) -> KernelMatch;
 
+    /// Whether a source node may become executable once private lowering
+    /// receives a bounded, immutable shape operand. Only a proposal: normal
+    /// exact confirmation must still prove all geometry and kernel bindings.
+    fn can_lower_with_owned_shape_operand(&self, _node: &Node, _opset: u64) -> bool {
+        false
+    }
+
     /// Query one node through an immutable structural graph lens.
     ///
     /// This compatibility adapter allocates metadata arrays before calling

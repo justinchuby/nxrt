@@ -1638,6 +1638,145 @@ fn governed_rocm_privately_lowers_legacy_unsqueeze_region() -> Result<(), Box<dy
     check_governed_rocm_pointwise(GovernedFixture::Legacy { terminal: true })
 }
 
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_offers_and_compiles_unsqueeze_with_owned_axes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::abi::StrictDeviceProbe;
+    use nxrt_memory_api::Tier;
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            ))),
+    );
+    for (axis, expected_output) in [(0_i64, [1, 4]), (-1, [4, 1]), (2, [1, 4])] {
+        let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+        let device = Arc::new(device);
+        ledger.set_limit(Tier::Device, 0);
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        let shape_operand = graph.create_named_value("operand", DataType::Int64, static_shape([1]));
+        graph.set_initializer(
+            shape_operand,
+            nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                axis.to_le_bytes().to_vec(),
+            ))),
+        );
+        let value =
+            graph.create_named_value("value", DataType::Float32, static_shape(expected_output));
+        let count = graph.intern_symbol("nonzeros");
+        let coordinates =
+            graph.create_value(DataType::Int64, vec![nxrt_ir::Dim::Static(2), count.into()]);
+        let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![value, shape]);
+        let unsqueeze = graph.insert_node(Node::new(
+            NodeId(0),
+            "Unsqueeze",
+            vec![Some(x), Some(shape_operand)],
+            vec![value],
+        ));
+        let nonzero = graph.insert_node(Node::new(
+            NodeId(0),
+            "NonZero",
+            vec![Some(value)],
+            vec![coordinates],
+        ));
+        let shape_node = graph.insert_node(Node::new(
+            NodeId(0),
+            "Shape",
+            vec![Some(coordinates)],
+            vec![shape],
+        ));
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let claims = StrictDeviceProbe::source_candidates(
+            &graph,
+            Some(&resolver),
+            device.library()?,
+            device.spec().registration(),
+            None,
+            None,
+        )?;
+        let claim = claims
+            .iter()
+            .find(|claim| claim.node_ids.contains(&unsqueeze))
+            .expect("ROCm discovery omitted Unsqueeze with an owned shape operand");
+        assert_eq!(claim.node_ids, [unsqueeze]);
+        assert_eq!(claim.input_values, [x, shape_operand]);
+        assert_eq!(claim.output_values, [value]);
+        let cut = [&claim.node_ids[..]];
+        let host_offers = nxrt_ep_api::SourceRegionClaim::query_with_retained_regions(
+            host.as_ref(),
+            &graph,
+            &resolver,
+            None,
+            &cut,
+        )?;
+        ledger.set_limit(Tier::Device, 64 << 20);
+
+        // SAFETY: the first-party AMD factory retains independent ComputeInfos on one HIP context.
+        let compiled = unsafe {
+            InferenceSession::from_selected_device_regions(
+                &graph,
+                &weights,
+                host.clone(),
+                host_offers,
+                device,
+                Some(&cut),
+                64 << 10,
+                &limits,
+            )
+        };
+        if axis == 2 {
+            let Err(error) = compiled else {
+                panic!("exact confirmation accepted an axis outside the output rank");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("declined proposed Device region"),
+                "{error}"
+            );
+            assert_eq!(ledger.used(Tier::Device), 0);
+            continue;
+        }
+        let mut session = compiled?;
+        let plan = session.heterogeneous_plan().unwrap();
+        let [device, host] = plan.partitions.as_slice() else {
+            panic!("expected a ROCm region feeding one Native CPU region");
+        };
+        assert_eq!(device.device.device_type, DeviceType::Rocm);
+        assert_eq!(device.nodes, [unsqueeze]);
+        assert_eq!(host.device.device_type, DeviceType::Cpu);
+        assert_eq!(host.nodes, [nonzero, shape_node]);
+        let [transfer] = plan.transfers.as_slice() else {
+            panic!("the shaped output is the only cross-EP edge");
+        };
+        assert_eq!(
+            (transfer.from_ep, transfer.to_ep, transfer.value),
+            (device.ep, host.ep, value)
+        );
+        assert!(ledger.used(Tier::Device) > 0);
+        let data = [-2., 0., 4., 1.];
+        let x = Tensor::from_f32(&[4], &data)?;
+        let result = session.run(&[("x", &x)])?;
+        assert_eq!(result[0].shape, expected_output);
+        assert_eq!(result[0].to_vec_f32(), data);
+        assert_eq!(result[1].to_vec_i64(), [2, 3]);
+        drop(session);
+        assert_eq!(ledger.used(Tier::Device), 0);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum GovernedFixture {
     Pointwise,
