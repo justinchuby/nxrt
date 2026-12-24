@@ -1499,17 +1499,33 @@ impl PlacementPlanner {
         } else {
             ShapeAdmission::SourceNodes
         };
-        if let Some(ep) = fixed_owner {
-            let candidate = candidates[&ep];
-            if analyses.values().any(|analysis| {
-                hardware_rejection(analysis, &candidate.hardware_profile, shapes).is_some()
-            }) {
-                return Ok(None);
+        let hardware_conflict = |node, ep| {
+            hardware_rejection(&analyses[&node], &candidates[&ep].hardware_profile, shapes)
+                .map(|reason| (node, ep, reason))
+        };
+        let required_conflict = if let Some(ep) = fixed_owner {
+            source
+                .nodes()
+                .keys()
+                .find_map(|node| hardware_conflict(node, ep))
+        } else {
+            pinned
+                .iter()
+                .filter_map(|(&node, &(ep, _))| hardware_conflict(node, ep))
+                .min_by_key(|(node, _, _)| node.0)
+        };
+        if let Some((node, ep, reason)) = required_conflict {
+            if region_only_admission {
+                return Err(SessionError::HeterogeneousExecutionUnsupported {
+                    placement_summary: format!(
+                        "required Host provider '{}' (EpId({})) cannot place source node #{} ({}): {reason}; choose a compatible provider or adjust the placement constraints",
+                        candidates[&ep].provider.name(),
+                        ep.0,
+                        node.0,
+                        source.node(node).op_type,
+                    ),
+                });
             }
-        }
-        if pinned.iter().any(|(node, (ep, _))| {
-            hardware_rejection(&analyses[node], &candidates[ep].hardware_profile, shapes).is_some()
-        }) {
             return Ok(None);
         }
         let constraints = HostCoverConstraints {
