@@ -765,6 +765,7 @@ impl PluginExecutionProvider {
         let mut claims = Vec::new();
         let mut offers = Vec::new();
         let mut members = std::collections::HashMap::new();
+        let mut declined_singletons = std::collections::HashMap::new();
         for candidate in candidates {
             if candidate.node_ids.iter().any(|id| members.contains_key(id)) {
                 continue;
@@ -773,6 +774,8 @@ impl PluginExecutionProvider {
                 members.extend(candidate.node_ids.iter().map(|&id| (id, offers.len())));
                 claims.push(candidate);
                 offers.push(Some(offer));
+            } else if let &[node] = candidate.node_ids.as_slice() {
+                declined_singletons.insert(node, (candidate.input_values, candidate.output_values));
             }
         }
         for index in view.nodes() {
@@ -784,6 +787,14 @@ impl PluginExecutionProvider {
             // never claimed in source coordinates.
             let singleton =
                 SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
+            if declined_singletons
+                .get(&id)
+                .is_some_and(|(inputs, outputs)| {
+                    *inputs == singleton.input_values && *outputs == singleton.output_values
+                })
+            {
+                continue;
+            }
             let candidate = SubgraphClaim {
                 ep_id: nxrt_ep_api::EpId(0),
                 node_ids: singleton.node_ids,

@@ -21395,6 +21395,59 @@ fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-declined-singleton",
+        "plugin_ordered_regions.c",
+    );
+    let (plugin, _, _) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the fixture and the callbacks match its C ABI.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
+            .unwrap()(0);
+    }
+
+    // The fixture advertises only the first Neg on the whole graph. Exact
+    // confirmation declines it, but the unadvertised second Neg can run.
+    let mut graph = build_chain(&["Neg", "Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    graph.node_mut(nodes[0]).set_name("raw_only");
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = plugin
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+        )
+        .unwrap()
+    else {
+        panic!("the plugin can only cover part of the source");
+    };
+    let [accepted] = offers.as_slice() else {
+        panic!("the unadvertised Neg remains eligible");
+    };
+    assert_eq!(accepted.claim().node_ids, [nodes[1]]);
+
+    let mut counts = [0; 3];
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0")
+            .unwrap()(counts.as_mut_ptr());
+    }
+    assert_eq!(
+        counts[1], 5,
+        "do not re-probe the identical declined singleton"
+    );
+    assert_eq!(counts[2], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "device-first-clean-decline",
