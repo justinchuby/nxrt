@@ -1965,11 +1965,9 @@ impl SessionPlan {
                     host.ep
                 }
             };
-            !device_nodes.is_empty()
-                && device_nodes.len() < graph.num_nodes()
-                && placement
-                    .iter()
-                    .all(|(&node, &ep)| proposed_owner(node) == ep)
+            placement
+                .iter()
+                .all(|(&node, &ep)| proposed_owner(node) == ep)
                 && graph
                     .nodes()
                     .keys()
@@ -2056,15 +2054,17 @@ impl SessionPlan {
                 fresh = offers;
                 &fresh
             };
-            if raw_candidates
-                && !allows_raw_members(
-                    &offers
-                        .iter()
-                        .flat_map(|offer| offer.claim().node_ids.iter().copied())
-                        .collect(),
-                )
-            {
-                return Ok(None);
+            if raw_candidates {
+                let confirmed: HashSet<_> = offers
+                    .iter()
+                    .flat_map(|offer| offer.claim().node_ids.iter().copied())
+                    .collect();
+                if confirmed.is_empty()
+                    || confirmed.len() == graph.num_nodes()
+                    || !allows_raw_members(&confirmed)
+                {
+                    return Ok(None);
+                }
             }
             let mut partitions = if let Some(regions) = host_regions {
                 regions
@@ -2272,7 +2272,11 @@ impl SessionPlan {
                     true
                 }
             });
-            if allows_raw_members(&device_nodes)
+            // A full union can leave a Host remainder only when it contains
+            // independent offers and at least one declines confirmation.
+            if !claims.is_empty()
+                && (device_nodes.len() < graph.num_nodes() || claims.len() > 1)
+                && allows_raw_members(&device_nodes)
                 && let Some(plan) = confirm(claims, None, Some(remaining), true)?
                 && !admitted_covers.contains(&mixed_cover_key(&plan))
             {

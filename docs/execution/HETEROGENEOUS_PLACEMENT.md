@@ -298,7 +298,9 @@ isn't fixed or its members violate a pin or hardware constraint. It still
 checks the complete cut and never splits a provider offer.
 A clean exact decline can likewise leave that raw offer to Host while
 confirming the rest, provided the batch fits the remaining probe budget and
-the resulting cover still honors every pin.
+the resulting cover still honors every pin. A single whole-source offer is not
+reprobed here. Several disjoint offers may cover the entire source and spend
+one confirmation probe per offer even if all confirm and leave no Host remainder.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
 For unprepared sources without live function calls, legacy priority and scored
