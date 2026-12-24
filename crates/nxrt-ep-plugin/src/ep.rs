@@ -765,7 +765,6 @@ fn ep_get_capability_inner(
         {
             // These are only source hints: the exact cut still has to pass
             // normal Device discovery before any weights can reach Compile.
-            let names = reader.constant_initializer_names();
             rewritten_regions.extend(
                 nxrt_ep_api::abi::OrtGraphView::new(&view).partition_selected_nodes(|index| {
                     let node = view.node(index);
@@ -774,16 +773,14 @@ fn ep_get_capability_inner(
                     {
                         return false;
                     }
-                    let owned: Vec<_> = node
-                        .input_values()
-                        .filter(|&id| {
-                            ir_graph
-                                .value(id)
-                                .name
-                                .as_ref()
-                                .is_some_and(|name| names.contains(name))
-                        })
-                        .collect();
+                    let mut owned = Vec::new();
+                    for id in node.input_values() {
+                        match reader.source_initializer_ownership(id) {
+                            Some(true) => owned.push(id),
+                            Some(false) => {}
+                            None => return false,
+                        }
+                    }
                     verified_owned_packed_call(node, ir_graph, &owned)
                         .is_some_and(|check| check.is_ok())
                 }),
@@ -824,6 +821,10 @@ fn ep_get_capability_inner(
                     }
                     if exported.device_region_proposals_only
                         && (!has_resolved_output_dtypes(ir_node, ir_graph)
+                            || (owns_initializers
+                                && ir_node
+                                    .input_values()
+                                    .any(|id| reader.source_initializer_ownership(id).is_none()))
                             || (!graph_kernel
                                 && !node_passes_dtype_filter(
                                     ir_node,
@@ -3710,7 +3711,7 @@ mod tests {
             miri,
             ignore = "isolates the process-global callback API in a test child"
         )]
-        fn device_proposals_keep_a_neighbor_of_a_registry_decline() {
+        fn device_proposals_keep_a_neighbor_of_an_ineligible_node() {
             unsafe extern "C" fn record_claim(
                 support: *mut ort::OrtEpGraphSupportInfo,
                 nodes: *const *const ort::OrtNode,
@@ -3734,7 +3735,7 @@ mod tests {
             const CHILD: &str = "DEVICE_PROPOSAL_REGISTRY_TEST_CHILD";
             if std::env::var_os(CHILD).is_none() {
                 let result = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args(["--exact", "ep::tests::owned_axes::device_proposals_keep_a_neighbor_of_a_registry_decline", "--nocapture"])
+                    .args(["--exact", "ep::tests::owned_axes::device_proposals_keep_a_neighbor_of_an_ineligible_node", "--nocapture"])
                     .env(CHILD, "1")
                     .output().unwrap();
                 let stdout = String::from_utf8_lossy(&result.stdout);
@@ -3745,14 +3746,48 @@ mod tests {
                 );
                 return;
             }
+            for weight_elements in [None, Some(0), Some(1)] {
+                check_neighbor_device_proposal(weight_elements, recording_api);
+            }
+        }
+
+        fn check_neighbor_device_proposal(
+            weight_elements: Option<usize>,
+            recording_api: unsafe extern "C" fn() -> *const ort::OrtEpApi,
+        ) {
             let mut graph = Graph::new();
             graph.set_opset_import("", 29);
-            let [x, a, y] = ["x", "a", "y"]
+            let [x, a] = ["x", "a"]
                 .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+            let y = graph.create_named_value(
+                "y",
+                DataType::Float32,
+                static_shape([4 + weight_elements.unwrap_or(0)]),
+            );
             graph.add_input(x);
             graph.add_output(y);
             graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![a]));
-            graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(a)], vec![y]));
+            let (op, dtype) = if let Some(elements) = weight_elements {
+                let dims = vec![elements];
+                let w = graph.create_named_value("w", DataType::Float32, static_shape([elements]));
+                graph.set_initializer(
+                    w,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Float32,
+                        dims,
+                        vec![0; elements * size_of::<f32>()],
+                    ))),
+                );
+                let mut concat = Node::new(NodeId(0), "Concat", vec![Some(a), Some(w)], vec![y]);
+                concat
+                    .attributes
+                    .insert("axis".into(), nxrt_ir::Attribute::Int(0));
+                graph.insert_node(concat);
+                ("Concat", DataType::Float32)
+            } else {
+                graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(a)], vec![y]));
+                ("Neg", DataType::Float64)
+            };
             nxrt_ep_api::abi::with_ort_graph(&graph, |host, raw| {
                 let api = Box::leak(Box::new(ort::OrtApi {
                     GetEpApi: Some(recording_api),
@@ -3762,7 +3797,7 @@ mod tests {
                     nxrt_ep_cpu::CpuExecutionProvider::for_ort_plugin().unwrap(),
                     None,
                 )));
-                ep.registry_entries = [("Relu", DataType::Float32), ("Neg", DataType::Float64)]
+                ep.registry_entries = [("Relu", DataType::Float32), (op, dtype)]
                     .into_iter()
                     .map(|(op_type, dtype)| KernelRegistryEntry {
                         op_type,
@@ -3779,6 +3814,8 @@ mod tests {
                     })
                     .collect();
                 ep.device_region_proposals_only = true;
+                ep.device_initializer_ownership =
+                    crate::factory::DeviceInitializerOwnership::Governed;
                 let mut claims: Vec<Vec<*const ort::OrtNode>> = Vec::new();
                 // SAFETY: the child owns the installed callback table and the live graph.
                 unsafe {
@@ -3795,15 +3832,19 @@ mod tests {
                     )
                     .unwrap();
                     let [claim] = claims.as_slice() else {
-                        panic!("the supported Relu must survive the Neg dtype decline");
+                        panic!("expected one offer containing Relu with {weight_elements:?} weight elements");
                     };
-                    let [node] = claim.as_slice() else {
-                        panic!("only Relu may be proposed");
-                    };
-                    let mut op = ptr::null();
-                    let status = host.Node_GetOperatorType.unwrap()(*node, &mut op);
-                    assert!(status.is_null() && !op.is_null());
-                    assert_eq!(std::ffi::CStr::from_ptr(op), c"Relu");
+                    let names: Vec<_> = claim.iter().map(|&node| {
+                        let mut name = ptr::null();
+                        let status = host.Node_GetOperatorType.unwrap()(node, &mut name);
+                        assert!(status.is_null() && !name.is_null());
+                        std::ffi::CStr::from_ptr(name).to_str().unwrap()
+                    }).collect();
+                    if weight_elements == Some(1) {
+                        assert_eq!(names, ["Relu", "Concat"]);
+                    } else {
+                        assert_eq!(names, ["Relu"]);
+                    }
                 }
             })
             .unwrap();
