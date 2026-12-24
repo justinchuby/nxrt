@@ -856,6 +856,26 @@ fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
             || governed_device_cohort_host(providers.iter()).is_some())
 }
 
+fn pinned_live_function_owner(
+    source: &Graph,
+    pinned: &HashMap<NodeId, (EpId, String)>,
+) -> Option<EpId> {
+    if !crate::hetero::is_unprepared_region_source(source) {
+        return None;
+    }
+    let mut owners = source
+        .nodes()
+        .iter()
+        .filter(|(_, node)| {
+            source
+                .model_functions
+                .contains_key(&nxrt_ir::ModelFunctionKey::from_node(node))
+        })
+        .map(|(id, _)| pinned.get(&id).map(|(ep, _)| *ep));
+    let owner = owners.next()??;
+    owners.all(|ep| ep == Some(owner)).then_some(owner)
+}
+
 fn certify_governed_cover_devices<'a>(
     devices: impl Iterator<Item = &'a ProviderPlacement>,
 ) -> Result<bool> {
@@ -1213,11 +1233,19 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
+            // Every live call must stay in a verified Device offer so the
+            // unassigned Host remainder needs no portable expansion.
+            let pinned_call_owner = (!whole_only
+                && !unprepared_source
+                && !fully_pinned
+                && hard.pins_use_source_node_ids())
+            .then(|| pinned_live_function_owner(&source, &pinned))
+            .flatten();
             let region_only = !whole_only
-                && unprepared_source
                 && assigned.iter().all(|slot| {
                     crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                });
+                })
+                && (unprepared_source || pinned_call_owner.is_some());
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
             if (fully_pinned || region_only)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
@@ -1229,6 +1257,15 @@ impl PlacementPlanner {
                     .copied()
                     .filter(|slot| slot.ep != host.ep && fits_pins(host.ep, slot.ep))
                 && let Some(first_device) = devices.clone().next()
+                && if let Some(owner) = pinned_call_owner {
+                    nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
+                        .graph(&source, 0)?;
+                    owner == first_device.ep
+                        && resident_device_plugin(first_device.provider.as_ref())
+                            .is_some_and(|plugin| plugin.verifies_live_device_functions(&source))
+                } else {
+                    true
+                }
                 && (defer_device_certification || certify_governed_cover_devices(devices.clone())?)
             {
                 nxrt_loader::validate_native_source(&source)?;
@@ -1279,7 +1316,9 @@ impl PlacementPlanner {
                     }
                 };
                 let admits_hardware = |node, ep| check_hardware(node, ep).is_ok();
-                let required = infer_owners && unassigned.is_empty();
+                // A verified portable call can still use the compatibility
+                // path if a Device offer cleanly declines the inferred cover.
+                let required = unprepared_source && infer_owners && unassigned.is_empty();
                 if required {
                     for (node, source_node) in source.nodes().iter() {
                         let ep = assignment[&node];

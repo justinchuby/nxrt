@@ -277,6 +277,10 @@ The fixed ROCm Q8 source-budget tests check exclusive and exact node-ID
 assignment with a sole strict ROCm provider, against Native CPU.
 `partial_rocm_pin_keeps_a_verified_q8_cover_under_the_opt_out` checks the
 single-owner rule with a competing CPU and an unpinned tail.
+With mixed placement enabled, a compile-only cohort can also compare closed
+split covers if every live function call is pinned to one Device that verifies
+it natively. The Host remainder has no calls to expand and can keep private
+symbolic values behind proved fixed cuts.
 For unprepared sources without live function calls, legacy priority and scored
 discovery skip compile-only leaf queries, including for custom-domain operators
 and when reporting the first uncovered node. Runtime artifacts and markers
