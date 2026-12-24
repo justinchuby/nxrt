@@ -481,7 +481,7 @@ pub(crate) fn lowered_arithmetic_work(graph: &Graph, node: &Node) -> Option<Kern
     // per element. Other device math and casts have no report here.
     let arity = match op {
         Op::Add | Op::Sub | Op::Mul => 2,
-        Op::Sqrt => 1,
+        Op::Abs | Op::Sqrt => 1,
         _ => return None,
     };
     if node.inputs().len() != arity {
@@ -843,20 +843,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lowered_sqrt_reports_one_unary_dispatch() {
+    fn lowered_arithmetic_reports_one_unary_dispatch() {
         use nxrt_ir::{NodeId, static_shape};
 
-        for dtype in [DataType::Float32, DataType::Float64] {
+        for (op, dtype) in ["Abs", "Sqrt"].into_iter().flat_map(|op| {
+            [DataType::Float32, DataType::Float64]
+                .into_iter()
+                .map(move |dtype| (op, dtype))
+        }) {
             let mut graph = Graph::new();
             graph.set_opset_import("", 29);
             let input = graph.create_value(dtype, static_shape([2, 3]));
             let output = graph.create_value(dtype, static_shape([2, 3]));
-            let node = graph.insert_node(Node::new(
-                NodeId(0),
-                "Sqrt",
-                vec![Some(input)],
-                vec![output],
-            ));
+            let node = graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
             let work = lowered_arithmetic_work(&graph, graph.node(node)).unwrap();
             assert_eq!(work.bytes_moved, 12 * dtype.byte_size() as u64);
             assert_eq!(work.flops, Some(6));

@@ -201,7 +201,7 @@ Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.
 For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work
 from both the CPU Host compiler and a governed CUDA registration. For CPU
-and ROCm, comparable work includes dense FP32 `Sqrt` and dense, equal-shape
+and ROCm, comparable work includes dense FP32 `Abs` and `Sqrt`, plus dense, equal-shape
 FP32 `Add`, `Sub`, and `Mul`.
 If that comparison cannot admit a cover, it reports the region discovery
 or selection failure instead of retrying standalone placement.
