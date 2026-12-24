@@ -1105,7 +1105,10 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
-        if can_compete && let Some(source_analyses) = &analyses {
+        if can_compete
+            && !unpinned
+            && let Some(source_analyses) = &analyses
+        {
             // Unpinned work may choose an owner only if neither of the
             // remaining providers has a standalone placement alternative.
             let assigned: Vec<_> = providers
@@ -1131,8 +1134,7 @@ impl PlacementPlanner {
                 } else {
                     (*second, *first)
                 };
-                if pinned_owners.contains(&device.ep)
-                    && resident_device_plugin(device.provider.as_ref()).is_some()
+                if resident_device_plugin(device.provider.as_ref()).is_some()
                     && implicit_host_compiler(host.provider.as_ref())
                     && [host, device]
                         .iter()

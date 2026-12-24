@@ -1785,6 +1785,29 @@ impl SessionPlan {
         {
             return Ok(true);
         }
+        if placement.len() == graph.num_nodes() && placement.values().all(|owner| *owner == host.ep)
+        {
+            // An all-Host assignment needs neither Device geometry nor a
+            // Device capability probe. Use the existing closed Host planner.
+            let mut candidates = [host.clone()];
+            return match plan_ordered_host_cover(
+                graph,
+                &mut candidates,
+                weights,
+                build.limits,
+                build.model_path,
+                build.preparation,
+                None,
+            ) {
+                Ok(Some(plan)) if plan.is_compiled_host_cover() => visit(plan),
+                Ok(_)
+                | Err(
+                    SessionError::UnsupportedOp { .. }
+                    | SessionError::HeterogeneousExecutionUnsupported { .. },
+                ) => Ok(true),
+                Err(error) => Err(error),
+            };
+        }
         let mut providers = [host.clone(), device.clone()];
         validate_region_source(graph, &providers, build.limits)?;
         let geometry = match Self::validate_device_cover_owners(host.provider.as_ref(), plugin)
@@ -1944,6 +1967,10 @@ impl SessionPlan {
             let retained: Vec<_> = regions.iter().map(|part| part.nodes.as_slice()).collect();
             let claims =
                 crate::plugin_provider::propose_remaining_device_regions(&ports, &retained)?;
+            if claims.is_empty() {
+                // The all-Host assignment was already offered separately.
+                return Ok(true);
+            }
             if regions
                 .iter()
                 .flat_map(|part| part.nodes.iter().copied())

@@ -232,9 +232,9 @@ requires fixed cut ports, region-local symbols and shape relations, no
 additional memory ceiling, and the original provider resource authority. It
 does not spill pinned work, enlist another provider, or open a replacement
 factory. When those are the only eligible providers and both require closed
-regions, partial pins on Device work do not require a separate Host pin.
-The exact Host context can claim the remainder, or supply allocation and
-transfer authority without executing any regions in an all-Device cover.
+regions, partial pins need not name both owners. An all-Host cover needs
+no Device capability query. In an all-Device cover, the exact Host context
+supplies allocation and transfer authority without executing any regions.
 Partial pins keep non-fixed tensor edges together. For work still
 unassigned, the planner tries the entire remainder with each provider in
 order. With an explicit cost model and `optimization=none`, it compares
