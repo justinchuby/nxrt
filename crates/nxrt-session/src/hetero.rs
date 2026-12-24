@@ -2049,6 +2049,26 @@ impl SessionPlan {
                            budget: Option<&mut usize>,
                            raw_candidates: bool|
          -> Result<Option<HeterogeneousPlan>> {
+            // Exact confirmation preserves the proposed membership and ports,
+            // so a bad Host-first cut need not spend a Device probe.
+            let prechecked_geometry = if !require_complete_cover
+                && geometry.needs_cut_proof()
+                && let Some(regions) = host_regions.as_deref()
+            {
+                if assignment
+                    .admit_geometry(validate_device_host_cut_shapes(
+                        graph,
+                        regions,
+                        claims.iter(),
+                    ))?
+                    .is_none()
+                {
+                    return Ok(None);
+                }
+                true
+            } else {
+                false
+            };
             let fresh;
             let offers = if reuse_device_offers {
                 match confirmed_cuts.entry(device_cut_key(&claims)) {
@@ -2111,7 +2131,8 @@ impl SessionPlan {
                 };
                 regions
             };
-            if geometry.needs_cut_proof()
+            if !prechecked_geometry
+                && geometry.needs_cut_proof()
                 && assignment
                     .admit_geometry(validate_device_host_cut_shapes(
                         graph,

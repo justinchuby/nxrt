@@ -305,9 +305,9 @@ First-party exporters group ordinary proposals around existing packed offers
 so the two sets remain schedulable together. In this proposal-only mode, an
 ordinary node that fails dtype or shape admission does not discard a
 supported neighbor. Ordinary ORT claims keep their existing admission rules.
-An optional Host-first trial skips the entire Device complement before
-reserving confirmations if a port is unbindable or a live call cannot be
-retained on Device. Another Host cut can still be tried.
+An optional Host-first trial skips a cut before reserving Device confirmations
+if its ports or private shape relations are invalid, or if a live call cannot
+be retained on Device. Another Host cut can still be tried.
 A clean exact decline can likewise leave that raw offer to Host while
 confirming the rest, provided the batch fits the remaining probe budget and
 the resulting cover still honors every pin. A single whole-source offer is not

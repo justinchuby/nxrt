@@ -21729,6 +21729,110 @@ fn device_first_host_completion_recovers_a_private_symbolic_cover() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn host_first_preserves_the_last_probe_when_host_offers_split_a_shape_symbol() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "host-first-shape-relation-budget",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path, "negating");
+    let (mut graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let coordinates = graph.node(nonzero).output_values().next().unwrap();
+    let sibling_coordinates = graph.create_named_value(
+        "sibling_coordinates",
+        DataType::Int64,
+        graph.value(coordinates).shape().to_vec(),
+    );
+    let sibling_shape =
+        graph.create_named_value("sibling_shape", DataType::Int64, static_shape([2]));
+    let input = graph.node(neg).output_values().next().unwrap();
+    let sibling = graph.insert_node(Node::new(
+        NodeId(0),
+        "NonZero",
+        vec![Some(input)],
+        vec![sibling_coordinates],
+    ));
+    let tail = graph.insert_node(Node::new(
+        NodeId(0),
+        "Shape",
+        vec![Some(sibling_coordinates)],
+        vec![sibling_shape],
+    ));
+    graph.add_output(sibling_shape);
+    let graph = Arc::new(graph);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |nodes: &[NodeId]| {
+        let members: Vec<_> = nodes
+            .iter()
+            .map(|&node| view.node_index(node).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
+    };
+    let mut host = AcceleratorEp::new(vec![]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_offers = Some(vec![
+        offer(&[nonzero, shape]),
+        offer(&[sibling, tail]),
+        offer(&[nonzero, shape, sibling, tail]),
+    ]);
+    let host = Arc::new(host);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: host,
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: device,
+    };
+    let limits = OnnxLoadLimits::default();
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let mut remaining = 1;
+    let mut selected = None;
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::from([(shape, host.ep)]),
+            order: DeviceHostTrialOrder::HostFirst,
+        },
+        &build,
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let plan = selected.expect("a shared Host shape symbol must not spend the last Device probe");
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("the shared symbol must stay private to one Host region");
+    };
+    assert_eq!(device.nodes, [neg]);
+    assert_eq!(host.nodes, [nonzero, shape, sibling, tail]);
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, input);
+    assert_eq!(remaining, 0);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn host_first_saves_the_last_probe_for_a_bindable_complement() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "host-first-bindable-complement",
