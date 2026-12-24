@@ -234,24 +234,22 @@ does not spill pinned work, enlist another provider, or open a replacement
 factory. When those are the only eligible providers and both require closed
 regions, partial pins keep non-fixed tensor edges together. For work still
 unassigned, the planner tries the entire remainder with each provider in
-order. With an explicit cost model and `optimization=none`, it can prefer
-the second admitted whole-remainder assignment when both complete lowered
-region and transfer totals are comparable and the second is cheaper.
+order. With an explicit cost model and `optimization=none`, it compares
+complete lowered region and transfer totals for both whole-remainder
+assignments and bounded split alternatives when those totals are known.
 The totals include pageable uploads and readbacks for ordinary Host-facing
 Device I/O. A public result already materialized for a Host consumer uses
 that mirror; it does not incur another readback. Missing or lower-bound
 estimates cannot replace the priority winner. The plan reports public copies
 and a cost-selected cover separately from inter-provider transfers and
 partition pin rationale.
-If neither provider can take the entire remainder, the planner covers Host
-pins before adding optional Host offers, then asks Device to confirm the exact
-complement. Device pins reserve nodes without forcing them into one region.
-Bounded recovery can try other Host selections covering the pins or leave
-optional work to Device. When an explicit model can price the first admitted
-split cover completely, recovery can select a cheaper complete split under
-the same comparison rules. Otherwise the first admitted cover wins. All
-recovery alternatives share one Device probe budget, and no region compiles
-until that search selects a complete cover.
+The split search covers Host pins before adding optional Host offers, then
+asks Device to confirm the exact complement. Device pins reserve nodes
+without forcing them into one region. Recovery can try other Host selections
+covering the pins or leave optional work to Device. Without a comparable
+priority cover, the first admitted cover wins; the split search then runs
+only if neither provider can take the entire remainder. All split alternatives
+share one Device probe budget, and no region compiles before selection.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured
