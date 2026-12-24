@@ -296,6 +296,9 @@ Device proposals. These proposals still need exact region confirmation.
 Device-first recovery can leave an entire raw offer to Host when its boundary
 isn't fixed or its members violate a pin or hardware constraint. It still
 checks the complete cut and never splits a provider offer.
+A clean exact decline can likewise leave that raw offer to Host while
+confirming the rest, provided the batch fits the remaining probe budget and
+the resulting cover still honors every pin.
 `governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
 this recovery on hardware with a retained-only portable Native CPU call.
 For unprepared sources without live function calls, legacy priority and scored

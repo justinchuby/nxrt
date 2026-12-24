@@ -139,6 +139,11 @@ impl HostSupportInfo {
     pub(in crate::abi) fn validate_strict_device_membership(&self, graph: &Graph) -> Result<()> {
         let mut seen = HashSet::new();
         for (index, group) in self.fused_groups.iter().enumerate() {
+            if group.nodes.is_empty() {
+                return Err(EpError::KernelFailed(format!(
+                    "strict Device capability claim #{index} is empty; omit the claim to decline unsupported nodes",
+                )));
+            }
             for &id in &group.nodes {
                 if graph.try_node(id).is_none() {
                     return Err(EpError::KernelFailed(format!(

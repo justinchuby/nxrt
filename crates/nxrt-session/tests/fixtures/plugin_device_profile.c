@@ -29,6 +29,12 @@ void fixture_offer_neg_pair(void) { offer_neg_pair = true; }
 size_t fixture_neg_pair_confirmations(void) { return neg_pair_confirmations; }
 static bool offer_all_profile_nodes;
 void fixture_offer_all_profile_nodes(void) { offer_all_profile_nodes = true; }
+static bool decline_raw_only_node;
+static bool malformed_raw_only_node;
+void fixture_decline_raw_only_node(uint8_t malformed) {
+    decline_raw_only_node = true;
+    malformed_raw_only_node = malformed != 0;
+}
 static bool deferred_relu;
 static bool reports_device_work;
 static bool fail_priced_split;
@@ -179,6 +185,15 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (decline_raw_only_node && count == 1) {
+        const char *name = NULL;
+        CHECK(api->Node_GetName(nodes[0], &name));
+        if (name && !strcmp(name, "raw_only")) {
+            if (malformed_raw_only_node)
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, NULL, 0, NULL);
+            return NULL;
+        }
+    }
     if (offer_empty_claim)
         return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, NULL, 0, NULL);
     if (offer_neg_pair) {

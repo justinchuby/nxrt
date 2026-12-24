@@ -1957,8 +1957,27 @@ impl SessionPlan {
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let ports = OrtGraphView::new(&view);
         let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+        let allows_raw_members = |device_nodes: &HashSet<NodeId>| {
+            let proposed_owner = |node| {
+                if device_nodes.contains(&node) {
+                    device.ep
+                } else {
+                    host.ep
+                }
+            };
+            !device_nodes.is_empty()
+                && device_nodes.len() < graph.num_nodes()
+                && placement
+                    .iter()
+                    .all(|(&node, &ep)| proposed_owner(node) == ep)
+                && graph
+                    .nodes()
+                    .keys()
+                    .all(|node| admits_hardware(node, proposed_owner(node)))
+        };
         let discover = |claims: Vec<SourceRegionClaim>,
-                        budget: Option<&mut usize>|
+                        budget: Option<&mut usize>,
+                        raw_candidates: bool|
          -> Result<Option<Vec<_>>> {
             if geometry.needs_cut_proof()
                 && assignment
@@ -1985,6 +2004,14 @@ impl SessionPlan {
                 };
                 *budget = remaining;
             }
+            if raw_candidates {
+                return Ok(Some(plugin.confirm_raw_device_candidates(
+                    graph,
+                    &resolver,
+                    build.model_path,
+                    claims,
+                )?));
+            }
             let offers = plugin.assigned_device_offers(
                 graph,
                 &resolver,
@@ -2002,26 +2029,43 @@ impl SessionPlan {
         let mut confirmed_cuts = HashMap::new();
         let mut confirm = |claims: Vec<SourceRegionClaim>,
                            host_regions: Option<Vec<Partition>>,
-                           budget: Option<&mut usize>|
+                           budget: Option<&mut usize>,
+                           raw_candidates: bool|
          -> Result<Option<HeterogeneousPlan>> {
             let fresh;
             let offers = if reuse_device_offers {
                 match confirmed_cuts.entry(device_cut_key(&claims)) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let Some(offers) = discover(claims, budget)? else {
+                        let Some(offers) = discover(claims, budget, raw_candidates)? else {
                             return Ok(None);
                         };
-                        entry.insert(offers)
+                        if raw_candidates {
+                            // A partial confirmation does not certify the batch key.
+                            fresh = offers;
+                            &fresh
+                        } else {
+                            entry.insert(offers)
+                        }
                     }
                 }
             } else {
-                let Some(offers) = discover(claims, budget)? else {
+                let Some(offers) = discover(claims, budget, raw_candidates)? else {
                     return Ok(None);
                 };
                 fresh = offers;
                 &fresh
             };
+            if raw_candidates
+                && !allows_raw_members(
+                    &offers
+                        .iter()
+                        .flat_map(|offer| offer.claim().node_ids.iter().copied())
+                        .collect(),
+                )
+            {
+                return Ok(None);
+            }
             let mut partitions = if let Some(regions) = host_regions {
                 regions
             } else {
@@ -2118,7 +2162,7 @@ impl SessionPlan {
                 .into_iter()
                 .map(SourceRegionClaim::from)
                 .collect();
-            return match confirm(claims, None, None)? {
+            return match confirm(claims, None, None, false)? {
                 Some(plan) => visit(plan),
                 None => Ok(true),
             };
@@ -2168,7 +2212,7 @@ impl SessionPlan {
                     tracing::trace!("declining split remainder outside a hardware profile");
                     return Ok(true);
                 }
-                if let Some(plan) = confirm(claims, Some(regions), Some(&mut *remaining))? {
+                if let Some(plan) = confirm(claims, Some(regions), Some(&mut *remaining), false)? {
                     admitted_host_first = true;
                     if reuse_device_offers {
                         admitted_covers.insert(mixed_cover_key(&plan));
@@ -2228,23 +2272,8 @@ impl SessionPlan {
                     true
                 }
             });
-            let proposed_owner = |node| {
-                if device_nodes.contains(&node) {
-                    device.ep
-                } else {
-                    host.ep
-                }
-            };
-            if !device_nodes.is_empty()
-                && device_nodes.len() < graph.num_nodes()
-                && placement
-                    .iter()
-                    .all(|(&node, &ep)| proposed_owner(node) == ep)
-                && graph
-                    .nodes()
-                    .keys()
-                    .all(|node| admits_hardware(node, proposed_owner(node)))
-                && let Some(plan) = confirm(claims, None, Some(remaining))?
+            if allows_raw_members(&device_nodes)
+                && let Some(plan) = confirm(claims, None, Some(remaining), true)?
                 && !admitted_covers.contains(&mixed_cover_key(&plan))
             {
                 return visit(plan);

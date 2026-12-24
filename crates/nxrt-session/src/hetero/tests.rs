@@ -21395,6 +21395,144 @@ fn device_first_drops_a_nonfixed_offer_with_only_one_confirmation_left() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn device_first_keeps_confirming_after_one_raw_offer_cleanly_declines() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "device-first-clean-decline",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the matching fixture image, and each signature
+    // matches the synchronous hook declared in the fixture.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let set_decline = unsafe {
+        image
+            .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
+            .unwrap()
+    };
+    unsafe { set_decline(0) };
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, z, left, right, clamped] = ["x", "z", "left", "right", "clamped"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x, z]);
+    graph.set_outputs(vec![left, clamped]);
+    let mut raw_only = Node::new(NodeId(0), "Neg", vec![Some(x)], vec![left]);
+    raw_only.name = "raw_only".into();
+    let declined = graph.insert_node(raw_only);
+    let accepted = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(z)], vec![right]));
+    let relu = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(right)],
+        vec![clamped],
+    ));
+    let graph = Arc::new(graph);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let host = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: host,
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: device,
+        },
+    ];
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let search = |owners: &HashMap<NodeId, EpId>, remaining: &mut usize| -> Result<_> {
+        let mut selected = None;
+        SessionPlan::visit_pinned_device_host_covers(
+            &graph,
+            &weights,
+            [&providers[0], &providers[1]],
+            PinnedDeviceHostAssignment::Trial {
+                owners,
+                order: DeviceHostTrialOrder::DeviceFirstOnly,
+            },
+            &build,
+            remaining,
+            |_, _| true,
+            |plan| {
+                selected = Some(plan);
+                Ok(false)
+            },
+        )?;
+        Ok(selected)
+    };
+    let mut remaining = 2;
+    assert!(search(&HashMap::new(), &mut remaining).unwrap().is_none());
+    assert_eq!(
+        remaining, 1,
+        "the entire exact batch must fit before confirmation"
+    );
+    let mut remaining = 3;
+    assert!(
+        search(&HashMap::from([(declined, EpId(1))]), &mut remaining)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(remaining, 0);
+
+    let mut remaining = 3;
+    let plan = search(&HashMap::new(), &mut remaining)
+        .unwrap()
+        .expect("a clean decline of one exact offer must not discard the other offer");
+    assert_eq!(remaining, 0);
+    assert_eq!(plan.node_placement[&declined], EpId(0));
+    assert_eq!(plan.node_placement[&accepted], EpId(1));
+    assert_eq!(plan.node_placement[&relu], EpId(0));
+    let [edge] = plan.transfers.as_slice() else {
+        panic!("one confirmed Device output feeds Host");
+    };
+    assert_eq!(
+        (edge.value, edge.from_ep, edge.to_ep),
+        (right, EpId(1), EpId(0))
+    );
+    unsafe { set_decline(1) };
+    let Err(error) = search(&HashMap::new(), &mut 3) else {
+        panic!("an explicitly empty confirmation claim must not be a clean decline");
+    };
+    assert!(
+        matches!(&error, SessionError::Ep(EpError::KernelFailed(reason))
+            if reason.contains("strict Device capability claim #0 is empty")),
+        "{error:?}"
+    );
+    assert_eq!(stats()[3], 0);
+    let mut session =
+        SessionPlan::compile_pinned_device_host_cover(plan, &weights, &providers, &build).unwrap();
+    let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+    let z = Tensor::from_f32(&[1], &[4.]).unwrap();
+    let output = session.run(&[("x", &x), ("z", &z)]).unwrap();
+    assert_eq!(output[0].to_vec_f32(), [-3.]);
+    assert_eq!(output[1].to_vec_f32(), [0.]);
+    drop(session);
+    assert_eq!(stats()[3], 1);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn partially_pinned_priority_recovery_uses_the_remaining_device_budget() {
     struct BudgetedHostOffers {
         native: nxrt_executor::NativeGraphCompiler,
@@ -21824,7 +21962,7 @@ fn device_first_proposals_distinguish_no_claim_from_a_malformed_empty_claim() {
     assert!(matches!(
         discover(),
         Err(SessionError::Ep(EpError::KernelFailed(reason)))
-            if reason.contains("inexact source boundary for Device nodes []")
+            if reason.contains("strict Device capability claim #0 is empty")
     ));
     assert_eq!(stats()[3], 0);
 }
