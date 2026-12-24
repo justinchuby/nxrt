@@ -4076,13 +4076,18 @@ pub(crate) fn can_skip_closed_provider_leaf_discovery(graph: &Graph) -> bool {
 }
 
 pub(crate) fn is_unprepared_region_source(graph: &Graph) -> bool {
+    graph
+        .nodes()
+        .values()
+        .all(|node| !uses_runtime_leaf_compatibility(node))
+}
+
+pub(crate) fn uses_runtime_leaf_compatibility(node: &Node) -> bool {
     // A runtime marker still needs its provider's missing-artifact diagnosis
     // even if the source carries no in-process artifact.
-    graph.nodes().values().all(|node| {
-        !node.has_runtime_artifact()
-            && node.domain() != nxrt_ir::RUNTIME_DOMAIN
-            && !nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
-    })
+    node.has_runtime_artifact()
+        || node.domain() == nxrt_ir::RUNTIME_DOMAIN
+        || nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
 }
 
 pub(crate) fn is_flat_host_region_source(graph: &Graph) -> bool {
@@ -4422,9 +4427,9 @@ fn select_priority_regions<'a>(
             continue;
         }
         recovery_batches = None;
-        if requires_closed_source_regions(slot.provider.as_ref())
-            && *skip_closed_leaf_discovery
-                .get_or_init(|| can_skip_closed_provider_leaf_discovery(graph))
+        let closed_regions_only = requires_closed_source_regions(slot.provider.as_ref());
+        if closed_regions_only
+            && *skip_closed_leaf_discovery.get_or_init(|| is_unprepared_region_source(graph))
         {
             if providers.len() == 1 && regions.is_empty() {
                 // A sole provider can use executor-owned structural nodes
@@ -4447,7 +4452,22 @@ fn select_priority_regions<'a>(
         let offers = offer_view.offer_native_leaf_regions(
             slot.provider.as_ref(),
             regions.iter().map(|region| region.nodes.as_slice()),
-            |node| providers.len() == 1 && executor_owns_node(node),
+            |node| {
+                if providers.len() == 1 && executor_owns_node(node) {
+                    None
+                } else if closed_regions_only && !uses_runtime_leaf_compatibility(node) {
+                    Some(CLOSED_SOURCE_REGION_REQUIRED.into())
+                } else {
+                    match nxrt_ep_api::capability::node_capability(
+                        graph,
+                        node,
+                        slot.provider.as_ref(),
+                    ) {
+                        nxrt_ep_api::KernelMatch::Unsupported { reason } => Some(reason),
+                        nxrt_ep_api::KernelMatch::Supported { .. } => None,
+                    }
+                }
+            },
             |node, reason| {
                 declines.entry(node).or_default().push(LeafDecline {
                     slot_index: index,

@@ -2286,10 +2286,7 @@ impl PlacementPlanner {
             ShapeAdmission::SourceNodes
         };
         let topo_order = planned_graph.topological_order()?;
-        let closed_only_rejections = if declared_cover.is_none()
-            && assigned_device.is_none()
-            && crate::hetero::can_skip_closed_provider_leaf_discovery(&planned_graph)
-        {
+        let closed_only_rejections = if declared_cover.is_none() && assigned_device.is_none() {
             self.candidates
                 .iter()
                 .map(|candidate| {
@@ -2454,9 +2451,10 @@ impl PlacementPlanner {
                     continue;
                 }
                 if bound_owner.is_none() {
-                    if let Some(reason) = closed_only_rejections
-                        .get(cand_idx)
-                        .and_then(Option::as_ref)
+                    if !crate::hetero::uses_runtime_leaf_compatibility(node)
+                        && let Some(reason) = closed_only_rejections
+                            .get(cand_idx)
+                            .and_then(Option::as_ref)
                     {
                         rejections.push((cand.ep, reason.clone()));
                         continue;

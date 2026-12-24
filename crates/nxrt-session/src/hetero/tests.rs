@@ -3754,17 +3754,29 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
             .map(|slot| EpCandidate::from_provider(slot.ep, slot.provider.clone()))
             .collect(),
     );
-    for (domain, op, expected_reason, expected_probes) in [
+    for (domain, op, with_marker, expected_reason, priority_probes, scored_probes) in [
         (
             "fixture.custom",
             "CustomSource",
+            false,
             CLOSED_SOURCE_REGION_REQUIRED,
+            1,
+            1,
+        ),
+        (
+            "fixture.custom",
+            "CustomSource",
+            true,
+            CLOSED_SOURCE_REGION_REQUIRED,
+            2,
             1,
         ),
         (
             nxrt_ir::RUNTIME_DOMAIN,
             "CompiledCpuRegion",
+            false,
             "compiled CPU region has no in-process artifact",
+            2,
             2,
         ),
     ] {
@@ -3772,6 +3784,20 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
         graph.set_opset_import(domain, 1);
         let node = graph.nodes().keys().next().unwrap();
         graph.node_mut(node).set_domain(domain);
+        if with_marker {
+            graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+            let input = graph.outputs()[0];
+            let output = graph.create_named_value("compiled", DataType::Float32, static_shape([4]));
+            let mut marker = Node::new(
+                NodeId(0),
+                "CompiledCpuRegion",
+                vec![Some(input)],
+                vec![output],
+            );
+            marker.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+            graph.insert_node(marker);
+            graph.set_outputs(vec![output]);
+        }
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         for error in [
@@ -3784,12 +3810,65 @@ fn legacy_placement_distinguishes_custom_source_from_runtime_markers() {
                 "{error}"
             );
         }
-        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, expected_probes);
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get() - before, priority_probes);
         assert_eq!(
             crate::placement::SCORED_SOURCE_LEAF_PROBES.get() - scored_before,
-            expected_probes
+            scored_probes
         );
     }
+}
+
+#[test]
+fn legacy_placement_keeps_compiled_artifact_ownership_with_source_neighbors() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let compiled = crate::InferenceSession::from_graph_with_provider(
+        build_chain(&["Relu"]),
+        weights.clone(),
+        Path::new("."),
+        cpu.clone(),
+        None,
+    )
+    .unwrap();
+    let mut graph = compiled.graph().clone();
+    let artifact = graph.nodes().keys().next().unwrap();
+    assert!(graph.node(artifact).has_runtime_artifact());
+    let input = graph.outputs()[0];
+    let output = graph.create_named_value("negative", DataType::Float32, static_shape([4]));
+    let source = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(input)], vec![output]));
+    graph.set_outputs(vec![output]);
+    let slots = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: cpu,
+        },
+        accel_slot(1, vec!["Neg"]),
+    ];
+    let PlacementDecision::Heterogeneous(priority) =
+        classify_placement(&graph, &slots, &limits).unwrap()
+    else {
+        panic!("compiled artifact and ordinary source have different owners");
+    };
+    let planner = PlacementPlanner::new(
+        slots
+            .iter()
+            .map(|slot| EpCandidate::from_provider(slot.ep, slot.provider.clone()))
+            .collect(),
+    );
+    let scored_before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let scored = planner.plan(&graph, None, &limits).unwrap();
+    for plan in [&priority, &scored.heterogeneous] {
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(artifact, EpId(0)), (source, EpId(1))])
+        );
+    }
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get() - scored_before,
+        3,
+        "only runtime artifacts still reach the compile-only provider's leaf check",
+    );
 }
 
 fn custom_inverse_negation_graph() -> (Graph, [NodeId; 2]) {
