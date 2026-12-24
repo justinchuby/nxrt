@@ -40,11 +40,14 @@ use nxrt_memory_governor::MemoryGovernor;
 
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
-use crate::hetero::{HeterogeneousPlan, HostRegionOffers, ProviderPlacement, plan_assigned};
+use crate::hetero::{
+    DeviceBuild, HeterogeneousPlan, HostRegionOffers, ProviderPlacement, plan_assigned,
+};
+use crate::session_plan::SessionPlan;
 
 #[cfg(test)]
 std::thread_local! {
-    static SCORED_SOURCE_LEAF_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static SCORED_SOURCE_LEAF_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One execution provider candidate participating in placement planning.
@@ -666,7 +669,7 @@ pub(crate) struct SessionRegionPlanning<'a> {
     pub(crate) compare_unpinned_covers: bool,
 }
 
-struct PricedHostCover {
+struct PricedRegionCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
     analyses: HashMap<NodeId, NodeWorkloadAnalysis>,
@@ -992,7 +995,7 @@ impl PlacementPlanner {
         Ok(HostCoverConstraints { hard, pinned_nodes })
     }
 
-    fn try_plan_controlled_host_cover(
+    fn try_plan_controlled_region_cover(
         &self,
         graph: &Graph,
         limits: &OnnxLoadLimits,
@@ -1000,7 +1003,7 @@ impl PlacementPlanner {
         effective_budgets: &HashMap<EpId, Option<u64>>,
         providers: &[ProviderPlacement],
         context: SessionRegionPlanning<'_>,
-    ) -> Result<Option<PricedHostCover>> {
+    ) -> Result<Option<PricedRegionCover>> {
         if let Err(error) = self.validate_region_cover_control() {
             tracing::trace!(%error, "keeping legacy placement for unsupported Host cover controls");
             return Ok(None);
@@ -1052,6 +1055,69 @@ impl PlacementPlanner {
                 && implicit_host_compiler(candidate.provider.as_ref())
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
+        if can_compete
+            && pinned.len() == source.num_nodes()
+            && pinned_owners.len() == 2
+            && let Some(source_analyses) = &analyses
+        {
+            let assigned: Vec<_> = providers
+                .iter()
+                .filter(|slot| pinned_owners.contains(&slot.ep))
+                .collect();
+            if let [first, second] = assigned.as_slice() {
+                let (device, host) = if resident_device_plugin(first.provider.as_ref()).is_some() {
+                    (*first, *second)
+                } else {
+                    (*second, *first)
+                };
+                if resident_device_plugin(device.provider.as_ref()).is_some()
+                    && implicit_host_compiler(host.provider.as_ref())
+                    && [host, device]
+                        .iter()
+                        .all(|slot| !restricted_resources(slot.ep, slot.provider.as_ref()))
+                    && pinned.iter().all(|(node, (ep, _))| {
+                        self.candidates
+                            .iter()
+                            .find(|candidate| candidate.ep == *ep)
+                            .is_some_and(|candidate| {
+                                hardware_rejection(
+                                    &source_analyses[node],
+                                    &candidate.hardware_profile,
+                                    ShapeAdmission::SourceNodes,
+                                )
+                                .is_none()
+                            })
+                    })
+                {
+                    nxrt_loader::validate_native_source(&source)?;
+                    let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
+                    let source = Arc::new(source.clone());
+                    let build = DeviceBuild {
+                        shared_weights: None,
+                        limits,
+                        model_path: context.model_path,
+                        preparation: context.preparation,
+                        log_growing_symbols: false,
+                        resources: None,
+                    };
+                    if let Some(plan) = SessionPlan::plan_pinned_device_host_cover(
+                        &source,
+                        context.weights,
+                        host,
+                        device,
+                        &assignment,
+                        &build,
+                    )? {
+                        let cost = self.lowered_cover_cost(&source, &plan)?;
+                        return Ok(Some(PricedRegionCover {
+                            plan,
+                            cost,
+                            analyses: source_analyses.clone(),
+                        }));
+                    }
+                }
+            }
+        }
         let pinned_exclusive = self
             .candidates
             .iter()
@@ -1273,7 +1339,7 @@ impl PlacementPlanner {
                     return Ok(None);
                 }
                 let (plan, cost) = selected.into_costed_plan();
-                Ok(Some(PricedHostCover {
+                Ok(Some(PricedRegionCover {
                     plan,
                     cost,
                     analyses,
@@ -1573,7 +1639,7 @@ impl PlacementPlanner {
                 } else {
                     (None, None)
                 }
-            } else if let Some(cover) = self.try_plan_controlled_host_cover(
+            } else if let Some(cover) = self.try_plan_controlled_region_cover(
                 graph,
                 limits,
                 &hard,

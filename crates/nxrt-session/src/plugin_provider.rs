@@ -101,7 +101,10 @@ enum StrictDeviceRegions<'a> {
         retained: &'a [&'a [NodeId]],
         required: bool,
     },
-    Exact(Vec<SourceRegionClaim>),
+    Exact {
+        claims: Vec<SourceRegionClaim>,
+        required: bool,
+    },
 }
 
 pub(crate) fn propose_remaining_device_regions(
@@ -465,11 +468,22 @@ impl PluginExecutionProvider {
         initializers: &'a dyn InitializerResolver,
         regions: Vec<SourceRegionClaim>,
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        self.assigned_device_offers(graph, initializers, None, regions, true)
+    }
+
+    pub(crate) fn assigned_device_offers<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        claims: Vec<SourceRegionClaim>,
+        required: bool,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
         self.discover_strict_device_regions(
             graph,
             initializers,
-            None,
-            StrictDeviceRegions::Exact(regions),
+            model_path,
+            StrictDeviceRegions::Exact { claims, required },
         )
     }
 
@@ -751,14 +765,11 @@ impl PluginExecutionProvider {
         let matcher = self
             .function_matcher
             .get_or_init(|| self.identity.function_matcher());
-        let require_complete_cover = !matches!(
-            &selection,
-            StrictDeviceRegions::Remaining {
-                required: false,
-                ..
-            }
-        );
-        let exact = matches!(&selection, StrictDeviceRegions::Exact(_));
+        let require_complete_cover = match &selection {
+            StrictDeviceRegions::Remaining { required, .. }
+            | StrictDeviceRegions::Exact { required, .. } => *required,
+        };
+        let exact = matches!(&selection, StrictDeviceRegions::Exact { .. });
         let discover = |candidate: &Graph,
                         proposed: Option<(usize, &[NodeId])>|
          -> nxrt_ep_api::Result<_> {
@@ -838,7 +849,7 @@ impl PluginExecutionProvider {
                 &nxrt_ep_api::abi::OrtGraphView::new(&view),
                 retained,
             )?,
-            StrictDeviceRegions::Exact(claims) => claims,
+            StrictDeviceRegions::Exact { claims, .. } => claims,
         };
         let mut offers = Vec::new();
         for (index, claim) in claims.into_iter().enumerate() {

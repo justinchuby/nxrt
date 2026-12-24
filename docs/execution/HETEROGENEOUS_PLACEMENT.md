@@ -225,6 +225,12 @@ complete cover with fixed ports and no source shape symbol or relationship
 spanning regions. The same proof applies to caller-selected exact cuts and
 to the Device remainder derived around selected Host regions. A private symbol
 does not authorize a replacement factory.
+When hard pins fix every source node to an already governed static Device or
+its exact compiling Host context, explicit placement can admit closed offers
+for those assignments without asking for standalone kernels. This path
+requires a fully static source, no additional memory ceiling, and the original
+provider resource authority. It does not spill pinned work, enlist another
+provider, or open a replacement factory.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured
