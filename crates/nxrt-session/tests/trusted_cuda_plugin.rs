@@ -3704,13 +3704,21 @@ fn governed_cuda_schedules_mixed_device_cover() -> Result<(), Box<dyn std::error
 #[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_reports_lowered_relu_work() -> Result<(), Box<dyn std::error::Error>> {
-    for opset in [17, 29] {
-        check_governed_cuda_relu_work(opset)?;
+    for (opset, dtype) in [
+        (17, DataType::Float32),
+        (29, DataType::Float32),
+        (29, DataType::Float16),
+        (29, DataType::BFloat16),
+    ] {
+        check_governed_cuda_relu_work(opset, dtype)?;
     }
     Ok(())
 }
 
-fn check_governed_cuda_relu_work(opset: u64) -> Result<(), Box<dyn std::error::Error>> {
+fn check_governed_cuda_relu_work(
+    opset: u64,
+    dtype: DataType,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::LeaseLedger;
 
@@ -3719,8 +3727,7 @@ fn check_governed_cuda_relu_work(opset: u64) -> Result<(), Box<dyn std::error::E
     let provider = governed_legacy_provider(ledger.clone(), PluginDeviceGeometry::Static)?;
     let mut source = Graph::new();
     source.set_opset_import("", opset);
-    let [x, y] = ["x", "y"]
-        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([4])));
+    let [x, y] = ["x", "y"].map(|name| source.create_named_value(name, dtype, static_shape([4])));
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
     let node = source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![y]));
@@ -3730,22 +3737,19 @@ fn check_governed_cuda_relu_work(opset: u64) -> Result<(), Box<dyn std::error::E
         panic!("expected one closed CUDA region");
     };
     assert_eq!(offer.claim().node_ids, [node]);
-    let [work] = offer
-        .claim()
-        .lowered_work
-        .as_deref()
-        .unwrap_or_else(|| panic!("CUDA reports its lowered ReLU at source opset {opset}"))
-    else {
+    let [work] = offer.claim().lowered_work.as_deref().unwrap_or_else(|| {
+        panic!("CUDA reports its lowered {dtype:?} ReLU at source opset {opset}")
+    }) else {
         panic!("one ReLU executes one CUDA launch");
     };
-    assert_eq!(work.bytes_moved, 32);
+    assert_eq!(work.bytes_moved, 8 * dtype.byte_size() as u64);
     assert_eq!(work.flops, Some(4));
     assert_eq!(work.compute_dtype, Some(DataType::Float32));
     assert_eq!(work.launch_count, 1);
     drop(offers);
 
     let mut other = source.clone();
-    let result = other.create_named_value("sigmoid", DataType::Float32, static_shape([4]));
+    let result = other.create_named_value("sigmoid", dtype, static_shape([4]));
     other.set_outputs(vec![result]);
     other.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(y)], vec![result]));
     let offers = provider.strict_device_region_offers(&other, &resolver, None, &[])?;
@@ -3763,11 +3767,20 @@ fn check_governed_cuda_relu_work(opset: u64) -> Result<(), Box<dyn std::error::E
         .option("optimization", "none")
         .build()?;
     assert_eq!(session.graph().opset_import(""), Some(opset));
-    let input = Tensor::from_f32(&[4], &[-3., 1., 0., 4.])?;
-    assert_eq!(
-        session.run(&[("x", &input)])?[0].to_vec_f32(),
-        [0., 1., 0., 4.]
-    );
+    let bytes = |values: [f32; 4]| match dtype {
+        DataType::Float32 => values.map(f32::to_le_bytes).concat(),
+        DataType::Float16 => values
+            .map(|v| half::f16::from_f32(v).to_le_bytes())
+            .concat(),
+        DataType::BFloat16 => values
+            .map(|v| half::bf16::from_f32(v).to_le_bytes())
+            .concat(),
+        _ => unreachable!("only supported CUDA unary storage types"),
+    };
+    let input = Tensor::from_raw(dtype, vec![4], &bytes([-3., 1., 0., 4.]))?;
+    let outputs = session.run(&[("x", &input)])?;
+    assert_eq!(outputs[0].dtype, dtype);
+    assert_eq!(outputs[0].as_bytes(), bytes([0., 1., 0., 4.]));
     drop(session);
     assert_eq!(ledger.used(Tier::Device), 0);
     Ok(())

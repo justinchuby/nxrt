@@ -423,9 +423,17 @@ impl UnaryOp {
     }
 }
 
-pub(crate) fn lowered_unary_work(graph: &Graph, node: &Node) -> Option<KernelStructure> {
+pub(crate) fn lowered_unary_work(
+    graph: &Graph,
+    node: &Node,
+    half_headers_available: impl FnOnce() -> bool,
+) -> Option<KernelStructure> {
+    let op = match node.op_type.as_str() {
+        "Relu" => UnaryOp::Relu,
+        "Sqrt" => UnaryOp::Sqrt,
+        _ => return None,
+    };
     if !node.is_default_domain()
-        || !matches!(node.op_type.as_str(), "Relu" | "Sqrt")
         || graph.effective_opset(node) != Some(nxrt_ep_ops::current_node::CURRENT_OPSET)
         || node.has_runtime_artifact()
     {
@@ -436,9 +444,11 @@ pub(crate) fn lowered_unary_work(graph: &Graph, node: &Node) -> Option<KernelStr
     };
     let input = graph.values().get(*input)?;
     let output = graph.values().get(*output)?;
+    let storage = input.tensor_dtype()?;
+    let dtype = op.dtype(storage).ok()?;
     let shape = input.tensor_shape()?;
     if [input, output].iter().any(|value| {
-        value.tensor_dtype() != Some(DataType::Float32)
+        value.tensor_dtype() != Some(storage)
             || value.layout.strides.is_some()
             || value.tensor_shape() != Some(shape)
     }) {
@@ -447,13 +457,16 @@ pub(crate) fn lowered_unary_work(graph: &Graph, node: &Node) -> Option<KernelStr
     let elements = shape.iter().try_fold(1_u64, |n, dim| {
         n.checked_mul(u64::try_from(dim.as_static()?).ok()?)
     })?;
-    if elements == 0 {
+    if elements == 0 || (dtype != FloatDtype::F32 && !half_headers_available()) {
         return None;
     }
-    // The CUDA unary kernel reads and writes one FP32 element in one launch.
-    // Count one pointwise operation per element, as its kernel trace does.
+    // Both half types widen, compute in FP32, and narrow in the same launch.
+    // Count one pointwise operation per element, as the kernel trace does.
+    let bytes = elements
+        .checked_mul(storage.byte_size() as u64)?
+        .checked_mul(2)?;
     Some(
-        KernelStructure::from_bytes(elements.checked_mul(8)?)
+        KernelStructure::from_bytes(bytes)
             .with_flops(elements)
             .with_compute_dtype(DataType::Float32),
     )
@@ -1316,21 +1329,18 @@ mod tests {
     use nxrt_ir::DeviceId;
 
     #[test]
-    fn lowered_unary_work_requires_nonempty_fixed_fp32_tensors() {
+    fn lowered_unary_work_separates_storage_and_arithmetic() {
         let mut graph = Graph::new();
         graph.set_opset_import("", nxrt_ep_ops::current_node::CURRENT_OPSET);
         let dynamic = graph.intern_symbol("rows");
-        for (op, dtype, dim, reports_work) in [
-            ("Relu", DataType::Float32, nxrt_ir::Dim::Static(4), true),
-            ("Sqrt", DataType::Float32, nxrt_ir::Dim::Static(4), true),
-            ("Sqrt", DataType::Float32, nxrt_ir::Dim::Static(0), false),
-            (
-                "Relu",
-                DataType::Float32,
-                nxrt_ir::Dim::Symbolic(dynamic),
-                false,
-            ),
-            ("Relu", DataType::Float16, nxrt_ir::Dim::Static(4), false),
+        for (op, dtype, dim, half_headers, bytes) in [
+            ("Relu", DataType::Float32, 4.into(), false, Some(32)),
+            ("Sqrt", DataType::Float16, 4.into(), true, Some(16)),
+            ("Relu", DataType::BFloat16, 4.into(), true, Some(16)),
+            ("Sqrt", DataType::Float16, 4.into(), false, None),
+            ("Sqrt", DataType::Float32, 0.into(), true, None),
+            ("Relu", DataType::Float32, dynamic.into(), true, None),
+            ("Relu", DataType::Float64, 4.into(), true, None),
         ] {
             let input = graph.create_value(dtype, vec![dim]);
             let output = graph.create_value(dtype, vec![dim]);
@@ -1340,10 +1350,13 @@ mod tests {
                 vec![Some(input)],
                 vec![output],
             ));
-            assert_eq!(
-                lowered_unary_work(&graph, graph.node(node)).is_some(),
-                reports_work
-            );
+            let work = lowered_unary_work(&graph, graph.node(node), || half_headers);
+            assert_eq!(work.as_ref().map(|work| work.bytes_moved), bytes);
+            if let Some(work) = work {
+                assert_eq!(work.compute_dtype, Some(DataType::Float32));
+                assert_eq!(work.flops, Some(4));
+                assert_eq!(work.launch_count, 1);
+            }
         }
     }
 
