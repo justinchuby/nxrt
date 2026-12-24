@@ -3466,28 +3466,56 @@ fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
         .map_err(|error| SessionError::Internal(format!("graph view: {error}")))
 }
 
-fn visit_pinned_host_cuts(
+fn visit_pinned_host_cuts<'a>(
     ports: &OrtGraphView<'_, '_>,
     host: &ProviderPlacement,
     occupied: &HashSet<NodeId>,
     pins: &[NodeId],
-    offers: &[SourceRegionClaim],
+    offers: &'a [SourceRegionClaim],
     mut visit: impl FnMut(Vec<Partition>) -> Result<bool>,
 ) -> Result<()> {
-    let eligible = || {
-        offers.iter().filter(|claim| {
+    let eligible: Vec<_> = offers
+        .iter()
+        .filter(|claim| {
             claim.node_ids.iter().all(|node| !occupied.contains(node))
                 && ports.exact_source_ports(claim)
         })
+        .collect();
+    let mut tried = HashSet::new();
+    let mut visit_once = |claims: &[&'a SourceRegionClaim]| {
+        let mut key: Vec<_> = claims
+            .iter()
+            .map(|claim| {
+                (
+                    claim.node_ids.as_slice(),
+                    claim.input_values.as_slice(),
+                    claim.output_values.as_slice(),
+                )
+            })
+            .collect();
+        key.sort_unstable();
+        if !tried.insert(key) {
+            return Ok(true);
+        }
+        visit(
+            claims
+                .iter()
+                .map(|&claim| compiled_host_partition(host, claim.clone(), None))
+                .collect(),
+        )
     };
     let mut by_node: HashMap<_, Vec<_>> = pins.iter().map(|&node| (node, Vec::new())).collect();
-    for offer in eligible() {
+    for &offer in &eligible {
         for node in &offer.node_ids {
             if let Some(options) = by_node.get_mut(node) {
                 options.push(offer);
             }
         }
     }
+    if by_node.values().any(Vec::is_empty) {
+        return Ok(());
+    }
+    let mut stopped = false;
     let limit_reached = visit_disjoint_covers(
         pins,
         &by_node,
@@ -3499,25 +3527,89 @@ fn visit_pinned_host_cuts(
             ) {
                 return Ok(true);
             }
-            let mut selected: Vec<_> = offers
+            let selected: Vec<_> = offers
                 .iter()
                 .map(|&claim| compiled_host_partition(host, claim.clone(), None))
                 .collect();
             let mut covered = occupied.clone();
             covered.extend(selected.iter().flat_map(|part| part.nodes.iter().copied()));
-            let optional = select_host_offers(ports, &selected, &covered, eligible(), None)?;
-            selected.extend(
-                optional
-                    .into_iter()
-                    .map(|claim| compiled_host_partition(host, claim.clone(), None)),
-            );
-            visit(selected)
+            let optional =
+                select_host_offers(ports, &selected, &covered, eligible.iter().copied(), None)?;
+            let claims: Vec<_> = offers.iter().copied().chain(optional).collect();
+            let keep_searching = visit_once(&claims)?;
+            stopped = !keep_searching;
+            Ok(keep_searching)
         },
     )?;
     if limit_reached {
         tracing::debug!(
             pins = pins.len(),
             "pinned Host cover reached its trial limit"
+        );
+    }
+    if stopped {
+        return Ok(());
+    }
+
+    // Keep the existing greedy extensions first. If none completes, consider
+    // other Host offers or leave optional members for the exact Device complement.
+    enum Choice<'a> {
+        Host(&'a SourceRegionClaim),
+        DeviceRemainder(NodeId),
+    }
+    impl Choice<'_> {
+        fn members(&self) -> &[NodeId] {
+            match self {
+                Self::Host(claim) => &claim.node_ids,
+                Self::DeviceRemainder(node) => std::slice::from_ref(node),
+            }
+        }
+    }
+    let optional: BTreeSet<_> = eligible
+        .iter()
+        .flat_map(|claim| claim.node_ids.iter().copied())
+        .filter(|node| !by_node.contains_key(node))
+        .collect();
+    if optional.is_empty() {
+        return Ok(());
+    }
+    let nodes: Vec<_> = pins.iter().chain(&optional).copied().collect();
+    let choices: Vec<_> = eligible
+        .into_iter()
+        .map(Choice::Host)
+        .chain(optional.into_iter().map(Choice::DeviceRemainder))
+        .collect();
+    let mut by_node: HashMap<_, Vec<_>> = HashMap::new();
+    for choice in &choices {
+        for &node in choice.members() {
+            by_node.entry(node).or_default().push(choice);
+        }
+    }
+    let limit_reached = visit_disjoint_covers(
+        &nodes,
+        &by_node,
+        Choice::members,
+        |_, _| true,
+        |choices| {
+            let claims: Vec<_> = choices
+                .iter()
+                .filter_map(|choice| match choice {
+                    Choice::Host(claim) => Some(*claim),
+                    Choice::DeviceRemainder(_) => None,
+                })
+                .collect();
+            if !ports.source_regions_are_schedulable(
+                claims.iter().map(|claim| claim.node_ids.as_slice()),
+            ) {
+                return Ok(true);
+            }
+            visit_once(&claims)
+        },
+    )?;
+    if limit_reached {
+        tracing::debug!(
+            nodes = nodes.len(),
+            "optional Host cover reached its trial limit"
         );
     }
     Ok(())

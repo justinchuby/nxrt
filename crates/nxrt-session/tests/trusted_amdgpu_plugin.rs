@@ -532,7 +532,7 @@ fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std:
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std::error::Error>> {
     check_rocm_partially_pinned_remainder(
-        ["Abs", "Neg", "Abs", "Neg"],
+        &["Abs", "Neg", "Abs", "Neg"],
         &[&[0], &[1], &[2], &[3]],
         [-3., -2.],
     )
@@ -543,14 +543,24 @@ fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std
 fn governed_rocm_tries_another_host_cut_after_device_declines()
 -> Result<(), Box<dyn std::error::Error>> {
     check_rocm_partially_pinned_remainder(
-        ["Abs", "Neg", "Neg", "Abs"],
+        &["Abs", "Neg", "Neg", "Abs"],
         &[&[0], &[1, 2], &[3]],
         [3., 2.],
     )
 }
 
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_tries_another_optional_host_cut() -> Result<(), Box<dyn std::error::Error>> {
+    check_rocm_partially_pinned_remainder(
+        &["Abs", "Neg", "Abs", "Neg", "Neg", "Abs"],
+        &[&[0], &[1], &[2], &[3, 4], &[5]],
+        [3., 2.],
+    )
+}
+
 fn check_rocm_partially_pinned_remainder(
-    ops: [&str; 4],
+    ops: &[&str],
     regions: &[&[usize]],
     expected: [f32; 2],
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -575,16 +585,19 @@ fn check_rocm_partially_pinned_remainder(
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
     graph.set_inputs(vec![x]);
     let mut input = x;
-    let nodes = ops.map(|op| {
-        let output = graph.create_named_value(
-            format!("edge_{}", input.0),
-            DataType::Float32,
-            static_shape([2]),
-        );
-        let node = graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
-        input = output;
-        node
-    });
+    let nodes: Vec<_> = ops
+        .iter()
+        .map(|&op| {
+            let output = graph.create_named_value(
+                format!("edge_{}", input.0),
+                DataType::Float32,
+                static_shape([2]),
+            );
+            let node = graph.insert_node(Node::new(NodeId(0), op, vec![Some(input)], vec![output]));
+            input = output;
+            node
+        })
+        .collect();
     graph.set_outputs(vec![input]);
     let mut session = InferenceSession::builder()
         .model_graph(graph, weights)

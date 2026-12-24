@@ -16791,7 +16791,7 @@ fn partially_pinned_device_host_placement_can_split_the_remainder() {
 }
 
 #[test]
-fn split_remainder_host_selection_prioritizes_pins_over_overlapping_offers() {
+fn split_remainder_host_selection_honors_pins_and_can_defer_optional_work() {
     let graph = build_chain(&["Neg", "Relu", "Relu", "Neg"]);
     let [device, optional, pinned, _] = graph.topological_order().unwrap().try_into().unwrap();
     let cache = source_view_cache(&graph).unwrap();
@@ -16824,6 +16824,24 @@ fn split_remainder_host_selection_prioritizes_pins_over_overlapping_offers() {
     let selected = selected.unwrap();
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].nodes, [optional, pinned]);
+
+    let mut attempts = Vec::new();
+    visit_pinned_host_cuts(
+        &ports,
+        &host,
+        &HashSet::from([device]),
+        &[pinned],
+        &[claim(&[optional]), claim(&[pinned])],
+        |regions| {
+            let mut selected: Vec<_> = regions.into_iter().flat_map(|part| part.nodes).collect();
+            selected.sort_unstable();
+            let keep_searching = selected != [pinned];
+            attempts.push(selected);
+            Ok(keep_searching)
+        },
+    )
+    .unwrap();
+    assert_eq!(attempts, [vec![optional, pinned], vec![pinned]]);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -16916,45 +16934,72 @@ fn partially_pinned_device_host_placement_tries_another_host_cut_after_device_de
             .with_mixed_device_placement(0)
             .unwrap(),
     );
-    let mut graph = build_chain(&["Neg", "Relu", "Relu", "Neg"]);
-    for id in graph.values().keys().collect::<Vec<_>>() {
-        graph.value_mut(id).set_shape(static_shape([1]));
-    }
-    let [first, bridge, extra, tail] = graph.topological_order().unwrap().try_into().unwrap();
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    let built = crate::InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(crate::ExecutionProviderOrder::new(cpu).then(device))
-        .placement_control(
-            PlacementControl::new()
-                .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(1))
-                .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(0)),
-        )
-        .build();
-    if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert!(built.is_err());
-        assert_eq!(stats()[3], 0);
-        assert_eq!(host_compiles.load(Ordering::SeqCst), 0);
-        return;
+    for (ops, expected_regions, expected) in [
+        (
+            &["Neg", "Relu", "Relu", "Neg"][..],
+            &[&[0][..], &[1, 2][..], &[3][..]][..],
+            -3.,
+        ),
+        (
+            &["Neg", "Relu", "Neg", "Relu", "Relu", "Neg"][..],
+            &[&[0][..], &[1][..], &[2][..], &[3, 4][..], &[5][..]][..],
+            0.,
+        ),
+    ] {
+        let mut graph = build_chain(ops);
+        for id in graph.values().keys().collect::<Vec<_>>() {
+            graph.value_mut(id).set_shape(static_shape([1]));
+        }
+        let nodes = graph.topological_order().unwrap();
+        let device_before = stats()[3];
+        let host_before = host_compiles.load(Ordering::SeqCst);
+        let built = crate::InferenceSession::builder()
+            .model_graph(graph, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(cpu.clone()).then(device.clone()),
+            )
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+                    .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(0)),
+            )
+            .build();
+        if !crate::session_build::hetero_placement_env_enabled(true) {
+            assert!(built.is_err());
+            assert_eq!(stats()[3], device_before);
+            assert_eq!(host_compiles.load(Ordering::SeqCst), host_before);
+            continue;
+        }
+        let mut session = built.expect("the second Host offer leaves a complete Device complement");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.transfers.len(), expected_regions.len() - 1);
+        assert_eq!(plan.partitions.len(), expected_regions.len());
+        for (index, (part, region)) in plan.partitions.iter().zip(expected_regions).enumerate() {
+            assert_eq!(
+                part.nodes,
+                region.iter().map(|&id| nodes[id]).collect::<Vec<_>>()
+            );
+            assert_eq!(part.is_compiled_device(), index % 2 == 0);
+            assert_eq!(part.ep, EpId(u32::from(index % 2 == 0)));
+        }
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [expected]
+        );
+        drop(session);
+        assert_eq!(
+            stats()[3] - device_before,
+            expected_regions.len().div_ceil(2)
+        );
+        assert_eq!(
+            host_compiles.load(Ordering::SeqCst) - host_before,
+            expected_regions.len() / 2
+        );
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    let mut session = built.expect("the second Host offer leaves a complete Device complement");
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
-    let plan = session.heterogeneous_plan().unwrap();
-    assert_eq!(plan.transfers.len(), 2);
-    let [head, host, end] = plan.partitions.as_slice() else {
-        panic!("keep the full Host offer intact");
-    };
-    assert_eq!(head.nodes, [first]);
-    assert_eq!(host.nodes, [bridge, extra]);
-    assert_eq!(host.ep, EpId(0));
-    assert_eq!(end.nodes, [tail]);
-    assert!(head.is_compiled_device() && end.is_compiled_device());
-    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
-    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
-    drop(session);
-    assert_eq!(stats()[3], 2);
-    assert_eq!(host_compiles.load(Ordering::SeqCst), 1);
-    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
