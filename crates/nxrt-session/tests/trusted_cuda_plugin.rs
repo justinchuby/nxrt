@@ -3929,6 +3929,19 @@ fn wait_for_device_charge(ledger: &nxrt_memory_governor::LeaseLedger, expected: 
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail()
 -> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_pinned_q8_cover(false)
+}
+
+#[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
+fn governed_cuda_charges_only_portable_host_calls_in_a_pinned_q8_cover()
+-> Result<(), Box<dyn std::error::Error>> {
+    check_governed_cuda_pinned_q8_cover(true)
+}
+
+fn check_governed_cuda_pinned_q8_cover(
+    portable_host_calls: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::{EpId, abi::GovernedDeviceMemory};
     use nxrt_ir::{DeviceId, Dim, dequantize_packed::Format, gguf_functions};
     use nxrt_memory_api::{DeviceKey, Tier};
@@ -3974,10 +3987,43 @@ fn governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail()
     call.overload.clone_from(&declaration.overload);
     call.version = Some(gguf_functions::VERSION);
     let projection = graph.insert_node(call);
+    let mut host_nodes = Vec::new();
+    let mut tail = projected;
+    if portable_host_calls {
+        use nxrt_ir::onnx::{FunctionProto, NodeProto, OperatorSetIdProto};
+        let declaration = FunctionProto {
+            name: "LocalNeg".into(),
+            domain: "test.local".into(),
+            input: vec!["x".into()],
+            output: vec!["y".into()],
+            opset_import: vec![OperatorSetIdProto {
+                domain: String::new(),
+                version: 29,
+            }],
+            node: vec![NodeProto {
+                op_type: "Neg".into(),
+                input: vec!["x".into()],
+                output: vec!["y".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let function = nxrt_loader::build_model_function(&declaration, Some(12), Arc::from([]))?;
+        graph.set_opset_import("test.local", 1);
+        graph.model_functions.insert(function.key(), function);
+        for name in ["negated", "restored"] {
+            let value = graph.create_named_value(name, DataType::Float32, static_shape([2, 2]));
+            let mut call = Node::new(NodeId(0), "LocalNeg", vec![Some(tail)], vec![value]);
+            call.set_domain("test.local");
+            host_nodes.push(graph.insert_node(call));
+            tail = value;
+            graph.add_output(value);
+        }
+    }
     let nonzero = graph.insert_node(Node::new(
         NodeId(0),
         "NonZero",
-        vec![Some(projected)],
+        vec![Some(tail)],
         vec![coords],
     ));
     let shape_node = graph.insert_node(Node::new(
@@ -3987,11 +4033,32 @@ fn governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail()
         vec![shape],
     ));
     let function = nxrt_loader::build_model_function(&declaration, Some(12), Arc::from([]))?;
-    let source_nodes =
-        graph.num_nodes() + function.declaration.node.len() + function.body.num_nodes();
     graph.model_functions.insert(function.key(), function);
+    let source_nodes = graph.num_nodes()
+        + graph
+            .model_functions
+            .values()
+            .map(|f| f.declaration.node.len() + f.body.num_nodes())
+            .sum::<usize>();
+    let mut control =
+        PlacementControl::new().pin_region(RegionSelector::Nodes([projection].into()), EpId(1));
+    if portable_host_calls {
+        control = control.pin_region(
+            RegionSelector::Nodes(host_nodes.iter().copied().collect()),
+            EpId(0),
+        );
+    }
+    // Each one-node Host expansion costs five nodes; the Q8 call stays native.
+    let max_nodes = source_nodes + 5 * host_nodes.len();
+    let mut cpu_source = graph.clone();
+    for &id in &host_nodes {
+        let mut node = cpu_source.node_mut(id);
+        node.set_domain("");
+        node.set_op_type("Neg");
+    }
+    host_nodes.extend([nonzero, shape_node]);
     let limits = OnnxLoadLimits {
-        expanded_nodes: std::num::NonZeroUsize::new(source_nodes).unwrap(),
+        expanded_nodes: std::num::NonZeroUsize::new(max_nodes).unwrap(),
         ..OnnxLoadLimits::default()
     };
 
@@ -4017,18 +4084,39 @@ fn governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail()
         PluginExecutionProvider::new(spec, host.clone())?.with_mixed_device_placement(64 << 10)?,
     );
     let mut reference = InferenceSession::builder()
-        .model_graph(graph.clone(), weights.clone())
+        .model_graph(cpu_source, weights.clone())
         .device(nxrt_session::DevicePreference::Cpu)
         .build()?;
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(ExecutionProviderOrder::new(host).then(cuda))
-        .load_limits(limits)
-        .option("optimization", "none")
-        .placement_control(
-            PlacementControl::new().pin_region(RegionSelector::Nodes([projection].into()), EpId(1)),
-        )
-        .build()?;
+    let build = |limits| {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(ExecutionProviderOrder::new(host.clone()).then(cuda.clone()))
+            .load_limits(limits)
+            .option("optimization", "none")
+            .placement_control(control.clone())
+            .build()
+    };
+    if portable_host_calls {
+        let Err(error) = build(OnnxLoadLimits {
+            expanded_nodes: std::num::NonZeroUsize::new(max_nodes - 1).unwrap(),
+            ..limits
+        }) else {
+            panic!("two portable Host calls must not fit one node below their cumulative budget");
+        };
+        assert!(
+            matches!(
+                error,
+                nxrt_session::SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    maximum,
+                    ..
+                }) if maximum == max_nodes - 1
+            ),
+            "{error:?}"
+        );
+        wait_for_device_charge(&ledger, 0);
+    }
+    let mut session = build(limits)?;
     let plan = session
         .heterogeneous_plan()
         .expect("expected the closed CUDA/Host cover");
@@ -4045,7 +4133,7 @@ fn governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail()
     );
     assert_eq!(
         (host.ep, host.device, host.nodes.as_slice()),
-        (EpId(0), DeviceId::cpu(), &[nonzero, shape_node][..]),
+        (EpId(0), DeviceId::cpu(), host_nodes.as_slice()),
     );
     let [edge] = plan.transfers.as_slice() else {
         panic!("only the fixed projection output can cross from CUDA to Host");
