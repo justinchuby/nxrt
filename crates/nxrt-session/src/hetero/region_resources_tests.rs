@@ -106,6 +106,117 @@ fn routed_verify_reserves_private_headers_before_build_and_retries_under_pressur
 }
 
 #[test]
+fn ordered_governed_cover_keeps_the_caller_resource_envelope() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-scoped-device-host",
+        "plugin_ordered_regions.c",
+    );
+    // SAFETY: this test owns the fixture and the image outlives the read-only callback.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let seen =
+        unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
+    let (fixture, ledger, stats) = deferred_region_provider(path, "scoped");
+    let manager = ProcessMemoryManager::new().unwrap();
+    let (cpu, books) = host(&manager);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let (mut graph, first) = deferred_device_graph();
+    let y = graph.outputs()[0];
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+    let out = graph.create_named_value("out", DataType::Float32, static_shape([1]));
+    let bridge = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+    let mut node = Node::new(NodeId(0), "Deferred", vec![Some(z)], vec![out]);
+    node.set_domain("fixture");
+    let last = graph.insert_node(node);
+    graph.set_outputs(vec![out]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let build = |host, resources| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(host).then(device.clone()),
+            false,
+            true,
+            None,
+            Some(resources),
+            &limits,
+        )
+    };
+    let owner: Arc<dyn ExecutionProvider> = cpu;
+    let other = crate::session_build::compiled_host_fallback(&owner, &weights, &limits)
+        .unwrap()
+        .unwrap();
+    assert!(!Arc::ptr_eq(&other, &owner));
+    let (resources, identity) = envelope(owner.resource_domain().unwrap());
+    let error = build(other, resources.clone())
+        .err()
+        .expect("a shared resource domain does not authorize replacing the listed Host context");
+    assert!(
+        matches!(&error, SessionError::UnsupportedOp { op_type, .. } if op_type == "Deferred"),
+        "{error}"
+    );
+    assert_eq!(stats()[3], 0);
+
+    let weak = Arc::downgrade(&resources);
+    let mut session = build(owner.clone(), resources)
+        .expect("the exact listed CPU and governed Device can share the caller envelope");
+    assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+    let mut host_regions = session.native_regions();
+    assert!(
+        host_regions
+            .next()
+            .unwrap()
+            .execution_resources()
+            .is_some_and(|bound| weak.ptr_eq(&Arc::downgrade(bound)))
+    );
+    assert!(host_regions.next().is_none());
+    let plan = &session.routing().unwrap().program.plan;
+    let [head, middle, tail] = plan.partitions.as_slice() else {
+        panic!("expected Device/Host/Device placement");
+    };
+    for (region, node) in [(head, first), (tail, last)] {
+        assert_eq!(region.ep, EpId(1));
+        assert_eq!(region.nodes, [node]);
+        assert_eq!(region.execution, PartitionExecution::CompiledDevice);
+    }
+    assert_eq!(middle.ep, EpId(0));
+    assert_eq!(middle.nodes, [bridge]);
+    assert!(matches!(
+        middle.execution,
+        PartitionExecution::CompiledHost(_)
+    ));
+    assert_eq!(
+        plan.transfers
+            .iter()
+            .map(|edge| (edge.value, edge.from_ep, edge.to_ep))
+            .collect::<Vec<_>>(),
+        [(y, EpId(1), EpId(0)), (z, EpId(0), EpId(1))]
+    );
+    assert_eq!(stats()[3], 2);
+    for (value, expected) in [(3., 5.), (-4., 1.)] {
+        let input = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [expected]
+        );
+        // SAFETY: the fixture's image is retained above and the invocation has completed.
+        assert_eq!(unsafe { seen() }, identity);
+    }
+    assert!(weak.upgrade().is_some());
+    drop(session);
+    assert!(weak.upgrade().is_none());
+    drop(device);
+    drop(owner);
+    assert_eq!(books.used(Tier::Host), 0);
+    assert_eq!(ledger.used(Tier::Device), 0);
+}
+
+#[test]
 fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "scoped-device-program",
