@@ -396,7 +396,7 @@ impl ResolvedDecoder {
         let bindings = match &self.model {
             ResolvedKind::Dense(module) => module.rotary_factor_bindings(),
             ResolvedKind::Gemma4(module) => module.rotary_factors().into_iter().collect(),
-            ResolvedKind::Lfm3(module) => vec![module.rotary_factors()],
+            ResolvedKind::Lfm3(module) => module.rotary_factors().into_iter().collect(),
             ResolvedKind::Sequential(_)
             | ResolvedKind::Encoder(_)
             | ResolvedKind::Rwkv(_)

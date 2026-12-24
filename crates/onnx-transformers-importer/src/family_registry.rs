@@ -169,6 +169,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::nemotron_rotary_audio::PARENT,
     FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
     layoutlm::REGISTRATION,
+    crate::lfm3::REGISTRATION,
     levit::REGISTRATION,
     longformer::REGISTRATION,
     absolute_seq2seq::M2M100,

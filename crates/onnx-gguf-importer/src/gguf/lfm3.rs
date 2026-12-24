@@ -403,7 +403,7 @@ pub(super) fn resolve(index: &GgufIndex<'_>, options: BuildOptions) -> Result<Lf
         output,
         final_norm,
         layers: model_layers,
-        rotary_factors: factors.binding().clone(),
+        rotary_factors: Some(factors.binding().clone()),
         sources: sources.all.into_values().collect(),
     })
 }

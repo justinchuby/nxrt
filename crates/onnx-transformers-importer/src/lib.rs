@@ -18,6 +18,7 @@ mod gpt_neo;
 mod gpt_neox;
 mod hifi_gan;
 mod idefics3;
+mod lfm3;
 mod mpt;
 mod muse_spark_audio;
 mod nemotron_rotary_audio;
@@ -92,6 +93,7 @@ pub use encoder::{
 pub use glm_image_vq::{ImportedGlmImageVqEncoder, import_glm_image_vq_encoder_checkpoint};
 pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
+pub use lfm3::import_lfm3_checkpoint;
 pub use muse_spark_audio::{ImportedMuseSparkAudio, import_muse_spark_audio_checkpoint};
 pub use nemotron_rotary_audio::{
     ImportedNemotronRotaryAudio, NemotronAudioComponent, NemotronRotaryAudioPorts,

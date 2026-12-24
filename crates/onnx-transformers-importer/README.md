@@ -690,6 +690,12 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_lfm3_checkpoint` imports the released LFM3 text decoder, including
+LFM3-1.7B, without loading checkpoint-supplied Python. It retains original
+SafeTensors weights and uses Float32 graph computation with explicit
+positions, full and sliding KV feedback, and short-convolution histories.
+Feed contiguous, unpadded batch-one token IDs.
+
 `import_glm5_next_vision_checkpoint` imports the packed GLM-5 Next vision
 tower from a standalone or parent checkpoint, including GLM-5.3-Flash.
 Supply Float32 CTHW patch rows in merge-block order as `hidden_states` and
