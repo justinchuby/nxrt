@@ -248,20 +248,24 @@ pub(super) fn explicit_mixed_cpu_owner(
 fn ordered_closed_region_candidates<'a>(
     graph: &Graph,
     slots: &'a [ProviderPlacement],
-) -> Option<&'a [ProviderPlacement]> {
+) -> Option<(&'a [ProviderPlacement], bool)> {
     let (_, requested) = slots.split_last()?;
-    // Private artifacts and model-local functions need the compatibility
-    // path. A non-Host binding could also trigger a separate Host retry.
-    (!requested.is_empty()
-        && !graph.nodes().is_empty()
-        && crate::hetero::is_plain_region_source(graph)
-        && slots
+    // A non-Host binding could trigger a separate Host retry.
+    if requested.is_empty()
+        || graph.nodes().is_empty()
+        || slots
             .iter()
-            .all(|slot| slot.provider.device_id().is_host_accessible())
-        && requested
+            .any(|slot| !slot.provider.device_id().is_host_accessible())
+        || !requested
             .iter()
-            .all(|slot| crate::hetero::requires_closed_source_regions(slot.provider.as_ref())))
-    .then_some(requested)
+            .all(|slot| crate::hetero::requires_closed_source_regions(slot.provider.as_ref()))
+    {
+        return None;
+    }
+    let plain_source = crate::hetero::is_plain_region_source(graph);
+    // Private artifacts and model-local functions need the compatibility path.
+    (plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(graph))
+        .then_some((requested, plain_source))
 }
 
 #[cfg(test)]
@@ -752,9 +756,10 @@ fn build_ordered_with_policy(
             )
         };
         if !primary_has_legacy_whole_fallback
-            && let Some(requested) = ordered_closed_region_candidates(&graph, &slots)
+            && let Some((requested, plain_source)) =
+                ordered_closed_region_candidates(&graph, &slots)
         {
-            if no_terminal_whole_fallback {
+            if no_terminal_whole_fallback && plain_source {
                 if !graph.model_functions.is_empty() {
                     // This shortcut no longer enters legalization for dormant catalogs.
                     nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
@@ -763,12 +768,12 @@ fn build_ordered_with_policy(
                 // The implicit CPU cannot run the graph alone.
                 return try_device_cover()?.ok_or(primary_decline);
             }
-            if compiled_host_eligible {
+            if compiled_host_eligible && !no_terminal_whole_fallback {
                 let fallback_is_compile_only = selected
                     .fallback_ep
                     .as_deref()
                     .is_some_and(crate::hetero::requires_closed_source_regions);
-                if fallback_is_compile_only {
+                if fallback_is_compile_only && plain_source {
                     // This cohort has no standalone assignment. Preserve the
                     // eligibility of the optional Device retry, not the probe.
                     match crate::hetero::validate_execution_subset(&graph) {

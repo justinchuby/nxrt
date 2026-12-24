@@ -187,7 +187,8 @@ requested candidates offer only compiled Host regions, an explicit Host
 fallback can still complete retained regions. If that closed cover declines,
 the fallback tries the whole graph directly: no requested provider can
 contribute a standalone region to a legacy split or retry a resident Device
-cover.
+cover. The same rule applies to unprepared custom-domain source without live
+function calls. Eligibility for the ordered Device retry is unchanged.
 When both the requested providers and the configured fallback are compile-only,
 an eligible governed Device can retry with its exact Host context before
 whole fallback without running legacy per-node discovery. This preserves
