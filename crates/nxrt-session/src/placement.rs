@@ -1432,6 +1432,14 @@ impl PlacementPlanner {
                 }
             }
         }
+        // Explicit node identities are already resolved in source coordinates.
+        // Structural selectors can also match nodes introduced by expansion.
+        let host_function_source = !unprepared_source
+            && hard
+                .pins
+                .iter()
+                .all(|(selector, _)| matches!(selector, RegionSelector::Nodes(_)))
+            && crate::hetero::is_flat_host_region_source(&source);
         let pinned_exclusive = self
             .candidates
             .iter()
@@ -1444,12 +1452,11 @@ impl PlacementPlanner {
         // the owner just as it does for an exclusive or private-body graph.
         let already_pinned = fully_pinned || (whole_only && !unpinned);
         let pinned_homogeneous_host = !hetero_enabled
-            && unprepared_source
+            && (unprepared_source || host_function_source)
             && pinned_owners.len() == 1
             && self.candidates.iter().any(|candidate| {
                 pinned_owners.contains(&candidate.ep)
-                    && implicit_host_compiler(candidate.provider.as_ref())
-                    && crate::hetero::requires_closed_source_regions(candidate.provider.as_ref())
+                    && compile_only_host_compiler(candidate.provider.as_ref())
             });
         let ownership_pinned = already_pinned || pinned_exclusive || pinned_homogeneous_host;
         let mut excluded_exclusive = false;
@@ -1497,9 +1504,6 @@ impl PlacementPlanner {
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
-        let host_function_source = hard.pins.is_empty()
-            && !unprepared_source
-            && crate::hetero::is_flat_host_region_source(&source);
         let region_only_cohort = (unprepared_source || host_function_source)
             && self
                 .candidates
