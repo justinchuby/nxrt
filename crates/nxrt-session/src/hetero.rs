@@ -1777,18 +1777,13 @@ impl SessionPlan {
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
         mut visit: impl FnMut(HeterogeneousPlan) -> Result<bool>,
     ) -> Result<bool> {
-        let Some((plugin, device_id, _)) = Self::pinned_device_registration(device)? else {
-            return Ok(true);
-        };
-        if !Arc::ptr_eq(plugin.host_context(), &host.provider)
-            || host.provider.requires_exclusive_graph_claim()
-        {
+        if host.provider.requires_exclusive_graph_claim() {
             return Ok(true);
         }
         if placement.len() == graph.num_nodes() && placement.values().all(|owner| *owner == host.ep)
         {
-            // An all-Host assignment needs neither Device geometry nor a
-            // Device capability probe. Use the existing closed Host planner.
+            // An all-Host assignment does not depend on any Device's
+            // negotiation for independent Compile batches.
             let mut candidates = [host.clone()];
             return match plan_ordered_host_cover(
                 graph,
@@ -1807,6 +1802,12 @@ impl SessionPlan {
                 ) => Ok(true),
                 Err(error) => Err(error),
             };
+        }
+        let Some((plugin, device_id, _)) = Self::pinned_device_registration(device)? else {
+            return Ok(true);
+        };
+        if !Arc::ptr_eq(plugin.host_context(), &host.provider) {
+            return Ok(true);
         }
         let mut providers = [host.clone(), device.clone()];
         validate_region_source(graph, &providers, build.limits)?;

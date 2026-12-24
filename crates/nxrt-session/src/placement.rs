@@ -804,25 +804,27 @@ fn resident_device_plugin(
         .filter(|plugin| plugin.spec().contract().resident_binding().is_some())
 }
 
-fn governed_device_host_pair<'a>(
-    first: &'a ProviderPlacement,
-    second: &'a ProviderPlacement,
-) -> Option<(&'a ProviderPlacement, &'a ProviderPlacement)> {
-    let (device, host, plugin) =
-        if let Some(plugin) = resident_device_plugin(first.provider.as_ref()) {
-            (first, second, plugin)
-        } else {
-            (
-                second,
-                first,
-                resident_device_plugin(second.provider.as_ref())?,
-            )
-        };
-    (plugin.is_governed_static_device()
-        && implicit_host_compiler(host.provider.as_ref())
-        && !host.provider.requires_exclusive_graph_claim()
-        && Arc::ptr_eq(plugin.host_context(), &host.provider))
-    .then_some((device, host))
+fn governed_device_cohort_host<'a>(
+    providers: impl Iterator<Item = &'a ProviderPlacement> + Clone,
+) -> Option<&'a ProviderPlacement> {
+    let host = providers
+        .clone()
+        .find(|slot| resident_device_plugin(slot.provider.as_ref()).is_none())?;
+    if !implicit_host_compiler(host.provider.as_ref())
+        || host.provider.requires_exclusive_graph_claim()
+    {
+        return None;
+    }
+    let mut devices = providers.filter(|slot| slot.ep != host.ep).peekable();
+    devices.peek()?;
+    devices
+        .all(|slot| {
+            resident_device_plugin(slot.provider.as_ref()).is_some_and(|plugin| {
+                plugin.requests_governed_device_cover()
+                    && Arc::ptr_eq(plugin.host_context(), &host.provider)
+            })
+        })
+        .then_some(host)
 }
 
 fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
@@ -832,7 +834,7 @@ fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
         && (providers
             .iter()
             .all(|slot| implicit_host_compiler(slot.provider.as_ref()))
-            || matches!(providers, [first, second] if governed_device_host_pair(first, second).is_some()))
+            || governed_device_cohort_host(providers.iter()).is_some())
 }
 
 fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
@@ -1136,8 +1138,9 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
+        let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
         if can_compete && !source.nodes().is_empty() {
-            // Unpinned work may choose an owner only if neither of the
+            // Unpinned work may choose an owner only if none of the
             // remaining providers has a standalone placement alternative.
             let assigned: Vec<_> = providers
                 .iter()
@@ -1149,17 +1152,21 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
-            if let [first, second] = assigned.as_slice()
-                && (fully_pinned
-                    || (!whole_only
-                        && crate::hetero::is_plain_region_source(&source)
-                        && assigned.iter().all(|slot| {
-                            crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                        })))
-                && let Some((device, host)) = governed_device_host_pair(first, second)
-                && [host, device]
+            if (fully_pinned
+                || (!whole_only
+                    && crate::hetero::is_plain_region_source(&source)
+                    && assigned.iter().all(|slot| {
+                        crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
+                    })))
+                && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
+                && assigned
                     .iter()
                     .all(|slot| !restricted_resources(slot.ep, slot.provider.as_ref()))
+                && let devices = assigned
+                    .iter()
+                    .copied()
+                    .filter(|slot| slot.ep != host.ep && fits_pins(host.ep, slot.ep))
+                && let Some(first_device) = devices.clone().next()
             {
                 nxrt_loader::validate_native_source(&source)?;
                 let source_analyses = &*analyses
@@ -1202,17 +1209,23 @@ impl PlacementPlanner {
                                 .is_none()
                             })
                     };
-                    // Try each owner in priority order before the bounded split
-                    // search. A priority-only winner stops discovery immediately.
-                    let proposals = [Some(first.ep), Some(second.ep), None];
+                    // Visit whole-remainder owners in order, then search each
+                    // eligible Device's split alternatives with its exact Host.
+                    // No proposal needs transfers between Device registrations.
+                    let whole = assigned.iter().copied().filter_map(|slot| {
+                        if slot.ep == host.ep {
+                            Some((Some(host.ep), first_device))
+                        } else {
+                            fits_pins(host.ep, slot.ep).then_some((Some(slot.ep), slot))
+                        }
+                    });
+                    let proposals = whole.chain(devices.map(|device| (None, device)));
                     let compare = context.compare_unpinned_covers && !unassigned.is_empty();
                     let mut best: Option<(HeterogeneousPlan, LoweredCoverCost)> = None;
                     let mut selected_by_cost = false;
                     let mut host_work = MixedHostWorkCache::default();
-                    for remainder in
-                        proposals
-                            .into_iter()
-                            .take(if unassigned.is_empty() { 1 } else { 3 })
+                    for (remainder, device) in
+                        proposals.take(if unassigned.is_empty() { 1 } else { usize::MAX })
                     {
                         for &node in &unassigned {
                             if let Some(owner) = remainder {
@@ -1257,7 +1270,8 @@ impl PlacementPlanner {
                         if !admitted {
                             tracing::trace!(
                                 ep = ?remainder,
-                                "no closed Device/Host cover for the pinned remainder"
+                                device_ep = device.ep.0,
+                                "no closed Device/Host cover for the current remainder"
                             );
                         }
                         if !keep_searching {

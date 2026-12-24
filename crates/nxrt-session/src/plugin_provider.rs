@@ -1125,6 +1125,12 @@ impl PluginExecutionProvider {
         )
     }
 
+    pub(crate) fn requests_governed_device_cover(&self) -> bool {
+        matches!(self.device_placement, Some(DevicePlacement::Governed(_)))
+            && self.is_governed_static_device()
+            && !self.has_ep_context_configuration()
+    }
+
     pub(crate) fn has_ep_context_configuration(&self) -> bool {
         self.ep_context_override.is_some()
             || self

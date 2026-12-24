@@ -240,9 +240,17 @@ unassigned, the planner tries the entire remainder with each provider in
 order. With an explicit cost model and `optimization=none`, it compares
 complete lowered region and transfer totals for both whole-remainder
 assignments and bounded split alternatives when those totals are known.
-The same two-provider cohort can select closed covers without pins. An
-explicit placement request without complete calibration takes the first
-admitted cover in provider order, without standalone scoring.
+Explicit placement can also use this search without pins or with multiple
+governed static Device registrations. For work not fully pinned, every
+non-excluded provider must belong to this cohort: the one compile-only Host
+registration or a governed static Device configured for mixed placement
+with that exact Host. If any slot needs a separate placement memory ceiling
+or governed Host custody, this search does not replace existing placement.
+The planner tries whole-remainder owners in provider order, then searches
+each eligible Device's split alternatives in order. Every proposal uses at
+most one Device registration and never introduces a Device-to-Device
+transfer. If no comparable costs are available, the first admitted cover
+wins without standalone scoring.
 The totals include pageable uploads and readbacks for ordinary Host-facing
 Device I/O. A public result already materialized for a Host consumer uses
 that mirror; it does not incur another readback. Missing or lower-bound
@@ -254,8 +262,8 @@ asks Device to confirm the exact complement. Device pins reserve nodes
 without forcing them into one region. Recovery can try other Host selections
 covering the pins or leave optional work to Device. Without a comparable
 priority cover, the first admitted cover wins; the split search then runs
-only if neither provider can take the entire remainder. All split alternatives
-share one Device probe budget, and no region compiles before selection.
+only if no provider can take the entire remainder. Split alternatives for
+each Device share its probe budget, and no region compiles before selection.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured
