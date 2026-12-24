@@ -22952,6 +22952,100 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
     assert_eq!(stats()[3], 1, "an unclaimed source must not reach Compile");
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
     assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 2);
+
+    let (mut symbolic, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    symbolic.set_opset_import("fixture", 1);
+    symbolic.node_mut(writer).set_op_type("Deferred");
+    symbolic.node_mut(writer).set_domain("fixture");
+    let deferred = symbolic.node(writer).outputs()[0].unwrap();
+    symbolic
+        .value_mut(symbolic.inputs()[0])
+        .set_shape(static_shape([2]));
+    symbolic.value_mut(deferred).set_shape(static_shape([2]));
+    let coords = symbolic.node(nonzero).outputs()[0].unwrap();
+    let mut session =
+        build(symbolic.clone()).expect("the symbolic coordinates stay private to Host");
+    let plan = &session.routing().unwrap().program.plan;
+    let [device, host_region] = plan.partitions.as_slice() else {
+        panic!("expected Device computation and private Host coordinates");
+    };
+    assert_eq!(
+        (device.ep, device.nodes.as_slice()),
+        (EpId(1), &[writer][..])
+    );
+    assert!(device.is_compiled_device());
+    assert_eq!(
+        (host_region.ep, host_region.nodes.as_slice()),
+        (EpId(0), &[nonzero, shape][..])
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("only the fixed Device result may cross to Host");
+    };
+    assert_eq!(
+        (transfer.from_ep, transfer.to_ep, transfer.value),
+        (EpId(1), EpId(0), deferred)
+    );
+    assert!(!nxrt_ir::is_fully_static(
+        plan.legalized_graph
+            .as_deref()
+            .unwrap()
+            .value(coords)
+            .shape()
+    ));
+    for (input, count) in [([0., 0.], 1), ([3., 1.], 2)] {
+        let x = Tensor::from_f32(&[2], &input).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+            [1, count]
+        );
+    }
+    drop(session);
+    assert_eq!(stats()[3], 2);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 3);
+
+    let mut container = symbolic.clone();
+    let sequence = container.create_named_value("unused_sequence", DataType::Undefined, vec![]);
+    container
+        .value_mut(sequence)
+        .set_declared_type(Some(nxrt_ir::onnx::TypeProto {
+            value: Some(nxrt_ir::onnx::type_proto::Value::SequenceType(
+                Default::default(),
+            )),
+            ..Default::default()
+        }));
+    let rows = symbolic.intern_symbol("unproved_cut");
+    symbolic.value_mut(deferred).set_shape(vec![rows.into()]);
+    assert!(matches!(
+        build(symbolic),
+        Err(SessionError::OrderedProviderDeclined { reason })
+            if reason.contains("cpu_ep") && reason.contains("Deferred")
+    ));
+    assert_eq!(
+        stats()[3],
+        2,
+        "a symbolic cut must not reach Device Compile"
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 2);
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 4);
+
+    let Err(error) = build(container) else {
+        panic!("source with a declared container unexpectedly built");
+    };
+    assert!(
+        matches!(&error, SessionError::OrderedProviderDeclined { reason }
+            if reason.contains("cpu_ep") && reason.contains("Deferred")),
+        "{error}"
+    );
+    assert_eq!(stats()[3], 2);
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 3);
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 5);
+    assert_eq!(
+        ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT.get(),
+        before + 3,
+        "a declared container must keep legacy discovery before its Device retry"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -748,8 +748,7 @@ fn build_ordered_with_policy(
         }
         let try_device_cover = || {
             #[cfg(test)]
-            crate::hetero::ORDERED_DEVICE_COVER_ATTEMPTS
-                .set(crate::hetero::ORDERED_DEVICE_COVER_ATTEMPTS.get() + 1);
+            crate::hetero::note_ordered_device_cover_attempt();
             mixed::try_build_ordered_device_host_cover(
                 &graph,
                 &weights,
@@ -778,10 +777,21 @@ fn build_ordered_with_policy(
                     crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_some()
                 })
             {
-                match crate::hetero::validate_execution_subset(&graph) {
-                    Ok(()) => {
-                        nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
-                            .graph(&graph, 0)?;
+                match crate::hetero::ordered_legacy_shape_refusal(&graph) {
+                    Ok(shape_refusal)
+                        if shape_refusal.is_none()
+                            || graph
+                                .values()
+                                .values()
+                                .all(|value| value.tensor_shape().is_some()) =>
+                    {
+                        // Only legacy-eligible geometry used to reach
+                        // legalization. Device admission still checks the
+                        // source budget before discovery for all geometry.
+                        if shape_refusal.is_none() {
+                            nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
+                                .graph(&graph, 0)?;
+                        }
                         if let Some(exec) = try_device_cover()? {
                             return Ok(exec);
                         }
@@ -789,7 +799,9 @@ fn build_ordered_with_policy(
                         // decline, but don't query the same Device again.
                         custom_device_declined = true;
                     }
-                    Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {}
+                    // A non-tensor or unknown-rank value isn't a symbolic
+                    // tensor interior. Keep its existing diagnostic path.
+                    Ok(_) | Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {}
                     Err(error) => return Err(error),
                 }
             }

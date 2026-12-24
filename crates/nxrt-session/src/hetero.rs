@@ -4975,8 +4975,27 @@ pub(crate) enum OrderedMixedPlacement {
 std::thread_local! {
     static ORDERED_LEGACY_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static ORDERED_DEVICE_COVER_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SOURCE_LEAF_DISCOVERY_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static PORTABLE_HOST_SOURCE_AUDITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn note_ordered_device_cover_attempt() {
+    ORDERED_DEVICE_COVER_ATTEMPTS.set(ORDERED_DEVICE_COVER_ATTEMPTS.get() + 1);
+    ORDERED_LEGACY_DISCOVERY_AT_DEVICE_ATTEMPT.set(ORDERED_LEGACY_DISCOVERY_CALLS.get());
+}
+
+/// Validate the shared tensor source, then distinguish a legacy-only shape refusal.
+pub(crate) fn ordered_legacy_shape_refusal(graph: &Graph) -> Result<Option<String>> {
+    validate_mixed_tensor_graph(graph)?;
+    match validate_static_values(graph, graph.values().keys()) {
+        Ok(()) => Ok(None),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+            Ok(Some(placement_summary))
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Extracted partitions use per-op kernels, not graph-backed claim artifacts.
@@ -4989,13 +5008,8 @@ pub(crate) fn classify_ordered_mixed_placement(
 ) -> Result<OrderedMixedPlacement> {
     #[cfg(test)]
     ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
-    validate_mixed_tensor_graph(graph)?;
-    match validate_static_values(graph, graph.values().keys()) {
-        Ok(()) => {}
-        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
-            return Ok(OrderedMixedPlacement::NonStaticSource { placement_summary });
-        }
-        Err(error) => return Err(error),
+    if let Some(placement_summary) = ordered_legacy_shape_refusal(graph)? {
+        return Ok(OrderedMixedPlacement::NonStaticSource { placement_summary });
     }
     let decision = classify_placement(graph, providers, limits)?;
     if let PlacementDecision::Heterogeneous(plan) = &decision
