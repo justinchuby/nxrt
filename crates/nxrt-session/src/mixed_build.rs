@@ -49,6 +49,25 @@ pub(crate) fn compiled_host_fallback(
     Ok(Some(fork))
 }
 
+fn eligible_ordered_host_function_offers(
+    graph: &Graph,
+    requested: &[ProviderPlacement],
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> bool {
+    if !crate::hetero::is_flat_host_region_source(graph)
+        || !requested
+            .iter()
+            .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
+    {
+        return false;
+    }
+    if let Err(error) = nxrt_executor::validate_portable_function_expansion(graph, limits) {
+        tracing::trace!(%error, "leaving live function expansion to compatibility placement");
+        return false;
+    }
+    true
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Cold ordered construction reuses the caller's preparation, model path, and load limits"
@@ -78,18 +97,10 @@ pub(super) fn try_build_ordered_host_cover(
     {
         return Ok(None);
     }
-    if nxrt_executor::contains_model_function_calls(graph) {
-        if !crate::hetero::is_flat_host_region_source(graph)
-            || !requested
-                .iter()
-                .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
-        {
-            return Ok(None);
-        }
-        if let Err(error) = nxrt_executor::validate_portable_function_expansion(graph, limits) {
-            tracing::trace!(%error, "leaving live function expansion to compatibility placement");
-            return Ok(None);
-        }
+    if nxrt_executor::contains_model_function_calls(graph)
+        && !eligible_ordered_host_function_offers(graph, requested, limits)
+    {
+        return Ok(None);
     }
     // A whole-only strict Device already declined and cannot offer Host
     // regions or source kernels. A Device that can still offer cuts keeps
@@ -164,12 +175,21 @@ pub(super) fn try_build_homogeneous_host_cover(
             .nodes()
             .values()
             .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
     }
 
     let limits = &selected.load_limits;
+    if nxrt_executor::contains_model_function_calls(graph)
+        && (!ordered
+            || !eligible_ordered_host_function_offers(
+                graph,
+                std::slice::from_ref(&provider),
+                limits,
+            ))
+    {
+        return Ok(None);
+    }
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
     let plan = if ordered {

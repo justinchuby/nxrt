@@ -220,6 +220,9 @@ the compatibility path available.
 Ordinary ordered placement can also use those closed Host offers after
 whole-provider probes decline, when all requested providers are compile-only
 Host compilers and mixed placement is enabled.
+With mixed placement disabled, the ordered retry can still select multiple
+closed offers from one compile-only Host provider. The same cumulative
+expansion limit applies, and offers from different providers never combine.
 For plain sources, legacy discovery skips compile-only leaf queries, including
 when reporting the first uncovered node. With one provider and no preselected
 regions, executor-owned structural operators still work, but do not grant the
