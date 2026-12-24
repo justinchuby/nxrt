@@ -252,6 +252,8 @@ source or querying providers. A clean decline or an unproven budget leaves
 the compatibility path available.
 An exclusive Native CPU cover can retain a verified GGUF call without
 charging its unused portable body expansion.
+For nested graphs, the legalization budget counts one catalog copy per
+inheriting child; a child with its own catalog does not copy its parent's.
 Explicit node-ID pins can constrain these Host covers in the original source
 coordinates. Pins based on structure retain their compatibility path because
 they may match nodes introduced by expansion. With mixed placement disabled,

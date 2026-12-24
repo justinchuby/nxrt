@@ -467,19 +467,32 @@ fn legalize_function_fallbacks(
     for iteration in 0..=max_iterations {
         let declined = declined_function_calls(graph, providers, executor_owns_node);
         if declined.is_empty() {
-            if graph.subgraphs().is_empty() {
-                return Ok(changed);
-            }
-            for function in graph.model_functions.values() {
-                budget.function(function, depth + 1)?;
-            }
-            let model_functions = graph.model_functions.clone();
+            let mut inheritors = graph
+                .subgraphs()
+                .values()
+                .filter(|child| child.model_functions.is_empty())
+                .count();
+            let child_catalog_depth = depth + 2;
+            let mut inherited = if inheritors == 0 {
+                Default::default()
+            } else {
+                for function in graph.model_functions.values() {
+                    budget.function(function, child_catalog_depth)?;
+                }
+                graph.model_functions.clone()
+            };
             for subgraph in graph.subgraph_values_mut() {
                 if subgraph.model_functions.is_empty() {
-                    for function in model_functions.values() {
-                        budget.function(function, depth + 1)?;
-                    }
-                    subgraph.model_functions = model_functions.clone();
+                    inheritors -= 1;
+                    subgraph.model_functions = if inheritors == 0 {
+                        // The final inheriting child takes the snapshot itself.
+                        std::mem::take(&mut inherited)
+                    } else {
+                        for function in inherited.values() {
+                            budget.function(function, child_catalog_depth)?;
+                        }
+                        inherited.clone()
+                    };
                 }
                 changed |= legalize_function_fallbacks(
                     subgraph,

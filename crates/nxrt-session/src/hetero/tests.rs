@@ -1105,6 +1105,103 @@ fn region_legalization_counts_inherited_calls_in_nested_graphs() {
 }
 
 #[test]
+fn nested_function_legalization_counts_one_catalog_per_inheriting_child() {
+    let template = kept_fused_add_relu_graph(false);
+    let function_cost = |g: &Graph| {
+        g.model_functions
+            .values()
+            .map(|f| f.declaration.node.len() + f.body.num_nodes())
+            .sum::<usize>()
+    };
+    let mut provider = AcceleratorEp::new(vec![]);
+    provider.claim_only = vec!["FusedAddRelu"];
+    let providers = [ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(provider),
+    }];
+    let attributes = ["then_branch", "else_branch"];
+    for inheriting in 0..=attributes.len() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 17);
+        graph.set_opset_import("custom.domain", 1);
+        graph.model_functions.clone_from(&template.model_functions);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+        let condition = graph.create_named_value("condition", DataType::Bool, static_shape([]));
+        let y = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+        graph.set_inputs(vec![x, condition]);
+        graph.set_outputs(vec![y]);
+        let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![y]));
+        let inherited_cost = function_cost(&graph);
+        let mut budget = graph.num_nodes() + inherited_cost;
+        let local = ModelFunctionKey::new("custom.domain", "LocalOnly", "");
+        for (index, attribute) in attributes.into_iter().enumerate() {
+            let mut branch = template.clone();
+            branch.set_inputs(Vec::new());
+            if index < inheriting {
+                branch.model_functions.clear();
+                budget += inherited_cost;
+            } else {
+                branch
+                    .model_functions
+                    .insert(local.clone(), add_relu_body("LocalOnly", None));
+            }
+            budget += branch.num_nodes() + function_cost(&branch);
+            graph.set_subgraph(owner, attribute, branch);
+        }
+        let legalize = |max_nodes, max_depth| {
+            nxrt_executor::legalize_for_placement(
+                &graph,
+                &providers,
+                &OnnxLoadLimits {
+                    expanded_nodes: std::num::NonZeroUsize::new(max_nodes).unwrap(),
+                    nesting_depth: std::num::NonZeroUsize::new(max_depth).unwrap(),
+                    ..OnnxLoadLimits::default()
+                },
+                executor_owns_node,
+            )
+        };
+        assert!(matches!(
+            legalize(budget - 1, 2),
+            Err(nxrt_executor::PreparationError::Load(
+                nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    maximum,
+                    ..
+                }
+            )) if maximum == budget - 1
+        ));
+        if inheriting == attributes.len() {
+            assert!(matches!(
+                legalize(budget, 1),
+                Err(nxrt_executor::PreparationError::Load(
+                    nxrt_loader::LoaderError::LoadLimit {
+                        limit: "nesting_depth",
+                        maximum: 1,
+                        requested: 2,
+                    }
+                ))
+            ));
+        }
+        let (source, changed) = legalize(budget, 2)
+            .expect("the budget funds the source and each actual inherited copy");
+        assert!(!changed);
+        assert_eq!(source.model_functions.len(), 1);
+        for (index, attribute) in attributes.into_iter().enumerate() {
+            let branch = &source.subgraphs()[&(owner, attribute.into())];
+            assert_eq!(op_count(branch, "FusedAddRelu"), 1);
+            assert_eq!(
+                branch.model_functions.len(),
+                1 + usize::from(index >= inheriting)
+            );
+            assert_eq!(
+                branch.model_functions.contains_key(&local),
+                index >= inheriting
+            );
+        }
+    }
+}
+
+#[test]
 fn live_function_legalization_only_probes_function_calls() {
     let mut graph = kept_fused_add_relu_graph(true);
     let result = graph.outputs()[0];
