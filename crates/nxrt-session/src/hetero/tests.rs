@@ -8917,6 +8917,98 @@ fn compile_only_host_placement_keeps_private_symbols_inside_selected_regions() {
 }
 
 #[test]
+fn compile_only_host_placement_names_required_hardware_limits() {
+    let graph = build_chain(&["Relu", "Neg"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let unrestricted =
+        EpCandidate::from_provider(EpId(0), linked_compile_only_cpu(&weights, limits));
+    let restricted = EpCandidate::new(
+        EpId(1),
+        linked_compile_only_cpu(&weights, limits),
+        EpHardwareProfile::new("scalar-only Host").with_max_tensor_rank(0),
+    );
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let partial = if crate::session_build::hetero_placement_env_enabled(true) {
+        nodes[1]
+    } else {
+        nodes[0]
+    };
+    for (slots, control, expected_node) in [
+        (vec![restricted.clone()], PlacementControl::new(), nodes[0]),
+        (
+            vec![unrestricted.clone(), restricted.clone()],
+            PlacementControl::new().exclude_ep(EpId(0)),
+            nodes[0],
+        ),
+        (
+            vec![unrestricted.clone(), restricted.clone()],
+            PlacementControl::new().pin_region(
+                crate::RegionSelector::Nodes(nodes.iter().copied().collect()),
+                EpId(1),
+            ),
+            nodes[0],
+        ),
+        (
+            vec![unrestricted.clone(), restricted.clone()],
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1)),
+            partial,
+        ),
+    ] {
+        let error = PlacementPlanner::new(slots)
+            .with_control(control)
+            .plan_for_session(
+                &graph,
+                Some(&weights),
+                &limits,
+                Some(crate::placement::SessionRegionPlanning {
+                    model_path: None,
+                    preparation: crate::PreparationOptions::DISABLED,
+                    weights: &weights,
+                    compare_unpinned_covers: false,
+                }),
+            )
+            .expect_err("the required Host owner cannot admit rank-one tensors");
+        let expected = format!(
+            "source node #{} ({})",
+            expected_node.0,
+            graph.node(expected_node).op_type,
+        );
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains(&expected)
+                    && placement_summary.contains("EpId(1)")
+                    && placement_summary.contains("tensor rank 1")
+                    && placement_summary.contains("limit of 0")),
+            "{error}"
+        );
+    }
+    let plan = PlacementPlanner::new(vec![restricted, unrestricted])
+        .plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                weights: &weights,
+                compare_unpinned_covers: false,
+            }),
+        )
+        .expect("an unpinned hardware decline must leave the complete alternative available");
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert!(
+        plan.heterogeneous
+            .partitions
+            .iter()
+            .all(|region| region.ep == EpId(0))
+    );
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[test]
 fn fixed_compile_only_host_placement_preserves_region_boundary_errors() {
     let mut graph = private_symbolic_host_graph();
     let [nonzero, _] = graph.topological_order().unwrap().try_into().unwrap();
@@ -14204,6 +14296,7 @@ fn compile_only_host_covers_opt_out_child() {
     assert!(!crate::session_build::hetero_placement_env_enabled(true));
     default_explicit_placement_keeps_single_owner_closed_regions();
     default_explicit_placement_prefers_closed_regions_for_standard_onnx_ml();
+    compile_only_host_placement_names_required_hardware_limits();
     costed_compile_only_hosts_select_unpriced_fused_offers_by_priority();
     costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cover();
     compile_only_host_placement_keeps_private_symbols_inside_selected_regions();

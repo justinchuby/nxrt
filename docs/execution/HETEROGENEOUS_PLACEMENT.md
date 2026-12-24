@@ -90,6 +90,9 @@ when the graph cannot split; all effective pins must agree. Explicit resource
 admission can compare such offers across providers without splitting the
 graph. The provider compiles the bodies under the same Host resource scope.
 A partial offer cannot turn a control-flow body into a region boundary.
+In Host cover planning with pins or exclusions, a hardware limit on a required
+owner is reported before asking for offers when there is no standalone
+alternative. An unassigned node can still be covered by another provider.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.
