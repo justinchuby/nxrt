@@ -184,8 +184,12 @@ static OrtStatus *configured(const void *memory, const char *name,
     return NULL;
 }
 
+static size_t retain_fixture_calls;
+size_t fixture_retained_function_checks(void) { return retain_fixture_calls; }
+
 // Deliberately permissive. The runtime must still verify the actual body.
 static uint8_t retain_fixture(const uint8_t *data, size_t bytes, uint64_t opset) {
+    ++retain_fixture_calls;
     return data && bytes && opset == 1 ? 14 : 0;
 }
 
