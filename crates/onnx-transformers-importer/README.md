@@ -690,6 +690,13 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_glm5_next_vision_checkpoint` imports the packed GLM-5 Next vision
+tower from a standalone or parent checkpoint, including GLM-5.3-Flash.
+Supply Float32 CTHW patch rows in merge-block order as `hidden_states` and
+Int64 `grid_thw`; check the input and attention budget with `layout.validate_inputs`.
+The downsampled and merged outputs retain checkpoint dtype. The text decoder
+and multimodal generation are separate.
+
 `import_qwen4_vision_checkpoint` imports the packed vision tower from Qwen4,
 Qwen4-MoE, or Qwen4-Exp standalone or parent checkpoints with scalar patch
 sizes. Pass Float32 CTHW patch rows in merge-block order and Int64 `grid_thw`,

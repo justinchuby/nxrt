@@ -47,6 +47,8 @@ mod electra;
 mod encodec;
 #[path = "support/fnet_native.rs"]
 mod fnet;
+#[path = "support/glm5_next_vision_native.rs"]
+mod glm5_next_vision;
 #[path = "support/glm_image_vq_native.rs"]
 mod glm_image_vq;
 #[path = "support/hifi_gan_native.rs"]

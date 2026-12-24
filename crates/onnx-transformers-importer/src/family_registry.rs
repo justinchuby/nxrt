@@ -153,6 +153,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("gpt_neox").with_causal(|bytes, _| gpt_neox::prepare(bytes)),
     FamilyRegistration::new("gptj").with_causal(|bytes, _| gpt::prepare_gptj(bytes)),
     crate::glm_image_vq::REGISTRATION,
+    crate::vision::glm_axial_vision::NEXT,
+    crate::vision::glm_axial_vision::PARENT,
     crate::encoder::postnorm_rotary::GTE,
     crate::encoder::postnorm_rotary::JINA,
     crate::encoder::postnorm_rotary::NOMIC,
