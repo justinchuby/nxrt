@@ -1474,7 +1474,9 @@ impl PlacementPlanner {
         );
         let mut offers = match result {
             Ok(offers) => offers,
-            Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+            Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
+                if !region_only_comparison =>
+            {
                 tracing::trace!(%error, "declining Host offer discovery");
                 return Ok(None);
             }
@@ -1551,7 +1553,9 @@ impl PlacementPlanner {
                     selected_by_cost: false,
                 }))
             }
-            Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. }) => {
+            Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
+                if !region_only_comparison =>
+            {
                 tracing::trace!(%error, "declining Host cover");
                 Ok(None)
             }
