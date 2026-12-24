@@ -698,21 +698,21 @@ fn build_ordered_with_policy(
     if (split_eligible && !hetero_enabled)
         || (can_recover_host_cover && !graph.subgraphs().is_empty())
     {
-        for (index, provider) in std::iter::once(&primary).chain(&additional).enumerate() {
-            let ep = EpId(index as u32);
-            if let Some(exec) = mixed::try_build_homogeneous_host_cover(
-                &graph,
-                &weights,
-                ProviderPlacement {
-                    ep,
-                    provider: Arc::clone(provider),
-                },
-                whole(Selection::Ordered(ep)),
-                &selected,
-                mixed::HomogeneousHostSearch::PreferWhole,
-            )? {
-                return Ok(exec);
-            }
+        let providers = std::iter::once(&primary)
+            .chain(&additional)
+            .zip(0_u32..)
+            .map(|(provider, id)| ProviderPlacement {
+                ep: EpId(id),
+                provider: Arc::clone(provider),
+            });
+        if let Some(exec) = mixed::try_build_ordered_homogeneous_host_cover(
+            &graph,
+            &weights,
+            providers,
+            placement_mode,
+            &selected,
+        )? {
+            return Ok(exec);
         }
     }
     let mut use_configured_whole_fallback = false;

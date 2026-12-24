@@ -14359,6 +14359,7 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         compiled: Arc<AtomicUsize>,
         whole_prepares: Arc<AtomicBool>,
         fail_compile: Arc<AtomicBool>,
+        partial_only: bool,
     }
 
     impl nxrt_ep_api::GraphKernelCompiler for OverlappingOffers {
@@ -14389,8 +14390,13 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             if self.whole_prepares.load(Ordering::SeqCst) {
                 candidates.swap(0, 1);
             }
+            let candidates = if self.partial_only {
+                &candidates[..1]
+            } else {
+                &candidates[..]
+            };
             Ok(candidates
-                .into_iter()
+                .iter()
                 .map(|members| {
                     SourceRegionClaim::from_membership(&view, members, |node| {
                         members.contains(&node)
@@ -14449,23 +14455,29 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     let compiled = Arc::new(AtomicUsize::new(0));
     let whole_prepares = Arc::new(AtomicBool::new(false));
     let fail_compile = Arc::new(AtomicBool::new(false));
-    let cpu: Arc<dyn ExecutionProvider> = Arc::new(
-        CpuExecutionProvider::initialized_with_resources(Default::default())
-            .unwrap()
-            .with_host_region_compiler(Arc::new(OverlappingOffers {
-                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-                discovered: discovered.clone(),
-                compiled: compiled.clone(),
-                whole_prepares: whole_prepares.clone(),
-                fail_compile: fail_compile.clone(),
-            })),
-    );
+    let make_provider = |partial_only, discovered, compiled| -> Arc<dyn ExecutionProvider> {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(OverlappingOffers {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    discovered,
+                    compiled,
+                    whole_prepares: whole_prepares.clone(),
+                    fail_compile: fail_compile.clone(),
+                    partial_only,
+                })),
+        )
+    };
+    let declined_discovery = Arc::new(AtomicUsize::new(0));
+    let declined_compile = Arc::new(AtomicUsize::new(0));
+    let first = make_provider(true, declined_discovery.clone(), declined_compile.clone());
+    let cpu = make_provider(false, discovered.clone(), compiled.clone());
     let build = |ordered, hetero, limits| {
-        let order = crate::ExecutionProviderOrder::new(cpu.clone());
         let order = if ordered {
-            order.then(accel_slot(1, vec![]).provider)
+            crate::ExecutionProviderOrder::new(first.clone()).then(cpu.clone())
         } else {
-            order
+            crate::ExecutionProviderOrder::new(cpu.clone())
         };
         crate::session_build::build_ordered_with_mode(
             graph.clone(),
@@ -14484,6 +14496,8 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     };
     let x = Tensor::from_f32(&[4], &[-2., 4., -5., 100.]).unwrap();
     for (ordered, hetero) in [(false, true), (false, false), (true, false)] {
+        let before_audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+        let before_declined_discovery = declined_discovery.load(Ordering::SeqCst);
         let before_discovery = discovered.load(Ordering::SeqCst);
         let before = compiled.load(Ordering::SeqCst);
         let mut session = build(ordered, hetero, &limits)
@@ -14492,11 +14506,17 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         let [prefix, tail] = plan.partitions.as_slice() else {
             panic!("expected the schedulable same-provider cover");
         };
-        assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &[call][..]));
-        assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(0), &[neg, abs][..]));
+        let owner = EpId(u32::from(ordered));
+        assert_eq!((prefix.ep, prefix.nodes.as_slice()), (owner, &[call][..]));
+        assert_eq!((tail.ep, tail.nodes.as_slice()), (owner, &[neg, abs][..]));
         assert!(plan.transfers.is_empty());
         assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
         assert_eq!(discovered.load(Ordering::SeqCst), before_discovery + 1);
+        assert_eq!(
+            declined_discovery.load(Ordering::SeqCst),
+            before_declined_discovery + usize::from(ordered)
+        );
+        assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), before_audits + 1);
         assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
         assert_eq!(
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
@@ -14517,8 +14537,37 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
             ));
         }
         assert_eq!(discovered.load(Ordering::SeqCst), before_discovery + 1);
+        assert_eq!(
+            declined_discovery.load(Ordering::SeqCst),
+            before_declined_discovery + usize::from(ordered)
+        );
+        assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), before_audits + 2);
         assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
     }
+    assert_eq!(declined_compile.load(Ordering::SeqCst), 0);
+
+    let mut legacy = AcceleratorEp::new(vec![]);
+    legacy.device = DeviceId::cpu();
+    legacy.legacy_optimizer_decline = Some("fixture legacy provider declines the whole graph");
+    let legacy_offers = ModelPathLog::default();
+    legacy.host_model_paths = Some(legacy_offers.clone());
+    let before_audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    let decline = crate::session_build::build_ordered_with_mode(
+        graph.clone(),
+        weights.clone(),
+        crate::ExecutionProviderOrder::new(Arc::new(legacy)).then(accel_slot(1, vec![]).provider),
+        false,
+        false,
+        None,
+        None,
+        &limits,
+    );
+    assert!(matches!(
+        decline,
+        Err(SessionError::OrderedProviderDeclined { .. })
+    ));
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), before_audits);
+    assert!(legacy_offers.lock().unwrap().is_empty());
 
     whole_prepares.store(true, Ordering::SeqCst);
     let before_discovery = discovered.load(Ordering::SeqCst);

@@ -49,18 +49,13 @@ pub(crate) fn compiled_host_fallback(
     Ok(Some(fork))
 }
 
-fn eligible_host_function_offers(
-    graph: &Graph,
-    requested: &[ProviderPlacement],
-    limits: &nxrt_loader::OnnxLoadLimits,
-) -> bool {
-    if !crate::hetero::is_flat_host_region_source(graph)
-        || !requested
-            .iter()
-            .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
-    {
+fn audit_portable_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
+    if !crate::hetero::is_flat_host_region_source(graph) {
         return false;
     }
+    #[cfg(test)]
+    crate::hetero::PORTABLE_HOST_SOURCE_AUDITS
+        .set(crate::hetero::PORTABLE_HOST_SOURCE_AUDITS.get() + 1);
     if let Err(error) = nxrt_executor::validate_portable_function_expansion(graph, limits) {
         tracing::trace!(%error, "leaving live function expansion to compatibility placement");
         return false;
@@ -98,7 +93,10 @@ pub(super) fn try_build_ordered_host_cover(
         return Ok(None);
     }
     if nxrt_executor::contains_model_function_calls(graph)
-        && !eligible_host_function_offers(graph, requested, limits)
+        && (!requested
+            .iter()
+            .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
+            || !audit_portable_host_source(graph, limits))
     {
         return Ok(None);
     }
@@ -154,15 +152,44 @@ pub(super) fn try_build_ordered_host_cover(
     )
 }
 
-pub(super) fn try_build_homogeneous_host_cover(
+pub(super) fn try_build_ordered_homogeneous_host_cover(
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    providers: impl IntoIterator<Item = ProviderPlacement>,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<Option<SessionPlan>> {
+    // Neither the source nor the caller's expansion limits change between providers.
+    let audit = std::cell::OnceCell::new();
+    for provider in providers {
+        let mode = BuildPlacement {
+            selection: Selection::Ordered(provider.ep),
+            hetero_enabled: false,
+            ..mode
+        };
+        if let Some(session) = try_build_homogeneous_host_cover(
+            graph,
+            weights,
+            provider,
+            mode,
+            selected,
+            HomogeneousHostSearch::PreferWhole(&audit),
+        )? {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
+}
+
+fn try_build_homogeneous_host_cover(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     provider: ProviderPlacement,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
-    search: HomogeneousHostSearch,
+    search: HomogeneousHostSearch<'_>,
 ) -> Result<Option<SessionPlan>> {
-    let prefer_whole = matches!(search, HomogeneousHostSearch::PreferWhole);
+    let prefer_whole = matches!(search, HomogeneousHostSearch::PreferWhole(_));
     let Some(compiler) = provider.provider.host_region_compiler() else {
         return Ok(None);
     };
@@ -178,11 +205,15 @@ pub(super) fn try_build_homogeneous_host_cover(
     }
 
     let limits = &selected.load_limits;
-    if nxrt_executor::contains_model_function_calls(graph)
-        && (!prefer_whole
-            || !eligible_host_function_offers(graph, std::slice::from_ref(&provider), limits))
-    {
-        return Ok(None);
+    if nxrt_executor::contains_model_function_calls(graph) {
+        let HomogeneousHostSearch::PreferWhole(audit) = search else {
+            return Ok(None);
+        };
+        if !crate::placement::compile_only_host_compiler(provider.provider.as_ref())
+            || !*audit.get_or_init(|| audit_portable_host_source(graph, limits))
+        {
+            return Ok(None);
+        }
     }
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
@@ -240,8 +271,8 @@ pub(super) fn try_build_homogeneous_host_cover(
     }
 }
 
-pub(super) enum HomogeneousHostSearch {
-    PreferWhole,
+enum HomogeneousHostSearch<'a> {
+    PreferWhole(&'a std::cell::OnceCell<bool>),
     Automatic,
 }
 
@@ -583,7 +614,7 @@ pub(super) fn build_with_placement(
                     },
                     placement_mode,
                     &selected,
-                    HomogeneousHostSearch::PreferWhole,
+                    HomogeneousHostSearch::PreferWhole(&std::cell::OnceCell::new()),
                 )?
                 .ok_or(decline)
             }
