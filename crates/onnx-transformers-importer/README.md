@@ -690,6 +690,14 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_nemotron_rotary_audio_checkpoint` imports the Nemotron 3.5 Transcribe
+ASR, diarization, or word-timestamp feature transformer from a standalone or
+parent checkpoint. The parent defaults to ASR; choose another tower with
+`NemotronRotaryAudioPorts::component`. These graphs consume Float32 mel frames
+or encoder embeddings, retain original weight storage, and return final
+features. They do not perform transcription, speaker assignment, or CTC
+timestamp decoding.
+
 `import_muse_spark_audio_checkpoint` imports the Muse Spark waveform tower
 from standalone or parent SafeTensors. Pass preprocessed mono `input_values`
 as `[batch, samples]` in the returned Float32 or BFloat16 dtype. Every chunk

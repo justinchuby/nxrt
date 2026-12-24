@@ -73,6 +73,8 @@ mod modernbert;
 mod mpnet;
 #[path = "support/muse_spark_audio_native.rs"]
 mod muse_spark_audio;
+#[path = "support/nemotron_rotary_audio_native.rs"]
+mod nemotron_rotary_audio;
 #[path = "support/poolformer_native.rs"]
 mod poolformer;
 #[path = "support/postnorm_rotary_native.rs"]
