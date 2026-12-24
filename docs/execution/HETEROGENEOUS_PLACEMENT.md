@@ -311,7 +311,8 @@ the resulting cover still honors every pin. A single whole-source offer is not
 reprobed here. Several disjoint offers may cover the entire source and spend
 one confirmation probe per offer even if all confirm and leave no Host remainder.
 Automatic Device discovery retains the legacy singleton probe for unadvertised
-regions but does not repeat a clean decline on identical ordered ports. For
+regions. Neither singleton recovery nor coalescing retries a declined raw
+offer with identical membership and ordered ports. For
 static Device registrations, a boundary without a nonempty, addressable
 static Device tensor representation does not spend an exact confirmation
 probe. Private symbolic interiors can still be part of a fixed cut.

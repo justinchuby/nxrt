@@ -24,8 +24,13 @@ static bool deferred_negates;
 static bool offer_empty_claim;
 void fixture_offer_empty_claim(void) { offer_empty_claim = true; }
 static bool offer_neg_pair;
+static bool offer_neg_pair_only_on_source;
 static size_t neg_pair_confirmations;
 void fixture_offer_neg_pair(void) { offer_neg_pair = true; }
+void fixture_offer_neg_pair_only_on_source(void) {
+    offer_neg_pair = true;
+    offer_neg_pair_only_on_source = true;
+}
 size_t fixture_neg_pair_confirmations(void) { return neg_pair_confirmations; }
 static bool offer_all_profile_nodes;
 void fixture_offer_all_profile_nodes(void) { offer_all_profile_nodes = true; }
@@ -197,7 +202,7 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     }
     if (offer_empty_claim)
         return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, NULL, 0, NULL);
-    if (offer_neg_pair) {
+    if (offer_neg_pair && (!offer_neg_pair_only_on_source || count > 1)) {
         const OrtNode *pair[2];
         size_t used = 0;
         for (size_t i = 0; i < count && used < 2; ++i) {
@@ -208,8 +213,11 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
         }
         if (used != 2)
             return NULL;
-        if (count == 2)
+        if (count == 2) {
             ++neg_pair_confirmations;
+            if (offer_neg_pair_only_on_source)
+                return NULL;
+        }
         return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, pair, 2, NULL);
     }
     if (reports_device_work && deferred_relu && count == 1) {

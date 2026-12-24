@@ -783,8 +783,25 @@ impl PluginExecutionProvider {
         let mut claims = Vec::new();
         let mut offers = Vec::new();
         let mut members = std::collections::HashMap::new();
-        let mut declined_singletons = std::collections::HashMap::new();
-        for candidate in candidates {
+        let mut declined_raw = std::collections::HashMap::new();
+        let repeated_raw_decline = |declined: &std::collections::HashMap<NodeId, SubgraphClaim>,
+                                    nodes: &[NodeId],
+                                    inputs: &[ValueId],
+                                    outputs: &[ValueId]| {
+            nodes
+                .iter()
+                .min()
+                .and_then(|id| declined.get(id))
+                .is_some_and(|claim| {
+                    claim.input_values == inputs
+                        && claim.output_values == outputs
+                        && claim.node_ids.len() == nodes.len()
+                        && nodes
+                            .iter()
+                            .all(|id| claim.node_ids.binary_search(id).is_ok())
+                })
+        };
+        for mut candidate in candidates {
             if remaining_probes == 0 {
                 break;
             }
@@ -795,8 +812,9 @@ impl PluginExecutionProvider {
                 members.extend(candidate.node_ids.iter().map(|&id| (id, offers.len())));
                 claims.push(candidate);
                 offers.push(Some(offer));
-            } else if let &[node] = candidate.node_ids.as_slice() {
-                declined_singletons.insert(node, (candidate.input_values, candidate.output_values));
+            } else {
+                candidate.node_ids.sort_unstable();
+                declined_raw.insert(candidate.node_ids[0], candidate);
             }
         }
         for index in view.nodes() {
@@ -811,12 +829,12 @@ impl PluginExecutionProvider {
             // never claimed in source coordinates.
             let singleton =
                 SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
-            if declined_singletons
-                .get(&id)
-                .is_some_and(|(inputs, outputs)| {
-                    *inputs == singleton.input_values && *outputs == singleton.output_values
-                })
-            {
+            if repeated_raw_decline(
+                &declined_raw,
+                &singleton.node_ids,
+                &singleton.input_values,
+                &singleton.output_values,
+            ) {
                 continue;
             }
             let candidate = SubgraphClaim {
@@ -850,6 +868,12 @@ impl PluginExecutionProvider {
             components.sort_unstable();
             components.dedup();
             if components.len() > 1
+                && !repeated_raw_decline(
+                    &declined_raw,
+                    &candidate.node_ids,
+                    &candidate.input_values,
+                    &candidate.output_values,
+                )
                 && let Some(offer) = confirm(&candidate, &mut remaining_probes)?
             {
                 result.push(offer);
