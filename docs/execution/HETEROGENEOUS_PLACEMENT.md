@@ -227,7 +227,8 @@ Explicit placement can compare closed Host covers for unprepared custom-domain
 source when all eligible providers are compile-only. Owners and pins still
 apply to the original source nodes. A fixed or exclusive compile-only Host
 reports the cover's boundary or coverage error instead of falling back to a
-generic missing-leaf diagnostic.
+generic missing-leaf diagnostic. A fixed strict Device likewise reports
+unsupported source geometry after validating the caller's pins.
 An unpinned or partially pinned governed Device and its exact compile-only
 Host context can also compete for such a cover, using the Device's confirmed
 claims. Partial pins propagate across non-fixed edges that cannot be cut;

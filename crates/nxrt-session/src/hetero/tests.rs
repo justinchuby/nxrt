@@ -22128,50 +22128,51 @@ fn exclusive_standard_device_keeps_its_factory_and_reports_the_compiled_ordinal(
         )
     };
 
-    let mut invalid = build_chain(&["Relu", "Relu"]);
-    let rows = invalid.intern_symbol("rows");
-    let input_id = invalid.inputs()[0];
-    invalid.value_mut(input_id).set_shape(vec![rows.into()]);
-    let all_nodes = invalid.nodes().keys().collect();
-    for control in [
-        PlacementControl::new().require_exclusive(slot),
-        PlacementControl::new().exclude_ep(EpId(0)),
-        PlacementControl::new().pin_region(crate::RegionSelector::Nodes(all_nodes), slot),
-    ] {
-        let error = build_with_control(
-            invalid.clone(),
+    let (graph, writer) = deferred_device_graph();
+    for mut invalid in [build_chain(&["Relu", "Relu"]), graph.clone()] {
+        let rows = invalid.intern_symbol("rows");
+        let input_id = invalid.inputs()[0];
+        invalid.value_mut(input_id).set_shape(vec![rows.into()]);
+        let all_nodes = invalid.nodes().keys().collect();
+        for control in [
+            PlacementControl::new().require_exclusive(slot),
+            PlacementControl::new().exclude_ep(EpId(0)),
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes(all_nodes), slot),
+        ] {
+            let error = build_with_control(
+                invalid.clone(),
+                plugin(PluginDeviceEnumeration::Plugin, None),
+                control,
+            )
+            .err()
+            .expect("static Device cannot bind a symbolic public input");
+            assert!(
+                matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                    if placement_summary.contains("(x) has unknown rank or symbolic shape")
+                        && placement_summary.contains("Specialize this value")),
+                "{error}"
+            );
+        }
+        let stale = build_with_control(
+            invalid,
             plugin(PluginDeviceEnumeration::Plugin, None),
-            control,
+            PlacementControl::new()
+                .require_exclusive(slot)
+                .pin_region(crate::RegionSelector::Nodes([NodeId(99)].into()), slot),
         )
         .err()
-        .expect("static Device cannot bind a symbolic public input");
+        .expect("pin validation must precede the fixed-port error");
         assert!(
-            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                if placement_summary.contains("(x) has unknown rank or symbolic shape")
-                    && placement_summary.contains("Specialize this value")),
-            "{error}"
+            stale.to_string().contains("stale or missing node"),
+            "{stale}"
         );
     }
-    let stale = build_with_control(
-        invalid,
-        plugin(PluginDeviceEnumeration::Plugin, None),
-        PlacementControl::new()
-            .require_exclusive(slot)
-            .pin_region(crate::RegionSelector::Nodes([NodeId(99)].into()), slot),
-    )
-    .err()
-    .expect("pin validation must precede the fixed-port error");
-    assert!(
-        stale.to_string().contains("stale or missing node"),
-        "{stale}"
-    );
     assert_eq!(
         stats(),
         [0; 3],
         "invalid boundaries do not reach the factory"
     );
 
-    let (graph, writer) = deferred_device_graph();
     let self_enumerated = PluginDeviceEnumeration::Plugin;
     let device = DeviceId::new(DeviceType::Custom(42), 7);
     let input = Tensor::from_f32(&[1], &[4.]).unwrap();
