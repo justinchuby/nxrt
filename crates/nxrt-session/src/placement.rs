@@ -1090,6 +1090,15 @@ impl PlacementPlanner {
             .iter()
             .map(|candidate| (candidate.ep, candidate))
             .collect();
+        // A compile-only cohort has no legacy leaf assignment to preserve.
+        // Compare its complete covers even when an EP only offers fused
+        // regions or cannot report comparable work.
+        let region_only_comparison = fixed_owner.is_none()
+            && unpinned
+            && crate::hetero::is_plain_region_source(&source)
+            && owners.iter().all(|ep| {
+                crate::hetero::requires_closed_source_regions(candidates[ep].provider.as_ref())
+            });
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
@@ -1162,7 +1171,8 @@ impl PlacementPlanner {
             }
             Err(error) => return Err(error),
         };
-        let mut requires_priced_cover = (unpinned || excluded_exclusive) && fixed_owner.is_none();
+        let mut requires_priced_cover =
+            !region_only_comparison && (unpinned || excluded_exclusive) && fixed_owner.is_none();
         // Exclusive providers cannot donate independent work. Compare their
         // whole programs without dropping any eligible owner from the baseline.
         if !whole_program_owners.is_empty()
@@ -1171,7 +1181,11 @@ impl PlacementPlanner {
             tracing::trace!("keeping legacy placement for incomplete whole Host offers");
             return Ok(None);
         }
-        if !ownership_pinned && owners.len() > 1 && !owners.is_subset(&whole_program_owners) {
+        if !region_only_comparison
+            && !ownership_pinned
+            && owners.len() > 1
+            && !owners.is_subset(&whole_program_owners)
+        {
             // Prove the region search can represent the existing independent
             // assignments without asking providers about standalone kernels.
             let Some(basis) = offers.independent_node_offers(&constraints.pinned_nodes)? else {
