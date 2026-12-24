@@ -756,7 +756,7 @@ pub(super) struct TensorSpec {
 }
 
 impl TensorSpec {
-    fn new(graph: &Graph, id: ValueId) -> Result<Self> {
+    pub(super) fn new(graph: &Graph, id: ValueId) -> Result<Self> {
         TensorShape::new(graph, id)?.resolve(&HashMap::new(), false)
     }
 }
