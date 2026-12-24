@@ -610,11 +610,11 @@ impl HostRegionCompiler for CpuExecutionProvider {
             .map(|id| {
                 let node = lowered.node(id);
                 // CPU scoped passes still run under required-only compilation.
-                // A body containing only Add and Relu cannot trigger their
+                // A body containing only Add, Relu, and Sqrt cannot trigger their
                 // fusions; other bodies need a report from after those passes.
                 if node.has_runtime_artifact()
                     || !node.is_default_domain()
-                    || !matches!(node.op_type.as_str(), "Add" | "Relu")
+                    || !matches!(node.op_type.as_str(), "Add" | "Relu" | "Sqrt")
                 {
                     return None;
                 }

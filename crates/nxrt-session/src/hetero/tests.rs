@@ -7214,6 +7214,49 @@ fn host_cover_discovery_keeps_one_residual_for_identical_members_and_ports() {
 }
 
 #[test]
+fn linked_cpu_host_work_prices_dense_sqrt() {
+    let graph = build_chain(&["Relu", "Sqrt"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let offers = HostRegionOffers::query(
+        &graph,
+        weights.clone(),
+        None,
+        vec![EpCandidate::from_provider(
+            EpId(0),
+            linked_compile_only_cpu(&weights, limits),
+        )],
+        &limits,
+    )
+    .unwrap();
+    let [offer] = offers.offers() else {
+        panic!("one closed CPU offer should cover ReLU and Sqrt");
+    };
+    let work = offer
+        .claim()
+        .lowered_work
+        .as_deref()
+        .expect("both CPU unary kernels report work");
+    assert_eq!(work.len(), 2);
+    for kernel in work {
+        assert_eq!(kernel.bytes_moved, 32);
+        assert_eq!(kernel.flops, Some(4));
+        assert_eq!(kernel.launch_count, 0);
+    }
+    let chosen = offers
+        .search(PlacementCostModel::new(), PlacementControl::new(), |_| {
+            Ok(true)
+        })
+        .unwrap();
+    let mut session = chosen.into_session().unwrap();
+    let x = Tensor::from_f32(&[4], &[-3., 0., 4., 9.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 0., 2., 3.]
+    );
+}
+
+#[test]
 fn linked_cpu_host_work_prices_only_supported_private_bodies() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 13);

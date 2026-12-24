@@ -195,6 +195,8 @@ compiled-cover pricing.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.
+For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work
+from both the CPU Host compiler and a governed CUDA registration.
 If that comparison cannot admit a cover, it reports the region discovery
 or selection failure instead of retrying standalone placement.
 An intermediate with symbolic extents does not force whole-graph placement:

@@ -3809,7 +3809,7 @@ fn governed_cuda_compares_costed_unary_region_with_host() -> Result<(), Box<dyn 
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
     source.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![clamped]));
-    let sqrt = source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(clamped)], vec![y]));
+    source.insert_node(Node::new(NodeId(0), "Sqrt", vec![Some(clamped)], vec![y]));
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
     let offers = cuda.strict_device_region_offers(&source, &resolver, None, &[])?;
     let [offer] = offers.as_slice() else {
@@ -3831,21 +3831,6 @@ fn governed_cuda_compares_costed_unary_region_with_host() -> Result<(), Box<dyn 
     drop(offers);
 
     let input = Tensor::from_f32(&[4], &[-3., 0., 4., 9.])?;
-    let mut unary_session = InferenceSession::builder()
-        .model_graph(source.clone(), weights.clone())
-        .execution_provider(cuda.clone())
-        .option("optimization", "none")
-        .build()?;
-    assert_eq!(
-        unary_session.run(&[("x", &input)])?[0].to_vec_f32(),
-        [0., 0., 2., 3.]
-    );
-    drop(unary_session);
-    assert_eq!(ledger.used(Tier::Device), 0);
-
-    // Both providers can price the comparison graph. CPU does not yet
-    // report lowered Sqrt work, so it cannot rank the original graph.
-    source.node_mut(sqrt).set_op_type("Relu");
     let host_key = DeviceKey::cpu();
     let cuda_key = DeviceKey::from(DeviceId::new(DeviceType::Cuda, 0));
     let mut model = PlacementCostModel::new();
@@ -3911,7 +3896,7 @@ fn governed_cuda_compares_costed_unary_region_with_host() -> Result<(), Box<dyn 
         }
         assert_eq!(
             session.run(&[("x", &input)])?[0].to_vec_f32(),
-            [0., 0., 4., 9.]
+            [0., 0., 2., 3.]
         );
         drop(session);
         assert_eq!(ledger.used(Tier::Device), 0);
