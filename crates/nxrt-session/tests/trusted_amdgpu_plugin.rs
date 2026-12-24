@@ -1047,12 +1047,24 @@ fn check_rocm_unpinned_whole_covers(
 
     let mut source = Graph::new();
     source.set_opset_import("", opset);
-    let [x, y] = ["x", "y"]
+    let [x, doubled, difference, y] = ["x", "doubled", "difference", "y"]
         .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
     source.set_inputs(vec![x]);
     source.set_outputs(vec![y]);
-    source.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+    for (op, inputs, output) in [
+        ("Add", [x, x], doubled),
+        ("Sub", [doubled, x], difference),
+        ("Mul", [difference, doubled], y),
+    ] {
+        source.insert_node(Node::new(
+            NodeId(0),
+            op,
+            inputs.map(Some).to_vec(),
+            vec![output],
+        ));
+    }
     for (calibration, on_device) in cases {
+        let comparison_requested = calibration.is_some();
         let mut builder = InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(order.clone())
@@ -1076,6 +1088,9 @@ fn check_rocm_unpinned_whole_covers(
             },
         );
         assert_eq!(report.selected_by_region_cost, on_device);
+        if comparison_requested {
+            assert!(report.total_estimated_time.is_some());
+        }
         assert_eq!(
             report.public_device_copies.len(),
             if on_device { 2 } else { 0 }
@@ -1087,7 +1102,7 @@ fn check_rocm_unpinned_whole_covers(
                 .all(|ledger| ledger.used(nxrt_memory_api::Tier::Device) == 0)
         );
         let x = Tensor::from_f32(&[2], &[-3., 2.])?;
-        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [-6., 4.]);
+        assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [18., 8.]);
         drop(session);
         assert!(
             ledgers
