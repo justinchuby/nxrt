@@ -25,11 +25,11 @@ use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
 
 use nxrt_ep_api::standard_math::{Scan, validate};
 use nxrt_ep_api::{
-    CaptureSupport, DeviceGraphResource, EpError, Kernel, KernelFactory, Result, TensorMetadata,
-    TensorMut, TensorView,
+    CaptureSupport, DeviceGraphResource, EpError, Kernel, KernelFactory, KernelStructure, Result,
+    TensorMetadata, TensorMut, TensorView,
 };
 use nxrt_ir::standard_math::Math;
-use nxrt_ir::{Attribute, DataType, Node, Shape};
+use nxrt_ir::{Attribute, DataType, Graph, Node, Shape};
 
 use crate::device_metadata::{DeviceMetadataCache, WarmMetadata, publish_metadata_candidate};
 use crate::error::{driver_err, not_implemented};
@@ -421,6 +421,41 @@ impl UnaryOp {
             UnaryOp::Gelu | UnaryOp::StandardGeluExact | UnaryOp::StandardGeluTanh => "Gelu",
         }
     }
+}
+
+pub(crate) fn lowered_relu_work(graph: &Graph, node: &Node) -> Option<KernelStructure> {
+    if !node.is_default_domain()
+        || node.op_type != UnaryOp::Relu.op_name()
+        || graph.effective_opset(node) != Some(nxrt_ep_ops::current_node::CURRENT_OPSET)
+        || node.has_runtime_artifact()
+    {
+        return None;
+    }
+    let ([Some(input)], [Some(output)]) = (node.inputs(), node.outputs()) else {
+        return None;
+    };
+    let [input, output] = [*input, *output].map(|id| graph.value(id));
+    let shape = input.tensor_shape()?;
+    if [input, output].iter().any(|value| {
+        value.tensor_dtype() != Some(DataType::Float32)
+            || value.layout.strides.is_some()
+            || value.tensor_shape() != Some(shape)
+    }) {
+        return None;
+    }
+    let elements = shape.iter().try_fold(1_u64, |n, dim| {
+        n.checked_mul(u64::try_from(dim.as_static()?).ok()?)
+    })?;
+    if elements == 0 {
+        return None;
+    }
+    // The CUDA unary kernel reads and writes one FP32 element in one launch.
+    // Count one pointwise operation per element, as its kernel trace does.
+    Some(
+        KernelStructure::from_bytes(elements.checked_mul(8)?)
+            .with_flops(elements)
+            .with_compute_dtype(DataType::Float32),
+    )
 }
 
 /// A supported elementwise binary op and its NVRTC entry point.
@@ -1278,6 +1313,32 @@ mod tests {
     use half::{bf16, f16};
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::DeviceId;
+
+    #[test]
+    fn lowered_relu_work_requires_nonempty_fixed_fp32_tensors() {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", nxrt_ep_ops::current_node::CURRENT_OPSET);
+        let dynamic = graph.intern_symbol("rows");
+        for (dtype, dim, reports_work) in [
+            (DataType::Float32, nxrt_ir::Dim::Static(4), true),
+            (DataType::Float32, nxrt_ir::Dim::Static(0), false),
+            (DataType::Float32, nxrt_ir::Dim::Symbolic(dynamic), false),
+            (DataType::Float16, nxrt_ir::Dim::Static(4), false),
+        ] {
+            let input = graph.create_value(dtype, vec![dim]);
+            let output = graph.create_value(dtype, vec![dim]);
+            let node = graph.insert_node(Node::new(
+                nxrt_ir::NodeId(0),
+                "Relu",
+                vec![Some(input)],
+                vec![output],
+            ));
+            assert_eq!(
+                lowered_relu_work(&graph, graph.node(node)).is_some(),
+                reports_work
+            );
+        }
+    }
 
     #[test]
     fn unary_entry_points_are_distinct_and_named() {

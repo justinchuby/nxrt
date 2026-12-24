@@ -199,6 +199,21 @@ impl ExecutionProvider for CudaExecutionProvider {
         Ok(Some(graph))
     }
 
+    fn lowered_device_region_work(
+        &self,
+        lowered: &Graph,
+    ) -> Option<Vec<nxrt_ep_api::KernelStructure>> {
+        if !lowered.initializers().is_empty() {
+            return None;
+        }
+        lowered
+            .topological_order()
+            .ok()?
+            .into_iter()
+            .map(|id| crate::kernels::elementwise::lowered_relu_work(lowered, lowered.node(id)))
+            .collect()
+    }
+
     fn optimize_graph(
         &self,
         graph: &mut nxrt_ir::Graph,
