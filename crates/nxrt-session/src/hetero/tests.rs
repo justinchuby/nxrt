@@ -18941,7 +18941,7 @@ fn private_symbolic_host_graph_with_negation() -> (Graph, [NodeId; 3]) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn controlled_unpinned_device_host_cover_accepts_custom_source_offers() {
+fn controlled_device_host_cover_accepts_custom_source_offers() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "unpinned-device-host-custom-source",
         "plugin_ordered_regions.c",
@@ -18960,9 +18960,9 @@ fn controlled_unpinned_device_host_cover_accepts_custom_source_offers() {
             .with_mixed_device_placement(0)
             .unwrap(),
     );
-    let build = |control| {
+    let build = |source, control| {
         crate::InferenceSession::builder()
-            .model_graph(graph.clone(), weights.clone())
+            .model_graph(source, weights.clone())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
             )
@@ -18970,15 +18970,20 @@ fn controlled_unpinned_device_host_cover_accepts_custom_source_offers() {
             .placement_control(control)
             .build()
     };
+    let pin = |node, ep| {
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([node].into()), ep)
+    };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    let built = build(PlacementControl::new());
+    let built = build(graph.clone(), PlacementControl::new());
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert!(matches!(
-            built,
-            Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
-                if domain == "fixture" && op_type == "Deferred"
-                    && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
-        ));
+        for result in [built, build(graph, pin(writer, EpId(1)))] {
+            assert!(matches!(
+                result,
+                Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
+                    if domain == "fixture" && op_type == "Deferred"
+                        && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
+            ));
+        }
         assert_eq!(stats()[3], 0);
         assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
         return;
@@ -19015,6 +19020,79 @@ fn controlled_unpinned_device_host_cover_accepts_custom_source_offers() {
     }
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let (mut symbolic, [writer, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    symbolic.set_opset_import("fixture", 1);
+    symbolic.node_mut(writer).set_op_type("Deferred");
+    symbolic.node_mut(writer).set_domain("fixture");
+    let deferred = symbolic.node(writer).outputs()[0].unwrap();
+    symbolic
+        .value_mut(symbolic.inputs()[0])
+        .set_shape(static_shape([2]));
+    symbolic.value_mut(deferred).set_shape(static_shape([2]));
+    let coords = symbolic.node(nonzero).outputs()[0].unwrap();
+    let fully_pinned = pin(writer, EpId(1)).pin_region(
+        crate::RegionSelector::Nodes([nonzero, shape].into()),
+        EpId(0),
+    );
+    for (run, control) in [pin(shape, EpId(0)), pin(writer, EpId(1)), fully_pinned]
+        .into_iter()
+        .enumerate()
+    {
+        let mut session = build(symbolic.clone(), control)
+            .expect("a partial pin must allow completion of the custom source cover");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [device, host] = plan.partitions.as_slice() else {
+            panic!("expected Device computation and private Host coordinates");
+        };
+        assert_eq!(
+            (device.ep, device.nodes.as_slice()),
+            (EpId(1), &[writer][..])
+        );
+        assert_eq!(
+            (host.ep, host.nodes.as_slice()),
+            (EpId(0), &[nonzero, shape][..])
+        );
+        let [edge] = plan.transfers.as_slice() else {
+            panic!("only the fixed Device result may cross to Host");
+        };
+        assert_eq!(edge.value, deferred);
+        assert_eq!(
+            session.graph().value(coords).shape(),
+            symbolic.value(coords).shape()
+        );
+        for (values, count) in [([0., 0.], 1), ([3., 1.], 2)] {
+            let x = Tensor::from_f32(&[2], &values).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(),
+                [1, count]
+            );
+        }
+        drop(session);
+        assert_eq!(stats()[3], run + 2);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+
+    let conflicting =
+        pin(shape, EpId(0)).pin_region(crate::RegionSelector::Nodes([nonzero].into()), EpId(1));
+    let result = build(symbolic.clone(), conflicting.clone());
+    assert!(matches!(
+        result,
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("pins would split non-fixed source value")
+                && placement_summary.contains("(coords)")
+    ));
+    let exact_conflict = build(
+        symbolic,
+        conflicting.pin_region(crate::RegionSelector::Nodes([writer].into()), EpId(1)),
+    );
+    assert!(matches!(
+        exact_conflict,
+        Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
+            if domain == "fixture" && op_type == "Deferred"
+                && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
+    ));
+    assert_eq!(stats()[3], 4, "the conflicting pins must not reach Compile");
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
 

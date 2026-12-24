@@ -1207,10 +1207,8 @@ impl PlacementPlanner {
                     }
                 })
                 .collect();
-            // Unpinned custom source can compete on confirmed closed offers
-            // without changing the existing pin propagation/decline policy.
             let region_only = !whole_only
-                && (plain_source || (unpinned && unprepared_source))
+                && unprepared_source
                 && assigned.iter().all(|slot| {
                     crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
                 });
@@ -1231,7 +1229,10 @@ impl PlacementPlanner {
                 let source_analyses = &*analyses
                     .get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes);
                 let assignment = pinned.iter().map(|(&node, &(ep, _))| (node, ep)).collect();
-                let mut assignment = if region_only {
+                // Infer only missing owners for custom source. An explicitly
+                // complete custom assignment keeps the existing exact trial.
+                let infer_owners = region_only && (!fully_pinned || plain_source);
+                let mut assignment = if infer_owners {
                     crate::hetero::propagate_fixed_cut_pins(&source, assignment)?
                 } else {
                     assignment
@@ -1272,7 +1273,7 @@ impl PlacementPlanner {
                     }
                 };
                 let admits_hardware = |node, ep| check_hardware(node, ep).is_ok();
-                let required = region_only && unassigned.is_empty();
+                let required = infer_owners && unassigned.is_empty();
                 if required {
                     for (node, source_node) in source.nodes().iter() {
                         let ep = assignment[&node];
