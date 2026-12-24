@@ -658,15 +658,18 @@ fn check_rocm_partially_pinned_remainder(
         })
         .collect();
     graph.set_outputs(vec![input]);
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(ExecutionProviderOrder::new(host).then(device))
-        .placement_control(
-            PlacementControl::new()
-                .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
-                .pin_region(RegionSelector::Nodes([nodes[1]].into()), EpId(0)),
-        )
-        .build()?;
+    let builder = |control| {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(ExecutionProviderOrder::new(host.clone()).then(device.clone()))
+            .placement_control(control)
+    };
+    let mut session = builder(
+        PlacementControl::new()
+            .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+            .pin_region(RegionSelector::Nodes([nodes[1]].into()), EpId(0)),
+    )
+    .build()?;
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.transfers.len(), regions.len() - 1);
     assert_eq!(plan.partitions.len(), regions.len());
@@ -692,6 +695,39 @@ fn check_rocm_partially_pinned_remainder(
     let x = Tensor::from_f32(&[2], &[-3., 2.])?;
     assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), expected);
     drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let rejected_device = PlacementControl::new()
+        .pin_region(
+            RegionSelector::Nodes(nodes[..2].iter().copied().collect()),
+            EpId(1),
+        )
+        .pin_region(
+            RegionSelector::Nodes(nodes[2..].iter().copied().collect()),
+            EpId(0),
+        );
+    let Err(error) = builder(rejected_device).build() else {
+        panic!("ROCm must not move an unclaimed pinned node to Host");
+    };
+    assert!(
+        matches!(&error, nxrt_session::SessionError::Ep(nxrt_ep_api::EpError::KernelFailed(reason))
+            if reason.contains("declined proposed Device region")),
+        "{error}"
+    );
+    let missing_host = PlacementControl::new()
+        .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(
+            RegionSelector::Nodes(nodes[1..].iter().copied().collect()),
+            EpId(0),
+        );
+    let Err(error) = builder(missing_host).build() else {
+        panic!("the Host compiler cannot claim the pinned remainder");
+    };
+    assert!(
+        matches!(&error, nxrt_session::SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("no complete closed cover of the pinned Host remainder")),
+        "{error}"
+    );
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     Ok(())
 }

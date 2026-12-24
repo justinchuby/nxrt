@@ -17005,11 +17005,16 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
     let incompatible = control
         .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1))
         .pin_region(crate::RegionSelector::Nodes([last].into()), EpId(0));
-    assert!(matches!(
-        build(cpu.clone(), incompatible),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    let error = build(cpu.clone(), incompatible)
+        .err()
+        .expect("a Device decline cannot move the pinned Relu");
+    assert!(
+        matches!(&error, SessionError::Ep(nxrt_ep_api::EpError::KernelFailed(reason))
+            if reason.contains("fixture") && reason.contains("declined proposed Device region")),
+        "{error}"
+    );
     assert_eq!(stats()[3], 2, "rejected assignments must not compile");
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -18309,6 +18314,24 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     ));
     assert_eq!(stats()[3], 2, "cannot move pinned work to Host");
     assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    let missing_host = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([middle].into()), EpId(1))
+        .pin_region(
+            crate::RegionSelector::Nodes([first, bridge, tail].into()),
+            EpId(0),
+        );
+    let error = build(missing_host)
+        .err()
+        .expect("the pinned Host cannot complete the required cover");
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("cpu_ep") && placement_summary.contains("EpId(0)")
+                && placement_summary.contains("no complete closed cover")),
+        "{error}"
+    );
+    assert_eq!(stats()[3], 2);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     let (pinned, owner) = if requires_retained {
         (first, EpId(1))
     } else {

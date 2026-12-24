@@ -1803,9 +1803,9 @@ impl SessionPlan {
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
         mut visit: impl FnMut(HeterogeneousPlan) -> Result<bool>,
     ) -> Result<bool> {
-        let placement = match assignment {
-            PinnedDeviceHostAssignment::Required(owners)
-            | PinnedDeviceHostAssignment::Trial(owners) => owners,
+        let (placement, require_complete_cover) = match assignment {
+            PinnedDeviceHostAssignment::Required(owners) => (owners, true),
+            PinnedDeviceHostAssignment::Trial(owners) => (owners, false),
         };
         if host.provider.requires_exclusive_graph_claim() {
             return Ok(true);
@@ -1882,8 +1882,13 @@ impl SessionPlan {
                 };
                 *budget = remaining;
             }
-            let offers =
-                plugin.assigned_device_offers(graph, &resolver, build.model_path, claims, false)?;
+            let offers = plugin.assigned_device_offers(
+                graph,
+                &resolver,
+                build.model_path,
+                claims,
+                require_complete_cover,
+            )?;
             if offers.len() != expected {
                 return Ok(None);
             }
@@ -1899,6 +1904,15 @@ impl SessionPlan {
                     DeviceCoverPolicy::SuppliedHostCompiler,
                 )?
                 else {
+                    if require_complete_cover {
+                        return Err(SessionError::HeterogeneousExecutionUnsupported {
+                            placement_summary: format!(
+                                "Host provider '{}' (EpId({})) offered no complete closed cover of the pinned Host remainder; adjust the pins or choose a compatible Host compiler",
+                                host.provider.name(),
+                                host.ep.0,
+                            ),
+                        });
+                    }
                     return Ok(None);
                 };
                 regions
