@@ -905,8 +905,13 @@ audio weights of a `moss_transcribe_diarize` checkpoint. It preserves the
 original SafeTensors dtype and accepts the published parent config without
 loading any Python code. Supply unmasked `input_features` shaped
 `[batch, mel_bins, 2 * max_source_positions]` in the tower dtype.
-`last_hidden_state` is the output before frame merging and projection. This
-route does not run preprocessing, the text model, transcription, or diarization.
+`last_hidden_state` is the output before frame merging and projection.
+`import_moss_transcribe_diarize_projector_checkpoint` takes those untrimmed
+rows as `audio_features` and the original Int64 `input_features_mask`, one
+row per chunk. Pass chunks in source sample/chunk order. The projector
+rounds each valid prefix up to a group, retains the corresponding encoded
+tail rows, and returns packed `projected_features`. These routes do not run
+preprocessing, the text model, transcription, or diarization.
 
 ## Encoder-decoder generation
 
