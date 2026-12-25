@@ -11,6 +11,7 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 pub(crate) mod projector;
+pub(crate) mod text;
 
 const AUDIO: &str = "moss_transcribe_diarize_audio";
 const PARENT_TYPE: &str = "moss_transcribe_diarize";
