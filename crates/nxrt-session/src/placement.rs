@@ -1374,13 +1374,25 @@ impl PlacementPlanner {
         let plain_source = crate::hetero::is_plain_region_source(&source);
         let unprepared_source =
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
+        let fixed_budget_geometry =
+            std::cell::LazyCell::new(|| crate::hetero::has_fixed_source_budget_geometry(&source));
         // Only a competing cover can use a separate Host allocation owner.
         // Without a configured CPU slot that owner would be the ordinary CPU.
         let restricted_resources = |ep, provider: &dyn ExecutionProvider| {
             effective_budgets[&ep].is_some() || has_governed_host_resources(provider)
         };
         let restricted_allocator = crate::session_build::explicit_mixed_cpu_owner(providers)
-            .is_some_and(|owner| restricted_resources(owner.ep, owner.provider.as_ref()));
+            .is_some_and(|owner| {
+                let provider = owner.provider.as_ref();
+                // With one compile-only owner there is no shared allocator
+                // or transfer to model. Its own ceiling can reject that cover.
+                restricted_resources(owner.ep, provider)
+                    && !(providers.len() == 1
+                        && compile_only_host_compiler(provider)
+                        && !has_governed_host_resources(provider)
+                        && !self.has_executor_placement_fallback(&source)
+                        && *fixed_budget_geometry)
+            });
         if caller_byte_ceilings && (!plain_source || restricted_allocator) {
             tracing::trace!(
                 "keeping legacy placement for a non-plain source or restricted Host allocator"
@@ -1427,7 +1439,7 @@ impl PlacementPlanner {
                         hard.allows_provider(slot.ep) && effective_budgets[&slot.ep].is_some()
                     }
             })
-            && crate::hetero::has_fixed_source_budget_geometry(&source);
+            && *fixed_budget_geometry;
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
         if (!caller_byte_ceilings || budgeted_device_cover)
             && (can_compete || allow_homogeneous_comparison)
@@ -1921,7 +1933,7 @@ impl PlacementPlanner {
                 let provider = candidates[ep].provider.as_ref();
                 compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
             })
-            && crate::hetero::has_fixed_source_budget_geometry(&source);
+            && *fixed_budget_geometry;
         // Inferring one owner must not discard another provider's resource
         // constraints. With mixing disabled, the required Host owner's own
         // modeled ceiling can veto the fixed assignment before discovery.
