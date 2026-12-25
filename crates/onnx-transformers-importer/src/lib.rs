@@ -17,6 +17,7 @@ mod gpt;
 mod gpt_neo;
 mod gpt_neox;
 mod hifi_gan;
+mod higgs_audio;
 mod idefics3;
 mod jev_head;
 mod lfm3;
@@ -103,6 +104,7 @@ pub use encoder::{
 };
 pub use glm_image_vq::{ImportedGlmImageVqEncoder, import_glm_image_vq_encoder_checkpoint};
 pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
+pub use higgs_audio::{ImportedHiggsAudioV2Decoder, import_higgs_audio_v2_decoder_checkpoint};
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};
 pub use jev_head::{ImportedJevDecisionHead, import_jev_decision_head_checkpoint};
 pub use lfm3::import_lfm3_checkpoint;

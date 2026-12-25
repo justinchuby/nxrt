@@ -1,0 +1,122 @@
+use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
+use nxrt_session::{DevicePreference, InferenceSession, Tensor};
+use onnx_transformers_importer::{ImportOptions, import_higgs_audio_v2_decoder_checkpoint};
+use serde_json::json;
+use std::{num::NonZeroUsize, sync::Arc};
+
+#[test]
+fn higgs_decoder_sums_projected_books_and_preserves_odd_stride_length() {
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = Weights::new();
+    let mut add = |key: &str, shape: &[usize], values: &[f32]| {
+        weights.insert(
+            key.into(),
+            SourceTensor {
+                shape: shape.to_vec(),
+                values: values.to_vec(),
+            },
+        );
+    };
+    for (i, values) in [[1., 2.], [3., 4.]].into_iter().enumerate() {
+        let p = format!("quantizer.quantizers.{i}");
+        add(&format!("{p}.codebook.embed"), &[2, 1], &values);
+        add(&format!("{p}.project_out.weight"), &[2, 1], &[1., 0.]);
+        add(&format!("{p}.project_out.bias"), &[2], &[0., 0.]);
+    }
+    add("fc2.weight", &[1, 2], &[1., 0.]);
+    add("fc2.bias", &[1], &[0.]);
+    let mut stem = [0.; 14];
+    stem[3] = 1.;
+    add("acoustic_decoder.conv1.weight", &[2, 1, 7], &stem);
+    add("acoustic_decoder.conv1.bias", &[2], &[0.; 2]);
+    add(
+        "acoustic_decoder.block.0.snake1.alpha",
+        &[1, 2, 1],
+        &[1.; 2],
+    );
+    add(
+        "acoustic_decoder.block.0.conv_t1.weight",
+        &[2, 1, 6],
+        &[0., 0., 1., 1., 1., 0., 0., 0., 0., 0., 0., 0.],
+    );
+    add("acoustic_decoder.block.0.conv_t1.bias", &[1], &[0.]);
+    for i in 1..=3 {
+        let p = format!("acoustic_decoder.block.0.res_unit{i}");
+        for j in 1..=2 {
+            add(&format!("{p}.snake{j}.alpha"), &[1, 1, 1], &[1.]);
+            let kernels = if j == 1 { 7 } else { 1 };
+            add(
+                &format!("{p}.conv{j}.weight"),
+                &[1, 1, kernels],
+                &vec![0.; kernels],
+            );
+            add(&format!("{p}.conv{j}.bias"), &[1], &[0.]);
+        }
+    }
+    add("acoustic_decoder.snake1.alpha", &[1, 1, 1], &[1.]);
+    add(
+        "acoustic_decoder.conv2.weight",
+        &[1, 1, 7],
+        &[0., 0., 0., 1., 0., 0., 0.],
+    );
+    add("acoustic_decoder.conv2.bias", &[1], &[0.]);
+    let config = json!({
+        "model_type": "higgs_audio_v2_tokenizer", "dtype": "float32",
+        "architectures": ["HiggsAudioV2TokenizerModel"],
+        "codebook_dim": 1, "codebook_size": 2, "sample_rate": 3000, "target_bandwidths": [1., 2.],
+        "acoustic_model_config": {"model_type": "dac", "hidden_size": 1, "decoder_hidden_size": 2,
+            "downsampling_ratios": [3], "upsampling_ratios": [3]},
+        "semantic_model_config": {"hidden_size": 1}
+    });
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config,
+        |key| Some(key.to_owned()),
+        &[],
+    );
+    let import = |count| {
+        import_higgs_audio_v2_decoder_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            count,
+        )
+    };
+    for (count, codes, latents) in [(1, &[0, 1][..], [1., 2.]), (2, &[0, 1, 1, 0][..], [5., 5.])] {
+        let m = import(NonZeroUsize::new(count)).unwrap();
+        assert_eq!((m.codebooks, m.hop_length, m.sample_rate), (count, 3, 3000));
+        assert_eq!(m.graph.opset_import(""), Some(29));
+        let bound = m
+            .weights
+            .named_initializer("quantizer.quantizers.0.codebook.embed")
+            .unwrap();
+        assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+        assert_eq!(
+            m.weights
+                .named_initializer("quantizer.quantizers.1.codebook.embed")
+                .is_some(),
+            count == 2
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(m.graph, m.weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let input = Tensor::from_i64(&[1, count, 2], codes).unwrap();
+        let out = session.run(&[("audio_codes", &input)]).unwrap();
+        assert_eq!(out[0].shape, [1, 1, 6]);
+        let snake = |x: f32| x + x.sin().powi(2);
+        for (got, want) in out[0]
+            .to_vec_f32()
+            .iter()
+            .zip(latents.into_iter().flat_map(|x| [snake(snake(x)); 3]))
+        {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+        }
+        let invalid = Tensor::from_i64(&[1, count, 1], &vec![-1; count]).unwrap();
+        assert!(session.run(&[("audio_codes", &invalid)]).is_err());
+    }
+    assert!(import(NonZeroUsize::new(3)).is_err());
+}

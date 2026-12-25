@@ -53,6 +53,8 @@ mod glm5_next_vision;
 mod glm_image_vq;
 #[path = "support/hifi_gan_native.rs"]
 mod hifi_gan;
+#[path = "support/higgs_audio_native.rs"]
+mod higgs_audio;
 #[path = "support/idefics3_connector_native.rs"]
 mod idefics3_connector_native;
 #[path = "support/internvl_vision_native.rs"]

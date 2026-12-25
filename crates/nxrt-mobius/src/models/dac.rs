@@ -1,6 +1,7 @@
 //! DAC waveform analysis and synthesis with residual vector quantization.
 
 mod encoder;
+pub mod projected_rvq;
 pub use encoder::{DacDownsample, DacEncoder, DacQuantizer};
 
 use super::audio_convolution::{AudioConvolution, is_original_float};
@@ -54,7 +55,7 @@ impl DacDecoder {
         if self.upsample.is_empty() {
             return Err(invalid("at least one upsampling stage is required"));
         }
-        let (width, mut channels, _) = self.input.dimensions(false)?;
+        let (width, _, _) = self.input.dimensions(false)?;
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("dac_decoder");
         let batch = graph.symbol("audio_batch")?;
@@ -74,20 +75,28 @@ impl DacDecoder {
             )?
         };
         let mut op = graph.ops();
-        let mut x = self
-            .input
-            .same_length(&mut op, &latent, [width, channels], 1)?;
-        for (i, stage) in self.upsample.iter().enumerate() {
-            (x, channels) = op.with_scope(format!("upsample/{i}"), |op| {
-                stage.forward(op, &x, channels)
-            })?;
-        }
-        let x = snake(&mut op, &x, &self.output_alpha, channels)?;
-        let x = self.output.same_length(&mut op, &x, [channels, 1], 1)?;
+        let x = self.synthesize(&mut op, &latent, false)?;
         let x = op.unary("Tanh", &x)?;
         let audio = op.onnx("Squeeze", &[(&x).into(), Input::Ints(&[1])], &[])?;
         graph.output("audio_values", &audio)?;
         graph.finish()
+    }
+
+    fn synthesize(
+        &self,
+        op: &mut OpBuilder<'_>,
+        latent: &Value,
+        exact_stride: bool,
+    ) -> Result<Value> {
+        let (width, mut channels, _) = self.input.dimensions(false)?;
+        let mut x = self.input.same_length(op, latent, [width, channels], 1)?;
+        for (i, stage) in self.upsample.iter().enumerate() {
+            (x, channels) = op.with_scope(format!("upsample/{i}"), |op| {
+                stage.forward(op, &x, channels, exact_stride)
+            })?;
+        }
+        let x = snake(op, &x, &self.output_alpha, channels)?;
+        self.output.same_length(op, &x, [channels, 1], 1)
     }
 }
 
@@ -154,6 +163,7 @@ impl DacUpsample {
         op: &mut OpBuilder<'_>,
         x: &Value,
         channels: usize,
+        exact_stride: bool,
     ) -> Result<(Value, usize)> {
         let (input, output, kernel) = self.convolution.dimensions(true)?;
         if input != channels || self.stride < 2 || self.stride.checked_mul(2) != Some(kernel) {
@@ -164,9 +174,13 @@ impl DacUpsample {
             )));
         }
         let x = snake(op, x, &self.alpha, channels)?;
-        let mut x = self
-            .convolution
-            .transpose(op, &x, self.stride, self.stride.div_ceil(2))?;
+        let mut x = self.convolution.transpose(
+            op,
+            &x,
+            self.stride,
+            self.stride.div_ceil(2),
+            usize::from(exact_stride) * (self.stride % 2),
+        )?;
         for residual in &self.residuals {
             x = residual.forward(op, &x, output)?;
         }
