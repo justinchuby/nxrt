@@ -21451,6 +21451,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
             result.is_err(),
             "opting out still forbids a mixed assignment"
         );
+        assert!(build(cpu.clone(), control.clone().max_device_bytes(EpId(1), 8)).is_err());
         assert_eq!(stats()[3], 0);
         return;
     }
@@ -21574,13 +21575,35 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         build(other, control.clone()),
         Err(SessionError::UnsupportedOp { .. })
     ));
+    let error = build(cpu.clone(), control.clone().max_device_bytes(EpId(1), 7))
+        .err()
+        .expect("the modeled ceiling must reject the entire fixed Device/Host cover");
+    let detail = error.to_string();
+    assert!(detail.contains("requires 8 bytes"), "{detail}");
+    assert!(detail.contains("exceeds its budget of 7 bytes"), "{detail}");
+    assert_eq!(stats()[3], 2, "an over-budget assignment must not compile");
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    let mut budgeted = build(cpu.clone(), control.clone().max_device_bytes(EpId(1), 8))
+        .expect("an exact-fit Device ceiling keeps the fully pinned cover");
+    let plan = budgeted.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement, owners);
+    assert_eq!(plan.transfers.len(), 2);
+    assert_eq!(
+        budgeted.placement_plan().unwrap().ep_summaries[1].budget_bytes,
+        Some(8)
+    );
+    assert_eq!(budgeted.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
+    drop(budgeted);
+    assert_eq!(stats()[3], 4);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     assert!(
         build(
             cpu.clone(),
-            control.clone().max_device_bytes(EpId(1), 1 << 20)
+            control.clone().max_device_bytes(EpId(0), 1 << 20)
         )
         .is_err()
     );
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     let incompatible = control
         .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1))
         .pin_region(crate::RegionSelector::Nodes([last].into()), EpId(0));
@@ -21592,7 +21615,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
             if reason.contains("fixture") && reason.contains("declined proposed Device region")),
         "{error}"
     );
-    assert_eq!(stats()[3], 2, "rejected assignments must not compile");
+    assert_eq!(stats()[3], 4, "rejected assignments must not compile");
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 

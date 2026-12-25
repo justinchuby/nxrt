@@ -483,6 +483,11 @@ It tries Host-first across all eligible Device candidates before starting
 Device-first recovery, which uses the remaining budget for that candidate.
 The same priority phases apply to partial pins; a Device-first proposal must
 honor every resolved owner.
+A fully pinned Device/Host cover for a flat, statically sized source can
+also honor a modeled ceiling on the Device owner. An oversized assignment
+is rejected before Compile without redistributing work. The modeled ceiling
+does not replace the Device's governed allocation check or admit a
+constrained Host allocator.
 A raw proposal and its exact-cut confirmation consume separate probes.
 Recovery does not query the Device when only one probe remains.
 The `governed_rocm_recovers_unpinned_custom_source_after_host_first_declines`

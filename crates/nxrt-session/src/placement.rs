@@ -1294,8 +1294,20 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
+        let budgeted_fixed_device_cover = can_compete
+            && fully_pinned
+            && !unpinned
+            && (caller_byte_ceilings
+                || pinned_owners
+                    .iter()
+                    .any(|ep| effective_budgets[ep].is_some()))
+            && providers.iter().any(|slot| {
+                pinned_owners.contains(&slot.ep)
+                    && resident_device_plugin(slot.provider.as_ref()).is_some()
+            })
+            && crate::hetero::has_fixed_host_budget_geometry(&source);
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
-        if !caller_byte_ceilings
+        if (!caller_byte_ceilings || budgeted_fixed_device_cover)
             && (can_compete || allow_homogeneous_comparison)
             && !source.nodes().is_empty()
         {
@@ -1333,9 +1345,16 @@ impl PlacementPlanner {
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
             if (fully_pinned || region_only)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
-                && assigned
-                    .iter()
-                    .all(|slot| !restricted_resources(slot.ep, slot.provider.as_ref()))
+                && assigned.iter().all(|slot| {
+                    if budgeted_fixed_device_cover && slot.ep != host.ep {
+                        // The fixed assignment still passes modeled footprint
+                        // checks before Compile. Actual Device backing is
+                        // admitted by the unchanged governed build path.
+                        region_only && !has_governed_host_resources(slot.provider.as_ref())
+                    } else {
+                        !restricted_resources(slot.ep, slot.provider.as_ref())
+                    }
+                })
                 && let devices = assigned
                     .iter()
                     .copied()
