@@ -970,7 +970,11 @@ the spatial pool. Validate the dense attention budget before running.
 `import_embedding_gemma2_audio_stem_checkpoint` imports the two-layer
 audio subsampler. It takes Float32 log-mel `input_features` and Bool
 `input_features_mask`, emitting checkpoint-precision `audio_embeddings`
-and a reduced Bool `audio_attention_mask`. The audio transformer is separate.
+and a reduced Bool `audio_attention_mask`.
+`import_embedding_gemma2_audio_readout_checkpoint` projects final transformer
+states with the original biased Linear and packs rows selected by that mask,
+in batch/frame order. The packed `media_features` feed the audio connector.
+The audio transformer itself is separate.
 
 ## Descriptor matching
 
