@@ -67,6 +67,8 @@ mod levit;
 mod lfm3_decoder;
 #[path = "support/lfm3_vision_native.rs"]
 mod lfm3_vision;
+#[path = "support/lightglue_assignment_native.rs"]
+mod lightglue_assignment;
 #[path = "support/longformer_native.rs"]
 mod longformer;
 #[path = "support/masked_lm_native.rs"]

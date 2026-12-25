@@ -180,6 +180,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::mistral_large4_projector::REGISTRATION,
     crate::vision::step3p7_projector::REGISTRATION,
     crate::vision::qianfan_projector::REGISTRATION,
+    crate::vision::lightglue_assignment::REGISTRATION,
     crate::mistral_large4_projector::MISTRAL3,
     crate::vision::lfm3_vision::REGISTRATION,
     crate::vision::lfm3_vision::PARENT,

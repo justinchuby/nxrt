@@ -137,6 +137,9 @@ pub use vision::dinov3_convnext::{
 };
 pub use vision::glm_axial_vision::{ImportedGlm5NextVision, import_glm5_next_vision_checkpoint};
 pub use vision::lfm3_vision::{ImportedLfm3Vision, import_lfm3_vision_checkpoint};
+pub use vision::lightglue_assignment::{
+    ImportedLightGlueAssignment, import_lightglue_assignment_checkpoint,
+};
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::qianfan_projector::{
     ImportedQianfanOcrProjector, import_qianfan_ocr_projector_checkpoint,
