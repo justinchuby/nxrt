@@ -1048,7 +1048,7 @@ fn check_rocm_partially_pinned_remainder(
         };
         assert!(
             matches!(&error, nxrt_session::SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                if placement_summary.contains("No confirmed Device/Host cover fits")
+                if placement_summary.contains("required Device/Host assignment already exceeds")
                     && placement_summary.contains("exceeds its budget")),
             "{error}"
         );

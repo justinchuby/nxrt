@@ -26157,6 +26157,31 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         "accepted priority covers must not consult later Device certification"
     );
 
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut source = build_chain(&["Relu", "Relu"]);
+        for id in source.values().keys().collect::<Vec<_>>() {
+            source.value_mut(id).set_shape(static_shape([1]));
+        }
+        let head = source.topological_order().unwrap()[0];
+        let declined = crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(uncertified.clone()).then(cpu.clone()),
+            )
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([head].into()), EpId(0))
+                    .max_device_bytes(EpId(0), 7),
+            )
+            .build();
+        assert!(
+            matches!(declined, Err(SessionError::UnsupportedOp { .. })),
+            "a Device without independent Compile keeps its compatibility diagnostic"
+        );
+        assert_eq!(capability_calls(&image), 0);
+    }
+
+    let before_certification = unsafe { uncertified_queries() };
     let compiled_before = uncertified_stats()[3];
     let mut selected = crate::InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
@@ -26845,6 +26870,15 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
         },
         "plugin_ordered_regions.c",
     );
+    // SAFETY: the per-test image owns this synchronous three-slot counter.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let read_counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut result = [0; 3];
+        unsafe { read_counts(result.as_mut_ptr()) };
+        result
+    };
     let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -26917,13 +26951,32 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     drop(session);
     assert_eq!(stats()[3], 2);
     assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
-    let over_budget = build(control.clone().max_device_bytes(EpId(1), 7));
-    assert!(matches!(
-        over_budget,
-        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-            if placement_summary.contains("No confirmed Device/Host cover fits")
-                && placement_summary.contains("exceeds its budget of 7 bytes")
-    ));
+    let before_rejection = counts();
+    let before_host_probes = HOST_FIRST_SPLIT_QUERIES.get();
+    let before_device_probes = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    for control in [
+        control.clone(),
+        control
+            .clone()
+            .pin_region(crate::RegionSelector::Nodes([middle].into()), EpId(1))
+            .pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(0)),
+    ] {
+        let over_budget = build(control.max_device_bytes(EpId(1), 7));
+        assert!(matches!(
+            over_budget,
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                if placement_summary.contains("required Device/Host assignment already exceeds")
+                    && placement_summary.contains("requires 8 bytes")
+                    && placement_summary.contains("exceeds its budget of 7 bytes")
+        ));
+    }
+    assert_eq!(
+        counts(),
+        before_rejection,
+        "required ownership is over budget before capability"
+    );
+    assert_eq!(HOST_FIRST_SPLIT_QUERIES.get(), before_host_probes);
+    assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before_device_probes);
     assert_eq!(stats()[3], 2);
     assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);

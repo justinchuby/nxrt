@@ -862,6 +862,23 @@ impl ModeledCoverBudgets {
         })
     }
 
+    fn decline_required_assignment(
+        &self,
+        assignment: &HashMap<NodeId, EpId>,
+        analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
+    ) -> Option<ModeledBudgetDecline> {
+        self.owners.iter().find_map(|&(ep, ceiling)| {
+            self.decline_owner(
+                ep,
+                ceiling,
+                assignment
+                    .iter()
+                    .filter_map(|(&node, &owner)| (owner == ep).then_some(node)),
+                analyses,
+            )
+        })
+    }
+
     fn decline_owner(
         &self,
         ep: EpId,
@@ -1535,7 +1552,7 @@ impl PlacementPlanner {
                         .collect()
                 };
                 let source = Arc::new(source.clone());
-                let cover_budgets = if budgeted_device_cover && !unassigned.is_empty() {
+                let cover_budgets = if budgeted_device_cover {
                     ModeledCoverBudgets::new(
                         &source,
                         assigned.iter().map(|slot| slot.ep),
@@ -1586,6 +1603,27 @@ impl PlacementPlanner {
                             });
                         }
                     }
+                }
+                // Deduplicated initializer bytes and peak activation bytes
+                // cannot decrease when a cover extends a fixed assignment.
+                if !cover_budgets.owners.is_empty()
+                    && (required
+                        || assignment
+                            .iter()
+                            .all(|(&node, &ep)| admits_hardware(node, ep)))
+                    && let Some(decline) =
+                        cover_budgets.decline_required_assignment(&assignment, source_analyses)
+                {
+                    let provider = assigned
+                        .iter()
+                        .find(|slot| slot.ep == decline.ep)
+                        .expect("modeled budget belongs to an assigned provider");
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: format!(
+                            "The required Device/Host assignment already exceeds the modeled ceilings. {}",
+                            decline.message(provider.provider.name()),
+                        ),
+                    });
                 }
                 // Visit whole-remainder owners in order. Only mixed admission
                 // permits searching a Device's split alternatives with its Host.
@@ -1709,7 +1747,10 @@ impl PlacementPlanner {
                         remaining,
                         admits_hardware,
                         |mut plan| {
-                            if let Some(rejection) = cover_budgets.decline(&plan, source_analyses) {
+                            if !unassigned.is_empty()
+                                && let Some(rejection) =
+                                    cover_budgets.decline(&plan, source_analyses)
+                            {
                                 budget_decline.get_or_insert(rejection);
                                 return Ok(DeviceCoverVisit::Decline);
                             }
