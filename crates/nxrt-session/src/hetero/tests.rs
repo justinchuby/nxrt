@@ -19474,6 +19474,65 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
             .all(|count| count.load(Ordering::SeqCst) == 1)
     );
 
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut cpu = AcceleratorEp::new(vec!["Neg"]);
+    cpu.device = DeviceId::cpu();
+    cpu.host_compiler_forks = Some(forks.clone());
+    cpu.legacy_optimizer_decline = Some("fixture supports only a source region");
+    let fork_head_compiles = Arc::new(AtomicUsize::new(0));
+    let order =
+        crate::ExecutionProviderOrder::new(provider("OuterFusedAddRelu", &fork_head_compiles))
+            .then(Arc::new(cpu));
+    let build_ordered_fork = |limits, mix| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order.clone(),
+            false,
+            mix,
+            None,
+            None,
+            limits,
+        )
+    };
+    assert!(build_ordered_fork(&limits, false).is_err());
+    assert_eq!(forks.load(Ordering::SeqCst), 0);
+    let legacy = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let mut forked = build_ordered_fork(&limits, true)
+        .expect("the CPU fork can finish an audited live-function cover");
+    let plan = &forked.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(call, EpId(0)), (neg, EpId(1))])
+    );
+    assert_eq!(
+        op_count(
+            plan.legalized_graph.as_deref().unwrap(),
+            "OuterFusedAddRelu"
+        ),
+        1
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), legacy);
+    assert_eq!(forks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        forked.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+    assert_eq!(fork_head_compiles.load(Ordering::SeqCst), 1);
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    assert!(matches!(
+        build_ordered_fork(&limited, true),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            maximum: 8,
+            ..
+        }))
+    ));
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+    assert_eq!(forks.load(Ordering::SeqCst), 1);
+    assert_eq!(fork_head_compiles.load(Ordering::SeqCst), 1);
+
     let primary = provider("OuterFusedAddRelu", &compiles[0]);
     let fallback: Arc<dyn ExecutionProvider> = provider("Neg", &compiles[1]);
     let build = |primary, limits: &OnnxLoadLimits| {
