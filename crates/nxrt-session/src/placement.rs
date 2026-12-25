@@ -1237,7 +1237,7 @@ impl PlacementPlanner {
         Self::resolve_hard_constraints(&self.control, &known_eps)
     }
 
-    pub(super) fn fixed_host_conversion_owner<'a>(
+    pub(super) fn fixed_compile_only_host_owner<'a>(
         providers: &'a crate::ExecutionProviderOrder,
         control: &PlacementControl,
     ) -> Result<Option<&'a crate::Provider>> {
@@ -1246,9 +1246,13 @@ impl PlacementPlanner {
             || control.shared_weight_group.is_some()
             || (control.require_exclusive.is_none()
                 && !Self::supports_region_cover_preferences(control))
+            || !registered.clone().all(|provider| {
+                provider.device_id().is_host_accessible()
+                    && resident_device_plugin(provider.as_ref()).is_none()
+            })
             || !registered
                 .clone()
-                .all(|provider| compile_only_host_compiler(provider.as_ref()))
+                .any(|provider| compile_only_host_compiler(provider.as_ref()))
         {
             return Ok(None);
         }
@@ -1263,7 +1267,9 @@ impl PlacementPlanner {
             .filter(|(_, index)| constraints.allows_provider(EpId(*index)))
             .map(|(provider, _)| provider);
         let first = allowed.next();
-        Ok(first.filter(|_| allowed.next().is_none()))
+        Ok(first.filter(|provider| {
+            compile_only_host_compiler(provider.as_ref()) && allowed.next().is_none()
+        }))
     }
 
     fn resolve_hard_constraints<'a>(

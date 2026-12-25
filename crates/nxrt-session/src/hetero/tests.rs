@@ -10593,25 +10593,65 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
         crate::RegionSelector::Nodes([flat.nodes().keys().next().unwrap()].into()),
         EpId(0),
     );
-    let build = |other| {
+    let build = |other, control| {
         crate::InferenceSession::builder()
             .model_graph(flat.clone(), store.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(chosen.clone()).then(other))
             .option("opset_conversion", "strict")
-            .placement_control(control.clone())
+            .placement_control(control)
             .build()
     };
-    let closed = build(linked_compile_only_cpu(&store, limits)).unwrap();
-    let plan = &closed.placement_plan().unwrap().heterogeneous;
+    for other in [
+        linked_compile_only_cpu(&store, limits) as Arc<dyn ExecutionProvider>,
+        cpu_slot(1).provider,
+    ] {
+        let closed = build(other, control.clone()).unwrap();
+        let plan = &closed.placement_plan().unwrap().heterogeneous;
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            flat.nodes().keys().map(|id| (id, EpId(0))).collect()
+        );
+    }
+    assert!(matches!(
+        build(
+            cpu_slot(1).provider,
+            PlacementControl::new().pin_region(
+                crate::RegionSelector::Nodes([flat.nodes().keys().next().unwrap()].into()),
+                EpId(0),
+            ),
+        ),
+        Err(SessionError::Internal(reason))
+            if reason.contains("cannot satisfy PlacementControl::pin_region")
+    ));
+
+    let probes = ProbeLog::default();
+    let mut legacy = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    legacy.probes = Some(probes.clone());
+    let order = crate::ExecutionProviderOrder::new(Arc::new(legacy)).then(chosen);
+    let build_fixed = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(flat.clone(), store.clone())
+            .execution_providers(order.clone())
+            .option("opset_conversion", "strict")
+            .placement_control(control)
+            .build()
+    };
+    let control = PlacementControl::new().require_exclusive(EpId(1));
+    let result = build_fixed(control.clone().pin_region(
+        crate::RegionSelector::Nodes(flat.nodes().keys().collect()),
+        EpId(0),
+    ));
+    assert!(matches!(result, Err(SessionError::Internal(reason))
+        if reason.contains("while require_exclusive demands EpId(1)")));
+    let session = build_fixed(control).unwrap();
+    let plan = &session.placement_plan().unwrap().heterogeneous;
     assert!(plan.is_compiled_host_cover());
     assert_eq!(
         plan.node_placement,
-        flat.nodes().keys().map(|id| (id, EpId(0))).collect()
+        flat.nodes().keys().map(|id| (id, EpId(1))).collect()
     );
-    assert!(matches!(
-        build(cpu_slot(1).provider),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    assert!(probes.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -10621,12 +10661,17 @@ fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
     let cpu = linked_compile_only_cpu(&store, OnnxLoadLimits::default());
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     for optimization in ["all", "none"] {
+        let mut excluded = AcceleratorEp::new(vec!["Relu"]);
+        excluded.host_model_paths = Some(ModelPathLog::default());
+        let excluded_queries = excluded.host_model_paths.clone().unwrap();
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), store.clone())
-            .execution_provider(cpu.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(Arc::new(excluded)).then(cpu.clone()),
+            )
             .option("optimization", optimization)
             .option("opset_conversion", "none")
-            .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+            .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
             .build()
             .expect("a compiled Host cover needs no source opset conversion");
         assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
@@ -10636,7 +10681,8 @@ fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
         let [whole] = cover.partitions.as_slice() else {
             panic!("private control-flow bodies must be kept in one region");
         };
-        assert_eq!(whole.ep, EpId(0));
+        assert_eq!(whole.ep, EpId(1));
+        assert!(excluded_queries.lock().unwrap().is_empty());
         assert!(cover.transfers.is_empty());
         assert_eq!(session.graph().opset_import(""), Some(11));
         for (&(owner, ref attribute), original) in graph.subgraphs() {
