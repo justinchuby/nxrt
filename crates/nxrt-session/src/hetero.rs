@@ -1129,7 +1129,7 @@ fn discover_host_cover_with_fallback(
         limits,
         model_path,
         mode,
-        compile_fallback.map(|_| &prepare as &_),
+        compile_fallback.map(|_| HostCandidatePreparation::Terminal(&prepare)),
     );
     // Keep the fork on a discovery decline so the automatic caller can
     // distinguish it from a decline by the original fallback.
@@ -1139,6 +1139,39 @@ fn discover_host_cover_with_fallback(
     regions
 }
 
+type PrepareRequestedHost<'a> = dyn Fn(usize) -> Result<Option<&'a ProviderPlacement>> + 'a;
+
+enum HostCandidatePreparation<'a, 'b> {
+    Terminal(&'b dyn Fn() -> Result<&'a ProviderPlacement>),
+    Requested {
+        first_fork: usize,
+        prepare: &'b PrepareRequestedHost<'a>,
+    },
+}
+
+pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
+    graph: &Graph,
+    providers: &'a [ProviderPlacement],
+    weights: &WeightStore,
+    limits: &OnnxLoadLimits,
+    model_path: Option<&Path>,
+    first_fork: usize,
+    prepare: &PrepareRequestedHost<'a>,
+) -> Result<Option<Vec<Partition>>> {
+    discover_host_region_cover(
+        graph,
+        providers,
+        weights,
+        limits,
+        model_path,
+        HostOfferMode::PreferWhole,
+        Some(HostCandidatePreparation::Requested {
+            first_fork,
+            prepare,
+        }),
+    )
+}
+
 fn discover_host_region_cover<'a>(
     graph: &Graph,
     providers: &'a [ProviderPlacement],
@@ -1146,7 +1179,7 @@ fn discover_host_region_cover<'a>(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     mode: HostOfferMode,
-    prepare_fallback: Option<&dyn Fn() -> Result<&'a ProviderPlacement>>,
+    prepare: Option<HostCandidatePreparation<'a, '_>>,
 ) -> Result<Option<Vec<Partition>>> {
     validate_source_for_host_regions(graph, providers, limits)?;
     let cache = source_view_cache(graph)?;
@@ -1162,7 +1195,7 @@ fn discover_host_region_cover<'a>(
         providers,
         Vec::new(),
         Some(discovery),
-        prepare_fallback,
+        prepare,
     )?;
     Ok(match selected {
         PriorityRegionSelection::NoRetainedRegion => None,
@@ -5046,7 +5079,7 @@ fn select_priority_regions<'a>(
     providers: &'a [ProviderPlacement],
     mut regions: Vec<Partition>,
     host_discovery: Option<HostOfferDiscovery<'_>>,
-    prepare_fallback: Option<&dyn Fn() -> Result<&'a ProviderPlacement>>,
+    prepare: Option<HostCandidatePreparation<'a, '_>>,
 ) -> Result<PriorityRegionSelection<'a>> {
     let view = nxrt_ir::GraphView::new(graph, cache);
     let offer_view = OrtGraphView::new(&view);
@@ -5085,15 +5118,30 @@ fn select_priority_regions<'a>(
             break;
         }
         let last = index + 1 == providers.len();
-        let slot = if last && let Some(prepare) = prepare_fallback {
-            // This fallback completes existing ownership. A fallback-only
-            // cover belongs to the caller's whole-provider policy.
-            if regions.is_empty() {
-                return Ok(PriorityRegionSelection::NoRetainedRegion);
+        let first_fork = matches!(
+            &prepare,
+            Some(HostCandidatePreparation::Requested { first_fork, .. }) if *first_fork == index
+        );
+        let slot = match &prepare {
+            Some(HostCandidatePreparation::Terminal(prepare)) if last => {
+                if regions.is_empty() {
+                    // The terminal fallback only completes retained work.
+                    return Ok(PriorityRegionSelection::NoRetainedRegion);
+                }
+                prepare()?
             }
-            prepare()?
-        } else {
-            slot
+            Some(HostCandidatePreparation::Requested { prepare, .. }) => {
+                // A requested fork is also completion-only. Keep existing
+                // ownership and stop before crossing an unavailable slot.
+                if regions.is_empty() && slot.provider.host_region_compiler().is_none() {
+                    return Ok(PriorityRegionSelection::NoRetainedRegion);
+                }
+                let Some(prepared) = prepare(index)? else {
+                    return Ok(PriorityRegionSelection::NoRetainedRegion);
+                };
+                prepared
+            }
+            _ => slot,
         };
         if let Some(discovery) = &host_discovery
             && let Some(compiler) = slot.provider.host_region_compiler()
@@ -5179,7 +5227,8 @@ fn select_priority_regions<'a>(
                 &regions,
                 &covered,
                 offers.iter(),
-                last.then_some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
+                (last || first_fork)
+                    .then_some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
             )?;
             for offer in selected {
                 for id in &offer.node_ids {
@@ -5195,6 +5244,21 @@ fn select_priority_regions<'a>(
                     slot,
                     unseeded_offers: unseeded.then_some(offers),
                 });
+                // Give the original single-fork prefix its existing recovery
+                // opportunity before consulting later registrations.
+                if first_fork
+                    && !last
+                    && let Some(recovered) = recover_priority_host_cover(
+                        graph,
+                        &offer_view,
+                        shape_cuts.get_or_init(|| HostShapeCuts::new(graph)),
+                        discovery,
+                        batches,
+                        &regions,
+                    )?
+                {
+                    return Ok(PriorityRegionSelection::Cover(recovered));
+                }
             }
             for id in graph.nodes().keys().filter(|id| !covered.contains(id)) {
                 declines.entry(id).or_default().push(LeafDecline {

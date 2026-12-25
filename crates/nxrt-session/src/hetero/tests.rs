@@ -86,6 +86,7 @@ struct AcceleratorEp {
     reject_initializer_defaults: bool,
     host_compiler_forks: Option<Arc<AtomicUsize>>,
     host_compiler_fork_failure: Option<&'static str>,
+    host_compiler_fork_result: Option<Arc<dyn ExecutionProvider>>,
     host_lowered_work: Option<Arc<[KernelStructure]>>,
     host_required_work: Option<Arc<[KernelStructure]>>,
     host_work_queries: AtomicUsize,
@@ -147,6 +148,7 @@ impl AcceleratorEp {
             reject_initializer_defaults: false,
             host_compiler_forks: None,
             host_compiler_fork_failure: None,
+            host_compiler_fork_result: None,
             host_lowered_work: None,
             host_required_work: None,
             host_work_queries: AtomicUsize::new(0),
@@ -221,6 +223,9 @@ impl ExecutionProvider for AcceleratorEp {
         forks.fetch_add(1, Ordering::Relaxed);
         if let Some(message) = self.host_compiler_fork_failure {
             return Err(nxrt_ep_api::EpError::KernelFailed(message.into()));
+        }
+        if let Some(provider) = &self.host_compiler_fork_result {
+            return Ok(Some(provider.clone()));
         }
         self.inner.fork_with_host_region_compiler(compiler)
     }
@@ -18874,6 +18879,190 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
             [1., 0., 3., 0.]
         );
     }
+}
+
+#[test]
+fn ordered_host_cover_can_complete_across_two_requested_compiler_forks() {
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let [neg, abs, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let head = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Neg",
+                requires_retained: false,
+                compiled: Arc::new(AtomicUsize::new(0)),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let mut abs_compiler = AcceleratorEp::new(vec![]);
+    abs_compiler.device = DeviceId::cpu();
+    abs_compiler.host_model_paths = Some(ModelPathLog::default());
+    abs_compiler.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![abs],
+        input_values: graph.node(abs).input_values().collect(),
+        output_values: graph.node(abs).output_values().collect(),
+        lowered_work: None,
+    }]);
+    abs_compiler.return_host_artifact = true;
+    let abs_compiler = Arc::new(abs_compiler);
+    let make_peer = |op| {
+        let forks = Arc::new(AtomicUsize::new(0));
+        let mut provider = AcceleratorEp::new(vec![op]);
+        provider.device = DeviceId::cpu();
+        provider.legacy_optimizer_decline = Some("fixture supports only a region");
+        provider.host_compiler_forks = Some(forks.clone());
+        (provider, forks)
+    };
+    let (mut middle, middle_forks) = make_peer("Abs");
+    middle.host_compiler_fork_result = Some(abs_compiler.clone());
+    let (tail, tail_forks) = make_peer("Relu");
+    let (mut unused, unused_forks) = make_peer("Relu");
+    unused.host_compiler_fork_failure = Some("the trailing provider must not be forked");
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights,
+        crate::ExecutionProviderOrder::new(head)
+            .then(Arc::new(middle))
+            .then(Arc::new(tail))
+            .then(Arc::new(unused)),
+        false,
+        true,
+        None,
+        None,
+        &limits,
+    )
+    .expect("two requested compilers can complete the prefix without leaf discovery");
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(neg, EpId(0)), (abs, EpId(1)), (relu, EpId(2))])
+    );
+    assert_eq!(plan.transfers.len(), 2);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+    assert_eq!(middle_forks.load(Ordering::SeqCst), 1);
+    assert_eq!(tail_forks.load(Ordering::SeqCst), 1);
+    assert_eq!(unused_forks.load(Ordering::SeqCst), 0);
+    assert_eq!(abs_compiler.compiled_host_claims.lock().unwrap().len(), 1);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [1., 2., 3., 4.]
+    );
+}
+
+#[test]
+fn ordered_host_cover_recovers_the_earlier_fork_before_querying_a_later_one() {
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members = view.nodes().collect::<Vec<_>>();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |node| members.contains(&node))
+    };
+    let configured = |offers| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.compiled_regions_only = true;
+        provider.legacy_optimizer_decline = Some("fixture supports only a region");
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        provider.return_host_artifact = true;
+        provider.inner = provider.inner.with_host_region_compiler(Arc::new(
+            nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+        ));
+        provider
+    };
+    let head = configured(vec![offer(&members[..2]), offer(&members[..1])]);
+    let mut body = configured(vec![offer(&members[1..])]);
+    body.host_retained_offers = Some(vec![]);
+    let mut middle = AcceleratorEp::new(vec!["Abs", "Relu"]);
+    middle.device = DeviceId::cpu();
+    middle.legacy_optimizer_decline = Some("fixture supports only a region");
+    middle.host_compiler_forks = Some(Arc::new(AtomicUsize::new(0)));
+    middle.host_compiler_fork_result = Some(Arc::new(body));
+    let tail_forks = Arc::new(AtomicUsize::new(0));
+    let mut tail = AcceleratorEp::new(vec!["Relu"]);
+    tail.device = DeviceId::cpu();
+    tail.legacy_optimizer_decline = Some("fixture supports only a region");
+    tail.host_compiler_forks = Some(tail_forks.clone());
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights,
+        crate::ExecutionProviderOrder::new(Arc::new(head))
+            .then(Arc::new(middle))
+            .then(Arc::new(tail)),
+        false,
+        true,
+        None,
+        None,
+        &limits,
+    )
+    .expect("the earlier fork and prefix can cover the source");
+    let plan = &session.routing().unwrap().program.plan;
+    let [prefix, suffix] = plan.partitions.as_slice() else {
+        panic!("expected the recovered split");
+    };
+    assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &nodes[..1]));
+    assert_eq!((suffix.ep, suffix.nodes.as_slice()), (EpId(1), &nodes[1..]));
+    assert_eq!(tail_forks.load(Ordering::SeqCst), 0);
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 2., 3., 4.]
+    );
+}
+
+#[test]
+fn ordered_host_cover_leaves_fallback_available_after_an_ineligible_prefix() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let mut primary = AcceleratorEp::new(vec![]);
+    primary.device = DeviceId::cpu();
+    primary.handles_ep_context = true;
+    primary.compiled_regions_only = true;
+    primary.host_model_paths = Some(ModelPathLog::default());
+    primary.host_offers = Some(vec![]);
+    primary.legacy_optimizer_decline = Some("fixture declines whole compilation");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut eligible = AcceleratorEp::new(vec![]);
+    eligible.device = DeviceId::cpu();
+    eligible.compiled_regions_only = true;
+    eligible.host_model_paths = Some(ModelPathLog::default());
+    eligible.host_offers = Some(vec![]);
+    eligible.legacy_optimizer_decline = Some("fixture declines whole compilation");
+    let mut tail = AcceleratorEp::new(vec![]);
+    tail.device = DeviceId::cpu();
+    tail.legacy_optimizer_decline = Some("fixture declines whole compilation");
+    let fallback = cpu_slot(3).provider;
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights,
+        crate::ExecutionProviderOrder::new(Arc::new(primary))
+            .then(Arc::new(eligible))
+            .then(Arc::new(tail)),
+        false,
+        true,
+        Some(fallback.clone()),
+        None,
+        &limits,
+    )
+    .expect("an ineligible speculative trial cannot prevent terminal fallback");
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
 }
 
 #[test]
