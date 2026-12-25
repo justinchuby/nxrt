@@ -256,8 +256,7 @@ BASE_CONFIG = FeatureConfig("without-gpu-tests", "cuda")
 GPU_CONFIG = FeatureConfig("with-gpu-tests", "cuda,gpu-tests")
 CUDA_PLUGIN_PACKAGE = "nxrt-ep-cuda"
 CUDA_PLUGIN_TARGET = "cuda_unique_ort_e2e"
-CUDA_PLUGIN_FEATURES = "cuda"
-CUDA_CANARY_FEATURES = "cuda,cuda-13000"
+CUDA_EP_PRODUCTION_FEATURES = "cuda,cuda-13000"
 CUDA_PLUGIN_EXPECTED_TESTS = frozenset(
     {
         "cuda_nms_dynamic_output_runs_through_real_ort_plugin",
@@ -1379,12 +1378,12 @@ def verify_production_feature_targets() -> tuple[list[str], list[str]]:
     errors: list[str] = []
 
     canary_binary = build_named_test_binary(
-        "nxrt-ep-cuda", "suite_canary_gpu", CUDA_CANARY_FEATURES
+        CUDA_PLUGIN_PACKAGE, "suite_canary_gpu", CUDA_EP_PRODUCTION_FEATURES
     )
     canary_inventory = list_inventory(canary_binary)
     errors.extend(
         named_inventory_errors(
-            f"nxrt-ep-cuda/suite_canary_gpu with {CUDA_CANARY_FEATURES}",
+            f"{CUDA_PLUGIN_PACKAGE}/suite_canary_gpu with {CUDA_EP_PRODUCTION_FEATURES}",
             canary_inventory,
             ALWAYS_RUN_EXPECTED_TESTS["suite_canary_gpu"],
         )
@@ -1392,12 +1391,12 @@ def verify_production_feature_targets() -> tuple[list[str], list[str]]:
     discard_consumed_binaries([canary_binary])
 
     plugin_binary = build_named_test_binary(
-        CUDA_PLUGIN_PACKAGE, CUDA_PLUGIN_TARGET, CUDA_PLUGIN_FEATURES
+        CUDA_PLUGIN_PACKAGE, CUDA_PLUGIN_TARGET, CUDA_EP_PRODUCTION_FEATURES
     )
     plugin_inventory = list_inventory(plugin_binary)
     errors.extend(
         named_inventory_errors(
-            f"{CUDA_PLUGIN_PACKAGE}/{CUDA_PLUGIN_TARGET} with {CUDA_PLUGIN_FEATURES}",
+            f"{CUDA_PLUGIN_PACKAGE}/{CUDA_PLUGIN_TARGET} with {CUDA_EP_PRODUCTION_FEATURES}",
             plugin_inventory,
             CUDA_PLUGIN_EXPECTED_TESTS,
         )
@@ -1515,10 +1514,10 @@ def verify_production_feature_targets() -> tuple[list[str], list[str]]:
     discard_consumed_binaries([engine_gpu_binary])
 
     summaries = [
-        "nxrt-ep-cuda/suite_canary_gpu: "
-        f"{len(canary_inventory)} always-run test(s) compiled with {CUDA_CANARY_FEATURES}",
+        f"{CUDA_PLUGIN_PACKAGE}/suite_canary_gpu: "
+        f"{len(canary_inventory)} always-run test(s) compiled with {CUDA_EP_PRODUCTION_FEATURES}",
         f"{CUDA_PLUGIN_PACKAGE}/{CUDA_PLUGIN_TARGET}: "
-        f"{len(plugin_inventory)} test(s) compiled with {CUDA_PLUGIN_FEATURES}",
+        f"{len(plugin_inventory)} test(s) compiled with {CUDA_EP_PRODUCTION_FEATURES}",
         f"{SESSION_PACKAGE}/{SESSION_HETERO_TARGET}: "
         f"{len(session_base_inventory)} test(s) present without gpu-tests and ignored; "
         f"{len(session_gpu_inventory)} present with gpu-tests and compiled only",
