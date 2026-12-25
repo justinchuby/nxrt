@@ -65,20 +65,24 @@ impl ScaledPatchEncoder {
         let op = &mut graph.ops();
         let x = stem.forward(op, input)?;
         let x = self.forward(op, x)?;
-        let patches = op.onnx(
-            "Slice",
-            &[
-                (&x).into(),
-                Input::Ints(&[1]),
-                Input::Ints(&[i64::MAX]),
-                Input::Ints(&[1]),
-            ],
-            &[],
-        )?;
+        let patches = if stem.class_token.is_some() {
+            op.onnx(
+                "Slice",
+                &[
+                    (&x).into(),
+                    Input::Ints(&[1]),
+                    Input::Ints(&[i64::MAX]),
+                    Input::Ints(&[1]),
+                ],
+                &[],
+            )?
+        } else {
+            x.clone()
+        };
         if let Some(p) = projector {
             if p.channels != self.hidden
                 || p.dtype != self.dtype
-                || stem.image_size.get().checked_div(stem.projection.stride) != Some(p.grid.get())
+                || stem.image_size.get() / stem.patch_size.get() != p.grid.get()
             {
                 return Err(MobiusError::InvalidArgument(
                     "raster encoder and projector must agree on grid, hidden width and dtype"

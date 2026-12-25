@@ -210,6 +210,7 @@ pub use vision::siglip2_vision::{
 pub use vision::step3p7_projector::{
     ImportedStep3p7Projector, import_step3p7_projector_checkpoint,
 };
+pub use vision::step3p7_stem::{ImportedStep3p7Stem, import_step3p7_stem_checkpoint};
 pub use vision::{
     ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
     ImportedSegformerSegmentation, import_beit_masked_image_checkpoint,

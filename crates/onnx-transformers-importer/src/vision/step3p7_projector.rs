@@ -28,6 +28,17 @@ const RELEASE_MAP: [(&str, &str); 3] = [
     ),
 ];
 
+pub(super) fn validate_auto_map(map: Option<&BTreeMap<String, String>>) -> Result<()> {
+    ensure!(
+        map.is_none_or(|map| map.len() == RELEASE_MAP.len()
+            && RELEASE_MAP
+                .iter()
+                .all(|&(key, value)| map.get(key).is_some_and(|v| v == value))),
+        "Step3.7 auto_map differs from the published metadata; use the original checkpoint or built-in config"
+    );
+    Ok(())
+}
+
 const LAYOUTS: [[&str; 3]; 3] = [
     [
         "vision_model.vit_downsampler1",
@@ -129,15 +140,7 @@ pub fn import_step3p7_projector_checkpoint(
                 .is_none_or(|t| matches!(t, "step3p5_vision" | "perception_encoder")),
         "Step3.7 projector requires the original Step3p7 parent and vision configuration"
     );
-    ensure!(
-        cfg.auto_map
-            .as_ref()
-            .is_none_or(|map| map.len() == RELEASE_MAP.len()
-                && RELEASE_MAP
-                    .iter()
-                    .all(|&(key, value)| map.get(key).is_some_and(|v| v == value))),
-        "Step3.7 auto_map differs from the published metadata; use the original checkpoint or built-in config"
-    );
+    validate_auto_map(cfg.auto_map.as_ref())?;
     ensure!(
         vision.use_cls_token != Some(true)
             && cfg.understand_projector_stride.is_none_or(|n| n == 2),
