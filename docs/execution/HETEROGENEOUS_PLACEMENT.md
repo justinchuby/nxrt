@@ -347,8 +347,9 @@ After whole providers decline in an ordered cohort of compile-only providers
 with no terminal fallback, a flat live-function source can also try a governed
 Device/Host cover after a cumulative portable expansion audit. Device cuts
 may retain only calls whose canonical declaration and body the exact image
-verifies. Within each projected scope, repeated calls without attributes
-reuse this verification for the same function identity and effective opset.
+verifies. Within each projected scope, or one batch of flat exact cuts,
+repeated calls without attributes reuse this verification for the same
+function identity and effective opset. Each cut still confirms separately.
 Other calls can stay in closed Host regions. A clean miss leaves
 the original compatibility path available.
 After function legalization, legacy priority and scored discovery skip

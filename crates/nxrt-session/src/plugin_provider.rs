@@ -1032,9 +1032,22 @@ impl PluginExecutionProvider {
             StrictDeviceRegions::RawCandidates(claims) => claims,
         };
         let mut offers = Vec::new();
+        // Isolating a flat cut preserves its source scope and function
+        // catalog. The image and catalog stay fixed for this confirmation batch.
+        let mut flat_proofs = (!graph.model_functions.is_empty() && graph.subgraphs().is_empty())
+            .then(|| PluginFunctionProofs::new(graph, matcher.as_ref()));
         for (index, mut claim) in claims.into_iter().enumerate() {
-            let region = isolate_strict_device_region(graph, &claim)?;
-            let region = verified_plugin_projection(Cow::Owned(region), matcher.as_ref());
+            let mut region = isolate_strict_device_region(graph, &claim)?;
+            if let Some(proofs) = &mut flat_proofs {
+                for (id, tag) in proofs.tag_changes(&region) {
+                    region
+                        .node_mut(id)
+                        .set_verified_function_specialization(tag);
+                }
+            } else {
+                region =
+                    verified_plugin_projection(Cow::Owned(region), matcher.as_ref()).into_owned();
+            }
             if let Some((discovery, lowered_work, stream_aware)) =
                 discover(&region, exact.then_some((index, claim.node_ids.as_slice())))?
             {
@@ -2425,7 +2438,7 @@ fn verified_plugin_projection<'graph>(
     // Strict Device regions have no child graphs. Reuse the source when
     // its tags agree with the pinned image, including for large catalogs.
     if graph.subgraphs().is_empty() {
-        for (id, tag) in plugin_tag_changes(&graph, &graph, matcher) {
+        for (id, tag) in PluginFunctionProofs::new(&graph, matcher).tag_changes(&graph) {
             graph
                 .to_mut()
                 .node_mut(id)
@@ -2438,33 +2451,45 @@ fn verified_plugin_projection<'graph>(
     Cow::Owned(projection)
 }
 
-fn plugin_tag_changes(
-    graph: &Graph,
-    catalog: &Graph,
-    matcher: Option<&PluginFunctionMatcher>,
-) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
-    // A tag stamped at ingress is not the pinned plugin's authorization.
-    // A missing matcher clears any retained tags on the private projection.
-    let mut proofs = std::collections::HashMap::new();
-    graph
-        .nodes()
-        .iter()
-        .filter_map(|(id, node)| {
-            let tag = matcher
-                .filter(|_| node.attributes.is_empty())
-                .and_then(|matcher| {
-                    let key = nxrt_ir::ModelFunctionKey::from_node(node);
-                    let (key, function) = catalog.model_functions.get_key_value(&key)?;
-                    let opset = graph.effective_opset(node).unwrap_or(0);
-                    *proofs.entry((key, opset)).or_insert_with(|| {
-                        verify_function_definition(function, catalog, matcher, opset)
+struct PluginFunctionProofs<'a> {
+    catalog: &'a Graph,
+    matcher: Option<&'a PluginFunctionMatcher>,
+    verified: std::collections::HashMap<(&'a nxrt_ir::ModelFunctionKey, u64), Option<u8>>,
+}
+
+impl<'a> PluginFunctionProofs<'a> {
+    fn new(catalog: &'a Graph, matcher: Option<&'a PluginFunctionMatcher>) -> Self {
+        Self {
+            catalog,
+            matcher,
+            verified: Default::default(),
+        }
+    }
+
+    fn tag_changes(&mut self, graph: &Graph) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
+        // A tag stamped at ingress is not the pinned plugin's authorization.
+        // A missing matcher clears any retained tags on the private projection.
+        graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| {
+                let tag = self
+                    .matcher
+                    .filter(|_| node.attributes.is_empty())
+                    .and_then(|matcher| {
+                        let key = nxrt_ir::ModelFunctionKey::from_node(node);
+                        let (key, function) = self.catalog.model_functions.get_key_value(&key)?;
+                        let opset = graph.effective_opset(node).unwrap_or(0);
+                        *self.verified.entry((key, opset)).or_insert_with(|| {
+                            verify_function_definition(function, self.catalog, matcher, opset)
+                        })
                     })
-                })
-                .filter(|&tag| tag > 1)
-                .and_then(std::num::NonZeroU8::new);
-            (tag != node.verified_function_specialization()).then_some((id, tag))
-        })
-        .collect()
+                    .filter(|&tag| tag > 1)
+                    .and_then(std::num::NonZeroU8::new);
+                (tag != node.verified_function_specialization()).then_some((id, tag))
+            })
+            .collect()
+    }
 }
 
 fn attach_model_function_specializations(
@@ -2474,7 +2499,7 @@ fn attach_model_function_specializations(
     matcher: Option<&PluginFunctionMatcher>,
 ) {
     let catalog = model_function_catalog(graph, inherited);
-    for (id, tag) in plugin_tag_changes(graph, catalog, matcher) {
+    for (id, tag) in PluginFunctionProofs::new(catalog, matcher).tag_changes(graph) {
         projection
             .node_mut(id)
             .set_verified_function_specialization(tag);

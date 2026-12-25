@@ -18672,6 +18672,31 @@ fn device_projection_checks_repeated_function_bodies_once_per_opset() {
         3,
         "check the declaration and body once for the repeated calls, and decline the other opset"
     );
+
+    let cache = GraphViewCache::build(&source).unwrap();
+    let view = nxrt_ir::GraphView::new(&source, &cache);
+    let candidates = view
+        .nodes()
+        .map(|index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
+        .collect();
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let before = unsafe { checks() };
+    let offers = provider
+        .confirm_raw_device_candidates(&source, &resolver, None, candidates)
+        .unwrap();
+    assert_eq!(
+        offers
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect::<Vec<_>>(),
+        [&[first][..], &[second][..]],
+    );
+    assert_eq!(
+        unsafe { checks() } - before,
+        3,
+        "exact callbacks for disjoint cuts reuse only the same catalog and opset proof"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
