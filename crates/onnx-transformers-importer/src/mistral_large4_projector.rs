@@ -7,14 +7,14 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::{AdmittedSafeTensors, SafeTensorsLayout, WeightStore};
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::indexed_patch_projector::IndexedPatchProjector,
     nn::{Activation, Linear},
 };
 use serde::Deserialize;
-use std::{collections::BTreeSet, num::NonZeroUsize, path::Path, sync::Arc};
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 const MODEL: &str = "mistral_large4";
 const CONSOLIDATED: &str = "consolidated.safetensors.index.json";
@@ -176,7 +176,7 @@ fn open_indexed(
     admission: Arc<dyn ExternalMappingAdmission>,
 ) -> Result<(AdmittedSafeTensors, [String; 4])> {
     let bytes = read_checkpoint_metadata(directory, index_name, 64 * 1024 * 1024)?;
-    let mut index: ShardIndex = serde_json::from_slice(&bytes)
+    let index: ShardIndex = serde_json::from_slice(&bytes)
         .with_context(|| format!("read the original Mistral {index_name} SafeTensors index"))?;
     let names = if index_name == CONSOLIDATED {
         RELEASED.map(str::to_owned)
@@ -193,21 +193,8 @@ fn open_indexed(
     if bias {
         required.extend([format!("{first}.bias"), format!("{second}.bias")]);
     }
-    let members = required.iter().map(|key| {
-        index.weight_map.get(key).cloned().with_context(|| format!(
-            "Mistral {index_name} lacks original projector tensor {key:?}; restore the original index"
-        ))
-    }).collect::<Result<BTreeSet<_>>>()?;
-    // Keep the complete declaration for each admitted shard, not just projector keys.
-    index
-        .weight_map
-        .retain(|_, member| members.contains(member));
-    let source = AdmittedSafeTensors::open(
-        directory,
-        SafeTensorsLayout::Indexed(&index.weight_map),
-        1024,
-        admission,
-    )
+    let source = index
+        .open_selected(directory, required.iter().map(String::as_str), admission)
     .with_context(|| {
         format!(
             "admit the original Mistral projector shards; restore the files named by {index_name}"

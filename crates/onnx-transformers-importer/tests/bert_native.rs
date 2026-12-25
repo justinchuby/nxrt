@@ -127,6 +127,8 @@ mod siglip_joint;
 mod siglip_text;
 #[path = "support/squeezebert_native.rs"]
 mod squeezebert;
+#[path = "support/step3p7_projector_native.rs"]
+mod step3p7_projector;
 #[path = "support/swiftformer_native.rs"]
 mod swiftformer;
 #[path = "support/swin_native.rs"]
