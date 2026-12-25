@@ -5772,7 +5772,49 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     let mut legacy = AcceleratorEp::new(vec!["Relu", "Neg"]);
     legacy.device = DeviceId::cpu();
     legacy.host_model_paths = Some(ModelPathLog::default());
+    let legacy_queries = legacy.host_model_paths.as_ref().unwrap().clone();
     let order = order.then(Arc::new(legacy));
+    let work_before_budget = work_requests.load(Ordering::SeqCst);
+    let legacy_queries_before = legacy_queries.lock().unwrap().len();
+    let rejected = builder(order.clone(), pin.clone().max_device_bytes(EpId(1), 31))
+        .build()
+        .err()
+        .expect("the pinned Host's required footprint cannot fit in 31 bytes");
+    assert!(
+        matches!(&rejected, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("required Host assignment already exceeds")
+                && placement_summary.contains("EpId(1)")
+                && placement_summary.contains("exceeds its budget of 31 bytes")),
+        "{rejected}"
+    );
+    assert_eq!(counts(), before_legacy);
+    assert_eq!(legacy_queries.lock().unwrap().len(), legacy_queries_before);
+    assert!(
+        builder(order.clone(), pin.clone().max_device_bytes(EpId(3), 32))
+            .build()
+            .is_err(),
+        "a ceiling on a standalone candidate still uses the existing resource path"
+    );
+    assert_eq!(counts(), before_legacy);
+    assert_eq!(legacy_queries.lock().unwrap().len(), legacy_queries_before);
+    let mut budgeted = builder(order.clone(), pin.clone().max_device_bytes(EpId(1), 32))
+        .build()
+        .expect("the pinned Host's fused offer fits the ceiling");
+    let report = budgeted.placement_plan().unwrap();
+    assert!(report.heterogeneous.is_compiled_host_cover());
+    assert_eq!(report.ep_summaries[1].budget_bytes, Some(32));
+    assert_eq!(report.heterogeneous.partitions[0].nodes, nodes[..2]);
+    assert_eq!(report.heterogeneous.partitions[0].ep, EpId(1));
+    assert_eq!(
+        budgeted.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
+    );
+    assert_eq!(work_requests.load(Ordering::SeqCst), work_before_budget);
+    assert_eq!(
+        counts(),
+        [before_legacy[0], before_legacy[1] + 1, before_legacy[2] + 1]
+    );
+    let before_pinned = counts();
     let mut pinned = build(order.clone(), pin).expect("the pinned Host has no standalone path");
     let plan = pinned.heterogeneous_plan().unwrap();
     assert!(plan.is_compiled_host_cover());
@@ -5789,7 +5831,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     );
     assert_eq!(
         counts(),
-        [before_legacy[0], before_legacy[1] + 1, before_legacy[2] + 1]
+        [before_pinned[0], before_pinned[1] + 1, before_pinned[2] + 1]
     );
     let after_pinned = counts();
     let default = builder(order.clone(), PlacementControl::new())
@@ -5834,10 +5876,10 @@ fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
     let limits = OnnxLoadLimits::default();
     let order = crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
         .then(linked_compile_only_cpu(&weights, limits));
-    let build = |budget| {
+    let build = |order: crate::ExecutionProviderOrder, budget| {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
-            .execution_providers(order.clone())
+            .execution_providers(order)
             .placement_control(
                 PlacementControl::new()
                     .pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(1))
@@ -5846,7 +5888,7 @@ fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
             .build()
     };
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        let error = build(32)
+        let error = build(order.clone(), 32)
             .err()
             .expect("the pin fixes the whole Host cover when mixing is disabled");
         assert!(
@@ -5856,7 +5898,8 @@ fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
                     && placement_summary.contains("exceeds its budget of 32 bytes")),
             "{error}"
         );
-        let mut session = build(48).expect("the required Host cover fits at the modeled ceiling");
+        let mut session =
+            build(order, 48).expect("the required Host cover fits at the modeled ceiling");
         let plan = session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert_eq!(
@@ -5874,29 +5917,39 @@ fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
         return;
     }
 
-    let result = build(48).expect("the original fused cover fits the larger ceiling");
-    let plan = result.heterogeneous_plan().unwrap();
-    let [whole] = plan.partitions.as_slice() else {
-        panic!("the initial cover should retain one fused offer");
-    };
-    assert_eq!(
-        (whole.ep, whole.nodes.as_slice()),
-        (EpId(1), &[add, relu][..])
-    );
-    drop(result);
+    let mut standalone = AcceleratorEp::new(vec!["Add", "Relu"]);
+    standalone.device = DeviceId::cpu();
+    standalone.host_model_paths = Some(ModelPathLog::default());
+    standalone.host_offers = Some(vec![]);
+    let standalone = Arc::new(standalone);
+    for order in [order.clone(), order.then(standalone.clone())] {
+        let result =
+            build(order.clone(), 48).expect("the original fused cover fits the larger ceiling");
+        let plan = result.heterogeneous_plan().unwrap();
+        let [whole] = plan.partitions.as_slice() else {
+            panic!("the initial cover should retain one fused offer");
+        };
+        assert_eq!(
+            (whole.ep, whole.nodes.as_slice()),
+            (EpId(1), &[add, relu][..])
+        );
+        drop(result);
 
-    let mut result = build(32).expect("retry around the pin to find the fitting mixed cover");
-    let plan = result.heterogeneous_plan().unwrap();
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(
-        plan.node_placement,
-        HashMap::from([(add, EpId(0)), (relu, EpId(1))])
-    );
-    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    assert_eq!(
-        result.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-        [0., 4., 0., 8.]
-    );
+        let mut result =
+            build(order, 32).expect("retry around the pin to find the fitting mixed cover");
+        let plan = result.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(add, EpId(0)), (relu, EpId(1))])
+        );
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            result.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 4., 0., 8.]
+        );
+    }
+    assert!(standalone.compiled_host_claims.lock().unwrap().is_empty());
 }
 
 #[test]
