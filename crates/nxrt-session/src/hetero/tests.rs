@@ -17708,6 +17708,23 @@ fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
     ));
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
+
+    let Err(error) = crate::session_build::build_ordered_with_mode(
+        graph, weights, order, false, true, None, None, &limits,
+    ) else {
+        panic!("an implicit CPU is not an authorized whole fallback");
+    };
+    assert!(
+        matches!(&error, SessionError::OrderedProviderDeclined { reason }
+            if reason.contains("cpu_ep") && reason.contains("is not covered")),
+        "{error}"
+    );
+    assert_eq!(
+        ORDERED_LEGACY_DISCOVERY_CALLS.get(),
+        before,
+        "the implicit CPU cannot form a split after all compile-only Host offers decline",
+    );
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
 }
 
 #[test]
