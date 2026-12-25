@@ -25565,6 +25565,78 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 
+    for (ceiling, expected_owner) in [(8, EpId(0)), (7, EpId(1))] {
+        let compiled_before = relu_stats()[3];
+        let order = crate::ExecutionProviderOrder::new(relu.clone()).then(cpu.clone());
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(PlacementControl::new().max_device_bytes(EpId(0), ceiling))
+            .build()
+            .expect("search priority covers for an assignment that fits the Device ceiling");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [part] = plan.partitions.as_slice() else {
+            panic!("budget checks must preserve the eligible whole offer");
+        };
+        assert_eq!(part.ep, expected_owner);
+        assert_eq!(part.is_compiled_device(), expected_owner == EpId(0));
+        assert!(plan.transfers.is_empty());
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+        drop(session);
+        assert_eq!(
+            relu_stats()[3] - compiled_before,
+            usize::from(expected_owner == EpId(0))
+        );
+        assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+
+    let priced = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(crate::ExecutionProviderOrder::new(relu.clone()).then(cpu.clone()))
+        .option("optimization", "none")
+        .placement_cost_model(model.clone())
+        .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 8))
+        .build();
+    assert!(matches!(priced, Err(SessionError::UnsupportedOp { .. })));
+
+    let no_cover_host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    OnnxLoadLimits::default(),
+                ),
+                op: "Neg",
+                requires_retained: false,
+                compiled: Arc::new(Default::default()),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(relu.spec().clone(), no_cover_host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let compiled_before = relu_stats()[3];
+    let no_fit = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(crate::ExecutionProviderOrder::new(device).then(no_cover_host))
+        .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 7))
+        .build();
+    assert!(matches!(
+        no_fit,
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("No confirmed Device/Host cover fits")
+                && placement_summary.contains("exceeds its budget of 7 bytes")
+    ));
+    assert_eq!(relu_stats()[3], compiled_before);
+    assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+
     let (_uncertified_dir, path, uncertified, _, uncertified_stats) =
         make_device("cohort-uncertified", "priced-relu");
     // SAFETY: this test owns the image; this setter changes only its

@@ -793,6 +793,78 @@ impl ModeledFootprint {
     }
 }
 
+#[derive(Default)]
+struct ModeledCoverBudgets {
+    owners: Vec<(EpId, u64)>,
+    initializer_bytes: HashMap<ValueId, u64>,
+}
+
+struct ModeledBudgetDecline {
+    ep: EpId,
+    required: u64,
+    ceiling: u64,
+}
+
+impl ModeledBudgetDecline {
+    fn message(&self, provider: &str) -> String {
+        let Self {
+            ep,
+            required,
+            ceiling,
+        } = self;
+        format!(
+            "A rejected cover requires {required} bytes on '{provider}' (EpId({})), which exceeds its budget of {ceiling} bytes; choose a provider with sufficient capacity or adjust the placement ceiling",
+            ep.0,
+        )
+    }
+}
+
+impl ModeledCoverBudgets {
+    fn new(
+        graph: &Graph,
+        owners: impl IntoIterator<Item = EpId>,
+        effective_budgets: &HashMap<EpId, Option<u64>>,
+    ) -> Self {
+        let owners: Vec<_> = owners
+            .into_iter()
+            .filter_map(|ep| effective_budgets[&ep].map(|budget| (ep, budget)))
+            .collect();
+        if owners.is_empty() {
+            return Self::default();
+        }
+        let initializer_bytes = graph
+            .initializers()
+            .iter()
+            .map(|(&id, weight)| (id, initializer_storage_bytes(weight)))
+            .collect();
+        Self {
+            owners,
+            initializer_bytes,
+        }
+    }
+
+    fn decline(
+        &self,
+        plan: &HeterogeneousPlan,
+        analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
+    ) -> Option<ModeledBudgetDecline> {
+        self.owners.iter().find_map(|&(ep, ceiling)| {
+            let mut footprint = ModeledFootprint::default();
+            for part in plan.partitions.iter().filter(|part| part.ep == ep) {
+                for node in &part.nodes {
+                    footprint.include(&analyses[node], &self.initializer_bytes);
+                }
+            }
+            let required = footprint.total_bytes(0);
+            (required > ceiling).then_some(ModeledBudgetDecline {
+                ep,
+                required,
+                ceiling,
+            })
+        })
+    }
+}
+
 #[derive(Clone)]
 struct HardPlacementConstraints<'a> {
     exclusive: Option<EpId>,
@@ -1294,20 +1366,25 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
-        let budgeted_fixed_device_cover = can_compete
-            && fully_pinned
-            && !unpinned
+        let fixed_device_ceiling = fully_pinned
             && (caller_byte_ceilings
                 || pinned_owners
                     .iter()
-                    .any(|ep| effective_budgets[ep].is_some()))
+                    .any(|ep| effective_budgets[ep].is_some()));
+        let budgeted_device_cover = (can_compete || allow_homogeneous_comparison)
+            && (fixed_device_ceiling
+                || (unpinned && caller_byte_ceilings && !context.compare_unpinned_covers))
             && providers.iter().any(|slot| {
-                pinned_owners.contains(&slot.ep)
-                    && resident_device_plugin(slot.provider.as_ref()).is_some()
+                resident_device_plugin(slot.provider.as_ref()).is_some()
+                    && if fully_pinned {
+                        pinned_owners.contains(&slot.ep)
+                    } else {
+                        hard.allows_provider(slot.ep) && effective_budgets[&slot.ep].is_some()
+                    }
             })
             && crate::hetero::has_fixed_host_budget_geometry(&source);
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
-        if (!caller_byte_ceilings || budgeted_fixed_device_cover)
+        if (!caller_byte_ceilings || budgeted_device_cover)
             && (can_compete || allow_homogeneous_comparison)
             && !source.nodes().is_empty()
         {
@@ -1346,10 +1423,9 @@ impl PlacementPlanner {
             if (fully_pinned || region_only)
                 && let Some(host) = governed_device_cohort_host(assigned.iter().copied())
                 && assigned.iter().all(|slot| {
-                    if budgeted_fixed_device_cover && slot.ep != host.ep {
-                        // The fixed assignment still passes modeled footprint
-                        // checks before Compile. Actual Device backing is
-                        // admitted by the unchanged governed build path.
+                    if budgeted_device_cover && slot.ep != host.ep {
+                        // The modeled ceiling can only reject offers. Actual
+                        // Device backing still requires governed admission.
                         region_only && !has_governed_host_resources(slot.provider.as_ref())
                     } else {
                         !restricted_resources(slot.ep, slot.provider.as_ref())
@@ -1429,6 +1505,16 @@ impl PlacementPlanner {
                         .collect()
                 };
                 let source = Arc::new(source.clone());
+                let cover_budgets = if budgeted_device_cover && !unassigned.is_empty() {
+                    ModeledCoverBudgets::new(
+                        &source,
+                        assigned.iter().map(|slot| slot.ep),
+                        effective_budgets,
+                    )
+                } else {
+                    ModeledCoverBudgets::default()
+                };
+                let mut budget_decline = None;
                 let build = DeviceBuild {
                     shared_weights: None,
                     limits,
@@ -1573,6 +1659,10 @@ impl PlacementPlanner {
                         remaining,
                         admits_hardware,
                         |mut plan| {
+                            if let Some(rejection) = cover_budgets.decline(&plan, source_analyses) {
+                                budget_decline.get_or_insert(rejection);
+                                return Ok(true);
+                            }
                             admitted = true;
                             let mut cost = self.lowered_cover_cost(&source, &plan)?;
                             if compare && Self::can_complete_mixed_cost(&plan, &cost) {
@@ -1596,7 +1686,7 @@ impl PlacementPlanner {
                         tracing::trace!(
                             ep = ?remainder,
                             device_ep = device.ep.0,
-                            "no closed Device/Host cover for the current remainder"
+                            "no admitted Device/Host cover for the current remainder"
                         );
                     }
                     if !keep_searching {
@@ -1613,6 +1703,18 @@ impl PlacementPlanner {
                             by_homogeneous_pin: false,
                         },
                     }));
+                }
+                if let Some(decline) = budget_decline {
+                    let provider = assigned
+                        .iter()
+                        .find(|slot| slot.ep == decline.ep)
+                        .expect("modeled budget belongs to an assigned provider");
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: format!(
+                            "No confirmed Device/Host cover fits the modeled ceilings. {}",
+                            decline.message(provider.provider.name()),
+                        ),
+                    });
                 }
             }
         }
@@ -1841,19 +1943,10 @@ impl PlacementPlanner {
         };
         // Fixed assignments have the same modeled footprint for every cover.
         // Only competing owners need this check before the final budget pass.
-        let cover_budgets: Vec<_> = owners
-            .iter()
-            .filter(|_| budgeted_host && !ownership_pinned && fixed_owner.is_none())
-            .filter_map(|&ep| effective_budgets[&ep].map(|budget| (ep, budget)))
-            .collect();
-        let initializer_bytes: HashMap<_, _> = if cover_budgets.is_empty() {
-            HashMap::new()
+        let cover_budgets = if budgeted_host && !ownership_pinned && fixed_owner.is_none() {
+            ModeledCoverBudgets::new(&source, owners.iter().copied(), effective_budgets)
         } else {
-            source
-                .initializers()
-                .iter()
-                .map(|(&id, weight)| (id, initializer_storage_bytes(weight)))
-                .collect()
+            ModeledCoverBudgets::default()
         };
         let result = HostRegionOffers::query_for_providers(
             Arc::new(source),
@@ -1925,7 +2018,7 @@ impl PlacementPlanner {
         // Keep exact whole offers reachable if a homogeneous search spends
         // its trial budget on an earlier provider's incomplete alternatives.
         let reserved_whole_owners =
-            if compare_homogeneous || pinned_homogeneous_host || !cover_budgets.is_empty() {
+            if compare_homogeneous || pinned_homogeneous_host || !cover_budgets.owners.is_empty() {
                 &owners
             } else {
                 &whole_program_owners
@@ -1942,18 +2035,9 @@ impl PlacementPlanner {
             },
             (region_only_admission && !ownership_pinned).then_some(admits_members),
             |plan| {
-                for &(ep, budget) in &cover_budgets {
-                    let mut footprint = ModeledFootprint::default();
-                    for part in plan.partitions.iter().filter(|part| part.ep == ep) {
-                        for node in &part.nodes {
-                            footprint.include(&analyses[node], &initializer_bytes);
-                        }
-                    }
-                    let required = footprint.total_bytes(0);
-                    if required > budget {
-                        budget_decline.get_or_insert((ep, required, budget));
-                        return false;
-                    }
+                if let Some(rejection) = cover_budgets.decline(plan, &analyses) {
+                    budget_decline.get_or_insert(rejection);
+                    return false;
                 }
                 true
             },
@@ -1995,11 +2079,10 @@ impl PlacementPlanner {
             Err(SessionError::HeterogeneousExecutionUnsupported {
                 mut placement_summary,
             }) => {
-                if let Some((ep, required, budget)) = budget_decline {
+                if let Some(decline) = budget_decline {
                     placement_summary = format!(
-                        "{placement_summary} A rejected cover requires {required} bytes on '{}' (EpId({})), which exceeds its budget of {budget} bytes; raise that ceiling or enable a compatible provider",
-                        candidates[&ep].provider.name(),
-                        ep.0,
+                        "{placement_summary} {}",
+                        decline.message(candidates[&decline.ep].provider.name()),
                     );
                 }
                 Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
