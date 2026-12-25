@@ -178,9 +178,10 @@ pub use vision::dinov3_convnext::{
     ImportedDinov3ConvNextBackbone, import_dinov3_convnext_backbone_checkpoint,
 };
 pub use vision::exaone45::{
-    Exaone45VisionInputs, ImportedExaone45Merger, ImportedExaone45PatchStem,
+    Exaone45VisionInputs, ImportedExaone45Merger, ImportedExaone45PatchStem, ImportedExaone45Text,
     ImportedExaone45Vision, import_exaone45_merger_checkpoint,
-    import_exaone45_patch_stem_checkpoint, import_exaone45_vision_checkpoint,
+    import_exaone45_patch_stem_checkpoint, import_exaone45_text_checkpoint,
+    import_exaone45_vision_checkpoint,
 };
 pub use vision::glm_axial_vision::{ImportedGlm5NextVision, import_glm5_next_vision_checkpoint};
 pub use vision::lfm3_vision::{ImportedLfm3Vision, import_lfm3_vision_checkpoint};
@@ -724,7 +725,18 @@ fn definition_in_namespace(
     trunk: &str,
 ) -> Result<DecoderDefinition> {
     let embedding_role = format!("{trunk}embed_tokens.weight");
-    let mut roles = Roles::in_namespace(set, namespace, &embedding_role, declared_dtype)?;
+    let roles = Roles::in_namespace(set, namespace, &embedding_role, declared_dtype)?;
+    definition_with_roles(config, geometry, set, roles, trunk)
+}
+
+fn definition_with_roles(
+    config: config::Config,
+    geometry: config::Geometry,
+    set: &AdmittedSafeTensors,
+    mut roles: Roles<'_>,
+    trunk: &str,
+) -> Result<DecoderDefinition> {
+    let embedding_role = format!("{trunk}embed_tokens.weight");
     let hidden = config.hidden_size;
     let vocab = config.vocab_size;
     let intermediate = config.intermediate_size;
