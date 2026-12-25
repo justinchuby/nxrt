@@ -91,8 +91,8 @@ nodes pinned to a different provider before requesting residual offers.
 The reservation does not authorize execution or require those nodes to
 belong to one fused region.
 For partially pinned, region-only cohorts, controlled discovery tries the
-original offers first. Only if they cannot form a complete cover does it
-retry with the other providers' pins reserved.
+original offers first. If none forms a complete cover within the modeled
+ceilings, it can retry with the other providers' pins reserved.
 Explicit resource-admitted Host placement can make the same retry before
 its admission callback sees a cover. A resource veto or error does not
 start another discovery pass.
@@ -647,8 +647,10 @@ compile-only owners, a finite ceiling on a region owner uses the same modeled
 footprint check. When owners compete, the tightest of the caller ceiling,
 reported capacity, and sampled remaining bytes rejects over-budget complete
 covers before pricing or compilation so another cover can win without moving
-pinned work. The bounded search still gives unreached exact whole offers a
-trial if it exhausts its ordinary search.
+pinned work. If no cover fits the modeled ceiling, search may retry discovery
+once around partial pins. A caller resource veto or error does not start
+another discovery pass. The bounded search still gives unreached exact whole
+offers a trial if it exhausts its ordinary search.
 This does not bypass a budget or governor on the shared Host allocation owner.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph

@@ -3131,6 +3131,12 @@ pub(crate) struct HostCoverSearchPolicy<'a> {
     pub priority_only: bool,
 }
 
+#[derive(Default)]
+struct HostCoverSearchProgress {
+    found_complete_cover: bool,
+    reached_resource_admission: bool,
+}
+
 type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
 
 struct RankedHostCover {
@@ -3528,7 +3534,7 @@ impl HostRegionOffers {
 
     fn retry_around_partial_pins(
         &self,
-        control: PlacementControl,
+        constraints: &crate::placement::HostCoverConstraints<'_>,
         admits_members: impl Fn(EpId, &[NodeId]) -> bool,
     ) -> Result<Self> {
         Self::query_for_providers(
@@ -3537,7 +3543,7 @@ impl HostRegionOffers {
             self.model_path.as_deref(),
             self.candidates.clone(),
             &self.limits,
-            HostOfferConstraints::Resolve(control),
+            HostOfferConstraints::Resolved(constraints),
             self.preparation,
             HostPinReservations::IncludePartial,
             admits_members,
@@ -3784,6 +3790,7 @@ impl HostRegionOffers {
                 priority_only: false,
             },
             retry_partial_pins.then_some(|_, _: &[NodeId]| true),
+            |_| true,
             admit_resources,
         )
     }
@@ -3794,19 +3801,24 @@ impl HostRegionOffers {
         constraints: &crate::placement::HostCoverConstraints<'_>,
         policy: HostCoverSearchPolicy<'_>,
         recovery_membership: Option<impl Fn(EpId, &[NodeId]) -> bool>,
+        mut fits_modeled_budget: impl FnMut(&HeterogeneousPlan) -> bool,
         mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
-        let mut reached_admission = false;
-        let mut search = |offers: &Self, reached_admission: &mut bool| {
+        let mut search = |offers: &Self, progress: &mut HostCoverSearchProgress| {
             offers.search_with_constraints(planner, constraints, &policy, |plan| {
-                *reached_admission = true;
+                progress.found_complete_cover = true;
+                if !fits_modeled_budget(plan) {
+                    return Ok(false);
+                }
+                progress.reached_resource_admission = true;
                 admit_resources(plan)
             })
         };
-        let selected = search(self, &mut reached_admission);
+        let mut initial = HostCoverSearchProgress::default();
+        let selected = search(self, &mut initial);
         let Some(admits_members) = recovery_membership.filter(|_| {
             policy.allow_split
-                && !reached_admission
+                && !initial.reached_resource_admission
                 && self.source.subgraphs().is_empty()
                 && constraints.has_partial_pins(self.source.num_nodes())
                 && matches!(
@@ -3816,10 +3828,11 @@ impl HostRegionOffers {
         }) else {
             return selected;
         };
-        let refined = self.retry_around_partial_pins(planner.control().clone(), admits_members)?;
-        let retried = search(&refined, &mut reached_admission);
+        let refined = self.retry_around_partial_pins(constraints, admits_members)?;
+        let mut recovery = HostCoverSearchProgress::default();
+        let retried = search(&refined, &mut recovery);
         // Keep the original mismatch if rediscovery finds no cover either.
-        if !reached_admission
+        if !recovery.found_complete_cover
             && matches!(
                 &retried,
                 Err(SessionError::HeterogeneousExecutionUnsupported { .. })

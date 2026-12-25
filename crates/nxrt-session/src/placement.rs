@@ -1124,10 +1124,6 @@ impl PlacementPlanner {
         self
     }
 
-    pub(crate) fn control(&self) -> &PlacementControl {
-        &self.control
-    }
-
     fn hard_constraints(&self) -> Result<HardPlacementConstraints<'_>> {
         let phase = self.control.phase;
         let phase_ov = self.control.phase_overrides.get(&phase.kind());
@@ -1937,11 +1933,12 @@ impl PlacementPlanner {
                     let required = footprint.total_bytes(0);
                     if required > budget {
                         budget_decline.get_or_insert((ep, required, budget));
-                        return Ok(false);
+                        return false;
                     }
                 }
-                Ok(true)
+                true
             },
+            |_| Ok(true),
         );
         match selected {
             Ok(selected) => {

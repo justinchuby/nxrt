@@ -4596,6 +4596,67 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
 }
 
 #[test]
+fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, added, y] = ["x", "bias", "added", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[4], &[1., 2., 3., 4.]));
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![added],
+    ));
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(added)], vec![y]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let order = crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
+        .then(linked_compile_only_cpu(&weights, limits));
+    let build = |budget| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(1))
+                    .max_device_bytes(EpId(1), budget),
+            )
+            .build()
+    };
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(build(32).is_err());
+        return;
+    }
+
+    let result = build(48).expect("the original fused cover fits the larger ceiling");
+    let plan = result.heterogeneous_plan().unwrap();
+    let [whole] = plan.partitions.as_slice() else {
+        panic!("the initial cover should retain one fused offer");
+    };
+    assert_eq!(
+        (whole.ep, whole.nodes.as_slice()),
+        (EpId(1), &[add, relu][..])
+    );
+    drop(result);
+
+    let mut result = build(32).expect("retry around the pin to find the fitting mixed cover");
+    let plan = result.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(add, EpId(0)), (relu, EpId(1))])
+    );
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        result.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., 4., 0., 8.]
+    );
+}
+
+#[test]
 fn host_cover_search_respects_effective_capacity_without_caller_ceilings() {
     let graph = build_chain(&["Neg"]);
     let id = graph.topological_order().unwrap()[0];
