@@ -333,6 +333,9 @@ When pins fix every owner, a clean Device decline can trigger a bounded query
 for smaller offers inside that cut. The provider must offer and confirm a
 complete cover of those same pinned members. Other confirmed cuts stay
 intact, and explicitly selected region boundaries are still exact.
+The pinned plan retains the selected Device admissions. Compile uses the
+original ordered ports and checks the same registration's stream capability
+without running a second placement discovery batch.
 The exact batch must fit the remaining budget before confirmation starts.
 A clean decline returns slots for cuts that were not attempted.
 A clean exact decline can likewise leave that raw offer to Host while

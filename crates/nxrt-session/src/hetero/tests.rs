@@ -21061,13 +21061,20 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
         "plugin_ordered_regions.c",
     );
     let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
-    // SAFETY: this test owns the image and the hook enables independent Neg offers.
+    // SAFETY: this test owns the image and the hooks match the fixture's ABI.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
     unsafe {
-        let image = libloading::Library::new(&path).unwrap();
         image
             .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
             .unwrap()();
     }
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut stats = [0; 3];
+        unsafe { counters(stats.as_mut_ptr()) };
+        stats
+    };
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let cpu = linked_compile_only_cpu(&weights, limits);
@@ -21150,13 +21157,43 @@ fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
         2,
         "only the Host bridge crosses devices"
     );
+    let before = counts();
     let mut selected =
         SessionPlan::compile_pinned_device_host_cover(plan, &weights, &slots, &build).unwrap();
     assert_eq!(stats()[3], 3, "compile each selected region exactly once");
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [1, 3, 3],
+        "one batch runtime revalidates the three selected claims during Compile, without a second discovery batch"
+    );
     let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
     assert_eq!(
         selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         [3.]
+    );
+    drop(selected);
+
+    let plan = discover(&mut 3).unwrap();
+    let before = counts();
+    // SAFETY: this updates stream negotiation for future factories on the same live image.
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_disable_device_streams\0")
+            .unwrap()();
+    }
+    let error = SessionPlan::compile_pinned_device_host_cover(plan, &weights, &slots, &build)
+        .err()
+        .expect("Compile must not replace the stream capability used to select the cover");
+    assert!(
+        matches!(error, SessionError::Ep(EpError::EpLoadFailed { reason, .. })
+        if reason.contains("changed stream capability"))
+    );
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [1, 0, 0],
+        "reject changed stream negotiation before GetCapability or Compile"
     );
 }
 

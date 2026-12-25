@@ -78,12 +78,19 @@ pub struct PluginExecutionProvider {
 pub struct StrictDeviceRegionOffer<'a> {
     provider: &'a PluginExecutionProvider,
     source: &'a Graph,
+    initializers: &'a dyn InitializerResolver,
+    admission: Arc<StrictDeviceAdmission>,
+}
+
+/// Evidence for one exact source claim, reusable only with its original
+/// source graph, provider registration and initializer store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StrictDeviceAdmission {
     whole_source: bool,
     claim: SourceRegionClaim,
     runtime_inputs: Vec<ValueId>,
     stream_aware: bool,
     verification: Vec<(NodeId, Option<std::num::NonZeroU8>)>,
-    initializers: &'a dyn InitializerResolver,
     model_path: Option<Arc<Path>>,
     geometry: PluginDeviceGeometry,
 }
@@ -149,14 +156,34 @@ pub(crate) fn propose_remaining_device_regions(
         .collect())
 }
 
-impl StrictDeviceRegionOffer<'_> {
+impl<'a> StrictDeviceRegionOffer<'a> {
+    /// Rebind an admission after the selected plan has checked the original
+    /// source graph, provider, ordered claim and initializer-store identity.
+    pub(crate) fn from_selected_admission(
+        provider: &'a PluginExecutionProvider,
+        source: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        admission: Arc<StrictDeviceAdmission>,
+    ) -> Self {
+        Self {
+            provider,
+            source,
+            initializers,
+            admission,
+        }
+    }
+
+    pub(crate) fn admission(&self) -> &Arc<StrictDeviceAdmission> {
+        &self.admission
+    }
+
     pub fn claim(&self) -> &SourceRegionClaim {
-        &self.claim
+        &self.admission.claim
     }
 
     /// Ordered invocation inputs, without the provider-owned initializers.
     pub fn runtime_inputs(&self) -> &[ValueId] {
-        &self.runtime_inputs
+        &self.admission.runtime_inputs
     }
 
     pub(crate) fn batch_stream_support(offers: &[Self]) -> nxrt_ep_api::Result<bool> {
@@ -168,25 +195,25 @@ impl StrictDeviceRegionOffer<'_> {
         };
         if offers
             .iter()
-            .any(|offer| offer.stream_aware != first.stream_aware)
+            .any(|offer| offer.admission.stream_aware != first.admission.stream_aware)
         {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' reported conflicting stream capabilities for the same Device registration; use one stable factory configuration for all cuts",
                 first.provider.name(),
             )));
         }
-        Ok(first.stream_aware)
+        Ok(first.admission.stream_aware)
     }
 
     fn materialize(&self) -> nxrt_ep_api::Result<Cow<'_, Graph>> {
-        let mut region = if self.whole_source {
+        let mut region = if self.admission.whole_source {
             Cow::Borrowed(self.source)
         } else {
-            Cow::Owned(isolate_strict_device_region(self.source, &self.claim)?)
+            Cow::Owned(isolate_strict_device_region(self.source, self.claim())?)
         };
-        if !self.verification.is_empty() {
+        if !self.admission.verification.is_empty() {
             let region = region.to_mut();
-            for &(id, tag) in &self.verification {
+            for &(id, tag) in &self.admission.verification {
                 region
                     .node_mut(id)
                     .set_verified_function_specialization(tag);
@@ -208,13 +235,13 @@ impl StrictDeviceRegionOffer<'_> {
             self.initializers,
             &spec,
             &library,
-            self.model_path.as_deref(),
+            self.admission.model_path.as_deref(),
         )?;
         compilation.plan().kernel(0).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "provider '{}' did not compile the selected Device region {:?}; query a new offer after correcting the provider configuration",
                 provider.name(),
-                self.claim.node_ids,
+                self.claim().node_ids,
             ))
         })
     }
@@ -238,8 +265,8 @@ impl StrictDeviceRegionOffer<'_> {
             !std::ptr::eq(offer.provider, first.provider)
                 || !std::ptr::eq(offer.source, first.source)
                 || !std::ptr::eq(offer.initializers, first.initializers)
-                || offer.geometry != first.geometry
-                || offer.model_path != first.model_path
+                || offer.admission.geometry != first.admission.geometry
+                || offer.admission.model_path != first.admission.model_path
         }) {
             return Err(EpError::KernelFailed(
                 "selected Device regions must use the exact same source, initializer resolver, model path, and provider configuration; query them together before compiling".into(),
@@ -249,7 +276,7 @@ impl StrictDeviceRegionOffer<'_> {
         let view = nxrt_ir::GraphView::new(first.source, &cache);
         let members: Vec<_> = offers
             .iter()
-            .map(|offer| offer.claim.node_ids.as_slice())
+            .map(|offer| offer.claim().node_ids.as_slice())
             .collect();
         nxrt_ep_api::abi::OrtGraphView::new(&view)
             .partition_remaining_nodes(&members, |_| false)?;
@@ -269,8 +296,8 @@ impl StrictDeviceRegionOffer<'_> {
                 spec.registration(),
                 spec.device_label(),
                 provider.cpu.clone(),
-                first.geometry,
-                first.model_path.as_deref(),
+                first.admission.geometry,
+                first.admission.model_path.as_deref(),
                 stream_aware,
             )
         }
@@ -778,14 +805,16 @@ impl PluginExecutionProvider {
             StrictDeviceRegionOffer {
                 provider: self,
                 source: graph,
-                whole_source,
-                claim,
-                runtime_inputs,
-                stream_aware,
-                verification: changed_plugin_verification(graph, region),
                 initializers,
-                model_path: model_path.clone(),
-                geometry,
+                admission: Arc::new(StrictDeviceAdmission {
+                    whole_source,
+                    claim,
+                    runtime_inputs,
+                    stream_aware,
+                    verification: changed_plugin_verification(graph, region),
+                    model_path: model_path.clone(),
+                    geometry,
+                }),
             }
         };
 
@@ -1085,14 +1114,16 @@ impl PluginExecutionProvider {
             StrictDeviceRegionOffer {
                 provider: self,
                 source: graph,
-                whole_source,
-                claim,
-                runtime_inputs,
-                stream_aware,
-                verification: changed_plugin_verification(graph, region),
                 initializers,
-                model_path: model_path.clone(),
-                geometry,
+                admission: Arc::new(StrictDeviceAdmission {
+                    whole_source,
+                    claim,
+                    runtime_inputs,
+                    stream_aware,
+                    verification: changed_plugin_verification(graph, region),
+                    model_path: model_path.clone(),
+                    geometry,
+                }),
             }
         };
         if matches!(&selection, StrictDeviceRegions::Remaining { retained, .. } if retained.is_empty())
@@ -2151,7 +2182,10 @@ impl ExecutionProvider for PluginExecutionProvider {
                 )?;
                 offers.extend(recovered);
             }
-            return Ok(offers.into_iter().map(|offer| offer.claim).collect());
+            return Ok(offers
+                .into_iter()
+                .map(|offer| Arc::unwrap_or_clone(offer.admission).claim)
+                .collect());
         }
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(

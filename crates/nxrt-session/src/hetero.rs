@@ -73,6 +73,7 @@ use nxrt_loader::WeightStore;
 use crate::error::{Result, SessionError};
 use crate::executor::{Executor, executor_owns_node};
 use crate::placement::{EpCandidate, LoweredCoverCost, PlacementControl, PlacementPlanner};
+use crate::plugin_provider::{StrictDeviceAdmission, StrictDeviceRegionOffer};
 use crate::session_plan::SessionPlan;
 use crate::tensor::{DeviceIoBinding, Tensor};
 
@@ -96,7 +97,7 @@ enum ProducerlessSource<'input, 'weight> {
 enum PartitionExecution {
     Extracted,
     CompiledHost(SelectedSourceOffer),
-    CompiledDevice(SelectedSourceOffer),
+    CompiledDevice(SelectedSourceOffer, Option<Arc<StrictDeviceAdmission>>),
 }
 
 #[derive(Clone, Debug)]
@@ -161,7 +162,7 @@ pub struct Partition {
 
 impl Partition {
     pub(crate) fn is_compiled_device(&self) -> bool {
-        matches!(self.execution, PartitionExecution::CompiledDevice(_))
+        matches!(self.execution, PartitionExecution::CompiledDevice(..))
     }
 
     fn build_error(&self, graph: &Graph, provider: &str, error: SessionError) -> SessionError {
@@ -209,7 +210,7 @@ impl Partition {
         let (kind, offer) = match &self.execution {
             PartitionExecution::Extracted => return Ok(None),
             PartitionExecution::CompiledHost(offer) => ("Host", offer),
-            PartitionExecution::CompiledDevice(offer) => ("Device", offer),
+            PartitionExecution::CompiledDevice(offer, _) => ("Device", offer),
         };
         if offer
             .source
@@ -2201,7 +2202,12 @@ impl SessionPlan {
                     offer.claim().clone(),
                     Some(graph),
                     device_id,
-                    PartitionExecution::CompiledDevice,
+                    |selected| {
+                        PartitionExecution::CompiledDevice(
+                            selected,
+                            Some(Arc::clone(offer.admission())),
+                        )
+                    },
                 )
             }));
             let mut plan = plan_selected_regions(Arc::clone(graph), true, partitions)?;
@@ -2462,14 +2468,27 @@ impl SessionPlan {
             return Err(stale());
         }
         Self::validate_device_cover_owners(host.provider.as_ref(), plugin)?;
+        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
         let mut partitions = Vec::new();
-        let mut claims = Vec::new();
+        let mut offers = Vec::new();
         for region in &plan.partitions {
-            if region.is_compiled_device() && region.ep == device.ep && region.device == device_id {
+            if let PartitionExecution::CompiledDevice(_, Some(admission)) = &region.execution
+                && region.ep == device.ep
+                && region.device == device_id
+            {
                 let claim = region
                     .selected_source_offer(graph, &device.provider)?
                     .ok_or_else(stale)?;
-                claims.push(claim.clone());
+                let offer = StrictDeviceRegionOffer::from_selected_admission(
+                    plugin,
+                    graph,
+                    &resolver,
+                    Arc::clone(admission),
+                );
+                if offer.claim() != claim {
+                    return Err(stale());
+                }
+                offers.push(offer);
             } else if matches!(region.execution, PartitionExecution::CompiledHost(_))
                 && region.ep == host.ep
             {
@@ -2481,9 +2500,6 @@ impl SessionPlan {
                 return Err(stale());
             }
         }
-        let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-        let offers =
-            plugin.assigned_device_offers(graph, &resolver, build.model_path, claims, true)?;
         // SAFETY: pinned_device_registration proved the governed image
         // certifies repeated Compile, and the original source cuts are closed.
         unsafe {
@@ -2806,7 +2822,7 @@ impl SessionPlan {
                 claim.clone(),
                 Some(&source),
                 device_id,
-                PartitionExecution::CompiledDevice,
+                |selected| PartitionExecution::CompiledDevice(selected, None),
             );
             bindings.push((partition.nodes[0], runtime_inputs.to_vec()));
             partitions.push(partition);
