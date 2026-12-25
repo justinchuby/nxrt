@@ -558,7 +558,8 @@ fn can_recover_sole_host(
         && selected.fallback_ep.is_none()
         && crate::placement::compile_only_host_compiler(ep)
         && if graph.subgraphs().is_empty() {
-            crate::hetero::is_flat_host_region_source(graph)
+            crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
+                || crate::hetero::is_flat_host_region_source(graph)
         } else {
             // Private bodies require an exact whole offer. Live
             // function calls still require an independent audit.
@@ -1165,7 +1166,7 @@ fn try_build(
         && environment.selected.fallback_ep.is_none()
         && ep.device_type() != DeviceType::Cuda
         && crate::placement::compile_only_host_compiler(ep.as_ref())
-        && crate::hetero::is_plain_region_source(graph)
+        && crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
     {
         // The implicit CPU cannot form a split without a source assignment
         // on the requested provider. Keep the legacy source-limit check,
