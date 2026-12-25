@@ -373,6 +373,10 @@ provider-owned initializers alone does not change those ports. For
 static Device registrations, a boundary without a nonempty, addressable
 static Device tensor representation does not spend an exact confirmation
 probe. Private symbolic interiors can still be part of a fixed cut.
+If automatic discovery's initial Device offers leave a hole the Host
+cannot fill, a governed provider can offer multi-node regions inside
+uncovered cuts. Confirmed Device offers stay intact. The residual
+proposals and exact confirmations spend the remaining probe budget.
 An accepted whole Device graph needs one capability callback before Compile;
 only a pre-Compile decline can start an automatic cut search.
 Automatic discovery skips a whole-membership hint when it would repeat

@@ -53,6 +53,8 @@ static bool duplicate_deferred_claim;
 void fixture_offer_duplicate_nodes(void) { duplicate_deferred_claim = true; }
 static bool host_requires_single_node;
 void fixture_require_single_host_node(void) { host_requires_single_node = true; }
+static bool offer_retained_neg_identity;
+void fixture_offer_retained_neg_identity(void) { offer_retained_neg_identity = true; }
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
     counts[0] = factory_calls;
@@ -255,6 +257,20 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     }
     if (mode == 17 && host_requires_single_node && count != 1)
         return NULL;
+    if (mode == 20 && offer_retained_neg_identity) {
+        const OrtNode *pair[2] = {NULL, NULL};
+        for (size_t i = 0; i < count; ++i) {
+            const char *name = NULL;
+            CHECK(api->Node_GetName(nodes[i], &name));
+            if (name && !strcmp(name, "seed"))
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
+            if (name && !strcmp(name, "paired_neg")) pair[0] = nodes[i];
+            if (name && !strcmp(name, "paired_identity")) pair[1] = nodes[i];
+        }
+        if (pair[0] && pair[1])
+            return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, pair, 2, NULL);
+        return NULL;
+    }
     if (mode == 17 || mode == 19 || mode == 20) {
         for (size_t i = 0; i < count; ++i) {
             const char *op = NULL;
@@ -864,7 +880,8 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19 || mode == 20) ? 1 : 2))
+    bool retained_pair = mode == 20 && offer_retained_neg_identity && nodes == 2;
+    if (!retained_pair && nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19 || mode == 20) ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 13)
         CHECK(check_model_path(graphs[0], 0));
@@ -910,10 +927,16 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
             return api->CreateStatus(ORT_FAIL, "explicit output changed");
     }
     if (mode == 20) {
-        const OrtNode *node;
+        const OrtNode *region_nodes[2];
         const char *op;
-        CHECK(api->Graph_GetNodes(graphs[0], &node, 1));
-        CHECK(api->Node_GetOperatorType(node, &op));
+        CHECK(api->Graph_GetNodes(graphs[0], region_nodes, nodes));
+        CHECK(api->Node_GetOperatorType(region_nodes[0], &op));
+        if (retained_pair) {
+            const char *tail;
+            CHECK(api->Node_GetOperatorType(region_nodes[1], &tail));
+            if (strcmp(op, "Neg") || strcmp(tail, "Identity"))
+                return api->CreateStatus(ORT_FAIL, "expected Neg followed by Identity");
+        }
         packed_projection = !strcmp(op, "MulMat");
     }
     if (mode == 3 || mode == 6 || mode == 7 || packed_projection) {

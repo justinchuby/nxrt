@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -8,7 +8,7 @@ use nxrt_ep_api::abi::plugin_shape_graph;
 use nxrt_ep_api::abi::{
     NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginDeviceGeometry, PluginLibrary,
     PluginOutputDisposition, PluginPartitionArtifact, PreparedDeviceInvocation, StrictDeviceProbe,
-    StrictDeviceRegionDiscovery, is_plugin_fused_node as is_plugin_fused,
+    StrictDeviceRegionDiscovery, SubgraphClaim, is_plugin_fused_node as is_plugin_fused,
     shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
@@ -100,7 +100,13 @@ pub(crate) enum DeviceOffers<'a> {
     Cuts {
         whole_decline: EpError,
         offers: Vec<StrictDeviceRegionOffer<'a>>,
+        retry: Option<DeviceRemainderRetry>,
     },
+}
+
+pub(crate) struct DeviceRemainderRetry {
+    remaining: usize,
+    declined: HashMap<NodeId, Vec<SubgraphClaim>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -355,6 +361,38 @@ fn repeats_device_invocation(graph: &Graph, source: &Graph, claim: &SourceRegion
             .filter(|&&id| source.is_initializer(id))
             .count()
             == source.initializers().len() + source.sparse_initializers().len()
+}
+
+fn previously_declined_device_cut(
+    graph: &Graph,
+    declined: &HashMap<NodeId, Vec<SubgraphClaim>>,
+    nodes: &[NodeId],
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) -> bool {
+    nodes
+        .iter()
+        .min()
+        .and_then(|id| declined.get(id))
+        .is_some_and(|prior| {
+            prior.iter().any(|claim| {
+                claim.node_ids.len() == nodes.len()
+                    && claim.output_values == outputs
+                    && strict_device_runtime_inputs(graph, &claim.input_values)
+                        .eq(strict_device_runtime_inputs(graph, inputs))
+                    && nodes
+                        .iter()
+                        .all(|id| claim.node_ids.binary_search(id).is_ok())
+            })
+        })
+}
+
+fn remember_declined_device_cut(
+    declined: &mut HashMap<NodeId, Vec<SubgraphClaim>>,
+    mut claim: SubgraphClaim,
+) {
+    claim.node_ids.sort_unstable();
+    declined.entry(claim.node_ids[0]).or_default().push(claim);
 }
 
 fn resolve_device_model_path(model_path: Option<&Path>) -> nxrt_ep_api::Result<Option<Arc<Path>>> {
@@ -694,6 +732,7 @@ impl PluginExecutionProvider {
         model_path: Option<&Path>,
         retained: &[&[NodeId]],
         confirmed: &[StrictDeviceRegionOffer<'_>],
+        retry: Option<DeviceRemainderRetry>,
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
@@ -704,7 +743,9 @@ impl PluginExecutionProvider {
             .effective_configuration(self.ep_context_override.as_ref())?;
         let mut probe =
             StrictDeviceProbe::new(&library, spec.registration(), PluginDeviceGeometry::Static)?;
-        let mut remaining = MAX_OPTIONAL_DEVICE_REGION_PROBES;
+        let mut remaining = retry
+            .as_ref()
+            .map_or(MAX_OPTIONAL_DEVICE_REGION_PROBES, |retry| retry.remaining);
         let mut bindable = Vec::new();
         let mut discover = |source: &Graph, is_remainder: bool| {
             if is_remainder {
@@ -727,7 +768,20 @@ impl PluginExecutionProvider {
                         claim.node_ids,
                     )));
                 }
-                if repeats_device_invocation(graph, source, &claim) || remaining == 0 {
+                let already_probed = match &retry {
+                    Some(retry) => {
+                        claim.node_ids.len() < 2
+                            || previously_declined_device_cut(
+                                graph,
+                                &retry.declined,
+                                &claim.node_ids,
+                                &claim.input_values,
+                                &claim.output_values,
+                            )
+                    }
+                    None => repeats_device_invocation(graph, source, &claim),
+                };
+                if already_probed || remaining == 0 {
                     continue;
                 }
                 if let Err(reason) = validate_static_device_source_offer(&projection, &claim) {
@@ -749,6 +803,9 @@ impl PluginExecutionProvider {
             // This complement supplies provider discovery context only.
             // It never authorizes a region that the provider did not offer.
             for remainder in propose_remaining_device_regions(&boundary, retained)? {
+                if retry.is_some() && remainder.node_ids.len() < 2 {
+                    continue;
+                }
                 if remainder.node_ids.iter().any(|id| covered.contains(id)) {
                     // Exact confirmation cannot accept part of a remainder.
                     continue;
@@ -761,6 +818,28 @@ impl PluginExecutionProvider {
         }
         drop(probe);
         self.confirm_raw_device_candidates(graph, initializers, model_path.as_deref(), bindable)
+    }
+
+    pub(crate) fn refine_automatic_device_remainders<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        confirmed: &[StrictDeviceRegionOffer<'a>],
+        retry: DeviceRemainderRetry,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        let retained: Vec<_> = confirmed
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect();
+        self.offered_governed_device_cuts(
+            graph,
+            initializers,
+            model_path,
+            &retained,
+            &[],
+            Some(retry),
+        )
     }
 
     pub(crate) fn device_proposal_projection<'g>(&self, graph: &'g Graph) -> Cow<'g, Graph> {
@@ -819,7 +898,7 @@ impl PluginExecutionProvider {
         whole: WholeDeviceAdmission<'_>,
     ) -> nxrt_ep_api::Result<DeviceOffers<'a>> {
         use crate::hetero::DeviceCoverPolicy;
-        use nxrt_ep_api::abi::{OrtGraphView, SubgraphClaim};
+        use nxrt_ep_api::abi::OrtGraphView;
         let model_path = resolve_device_model_path(model_path)?;
         let Some((_, geometry)) = self.spec().contract().resident_binding() else {
             return Err(EpError::KernelFailed(format!(
@@ -905,6 +984,7 @@ impl PluginExecutionProvider {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
+                retry: None,
             });
         }
 
@@ -989,26 +1069,8 @@ impl PluginExecutionProvider {
         let mut claims = Vec::new();
         let mut offers = Vec::new();
         let mut members = std::collections::HashMap::new();
-        let mut declined_raw = std::collections::HashMap::new();
-        let repeated_raw_decline = |declined: &std::collections::HashMap<NodeId, SubgraphClaim>,
-                                    nodes: &[NodeId],
-                                    inputs: &[ValueId],
-                                    outputs: &[ValueId]| {
-            nodes
-                .iter()
-                .min()
-                .and_then(|id| declined.get(id))
-                .is_some_and(|claim| {
-                    strict_device_runtime_inputs(graph, &claim.input_values)
-                        .eq(strict_device_runtime_inputs(graph, inputs))
-                        && claim.output_values == outputs
-                        && claim.node_ids.len() == nodes.len()
-                        && nodes
-                            .iter()
-                            .all(|id| claim.node_ids.binary_search(id).is_ok())
-                })
-        };
-        for mut candidate in candidates {
+        let mut declined = HashMap::new();
+        for candidate in candidates {
             if remaining_probes == 0 {
                 break;
             }
@@ -1020,8 +1082,7 @@ impl PluginExecutionProvider {
                 claims.push(candidate);
                 offers.push(Some(offer));
             } else {
-                candidate.node_ids.sort_unstable();
-                declined_raw.insert(candidate.node_ids[0], candidate);
+                remember_declined_device_cut(&mut declined, candidate);
             }
         }
         for index in view.nodes() {
@@ -1036,8 +1097,9 @@ impl PluginExecutionProvider {
             // never claimed in source coordinates.
             let singleton =
                 SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
-            if repeated_raw_decline(
-                &declined_raw,
+            if previously_declined_device_cut(
+                graph,
+                &declined,
                 &singleton.node_ids,
                 &singleton.input_values,
                 &singleton.output_values,
@@ -1061,6 +1123,7 @@ impl PluginExecutionProvider {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
+                retry: None,
             });
         }
         let coalesced = partition.coalesce_claims(&claims).ok_or_else(|| {
@@ -1075,26 +1138,36 @@ impl PluginExecutionProvider {
             components.sort_unstable();
             components.dedup();
             if components.len() > 1
-                && !repeated_raw_decline(
-                    &declined_raw,
+                && !previously_declined_device_cut(
+                    graph,
+                    &declined,
                     &candidate.node_ids,
                     &candidate.input_values,
                     &candidate.output_values,
                 )
-                && let Some(offer) = confirm(&candidate, &mut remaining_probes)?
             {
-                result.push(offer);
-            } else {
-                result.extend(components.into_iter().map(|index| {
-                    offers[index]
-                        .take()
-                        .expect("coalescing does not split source claims")
-                }));
+                if let Some(offer) = confirm(&candidate, &mut remaining_probes)? {
+                    result.push(offer);
+                    continue;
+                }
+                remember_declined_device_cut(&mut declined, candidate);
             }
+            result.extend(components.into_iter().map(|index| {
+                offers[index]
+                    .take()
+                    .expect("coalescing does not split source claims")
+            }));
         }
+        let retry = (self.is_governed_static_device() && remaining_probes > 1).then_some(
+            DeviceRemainderRetry {
+                remaining: remaining_probes,
+                declined,
+            },
+        );
         Ok(DeviceOffers::Cuts {
             whole_decline,
             offers: result,
+            retry,
         })
     }
 
@@ -2242,6 +2315,7 @@ impl ExecutionProvider for PluginExecutionProvider {
                     model_path,
                     retained,
                     &offers,
+                    None,
                 )?;
                 offers.extend(recovered);
             }

@@ -2634,14 +2634,15 @@ impl SessionPlan {
                 (DeviceSelection::Complete(claim, kernel), Vec::new())
             }
             DeviceOffers::Cuts {
-                offers,
+                mut offers,
                 whole_decline,
+                retry,
             } => {
                 let decline = AutomaticDeviceCoverDecline {
                     whole_decline,
                     allow_no_cover: matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler),
                 };
-                let Some(partitions) = Self::complete_device_cuts(
+                let mut completion = Self::complete_device_cuts(
                     graph,
                     weights,
                     &mut providers,
@@ -2649,8 +2650,35 @@ impl SessionPlan {
                     build,
                     policy,
                     geometry.needs_cut_proof(),
-                )?
-                else {
+                )?;
+                if completion.is_none()
+                    && let Some(retry) = retry
+                {
+                    let refined = plugin.refine_automatic_device_remainders(
+                        graph, &resolver, model_path, &offers, retry,
+                    )?;
+                    if !refined.is_empty() {
+                        offers.extend(refined);
+                        let retry_policy =
+                            if matches!(policy, DeviceCoverPolicy::AllowHostCompilerFork { .. })
+                                && providers[0].provider.host_region_compiler().is_some()
+                            {
+                                DeviceCoverPolicy::SuppliedHostCompiler
+                            } else {
+                                policy
+                            };
+                        completion = Self::complete_device_cuts(
+                            graph,
+                            weights,
+                            &mut providers,
+                            &offers,
+                            build,
+                            retry_policy,
+                            geometry.needs_cut_proof(),
+                        )?;
+                    }
+                }
+                let Some(partitions) = completion else {
                     let recovery = if !permit_cuts {
                         "This geometry requires a complete Device program; specialize the source dimensions before selecting cuts or use a compatible whole provider"
                     } else if geometry.needs_cut_proof() {
