@@ -22583,8 +22583,40 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
             }),
         );
         assert!(matches!(profiled, Err(SessionError::UnsupportedOp { .. })));
-        assert!(build(all_device, device_pin.max_device_bytes(EpId(0), 1 << 20)).is_err());
+        let error = build(
+            all_device.clone(),
+            device_pin.clone().max_device_bytes(EpId(0), 7),
+        )
+        .err()
+        .expect("the fixed Device assignment is larger than the modeled ceiling");
+        assert!(
+            error.to_string().contains("requires 8 bytes")
+                && error.to_string().contains("exceeds its budget of 7 bytes"),
+            "{error}"
+        );
         assert_eq!(stats()[3], before_compile);
+
+        let mut budgeted = build(all_device, device_pin.max_device_bytes(EpId(0), 8))
+            .expect("the partially pinned Device can cover the whole graph at its exact ceiling");
+        let plan = budgeted.heterogeneous_plan().unwrap();
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(first, EpId(0)), (second, EpId(0))])
+        );
+        assert!(plan.partitions.iter().all(Partition::is_compiled_device));
+        assert!(plan.transfers.is_empty());
+        let report = budgeted.placement_plan().unwrap();
+        assert_eq!(report.ep_summaries[0].budget_bytes, Some(8));
+        assert!(report.partitions.iter().any(|p| {
+            p.nodes == [second]
+                && p.rationale == crate::PlacementRationale::HomogeneousPinRequirement
+        }));
+        let outputs = budgeted.run(&[("x", &x)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [3.]);
+        assert_eq!(outputs[1].to_vec_f32(), [3.]);
+        drop(budgeted);
+        assert_eq!(stats()[3] - before_compile, 2);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
         return;
     }
 

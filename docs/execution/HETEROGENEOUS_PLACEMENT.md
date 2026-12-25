@@ -515,8 +515,10 @@ cannot displace that cover.
 The fixture's synthetic link costs distinguish the one public upload and
 the one Device-to-Host edge; missing calibration or an expensive readback
 keeps the whole Host cover.
-On an unbudgeted strict Device plan, effective partial pins to one Device
-slot also require that slot to cover the graph. The original factory,
+On a strict Device plan, effective partial pins to one Device slot also
+require that slot to cover the graph when mixing is disabled. A modeled
+ceiling on that governed owner can reject the entire assignment when the
+source has fixed geometry; it does not enable a split. The original factory,
 geometry, and resource admission rules still apply. The plan cannot enlist
 Host regions to complete its cover.
 The placement report distinguishes explicitly pinned regions from regions
@@ -564,8 +566,8 @@ does not authorize a new factory, Host completion, or another provider.
 A fixed, compile-only governed Device owner can also accept a modeled
 ceiling for a flat, statically sized source with an unconstrained Host
 allocator. The planner checks that ceiling before compilation without
-changing the governed allocation limit or inferring ownership from partial
-pins.
+changing the governed allocation limit or inferring ownership while mixed
+placement is enabled.
 A strict static Device may admit a whole program with fixed public ports,
 static initializers, and private tensors with symbolic extents or undeclared
 rank. The plugin owns that internal geometry. A tensor of undeclared rank

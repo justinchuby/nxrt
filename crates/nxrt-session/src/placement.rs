@@ -2453,8 +2453,10 @@ impl PlacementPlanner {
                             .next()
                             .filter(|(ep, _)| pinned.values().all(|(pinned, _)| pinned == ep))
                             .and_then(|(ep, _)| provider_slots.iter().find(|slot| slot.ep == *ep));
-                        // A partial pin can fix the entire Device cover only
-                        // when splits are forbidden and no budget can alter custody.
+                        // With splits forbidden, the pinned Device must own
+                        // the whole cover. Its own ceiling can reject that
+                        // assignment; other owners' budgets stay on the
+                        // compatibility path.
                         let partial = pinned.len() < graph.num_nodes();
                         let owner = owner.filter(|slot| {
                             !partial
@@ -2463,7 +2465,7 @@ impl PlacementPlanner {
                                     && slot.provider.requires_closed_source_regions()
                                     && crate::hetero::is_unprepared_region_source(graph)
                                     && effective_budgets.iter().all(|(ep, budget)| {
-                                        excluded.contains(ep) || budget.is_none()
+                                        *ep == slot.ep || excluded.contains(ep) || budget.is_none()
                                     }))
                         });
                         source_pin_analysis = Some((analyses, pinned));
@@ -2483,12 +2485,11 @@ impl PlacementPlanner {
         // For a fixed owner the session, not the legacy leaf scorer, checks
         // Device coverage against the original source before Compile.
         let unbudgeted_device = |ep| !caller_byte_ceilings && effective_budgets[&ep].is_none();
-        let assigned_device = if let Some((slot, partial)) = fixed_slot
+        let assigned_device = if let Some((slot, _)) = fixed_slot
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
             && (unbudgeted_device(slot.ep)
-                || (!partial
-                    && effective_budgets[&slot.ep].is_some()
+                || (effective_budgets[&slot.ep].is_some()
                     && slot.provider.requires_closed_source_regions()
                     && *budgetable_fixed_source
                     && !has_governed_host_resources(plugin.host_context().as_ref())
