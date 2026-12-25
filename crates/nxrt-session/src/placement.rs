@@ -2092,8 +2092,11 @@ impl PlacementPlanner {
         }
         let priority_only =
             (region_only_cohort || pin_requires_cover) && !context.compare_unpinned_covers;
-        let optional_priced_fork =
-            plain_source && !compare_whole_programs && unpinned && context.compare_unpinned_covers;
+        let optional_priced_fork = plain_source
+            && !compare_whole_programs
+            && !pin_requires_cover
+            && !ownership_pinned
+            && context.compare_unpinned_covers;
         let can_fork_host_compiler = pin_requires_cover || optional_priced_fork;
         let mut whole_program_owners = BTreeSet::new();
         let mut fork_candidates = Vec::new();
@@ -2277,8 +2280,9 @@ impl PlacementPlanner {
             }
             Err(error) => return Err(error),
         };
-        let mut requires_priced_cover =
-            !region_only_comparison && (unpinned || excluded_exclusive) && fixed_owner.is_none();
+        let mut requires_priced_cover = !region_only_comparison
+            && (unpinned || excluded_exclusive || (optional_priced_fork && !forks.is_empty()))
+            && fixed_owner.is_none();
         // A whole-only owner cannot donate partial work. If it has no exact
         // offer, preserve its standalone path only if it could use one.
         if !whole_program_owners.is_empty() {
