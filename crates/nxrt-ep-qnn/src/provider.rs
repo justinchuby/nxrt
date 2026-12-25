@@ -2,7 +2,7 @@
 //! for BOTH `QnnBackendKind::Htp` (Hexagon NPU) and `QnnBackendKind::Gpu` (Adreno GPU).
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 
@@ -585,7 +585,7 @@ impl ExecutionProvider for QnnExecutionProvider {
         graph: &Graph,
         initializers: &dyn nxrt_ir::graph_rewrite::InitializerResolver,
         _model_path: Option<&std::path::Path>,
-        _retained: &[&[nxrt_ir::NodeId]],
+        retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         let shared = self
             .identity
@@ -593,8 +593,45 @@ impl ExecutionProvider for QnnExecutionProvider {
             .map_err(|error| EpError::KernelFailed(error.to_string()))?;
         // Query supported partitions even for exclusive providers. Session
         // decides whether an unclaimed node can run on another provider.
-        let partitions = partition_graph(&shared, graph, Some(initializers), true)
-            .map_err(|error| EpError::KernelFailed(error.to_string()))?;
+        let lower = |source: &Graph| {
+            partition_graph(&shared, source, Some(initializers), true)
+                .map_err(|error| EpError::KernelFailed(error.to_string()))
+        };
+        let partitions = if retained.is_empty() {
+            lower(graph)?
+        } else {
+            let cache = nxrt_ir::GraphViewCache::build(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+            let rank = |ports: &[nxrt_ir::ValueId]| {
+                ports
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &id)| (id, index))
+                    .collect::<HashMap<_, _>>()
+            };
+            let input_order = rank(graph.inputs());
+            let output_order = rank(graph.outputs());
+            let mut partitions = Vec::new();
+            for mut cut in boundary.partition_remaining_nodes(retained, |_| true)? {
+                cut.input_values
+                    .sort_by_key(|id| input_order.get(id).copied().unwrap_or(usize::MAX));
+                cut.output_values
+                    .sort_by_key(|id| output_order.get(id).copied().unwrap_or(usize::MAX));
+                let mut source =
+                    graph.isolate_region(&cut.node_ids, &cut.input_values, &cut.output_values)?;
+                // Extraction includes constants in the source boundary. Only
+                // invocation inputs should be presented as graph inputs to QNN.
+                source.set_inputs(
+                    cut.input_values
+                        .into_iter()
+                        .filter(|&id| !graph.is_constant_initializer(id))
+                        .collect(),
+                );
+                partitions.extend(lower(&source)?);
+            }
+            partitions
+        };
         Ok(partitions
             .into_iter()
             .map(|partition| nxrt_ep_api::SourceRegionClaim {

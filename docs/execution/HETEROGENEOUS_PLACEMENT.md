@@ -138,7 +138,9 @@ results. Providers that report privately lowered runtime ports keep their
 existing binding contract.
 A plugin with a compiling-only CPU fallback still permits a mixed cover, but
 cannot offer standalone CPU leaf kernels for unclaimed source nodes. QNN also
-requires region offers when it has no standalone Host fallback.
+requires region offers when it has no standalone Host fallback. When asked for
+alternatives around retained regions, QNN lowers only the uncovered source
+cuts and keeps immutable initializers out of the invocation inputs.
 If an ordered list includes a discrete device and legacy discovery
 finds only the implicit completion CPU, the Host providers can still offer a
 complete cover in their original slots. This does not replace a whole
