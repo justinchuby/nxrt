@@ -2912,7 +2912,7 @@ impl SessionPlan {
                 &retained,
                 &occupied,
                 eligible.into_iter(),
-                Some((graph, &validate_completion)),
+                Some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
             )?;
         }
         if !needs_cut_proof || (rejected_shape && !complete(&selected)) {
@@ -2926,7 +2926,7 @@ impl SessionPlan {
                 &retained,
                 &occupied,
                 exact(),
-                Some((graph, &validate_completion)),
+                Some((graph, HostCompletion::IncompleteOnly(&validate_completion))),
             )?;
         }
         if !complete(&selected) {
@@ -4306,6 +4306,11 @@ fn validate_region_source(
 
 type HostCompletionCheck<'a> = dyn Fn(&[&SourceRegionClaim]) -> Result<()> + 'a;
 
+enum HostCompletion<'a> {
+    IncompleteOnly(&'a HostCompletionCheck<'a>),
+    ValidateGreedy(&'a HostCompletionCheck<'a>),
+}
+
 fn validate_host_completion(
     graph: &Graph,
     provider: &ProviderPlacement,
@@ -4324,7 +4329,7 @@ fn select_host_offers<'a>(
     retained: &[Partition],
     covered: &HashSet<NodeId>,
     offers: impl Iterator<Item = &'a SourceRegionClaim> + Clone,
-    completion: Option<(&Graph, &HostCompletionCheck<'_>)>,
+    completion: Option<(&Graph, HostCompletion<'_>)>,
 ) -> Result<Vec<&'a SourceRegionClaim>> {
     let eligible = || {
         offers.clone().filter(|offer| {
@@ -4367,11 +4372,25 @@ fn select_host_offers<'a>(
         }
     }
 
-    // At the last provider a partial greedy result cannot execute. Keep the
-    // earlier providers' regions fixed and retry whole offers for the remainder.
-    if let Some((graph, validate_completion)) = completion
-        && covered.len() + occupied.len() < graph.num_nodes()
-    {
+    // At the last provider, keep earlier regions fixed and retry if the
+    // greedy completion is incomplete or its boundary geometry is rejected.
+    if let Some((graph, completion)) = completion {
+        let complete = covered.len() + occupied.len() == graph.num_nodes();
+        let validate_completion = match completion {
+            HostCompletion::IncompleteOnly(_) if complete => return Ok(chosen),
+            HostCompletion::IncompleteOnly(validate) | HostCompletion::ValidateGreedy(validate) => {
+                validate
+            }
+        };
+        if complete {
+            match validate_completion(&chosen) {
+                Ok(()) => return Ok(chosen),
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                    tracing::trace!(%placement_summary, "declining the greedy Host completion");
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let mut by_node = HashMap::<_, Vec<_>>::new();
         let mut seen = HashSet::new();
         for offer in eligible().filter(|offer| seen.insert(host_search_offer_key(offer))) {
@@ -4382,13 +4401,14 @@ fn select_host_offers<'a>(
         if covered.len() + by_node.len() == graph.num_nodes() {
             let mut nodes = graph.topological_order()?;
             nodes.retain(|node| !covered.contains(node));
+            let mut recovered = None;
             let limit_reached = visit_disjoint_covers(
                 &nodes,
                 &by_node,
                 |offer| &offer.node_ids,
                 |_, _| true,
                 |candidate| {
-                    if !schedulable(candidate) {
+                    if (complete && candidate == chosen.as_slice()) || !schedulable(candidate) {
                         return Ok(true);
                     }
                     match validate_completion(candidate) {
@@ -4401,7 +4421,7 @@ fn select_host_offers<'a>(
                         }
                         Err(error) => return Err(error),
                     }
-                    chosen = candidate.to_vec();
+                    recovered = Some(candidate.to_vec());
                     Ok(false)
                 },
             )?;
@@ -4410,6 +4430,11 @@ fn select_host_offers<'a>(
                     remaining_nodes = nodes.len(),
                     "Host completion reached its trial limit"
                 );
+            }
+            // Preserve the original candidate if no valid alternative exists
+            // so the caller can report the original boundary error.
+            if let Some(recovered) = recovered {
+                chosen = recovered;
             }
         }
     }
@@ -4948,7 +4973,7 @@ fn select_priority_regions<'a>(
                 &regions,
                 &covered,
                 offers.iter(),
-                last.then_some((graph, &validate_completion as &HostCompletionCheck<'_>)),
+                last.then_some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
             )?;
             for offer in selected {
                 for id in &offer.node_ids {

@@ -14960,6 +14960,52 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
 }
 
 #[test]
+fn host_completion_recovers_when_the_greedy_cover_exposes_a_symbolic_edge() {
+    let mut graph = build_chain(&["Relu", "Neg"]);
+    let ids = graph.topological_order().unwrap();
+    let intermediate = graph.node(ids[0]).output_values().next().unwrap();
+    let rows = graph.intern_symbol("rows");
+    graph.value_mut(intermediate).set_shape(vec![rows.into()]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let nodes: Vec<_> = view.nodes().collect();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    let host = cpu_slot(0);
+    let claims = [offer(&nodes[..1]), offer(&nodes[1..]), offer(&nodes)];
+    let validate =
+        |candidate: &[&SourceRegionClaim]| validate_host_completion(&graph, &host, &[], candidate);
+    let selected = select_host_offers(
+        &ports,
+        &[],
+        &HashSet::new(),
+        claims.iter(),
+        Some((&graph, HostCompletion::ValidateGreedy(&validate))),
+    )
+    .unwrap();
+    assert_eq!(
+        selected,
+        [&claims[2]],
+        "a complete greedy cover is not valid when it exposes a symbolic edge"
+    );
+    validate(&selected).unwrap();
+
+    let selected = select_host_offers(
+        &ports,
+        &[],
+        &HashSet::new(),
+        claims[..2].iter(),
+        Some((&graph, HostCompletion::ValidateGreedy(&validate))),
+    )
+    .unwrap();
+    assert_eq!(selected, [&claims[0], &claims[1]]);
+    let error = validate(&selected).unwrap_err();
+    assert!(error.to_string().contains("symbolic shape"), "{error}");
+}
+
+#[test]
 fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
     let graph = build_chain(&["Neg", "Relu", "Abs"]);
     let cache = source_view_cache(&graph).unwrap();
@@ -14976,7 +15022,7 @@ fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
         &[],
         &HashSet::new(),
         offers.iter(),
-        Some((&graph, &|_: &[&SourceRegionClaim]| Ok(()))),
+        Some((&graph, HostCompletion::ValidateGreedy(&|_| Ok(())))),
     )
     .unwrap();
     let ids = graph.topological_order().unwrap();

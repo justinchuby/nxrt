@@ -889,8 +889,9 @@ without expanding model-local functions. The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
 for later offers or leaf providers. If the last Host provider's greedy
 selection leaves gaps, a bounded search tries its alternative whole offers
-for the remaining nodes without changing earlier assignments. A candidate
-that exposes a symbolic boundary or violates shape relations is skipped.
+for the remaining nodes without changing earlier assignments. A complete
+greedy selection that exposes a symbolic boundary or violates shape
+relations can also backtrack to another complete set of offers.
 This also applies when completing automatic Device offers with a Host fallback.
 When automatic or ordered Host discovery uses only Host compilers and
 greedy placement is incomplete, a bounded retry can keep a contribution from
