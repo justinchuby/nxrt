@@ -2735,6 +2735,8 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
             .build()
     };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let discovery = chosen.host_model_paths.as_ref().unwrap();
+    let before_discovery = discovery.lock().unwrap().len();
     for control in [
         control.clone().max_device_bytes(ep, 47),
         control.clone().max_device_bytes(ep, 48).phase_override(
@@ -2749,6 +2751,11 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
             .err()
             .expect("an over-budget closed cover must not compile");
         let detail = error.to_string();
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Host assignment already exceeds")),
+            "{detail}"
+        );
         assert!(detail.contains("requires 48 bytes"), "{detail}");
         assert!(
             detail.contains("exceeds its budget of 47 bytes"),
@@ -2757,8 +2764,6 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
         assert!(chosen.compiled_host_claims.lock().unwrap().is_empty());
     }
 
-    let discovery = chosen.host_model_paths.as_ref().unwrap();
-    let before_discovery = discovery.lock().unwrap().len();
     let weights = weights();
     let fallback = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
     for nodes in [vec![offers[0].node_ids[0]], graph.nodes().keys().collect()] {
@@ -2794,7 +2799,7 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
     assert_eq!(
         discovery.lock().unwrap().len(),
         before_discovery,
-        "required footprint must be checked before requesting any Host offers"
+        "required ownership and phase ceilings must be checked before any Host offer"
     );
     assert!(chosen.compiled_host_claims.lock().unwrap().is_empty());
 

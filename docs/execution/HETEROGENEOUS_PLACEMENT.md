@@ -644,7 +644,7 @@ An eligible exclusive Host assignment can keep a complete set of declared
 regions instead of probing standalone ops. For a compile-only, non-governed
 Host owner with a flat, statically sized source, a finite ceiling still uses
 the placement estimate (deduplicated initializer bytes plus modeled peak
-activation bytes). Exceeding it rejects the entire cover before compilation;
+activation bytes). Exceeding it rejects the assignment before querying offers;
 it never spills pinned work or promises an actual allocation bound. Pins must
 name the assigned provider. The planner validates their source references
 before discovery without splitting offers. The session compiles those same

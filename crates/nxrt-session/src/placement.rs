@@ -2531,6 +2531,7 @@ impl PlacementPlanner {
         } else {
             None
         };
+        let mut exclusive_host_analyses = None;
         let (declared_cover, priced_analysis) = if assigned_device.is_none()
             && let Some(context) = region_planning
             && (hard.exclusive.is_some()
@@ -2562,6 +2563,33 @@ impl PlacementPlanner {
                         .normalize_validate_source(&mut source, false)?;
                     // A complete cover by the exclusive EP satisfies every valid pin.
                     hard.validate_source(&source)?;
+                    if let Some(ceiling) = effective_budgets[&ep] {
+                        let analyses = analyze_graph(&source, phase).nodes;
+                        let candidate = self
+                            .candidates
+                            .iter()
+                            .find(|candidate| candidate.ep == ep)
+                            .expect("exclusive owner is a registered candidate");
+                        let budgets = ModeledCoverBudgets::new(&source, [ep], &effective_budgets);
+                        if analyses.values().all(|analysis| {
+                            hardware_rejection(
+                                analysis,
+                                &candidate.hardware_profile,
+                                ShapeAdmission::StaticRegionPorts,
+                            )
+                            .is_none()
+                        }) && let Some(decline) =
+                            budgets.decline_owner(ep, ceiling, source.nodes().keys(), &analyses)
+                        {
+                            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                                placement_summary: format!(
+                                    "The required Host assignment already exceeds the modeled ceilings. {}",
+                                    decline.message(slot.provider.name()),
+                                ),
+                            });
+                        }
+                        exclusive_host_analyses = Some(analyses);
+                    }
                     let region_only_admission =
                         crate::hetero::can_skip_closed_provider_leaf_discovery(&source)
                             && slot.provider.requires_closed_source_regions()
@@ -2705,7 +2733,9 @@ impl PlacementPlanner {
                 ),
                 None => (
                     None,
-                    analyze_graph(&planned_graph, phase).nodes,
+                    exclusive_host_analyses
+                        .filter(|_| declared_cover.is_some())
+                        .unwrap_or_else(|| analyze_graph(&planned_graph, phase).nodes),
                     None,
                     RegionCoverSelection::default(),
                 ),
