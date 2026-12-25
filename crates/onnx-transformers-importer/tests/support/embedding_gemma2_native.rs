@@ -7,6 +7,170 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_audio_encoder_matches_staged_execution_across_layers() {
+    use nxrt_ir::DataType;
+    use onnx_transformers_importer::{
+        EmbeddingGemma2AudioFeedForward as Stage,
+        import_embedding_gemma2_audio_attention_checkpoint as attention,
+        import_embedding_gemma2_audio_conv_checkpoint as convolution,
+        import_embedding_gemma2_audio_encoder_checkpoint as encoder,
+        import_embedding_gemma2_audio_feed_forward_checkpoint as ffn,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = Weights::new();
+    let id = [1., 0., 0., 1.];
+    for i in 0..2 {
+        let mut add = |role: &str, shape: &[usize], values: &[f32]| {
+            weights.insert(
+                format!("layers.{i}.{role}"),
+                SourceTensor {
+                    shape: shape.to_vec(),
+                    values: values.to_vec(),
+                },
+            );
+        };
+        for role in [
+            "norm_pre_attn.weight",
+            "norm_post_attn.weight",
+            "lconv1d.pre_layer_norm.weight",
+            "lconv1d.conv_norm.weight",
+        ] {
+            add(role, &[2], &[1., 1.]);
+        }
+        add("norm_out.weight", &[2], &[0.75 + i as f32 * 0.5, 1.25]);
+        for role in [
+            "self_attn.q_proj.linear.weight",
+            "self_attn.k_proj.linear.weight",
+            "self_attn.v_proj.linear.weight",
+            "self_attn.post.linear.weight",
+            "self_attn.relative_k_proj.weight",
+        ] {
+            add(role, &[2, 2], &id);
+        }
+        add("self_attn.per_dim_scale", &[2], &[0., -0.5]);
+        add(
+            "lconv1d.linear_start.linear.weight",
+            &[4, 2],
+            &[1., 0., 0., 1., 0.5, 0., 0., 0.5],
+        );
+        add("lconv1d.linear_end.linear.weight", &[2, 2], &id);
+        add(
+            "lconv1d.depthwise_conv1d.weight",
+            &[2, 1, 2],
+            &[0.5, 0.25, -0.25, 1.],
+        );
+        for stage in ["feed_forward1", "feed_forward2"] {
+            let pre = format!("{stage}.pre_layer_norm.weight");
+            let post = format!("{stage}.post_layer_norm.weight");
+            let up = format!("{stage}.ffw_layer_1.linear.weight");
+            let down = format!("{stage}.ffw_layer_2.linear.weight");
+            add(&pre, &[2], &[1., 1.]);
+            add(&post, &[2], &[1., 1.]);
+            add(&up, &[8, 2], &[id, id, id, id].concat());
+            let gain = if stage == "feed_forward1" {
+                0.25
+            } else {
+                -0.25
+            };
+            add(
+                &down,
+                &[2, 8],
+                &[
+                    1., 0., gain, 0., 0., 0., 0., 0., 0., 1., 0., gain, 0., 0., 0., 0.,
+                ],
+            );
+        }
+    }
+    let prefix = "audio_tower.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "audio_config": {"model_type": "gemma4_audio", "hidden_size": 2, "num_hidden_layers": 2,
+                "conv_kernel_size": 2, "num_attention_heads": 1, "attention_chunk_size": 2,
+                "attention_context_left": 3, "attention_context_right": 0}
+        }),
+        |key| Some(format!("{prefix}{key}")),
+        &[("audio_tower.output_proj.bias", &[1], &[1.])],
+    );
+    let options = ImportOptions::default();
+    let admit = || Arc::new(Admission);
+    let whole = encoder(root.path(), admit(), options).unwrap();
+    assert_eq!(whole.graph.opset_import(""), Some(29));
+    assert!(
+        whole
+            .weights
+            .named_initializer("audio_tower.output_proj.bias")
+            .is_none()
+    );
+    let bound = whole
+        .weights
+        .named_initializer("audio_tower.layers.1.norm_out.weight")
+        .unwrap();
+    assert!(
+        whole
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    let session = |graph, weights| {
+        InferenceSession::builder()
+            .model_graph(graph, weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap()
+    };
+    let input = Tensor::from_f32(&[1, 5, 2], &[1., 2., 3., -2., 3., 1., -2., 4., 2., -1.]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 5], &[1, 1, 0, 1, 1]).unwrap();
+    let actual = session(whole.graph, whole.weights)
+        .run(&[
+            ("audio_embeddings", &input),
+            ("audio_attention_mask", &mask),
+        ])
+        .unwrap()
+        .remove(0);
+    let mut staged = input;
+    for layer in 0..2 {
+        let before = ffn(root.path(), admit(), options, layer, Stage::BeforeAttention).unwrap();
+        staged = session(before.graph, before.weights)
+            .run(&[("audio_hidden_states", &staged)])
+            .unwrap()
+            .remove(0);
+        let attn = attention(root.path(), admit(), options, layer).unwrap();
+        staged = session(attn.graph, attn.weights)
+            .run(&[
+                ("audio_hidden_states", &staged),
+                ("audio_attention_mask", &mask),
+            ])
+            .unwrap()
+            .remove(0);
+        let conv = convolution(root.path(), admit(), options, layer).unwrap();
+        staged = session(conv.graph, conv.weights)
+            .run(&[("audio_hidden_states", &staged)])
+            .unwrap()
+            .remove(0);
+        let after = ffn(
+            root.path(),
+            admit(),
+            options,
+            layer,
+            Stage::AfterConvolution,
+        )
+        .unwrap();
+        staged = session(after.graph, after.weights)
+            .run(&[("audio_hidden_states", &staged)])
+            .unwrap()
+            .remove(0);
+    }
+    assert_eq!(actual.shape, [1, 5, 2]);
+    for (got, want) in actual.to_vec_f32().iter().zip(staged.to_vec_f32()) {
+        assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    }
+}
+
+#[test]
 fn embedding_gemma2_audio_attention_matches_block_relative_scores() {
     use nxrt_ir::DataType;
     use onnx_transformers_importer::import_embedding_gemma2_audio_attention_checkpoint;
