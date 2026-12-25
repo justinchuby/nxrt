@@ -153,7 +153,7 @@ impl ExecutionProvider for Fallback {
     }
 }
 fn provider(
-    cpu: Arc<Fallback>,
+    cpu: Arc<dyn ExecutionProvider>,
     placement: crate::plugin_interop::PluginPlacement,
 ) -> PluginExecutionProvider {
     PluginExecutionProvider::new(
@@ -233,6 +233,126 @@ fn source_region_adapter_keeps_adjacent_graph_claims_separate() {
     assert_eq!(claims[1].input_values, [intermediate, constant, captured]);
     assert_eq!(claims[1].output_values, [output]);
     assert!(provider.observed.lock().unwrap().is_none());
+}
+
+#[test]
+fn plugin_leaf_placement_respects_the_cpu_fallback_contract() {
+    let (mut graph, node) = graph();
+    graph.set_opset_import("", 29);
+    graph.node_mut(node).set_op_type("Relu");
+    graph.set_node_inputs(node, vec![Some(graph.inputs()[0])]);
+    let limits = nxrt_loader::OnnxLoadLimits::default();
+    let legacy = crate::session_build::auto_detect_cpu_ep().unwrap();
+    let compiled = crate::session_build::compiled_host_fallback(
+        &legacy,
+        &Arc::new(nxrt_loader::WeightStore::new()),
+        &limits,
+    )
+    .unwrap()
+    .expect("the ordinary CPU context can fork a region compiler");
+    let plan = |fallback| {
+        crate::placement::PlacementPlanner::new(vec![
+            crate::EpCandidate::from_provider(
+                nxrt_ep_api::EpId(0),
+                Arc::new(provider(
+                    fallback,
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+                )),
+            ),
+            crate::EpCandidate::from_provider(nxrt_ep_api::EpId(1), legacy.clone()),
+        ])
+        .plan(&graph, None, &limits)
+        .unwrap()
+    };
+
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let selected = plan(compiled);
+    assert_eq!(
+        selected.heterogeneous.node_placement[&node],
+        nxrt_ep_api::EpId(1)
+    );
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get() - before,
+        1
+    );
+    assert!(
+        selected
+            .summary()
+            .contains("requires a closed source region")
+    );
+
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let selected = plan(legacy.clone());
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get() - before,
+        2
+    );
+    assert!(
+        !selected
+            .summary()
+            .contains("requires a closed source region")
+    );
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn host_plugin_executes_a_mixed_cover_with_a_region_only_cpu_fallback() {
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        return;
+    }
+    let (_dir, path) = super::domain_tests::compile_device_fixture(
+        "compiled-host-fallback",
+        "plugin_device_profile.c",
+    );
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, rhs, sum, y] = ["x", "rhs", "sum", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, nxrt_ir::static_shape([2])));
+    graph.set_inputs(vec![x, rhs]);
+    graph.add_output(y);
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(rhs)],
+        vec![sum],
+    ));
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sum)], vec![y]));
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let cpu = crate::session_build::compiled_host_fallback(
+        &crate::session_build::auto_detect_cpu_ep().unwrap(),
+        &weights,
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let plugin = Arc::new(
+        PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path,
+                Some("host-add".into()),
+                "fixture",
+                "cpu",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            cpu,
+        )
+        .unwrap(),
+    );
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(plugin)
+        .build()
+        .unwrap();
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_ne!(plan.node_placement[&add], plan.node_placement[&neg]);
+    let input = crate::Tensor::from_f32(&[2], &[-1., 2.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input), ("rhs", &input)]).unwrap()[0].to_vec_f32(),
+        [2., -4.]
+    );
 }
 
 #[test]

@@ -136,6 +136,8 @@ checks region offers rather than leaf support for these providers. For Host
 extraction those offers must include all required source inputs and escaping
 results. Providers that report privately lowered runtime ports keep their
 existing binding contract.
+A plugin with a compiling-only CPU fallback still permits a mixed cover, but
+cannot offer standalone CPU leaf kernels for unclaimed source nodes.
 If an ordered list includes a discrete device and legacy discovery
 finds only the implicit completion CPU, the Host providers can still offer a
 complete cover in their original slots. This does not replace a whole

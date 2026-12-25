@@ -1894,7 +1894,7 @@ impl ExecutionProvider for PluginExecutionProvider {
     }
 
     fn requires_closed_source_regions(&self) -> bool {
-        !self.allows_cpu_fallback()
+        !self.allows_cpu_fallback() || self.cpu.requires_closed_source_regions()
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
