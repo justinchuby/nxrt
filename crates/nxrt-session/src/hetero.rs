@@ -4381,6 +4381,10 @@ fn validate_source_for_host_regions(
     limits: &OnnxLoadLimits,
 ) -> Result<()> {
     validate_region_source(graph, providers, limits)?;
+    validate_host_split_boundary(graph)
+}
+
+pub(super) fn validate_host_split_boundary(graph: &Graph) -> Result<()> {
     validate_mixed_tensor_graph(graph)?;
     validate_static_values(graph, source_ports_requiring_fixed_geometry(graph))
 }
