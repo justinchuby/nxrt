@@ -468,9 +468,11 @@ With `NXRT_HETERO=0`, an eligible unpinned compile-only Host cohort can still
 select a complete cover, but every selected region must use the same
 provider. Effective pins to a single compile-only Host provider likewise
 restrict the entire cover to that slot, even if the pins name only part of
-the graph. With fixed source geometry and an unconstrained Host allocator,
-a modeled ceiling on the pinned owner can reject the entire assignment
-before discovery; other owners' budgets retain their existing behavior.
+the graph. The same ownership rule applies to a pin on an exclusive Host
+provider even when mixing is enabled. With fixed source geometry and an
+unconstrained Host allocator, a modeled ceiling on the pinned owner can
+reject the entire assignment before discovery; other owners' budgets retain
+their existing behavior.
 If the bounded search hits its limit, an exact whole offer can
 still win from a provider allowed by the ownership rules. The opt-out does
 not make individually offered pieces into a cross-provider cover.

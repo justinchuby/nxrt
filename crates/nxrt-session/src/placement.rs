@@ -1934,17 +1934,17 @@ impl PlacementPlanner {
                 compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
             })
             && *fixed_budget_geometry;
-        // Inferring one owner must not discard another provider's resource
-        // constraints. With mixing disabled, the required Host owner's own
-        // modeled ceiling can veto the fixed assignment before discovery.
-        let can_budget_homogeneous_pin =
-            pinned_homogeneous_host && !pinned_exclusive && budgeted_host;
+        // A pin can fix one owner through exclusivity or the mixed-placement
+        // opt-out. Check that owner's modeled ceiling without discarding
+        // other providers' resource constraints.
+        let budgeted_pinned_owner =
+            fixed_owner.filter(|_| budgeted_host && (pinned_exclusive || pinned_homogeneous_host));
         if !already_pinned
             && (pinned_exclusive || pinned_homogeneous_host || excluded_exclusive)
             && (restricted_allocator
                 || self.candidates.iter().any(|candidate| {
                     !hard.excluded.contains(&candidate.ep)
-                        && !(can_budget_homogeneous_pin && fixed_owner == Some(candidate.ep))
+                        && budgeted_pinned_owner != Some(candidate.ep)
                         && restricted_resources(candidate.ep, candidate.provider.as_ref())
                 }))
         {
