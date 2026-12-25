@@ -8,6 +8,7 @@ pub(crate) mod glm_axial_vision;
 pub(crate) mod internvl_vision;
 pub(crate) mod levit;
 pub(crate) mod lfm3_vision;
+pub(crate) mod lightglue_assignment;
 pub(crate) mod mgp_str;
 pub(crate) mod mobilenet;
 pub(crate) mod mobilenet_v1;
