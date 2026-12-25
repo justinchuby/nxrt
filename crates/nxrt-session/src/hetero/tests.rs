@@ -109,6 +109,7 @@ struct AcceleratorEp {
     reported_device_type: Option<DeviceType>,
     resident_plugin: Option<crate::PluginExecutionProvider>,
     legacy_default_domain: Option<&'static str>,
+    compiled_host_source_domain: Option<&'static str>,
     legacy_optimizer_decline: Option<&'static str>,
     prepared_host_decline: Option<&'static str>,
     host_rollback_failure: bool,
@@ -170,6 +171,7 @@ impl AcceleratorEp {
             reported_device_type: None,
             resident_plugin: None,
             legacy_default_domain: None,
+            compiled_host_source_domain: None,
             legacy_optimizer_decline: None,
             prepared_host_decline: None,
             host_rollback_failure: false,
@@ -611,6 +613,10 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
                     .contains(&graph.node(*member).op_type.as_str()))
         {
             let mut node = graph.node(*member).clone();
+            if let Some(domain) = self.compiled_host_source_domain {
+                assert_eq!(node.domain(), domain);
+                node.set_domain("");
+            }
             node.set_runtime_artifact(Arc::new(()));
             return Ok(node);
         }
@@ -17144,6 +17150,114 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [1., 0., 3., 0.]
     );
+}
+
+#[test]
+fn compile_only_host_recovers_custom_source_with_a_closed_offer() {
+    let mut graph = build_chain(&["Relu"]);
+    graph.set_opset_import("fixture.relu", 1);
+    let id = graph.nodes().keys().next().unwrap();
+    graph.node_mut(id).set_domain("fixture.relu");
+    let claim = SourceRegionClaim {
+        node_ids: vec![id],
+        input_values: graph.inputs().to_vec(),
+        output_values: graph.outputs().to_vec(),
+        lowered_work: None,
+    };
+    for (terminal, heterogeneous, has_offer) in [
+        (false, true, true),
+        (false, true, false),
+        (false, false, true),
+        (true, true, true),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        if terminal {
+            provider.device = DeviceId::cpu();
+        }
+        provider.compiled_regions_only = true;
+        provider.legacy_optimizer_decline = Some("fixture requires a compiled custom region");
+        provider.compiled_host_source_domain = Some("fixture.relu");
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_search_events = Some(Mutex::default());
+        provider.host_offers = Some(has_offer.then(|| claim.clone()).into_iter().collect());
+        provider.return_host_artifact = true;
+        let provider = Arc::new(provider);
+        let owner: Arc<dyn ExecutionProvider> = provider.clone();
+        let (order, fallback) = if terminal {
+            let requested = || {
+                let mut fixture = AcceleratorEp::new(Vec::new());
+                fixture.compiled_regions_only = true;
+                fixture.host_model_paths = Some(ModelPathLog::default());
+                Arc::new(fixture)
+            };
+            (
+                crate::ExecutionProviderOrder::new(requested()).then(requested()),
+                Some(owner.clone()),
+            )
+        } else {
+            (crate::ExecutionProviderOrder::new(owner.clone()), None)
+        };
+        let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let result = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            order,
+            false,
+            heterogeneous,
+            fallback,
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+        assert_eq!(
+            provider
+                .host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .as_slice(),
+            if !terminal {
+                &["automatic fallback", "whole decline", "offers"][..]
+            } else {
+                &["whole decline", "offers"][..]
+            }
+        );
+        if has_offer {
+            let mut session = result.unwrap();
+            let plan = &session.routing().unwrap().program.plan;
+            assert!(plan.is_compiled_host_cover());
+            assert!(plan.transfers.is_empty());
+            assert_eq!(
+                plan.legalized_graph.as_deref().unwrap().node(id).domain(),
+                "fixture.relu"
+            );
+            assert_eq!(plan.node_placement[&id], EpId(if terminal { 2 } else { 0 }));
+            assert_eq!(
+                provider.compiled_host_claims.lock().unwrap().as_slice(),
+                std::slice::from_ref(&claim),
+            );
+            assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [0., 2., 0., 4.]
+            );
+        } else {
+            let Err(error) = result else {
+                panic!("an unclaimed custom graph must not run");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("fixture requires a compiled custom region"),
+                "{error}"
+            );
+            assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+        }
+    }
 }
 
 #[test]
