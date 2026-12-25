@@ -773,8 +773,11 @@ Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
-supplies a cost model and requests `optimization=none`. If the search must
-replace a standalone baseline, the complete cover must have a calibrated
+supplies a cost model and requests `optimization=none`. On flat standard
+source eligible for split comparison, registrations such as Native CPU can
+supply a private compiler fork. If a standalone registration cannot set up
+that optional compiler, standalone placement remains available. If the
+search must replace a standalone baseline, the complete cover must have a calibrated
 estimate, not just a lower bound; otherwise the existing planner remains in
 charge. A graph with private control-flow bodies uses exact whole offers
 without cuts or transfers, even when mixed placement is disabled. A missing

@@ -2068,6 +2068,9 @@ impl PlacementPlanner {
         }
         let priority_only =
             (region_only_cohort || pin_requires_cover) && !context.compare_unpinned_covers;
+        let optional_priced_fork =
+            plain_source && !compare_whole_programs && unpinned && context.compare_unpinned_covers;
+        let can_fork_host_compiler = pin_requires_cover || optional_priced_fork;
         let mut whole_program_owners = BTreeSet::new();
         let mut fork_candidates = Vec::new();
         for &ep in &owners {
@@ -2077,7 +2080,7 @@ impl PlacementPlanner {
                 return Ok(None);
             }
             if !implicit_host_compiler(provider) {
-                if !pin_requires_cover
+                if !can_fork_host_compiler
                     || fixed_owner.is_some()
                     || provider.host_region_compiler().is_some()
                     || !allows_implicit_host_compiler(provider)
@@ -2181,12 +2184,38 @@ impl PlacementPlanner {
                 offer_candidates.push(candidate);
                 continue;
             }
-            let Some(compiler) = crate::session_build::compiled_host_fallback(
+            let fork = crate::session_build::compiled_host_fallback(
                 &candidate.provider,
                 context.weights,
                 limits,
-            )?
-            else {
+            );
+            let compiler = match fork {
+                Err(
+                    error @ SessionError::Ep(
+                        nxrt_ep_api::EpError::KernelFailed(_)
+                        | nxrt_ep_api::EpError::NotInitialized
+                        | nxrt_ep_api::EpError::OutOfMemory { .. },
+                    ),
+                ) if optional_priced_fork && has_standalone_baseline(candidate.ep) => {
+                    tracing::warn!(
+                        provider = candidate.provider.name(),
+                        ep = candidate.ep.0,
+                        %error,
+                        "keeping standalone Host placement after optional compiler setup failed"
+                    );
+                    return Ok(None);
+                }
+                other => other?,
+            };
+            let Some(compiler) = compiler else {
+                if optional_priced_fork && has_standalone_baseline(candidate.ep) {
+                    tracing::trace!(
+                        provider = candidate.provider.name(),
+                        ep = candidate.ep.0,
+                        "keeping standalone Host placement after optional compiler setup declined"
+                    );
+                    return Ok(None);
+                }
                 if let Some(node) = source
                     .nodes()
                     .keys()
@@ -2231,6 +2260,9 @@ impl PlacementPlanner {
             });
             candidate.provider = compiler;
             offer_candidates.push(candidate);
+        }
+        if offer_candidates.is_empty() {
+            return Ok(None);
         }
         let result = HostRegionOffers::query_for_providers(
             Arc::new(source),
