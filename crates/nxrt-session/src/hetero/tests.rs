@@ -5995,6 +5995,8 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         Basic,
         Budgeted,
         MissingOffer,
+        CompileOnlyTail,
+        CompileOnlyTailMissingBaseline,
     }
     for case in [
         Case::Calibrated,
@@ -6005,15 +6007,29 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         Case::Basic,
         Case::Budgeted,
         Case::MissingOffer,
+        Case::CompileOnlyTail,
+        Case::CompileOnlyTailMissingBaseline,
     ] {
         let query = enabled && !matches!(case, Case::NoModel | Case::Basic | Case::Budgeted);
-        let compiled = query && matches!(case, Case::Calibrated | Case::Tied);
+        let compiled =
+            query && matches!(case, Case::Calibrated | Case::Tied | Case::CompileOnlyTail);
+        let compile_only_tail = matches!(
+            case,
+            Case::CompileOnlyTail | Case::CompileOnlyTailMissingBaseline
+        );
+        let missing_baseline = matches!(
+            case,
+            Case::MissingOffer | Case::CompileOnlyTailMissingBaseline
+        );
         let provider = |bytes: [u64; 2], first: bool| {
-            let mut provider = AcceleratorEp::new(if compiled {
-                vec![]
-            } else {
-                vec!["Neg", "Relu"]
-            });
+            let compile_only = compile_only_tail && !first;
+            let mut provider =
+                AcceleratorEp::new(if compile_only || (compiled && !compile_only_tail) {
+                    vec![]
+                } else {
+                    vec!["Neg", "Relu"]
+                });
+            provider.compiled_regions_only = compile_only;
             let mut profile = EpHardwareProfile::from_device_profile(if case == Case::Unknown {
                 DeviceProfile::new("uncalibrated Host memory")
             } else {
@@ -6035,7 +6051,13 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
                 nodes
                     .iter()
                     .zip(bytes)
-                    .filter(|&(id, _)| case != Case::MissingOffer || !first || *id == nodes[0])
+                    .filter(|&(id, _)| {
+                        if compile_only {
+                            *id == nodes[1]
+                        } else {
+                            !missing_baseline || !first || *id == nodes[0]
+                        }
+                    })
                     .map(|(&id, bytes)| {
                         let node = graph.node(id);
                         SourceRegionClaim {
@@ -6080,6 +6102,7 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
         if case != Case::NoModel {
             builder = builder.placement_cost_model(model.clone());
         }
+        let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         let mut session = builder.build().unwrap();
         let plan = session.placement_plan().unwrap();
         assert_eq!(
@@ -6088,7 +6111,8 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
             "{case:?}"
         );
         if compiled {
-            let ranked = case == Case::Calibrated;
+            assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+            let ranked = matches!(case, Case::Calibrated | Case::CompileOnlyTail);
             assert_eq!(plan.heterogeneous.node_placement[&nodes[0]], EpId(0));
             assert_eq!(
                 plan.heterogeneous.node_placement[&nodes[1]],
