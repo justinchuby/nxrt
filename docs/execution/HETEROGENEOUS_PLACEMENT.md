@@ -718,6 +718,10 @@ When an eligible static cover is fixed to that compile-only provider, it owns
 all regions and the allocator is not shared. Its modeled ceiling can reject
 the required assignment before discovery; a real Host governor still keeps
 its existing admission policy.
+An eligible fixed compile-only Host owner also keeps allocation custody when
+the caller excludes the first CPU registration. That excluded CPU's modeled
+ceiling does not apply to the fixed cover. Its governed and mixed allocation
+restrictions are unchanged.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph
 that still has standalone alternatives, the planner requires an independent

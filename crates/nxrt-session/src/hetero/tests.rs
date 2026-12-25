@@ -3482,6 +3482,90 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
 }
 
 #[test]
+fn fixed_host_cover_ignores_only_the_excluded_cpu_modeled_ceiling() {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
+    let graph = build_chain(&["Neg", "Relu"]);
+    let mut owner = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    owner.device = DeviceId::cpu();
+    owner.compiled_regions_only = true;
+    let discovery = ModelPathLog::default();
+    owner.host_model_paths = Some(discovery.clone());
+    owner.return_host_artifact = true;
+    owner.host_offers = Some(
+        graph
+            .nodes()
+            .values()
+            .map(|node| SourceRegionClaim {
+                node_ids: vec![node.id()],
+                input_values: node.input_values().collect(),
+                output_values: node.output_values().collect(),
+                lowered_work: None,
+            })
+            .collect(),
+    );
+    let owner: Arc<dyn ExecutionProvider> = Arc::new(owner);
+    let build = |excluded, ceiling| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(crate::ExecutionProviderOrder::new(excluded).then(owner.clone()))
+            .placement_control(
+                PlacementControl::new()
+                    .exclude_ep(EpId(0))
+                    .max_device_bytes(EpId(0), 0)
+                    .max_device_bytes(EpId(1), ceiling),
+            )
+            .build()
+    };
+    let ordinary = cpu_slot(0).provider;
+    let Err(error) = build(ordinary.clone(), 31) else {
+        panic!("excluding the first CPU must not waive the fixed owner's ceiling");
+    };
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("EpId(1)")
+                && placement_summary.contains("requires 32 bytes")
+                && placement_summary.contains("exceeds its budget of 31 bytes")),
+        "{error}"
+    );
+    assert!(discovery.lock().unwrap().is_empty());
+
+    let manager = ProcessMemoryManager::new().unwrap();
+    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        nxrt_memory_api::DeviceKey::HOST,
+        0,
+        1 << 20,
+        0,
+    )));
+    let memory = CpuMemoryResources::default()
+        .with_buffer_memory(CpuBufferMemory::governed(&manager, governor).unwrap())
+        .unwrap();
+    let governed = Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap());
+    assert!(matches!(
+        build(governed, 32),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+    assert!(discovery.lock().unwrap().is_empty());
+
+    let mut session = build(ordinary, 32)
+        .expect("the excluded CPU's modeled ceiling does not constrain the fixed Host cover");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert!(plan.transfers.is_empty());
+    assert_eq!(
+        plan.node_placement,
+        graph.nodes().keys().map(|id| (id, EpId(1))).collect()
+    );
+    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &owner));
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn exclusive_host_placement_reports_only_lowered_work_matching_compile_policy() {
     let graph = build_chain(&["Neg", "Relu"]);
     let mut profile = DeviceProfile::new("calibrated Host memory");
