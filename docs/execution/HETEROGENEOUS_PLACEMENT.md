@@ -696,9 +696,10 @@ another discovery pass. The bounded search still gives unreached exact whole
 offers a trial if it exhausts its ordinary search.
 Bounded Host cover search counts identical offers from the same provider
 only once. Different ordered members, ports, or lowered-work estimates
-remain alternatives for cost comparison. Unpriced last-provider completion
-and priority recovery use one candidate per invocation even if its work
-estimates differ. Priority recovery retains its existing node search order.
+remain alternatives for cost comparison. Priority-only cover search,
+unpriced last-provider completion and priority recovery use one candidate
+per invocation even if its work estimates differ. Priority recovery retains
+its existing node search order.
 Host-first mixed discovery also counts each distinct Host invocation once
 before searching for Device complements. A work estimate alone does not
 create a different invocation.

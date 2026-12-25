@@ -3914,9 +3914,14 @@ impl HostRegionOffers {
             {
                 continue;
             }
-            // Identical offers should not consume search trials. Preserve
-            // provider identity, ordered ports and distinct work estimates.
-            if !seen.insert((offer.ep(), host_search_offer_key(&offer.claim))) {
+            // Priority does not compare work estimates. Priced search can
+            // still distinguish reports for the same ordered invocation.
+            let key = if priority_only {
+                (host_invocation_key(&offer.claim), None)
+            } else {
+                host_search_offer_key(&offer.claim)
+            };
+            if !seen.insert((offer.ep(), key)) {
                 continue;
             }
             for &node in &offer.claim.node_ids {
