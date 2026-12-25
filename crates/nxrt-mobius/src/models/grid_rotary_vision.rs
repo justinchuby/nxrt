@@ -1,6 +1,7 @@
 //! Packed patch transformer with axial rotary embeddings and frame-local attention.
 pub mod downsample;
 pub mod hybrid;
+pub mod patch_merger;
 
 use super::{
     grid_rotary_positions::interpolate,
