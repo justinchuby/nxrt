@@ -2005,10 +2005,15 @@ impl PlacementPlanner {
             || owners.iter().any(|ep| effective_budgets[ep].is_some()))
             && !restricted_host_allocator
             && region_only_admission
-            && region_only_cohort
             && owners.iter().all(|ep| {
                 let provider = candidates[ep].provider.as_ref();
-                compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
+                !has_governed_host_resources(provider)
+                    && (compile_only_host_compiler(provider)
+                        // A mandatory cover may also use an unrestricted
+                        // Host compiler that has a standalone path.
+                        || (pin_requires_cover
+                            && effective_budgets[ep].is_none()
+                            && resident_device_plugin(provider).is_none()))
             })
             && *fixed_budget_geometry;
         // A pin can fix one owner through exclusivity or the mixed-placement

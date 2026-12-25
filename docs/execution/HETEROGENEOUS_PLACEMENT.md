@@ -762,7 +762,9 @@ estimate to replace legacy placement.
 On eligible flat, unprepared source, a hard pin to a compile-only Host
 provider leaves no standalone assignment to preserve. A valid offer may
 keep unpinned work with the pinned node, and a complete unpriced cover can
-win by priority. Memory and resource restrictions still apply.
+win by priority. For statically sized source, modeled ceilings on compile-only
+owners also work alongside unbounded, non-governed Host compilers with a
+standalone path. The allocator and governor restrictions are unchanged.
 Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
