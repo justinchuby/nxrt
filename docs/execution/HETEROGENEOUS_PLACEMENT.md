@@ -875,6 +875,10 @@ without a standalone probe when the provider requires closed source regions.
 Prepared runtime artifacts and exact EPContext markers keep their runtime
 compatibility checks.
 
+The compile-only CPU also validates each batch before retaining it for the
+next storage mode. If the batch would create a cycle, it keeps the first
+schedulable alternatives in provider order.
+
 For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
 whole offers from providers exposing a Host region compiler. It keeps those
 providers restricted to their selected offers, then asks other providers for

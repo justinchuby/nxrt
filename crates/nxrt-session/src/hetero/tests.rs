@@ -2383,11 +2383,14 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
 
 #[test]
 fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing_source() {
-    use nxrt_ep_api::{GraphKernelCompiler, GraphKernelRequest, TensorBodyRequest};
+    use nxrt_ep_api::{
+        GraphKernelCompiler, GraphKernelRequest, TensorBodyOutputStorage, TensorBodyRequest,
+    };
 
     struct CountedCompiler {
         native: nxrt_executor::NativeGraphCompiler,
         attempts: Arc<AtomicUsize>,
+        offers: Option<(SourceRegionClaim, Vec<SourceRegionClaim>)>,
     }
 
     impl GraphKernelCompiler for CountedCompiler {
@@ -2408,6 +2411,18 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             scope: nxrt_ep_api::GraphKernelScope,
             search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
+            if let Some((caller_bound, owned)) = &self.offers {
+                return Ok(match output_storage {
+                    TensorBodyOutputStorage::CallerProvided => {
+                        assert!(retained.is_empty());
+                        vec![caller_bound.clone()]
+                    }
+                    TensorBodyOutputStorage::KernelOwned => {
+                        assert_eq!(retained, &[caller_bound.node_ids.as_slice()]);
+                        owned.clone()
+                    }
+                });
+            }
             self.native
                 .claim_host_regions(graph, leaf, retained, output_storage, scope, search)
         }
@@ -2428,7 +2443,19 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             leaf: Arc<dyn ExecutionProvider>,
             pass_context: &nxrt_ir::graph_rewrite::PassContext,
         ) -> EpResult<Box<dyn Kernel>> {
-            if self.attempts.fetch_add(1, Ordering::SeqCst) == 1 {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some((caller_bound, owned)) = &self.offers {
+                if attempt == 0 {
+                    assert_eq!(request.nodes, caller_bound.node_ids);
+                    assert_eq!(
+                        request.output_storage,
+                        TensorBodyOutputStorage::CallerProvided
+                    );
+                } else {
+                    assert_eq!(request.nodes, owned[attempt].node_ids);
+                    assert_eq!(request.output_storage, TensorBodyOutputStorage::KernelOwned);
+                }
+            } else if attempt == 1 {
                 return Err(nxrt_ep_api::EpError::KernelFailed(
                     "second CPU region failed to compile".into(),
                 ));
@@ -2444,6 +2471,7 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
         .with_host_region_compiler(Arc::new(CountedCompiler {
             native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default()),
             attempts: attempts.clone(),
+            offers: None,
         }));
     let preparation =
         nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(Arc::new(
@@ -2481,6 +2509,80 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
         );
     }
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+    // Each two-node region is schedulable alone, but each reads the other
+    // region's unary result, so contracting both creates a cycle.
+    let mut source = Graph::new();
+    source.set_opset_import("", 29);
+    let [x, a, b, c, d] = ["x", "a", "b", "c", "d"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+    source.add_input(x);
+    source.add_output(c);
+    source.add_output(d);
+    let [a, b, c, d] = [
+        ("Abs", vec![Some(x)], a),
+        ("Neg", vec![Some(x)], b),
+        ("Add", vec![Some(a), Some(b)], c),
+        ("Sub", vec![Some(a), Some(b)], d),
+    ]
+    .map(|(op, inputs, output)| source.insert_node(Node::new(NodeId(0), op, inputs, vec![output])));
+    let cache = source_view_cache(&source).unwrap();
+    let view = nxrt_ir::GraphView::new(&source, &cache);
+    let offer = |nodes: &[NodeId]| {
+        let members: Vec<_> = nodes
+            .iter()
+            .map(|&node| view.node_index(node).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
+    };
+    let caller_bound = offer(&[a, c]);
+    let cyclic_with_caller = offer(&[b, d]);
+    for recover in [false, true] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut offers = vec![cyclic_with_caller.clone()];
+        if recover {
+            offers.extend([offer(&[b]), offer(&[d])]);
+        }
+        let cpu = CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(CountedCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                attempts: attempts.clone(),
+                offers: Some((caller_bound.clone(), offers)),
+            }));
+        let mut graph = source.clone();
+        let result = cpu.optimize_graph(&mut graph, &preparation, None, Default::default());
+        if recover {
+            result.expect("later acyclic offers must complete the retained caller-bound region");
+            assert_eq!(graph.num_nodes(), 3);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.has_runtime_artifact())
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("after rejecting cyclic CPU offers"),
+                "{error}"
+            );
+            assert_eq!(graph.num_nodes(), 4);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| !node.has_runtime_artifact())
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        }
+    }
 
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
