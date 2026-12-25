@@ -2891,6 +2891,108 @@ fn ordered_terminal_fallback_uses_closed_host_root_without_reopening_placement()
 }
 
 #[test]
+fn ordered_terminal_fallback_recovers_with_its_own_closed_cover() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offers: Vec<_> = view
+        .nodes()
+        .map(|index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
+        .collect();
+    let order = crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+        .then(Arc::new(AcceleratorEp::new(vec![])));
+    for heterogeneous in [false, true] {
+        for (complete, compiles, rollback_fails) in [
+            (true, true, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let mut fallback = AcceleratorEp::new(vec!["Neg", "Relu"]);
+            fallback.device = DeviceId::cpu();
+            fallback.compiled_regions_only = true;
+            fallback.legacy_optimizer_decline = Some("terminal fixture declined whole preparation");
+            fallback.host_model_paths = Some(ModelPathLog::default());
+            fallback.host_offers = Some(offers[..if complete { 2 } else { 1 }].to_vec());
+            fallback.return_host_artifact = compiles;
+            fallback.host_rollback_failure = rollback_fails;
+            fallback.host_search_events = Some(Mutex::default());
+            let fallback = Arc::new(fallback);
+            let owner: Arc<dyn ExecutionProvider> = fallback.clone();
+            let result = crate::session_build::build_ordered_with_mode(
+                graph.clone(),
+                weights(),
+                order.clone(),
+                false,
+                heterogeneous,
+                Some(owner.clone()),
+                None,
+                &OnnxLoadLimits::default(),
+            );
+            assert_eq!(
+                fallback
+                    .host_search_events
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .as_slice(),
+                if rollback_fails {
+                    &["whole decline"][..]
+                } else {
+                    &["whole decline", "offers"][..]
+                },
+            );
+            let compiled = fallback.compiled_host_claims.lock().unwrap();
+            if complete && compiles && !rollback_fails {
+                let mut session = result.unwrap();
+                let plan = &session.routing().unwrap().program.plan;
+                assert!(plan.is_compiled_host_cover());
+                assert_eq!(
+                    plan.node_placement,
+                    graph.nodes().keys().map(|id| (id, EpId(2))).collect()
+                );
+                assert!(plan.transfers.is_empty());
+                assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+                assert_eq!(*compiled, offers);
+                let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+                assert_eq!(
+                    session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                    [1., 0., 3., 0.]
+                );
+            } else {
+                let Err(error) = result else {
+                    panic!("the terminal fallback was not admitted");
+                };
+                if rollback_fails {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("injected whole Host rollback failure"),
+                        "{error}"
+                    );
+                    assert!(compiled.is_empty());
+                } else if complete {
+                    assert!(
+                        error.to_string().contains("recorded model source path"),
+                        "{error}"
+                    );
+                    assert_eq!(*compiled, offers[..1]);
+                } else {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("terminal fixture declined whole preparation"),
+                        "{error}"
+                    );
+                    assert!(compiled.is_empty());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
     let graph = build_chain(&["Neg", "Relu"]);
     let offers: Vec<_> = graph
