@@ -25865,6 +25865,68 @@ fn check_raw_recovery_after_a_host_first_decline(accepted_first: bool) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn governed_device_cover_compares_effective_capacity_without_a_caller_ceiling() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "cohort-effective-device-capacity",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "priced-relu");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Relu"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let (_, model) = relu_cover_calibration();
+    for (capacity, remaining, ceiling, expected) in [
+        (8, 16, 8, EpId(1)),
+        (7, 16, 7, EpId(0)),
+        (16, 7, 7, EpId(0)),
+    ] {
+        let candidates = vec![
+            EpCandidate::from_provider(EpId(0), cpu.clone()),
+            EpCandidate::new(
+                EpId(1),
+                device.clone(),
+                EpHardwareProfile::new("bounded Device").with_memory_capacity_bytes(capacity),
+            )
+            .with_remaining_device_bytes(remaining),
+        ];
+        let plan = PlacementPlanner::new(candidates)
+            .with_cost_model(model.clone())
+            .plan_for_session(
+                &graph,
+                Some(&weights),
+                &limits,
+                Some(crate::placement::SessionRegionPlanning {
+                    weights: &weights,
+                    model_path: None,
+                    preparation: crate::PreparationOptions::DISABLED,
+                    compare_unpinned_covers: true,
+                }),
+            )
+            .expect("choose a complete cover using the tighter effective Device ceiling");
+        let [region] = plan.heterogeneous.partitions.as_slice() else {
+            panic!("the source has one whole region");
+        };
+        assert_eq!(region.ep, expected);
+        assert_eq!(region.is_compiled_device(), expected == EpId(1));
+        assert_eq!(plan.selected_by_region_cost, expected == EpId(1));
+        assert_eq!(plan.ep_summaries[1].budget_bytes, Some(ceiling));
+        assert_eq!(stats()[3], 0);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn unpinned_governed_devices_keep_whole_cover_priority() {
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());

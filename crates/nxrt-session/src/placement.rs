@@ -1388,13 +1388,12 @@ impl PlacementPlanner {
                     .iter()
                     .any(|ep| effective_budgets[ep].is_some()));
         let budgeted_device_cover = (can_compete || allow_homogeneous_comparison)
-            && (fixed_device_ceiling || caller_byte_ceilings)
             && providers.iter().any(|slot| {
                 resident_device_plugin(slot.provider.as_ref()).is_some()
                     && if fully_pinned {
-                        pinned_owners.contains(&slot.ep)
+                        fixed_device_ceiling && pinned_owners.contains(&slot.ep)
                     } else {
-                        hard.allows_provider(slot.ep) && self.caller_byte_ceiling(slot.ep).is_some()
+                        hard.allows_provider(slot.ep) && effective_budgets[&slot.ep].is_some()
                     }
             })
             && crate::hetero::has_fixed_source_budget_geometry(&source);

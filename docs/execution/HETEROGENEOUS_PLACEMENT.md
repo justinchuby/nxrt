@@ -488,9 +488,10 @@ also honor a modeled ceiling on the Device owner. An oversized assignment
 is rejected before Compile without redistributing work. The modeled ceiling
 does not replace the Device's governed allocation check or admit a
 constrained Host allocator.
-For unpinned or partially pinned placement on the same kind of source, a
-caller Device ceiling lets the planner skip over-budget covers before pricing
-and try the next offer without moving pinned work. Where Device-first
+For unpinned or partially pinned placement on the same kind of source, an
+effective Device ceiling (caller limit, reported capacity, or sampled
+remaining bytes) lets the planner skip over-budget covers before pricing and
+try the next offer without moving pinned work. Where Device-first
 recovery is enabled, a rejected Host-first cover does not suppress it.
 A raw proposal and its exact-cut confirmation consume separate probes.
 Recovery does not query the Device when only one probe remains.
