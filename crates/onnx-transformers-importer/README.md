@@ -964,7 +964,9 @@ It pools XY-indexed patch states into packed rows for the vision connector.
 `import_embedding_gemma2_vision_stem_checkpoint` imports the patch projection
 and learned XY positions. It takes Float32 RGB patch rows in `[0, 1]` and
 Int64 `pixel_position_ids`, returning `patch_embeddings` in the original dtype.
-The transformer between the stem and pooling remains separate.
+`import_embedding_gemma2_vision_encoder_checkpoint` takes those patch
+embeddings and the same XY positions, returning `patch_hidden_states` for
+the spatial pool. Validate the dense attention budget before running.
 
 ## Descriptor matching
 
