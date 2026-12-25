@@ -32,6 +32,7 @@ pub mod hybrid;
 pub mod mobilenet;
 pub mod patch_audio_encoder;
 pub mod patch_fold_vision;
+pub mod patch_merge_projector;
 pub mod patch_scene_text;
 pub mod patch_token_encoder;
 pub mod poolformer;
