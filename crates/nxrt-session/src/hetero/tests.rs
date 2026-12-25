@@ -21055,6 +21055,113 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn ordered_host_plugins_discover_and_compile_around_retained_work() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-host-retained-cuts",
+        "plugin_device_profile.c",
+    );
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let host_add = || {
+        Arc::new(
+            crate::PluginExecutionProvider::new(
+                crate::plugin_interop::NativePluginSpec::host(
+                    path.clone(),
+                    Some("host-add".into()),
+                    "fixture",
+                    "cpu",
+                    Default::default(),
+                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+                )
+                .unwrap(),
+                cpu.clone(),
+            )
+            .unwrap(),
+        )
+    };
+    let mut providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: host_add(),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: host_add(),
+        },
+        ProviderPlacement {
+            ep: EpId(2),
+            provider: host_add(),
+        },
+    ];
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, rhs, sum, bias, next, y] = ["x", "rhs", "sum", "bias", "next", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x, rhs]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[2], &[4., -1.]));
+    let [first, second, third] =
+        [([x, rhs], sum), ([sum, bias], next), ([next, bias], y)].map(|(inputs, output)| {
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                inputs.into_iter().map(Some).collect(),
+                vec![output],
+            ))
+        });
+    let graph = Arc::new(graph);
+    let plan = plan_ordered_host_cover(
+        &graph,
+        &mut providers,
+        &weights,
+        &limits,
+        None,
+        crate::PreparationOptions::DISABLED,
+        None,
+    )
+    .expect("the second plugin can cover the Add outside the retained first offer")
+    .unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([
+            (first, providers[0].ep),
+            (second, providers[1].ep),
+            (third, providers[2].ep),
+        ])
+    );
+    assert_eq!(plan.partitions[1].inputs, [sum, bias]);
+    assert_eq!(plan.partitions[1].outputs, [next]);
+    let mut session =
+        SessionPlan::build(plan, &graph, &weights, &providers, &cpu, None, &limits).unwrap();
+    let input = Tensor::from_f32(&[2], &[-1., 2.]).unwrap();
+    let outputs = session.run(&[("x", &input), ("rhs", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [6., 2.]);
+    drop(session);
+
+    // SAFETY: this test owns the fixture image and the hook changes its future claims.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_duplicate_nodes\0")
+            .unwrap()();
+    }
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let error = SourceRegionClaim::query_with_retained_regions(
+        providers[1].provider.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &[&[first]],
+    )
+    .unwrap_err();
+    assert!(matches!(error, EpError::KernelFailed(reason)
+        if reason.contains("invalid Host region") && reason.contains("overlapping retained work")));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "pinned-provider-owned-device-cuts",

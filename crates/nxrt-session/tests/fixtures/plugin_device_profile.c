@@ -50,6 +50,7 @@ static size_t priced_split_claims;
 void fixture_fail_priced_split(uint8_t fail) { fail_priced_split = fail != 0; }
 size_t fixture_priced_split_claims(void) { return priced_split_claims; }
 static bool duplicate_deferred_claim;
+void fixture_offer_duplicate_nodes(void) { duplicate_deferred_claim = true; }
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
     counts[0] = factory_calls;

@@ -113,6 +113,7 @@ pub(crate) enum WholeDeviceAdmission<'a> {
 }
 
 pub(crate) const MAX_OPTIONAL_DEVICE_REGION_PROBES: usize = 64;
+const MAX_OPTIONAL_HOST_REGION_PROBES: usize = 64;
 
 pub(crate) fn validate_static_device_source_offer(
     projection: &Graph,
@@ -311,6 +312,23 @@ fn isolate_strict_device_region(
     let mut region =
         graph.isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)?;
     region.set_inputs(strict_device_runtime_inputs(graph, &claim.input_values).collect());
+    Ok(region)
+}
+
+fn isolate_host_plugin_region(
+    graph: &Graph,
+    claim: &SourceRegionClaim,
+) -> nxrt_ep_api::Result<Graph> {
+    let mut region =
+        graph.isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)?;
+    region.set_inputs(
+        claim
+            .input_values
+            .iter()
+            .copied()
+            .filter(|&id| !graph.is_constant_initializer(id))
+            .collect(),
+    );
     Ok(region)
 }
 
@@ -1954,27 +1972,46 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         let members: HashSet<_> = claim.node_ids.iter().copied().collect();
         let matcher = self.identity.function_matcher();
         let spec = self.spec();
-        let mut compilation = PluginExecutionPlan::compile_selected_host_claims(
-            graph,
-            Some(initializers),
-            self.library()?,
-            spec.registration(),
-            spec.device_label(),
-            self.cpu.clone(),
-            PluginClaimRequirement::AllowNoNodes,
-            context.model_path(),
-            &mut |offers, selected| {
-                if let Some(index) = offers.iter().position(|reported| {
-                    reported.node_ids.len() == members.len()
-                        && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
-                        && reported.input_values == claim.input_values
-                        && reported.output_values == claim.output_values
-                        && verified_host_source_members(graph, &reported.node_ids, matcher.as_ref())
-                }) {
-                    selected[index] = true;
-                }
-            },
-        )?;
+        let library = self.library()?;
+        let compile = |source| {
+            PluginExecutionPlan::compile_selected_host_claims(
+                source,
+                Some(initializers),
+                library,
+                spec.registration(),
+                spec.device_label(),
+                self.cpu.clone(),
+                PluginClaimRequirement::AllowNoNodes,
+                context.model_path(),
+                &mut |offers, selected| {
+                    if let Some(index) = offers.iter().position(|reported| {
+                        reported.node_ids.len() == members.len()
+                            && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
+                            && reported.input_values == claim.input_values
+                            && reported.output_values == claim.output_values
+                            && verified_host_source_members(
+                                source,
+                                &reported.node_ids,
+                                matcher.as_ref(),
+                            )
+                    }) {
+                        selected[index] = true;
+                    }
+                },
+            )
+        };
+        let mut compilation = compile(graph)?;
+        let isolated;
+        if compilation.claims().is_empty() && claim.node_ids.len() < graph.num_nodes() {
+            // No Compile ran on the full source. A retained-cut offer can
+            // only be reproduced on the exact boundary the provider saw.
+            let cache = nxrt_ir::GraphViewCache::build(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            if nxrt_ep_api::abi::OrtGraphView::new(&view).exact_source_ports(claim) {
+                isolated = isolate_host_plugin_region(graph, claim)?;
+                compilation = compile(&isolated)?;
+            }
+        }
         if compilation.claims().len() != 1 {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' did not reproduce the selected Host claim for nodes {:?} with its ordered ports; replan placement against the current plugin and graph",
@@ -2187,6 +2224,29 @@ impl ExecutionProvider for PluginExecutionProvider {
                 .map(|offer| Arc::unwrap_or_clone(offer.admission).claim)
                 .collect());
         }
+        let library = self.library()?;
+        let host_compiler = self.host_region_compiler().is_some();
+        let matcher = host_compiler
+            .then(|| self.identity.function_matcher())
+            .flatten();
+        let query = |view: &nxrt_ep_api::abi::OrtGraphView<'_, '_>| {
+            Ok::<_, EpError>(
+                view.query_plugin_capabilities(
+                    library,
+                    self.identity.spec.registration(),
+                    Some(initializers),
+                    model_path,
+                    self.cpu.resource_domain(),
+                )?
+                .into_iter()
+                .filter(|claim| {
+                    !host_compiler
+                        || verified_host_source_members(graph, &claim.node_ids, matcher.as_ref())
+                })
+                .map(Into::into)
+                .collect::<Vec<SourceRegionClaim>>(),
+            )
+        };
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
@@ -2194,21 +2254,83 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let partition = nxrt_ep_api::abi::OrtGraphView::new(&view);
-        let mut claims = partition.query_plugin_capabilities(
-            self.library()?,
-            self.identity.spec.registration(),
-            Some(initializers),
-            model_path,
-            self.cpu.resource_domain(),
-        )?;
-        if self.host_region_compiler().is_some() {
-            let matcher = self.identity.function_matcher();
-            claims.retain(|claim| {
-                verified_host_source_members(graph, &claim.node_ids, matcher.as_ref())
-            });
+        let source = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        if host_compiler && !retained.is_empty() {
+            source.validate_retained_source_regions(retained.iter().copied())?;
         }
-        Ok(claims.into_iter().map(Into::into).collect())
+        let mut offers = query(&source)?;
+        if !host_compiler || retained.is_empty() {
+            return Ok(offers);
+        }
+        let occupied: HashSet<_> = retained
+            .iter()
+            .flat_map(|ids| ids.iter().copied())
+            .collect();
+        let overlaps_retained =
+            |claim: &SourceRegionClaim| claim.node_ids.iter().any(|id| occupied.contains(id));
+        for claim in offers.iter().filter(|claim| overlaps_retained(claim)) {
+            if !source.closed_source_ports(claim) {
+                return Err(EpError::KernelFailed(format!(
+                    "provider '{}' proposed an invalid Host region for nodes {:?} overlapping retained work; return unique source members and a complete boundary",
+                    self.name(),
+                    claim.node_ids,
+                )));
+            }
+        }
+        let original_count = offers.len();
+        offers.retain(|claim| !overlaps_retained(claim));
+        if offers.len() == original_count {
+            return Ok(offers);
+        }
+
+        let offered: HashSet<_> = offers
+            .iter()
+            .filter(|claim| source.closed_source_ports(claim))
+            .flat_map(|claim| claim.node_ids.iter().copied())
+            .collect();
+        let query_cut = |cut: &SourceRegionClaim| {
+            let region = isolate_host_plugin_region(graph, cut)?;
+            let cache = nxrt_ir::GraphViewCache::build(&region)?;
+            let view = nxrt_ir::GraphView::new(&region, &cache);
+            query(&nxrt_ep_api::abi::OrtGraphView::new(&view))
+        };
+        let mut remaining = MAX_OPTIONAL_HOST_REGION_PROBES;
+        for cut in source
+            .partition_remaining_nodes(retained, |index| !offered.contains(&view.node_id(index)))?
+        {
+            if remaining == 0 {
+                break;
+            }
+            let cut = SourceRegionClaim::from(cut);
+            remaining -= 1;
+            for candidate in query_cut(&cut)? {
+                if !source.exact_source_ports(&candidate) {
+                    return Err(EpError::KernelFailed(format!(
+                        "provider '{}' proposed an inexact source boundary for Host nodes {:?}; correct the capability callback before selecting this cover",
+                        self.name(),
+                        candidate.node_ids,
+                    )));
+                }
+                if candidate.node_ids.len() == cut.node_ids.len()
+                    && candidate.input_values == cut.input_values
+                    && candidate.output_values == cut.output_values
+                {
+                    offers.push(candidate);
+                } else if remaining > 0 {
+                    remaining -= 1;
+                    if query_cut(&candidate)?.contains(&candidate) {
+                        offers.push(candidate);
+                    }
+                }
+            }
+        }
+        if remaining == 0 {
+            tracing::debug!(
+                provider = self.name(),
+                "retained Host refinement reached its capability probe limit"
+            );
+        }
+        Ok(offers)
     }
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
