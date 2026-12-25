@@ -1940,6 +1940,13 @@ impl PlacementPlanner {
             .iter()
             .map(|candidate| (candidate.ep, candidate))
             .collect();
+        let has_standalone_baseline =
+            |ep| !unprepared_source || !candidates[&ep].provider.requires_closed_source_regions();
+        let pin_requires_cover = unprepared_source
+            && !whole_only
+            && pinned
+                .values()
+                .any(|&(ep, _)| compile_only_host_compiler(candidates[&ep].provider.as_ref()));
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
@@ -1979,9 +1986,10 @@ impl PlacementPlanner {
                     || (excluded_modeled_allocator
                         && supports_fixed_host_budget(candidates[&ep].provider.as_ref()))
             });
-        // A compile-only cohort has no legacy leaf assignment to preserve.
-        // Compare its complete covers even without singleton offers or prices.
-        let region_only_comparison = fixed_owner.is_none() && region_only_cohort;
+        // A compile-only cohort or a hard pin to a compile-only provider
+        // has no standalone assignment to preserve.
+        let region_only_comparison =
+            fixed_owner.is_none() && (region_only_cohort || pin_requires_cover);
         // Opting out forbids cross-provider covers, not a choice between
         // single-provider covers in an otherwise unpinned compile-only cohort.
         let compare_homogeneous = allow_homogeneous_comparison && region_only_comparison;
@@ -1991,12 +1999,13 @@ impl PlacementPlanner {
         // custom control-flow programs and sources with expandable calls.
         let region_only_admission = unprepared_source
             && (!whole_only || plain_source || fixed_owner.is_some())
-            && region_only_cohort
+            && (region_only_cohort || pin_requires_cover)
             && !self.has_executor_placement_fallback(&source);
         let budgeted_host = (caller_byte_ceilings
             || owners.iter().any(|ep| effective_budgets[ep].is_some()))
             && !restricted_host_allocator
             && region_only_admission
+            && region_only_cohort
             && owners.iter().all(|ep| {
                 let provider = candidates[ep].provider.as_ref();
                 compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
@@ -2049,7 +2058,8 @@ impl PlacementPlanner {
         {
             return Ok(None);
         }
-        let priority_only = region_only_cohort && !context.compare_unpinned_covers;
+        let priority_only =
+            (region_only_cohort || pin_requires_cover) && !context.compare_unpinned_covers;
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
@@ -2168,8 +2178,6 @@ impl PlacementPlanner {
         };
         let mut requires_priced_cover =
             !region_only_comparison && (unpinned || excluded_exclusive) && fixed_owner.is_none();
-        let has_standalone_baseline =
-            |ep| !unprepared_source || !candidates[&ep].provider.requires_closed_source_regions();
         // A whole-only owner cannot donate partial work. If it has no exact
         // offer, preserve its standalone path only if it could use one.
         if !whole_program_owners.is_empty() {
