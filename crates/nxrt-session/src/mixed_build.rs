@@ -137,6 +137,7 @@ pub(super) fn try_build_ordered_host_cover(
     if providers.is_empty() {
         return Ok(None);
     }
+    providers.push(completion.clone());
     if allow_requested_fork
         && selected.execution_resources.is_none()
         && requested
@@ -161,7 +162,6 @@ pub(super) fn try_build_ordered_host_cover(
             selected,
         );
     }
-    providers.push(completion.clone());
     let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
     let plan = match crate::hetero::plan_ordered_host_cover(
         graph,
@@ -201,16 +201,26 @@ fn plan_ordered_with_host_compiler_forks(
     preparation: crate::PreparationOptions,
     selected: &BuildEnvironment,
 ) -> Result<Option<HeterogeneousPlan>> {
-    let Some(index) = providers
+    let (terminal, requested) = providers
+        .split_last()
+        .expect("ordered Host cover includes a completion slot");
+    let include_terminal = selected
+        .fallback_ep
+        .as_ref()
+        .is_some_and(|fallback| Arc::ptr_eq(fallback, &terminal.provider))
+        && crate::placement::allows_implicit_host_compiler(terminal.provider.as_ref())
+        && !crate::placement::has_governed_host_resources(terminal.provider.as_ref())
+        && resident_device_plugin(terminal.provider.as_ref()).is_none();
+    let Some(index) = requested
         .iter()
         .position(|slot| slot.provider.host_region_compiler().is_none())
     else {
         return Ok(None);
     };
     let compiler_peers = if index == 0 {
-        &providers[1..]
+        &requested[1..]
     } else {
-        &providers[..index]
+        &requested[..index]
     };
     if !compiler_peers
         .iter()
@@ -219,6 +229,11 @@ fn plan_ordered_with_host_compiler_forks(
     {
         return Ok(None);
     }
+    let providers = if include_terminal {
+        providers
+    } else {
+        requested
+    };
     let prepared: Vec<_> = (0..providers.len())
         .map(|_| std::cell::OnceCell::new())
         .collect();
@@ -250,6 +265,7 @@ fn plan_ordered_with_host_compiler_forks(
         &selected.load_limits,
         selected.model_path.as_deref(),
         index,
+        include_terminal,
         &prepare,
     ) {
         Ok(Some(regions)) => regions,

@@ -72,7 +72,10 @@ a prefix of closed offers. A leading provider such as Native CPU can also
 use a fork to offer the prefix when a later compile-only provider can finish
 the cover. The planner prepares each fork only when work reaches its slot,
 stops discovery once the cover is complete, and does not assign extracted
-leaf regions in that trial.
+leaf regions in that trial. If the requested providers cannot finish a
+cover that uses a requested fork, the configured ungoverned Host fallback
+can complete it in its original slot. It is not queried before the
+requested providers have had their existing recovery opportunity.
 A declined compiler or cover leaves the original ordered fallback path
 available; the new trial does not select a whole-provider replacement.
 For automatic CUDA fallback, a raw-source coverage decline in that case does
