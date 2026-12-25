@@ -600,7 +600,9 @@ fn build_explicit_host_pair(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> Result<SessionPlan> {
-    if provider.device_type() != DeviceType::Cpu {
+    if provider.device_type() != DeviceType::Cpu
+        && crate::hetero::validate_execution_subset(graph).is_ok()
+    {
         // Legacy mixed discovery checked the source before the whole build.
         nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
             .graph(graph, 0)?;
@@ -1196,7 +1198,7 @@ fn automatic_host_fallback(
         && !Arc::ptr_eq(ep, fallback)
         && graph.subgraphs().is_empty()
         && crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-        && crate::hetero::validate_execution_subset(graph).is_ok())
+        && crate::hetero::validate_host_split_boundary(graph).is_ok())
     .then(|| AutomaticHostFallback::Explicit(fallback.clone()))
 }
 

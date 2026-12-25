@@ -17478,6 +17478,86 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
 }
 
 #[test]
+fn explicit_cpu_completion_keeps_symbolic_geometry_private_to_its_region() {
+    let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
+    let edge = graph.node(neg).outputs()[0].unwrap();
+    let coords = graph.node(nonzero).outputs()[0].unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let queries = ModelPathLog::default();
+    let build = |limits: &OnnxLoadLimits, rollback_fails| {
+        let mut provider = AcceleratorEp::new(vec!["Neg"]);
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(queries.clone());
+        provider.return_host_artifact = true;
+        provider.legacy_optimizer_decline = Some("fixture declined the symbolic whole graph");
+        provider.host_rollback_failure = rollback_fails;
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(Arc::new(provider)),
+            false,
+            true,
+            Some(cpu.clone()),
+            None,
+            limits,
+        )
+    };
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
+        ..limits
+    };
+    let Err(rollback) = build(&limited, true) else {
+        panic!("a whole build with failed rollback must not recover");
+    };
+    assert!(
+        rollback
+            .to_string()
+            .contains("injected whole Host rollback failure")
+    );
+    assert!(matches!(
+        build(&limited, false),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            ..
+        }))
+    ));
+    assert!(queries.lock().unwrap().is_empty());
+
+    let mut session =
+        build(&limits, false).expect("only the fixed edge needs to cross into the CPU region");
+    assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(neg, EpId(0)), (nonzero, EpId(1)), (shape, EpId(1))]),
+    );
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!("expected exactly one transfer into the CPU region");
+    };
+    assert_eq!(
+        (transfer.value, transfer.from_ep, transfer.to_ep),
+        (edge, EpId(0), EpId(1))
+    );
+    assert!(!nxrt_ir::is_fully_static(
+        plan.legalized_graph
+            .as_deref()
+            .unwrap()
+            .value(coords)
+            .shape()
+    ));
+    for (value, count) in [(0., 0), (3., 1), (0., 0)] {
+        let input = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+            [1, count],
+        );
+    }
+}
+
+#[test]
 fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
     let graph = build_chain(&["Neg", "Relu"]);
     let offers: Vec<_> = graph
