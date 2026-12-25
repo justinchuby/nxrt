@@ -1,5 +1,7 @@
+mod text;
 mod tower;
 
+pub use text::{ImportedExaone45Text, import_exaone45_text_checkpoint};
 pub use tower::{Exaone45VisionInputs, ImportedExaone45Vision, import_exaone45_vision_checkpoint};
 
 use super::Size;
@@ -40,6 +42,10 @@ struct Config {
     dtype: Option<String>,
     torch_dtype: Option<String>,
     vision_config: Vision,
+    text_config: Option<serde_json::Value>,
+    image_token_id: Option<i64>,
+    video_token_id: Option<i64>,
+    tie_word_embeddings: Option<bool>,
 }
 
 #[derive(Deserialize)]

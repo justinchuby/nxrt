@@ -760,8 +760,13 @@ original grouped-QKV transformer. Use `prepare_inputs` with processor
 `grid_thw`, the patch tensor shape and a dense attention element budget.
 Pass finite, original-order Float32 `pixel_values` and the five returned
 Int64 metadata tensors. The graph returns `last_hidden_state` in window order
-and `pooler_output` in original merge-block order. The processor and language
-model remain separate.
+and `pooler_output` in original merge-block order.
+`import_exaone45_text_checkpoint` imports the main causal decoder and an
+embedding graph. Pass vision `pooler_output` as packed `image_features` or
+`video_features` in placeholder order, with zero rows for absent modalities.
+The embedding graph produces `inputs_embeds` for the decoder, which uses
+ordinary sequence positions and the shared KV state contract. Processor,
+tokenization, generation orchestration, and the MTP sidecar are separate.
 
 `import_qwen3_5_vision_checkpoint` imports standalone and parent packed vision
 towers for Qwen3.5 and Qwen3.5-MoE with scalar patch sizes, using the same input
