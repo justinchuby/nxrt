@@ -4275,6 +4275,7 @@ pub(super) enum HostConversionEvidence {
     SearchExhausted,
 }
 
+/// Check joint evidence after each offer's closure and schedulability were verified.
 pub(super) fn check_host_conversion_evidence(
     ports: &OrtGraphView<'_, '_>,
     required: &[NodeId],
@@ -4309,10 +4310,17 @@ pub(super) fn check_host_conversion_evidence(
             if !seen.insert(membership) {
                 continue;
             }
+            let mut covered = 0;
             for &node in &offer.node_ids {
                 if required_nodes.contains(&node) {
                     by_node.entry(node).or_default().push(offer);
+                    covered += 1;
                 }
+            }
+            // Uncovered nodes with singleton offers need no contraction.
+            // One admitted invocation that covers the rest is already proof.
+            if covered == required_nodes.len() {
+                return Ok(HostConversionEvidence::Schedulable);
             }
         }
     }
