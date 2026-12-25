@@ -6339,6 +6339,136 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
 }
 
 #[test]
+fn cost_aware_unpinned_host_placement_can_use_an_ordinary_native_cpu() {
+    let mut profile = DeviceProfile::new("calibrated Host arithmetic");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    profile.compute_throughput.set(DataType::Float32, 1.0e6);
+    profile.launch_overhead = Some(Duration::ZERO);
+    let mut model = PlacementCostModel::new();
+    model.set_hardware_profile(
+        DeviceKey::cpu(),
+        EpHardwareProfile::from_device_profile(profile)
+            .with_dispatch_overhead(Duration::from_micros(3)),
+    );
+    for (connected, calibrated) in [(false, true), (true, true), (false, false)] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, a, y] = ["x", "a", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![a, y]);
+        let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![a]));
+        let relu_input = if connected { a } else { x };
+        let relu = graph.insert_node(Node::new(
+            NodeId(0),
+            "Relu",
+            vec![Some(relu_input)],
+            vec![y],
+        ));
+        let cpu = cpu_slot(0).provider;
+        let mut fast = AcceleratorEp::new(vec![]);
+        fast.device = DeviceId::cpu();
+        fast.compiled_regions_only = true;
+        fast.host_model_paths = Some(ModelPathLog::default());
+        fast.host_offers = Some(vec![SourceRegionClaim {
+            node_ids: vec![relu],
+            input_values: vec![relu_input],
+            output_values: vec![y],
+            lowered_work: Some(Arc::from([KernelStructure::from_bytes(1)
+                .with_flops(0)
+                .with_launch_count(0)])),
+        }]);
+        fast.return_host_artifact = true;
+        let fast = Arc::new(fast);
+        let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph, weights())
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(fast.clone()))
+            .option("optimization", "none")
+            .placement_control(PlacementControl::new())
+            .placement_cost_model(if calibrated {
+                model.clone()
+            } else {
+                PlacementCostModel::new()
+            })
+            .build()
+            .unwrap();
+        let report = session.placement_plan().unwrap();
+        let selected =
+            !connected && calibrated && crate::session_build::hetero_placement_env_enabled(true);
+        assert_eq!(report.heterogeneous.is_compiled_host_cover(), selected);
+        assert_eq!(report.selected_by_region_cost, selected);
+        assert_eq!(report.heterogeneous.node_placement[&neg], EpId(0));
+        assert_eq!(
+            report.heterogeneous.node_placement[&relu],
+            EpId(u32::from(selected))
+        );
+        assert!(report.heterogeneous.transfers.is_empty());
+        assert_eq!(
+            fast.compiled_host_claims.lock().unwrap().len(),
+            usize::from(selected)
+        );
+        if selected {
+            assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+            assert_eq!(report.total_estimated_time, Some(Duration::from_micros(39)));
+            assert!(std::ptr::eq(session.exec.memory_owner(), cpu.as_ref()));
+        }
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        let outputs = session.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [1., -2., 3., -4.]);
+        assert_eq!(
+            outputs[1].to_vec_f32(),
+            if connected {
+                [1., 0., 3., 0.]
+            } else {
+                [0., 2., 0., 4.]
+            }
+        );
+    }
+}
+
+#[test]
+fn unpinned_host_placement_keeps_standalone_when_optional_fork_is_unavailable() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    for failure in [None, Some("the optional compiler context is unavailable")] {
+        let probes = Arc::new(AtomicUsize::new(0));
+        let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
+        provider.device = DeviceId::cpu();
+        provider.host_compiler_forks = failure.map(|_| probes.clone());
+        provider.host_compiler_fork_failure = failure;
+        let provider = Arc::new(provider);
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(provider.clone()).then(provider),
+            )
+            .option("optimization", "none")
+            .placement_control(PlacementControl::new())
+            .placement_cost_model(PlacementCostModel::new())
+            .build()
+            .expect("unavailable optional compilers must leave standalone placement available");
+        assert!(
+            !session
+                .placement_plan()
+                .unwrap()
+                .heterogeneous
+                .is_compiled_host_cover()
+        );
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            usize::from(
+                failure.is_some() && crate::session_build::hetero_placement_env_enabled(true)
+            )
+        );
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() {
     let provider = |offers, exclusive, compile_only| {
         let mut provider = AcceleratorEp::new(vec![]);
