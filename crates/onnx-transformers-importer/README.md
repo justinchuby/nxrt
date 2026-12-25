@@ -891,7 +891,13 @@ normalization. `last_hidden_state` includes padded pooled rows.
 adapter separately. Feed the pooled rows as `audio_features` in the
 projector's dtype and pass the same `input_features_mask`. It returns packed
 `projected_features` in batch order, dropping rows beyond each valid length.
-Neither import runs the text model.
+`import_audioflamingo3_text_checkpoint` imports a separate embedding graph
+and the nested Qwen2 decoder. Pass the adapter dtype at import, then feed
+`input_ids` and exactly one packed feature row per `audio_token_id`
+placeholder to the embedding graph. Pass its Float32 `inputs_embeds` and
+explicit `position_ids` to the decoder and feed back its declared KV state.
+Ordinary decode passes an empty feature tensor. Tokenization, audio
+preprocessing, and token selection remain caller-owned.
 
 `import_moss_transcribe_diarize_audio_checkpoint` imports the exact-GELU
 `moss_transcribe_diarize_audio` tower, either standalone or from the nested

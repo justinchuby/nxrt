@@ -169,6 +169,9 @@ pub use waveform::{
 pub use whisper::audioflamingo3::projector::{
     ImportedAudioFlamingo3Projector, import_audioflamingo3_projector_checkpoint,
 };
+pub use whisper::audioflamingo3::text::{
+    ImportedAudioFlamingo3Text, import_audioflamingo3_text_checkpoint,
+};
 pub use whisper::audioflamingo3::{
     ImportedAudioFlamingo3Encoder, import_audioflamingo3_encoder_checkpoint,
 };
@@ -463,6 +466,7 @@ struct Roles<'a> {
     source: BTreeMap<&'a str, &'a KeyedTensorMetadata>,
     bindings: BTreeMap<String, TensorBinding>,
     dtype: DataType,
+    namespace: &'a str,
 }
 
 impl<'a> Roles<'a> {
@@ -471,12 +475,24 @@ impl<'a> Roles<'a> {
         embedding: &str,
         declared_dtype: Option<DataType>,
     ) -> Result<Self> {
-        let source = set.tensors().collect::<BTreeMap<_, _>>();
+        Self::in_namespace(set, "", embedding, declared_dtype)
+    }
+
+    fn in_namespace(
+        set: &'a AdmittedSafeTensors,
+        namespace: &'a str,
+        embedding: &str,
+        declared_dtype: Option<DataType>,
+    ) -> Result<Self> {
+        let source = set
+            .tensors()
+            .filter_map(|(key, meta)| key.strip_prefix(namespace).map(|role| (role, meta)))
+            .collect::<BTreeMap<_, _>>();
         let dtype = source
             .get(embedding)
             .with_context(|| {
                 format!(
-                    "missing checkpoint tensor {embedding:?}; restore the original token embedding"
+                    "missing checkpoint tensor {namespace}{embedding}; restore the original tensor"
                 )
             })?
             .dtype;
@@ -492,6 +508,7 @@ impl<'a> Roles<'a> {
             source,
             bindings: BTreeMap::new(),
             dtype,
+            namespace,
         })
     }
 }
@@ -539,19 +556,19 @@ impl Roles<'_> {
     }
 
     fn take(&mut self, key: &str, shape: &[usize]) -> Result<String> {
+        let name = format!("{}{key}", self.namespace);
         let Some(tensor) = self.source.remove(key) else {
             anyhow::bail!(
-                "missing checkpoint tensor {key:?}; restore the original parameter with shape {shape:?}"
+                "missing checkpoint tensor {name:?}; restore the original parameter with shape {shape:?}"
             );
         };
         ensure!(
             tensor.shape == shape && tensor.dtype == self.dtype,
-            "checkpoint tensor {key:?} has {:?} {:?}, expected {:?} {shape:?} in original Transformers storage order; restore the matching checkpoint and config (no transposing or retyping)",
+            "checkpoint tensor {name:?} has {:?} {:?}, expected {:?} {shape:?} in original Transformers storage order; restore the matching checkpoint and config (no transposing or retyping)",
             tensor.dtype,
             tensor.shape,
             self.dtype
         );
-        let name = key.to_owned();
         self.bindings.insert(
             name.clone(),
             TensorBinding {
@@ -639,19 +656,29 @@ fn definition(
     declared_dtype: Option<DataType>,
     set: &AdmittedSafeTensors,
 ) -> Result<DecoderDefinition> {
-    let mut roles = Roles::new(set, EMBEDDING, declared_dtype)?;
+    definition_in_namespace(config, geometry, declared_dtype, set, "")
+}
+
+fn definition_in_namespace(
+    config: config::Config,
+    geometry: config::Geometry,
+    declared_dtype: Option<DataType>,
+    set: &AdmittedSafeTensors,
+    namespace: &str,
+) -> Result<DecoderDefinition> {
+    let mut roles = Roles::in_namespace(set, namespace, EMBEDDING, declared_dtype)?;
     let hidden = config.hidden_size;
     let vocab = config.vocab_size;
     let intermediate = config.intermediate_size;
     let embedding = roles.take(EMBEDDING, &[vocab, hidden])?;
     let output = if geometry.tied_head {
         if roles.source.contains_key(HEAD) {
-            roles.take(HEAD, &[vocab, hidden])?;
+            let head = roles.take(HEAD, &[vocab, hidden])?;
             ensure!(
-                set.tensor_bytes(HEAD) == set.tensor_bytes(EMBEDDING),
-                "tie_word_embeddings=true but explicit {HEAD} differs from {EMBEDDING}; restore the tied checkpoint or declare the original untied head"
+                set.tensor_bytes(&head) == set.tensor_bytes(&embedding),
+                "tie_word_embeddings=true but explicit {head} differs from {embedding}; restore the tied checkpoint or declare the original untied head"
             );
-            roles.bindings.remove(HEAD);
+            roles.bindings.remove(&head);
         }
         LinearWeights {
             weight: embedding.clone(),

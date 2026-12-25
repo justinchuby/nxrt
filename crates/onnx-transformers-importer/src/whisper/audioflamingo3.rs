@@ -53,6 +53,7 @@ impl Parent {
 }
 
 pub(crate) mod projector;
+pub(crate) mod text;
 
 #[derive(Deserialize)]
 struct Config {

@@ -8,6 +8,12 @@ pub struct TaskOptions {
     pub context_limit: Option<std::num::NonZeroUsize>,
 }
 impl TaskOptions {
+    /// Accept preassembled Float32 embedding rows instead of token IDs.
+    pub fn with_inputs_embeds(mut self) -> Self {
+        self.sequence_source = nxrt_metadata::SequenceInputKind::InputsEmbeds;
+        self
+    }
+
     pub fn effective_context(self, source_context: usize) -> usize {
         self.context_limit
             .map_or(source_context, |cap| source_context.min(cap.get()))
