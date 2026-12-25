@@ -26,6 +26,7 @@ mod muse_spark_audio;
 mod muse_vision;
 mod muse_vision_projector;
 mod nemotron_rotary_audio;
+mod nemotron_speaker_fusion;
 mod openai_gpt;
 mod opt;
 mod qwen3_5;
@@ -116,6 +117,9 @@ pub use muse_vision_projector::{
 pub use nemotron_rotary_audio::{
     ImportedNemotronRotaryAudio, NemotronAudioComponent, NemotronRotaryAudioPorts,
     import_nemotron_rotary_audio_checkpoint,
+};
+pub use nemotron_speaker_fusion::{
+    ImportedNemotronSpeakerFusion, import_nemotron_speaker_fusion_checkpoint,
 };
 pub use resolver::{ArchitectureResolvers, CheckpointTensors};
 pub use siglip::{ImportedSiglip, SiglipVisionInput, import_siglip_checkpoint};

@@ -50,6 +50,7 @@ pub mod spatial_fold_projection;
 pub mod spatial_reduction_vision;
 pub mod spatial_stack;
 pub mod spatial_vector_quantizer;
+pub mod speaker_fusion;
 pub mod spectrogram_patches;
 pub mod squeeze_excited_mbconv;
 pub mod trajectory_transformer;
