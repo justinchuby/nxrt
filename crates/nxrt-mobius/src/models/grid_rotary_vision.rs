@@ -179,7 +179,7 @@ fn range(op: &mut OpBuilder<'_>, end: &Value) -> Result<Value> {
     op.onnx("Range", &[Input::I64(0), end.into(), Input::I64(1)], &[])
 }
 
-fn round_source(op: &mut OpBuilder<'_>, x: Value, dtype: DataType) -> Result<Value> {
+pub(super) fn round_source(op: &mut OpBuilder<'_>, x: Value, dtype: DataType) -> Result<Value> {
     if dtype == F32 {
         return Ok(x);
     }

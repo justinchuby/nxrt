@@ -83,6 +83,8 @@ mod modernbert;
 mod mpnet;
 #[path = "support/muse_spark_audio_native.rs"]
 mod muse_spark_audio;
+#[path = "support/muse_vision_native.rs"]
+mod muse_vision;
 #[path = "support/muse_vision_projector_native.rs"]
 mod muse_vision_projector;
 #[path = "support/nemotron_rotary_audio_native.rs"]

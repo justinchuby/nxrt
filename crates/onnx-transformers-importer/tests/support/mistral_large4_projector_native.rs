@@ -2,7 +2,9 @@ use super::{Admission, SourceTensor, Weights, gelu_exact, write_mapped_checkpoin
 use half::bf16;
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_mistral_large4_projector_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_mistral_large4_projector_checkpoint, import_mistral3_projector_checkpoint,
+};
 use serde_json::json;
 use std::{fs, sync::Arc};
 
@@ -14,7 +16,7 @@ const FOREIGN: &str = "layers.0.attention.wq.weight";
 
 #[test]
 fn mistral_large4_projector_preserves_unfold_order_and_opens_only_required_shards() {
-    for released in [false, true] {
+    for (released, mistral3) in [(false, false), (true, false), (false, true)] {
         let root = tempfile::tempdir().unwrap();
         let dtype = if released {
             DataType::BFloat16
@@ -29,7 +31,8 @@ fn mistral_large4_projector_preserves_unfold_order_and_opens_only_required_shard
             }
         };
         let mut config = json!({
-            "model_type":"mistral_large4", "architectures":["MistralLarge4ForConditionalGeneration"],
+            "model_type":if mistral3 {"mistral3"} else {"mistral_large4"},
+            "architectures":[if mistral3 {"Mistral3ForConditionalGeneration"} else {"MistralLarge4ForConditionalGeneration"}],
             "dtype":if released { "bfloat16" } else { "float32" },
             "vision_config":{"hidden_size":2,"patch_size":2},
             "text_config":{"hidden_size":3}, "spatial_merge_size":2, "vision_feature_layer":-1
@@ -97,50 +100,88 @@ fn mistral_large4_projector_preserves_unfold_order_and_opens_only_required_shard
             .unwrap();
             MERGE.to_owned()
         } else {
-            let prefix = "model.multi_modal_projector.";
-            write_mapped_checkpoint(
-                root.path(),
-                &weights,
-                &config,
-                |name| {
-                    Some(match name {
-                        NORM => format!("{prefix}norm.weight"),
-                        IN => format!("{prefix}linear_1.weight"),
-                        OUT => format!("{prefix}linear_2.weight"),
-                        _ if name == FOREIGN => name.to_owned(),
-                        _ => format!("{prefix}{name}"),
-                    })
-                },
-                &[],
-            );
+            let prefix = if mistral3 {
+                "multi_modal_projector."
+            } else {
+                "model.multi_modal_projector."
+            };
+            let role = |name: &str| match name {
+                NORM => format!("{prefix}norm.weight"),
+                IN => format!("{prefix}linear_1.weight"),
+                OUT => format!("{prefix}linear_2.weight"),
+                FOREIGN => name.to_owned(),
+                _ => format!("{prefix}{name}"),
+            };
+            write_mapped_checkpoint(root.path(), &weights, &config, |name| Some(role(name)), &[]);
+            if mistral3 {
+                let member = "model-00003-of-00003.safetensors";
+                fs::rename(
+                    root.path().join("model.safetensors"),
+                    root.path().join(member),
+                )
+                .unwrap();
+                let mut map: serde_json::Map<_, _> = weights
+                    .keys()
+                    .map(|key| (role(key), json!(member)))
+                    .collect();
+                map.insert(
+                    "unrelated.missing.weight".into(),
+                    json!("not-needed.safetensors"),
+                );
+                fs::write(
+                    root.path().join("model.safetensors.index.json"),
+                    serde_json::to_vec(&json!({"weight_map":map})).unwrap(),
+                )
+                .unwrap();
+            }
             format!("{prefix}{MERGE}")
         };
-        let m = import_mistral_large4_projector_checkpoint(
-            root.path(),
-            Arc::new(Admission),
-            ImportOptions::default(),
-        )
-        .unwrap_or_else(|e| panic!("{released}: {e:#}"));
-        assert_eq!(m.vision_feature_layer, -1);
-        assert_eq!(m.dtype, dtype);
-        assert_eq!(m.graph.opset_import(""), Some(29));
-        assert!(m.graph.nodes().values().all(|n| n.is_default_domain()));
-        assert!(m.weights.named_initializer(FOREIGN).is_none());
-        let bound = m.weights.named_initializer(&merge_key).unwrap();
+        let (graph, mapped, layout, source_dtype, layer) = if mistral3 {
+            let m = import_mistral3_projector_checkpoint(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("Mistral3: {e:#}"));
+            (
+                m.graph,
+                m.weights,
+                m.layout,
+                m.dtype,
+                m.vision_feature_layer,
+            )
+        } else {
+            let m = import_mistral_large4_projector_checkpoint(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("Mistral Large 4 released={released}: {e:#}"));
+            (
+                m.graph,
+                m.weights,
+                m.layout,
+                m.dtype,
+                m.vision_feature_layer,
+            )
+        };
+        assert_eq!(layer, -1);
+        assert_eq!(source_dtype, dtype);
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.nodes().values().all(|n| n.is_default_domain()));
+        assert!(mapped.named_initializer(FOREIGN).is_none());
+        let bound = mapped.named_initializer(&merge_key).unwrap();
         assert_eq!(
-            m.weights
-                .external_mmap_provenance(bound.weight())
-                .unwrap()
-                .2,
+            mapped.external_mmap_provenance(bound.weight()).unwrap().2,
             16 * if released { 2 } else { 4 }
         );
         let sizes = [(7, 9), (4, 4)];
-        let plan = m.layout.patch_indices(&sizes, 16, 12).unwrap();
+        let plan = layout.patch_indices(&sizes, 16, 12).unwrap();
         let windows = [[0, 1, 4, 5], [2, 3, 6, 7], [12, 13, 14, 15]];
         assert_eq!((plan.rows, plan.columns), (3, 4));
         assert_eq!(plan.values, windows.concat());
-        assert!(m.layout.patch_indices(&sizes, 15, 12).is_err());
-        assert!(m.layout.patch_indices(&sizes, 16, 11).is_err());
+        assert!(layout.patch_indices(&sizes, 15, 12).is_err());
+        assert!(layout.patch_indices(&sizes, 16, 11).is_err());
 
         let input: Vec<_> = (0..32)
             .map(|i| narrow((i as f32 * 0.61 + 0.1).cos()))
@@ -189,7 +230,7 @@ fn mistral_large4_projector_preserves_unfold_order_and_opens_only_required_shard
         let indices = Tensor::from_i64(&[plan.rows, plan.columns], &plan.values).unwrap();
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
-                .model_graph(m.graph.clone(), m.weights.clone())
+                .model_graph(graph.clone(), mapped.clone())
                 .device(DevicePreference::Cpu)
                 .option("optimization", optimization)
                 .build()

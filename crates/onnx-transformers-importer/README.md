@@ -690,8 +690,10 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
-`import_mistral_large4_projector_checkpoint` imports the visual patch merger
-and adapter from the released consolidated shards or a canonical checkpoint.
+`import_mistral3_projector_checkpoint` and
+`import_mistral_large4_projector_checkpoint` import the visual patch merger
+and adapter from canonical SafeTensors or, for Large 4, the published
+consolidated shards. Indexed checkpoints open only the required shards.
 Supply the reported vision layer as raster-ordered `image_features` in the
 returned dtype and use `layout.patch_indices` to prepare `patch_indices`
 from the original image sizes. Incomplete border windows are discarded.
@@ -742,6 +744,11 @@ parent checkpoint. The parent defaults to ASR; choose another tower with
 or encoder embeddings, retain original weight storage, and return final
 features. They do not perform transcription, speaker assignment, or CTC
 timestamp decoding.
+
+`import_muse_vision_checkpoint` imports Muse Spark and Glimmer vision towers.
+Pass Float32 raster-order `pixel_values` and the layout tensors from
+`layout.plan`. The merged `last_hidden_state` in checkpoint dtype can feed
+the Muse projector; the vision graph does not load the text decoder.
 
 `import_muse_vision_projector_checkpoint` imports the Muse Spark and Muse
 Glimmer post-vision adapter from original parent SafeTensors. Feed encoded
