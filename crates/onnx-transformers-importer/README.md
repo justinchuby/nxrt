@@ -961,6 +961,10 @@ and preprocessing remain separate. `import_embedding_gemma2_vision_pool_checkpoi
 builds the weightless spatial readout for the released vision profile. Validate
 the input coordinates and pooling budget with `validate_inputs` before running.
 It pools XY-indexed patch states into packed rows for the vision connector.
+`import_embedding_gemma2_vision_stem_checkpoint` imports the patch projection
+and learned XY positions. It takes Float32 RGB patch rows in `[0, 1]` and
+Int64 `pixel_position_ids`, returning `patch_embeddings` in the original dtype.
+The transformer between the stem and pooling remains separate.
 
 ## Descriptor matching
 
