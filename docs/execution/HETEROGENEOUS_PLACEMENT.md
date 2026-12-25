@@ -81,8 +81,12 @@ A declined compiler or cover leaves the original ordered fallback path
 available; the new trial does not select a whole-provider replacement.
 Flat sources with live model-local calls may use this trial after a
 cumulative portable-expansion audit. Providers still offer regions on
-the original calls, and on a decline legacy legalization keeps its
-existing fallback and load-limit diagnostics.
+the original calls. A failed audit leaves existing load-limit diagnostics
+in charge. If an audited Host-only compile-only cohort declines with no
+authorized whole fallback, placement still legalizes live calls for shape
+validation. When the legalized source contains no compatibility operators
+or remaining calls, it returns the primary decline without standalone
+classification; the implicit CPU cannot win alone.
 For automatic CUDA fallback, a raw-source coverage decline in that case does
 not veto required CPU graph preparation. A viable mixed placement still
 cannot silently run whole CPU.
