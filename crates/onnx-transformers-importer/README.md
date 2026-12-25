@@ -885,8 +885,12 @@ running the acoustic graph. `import_higgs_audio_v2_semantic_readout_checkpoint`
 consumes the original HuBERT `hidden_states` stack as `[batch, layers + 1,
 frames, hidden]`, including the input to the first transformer block. It
 averages the taps, decimates frames, and runs the learned convolutional
-adapter to produce `semantic_latents` for the quantizer. Waveform resampling,
-HuBERT execution, and text/audio generation remain separate.
+adapter to produce `semantic_latents` for the quantizer.
+`import_higgs_audio_v2_hubert_checkpoint` supplies that stack from the
+original nested HuBERT weights. Resample the mono waveform to the semantic
+sample rate (16 kHz for the release), pad 160 zeros on each side, and pass
+Float32 `input_values` shaped `[batch, samples]`. Resampling and text/audio
+generation remain caller-owned.
 
 `import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer
 HiFi-GAN generator weights from dense SafeTensors. It accepts current and

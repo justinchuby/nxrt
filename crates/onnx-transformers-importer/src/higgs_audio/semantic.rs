@@ -2,6 +2,7 @@ use super::{Acoustic, Config, MODEL};
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, open_checkpoint_weights,
     read_checkpoint_metadata,
+    waveform::{self, ImportedWaveformFeatures},
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -33,6 +34,66 @@ pub struct ImportedHiggsAudioV2SemanticReadout {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
     pub hidden_state_count: usize,
+}
+
+/// Import the nested HuBERT waveform graph and return its complete hidden-state stack.
+/// Feed Float32 `[batch, samples]` resampled to the semantic sample rate, then
+/// zero-padded by 160 samples on each side as in the source.
+pub fn import_higgs_audio_v2_hubert_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedWaveformFeatures> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Higgs Audio V2 HuBERT import does not take a text context_limit"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    Config::from_bytes(&bytes)?;
+    #[derive(Deserialize)]
+    struct Parent {
+        semantic_model_config: serde_json::Map<String, serde_json::Value>,
+    }
+    let mut semantic = serde_json::from_slice::<Parent>(&bytes)
+        .context("read the original nested Higgs semantic_model_config")?
+        .semantic_model_config;
+    ensure!(
+        semantic
+            .get("model_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("hubert"),
+        "Higgs Audio V2 waveform semantics require the original nested HuBERT config"
+    );
+    if semantic
+        .get("architectures")
+        .is_none_or(serde_json::Value::is_null)
+    {
+        semantic.insert("architectures".into(), serde_json::json!(["HubertModel"]));
+    }
+    if semantic.get("dtype").is_none_or(serde_json::Value::is_null)
+        && semantic
+            .get("torch_dtype")
+            .is_none_or(serde_json::Value::is_null)
+    {
+        semantic.insert("dtype".into(), serde_json::json!("float32"));
+    }
+    let cfg =
+        serde_json::to_vec(&semantic).context("serialize the nested HuBERT evaluation profile")?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (graph, geometry) =
+        waveform::nested_hubert_taps(&cfg, &source, "semantic_model.", options.graph_limits)
+            .context("build the original Higgs HuBERT hidden-state stack")?;
+    let (artifact, weights) = bind_component(
+        "higgs_audio_v2_hubert",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedWaveformFeatures {
+        graph: artifact.into_parts().0,
+        weights,
+        geometry,
+    })
 }
 
 /// Import the semantic adapter on top of the original HuBERT hidden-state stack.

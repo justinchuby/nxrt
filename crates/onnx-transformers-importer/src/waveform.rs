@@ -10,6 +10,7 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
+    builder::Limits,
     component::LinearWeights,
     models::encoder::EncoderActivation,
     models::waveform_transformer_encoder::{
@@ -379,13 +380,31 @@ fn open_waveform(
         "waveform import does not take a text context_limit; omit that option"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    let define = prepare(&bytes, task)?;
+    let define = prepare(&bytes, task, "")?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     ensure!(
         source.tensors().count() <= 16_384,
         "waveform checkpoint exceeds the 16384-tensor limit; select a smaller original model"
     );
     Ok((define(&source)?, source))
+}
+
+pub(crate) fn nested_hubert_taps(
+    config: &[u8],
+    source: &AdmittedSafeTensors,
+    namespace: &str,
+    limits: Limits,
+) -> Result<(Graph, WaveformGeometry)> {
+    let define = prepare(config, Task::Features(&HUBERT_PROFILE), namespace)?;
+    Ok(define(source)?.encoder.build(
+        limits,
+        ports(
+            WaveformMask::Unmasked,
+            FrameOutput::Stack {
+                name: "hidden_states",
+            },
+        ),
+    )?)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -761,10 +780,11 @@ fn activation(class: &str, field: &str, value: Option<&str>) -> Result<Activatio
     })
 }
 
-fn prepare(
+fn prepare<'a>(
     bytes: &[u8],
     task: Task,
-) -> Result<impl FnOnce(&AdmittedSafeTensors) -> Result<Definition>> {
+    namespace: &'a str,
+) -> Result<impl FnOnce(&AdmittedSafeTensors) -> Result<Definition> + 'a> {
     let c: Config = serde_json::from_slice(bytes)
         .context("read waveform config.json; supply the original data-only model config")?;
     let family = Family::for_type(&c.model_type)?;
@@ -1008,11 +1028,20 @@ fn prepare(
     let feature_layer_norm = c.feat_proj_layer_norm.unwrap_or(true);
     let pre_norm = c.do_stable_layer_norm.unwrap_or(false);
     Ok(move |set: &AdmittedSafeTensors| {
-        let mut roles = Roles {
-            source: set.tensors().collect(),
-            bindings: Default::default(),
-            dtype: DataType::Float32,
-            namespace: "",
+        let mut roles = if namespace.is_empty() {
+            Roles {
+                source: set.tensors().collect(),
+                bindings: Default::default(),
+                dtype: DataType::Float32,
+                namespace: "",
+            }
+        } else {
+            Roles::in_namespace(
+                set,
+                namespace,
+                "feature_extractor.conv_layers.0.conv.weight",
+                dtype,
+            )?
         };
         let mut stem = Vec::with_capacity(conv_dim.len());
         let mut channels = 1;
@@ -1247,8 +1276,8 @@ fn prepare(
         // Eval without explicit mask_time_indices never reads this parameter.
         if family.always_spec_embedding || mask_time > 0. || mask_feature > 0. {
             let key = format!("{prefix}masked_spec_embed");
-            roles.take(&key, &[hidden])?;
-            roles.bindings.remove(&key);
+            let original = roles.take(&key, &[hidden])?;
+            roles.bindings.remove(&original);
         }
         let output = if let Some((vocab_size, blank_token_id)) = ctc_labels {
             Output::Ctc {

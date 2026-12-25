@@ -2415,6 +2415,80 @@ fn data2vec_audio_feature_graph_preserves_the_grouped_position_stack() {
 }
 
 #[test]
+fn higgs_nested_hubert_retains_original_namespace_and_both_hidden_taps() {
+    use onnx_transformers_importer::import_higgs_audio_v2_hubert_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let w = fixture(false, 3, false, true);
+    let mut semantic = config(false, 3, false);
+    semantic["model_type"] = json!("hubert");
+    let fields = semantic.as_object_mut().unwrap();
+    fields.remove("architectures");
+    fields.remove("dtype");
+    let cfg = json!({
+        "model_type": "higgs_audio_v2_tokenizer", "dtype": "float32",
+        "codebook_dim": 1, "codebook_size": 2, "sample_rate": 24000, "target_bandwidths": [2.],
+        "acoustic_model_config": {"model_type": "dac", "hidden_size": 1, "decoder_hidden_size": 2,
+            "downsampling_ratios": [3], "upsampling_ratios": [3]},
+        "semantic_model_config": semantic,
+    });
+    write_mapped_checkpoint(
+        root.path(),
+        &w,
+        &cfg,
+        |key| Some(format!("semantic_model.{key}")),
+        &[("encoder_semantic.foreign", &[1], &[1.])],
+    );
+    let m = import_higgs_audio_v2_hubert_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(m.graph.opset_import(""), Some(29));
+    assert!(
+        m.weights
+            .named_initializer("encoder_semantic.foreign")
+            .is_none()
+    );
+    let weight = m
+        .weights
+        .named_initializer("semantic_model.feature_projection.projection.weight")
+        .unwrap();
+    assert!(
+        m.weights
+            .external_mmap_provenance(weight.weight())
+            .is_some()
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let wave: Vec<_> = (0..17).map(|i| (0.38 * i as f32).cos()).collect();
+    let features = stem(&w, &wave, false);
+    let projected: Vec<_> = features
+        .iter()
+        .map(|f| linear(&w, "feature_projection.projection", f))
+        .collect();
+    let positions = weight_normalized_position(&w, &projected, 3, true);
+    let first = projected.iter().zip(positions).flat_map(|(a, b)| {
+        let rows: Vec<_> = a.iter().zip(b).map(|(a, b)| a + b).collect();
+        norm(&w, "encoder.layer_norm", &rows, EPS)
+    });
+    let last = encoder(&w, &features, features.len(), 3, true, false)
+        .into_iter()
+        .flatten();
+    let input = Tensor::from_f32(&[1, wave.len()], &wave).unwrap();
+    let out = session.run(&[("input_values", &input)]).unwrap();
+    assert_eq!(out[0].shape, [1, 2, features.len(), HIDDEN]);
+    for (got, want) in out[0].to_vec_f32().iter().zip(first.chain(last)) {
+        assert!((got - want).abs() < 5e-4, "{got} vs {want}");
+    }
+}
+
+#[test]
 fn hubert_base_exposes_only_original_hidden_frames() {
     let root = tempfile::tempdir().unwrap();
     let w = fixture(false, 3, false, true);
