@@ -3532,10 +3532,46 @@ impl HostRegionOffers {
                         claim.output_values.clone(),
                     )
                 };
-                let mut issued: HashSet<_> = claims.iter().map(key).collect();
+                let mut issued = HashMap::<_, (Vec<NodeId>, HashSet<_>)>::new();
+                let priced = preparation.level == crate::OptimizationLevel::None;
+                for claim in &claims {
+                    let (invocation, estimates) = issued
+                        .entry(key(claim))
+                        .or_insert_with(|| (claim.node_ids.clone(), HashSet::new()));
+                    if priced && *invocation == claim.node_ids {
+                        estimates.extend(claim.lowered_work.iter().cloned());
+                    }
+                }
                 residual.retain(|claim| {
-                    claim.node_ids.iter().all(|id| !unavailable.contains(id))
-                        && issued.insert(key(claim))
+                    if claim.node_ids.iter().any(|id| unavailable.contains(id)) {
+                        return false;
+                    }
+                    match issued.entry(key(claim)) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert((
+                                claim.node_ids.clone(),
+                                claim
+                                    .lowered_work
+                                    .iter()
+                                    .filter(|_| priced)
+                                    .cloned()
+                                    .collect(),
+                            ));
+                            true
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let (invocation, estimates) = entry.get_mut();
+                            // Retain the first invocation for this geometry.
+                            // Different known prices are useful; neither a
+                            // reordered invocation nor an unknown repeat is.
+                            priced
+                                && *invocation == claim.node_ids
+                                && claim
+                                    .lowered_work
+                                    .as_ref()
+                                    .is_some_and(|work| estimates.insert(Arc::clone(work)))
+                        }
+                    }
                 });
                 claims.extend(residual);
             }
