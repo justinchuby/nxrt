@@ -22891,7 +22891,7 @@ fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
     // the same invocation ports as the already declined raw pair.
     let tail = graph.outputs()[0];
     let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
-    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(tail)], vec![output]));
+    let tail_node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(tail)], vec![output]));
     graph.set_outputs(vec![output]);
     let input = graph.inputs()[0];
     let mut inputs = graph.node(first).inputs().to_vec();
@@ -22926,6 +22926,71 @@ fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
         [3, 6, 0],
         "coalescing does not retry the pair when only the initializer order changes"
     );
+
+    let mut host = AcceleratorEp::new(vec!["Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![tail_node],
+        input_values: vec![tail],
+        output_values: vec![output],
+        lowered_work: None,
+    }]);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let owners = HashMap::from([(tail_node, host.ep)]);
+    let limits = OnnxLoadLimits::default();
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    for (changes_runtime_order, expected_calls) in [(false, 2), (true, 3)] {
+        let mut source = graph.clone();
+        if changes_runtime_order {
+            // Reversing the reported member order now also reverses the order
+            // of the two runtime inputs to the cut.
+            let z = source.create_named_value("z", DataType::Float32, static_shape([4]));
+            source.add_input(z);
+            source.replace_input(last, 0, Some(z));
+        }
+        let before = counts();
+        let mut remaining = 3;
+        SessionPlan::visit_pinned_device_host_covers(
+            &Arc::new(source),
+            &weights,
+            [&host, &device],
+            PinnedDeviceHostAssignment::Trial {
+                owners: &owners,
+                order: DeviceHostTrialOrder::HostThenDevice,
+            },
+            &build,
+            &mut remaining,
+            |_, _| true,
+            |_| panic!("the fixture never confirms the two-node Device cut"),
+        )
+        .unwrap();
+        assert_eq!(
+            counts()[1] - before[1],
+            expected_calls,
+            "pinned raw recovery should retry only for a new runtime port order"
+        );
+        assert_eq!(remaining, 3 - expected_calls);
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

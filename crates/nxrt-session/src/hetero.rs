@@ -1812,18 +1812,17 @@ fn checked_device_proposal_members(
 
 type DeviceRegionKey = (Vec<NodeId>, Vec<ValueId>, Vec<ValueId>);
 
-fn device_region_key(claim: &SourceRegionClaim) -> DeviceRegionKey {
+fn device_region_key(claim: &SourceRegionClaim, inputs: Vec<ValueId>) -> DeviceRegionKey {
     let mut members = claim.node_ids.clone();
     members.sort_unstable();
-    (
-        members,
-        claim.input_values.clone(),
-        claim.output_values.clone(),
-    )
+    (members, inputs, claim.output_values.clone())
 }
 
 fn device_cut_key(claims: &[SourceRegionClaim]) -> Vec<DeviceRegionKey> {
-    let mut key: Vec<_> = claims.iter().map(device_region_key).collect();
+    let mut key: Vec<_> = claims
+        .iter()
+        .map(|claim| device_region_key(claim, claim.input_values.clone()))
+        .collect();
     key.sort_unstable();
     key
 }
@@ -2051,6 +2050,13 @@ impl SessionPlan {
             matches!(trial_order, DeviceHostTrialOrder::HostThenDevice) && !placement.is_empty();
         let mut exact_cuts = HashMap::new();
         let mut declined_cuts = HashSet::new();
+        let decline_key = |claim: &SourceRegionClaim| {
+            device_region_key(
+                claim,
+                crate::plugin_provider::strict_device_runtime_inputs(graph, &claim.input_values)
+                    .collect(),
+            )
+        };
         let mut confirm = |claims: Vec<SourceRegionClaim>,
                            host_regions: Option<Vec<Partition>>,
                            budget: Option<&mut usize>,
@@ -2083,7 +2089,7 @@ impl SessionPlan {
                 if !raw_candidates
                     && claims
                         .iter()
-                        .any(|claim| declined.contains(&device_region_key(claim)))
+                        .any(|claim| declined.contains(&decline_key(claim)))
                 {
                     return Ok(None);
                 }
@@ -2091,7 +2097,7 @@ impl SessionPlan {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let ordered_keys = (!raw_candidates)
-                            .then(|| claims.iter().map(device_region_key).collect::<Vec<_>>());
+                            .then(|| claims.iter().map(decline_key).collect::<Vec<_>>());
                         let Some(offers) = discover(claims, budget, raw_candidates)? else {
                             return Ok(None);
                         };
@@ -2322,7 +2328,7 @@ impl SessionPlan {
             let mut device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
             claims.retain(|claim| {
                 let rejection = if !declined_cuts.is_empty()
-                    && declined_cuts.contains(&device_region_key(claim))
+                    && declined_cuts.contains(&decline_key(claim))
                 {
                     Some("Device offer already declined exact confirmation".into())
                 } else if claim.node_ids.iter().any(|node| {

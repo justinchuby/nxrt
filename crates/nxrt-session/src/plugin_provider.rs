@@ -286,7 +286,7 @@ fn isolate_strict_device_region(
     Ok(region)
 }
 
-fn strict_device_runtime_inputs<'a>(
+pub(crate) fn strict_device_runtime_inputs<'a>(
     graph: &'a Graph,
     inputs: &'a [ValueId],
 ) -> impl Iterator<Item = ValueId> + 'a {

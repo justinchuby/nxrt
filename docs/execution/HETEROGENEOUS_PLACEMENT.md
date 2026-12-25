@@ -321,7 +321,9 @@ if its ports or private shape relations are invalid, or if a live call cannot
 be retained on Device. Another Host cut can still be tried.
 Within a partially pinned Host-then-Device search, a clean exact decline is
 reused for later complements and identical raw cuts. Only the cut that
-actually declined is skipped; untried cuts can still confirm.
+actually declined is skipped; untried cuts can still confirm. A decline
+matches ordered invocation ports, not the position of an owned initializer
+in the source claim.
 The exact batch must fit the remaining budget before confirmation starts.
 A clean decline returns slots for cuts that were not attempted.
 A clean exact decline can likewise leave that raw offer to Host while
