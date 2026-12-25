@@ -479,6 +479,54 @@ pub enum NativeLeafNodePolicy {
     Excluded(Cow<'static, str>),
 }
 
+/// One source singleton that legacy providers may offer for independent scoring.
+pub struct NativeLeafSingleton<'graph> {
+    view: GraphView<'graph>,
+    index: NodeIndex,
+}
+
+/// A provider's accepted compatibility singleton. Membership and ordered
+/// ports are fixed by the borrowed source view, without allocating a boundary
+/// for a caller that only needs admission.
+pub struct NativeLeafSingletonOffer<'graph> {
+    view: GraphView<'graph>,
+    index: NodeIndex,
+}
+
+impl<'graph> NativeLeafSingleton<'graph> {
+    /// Ask the provider for a standalone compatibility offer, not a compiled
+    /// region. A decline keeps the provider's original diagnostic.
+    pub fn offer(
+        &self,
+        provider: &dyn ExecutionProvider,
+    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, Cow<'static, str>> {
+        probe_native_leaf(self.view, self.index, provider)?;
+        Ok(NativeLeafSingletonOffer {
+            view: self.view,
+            index: self.index,
+        })
+    }
+}
+
+impl NativeLeafSingletonOffer<'_> {
+    pub fn into_claim(self) -> crate::SourceRegionClaim {
+        crate::SourceRegionClaim::from_membership(&self.view, &[self.index], |node| {
+            node == self.index
+        })
+    }
+}
+
+fn probe_native_leaf(
+    view: GraphView<'_>,
+    index: NodeIndex,
+    provider: &dyn ExecutionProvider,
+) -> std::result::Result<(), Cow<'static, str>> {
+    match crate::capability::node_capability(view.graph(), view.node(index), provider) {
+        KernelMatch::Supported { .. } => Ok(()),
+        KernelMatch::Unsupported { reason } => Err(reason),
+    }
+}
+
 /// Result of asking an ORT plugin EP factory whether a cached `EPContext`
 /// compatibility string is still valid for the current hardware/driver/SDK.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2165,6 +2213,14 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         })
     }
 
+    /// Bind one live source node for independent compatibility offers.
+    pub fn native_leaf_singleton(&self, node: NodeId) -> Option<NativeLeafSingleton<'graph>> {
+        Some(NativeLeafSingleton {
+            view: *self.view,
+            index: self.view.node_index(node)?,
+        })
+    }
+
     /// Adapt native leaf support into closed source offers for the existing
     /// mixed executor. Keep previously selected regions indivisible and inspect
     /// only uncovered nodes. The caller supplies ownership and exclusion
@@ -2190,10 +2246,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             }
             let rejection = match policy(node) {
                 NativeLeafNodePolicy::ProbeProvider => {
-                    match crate::capability::node_capability(self.view.graph(), node, ep) {
-                        KernelMatch::Supported { .. } => None,
-                        KernelMatch::Unsupported { reason } => Some(reason),
-                    }
+                    probe_native_leaf(*self.view, index, ep).err()
                 }
                 NativeLeafNodePolicy::ExecutorOwned => None,
                 NativeLeafNodePolicy::Excluded(reason) => Some(reason),

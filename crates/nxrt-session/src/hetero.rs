@@ -4396,7 +4396,7 @@ fn select_host_offers<'a>(
     Ok(chosen)
 }
 
-fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
+pub(crate) fn source_view_cache(graph: &Graph) -> Result<GraphViewCache> {
     GraphViewCache::build(graph)
         .map_err(|error| SessionError::Internal(format!("graph view: {error}")))
 }
@@ -5075,14 +5075,20 @@ fn select_priority_regions<'a>(
     Ok(PriorityRegionSelection::Cover(regions))
 }
 
+/// Finalize the legacy assignment, reusing a cache of the same unmodified
+/// source graph when scoring already built one.
 pub(crate) fn plan_assigned(
     planned_graph: Graph,
     legalized: bool,
     providers: &[ProviderPlacement],
     node_placement: HashMap<NodeId, EpId>,
+    cache: Option<GraphViewCache>,
 ) -> Result<HeterogeneousPlan> {
     let graph = Arc::new(planned_graph);
-    let cache = source_view_cache(&graph)?;
+    let cache = match cache {
+        Some(cache) => cache,
+        None => source_view_cache(&graph)?,
+    };
 
     let mut partitions = Vec::new();
     for slot in providers {

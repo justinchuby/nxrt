@@ -3574,6 +3574,67 @@ fn fixed_host_placement_keeps_post_expansion_pins_when_competing_is_unavailable(
 }
 
 #[test]
+fn legacy_singleton_offer_preserves_ordered_source_ports() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, doubled, y] = ["x", "bias", "doubled", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[2], &[1., 2.]));
+    let first = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(x)],
+        vec![doubled],
+    ));
+    let second = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(bias), Some(doubled)],
+        vec![y],
+    ));
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let adapter = OrtGraphView::new(&view);
+    let mut provider = AcceleratorEp::new(vec!["Add"]);
+    provider.device = DeviceId::cpu();
+    let mut other = AcceleratorEp::new(vec!["Add"]);
+    other.device = DeviceId::cpu();
+    let unsupported = AcceleratorEp::new(vec![]);
+    for (node, inputs, output) in [
+        (first, &[x][..], doubled),
+        (second, &[bias, doubled][..], y),
+    ] {
+        let singleton = adapter.native_leaf_singleton(node).unwrap();
+        assert!(matches!(
+            singleton.offer(&unsupported),
+            Err(reason) if reason == "accelerator does not support this op"
+        ));
+        let offer = singleton.offer(&provider).unwrap().into_claim();
+        assert_eq!(offer.node_ids, [node]);
+        assert_eq!(offer.input_values, inputs);
+        assert_eq!(offer.output_values, [output]);
+        assert!(adapter.exact_source_ports(&offer));
+        assert_eq!(offer, singleton.offer(&other).unwrap().into_claim());
+    }
+
+    let planner = PlacementPlanner::new(vec![EpCandidate::from_provider(
+        EpId(0),
+        Arc::new(provider),
+    )]);
+    let plan = planner
+        .plan(&graph, None, &OnnxLoadLimits::default())
+        .unwrap();
+    let [region] = plan.heterogeneous.partitions.as_slice() else {
+        panic!("same-owner legacy singletons should coalesce");
+    };
+    assert_eq!(region.nodes, [first, second]);
+    assert_eq!(region.inputs, [x, bias]);
+    assert_eq!(region.outputs, [y]);
+}
+
+#[test]
 fn fixed_host_placement_does_not_retry_a_selected_compile_failure() {
     let mut provider = AcceleratorEp::new(vec!["Relu"]);
     provider.device = DeviceId::cpu();
@@ -11932,7 +11993,7 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
         (nodes[2], EpId(1)),
     ]);
 
-    let plan = plan_assigned(graph, false, &providers, placement).unwrap();
+    let plan = plan_assigned(graph, false, &providers, placement, None).unwrap();
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].nodes, nodes[..2]);
     assert_eq!(plan.partitions[0].outputs, [boundary]);
@@ -20579,7 +20640,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
             cpu_slot(1),
         ];
         let placement = graph.nodes().keys().map(|id| (id, EpId(0))).collect();
-        let plan = plan_assigned(graph.clone(), false, &slots, placement).unwrap();
+        let plan = plan_assigned(graph.clone(), false, &slots, placement, None).unwrap();
         let order =
             crate::ExecutionProviderOrder::new(device.clone()).then(slots[1].provider.clone());
         crate::session_build::build_ordered(
