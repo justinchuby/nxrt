@@ -708,10 +708,10 @@ another discovery pass. The bounded search still gives unreached exact whole
 offers a trial if it exhausts its ordinary search.
 Bounded Host cover search counts identical offers from the same provider
 only once. Different ordered members, ports, or lowered-work estimates
-remain alternatives for cost comparison. Priority-only cover search,
-unpriced last-provider completion and priority recovery use one candidate
-per invocation even if its work estimates differ. Priority recovery retains
-its existing node search order.
+remain alternatives for cost comparison. Priority-only Host search and
+searches allowing optional rewrites use one candidate per invocation.
+Unpriced last-provider completion and priority recovery do the same.
+Priority recovery retains its existing node search order.
 Residual discovery keeps distinct known work estimates for the first
 ordered invocation when required-only preparation allows pricing.
 Host-first mixed discovery also counts each distinct Host invocation once
