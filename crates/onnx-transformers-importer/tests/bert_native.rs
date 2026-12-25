@@ -43,6 +43,8 @@ mod dpr_native;
 mod efficientnet;
 #[path = "support/electra_native.rs"]
 mod electra;
+#[path = "support/embedding_gemma2_native.rs"]
+mod embedding_gemma2;
 #[path = "support/encodec_native.rs"]
 mod encodec;
 #[path = "support/fnet_native.rs"]

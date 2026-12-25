@@ -10,6 +10,7 @@ pub(crate) mod deberta;
 pub(crate) mod distilbert;
 pub(crate) mod dpr;
 pub(crate) mod electra;
+pub(crate) mod embedding_gemma2;
 pub(crate) mod fnet;
 pub(crate) mod layoutlm;
 pub(crate) mod longformer;

@@ -940,6 +940,15 @@ audio placeholder, then pass `inputs_embeds`, explicit `position_ids`, and
 KV state to the decoder. For ordinary decode use an empty feature tensor.
 Callers own preprocessing, tokenization, token selection, and transcript parsing.
 
+## EmbeddingGemma 2 text tokens
+
+Use `import_encoder_checkpoint` for `embedding_gemma2_text` or for the
+original `embedding_gemma2` parent's text tower. Supply batch-one text
+`input_ids` and a binary `attention_mask`. The graph returns projected
+per-token features in Float32 using the original checkpoint tensors.
+Sentence pooling, normalization, media processing, and placeholder
+replacement are not included.
+
 ## Descriptor matching
 
 `import_lightglue_assignment_checkpoint` imports the learned assignment of
