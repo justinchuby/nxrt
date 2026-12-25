@@ -105,7 +105,8 @@ pub use encoder::{
 pub use glm_image_vq::{ImportedGlmImageVqEncoder, import_glm_image_vq_encoder_checkpoint};
 pub use hifi_gan::{ImportedHifiGan, VocoderGeometry, import_hifi_gan_checkpoint};
 pub use higgs_audio::{
-    ImportedHiggsAudioV2Decoder, ImportedHiggsAudioV2Quantizer,
+    ImportedHiggsAudioV2AcousticEncoder, ImportedHiggsAudioV2Decoder,
+    ImportedHiggsAudioV2Quantizer, import_higgs_audio_v2_acoustic_encoder_checkpoint,
     import_higgs_audio_v2_decoder_checkpoint, import_higgs_audio_v2_quantizer_checkpoint,
 };
 pub use idefics3::{ImportedIdefics3Connector, import_idefics3_connector_checkpoint};

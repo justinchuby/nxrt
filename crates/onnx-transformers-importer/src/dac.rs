@@ -12,7 +12,8 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
     audio_convolution::AudioConvolution,
     dac::{
-        DacCodebook, DacDecoder, DacDownsample, DacEncoder, DacQuantizer, DacResidual, DacUpsample,
+        DacAnalysis, DacCodebook, DacDecoder, DacDownsample, DacEncoder, DacQuantizer, DacResidual,
+        DacUpsample,
     },
 };
 use serde::{Deserialize, de::IgnoredAny};
@@ -319,32 +320,13 @@ impl Config {
         codebooks: usize,
     ) -> Result<DacEncoder> {
         let mut roles = roles(source)?;
-        let mut channels = self.encoder_hidden_size;
-        let input = convolution(&mut roles, "encoder.conv1", [channels, 1, 7], channels)?;
-        let mut downsample = Vec::new();
-        for (i, &stride) in self.downsampling_ratios.iter().enumerate() {
-            let prefix = format!("encoder.block.{i}");
-            let out = channels * 2;
-            let residuals = bind_residuals(&mut roles, &prefix, channels)?;
-            let alpha =
-                roles.take_parameter(&format!("{prefix}.snake1.alpha"), &[1, channels, 1])?;
-            let convolution = convolution(
-                &mut roles,
-                &format!("{prefix}.conv1"),
-                [out, channels, 2 * stride],
-                out,
-            )?;
-            downsample.push(DacDownsample {
-                residuals,
-                alpha,
-                convolution,
-                stride,
-            });
-            channels = out;
-        }
-        let output_alpha = roles.take_parameter("encoder.snake1.alpha", &[1, channels, 1])?;
-        let output = convolution(&mut roles, "encoder.conv2", [width, channels, 3], width)?;
-        reject_leftover(&roles, "encoder.")?;
+        let analysis = bind_analysis(
+            &mut roles,
+            "encoder",
+            self.encoder_hidden_size,
+            width,
+            &self.downsampling_ratios,
+        )?;
         let mut quantizers = Vec::new();
         for i in 0..codebooks {
             let quantizer_input = convolution(
@@ -360,10 +342,7 @@ impl Config {
             });
         }
         Ok(DacEncoder {
-            input,
-            downsample,
-            output_alpha,
-            output,
+            analysis,
             quantizers,
         })
     }
@@ -383,6 +362,51 @@ impl Config {
             )?,
         })
     }
+}
+
+pub(crate) fn bind_analysis(
+    roles: &mut Roles<'_>,
+    root: &str,
+    mut channels: usize,
+    width: usize,
+    ratios: &[usize],
+) -> Result<DacAnalysis> {
+    let input = convolution(roles, &format!("{root}.conv1"), [channels, 1, 7], channels)?;
+    let mut downsample = Vec::with_capacity(ratios.len());
+    for (i, &stride) in ratios.iter().enumerate() {
+        let prefix = format!("{root}.block.{i}");
+        let out = channels
+            .checked_mul(2)
+            .filter(|&n| i64::try_from(n).is_ok())
+            .context("DAC encoder channel width exceeds Int64; restore checkpoint geometry")?;
+        let kernel = stride
+            .checked_mul(2)
+            .filter(|&n| stride >= 2 && i64::try_from(n).is_ok())
+            .context(
+                "DAC encoder stride must be at least two and its doubled kernel must fit Int64",
+            )?;
+        downsample.push(DacDownsample {
+            residuals: bind_residuals(roles, &prefix, channels)?,
+            alpha: roles.take_parameter(&format!("{prefix}.snake1.alpha"), &[1, channels, 1])?,
+            convolution: convolution(
+                roles,
+                &format!("{prefix}.conv1"),
+                [out, channels, kernel],
+                out,
+            )?,
+            stride,
+        });
+        channels = out;
+    }
+    let output_alpha = roles.take_parameter(&format!("{root}.snake1.alpha"), &[1, channels, 1])?;
+    let output = convolution(roles, &format!("{root}.conv2"), [width, channels, 3], width)?;
+    reject_leftover(roles, &format!("{root}."))?;
+    Ok(DacAnalysis {
+        input,
+        downsample,
+        output_alpha,
+        output,
+    })
 }
 
 fn roles(source: &AdmittedSafeTensors) -> Result<Roles<'_>> {
