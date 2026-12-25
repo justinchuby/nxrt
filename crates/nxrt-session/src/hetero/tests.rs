@@ -18789,6 +18789,94 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
 }
 
 #[test]
+fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let [neg, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiles = Arc::new(AtomicUsize::new(0));
+    let fail_compile = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let head = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Neg",
+                requires_retained: false,
+                compiled: compiles.clone(),
+                fail_compile: fail_compile.clone(),
+                work_requests: None,
+            })),
+    );
+    for (available, fail) in [(true, false), (false, false), (true, true)] {
+        fail_compile.store(fail, Ordering::SeqCst);
+        let compiles_before = compiles.load(Ordering::SeqCst);
+        let forks = Arc::new(AtomicUsize::new(0));
+        let mut tail = AcceleratorEp::new(vec!["Relu"]);
+        tail.device = DeviceId::cpu();
+        tail.legacy_optimizer_decline = Some("fixture requires a split");
+        tail.host_compiler_forks = available.then(|| forks.clone());
+        let trailing_forks = Arc::new(AtomicUsize::new(0));
+        let mut unused = AcceleratorEp::new(vec!["Relu"]);
+        unused.device = DeviceId::cpu();
+        unused.legacy_optimizer_decline = Some("unused provider declined the whole program");
+        unused.host_compiler_forks = Some(trailing_forks.clone());
+        unused.host_compiler_fork_failure = Some("the trailing provider must not be forked");
+        let leaf_probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let result = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(head.clone())
+                .then(Arc::new(tail))
+                .then(Arc::new(unused)),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        );
+        assert_eq!(trailing_forks.load(Ordering::SeqCst), 0);
+        if !available {
+            let error = result
+                .err()
+                .expect("the extracted tail still declines preparation");
+            assert!(
+                error.to_string().contains("fixture requires a split"),
+                "{error}"
+            );
+            continue;
+        }
+        assert_eq!(forks.load(Ordering::SeqCst), 1);
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), leaf_probes);
+        assert_eq!(compiles.load(Ordering::SeqCst), compiles_before + 1);
+        if fail {
+            let error = result
+                .err()
+                .expect("an accepted Compile failure must be terminal");
+            assert!(
+                error
+                    .to_string()
+                    .contains("fixture accepted a region but its compiler failed"),
+                "{error}"
+            );
+            continue;
+        }
+        let mut session = result.expect("the requested Host providers can cover both nodes");
+        let plan = &session.routing().unwrap().program.plan;
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(neg, EpId(0)), (relu, EpId(1))])
+        );
+        assert!(plan.is_compiled_host_cover());
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     let mut graph = kept_fused_add_relu_graph(true);
     let call = graph.nodes().keys().next().unwrap();
