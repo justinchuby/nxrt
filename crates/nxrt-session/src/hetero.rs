@@ -1977,7 +1977,7 @@ impl SessionPlan {
         };
         let function_projection = std::cell::OnceCell::new();
         let discover = |claims: Vec<SourceRegionClaim>,
-                        budget: Option<&mut usize>,
+                        mut budget: Option<&mut usize>,
                         raw_candidates: bool|
          -> Result<Option<Vec<_>>> {
             let ports = claims
@@ -2012,8 +2012,8 @@ impl SessionPlan {
                 return Ok(None);
             }
             let expected = claims.len();
-            if let Some(budget) = budget {
-                // Reserve the entire batch even if confirmation declines early.
+            if let Some(budget) = budget.as_deref_mut() {
+                // Bound the attempt before making any callbacks.
                 let Some(remaining) = budget.checked_sub(expected) else {
                     tracing::trace!(
                         regions = expected,
@@ -2031,13 +2031,21 @@ impl SessionPlan {
                     claims,
                 )?));
             }
-            Ok(Some(plugin.assigned_device_offers(
+            let offers = plugin.assigned_device_offers(
                 graph,
                 &resolver,
                 build.model_path,
                 claims,
                 require_complete_cover,
-            )?))
+            )?;
+            if let Some(budget) = budget
+                && offers.len() < expected
+            {
+                // Exact discovery stops at the first decline. Only its
+                // accepted prefix and the declined cut consumed probes.
+                *budget += expected - offers.len() - 1;
+            }
+            Ok(Some(offers))
         };
         let reuse_device_offers =
             matches!(trial_order, DeviceHostTrialOrder::HostThenDevice) && !placement.is_empty();

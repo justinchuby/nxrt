@@ -23820,7 +23820,7 @@ fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
         ),
     };
     let graph = Arc::new(graph);
-    let mut remaining = 4;
+    let mut remaining = 3;
     let mut cover = None;
     let before = count();
     SessionPlan::visit_pinned_device_host_covers(
@@ -23847,7 +23847,7 @@ fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
         },
     )
     .unwrap();
-    let cover = cover.expect("the previous decline must not consume the last raw confirmation");
+    let cover = cover.expect("the untried exact cut must return its slot for raw confirmation");
     assert_eq!(cover.node_placement[&declined], host.ep);
     assert_eq!(cover.node_placement[&tail], host.ep);
     assert_eq!(cover.node_placement[&accepted], device.ep);
