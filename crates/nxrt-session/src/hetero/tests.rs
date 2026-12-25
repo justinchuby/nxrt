@@ -4898,7 +4898,31 @@ fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
             .build()
     };
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert!(build(32).is_err());
+        let error = build(32)
+            .err()
+            .expect("the pin fixes the whole Host cover when mixing is disabled");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Host assignment already exceeds")
+                    && placement_summary.contains("requires 48 bytes")
+                    && placement_summary.contains("exceeds its budget of 32 bytes")),
+            "{error}"
+        );
+        let mut session = build(48).expect("the required Host cover fits at the modeled ceiling");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(add, EpId(1)), (relu, EpId(1))])
+        );
+        assert!(plan.transfers.is_empty());
+        let report = session.placement_plan().unwrap();
+        assert_eq!(report.ep_summaries[1].budget_bytes, Some(48));
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 4., 0., 8.]
+        );
         return;
     }
 

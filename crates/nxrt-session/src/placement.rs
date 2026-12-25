@@ -1861,19 +1861,6 @@ impl PlacementPlanner {
                 .map(|candidate| candidate.ep)
                 .collect()
         };
-        // Inferred ownership must not discard the resource checks that
-        // applied when a partial pin left all candidates in scope.
-        if !already_pinned
-            && (pinned_exclusive || pinned_homogeneous_host || excluded_exclusive)
-            && (restricted_allocator
-                || self.candidates.iter().any(|candidate| {
-                    !hard.excluded.contains(&candidate.ep)
-                        && restricted_resources(candidate.ep, candidate.provider.as_ref())
-                }))
-        {
-            tracing::trace!("keeping legacy placement for budgeted or governed Host custody");
-            return Ok(None);
-        }
         if owners.is_empty() {
             return Ok(None);
         }
@@ -1935,6 +1922,23 @@ impl PlacementPlanner {
                 compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
             })
             && crate::hetero::has_fixed_source_budget_geometry(&source);
+        // Inferring one owner must not discard another provider's resource
+        // constraints. With mixing disabled, the required Host owner's own
+        // modeled ceiling can veto the fixed assignment before discovery.
+        let can_budget_homogeneous_pin =
+            pinned_homogeneous_host && !pinned_exclusive && budgeted_host;
+        if !already_pinned
+            && (pinned_exclusive || pinned_homogeneous_host || excluded_exclusive)
+            && (restricted_allocator
+                || self.candidates.iter().any(|candidate| {
+                    !hard.excluded.contains(&candidate.ep)
+                        && !(can_budget_homogeneous_pin && fixed_owner == Some(candidate.ep))
+                        && restricted_resources(candidate.ep, candidate.provider.as_ref())
+                }))
+        {
+            tracing::trace!("keeping legacy placement for budgeted or governed Host custody");
+            return Ok(None);
+        }
         if caller_byte_ceilings && !budgeted_host {
             tracing::trace!("keeping legacy placement without an eligible budgeted Host cohort");
             return Ok(None);
