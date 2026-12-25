@@ -32,7 +32,7 @@ use nxrt_cost_model::{
     analyze_graph, tensor_storage_bytes,
 };
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
-use nxrt_executor::{legalize_for_placement, node_capability};
+use nxrt_executor::{legalize_for_placement, node_capability, uses_runtime_leaf_compatibility};
 use nxrt_ir::{DeviceId, Graph, NodeId, ValueId};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
@@ -819,7 +819,7 @@ fn implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
 
 pub(crate) fn compile_only_host_compiler(provider: &dyn ExecutionProvider) -> bool {
     implicit_host_compiler(provider)
-        && crate::hetero::requires_closed_source_regions(provider)
+        && provider.requires_closed_source_regions()
         && resident_device_plugin(provider).is_none()
 }
 
@@ -849,7 +849,7 @@ fn governed_device_cohort_host<'a>(
 fn supports_closed_cover_priority(providers: &[ProviderPlacement]) -> bool {
     providers
         .iter()
-        .all(|slot| crate::hetero::requires_closed_source_regions(slot.provider.as_ref()))
+        .all(|slot| slot.provider.requires_closed_source_regions())
         && (providers
             .iter()
             .all(|slot| implicit_host_compiler(slot.provider.as_ref()))
@@ -1248,9 +1248,9 @@ impl PlacementPlanner {
                 && hard.pins_use_source_node_ids()
                 && crate::hetero::is_unprepared_region_source(&source);
             let region_only = !whole_only
-                && assigned.iter().all(|slot| {
-                    crate::hetero::requires_closed_source_regions(slot.provider.as_ref())
-                })
+                && assigned
+                    .iter()
+                    .all(|slot| slot.provider.requires_closed_source_regions())
                 && (unprepared_source || pinned_calls.is_some() || unpinned_portable_source);
             let defer_device_certification = unpinned && !context.compare_unpinned_covers;
             if (fully_pinned || region_only)
@@ -1602,7 +1602,7 @@ impl PlacementPlanner {
                 .all(|candidate| {
                     let provider = candidate.provider.as_ref();
                     if unprepared_source {
-                        crate::hetero::requires_closed_source_regions(provider)
+                        provider.requires_closed_source_regions()
                     } else {
                         compile_only_host_compiler(provider)
                     }
@@ -2098,9 +2098,7 @@ impl PlacementPlanner {
                             !partial
                                 || (!crate::session_build::hetero_placement_env_enabled(true)
                                     && resident_device_plugin(slot.provider.as_ref()).is_some()
-                                    && crate::hetero::requires_closed_source_regions(
-                                        slot.provider.as_ref(),
-                                    )
+                                    && slot.provider.requires_closed_source_regions()
                                     && crate::hetero::is_unprepared_region_source(graph)
                                     && effective_budgets.iter().all(|(ep, budget)| {
                                         excluded.contains(ep) || budget.is_none()
@@ -2142,9 +2140,7 @@ impl PlacementPlanner {
                 )),
                 Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
                     if crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-                        && crate::hetero::requires_closed_source_regions(
-                            slot.provider.as_ref(),
-                        )
+                        && slot.provider.requires_closed_source_regions()
                         && !self.has_executor_placement_fallback(graph) =>
                 {
                     // This fixed owner has no standalone tensor path. Keep
@@ -2183,9 +2179,7 @@ impl PlacementPlanner {
                     hard.validate_source(&source)?;
                     let region_only_admission =
                         crate::hetero::can_skip_closed_provider_leaf_discovery(&source)
-                            && crate::hetero::requires_closed_source_regions(
-                                slot.provider.as_ref(),
-                            )
+                            && slot.provider.requires_closed_source_regions()
                             && !self.has_executor_placement_fallback(&source);
                     let whole_only = !source.subgraphs().is_empty();
                     let cover_failure = |detail: &str| {
@@ -2290,15 +2284,16 @@ impl PlacementPlanner {
             self.candidates
                 .iter()
                 .map(|candidate| {
-                    crate::hetero::requires_closed_source_regions(candidate.provider.as_ref()).then(
-                        || {
+                    candidate
+                        .provider
+                        .requires_closed_source_regions()
+                        .then(|| {
                             format!(
                                 "{} {}",
                                 candidate.provider.name(),
                                 crate::hetero::CLOSED_SOURCE_REGION_REQUIRED
                             )
-                        },
-                    )
+                        })
                 })
                 .collect::<Vec<_>>()
         } else {
@@ -2451,7 +2446,7 @@ impl PlacementPlanner {
                     continue;
                 }
                 if bound_owner.is_none() {
-                    if !crate::hetero::uses_runtime_leaf_compatibility(node)
+                    if !uses_runtime_leaf_compatibility(node)
                         && let Some(reason) = closed_only_rejections
                             .get(cand_idx)
                             .and_then(Option::as_ref)
@@ -3478,6 +3473,7 @@ mod tests {
         name: String,
         device: DeviceId,
         supported_ops: BTreeSet<String>,
+        compiled_regions_only: bool,
     }
 
     impl MockEp {
@@ -3486,11 +3482,16 @@ mod tests {
                 name: name.to_string(),
                 device,
                 supported_ops: ops.iter().map(|s| (*s).to_string()).collect(),
+                compiled_regions_only: false,
             })
         }
     }
 
     impl ExecutionProvider for MockEp {
+        fn requires_closed_source_regions(&self) -> bool {
+            self.compiled_regions_only
+        }
+
         fn name(&self) -> &str {
             &self.name
         }
@@ -3553,6 +3554,31 @@ mod tests {
         fn sync(&self) -> EpResult<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn provider_declared_region_only_placement_does_not_probe_leaf_kernels() {
+        let (graph, first, second) = make_two_matmul_graph(1, 16, 16);
+        let mut compiler = MockEp::new("region compiler", DeviceId::cpu(), &["MatMul"]);
+        Arc::get_mut(&mut compiler).unwrap().compiled_regions_only = true;
+        let planner = PlacementPlanner::new(vec![
+            EpCandidate::from_provider(EpId(0), compiler),
+            EpCandidate::from_provider(
+                EpId(1),
+                MockEp::new("legacy", DeviceId::cpu(), &["MatMul"]),
+            ),
+        ]);
+        let before = SCORED_SOURCE_LEAF_PROBES.get();
+        let plan = planner
+            .plan(&graph, None, &OnnxLoadLimits::default())
+            .unwrap();
+        assert_eq!(SCORED_SOURCE_LEAF_PROBES.get() - before, 2);
+        assert_eq!(plan.heterogeneous.node_placement[&first], EpId(1));
+        assert_eq!(plan.heterogeneous.node_placement[&second], EpId(1));
+        assert!(
+            plan.summary()
+                .contains("region compiler requires a closed source region")
+        );
     }
 
     #[test]

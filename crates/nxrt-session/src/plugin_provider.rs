@@ -1802,6 +1802,10 @@ impl ExecutionProvider for PluginExecutionProvider {
         self.spec().contract().host_accessible().then_some(self)
     }
 
+    fn requires_closed_source_regions(&self) -> bool {
+        !self.allows_cpu_fallback()
+    }
+
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
         if is_plugin_fused(node) {
             nxrt_ep_api::NodeWeightDelivery::Resident

@@ -62,6 +62,7 @@ use nxrt_executor::{
         OutputPositions, RegionBuffer, RegionFeed, RegionInputs, RegionOutputs, SuppliedHostInputs,
         TensorInputPlan,
     },
+    uses_runtime_leaf_compatibility,
 };
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
@@ -4225,14 +4226,6 @@ pub(crate) fn is_unprepared_region_source(graph: &Graph) -> bool {
         .all(|node| !uses_runtime_leaf_compatibility(node))
 }
 
-pub(crate) fn uses_runtime_leaf_compatibility(node: &Node) -> bool {
-    // A runtime marker still needs its provider's missing-artifact diagnosis
-    // even if the source carries no in-process artifact.
-    node.has_runtime_artifact()
-        || node.domain() == nxrt_ir::RUNTIME_DOMAIN
-        || nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
-}
-
 pub(crate) fn is_flat_host_region_source(graph: &Graph) -> bool {
     graph.subgraphs().is_empty()
         && graph.nodes().values().all(|node| {
@@ -4258,18 +4251,6 @@ pub(crate) fn host_source_fits_function_expansion_budget(
         return false;
     }
     true
-}
-
-pub(crate) fn requires_closed_source_regions(provider: &dyn ExecutionProvider) -> bool {
-    provider.as_any().is_some_and(|provider| {
-        if let Some(plugin) = provider.downcast_ref::<crate::PluginExecutionProvider>() {
-            !plugin.spec().contract().allows_cpu_fallback()
-        } else if let Some(cpu) = provider.downcast_ref::<nxrt_ep_cpu::CpuExecutionProvider>() {
-            cpu.registry().is_none()
-        } else {
-            false
-        }
-    })
 }
 
 pub(crate) const CLOSED_SOURCE_REGION_REQUIRED: &str = "requires a closed source region; supply a compatible offer or select a provider with standalone kernels";
@@ -4573,7 +4554,7 @@ fn select_priority_regions<'a>(
             continue;
         }
         recovery_batches = None;
-        let closed_regions_only = requires_closed_source_regions(slot.provider.as_ref());
+        let closed_regions_only = slot.provider.requires_closed_source_regions();
         if closed_regions_only
             && *skip_closed_leaf_discovery.get_or_init(|| is_unprepared_region_source(graph))
         {

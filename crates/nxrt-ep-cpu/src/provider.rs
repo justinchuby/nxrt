@@ -752,6 +752,10 @@ impl ExecutionProvider for CpuExecutionProvider {
         self.compile_host_regions.then_some(self)
     }
 
+    fn requires_closed_source_regions(&self) -> bool {
+        self.compile_host_regions
+    }
+
     fn fork_with_host_region_compiler(
         &self,
         compiler: std::sync::Arc<dyn nxrt_ep_api::GraphKernelCompiler>,

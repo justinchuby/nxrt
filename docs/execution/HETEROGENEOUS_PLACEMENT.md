@@ -126,7 +126,11 @@ entire graph without a legacy whole-graph or standalone kernel. When no
 higher-priority region has been selected, a valid whole offer takes
 precedence over that provider's overlapping partial offers. With mixed
 placement enabled, the cover can also span configured EPs and the CPU
-fallback. If an ordered list includes a discrete device and legacy discovery
+fallback. A provider that declares `requires_closed_source_regions` must
+offer ordinary source work as a region; a positive leaf capability cannot
+admit it during scoring or prevent portable function expansion when placement
+falls back to leaves. Runtime artifacts keep their separate admission path.
+If an ordered list includes a discrete device and legacy discovery
 finds only the implicit completion CPU, the Host providers can still offer a
 complete cover in their original slots. This does not replace a whole
 fallback or a caller resource scope. Managed-string splits for a CUDA primary

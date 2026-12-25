@@ -66,6 +66,7 @@ struct AcceleratorEp {
     syncs: AtomicUsize,
     uploads: AtomicUsize,
     allowed: Vec<&'static str>,
+    compiled_regions_only: bool,
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
     host_model_paths: Option<ModelPathLog>,
@@ -120,6 +121,7 @@ impl AcceleratorEp {
             syncs: AtomicUsize::new(0),
             uploads: AtomicUsize::new(0),
             allowed,
+            compiled_regions_only: false,
             must_not_probe: Vec::new(),
             probes: None,
             host_model_paths: None,
@@ -180,6 +182,14 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn requires_closed_source_regions(&self) -> bool {
+        self.compiled_regions_only
+            || self
+                .resident_plugin
+                .as_ref()
+                .is_some_and(ExecutionProvider::requires_closed_source_regions)
+    }
+
     fn claim_graph(&self, graph: &Graph) -> EpResult<Vec<NodeId>> {
         Ok(graph
             .nodes()
@@ -1235,6 +1245,29 @@ fn live_function_legalization_only_probes_function_calls() {
     assert_eq!(op_count(&source, "Relu"), 1);
     assert_eq!(op_count(&source, "Abs"), 1);
     assert!(!nxrt_executor::contains_model_function_calls(&source));
+}
+
+#[test]
+fn legacy_placement_expands_calls_without_a_compatible_leaf_owner() {
+    let source = kept_fused_add_relu_graph(false);
+    let mut compiler = AcceleratorEp::new(vec!["FusedAddRelu"]);
+    compiler.compiled_regions_only = true;
+    let probes = ProbeLog::default();
+    compiler.probes = Some(probes.clone());
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(compiler),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(AcceleratorEp::new(vec!["Add", "Relu"])),
+        },
+    ];
+    let cover = plan(&source, &providers, &OnnxLoadLimits::default()).unwrap();
+    assert_eq!(cover.node_placement.len(), 2);
+    assert!(cover.node_placement.values().all(|&owner| owner == EpId(1)));
+    assert!(probes.lock().unwrap().is_empty());
 }
 
 #[test]

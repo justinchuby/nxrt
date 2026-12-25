@@ -120,10 +120,19 @@ fn function_legalization_bound(graph: &Graph) -> usize {
     bound(graph, graph)
 }
 
+/// Runtime markers still need their provider's missing-artifact diagnostics
+/// even when the source carries no in-process artifact.
+pub fn uses_runtime_leaf_compatibility(node: &Node) -> bool {
+    node.has_runtime_artifact()
+        || node.domain() == nxrt_ir::RUNTIME_DOMAIN
+        || nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
+}
+
 fn declined_function_calls(
     graph: &Graph,
     providers: &[&dyn ExecutionProvider],
     executor_owns_node: fn(&Node) -> bool,
+    for_placement: bool,
 ) -> Vec<NodeId> {
     if graph.model_functions.is_empty() {
         return Vec::new();
@@ -139,9 +148,12 @@ fn declined_function_calls(
             {
                 return None;
             }
-            (!providers
-                .iter()
-                .any(|&provider| node_capability(graph, node, provider).is_supported()))
+            (!providers.iter().any(|&provider| {
+                (!for_placement
+                    || !provider.requires_closed_source_regions()
+                    || uses_runtime_leaf_compatibility(node))
+                    && node_capability(graph, node, provider).is_supported()
+            }))
             .then_some(id)
         })
         .collect()
@@ -236,6 +248,7 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
 #[derive(Clone, Copy)]
 enum FunctionBodyScope<'a> {
     WithSubgraphs,
+    Placement,
     StraightLineHost(&'a str),
     BudgetOnly(&'a HashSet<NodeId>),
 }
@@ -465,7 +478,12 @@ fn legalize_function_fallbacks(
     let mut changed = false;
     let mut expansion_depths = HashMap::new();
     for iteration in 0..=max_iterations {
-        let mut declined = declined_function_calls(graph, providers, executor_owns_node);
+        let mut declined = declined_function_calls(
+            graph,
+            providers,
+            executor_owns_node,
+            matches!(scope, FunctionBodyScope::Placement),
+        );
         if depth == 0
             && let FunctionBodyScope::BudgetOnly(retained) = scope
         {
@@ -680,7 +698,7 @@ pub fn legalize_for_placement(
             &mut budget,
             0,
             executor_owns_node,
-            FunctionBodyScope::WithSubgraphs,
+            FunctionBodyScope::Placement,
         )?
     } else {
         false
