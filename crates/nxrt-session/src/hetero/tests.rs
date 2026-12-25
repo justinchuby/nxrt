@@ -19040,19 +19040,21 @@ fn ordered_host_cover_can_complete_across_requested_and_fallback_compiler_forks(
         (provider, forks)
     };
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    for terminal in [false, true] {
+    for (requested, configured) in [(true, false), (false, true), (false, false)] {
         let (mut middle, middle_forks) = make_peer("Abs");
         middle.host_compiler_fork_result = Some(abs_compiler.clone());
         let (tail, tail_forks) = make_peer("Relu");
         let mut order = crate::ExecutionProviderOrder::new(head()).then(Arc::new(middle));
         let mut unused_forks = None;
-        let fallback: Option<Arc<dyn ExecutionProvider>> = if terminal {
+        let fallback: Option<Arc<dyn ExecutionProvider>> = if configured {
             Some(Arc::new(tail))
-        } else {
+        } else if requested {
             let (mut unused, forks) = make_peer("Relu");
             unused.host_compiler_fork_failure = Some("the trailing provider must not be forked");
             unused_forks = Some(forks);
             order = order.then(Arc::new(tail)).then(Arc::new(unused));
+            None
+        } else {
             None
         };
         let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
@@ -19070,7 +19072,7 @@ fn ordered_host_cover_can_complete_across_requested_and_fallback_compiler_forks(
         let plan = &session.routing().unwrap().program.plan;
         assert!(
             plan.is_compiled_host_cover(),
-            "terminal fallback: {terminal}"
+            "requested: {requested}, configured: {configured}"
         );
         assert_eq!(
             plan.node_placement,
@@ -19079,19 +19081,32 @@ fn ordered_host_cover_can_complete_across_requested_and_fallback_compiler_forks(
         assert_eq!(plan.transfers.len(), 2);
         assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
         assert_eq!(middle_forks.load(Ordering::SeqCst), 1);
-        assert_eq!(tail_forks.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            tail_forks.load(Ordering::SeqCst),
+            usize::from(requested || configured)
+        );
         if let Some(forks) = unused_forks {
             assert_eq!(forks.load(Ordering::SeqCst), 0);
         }
         if let Some(fallback) = fallback {
             assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+        } else if !requested {
+            let fork = plan
+                .host_compiler_forks
+                .iter()
+                .find(|fork| fork.ep == EpId(2))
+                .expect("the implicit compiler issued the selected tail");
+            assert!(
+                fork.registration
+                    .ptr_eq(&Arc::downgrade(session.allocation_provider()))
+            );
         }
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
             [1., 2., 3., 4.]
         );
     }
-    assert_eq!(abs_compiler.compiled_host_claims.lock().unwrap().len(), 2);
+    assert_eq!(abs_compiler.compiled_host_claims.lock().unwrap().len(), 3);
 }
 
 #[test]
@@ -19168,7 +19183,7 @@ fn ordered_host_cover_recovers_the_earlier_fork_before_querying_completion() {
 }
 
 #[test]
-fn ordered_host_cover_terminal_cannot_replace_retained_requested_regions() {
+fn ordered_host_cover_exhausts_requested_recovery_before_terminal_completion() {
     let graph = build_chain(&["Neg", "Abs", "Relu", "Neg"]);
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
@@ -19188,32 +19203,107 @@ fn ordered_host_cover_terminal_cannot_replace_retained_requested_regions() {
         }
     };
     let requested_fork = slot(1, vec![offer(&nodes[2..3])], None);
-    let terminal = slot(2, vec![offer(&nodes[1..])], Some(vec![]));
-    let providers = [
-        slot(0, vec![offer(&nodes[..2]), offer(&nodes[..1])], None),
-        cpu_slot(1),
-        terminal,
-    ];
-    let result = discover_ordered_host_cover_with_compilers(
-        &graph,
-        &providers,
-        &weights(),
-        &OnnxLoadLimits::default(),
-        None,
-        1,
-        true,
-        &|index| {
-            Ok(Some(if index == 1 {
-                &requested_fork
-            } else {
-                &providers[index]
-            }))
-        },
-    );
-    assert!(
-        matches!(result, Err(SessionError::UnsupportedOp { .. })),
-        "the fallback can only offer a cover by replacing already retained work"
-    );
+    for final_requested in [false, true] {
+        let mut providers = vec![
+            slot(0, vec![offer(&nodes[..2]), offer(&nodes[..1])], None),
+            cpu_slot(1),
+        ];
+        if final_requested {
+            providers.push(slot(2, vec![offer(&nodes[3..])], Some(vec![])));
+        }
+        let terminal_index = providers.len();
+        providers.push(slot(3, vec![offer(&nodes[1..])], Some(vec![])));
+        let terminal_queries = std::cell::Cell::new(0);
+        let result = discover_ordered_host_cover_with_compilers(
+            &graph,
+            &providers,
+            &weights(),
+            &OnnxLoadLimits::default(),
+            None,
+            1,
+            Some(OrderedHostTerminal::Implicit),
+            &|index| {
+                if index == terminal_index {
+                    terminal_queries.set(terminal_queries.get() + 1);
+                }
+                Ok(Some(if index == 1 {
+                    &requested_fork
+                } else {
+                    &providers[index]
+                }))
+            },
+        );
+        if final_requested {
+            let regions = result
+                .unwrap()
+                .expect("the final requested slot completes recovery");
+            assert!(regions.iter().any(|region| region.ep == EpId(2)));
+            assert_eq!(terminal_queries.get(), 0);
+        } else {
+            assert!(
+                matches!(result, Err(SessionError::UnsupportedOp { .. })),
+                "the fallback can only complete the cover by replacing retained work"
+            );
+            assert_eq!(terminal_queries.get(), 1);
+        }
+    }
+}
+
+#[test]
+fn ordered_host_cover_implicit_completion_requires_a_second_requested_owner() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes = view.nodes().collect::<Vec<_>>();
+    let slot = |ep, members: &[nxrt_ir::NodeIndex]| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(if members.is_empty() {
+            Vec::new()
+        } else {
+            vec![SourceRegionClaim::from_membership(&view, members, |node| {
+                members.contains(&node)
+            })]
+        });
+        ProviderPlacement {
+            ep: EpId(ep),
+            provider: Arc::new(provider),
+        }
+    };
+    let leading_fork = slot(0, &nodes[..1]);
+    let providers = [cpu_slot(0), slot(1, &[]), slot(2, &nodes[1..])];
+    let terminal_queries = std::cell::Cell::new(0);
+    let prepare = |index| {
+        if index == 2 {
+            terminal_queries.set(terminal_queries.get() + 1);
+        }
+        Ok(Some(if index == 0 {
+            &leading_fork
+        } else {
+            &providers[index]
+        }))
+    };
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    for (terminal, admitted) in [
+        (OrderedHostTerminal::Implicit, false),
+        (OrderedHostTerminal::Configured, true),
+    ] {
+        let regions = discover_ordered_host_cover_with_compilers(
+            &graph,
+            &providers,
+            &weights,
+            &limits,
+            None,
+            0,
+            Some(terminal),
+            &prepare,
+        )
+        .unwrap();
+        assert_eq!(regions.is_some(), admitted);
+        assert_eq!(terminal_queries.get(), usize::from(admitted));
+    }
 }
 
 #[test]
