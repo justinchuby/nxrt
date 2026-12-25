@@ -917,6 +917,15 @@ audio placeholder, then pass `inputs_embeds`, explicit `position_ids`, and
 KV state to the decoder. For ordinary decode use an empty feature tensor.
 Callers own preprocessing, tokenization, token selection, and transcript parsing.
 
+## Decision readout
+
+`import_jev_decision_head_checkpoint` imports a consolidated `JevForDecision`
+projection or the original JEV-9B `judge_config.json` and `head.safetensors`
+sidecar. Feed batch-one Float32 `last_hidden_state`, one-based `marks`,
+`num_options`, and `question_type_ids` (`noul`, `choice`, `score`). The graph
+returns flat option logits in question order. It does not run the
+backbone, apply LoRA adapters, or format prompts.
+
 ## Encoder-decoder generation
 
 `import_whisper_checkpoint` imports a Float32 `WhisperForConditionalGeneration`
