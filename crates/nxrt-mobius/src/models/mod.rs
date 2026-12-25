@@ -1,5 +1,6 @@
 //! Shared model topologies selected by explicit input frontends.
 pub mod absolute_seq2seq;
+pub mod activated_vision_adapter;
 pub mod additive_spatial_attention;
 pub mod attention_subsample_vision;
 pub mod audio_codec;

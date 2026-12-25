@@ -163,6 +163,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     idefics3::REGISTRATION,
     crate::muse_spark_audio::REGISTRATION,
     crate::muse_spark_audio::PARENT,
+    crate::muse_vision_projector::GLIMMER,
     crate::nemotron_rotary_audio::ASR,
     crate::nemotron_rotary_audio::DIARIZATION,
     crate::nemotron_rotary_audio::TIMESTAMP,
