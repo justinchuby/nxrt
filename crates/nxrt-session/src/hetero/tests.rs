@@ -6479,6 +6479,34 @@ fn closed_host_covers_keep_unused_symbolic_inputs_at_ingress() {
 }
 
 #[test]
+fn host_ingress_cannot_skip_a_symbol_shared_with_a_region_result() {
+    let mut graph = build_chain(&["Relu", "Neg"]);
+    let first = graph.topological_order().unwrap()[0];
+    let internal = graph.node(first).output_values().next().unwrap();
+    let internal_rows = graph.intern_symbol("internal_rows");
+    let independent_rows = graph.intern_symbol("independent_rows");
+    graph
+        .value_mut(internal)
+        .set_shape(vec![internal_rows.into()]);
+    let unused =
+        graph.create_named_value("unused", DataType::Float32, vec![independent_rows.into()]);
+    graph.add_input(unused);
+    assert!(graph.consumers(unused).is_empty());
+    let providers = [cpu_slot(0)];
+    let limits = OnnxLoadLimits::default();
+    validate_source_for_host_regions(&graph, &providers, &limits).unwrap();
+
+    graph
+        .value_mut(unused)
+        .set_shape(vec![internal_rows.into()]);
+    assert!(matches!(
+        validate_source_for_host_regions(&graph, &providers, &limits),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("unused")
+    ));
+}
+
+#[test]
 fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline() {
     use nxrt_ep_api::{
         GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,
@@ -20650,6 +20678,14 @@ fn automatic_governed_cover_keeps_private_symbols_and_rejects_unproved_relations
     let nxrt_ir::Dim::Symbolic(count) = related.value(coords).shape()[1] else {
         panic!("the Host coordinates must have a private symbol");
     };
+    let mut shared_symbol = related.clone();
+    let unused = shared_symbol.create_named_value("unused", DataType::Float32, vec![count.into()]);
+    shared_symbol.add_input(unused);
+    assert!(matches!(
+        validate_device_source(&shared_symbol, &device),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("unused")
+    ));
     let unowned = related.intern_symbol("unowned");
     related.symbol_unifications.push((count, unowned));
     let error = build(related.clone())

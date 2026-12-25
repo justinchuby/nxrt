@@ -708,19 +708,33 @@ fn source_ports_requiring_fixed_geometry(graph: &Graph) -> impl Iterator<Item = 
         .into_values()
         .flatten()
         .collect();
+    let region_symbols = std::cell::OnceCell::new();
     graph
         .inputs()
         .iter()
         .copied()
         .filter(move |&id| {
             let value = graph.value(id);
-            // Only relax an unfixed, known-type input that no region reads.
+            // An input can constrain a region's shape without being read.
+            // Discover shared symbols only for otherwise unused dynamic ports.
             !graph.consumers(id).is_empty()
                 || captured.contains(&id)
                 || value.tensor_dtype().is_none()
-                || value
-                    .tensor_shape()
-                    .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+                || value.tensor_shape().is_some_and(|shape| {
+                    nxrt_ir::is_fully_static(shape)
+                        || shape.iter().any(|dim| match dim {
+                            nxrt_ir::Dim::Static(_) => false,
+                            nxrt_ir::Dim::Symbolic(symbol) => region_symbols
+                                .get_or_init(|| {
+                                    graph
+                                        .nodes()
+                                        .keys()
+                                        .flat_map(|node| output_symbols(graph, node))
+                                        .collect::<HashSet<_>>()
+                                })
+                                .contains(symbol),
+                        })
+                })
         })
         .chain(graph.outputs().iter().copied())
 }
