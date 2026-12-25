@@ -221,6 +221,10 @@ An equivalent custom-domain source can try the Device cover before legacy
 discovery as well, including private symbolic shapes behind proved fixed cuts.
 If the cover declines, the session keeps the existing diagnostic without
 repeating the Device retry.
+For a fixed-shape, unprepared custom-domain graph without live function calls
+or a resident Device candidate, there is no such retry. Once all compile-only
+Host offers fail to cover the graph, the original primary decline is returned
+without running legacy leaf classification against the implicit CPU.
 When ordered Host cover discovery is eligible on plain source and all
 requested candidates offer only compiled Host regions, an explicit Host
 fallback can still complete retained regions. If that closed cover declines,
