@@ -2126,34 +2126,49 @@ fn explicit_source_pins_keep_live_functions_in_a_closed_host_cover() {
     let mixed = crate::session_build::hetero_placement_env_enabled(true);
     let control =
         PlacementControl::new().pin_region(crate::RegionSelector::Nodes([call].into()), EpId(1));
+    let build = |order| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .option("optimization", "none")
+            .placement_control(control.clone())
+            .build()
+    };
     let order = if mixed {
-        let restricted = |op| {
+        let restricted = |op, requires_retained| {
             Arc::new(
                 CpuExecutionProvider::initialized_with_resources(Default::default())
                     .unwrap()
                     .with_host_region_compiler(Arc::new(SubsetCompiler {
                         native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
                         op,
-                        requires_retained: false,
+                        requires_retained,
                         compiled: Arc::new(Default::default()),
                         fail_compile: Arc::new(Default::default()),
                         work_requests: None,
                     })),
             )
         };
-        crate::ExecutionProviderOrder::new(restricted("Neg")).then(restricted("OuterFusedAddRelu"))
+        let error = build(
+            crate::ExecutionProviderOrder::new(restricted("Neg", true))
+                .then(restricted("Abs", false)),
+        )
+        .err()
+        .expect("the pinned owner cannot offer the function");
+        assert!(
+            matches!(&error, SessionError::UnsupportedOp { op_type, reason, .. }
+                if op_type == "Add" && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)),
+            "expected legacy legalization to report the expanded function: {error}"
+        );
+        crate::ExecutionProviderOrder::new(restricted("Neg", true))
+            .then(restricted("OuterFusedAddRelu", false))
     } else {
         crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
             .then(linked_compile_only_cpu(&weights, limits))
     };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-    let mut session = crate::InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(order)
-        .option("optimization", "none")
-        .placement_control(control)
-        .build()
-        .expect("exact source pins must retain the original function call");
+    let mut session =
+        build(order).expect("reserving the pinned function call lets the first provider offer Neg");
     let plan = session.heterogeneous_plan().unwrap();
     assert!(plan.is_compiled_host_cover());
     assert_eq!(plan.node_placement[&call], EpId(1));
