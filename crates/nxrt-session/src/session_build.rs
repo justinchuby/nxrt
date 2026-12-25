@@ -819,10 +819,7 @@ fn build_ordered_with_policy(
                     || crate::hetero::can_skip_closed_provider_leaf_discovery(&graph))
             {
                 match crate::hetero::ordered_legacy_shape_refusal(&graph) {
-                    Ok(shape_refusal)
-                        if shape_refusal.is_none()
-                            || (*has_resident_device && known_rank_tensors()) =>
-                    {
+                    Ok(shape_refusal) if shape_refusal.is_none() || known_rank_tensors() => {
                         // Only legacy-eligible geometry used to reach
                         // legalization. Device admission still checks the
                         // source budget before discovery for all geometry.

@@ -18748,21 +18748,37 @@ fn ordered_compile_only_hosts_send_custom_source_to_the_terminal_fallback() {
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
 
-    let Err(error) = crate::session_build::build_ordered_with_mode(
-        graph, weights, order, false, true, None, None, &limits,
-    ) else {
-        panic!("an implicit CPU is not an authorized whole fallback");
-    };
-    assert!(
-        matches!(&error, SessionError::OrderedProviderDeclined { reason }
+    let mut symbolic = graph.clone();
+    let rows = symbolic.intern_symbol("unused_rows");
+    let unused = symbolic.create_named_value("unused", DataType::Float32, vec![rows.into()]);
+    symbolic.add_input(unused);
+    assert!(ordered_legacy_shape_refusal(&symbolic).unwrap().is_some());
+    let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
+    for graph in [graph, symbolic] {
+        let Err(error) = crate::session_build::build_ordered_with_mode(
+            graph,
+            weights.clone(),
+            order.clone(),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        ) else {
+            panic!("an implicit CPU is not an authorized whole fallback");
+        };
+        assert!(
+            matches!(&error, SessionError::OrderedProviderDeclined { reason }
             if reason.contains("cpu_ep") && reason.contains("is not covered")),
-        "{error}"
-    );
-    assert_eq!(
-        ORDERED_LEGACY_DISCOVERY_CALLS.get(),
-        before,
-        "the implicit CPU cannot form a split after all compile-only Host offers decline",
-    );
+            "{error}"
+        );
+        assert_eq!(
+            ORDERED_LEGACY_DISCOVERY_CALLS.get(),
+            before,
+            "the implicit CPU cannot form a split after all compile-only Host offers decline",
+        );
+    }
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts);
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
 }
 
