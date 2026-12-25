@@ -94,6 +94,7 @@ struct AcceleratorEp {
     hardware_profile: Option<EpHardwareProfile>,
     host_offers: Option<Vec<SourceRegionClaim>>,
     host_tree_offers: Option<Vec<SourceRegionClaim>>,
+    required_tree_body_opset: Option<u64>,
     host_retained_offers: Option<Vec<SourceRegionClaim>>,
     exclusive_host: bool,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
@@ -154,6 +155,7 @@ impl AcceleratorEp {
             hardware_profile: None,
             host_offers: None,
             host_tree_offers: None,
+            required_tree_body_opset: None,
             host_retained_offers: None,
             exclusive_host: false,
             compiled_host_claims: Mutex::default(),
@@ -318,6 +320,14 @@ impl ExecutionProvider for AcceleratorEp {
         if !graph.subgraphs().is_empty()
             && let Some(offers) = &self.host_tree_offers
         {
+            if let Some(opset) = self.required_tree_body_opset
+                && graph
+                    .subgraphs()
+                    .values()
+                    .any(|body| body.opset_import("") != Some(opset))
+            {
+                return Ok(Vec::new());
+            }
             return Ok(offers.clone());
         }
         if let Some(offers) = &self.host_offers {
@@ -1735,12 +1745,14 @@ fn strict_opset_conversion_requires_exact_whole_offer_for_private_bodies() {
     );
     let mut invalid = whole.clone();
     invalid.node_ids.clear();
-    for (root_offers, body_supports_ops, accepted) in [
-        (vec![whole], false, true),
-        (split, false, false),
-        (vec![extra_output], false, false),
-        (vec![invalid.clone()], true, true),
-        (vec![invalid], false, false),
+    for (root_offers, body_supports_ops, ordered, accepted) in [
+        (vec![whole], false, false, true),
+        (split.clone(), false, false, false),
+        (split, false, true, false),
+        (vec![extra_output.clone()], false, false, false),
+        (vec![extra_output], false, true, false),
+        (vec![invalid.clone()], true, false, true),
+        (vec![invalid], false, false, false),
     ] {
         let invalid_root = root_offers[0].node_ids.is_empty();
         let mut provider = AcceleratorEp::new(if body_supports_ops {
@@ -1751,7 +1763,14 @@ fn strict_opset_conversion_requires_exact_whole_offer_for_private_bodies() {
         provider.compiled_regions_only = true;
         provider.host_model_paths = Some(ModelPathLog::default());
         provider.host_tree_offers = Some(root_offers);
-        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        let order = if ordered {
+            let mut first = AcceleratorEp::new(Vec::new());
+            first.compiled_regions_only = true;
+            first.host_model_paths = Some(ModelPathLog::default());
+            crate::ExecutionProviderOrder::new(Arc::new(first)).then(Arc::new(provider))
+        } else {
+            crate::ExecutionProviderOrder::new(Arc::new(provider))
+        };
         let mut candidate = graph.clone();
         let result = crate::convert_strict(
             &mut candidate,
@@ -1790,6 +1809,57 @@ fn strict_opset_conversion_requires_exact_whole_offer_for_private_bodies() {
             );
         }
     }
+}
+
+#[test]
+fn strict_opset_conversion_checks_original_whole_host_evidence_for_body_moves() {
+    let mut graph = fixed_private_if_graph();
+    graph.set_opset_import("", 29);
+    for body in graph.subgraph_values_mut() {
+        body.set_opset_import("", 11);
+    }
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let whole = SourceRegionClaim::from_membership(&view, &members, |_| true);
+    let mut first = AcceleratorEp::new(Vec::new());
+    first.compiled_regions_only = true;
+    let queries = ModelPathLog::default();
+    first.host_model_paths = Some(queries.clone());
+    // The ordered diagnostic still needs the earlier provider's original
+    // root invocation, even when it declines the converted bodies.
+    first.host_tree_offers = Some(vec![whole.clone()]);
+    first.required_tree_body_opset = Some(11);
+    let mut later = AcceleratorEp::new(Vec::new());
+    later.compiled_regions_only = true;
+    later.host_model_paths = Some(ModelPathLog::default());
+    later.host_tree_offers = Some(vec![whole]);
+    let order = crate::ExecutionProviderOrder::new(Arc::new(first)).then(Arc::new(later));
+    crate::convert_strict(
+        &mut graph,
+        &weights(),
+        crate::OptimizationLevel::All,
+        crate::StrictAdmission::Legacy(crate::ConversionProviders {
+            order: &order,
+            cpu_fallback: None,
+            require_cuda: false,
+            whole_device_offers_only: false,
+            primary_cache_requested: false,
+            model_path: None,
+        }),
+    )
+    .unwrap();
+    assert!(
+        graph
+            .subgraphs()
+            .values()
+            .all(|body| body.opset_import("") == Some(29))
+    );
+    assert_eq!(
+        queries.lock().unwrap().len(),
+        4,
+        "probe the converted root and its two bodies, then the original root once"
+    );
 }
 
 #[test]
@@ -8283,6 +8353,17 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             },
         )
     };
+    let check_strict_cover = |session: &mut crate::InferenceSession| {
+        let plan = session.heterogeneous_plan().unwrap();
+        let [region] = plan.partitions.as_slice() else {
+            panic!("the Host owner must retain both private bodies in one offer");
+        };
+        assert_eq!((region.ep, &region.nodes), (EpId(1), &nodes));
+        assert!(plan.is_compiled_host_cover());
+        assert!(plan.transfers.is_empty());
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        check_branches(&mut session.exec);
+    };
     for (exclusive, control) in [
         (true, PlacementControl::new().require_exclusive(EpId(1))),
         (false, phase_exclusion(crate::PhaseKind::General)),
@@ -8290,15 +8371,7 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
         let (order, queries) = first(exclusive);
         let mut session = build_strict(order, control)
             .expect("only the fixed Host owner must prove conversion of private bodies");
-        let plan = session.heterogeneous_plan().unwrap();
-        let [region] = plan.partitions.as_slice() else {
-            panic!("the fixed owner must retain both private bodies in one offer");
-        };
-        assert_eq!((region.ep, &region.nodes), (EpId(1), &nodes));
-        assert!(plan.is_compiled_host_cover());
-        assert!(plan.transfers.is_empty());
-        assert_eq!(session.graph().opset_import(""), Some(29));
-        check_branches(&mut session.exec);
+        check_strict_cover(&mut session);
         assert!(queries.lock().unwrap().is_empty());
     }
     let (order, queries) = first(false);
@@ -8308,11 +8381,18 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             if reason.contains("EpId(2)") && reason.contains("does not match any registered candidate")
     ));
     assert!(queries.lock().unwrap().is_empty());
-    assert!(matches!(
-        build_strict(order, phase_exclusion(crate::PhaseKind::Decode),),
-        Err(SessionError::OpsetConversion { .. })
-    ));
+    let mut phase_inactive = build_strict(order.clone(), phase_exclusion(crate::PhaseKind::Decode))
+        .expect("with no effective exclusion, the later exact offer can prove the bodies");
+    check_strict_cover(&mut phase_inactive);
     assert!(!queries.lock().unwrap().is_empty());
+
+    let mut ordered = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(order)
+        .option("opset_conversion", "strict")
+        .build()
+        .expect("ordered strict conversion can use a later whole Host offer");
+    check_strict_cover(&mut ordered);
 
     let mut declining = AcceleratorEp::new(Vec::new());
     declining.compiled_regions_only = true;

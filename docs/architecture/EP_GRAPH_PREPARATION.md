@@ -358,9 +358,10 @@ closed Host regions, the offers for changed nodes within a scope must be
 disjoint and schedulable together. This check does not require offers for
 unchanged nodes. One validated offer covering all changed nodes that lack
 singleton offers is sufficient without searching combinations.
-An exact whole Host offer on unprepared standard source
-can prove changed nodes inside its private control-flow bodies without
-querying those bodies as standalone graphs.
+An exact whole Host offer on unprepared standard source can prove changed
+nodes inside its private control-flow bodies without querying those bodies
+as standalone graphs on that provider. This also works in a compile-only
+Host provider order without a configured fallback.
 After strict conversion, explicit placement controls can select a closed
 cover from an eligible compile-only Host cohort on the converted source.
 Those compilers must preserve the converted opset imports. On unprepared
