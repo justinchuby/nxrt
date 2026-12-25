@@ -1426,7 +1426,7 @@ jobs:
       # failure from silencing gates that have nothing to do with it.
       # Besides the broad EP/memory inventory, this compiles and lists the
       # exact production targets that had been absent from CI:
-      # nxrt-ep-cuda/cuda_unique_ort_e2e with `cuda`, and
+      # nxrt-ep-cuda/cuda_unique_ort_e2e with `cuda,cuda-13000`, and
       # nxrt-session/hetero_cuda_gpu and modern_shape_size both without
       # and with `gpu-tests`.
       # The base hetero inventory is executed only to prove its device test is
