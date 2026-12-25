@@ -23734,7 +23734,7 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
     );
     assert_eq!(unsafe { confirmations() }, 1);
     // Both Host-first alternatives leave the same Device complement.
-    // The failed exact batch is reused, but the raw recovery is independent.
+    // Both Host-first and raw recovery can reuse the same declined cut.
     extra_host_offer.store(true, Ordering::Relaxed);
     unsafe {
         image
@@ -23746,10 +23746,117 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
     assert!(search(&mut remaining).is_empty());
     assert_eq!(
         unsafe { confirmations() } - before,
-        2,
-        "one exact decline for both Host completions, plus one raw confirmation"
+        1,
+        "only one confirmation of the declined cut across Host-first and raw discovery"
     );
-    assert_eq!(remaining, budget - 3);
+    assert_eq!(remaining, budget - 2);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "known-declined-device-cut",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the fixture and these hooks match its C ABI.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+        image
+            .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
+            .unwrap()(0);
+    }
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let count = || {
+        let mut stats = [0; 3];
+        unsafe { counts(stats.as_mut_ptr()) };
+        stats
+    };
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, z, y, positive, result] = ["x", "z", "y", "positive", "result"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x, z]);
+    graph.set_outputs(vec![y, result]);
+    let mut raw_only = Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]);
+    raw_only.name = "raw_only".into();
+    let declined = graph.insert_node(raw_only);
+    let accepted = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(z)], vec![positive]));
+    let tail = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(positive)],
+        vec![result],
+    ));
+    let cache = GraphViewCache::build(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let claim = |node| {
+        let index = view.node_index(node).unwrap();
+        SourceRegionClaim::from_membership(&view, &[index], |id| id == index)
+    };
+    let mut host = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_offers = Some(vec![claim(tail)]);
+    host.host_retained_offers = Some(vec![claim(tail), claim(declined)]);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let graph = Arc::new(graph);
+    let mut remaining = 4;
+    let mut cover = None;
+    let before = count();
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::from([(tail, host.ep)]),
+            order: DeviceHostTrialOrder::HostThenDevice,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &OnnxLoadLimits::default(),
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            cover = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let cover = cover.expect("the previous decline must not consume the last raw confirmation");
+    assert_eq!(cover.node_placement[&declined], host.ep);
+    assert_eq!(cover.node_placement[&tail], host.ep);
+    assert_eq!(cover.node_placement[&accepted], device.ep);
+    assert_eq!(remaining, 0);
+    assert_eq!(
+        count()[1] - before[1],
+        3,
+        "one exact decline, one raw callback, and one untried confirmation"
+    );
     assert_eq!(stats()[3], 0);
 }
 

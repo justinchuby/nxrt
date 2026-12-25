@@ -1810,21 +1810,20 @@ fn checked_device_proposal_members(
     Ok(members)
 }
 
-type DeviceCutKey = Vec<(Vec<NodeId>, Vec<ValueId>, Vec<ValueId>)>;
+type DeviceRegionKey = (Vec<NodeId>, Vec<ValueId>, Vec<ValueId>);
 
-fn device_cut_key(claims: &[SourceRegionClaim]) -> DeviceCutKey {
-    let mut key: Vec<_> = claims
-        .iter()
-        .map(|claim| {
-            let mut members = claim.node_ids.clone();
-            members.sort_unstable();
-            (
-                members,
-                claim.input_values.clone(),
-                claim.output_values.clone(),
-            )
-        })
-        .collect();
+fn device_region_key(claim: &SourceRegionClaim) -> DeviceRegionKey {
+    let mut members = claim.node_ids.clone();
+    members.sort_unstable();
+    (
+        members,
+        claim.input_values.clone(),
+        claim.output_values.clone(),
+    )
+}
+
+fn device_cut_key(claims: &[SourceRegionClaim]) -> Vec<DeviceRegionKey> {
+    let mut key: Vec<_> = claims.iter().map(device_region_key).collect();
     key.sort_unstable();
     key
 }
@@ -2043,10 +2042,12 @@ impl SessionPlan {
         let reuse_device_offers =
             matches!(trial_order, DeviceHostTrialOrder::HostThenDevice) && !placement.is_empty();
         let mut exact_cuts = HashMap::new();
+        let mut declined_cuts = HashSet::new();
         let mut confirm = |claims: Vec<SourceRegionClaim>,
                            host_regions: Option<Vec<Partition>>,
                            budget: Option<&mut usize>,
-                           raw_candidates: bool|
+                           raw_candidates: bool,
+                           declined: &mut HashSet<DeviceRegionKey>|
          -> Result<Option<HeterogeneousPlan>> {
             // Exact confirmation preserves the proposed membership and ports,
             // so a bad Host-first cut need not spend a Device probe.
@@ -2071,34 +2072,37 @@ impl SessionPlan {
             let expected = claims.len();
             let fresh;
             let offers = if reuse_device_offers {
+                if !raw_candidates
+                    && claims
+                        .iter()
+                        .any(|claim| declined.contains(&device_region_key(claim)))
+                {
+                    return Ok(None);
+                }
                 match exact_cuts.entry(device_cut_key(&claims)) {
-                    std::collections::hash_map::Entry::Occupied(entry) => match entry.into_mut() {
-                        Some(offers) => offers,
-                        None if raw_candidates => {
-                            // An exact batch can decline as a whole even
-                            // when some raw offers confirm independently.
-                            let Some(offers) = discover(claims, budget, true)? else {
-                                return Ok(None);
-                            };
-                            fresh = offers;
-                            &fresh
-                        }
-                        None => return Ok(None),
-                    },
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
+                        let ordered_keys = (!raw_candidates)
+                            .then(|| claims.iter().map(device_region_key).collect::<Vec<_>>());
                         let Some(offers) = discover(claims, budget, raw_candidates)? else {
                             return Ok(None);
                         };
-                        if raw_candidates {
+                        if let Some(keys) = ordered_keys {
+                            if offers.len() != expected {
+                                // Exact discovery stops at the first decline.
+                                // Later cuts in this batch are still unprobed.
+                                let declined_key = keys
+                                    .into_iter()
+                                    .nth(offers.len())
+                                    .expect("an incomplete exact batch has a declined region");
+                                declined.insert(declined_key);
+                                return Ok(None);
+                            }
+                            entry.insert(offers)
+                        } else {
                             // A partial confirmation does not certify the batch key.
                             fresh = offers;
                             &fresh
-                        } else {
-                            let confirmed = (offers.len() == expected).then_some(offers);
-                            let Some(offers) = entry.insert(confirmed) else {
-                                return Ok(None);
-                            };
-                            offers
                         }
                     }
                 }
@@ -2222,7 +2226,7 @@ impl SessionPlan {
                 .into_iter()
                 .map(SourceRegionClaim::from)
                 .collect();
-            return match confirm(claims, None, None, false)? {
+            return match confirm(claims, None, None, false, &mut declined_cuts)? {
                 Some(plan) => visit(plan),
                 None => Ok(true),
             };
@@ -2272,7 +2276,13 @@ impl SessionPlan {
                     tracing::trace!("declining split remainder outside a hardware profile");
                     return Ok(true);
                 }
-                if let Some(plan) = confirm(claims, Some(regions), Some(&mut *remaining), false)? {
+                if let Some(plan) = confirm(
+                    claims,
+                    Some(regions),
+                    Some(&mut *remaining),
+                    false,
+                    &mut declined_cuts,
+                )? {
                     admitted_host_first = true;
                     if reuse_device_offers {
                         admitted_covers.insert(mixed_cover_key(&plan));
@@ -2303,7 +2313,11 @@ impl SessionPlan {
                 plugin.source_device_candidates(graph, &resolver, build.model_path)?;
             let mut device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
             claims.retain(|claim| {
-                let rejection = if claim.node_ids.iter().any(|node| {
+                let rejection = if !declined_cuts.is_empty()
+                    && declined_cuts.contains(&device_region_key(claim))
+                {
+                    Some("Device offer already declined exact confirmation".into())
+                } else if claim.node_ids.iter().any(|node| {
                     placement.get(node) == Some(&host.ep) || !admits_hardware(*node, device.ep)
                 }) {
                     Some("Device offer conflicts with a Host pin or hardware constraint".into())
@@ -2363,7 +2377,8 @@ impl SessionPlan {
             if !claims.is_empty()
                 && (device_nodes.len() < graph.num_nodes() || claims.len() > 1)
                 && allows_raw_members(&device_nodes)
-                && let Some(plan) = confirm(claims, None, Some(remaining), true)?
+                && let Some(plan) =
+                    confirm(claims, None, Some(remaining), true, &mut declined_cuts)?
                 && !admitted_covers.contains(&mixed_cover_key(&plan))
             {
                 return visit(plan);
