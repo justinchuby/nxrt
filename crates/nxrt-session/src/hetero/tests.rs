@@ -11852,7 +11852,7 @@ fn costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cov
 }
 
 #[test]
-fn controlled_host_priority_search_ignores_estimate_only_variants() {
+fn unpriced_host_search_ignores_estimate_only_variants() {
     let graph = build_chain(&["Neg", "Relu", "Abs"]);
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
@@ -11880,7 +11880,8 @@ fn controlled_host_priority_search_ignores_estimate_only_variants() {
     provider.host_offers = Some(offers);
     let provider = Arc::new(provider);
     let weights = weights();
-    let plan = PlacementPlanner::new(vec![EpCandidate::from_provider(EpId(0), provider.clone())])
+    let candidates = vec![EpCandidate::from_provider(EpId(0), provider.clone())];
+    let plan = PlacementPlanner::new(candidates.clone())
         .plan_for_session(
             &graph,
             Some(weights.as_ref()),
@@ -11889,21 +11890,41 @@ fn controlled_host_priority_search_ignores_estimate_only_variants() {
                 model_path: None,
                 weights: &weights,
                 compare_unpinned_covers: false,
-                preparation: Default::default(),
+                preparation: crate::PreparationOptions::DISABLED,
             }),
         )
         .expect("repeated dead-end invocations must not hide a later closed split");
-    assert!(plan.heterogeneous.is_compiled_host_cover());
-    let [first, second] = plan.heterogeneous.partitions.as_slice() else {
-        panic!("expected a closed split with two regions");
-    };
-    for (part, expected) in [(first, head), (second, tail)] {
-        let PartitionExecution::CompiledHost(offer) = &part.execution else {
-            panic!("the selected regions must retain their compiled Host offers");
+    // Explicit search normally compares prices, but optional rewrites make
+    // these required-only reports inapplicable to the compiled program.
+    let snapshot = HostRegionOffers::query_for_preparation(
+        &graph,
+        weights.clone(),
+        None,
+        candidates,
+        &OnnxLoadLimits::default(),
+        PlacementControl::new(),
+        Default::default(),
+    )
+    .unwrap();
+    let selected = snapshot
+        .search(PlacementCostModel::new(), PlacementControl::new(), |_| {
+            Ok(true)
+        })
+        .expect("optional rewrites must not let estimate-only variants hide a later closed split");
+    for cover in [&plan.heterogeneous, selected.plan()] {
+        assert!(cover.is_compiled_host_cover());
+        let [first, second] = cover.partitions.as_slice() else {
+            panic!("expected a closed split with two regions");
         };
-        assert_eq!(part.ep, EpId(0));
-        assert_eq!(*offer.claim, expected);
+        for (part, expected) in [(first, &head), (second, &tail)] {
+            let PartitionExecution::CompiledHost(offer) = &part.execution else {
+                panic!("the selected regions must retain their compiled Host offers");
+            };
+            assert_eq!(part.ep, EpId(0));
+            assert_eq!(offer.claim.as_ref(), expected);
+        }
     }
+    assert!(selected.estimated_cost().is_none());
     assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
 }
 
