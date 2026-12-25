@@ -40,9 +40,20 @@ struct Config {
 struct Acoustic {
     model_type: String,
     hidden_size: NonZeroUsize,
+    encoder_hidden_size: Option<NonZeroUsize>,
     decoder_hidden_size: NonZeroUsize,
     downsampling_ratios: Vec<usize>,
     upsampling_ratios: Vec<usize>,
+}
+
+impl Acoustic {
+    fn hop_length(&self) -> Result<usize> {
+        self.downsampling_ratios
+            .iter()
+            .try_fold(1usize, |a, &b| a.checked_mul(b))
+            .filter(|&x| x > 0 && i64::try_from(x).is_ok())
+            .context("Higgs Audio V2 acoustic hop must be positive and fit Int64")
+    }
 }
 
 #[derive(Deserialize)]
@@ -81,13 +92,7 @@ impl Config {
     }
 
     fn geometry(&self, codebooks: Option<NonZeroUsize>) -> Result<Geometry> {
-        let hop = self
-            .acoustic_model_config
-            .downsampling_ratios
-            .iter()
-            .try_fold(1usize, |a, &b| a.checked_mul(b))
-            .filter(|&x| x > 0 && i64::try_from(x).is_ok())
-            .context("Higgs Audio V2 acoustic hop must be positive and fit Int64")?;
+        let hop = self.acoustic_model_config.hop_length()?;
         let joined = self
             .acoustic_model_config
             .hidden_size
@@ -134,6 +139,65 @@ impl Config {
             output: linear(roles, &format!("{prefix}.project_out"), joined, dim)?,
         })
     }
+}
+
+pub struct ImportedHiggsAudioV2AcousticEncoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub sample_rate: usize,
+    pub hop_length: usize,
+}
+
+/// Import waveform-to-latent DAC analysis, without quantization or semantic encoding.
+/// Pass Float32 `[batch, 1, samples]` at the tokenizer sample rate. When aligning
+/// to semantic frames, apply the source's optional half-hop padding before running.
+pub fn import_higgs_audio_v2_acoustic_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedHiggsAudioV2AcousticEncoder> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Higgs Audio V2 acoustic encoder does not take a text context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let acoustic = &cfg.acoustic_model_config;
+    let hop_length = acoustic.hop_length()?;
+    ensure!(
+        (1..=16).contains(&acoustic.downsampling_ratios.len()),
+        "Higgs Audio V2 acoustic encoder requires 1–16 original downsampling stages"
+    );
+    let channels = acoustic
+        .encoder_hidden_size
+        .context("Higgs Audio V2 acoustic_model_config needs encoder_hidden_size")?
+        .get();
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let mut roles = Roles::new(
+        &source,
+        "acoustic_encoder.conv1.weight",
+        Some(DataType::Float32),
+    )?;
+    let graph = dac::bind_analysis(
+        &mut roles,
+        "acoustic_encoder",
+        channels,
+        acoustic.hidden_size.get(),
+        &acoustic.downsampling_ratios,
+    )?
+    .build(options.graph_limits)
+    .context("build the Higgs Audio V2 acoustic analysis graph with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "higgs_audio_v2_acoustic_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedHiggsAudioV2AcousticEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        sample_rate: cfg.sample_rate.get(),
+        hop_length,
+    })
 }
 
 pub struct ImportedHiggsAudioV2Decoder {
