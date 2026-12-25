@@ -1618,23 +1618,37 @@ fn qwen2_preserves_separate_query_key_value_biases() {
 
 #[test]
 fn audioflamingo3_replaces_placeholders_and_replays_nested_qwen2_cache() {
-    check_audio_placeholder_decoder(false);
+    check_media_placeholder_decoder(PlaceholderDecoder::AudioFlamingo);
 }
 
 #[test]
 fn moss_replaces_placeholders_and_replays_tied_qwen3_cache() {
-    check_audio_placeholder_decoder(true);
+    check_media_placeholder_decoder(PlaceholderDecoder::Moss);
 }
 
-fn check_audio_placeholder_decoder(moss: bool) {
+#[test]
+fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
+    check_media_placeholder_decoder(PlaceholderDecoder::Qianfan);
+}
+
+enum PlaceholderDecoder {
+    AudioFlamingo,
+    Moss,
+    Qianfan,
+}
+
+fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     use onnx_transformers_importer::{
         import_audioflamingo3_text_checkpoint, import_moss_transcribe_diarize_text_checkpoint,
+        import_qianfan_ocr_text_checkpoint,
     };
 
+    let moss = matches!(kind, PlaceholderDecoder::Moss);
+    let qianfan = matches!(kind, PlaceholderDecoder::Qianfan);
     let root = tempfile::tempdir().unwrap();
     let standalone = tempfile::tempdir().unwrap();
-    let fixture = oracle::qwen(moss, false);
-    let mut text = qwen_config(moss, false);
+    let fixture = oracle::qwen(moss || qianfan, false);
+    let mut text = qwen_config(moss || qianfan, false);
     text["tie_word_embeddings"] = json!(moss);
     text["dtype"] = json!("bfloat16");
     text.as_object_mut().unwrap().remove("torch_dtype");
@@ -1660,18 +1674,56 @@ fn check_audio_placeholder_decoder(moss: bool) {
         };
     }
     text.as_object_mut().unwrap().remove("dtype");
-    if !moss {
+    if qianfan {
+        text["ep_size"] = json!(1);
+        text["micro_forward"] = json!(false);
+    } else if !moss {
         text["model_max_length"] = json!(CONTEXT);
     }
-    let cfg = json!({
-        "model_type": if moss { "moss_transcribe_diarize" } else { "audioflamingo3" },
-        "dtype": if moss { "bfloat16" } else { "float32" },
-        "architectures": [if moss { "MossTranscribeDiarizeForConditionalGeneration" } else { "AudioFlamingo3ForConditionalGeneration" }],
-        "audio_config": {"model_type": if moss { "moss_transcribe_diarize_audio" } else { "audioflamingo3_encoder" }},
-        "text_config": text, "audio_token_id": 2,
-    });
-    write_checkpoint(root.path(), &cfg, &tensors, true);
-    let (graph, embedding_weights, imported, token) = if moss {
+    let cfg = if qianfan {
+        json!({
+            "model_type": "qianfan_ocr", "architectures": ["QianfanOCRForConditionalGeneration"],
+            "torch_dtype": "bfloat16", "text_config": text, "image_token_id": 2,
+        })
+    } else {
+        json!({
+            "model_type": if moss { "moss_transcribe_diarize" } else { "audioflamingo3" },
+            "dtype": if moss { "bfloat16" } else { "float32" },
+            "architectures": [if moss { "MossTranscribeDiarizeForConditionalGeneration" } else { "AudioFlamingo3ForConditionalGeneration" }],
+            "audio_config": {"model_type": if moss { "moss_transcribe_diarize_audio" } else { "audioflamingo3_encoder" }},
+            "text_config": text, "audio_token_id": 2,
+        })
+    };
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    let (graph, embedding_weights, imported, token) = if qianfan {
+        let head = "language_model.lm_head.weight";
+        let index = root.path().join(INDEX);
+        let mut stale: Value = serde_json::from_slice(&fs::read(&index).unwrap()).unwrap();
+        stale["weight_map"][head] = json!(if stale["weight_map"][head] == SHARD_A {
+            SHARD_B
+        } else {
+            SHARD_A
+        });
+        fs::write(index, serde_json::to_vec(&stale).unwrap()).unwrap();
+        let m = import_qianfan_ocr_text_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            DataType::BFloat16,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let bound = m.decoder.weights.named_initializer(head).unwrap();
+        let WeightRef::External { path, offset, .. } = bound.weight() else {
+            panic!("expected external head")
+        };
+        assert_eq!((path, *offset), (&windows[head].0, windows[head].1));
+        (
+            m.embeddings,
+            m.embedding_weights,
+            m.decoder,
+            m.image_token_id,
+        )
+    } else if moss {
         let m = import_moss_transcribe_diarize_text_checkpoint(
             root.path(),
             Arc::new(Admission::default()),
