@@ -13,9 +13,12 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::clip::{
     raster_patch_stem::RasterPatchStem,
-    scaled_patch_encoder::{ScaledPatchBlock, ScaledPatchEncoder},
+    scaled_patch_encoder::{ScaledPatchAttention, ScaledPatchBlock, ScaledPatchEncoder},
 };
-use nxrt_mobius::nn::{LayerNorm, Linear};
+use nxrt_mobius::{
+    models::grid_rotary_vision::GridRotaryActivation,
+    nn::{Activation, LayerNorm, Linear},
+};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
@@ -373,6 +376,8 @@ impl EncoderGeometry {
             hidden,
             heads: self.heads,
             dtype,
+            attention: ScaledPatchAttention::Eager,
+            activation: GridRotaryActivation::Standard(Activation::GeluErf),
             blocks,
         })
     }
