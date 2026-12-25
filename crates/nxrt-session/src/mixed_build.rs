@@ -207,7 +207,12 @@ fn plan_ordered_with_host_compiler_forks(
     else {
         return Ok(None);
     };
-    if !providers[..index]
+    let compiler_peers = if index == 0 {
+        &providers[1..]
+    } else {
+        &providers[..index]
+    };
+    if !compiler_peers
         .iter()
         .any(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
         || !crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
