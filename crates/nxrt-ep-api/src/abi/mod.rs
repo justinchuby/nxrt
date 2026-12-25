@@ -958,6 +958,66 @@ pub enum StrictDeviceRegionDiscovery {
     Declined(EpError),
 }
 
+/// Capability-only queries on one registration. Host plugins can inspect
+/// several separate graph projections without reopening their factory.
+pub struct PluginCapabilityProbe<'registration> {
+    library: &'registration PluginLibrary,
+    registration_name: Option<&'registration CStr>,
+    runtime: Option<PluginRuntime>,
+    _thread_local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl<'registration> PluginCapabilityProbe<'registration> {
+    /// Bind the registration. The first valid graph projection opens it.
+    pub fn new(
+        library: &'registration PluginLibrary,
+        registration_name: Option<&'registration CStr>,
+    ) -> Self {
+        Self {
+            library,
+            registration_name,
+            runtime: None,
+            _thread_local: std::marker::PhantomData,
+        }
+    }
+
+    /// Query one source projection with fresh graph and support-info handles.
+    /// Those handles expire when the capability callback returns. This does
+    /// not compile or publish artifacts. Use `StrictDeviceProbe` for batches
+    /// of separately confirmed Device regions.
+    pub fn query(
+        &mut self,
+        graph: &Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        if self.runtime.is_some() && !self.library.contract.host_accessible() {
+            return Err(EpError::KernelFailed(
+                "reusing a capability probe requires a Host plugin registration; open a separate probe or use strict Device discovery".into(),
+            ));
+        }
+        let host = HostGraph::new_with_model_path(
+            graph,
+            resource_domain.cloned(),
+            initializer_resolver,
+            model_path,
+        )
+        .map_err(|reason| EpError::EpLoadFailed {
+            path: self.library.path.clone(),
+            reason,
+        })?;
+        let runtime = match &mut self.runtime {
+            Some(runtime) => runtime,
+            slot @ None => slot.insert(PluginRuntime::load_from_library(
+                self.library,
+                self.registration_name,
+            )?),
+        };
+        Ok(query_plugin_support(runtime, &host)?.into_claims(graph, EpId(0)))
+    }
+}
+
 /// Cold, capability-only probes on one strict Device registration. A raw
 /// proposal still needs complete-claim verification on its isolated source.
 pub struct StrictDeviceProbe<'registration> {
@@ -2390,21 +2450,12 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         model_path: Option<&Path>,
         resource_domain: Option<&crate::resources::ResourceDomain>,
     ) -> Result<Vec<SubgraphClaim>> {
-        let graph = self.view.graph();
-        let host = HostGraph::new_with_model_path(
-            graph,
-            resource_domain.cloned(),
+        PluginCapabilityProbe::new(library, registration_name).query(
+            self.view.graph(),
             initializer_resolver,
             model_path,
+            resource_domain,
         )
-        .map_err(|reason| EpError::EpLoadFailed {
-            path: library.path.clone(),
-            reason,
-        })?;
-        // Capability-only and compiled paths use the same configured factory,
-        // Host-device arrays and RAII teardown, including callback failures.
-        let runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        Ok(query_plugin_support(&runtime, &host)?.into_claims(graph, EpId(0)))
     }
 }
 

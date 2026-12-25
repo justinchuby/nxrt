@@ -21192,6 +21192,12 @@ fn ordered_host_plugins_discover_and_compile_around_retained_work() {
             ))
         });
     let graph = Arc::new(graph);
+    // SAFETY: this test owns the image and the hook fills three counters.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let mut before = [0; 3];
+    unsafe { counters(before.as_mut_ptr()) };
     let plan = plan_ordered_host_cover(
         &graph,
         &mut providers,
@@ -21203,6 +21209,13 @@ fn ordered_host_plugins_discover_and_compile_around_retained_work() {
     )
     .expect("the second plugin can cover the Add outside the retained first offer")
     .unwrap();
+    let mut after = [0; 3];
+    unsafe { counters(after.as_mut_ptr()) };
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [3, 6, 0],
+        "each Host provider uses one discovery factory for all its source and exact projection callbacks"
+    );
     assert!(plan.is_compiled_host_cover());
     assert_eq!(
         plan.node_placement,
@@ -21223,7 +21236,6 @@ fn ordered_host_plugins_discover_and_compile_around_retained_work() {
 
     // SAFETY: this test owns the fixture image and the hook changes its future claims.
     unsafe {
-        let image = libloading::Library::new(&path).unwrap();
         image
             .get::<unsafe extern "C" fn()>(b"fixture_offer_duplicate_nodes\0")
             .unwrap()();

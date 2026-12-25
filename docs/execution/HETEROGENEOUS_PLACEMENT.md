@@ -79,7 +79,9 @@ returns the untouched source to ordinary placement.
 With retained work, a Host plugin can query uncovered source cuts even if
 it offered nothing on the full source. New offers must reproduce the same
 ordered claim at Compile. Projected cuts keep immutable initializers in the
-source boundary without promoting them to graph inputs.
+source boundary without promoting them to graph inputs. One discovery
+runtime per Host registration serves those probes; each callback gets a
+fresh graph projection and support-info handle.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an

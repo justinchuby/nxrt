@@ -2229,22 +2229,30 @@ impl ExecutionProvider for PluginExecutionProvider {
         let matcher = host_compiler
             .then(|| self.identity.function_matcher())
             .flatten();
-        let query = |view: &nxrt_ep_api::abi::OrtGraphView<'_, '_>| {
+        let mut probe = nxrt_ep_api::abi::PluginCapabilityProbe::new(
+            library,
+            self.identity.spec.registration(),
+        );
+        let mut query = |projection: &Graph| {
             Ok::<_, EpError>(
-                view.query_plugin_capabilities(
-                    library,
-                    self.identity.spec.registration(),
-                    Some(initializers),
-                    model_path,
-                    self.cpu.resource_domain(),
-                )?
-                .into_iter()
-                .filter(|claim| {
-                    !host_compiler
-                        || verified_host_source_members(graph, &claim.node_ids, matcher.as_ref())
-                })
-                .map(Into::into)
-                .collect::<Vec<SourceRegionClaim>>(),
+                probe
+                    .query(
+                        projection,
+                        Some(initializers),
+                        model_path,
+                        self.cpu.resource_domain(),
+                    )?
+                    .into_iter()
+                    .filter(|claim| {
+                        !host_compiler
+                            || verified_host_source_members(
+                                graph,
+                                &claim.node_ids,
+                                matcher.as_ref(),
+                            )
+                    })
+                    .map(Into::into)
+                    .collect::<Vec<SourceRegionClaim>>(),
             )
         };
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
@@ -2258,7 +2266,7 @@ impl ExecutionProvider for PluginExecutionProvider {
         if host_compiler && !retained.is_empty() {
             source.validate_retained_source_regions(retained.iter().copied())?;
         }
-        let mut offers = query(&source)?;
+        let mut offers = query(graph)?;
         if !host_compiler || retained.is_empty() {
             return Ok(offers);
         }
@@ -2287,11 +2295,9 @@ impl ExecutionProvider for PluginExecutionProvider {
         if occupied.len() + offered.len() == graph.num_nodes() {
             return Ok(offers);
         }
-        let query_cut = |cut: &SourceRegionClaim| {
+        let mut query_cut = |cut: &SourceRegionClaim| {
             let region = isolate_host_plugin_region(graph, cut)?;
-            let cache = nxrt_ir::GraphViewCache::build(&region)?;
-            let view = nxrt_ir::GraphView::new(&region, &cache);
-            query(&nxrt_ep_api::abi::OrtGraphView::new(&view))
+            query(&region)
         };
         let mut remaining = MAX_OPTIONAL_HOST_REGION_PROBES;
         for cut in source
