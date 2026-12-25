@@ -829,7 +829,7 @@ pub(crate) fn coalesce_validated_claims(
     result
 }
 
-fn excludes_source(
+pub(super) fn excludes_source(
     node: &nxrt_ir::Node,
     graph: &Graph,
     entries: &[KernelRegistryEntry],

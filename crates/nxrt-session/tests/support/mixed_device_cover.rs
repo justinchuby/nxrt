@@ -11,14 +11,29 @@ use nxrt_session::{
     ExecutionProviderOrder, InferenceSession, PluginExecutionProvider, SessionError, Tensor,
 };
 
+#[allow(
+    dead_code,
+    reason = "The CUDA and ROCm test targets use different cover cases"
+)]
+pub enum CoverDiscovery {
+    Selected,
+    SelectedWithPrivateSymbol,
+    Automatic,
+    AutomaticWithPrivateSymbol,
+}
+
 /// # Safety
 /// The test runner must supply the matching first-party Device plugin, whose
 /// separate Compile calls retain independent compute infos on the same EP.
 pub unsafe fn check(
     provider: Arc<PluginExecutionProvider>,
     ledger: Arc<LeaseLedger>,
-    automatic: bool,
+    discovery: CoverDiscovery,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let automatic = matches!(
+        discovery,
+        CoverDiscovery::Automatic | CoverDiscovery::AutomaticWithPrivateSymbol
+    );
     let device_type = provider.spec().device_type();
     let mut source = Graph::new();
     source.set_opset_import("", 11);
@@ -82,33 +97,48 @@ pub unsafe fn check(
             ))),
     );
     let mut symbolic = source.clone();
-    let extent = symbolic.intern_symbol("expanded_width");
+    let extent = symbolic.intern_symbol("dynamic_width");
+    // An exposed symbolic value cannot be transferred. Automatic discovery
+    // can still admit a different cut that keeps the value private.
     symbolic
-        .value_mut(expanded)
+        .value_mut(a)
         .set_shape(vec![Dim::Static(1), Dim::Symbolic(extent)]);
     if automatic {
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
-        assert!(
-            unsafe {
-                InferenceSession::try_from_device_regions(
-                    &symbolic,
-                    &weights,
-                    host.clone(),
-                    provider.clone(),
-                    64 << 10,
-                    &limits,
-                )
-            }?
-            .is_none()
-        );
+        if let Some(mut alternative) = unsafe {
+            InferenceSession::try_from_device_regions(
+                &symbolic,
+                &weights,
+                host.clone(),
+                provider.clone(),
+                64 << 10,
+                &limits,
+            )
+        }? {
+            let plan = alternative.heterogeneous_plan().unwrap();
+            let owner = plan
+                .partitions
+                .iter()
+                .find(|region| region.nodes.contains(&first[1]))
+                .unwrap();
+            assert!(owner.nodes.contains(&retained) && owner.nodes.contains(&second[0]));
+            assert!(!plan.transfers.iter().any(|edge| edge.value == a));
+            let input = Tensor::from_f32(&[2], &[-1., 4.])?;
+            let outputs = alternative.run(&[("x", &input)])?;
+            assert_eq!(outputs[0].to_vec_f32(), [6., 16.]);
+            assert_eq!(outputs[1].to_vec_f32(), [-1., -4.]);
+            assert_eq!(outputs[2].to_vec_f32(), input.to_vec_f32());
+        }
     } else {
         let host_offers = SourceRegionClaim::query_with_retained_regions(
             host.as_ref(),
-            &symbolic,
+            &source,
             &resolver,
             None,
             &[&first, &second],
         )?;
+        assert_eq!(host_offers.len(), 1);
+        assert_eq!(host_offers[0].node_ids, [retained]);
         // SAFETY: the hardware runner supplied the first-party plugin certified by the caller.
         assert!(matches!(
             unsafe {
@@ -124,10 +154,22 @@ pub unsafe fn check(
                 )
             },
             Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-                if placement_summary.contains("(expanded)")
+                if placement_summary.contains("(a)")
         ));
     }
 
+    let private_extent = if matches!(
+        discovery,
+        CoverDiscovery::SelectedWithPrivateSymbol | CoverDiscovery::AutomaticWithPrivateSymbol
+    ) {
+        let extent = Dim::Symbolic(source.intern_symbol("private_expanded_width"));
+        source
+            .value_mut(expanded)
+            .set_shape(vec![Dim::Static(1), extent]);
+        Some(extent)
+    } else {
+        None
+    };
     let mut cover = if automatic {
         let library = provider.library()?;
         let proposals = nxrt_ep_api::abi::StrictDeviceProbe::source_candidates(
@@ -144,6 +186,20 @@ pub unsafe fn check(
                 .any(|claim| second.iter().all(|id| claim.node_ids.contains(id))),
             "proposal discovery should expose the weighted Device group"
         );
+        if private_extent.is_none() {
+            let proposal = proposals
+                .iter()
+                .find(|claim| claim.node_ids == [first[0]])
+                .expect("provider discovery should offer the source Unsqueeze-11 before compatibility probing");
+            assert_eq!(proposal.input_values, [x]);
+            assert_eq!(proposal.output_values, [expanded]);
+            assert!(
+                !proposals
+                    .iter()
+                    .any(|claim| claim.node_ids.contains(&retained))
+            );
+            assert_eq!(ledger.used(Tier::Device), 0);
+        }
         let cache = nxrt_ir::GraphViewCache::build(&source)?;
         let view = nxrt_ir::GraphView::new(&source, &cache);
         assert!(
@@ -195,12 +251,33 @@ pub unsafe fn check(
         }?
     };
     let plan = cover.heterogeneous_plan().expect("mixed Device placement");
-    assert_eq!(plan.partitions.len(), 3);
+    if let Some(extent) = private_extent {
+        assert_eq!(
+            cover.graph().value(expanded).shape(),
+            [Dim::Static(1), extent]
+        );
+    }
     assert_eq!(plan.node_placement[&retained], nxrt_ep_api::EpId(0));
+    let prefix_on_host = plan.node_placement[&first[0]] == nxrt_ep_api::EpId(0);
+    if automatic && private_extent.is_some() {
+        let prefix = plan
+            .partitions
+            .iter()
+            .find(|region| region.nodes.contains(&first[0]))
+            .unwrap();
+        assert!(prefix.nodes.contains(&first[1]));
+        assert!(!plan.transfers.iter().any(|edge| edge.value == expanded));
+    } else {
+        assert_eq!(plan.partitions.len(), 3);
+        assert!(
+            first
+                .into_iter()
+                .all(|id| plan.node_placement[&id] == nxrt_ep_api::EpId(1))
+        );
+    }
     assert!(
-        first
+        second
             .into_iter()
-            .chain(second)
             .all(|id| plan.node_placement[&id] == nxrt_ep_api::EpId(1))
     );
     assert_eq!(plan.transfers.len(), 2);
@@ -208,9 +285,14 @@ pub unsafe fn check(
         ledger.used(Tier::Device) > 0,
         "the governor owns the compiled Device weights"
     );
+    let (a_from, a_to) = if prefix_on_host {
+        (DeviceType::Cpu, device_type)
+    } else {
+        (device_type, DeviceType::Cpu)
+    };
     assert!(plan.transfers.iter().any(|edge| edge.value == a
-        && edge.from.device_type == device_type
-        && edge.to.device_type == DeviceType::Cpu));
+        && edge.from.device_type == a_from
+        && edge.to.device_type == a_to));
     assert!(plan.transfers.iter().any(|edge| edge.value == root
         && edge.from.device_type == DeviceType::Cpu
         && edge.to.device_type == device_type));
@@ -252,7 +334,55 @@ pub unsafe fn check(
             builder(provider.clone()).build().is_err(),
             "a strict registration alone must not permit Host fallback"
         );
+        let hetero_enabled = match std::env::var("NXRT_HETERO") {
+            Ok(value) => matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            ),
+            Err(std::env::VarError::NotPresent) => true,
+            Err(std::env::VarError::NotUnicode(_)) => false,
+        };
+        if private_extent.is_none() && hetero_enabled {
+            let mut extended = source.clone();
+            let rows = extended.intern_symbol("unused_rows");
+            let unused =
+                extended.create_named_value("unused", DataType::Float32, vec![rows.into()]);
+            extended.add_input(unused);
+            let mut mixed = builder(certified.clone())
+                .model_graph(extended, weights.clone())
+                .build()?;
+            let plan = mixed
+                .heterogeneous_plan()
+                .expect("governed mixed placement");
+            assert_eq!(mixed.graph().inputs(), [x, unused]);
+            assert_eq!(plan.node_placement[&retained], nxrt_ep_api::EpId(0));
+            assert_eq!(plan.node_placement[&second[1]], nxrt_ep_api::EpId(1));
+            assert_eq!(plan.transfers.len(), 2);
+            assert!(plan.transfers.iter().any(|edge| edge.value == a));
+            assert!(plan.transfers.iter().any(|edge| edge.value == root));
+            assert!(
+                plan.partitions
+                    .iter()
+                    .all(|region| !region.inputs.contains(&unused))
+            );
+            let x = Tensor::from_f32(&[2], &[-1., 4.])?;
+            assert!(
+                mixed
+                    .run(&[("x", &x)])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing required graph input 'unused'")
+            );
+            for rows in [2, 3] {
+                let extra = Tensor::from_f32(&[rows], &vec![7.; rows])?;
+                let outputs = mixed.run(&[("x", &x), ("unused", &extra)])?;
+                assert_eq!(outputs[0].to_vec_f32(), [6., 16.]);
+                assert_eq!(outputs[1].to_vec_f32(), [-1., -4.]);
+                assert_eq!(outputs[2].to_vec_f32(), x.to_vec_f32());
+            }
+        }
         for preference in [Some(certified), None] {
+            let needs_replacement_factory = preference.is_none();
             let ordinary = match preference {
                 Some(certified) => builder(certified).build(),
                 None => InferenceSession::builder()
@@ -263,8 +393,15 @@ pub unsafe fn check(
                     })
                     .build(),
             };
-            if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
+            if !hetero_enabled {
                 assert!(ordinary.is_err(), "opt-out must keep strict placement");
+                continue;
+            }
+            if needs_replacement_factory && private_extent.is_some() {
+                assert!(
+                    ordinary.is_err(),
+                    "private symbols cannot authorize a replacement factory"
+                );
                 continue;
             }
             let mut mixed = ordinary?;

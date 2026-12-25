@@ -486,6 +486,15 @@ fn classify_submitted_htod_failure(
     }
 }
 
+pub(crate) fn nvrtc_pointwise_half_headers_available() -> bool {
+    let paths = nvrtc_include_paths();
+    ["cuda_fp16.h", "cuda_bf16.h"].iter().all(|header| {
+        paths
+            .iter()
+            .any(|path| Path::new(path).join(header).is_file())
+    })
+}
+
 fn nvrtc_include_paths() -> Vec<String> {
     let mut candidates = Vec::<PathBuf>::new();
     for variable in ["CUDA_HOME", "CUDA_PATH"] {

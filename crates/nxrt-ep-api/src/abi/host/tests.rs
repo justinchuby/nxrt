@@ -2076,6 +2076,139 @@ fn projects_graph_and_records_fused_claim_boundaries() {
     assert_eq!(claims[0].output_values, vec![z]);
 }
 
+fn unpriced_group(nodes: Vec<NodeId>, owns_initializers: bool) -> FusedGroup {
+    FusedGroup {
+        nodes,
+        owns_initializers,
+        lowered_work: None,
+    }
+}
+
+#[test]
+fn device_region_work_is_atomic_and_stays_with_its_claim() {
+    use crate::abi::device_region_work::{
+        API_VERSION, NxrtDeviceKernelWorkV1, NxrtDeviceRegionWorkApiV1,
+    };
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([1]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    let z = graph.create_named_value("z", DataType::Float32, static_shape([1]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![z]);
+    let first = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]));
+    let second = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
+    let host = HostGraph::new(&graph, None, None).unwrap();
+    let mut nodes = [ptr::null(); 2];
+    let mut table = ptr::null();
+    let mut support = HostSupportInfo::default();
+    let path = Path::new("fixture");
+    // SAFETY: Live host graph, writable arrays, and the known Native query.
+    unsafe {
+        check_status(
+            path,
+            "Graph_GetNodes",
+            host_graph_get_nodes(host.as_ort_graph(), nodes.as_mut_ptr(), nodes.len()),
+        )
+        .unwrap();
+        let query = (*ort_api()).GetExecutionProviderApi.unwrap();
+        check_status(
+            path,
+            "GetExecutionProviderApi",
+            query(c"nxrt.device_region_work".as_ptr(), API_VERSION, &mut table),
+        )
+        .unwrap();
+        let api = &*table.cast::<NxrtDeviceRegionWorkApiV1>();
+        assert_eq!(api.version, API_VERSION);
+        assert_eq!(
+            api.struct_size as usize,
+            size_of::<NxrtDeviceRegionWorkApiV1>()
+        );
+        let add_nodes_with_work = api.add_nodes_with_work.unwrap();
+        let valid = NxrtDeviceKernelWorkV1 {
+            bytes_moved: 32,
+            flops: 1,
+            compute_onnx_type: DataType::Float32.to_onnx(),
+            launch_count: 2,
+        };
+        let mut previous = HostSupportInfo::default();
+        let ordinary = host_ep_graph_support_info_add_nodes_to_fuse(
+            ptr::from_mut(&mut previous).cast(),
+            nodes.as_ptr().add(1),
+            1,
+            ptr::null(),
+        );
+        check_status(path, "AddNodesToFuse", ordinary).unwrap();
+        let invalid = NxrtDeviceKernelWorkV1 {
+            compute_onnx_type: 0,
+            ..valid
+        };
+        let mixed = [valid, invalid];
+        let rejected = add_nodes_with_work(
+            ptr::from_mut(&mut previous).cast(),
+            nodes.as_ptr(),
+            1,
+            ptr::null(),
+            mixed.as_ptr(),
+            mixed.len(),
+        );
+        assert!(
+            check_status(path, "add_nodes_with_work", rejected)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid ONNX compute type")
+        );
+        assert_eq!(previous.fused_groups, [unpriced_group(vec![second], false)]);
+        {
+            let work = [crate::KernelStructure::from_bytes(32)
+                .with_flops(1)
+                .with_compute_dtype(DataType::Float32)
+                .with_launch_count(2)];
+            assert!(
+                crate::abi::device_region_work::try_publish(
+                    &ort::OrtApi::default(),
+                    ptr::from_mut(&mut support).cast(),
+                    &nodes[..1],
+                    ptr::null(),
+                    &work,
+                )
+                .unwrap()
+                .is_none()
+            );
+            assert!(support.fused_groups.is_empty());
+            let accepted = crate::abi::device_region_work::try_publish(
+                &*ort_api(),
+                ptr::from_mut(&mut support).cast(),
+                &nodes[..1],
+                ptr::null(),
+                &work,
+            )
+            .unwrap()
+            .expect("Native host supports Device work reporting");
+            check_status(path, "add_nodes_with_work", accepted).unwrap();
+        }
+        let copied = support.complete_lowered_work().unwrap();
+        assert_eq!(copied[0].bytes_moved, 32);
+        assert_eq!(copied[0].flops, Some(1));
+        assert_eq!(copied[0].compute_dtype, Some(DataType::Float32));
+        assert_eq!(copied[0].launch_count, 2);
+        let ordinary = host_ep_graph_support_info_add_nodes_to_fuse(
+            ptr::from_mut(&mut support).cast(),
+            nodes.as_ptr().add(1),
+            1,
+            ptr::null(),
+        );
+        check_status(path, "AddNodesToFuse", ordinary).unwrap();
+    }
+    assert!(support.complete_lowered_work().is_none());
+    drop(host);
+    graph.node_mut(first).set_runtime_artifact(Arc::new(0));
+    support.exclude_runtime_artifacts(&graph).unwrap();
+    assert_eq!(support.fused_groups, [unpriced_group(vec![second], false)]);
+    assert!(support.complete_lowered_work().is_none());
+}
+
 fn strict_device_port_order_fixture() -> (Graph, SubgraphClaim, [nxrt_ir::ValueId; 2]) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 21);
@@ -2106,7 +2239,7 @@ fn strict_device_port_order_fixture() -> (Graph, SubgraphClaim, [nxrt_ir::ValueI
     let split = graph.insert_node(split);
     crate::abi::device::Partition::new(&graph).expect("valid strict Device contract");
     let support = HostSupportInfo {
-        fused_groups: vec![(vec![add, split], true)],
+        fused_groups: vec![unpriced_group(vec![add, split], true)],
     };
     let [(claim, owns_initializers)]: [(SubgraphClaim, bool); 1] = support
         .into_claims_with_ownership(&graph, EpId(0))
@@ -2160,7 +2293,7 @@ fn strict_device_ports_allow_only_unused_initializers_not_unused_runtime_inputs(
     crate::abi::device::Partition::new(&graph).expect("unused weights do not require bindings");
     assert!(crate::abi::device::referenced_initializers(&graph).is_empty());
     let mut claims = HostSupportInfo {
-        fused_groups: vec![(claim.node_ids, false)],
+        fused_groups: vec![unpriced_group(claim.node_ids, false)],
     }
     .into_claims(&graph, EpId(0));
     crate::abi::device::canonicalize_complete_claim(&graph, &mut claims).unwrap();
@@ -2824,12 +2957,18 @@ fn capability_reclaims_keep_fresh_work_and_reject_mixed_opaque_boundaries() {
     let existing = graph.insert_node(compiled);
     let fresh = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![z]));
     let mut independent = HostSupportInfo {
-        fused_groups: vec![(vec![existing], true), (vec![fresh], false)],
+        fused_groups: vec![
+            unpriced_group(vec![existing], true),
+            unpriced_group(vec![fresh], false),
+        ],
     };
     independent.exclude_runtime_artifacts(&graph).unwrap();
-    assert_eq!(independent.fused_groups, vec![(vec![fresh], false)]);
+    assert_eq!(
+        independent.fused_groups,
+        [unpriced_group(vec![fresh], false)]
+    );
     let mut mixed = HostSupportInfo {
-        fused_groups: vec![(vec![existing, fresh], true)],
+        fused_groups: vec![unpriced_group(vec![existing, fresh], true)],
     };
     let error = mixed
         .exclude_runtime_artifacts(&graph)
@@ -2843,7 +2982,7 @@ fn capability_reclaims_keep_fresh_work_and_reject_mixed_opaque_boundaries() {
     );
     assert_eq!(
         mixed.fused_groups,
-        vec![(vec![existing, fresh], true)],
+        [unpriced_group(vec![existing, fresh], true)],
         "a refused capability result is not partially changed"
     );
 }

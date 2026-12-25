@@ -336,6 +336,9 @@ fn check_operator_coverage(
     defer_model_functions: bool,
 ) -> Result<()> {
     let graph_claims = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
+    if !ordered_probe && !defer_model_functions && !ep.device_id().is_host_accessible() {
+        reject_managed_device_strings(graph, opset_graph, ep, Some(&graph_claims))?;
+    }
     for (node_id, node) in graph.nodes().iter() {
         if ordered_probe
             && !ep.device_id().is_host_accessible()
@@ -449,6 +452,42 @@ fn check_operator_coverage(
                     &format!("{scope}/node#{}/{attribute}", node_id.0),
                     defer_model_functions,
                 )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn reject_managed_device_strings(
+    graph: &Graph,
+    opset_graph: &Graph,
+    ep: &dyn ExecutionProvider,
+    claims: Option<&nxrt_ep_api::GraphKernelClaims>,
+) -> Result<()> {
+    // Managed strings have no Device representation, even at a shape that
+    // ordinary kernel admission would defer until execution.
+    for (node_id, node) in graph.nodes().iter() {
+        if super::host_strings::uses_managed_strings(graph, node) {
+            return Err(RuntimeError::unsupported_op(
+                node,
+                node_id,
+                effective_opset(opset_graph, node),
+                ep.name(),
+                super::host_strings::MANAGED_STRING_DEVICE_DECLINE,
+            ));
+        }
+    }
+    if !graph.subgraphs().is_empty() {
+        let owned;
+        let claims = if let Some(claims) = claims {
+            claims
+        } else {
+            owned = nxrt_ep_api::GraphKernelClaims::query(ep, graph)?;
+            &owned
+        };
+        for ((owner, _), body) in graph.subgraphs() {
+            if !claims.contains(*owner) {
+                reject_managed_device_strings(body, opset_graph, ep, None)?;
             }
         }
     }

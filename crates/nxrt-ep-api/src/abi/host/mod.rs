@@ -21,8 +21,8 @@ pub(super) mod kvp;
 mod tests;
 
 pub(super) use c_api::{
-    OrtChar, check_compute_status, check_status, host_create_status, host_default_logger, ort_api,
-    ort_api_base, release_status, status_error,
+    OrtChar, add_graph_support_claim, check_compute_status, check_status, host_create_status,
+    host_default_logger, ort_api, ort_api_base, release_status, status_error,
 };
 #[allow(unused_imports)]
 pub(super) use graph_view::since_version;

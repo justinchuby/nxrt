@@ -20,18 +20,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use memmap2::Mmap;
+pub use nxrt_ir::is_ep_context_op;
 use nxrt_ir::{Attribute, Graph, Node, NodeId, ValueId};
 
 use crate::{LoaderError, pathsafe::guarded_join};
-
-/// The op type of an EPContext node. Shared with the writer so the dump
-/// path never re-invents the literal.
-pub(crate) const EP_CONTEXT_OP: &str = "EPContext";
-/// The (single, non-aliased) domain EPContext nodes live in. The shape-inference
-/// registry only normalises the default ONNX domain (`ai.onnx` ⇄ `""`); there is
-/// no `com.microsoft` alias to normalise, so an exact match is correct.
-/// Shared with the writer (opset import + node domain).
-pub(crate) const MS_DOMAIN: &str = "com.microsoft";
 
 /// Attribute names. Shared between the load path (this module) and the
 /// dump path (`crate::writer`) so both sides key on identical strings.
@@ -181,11 +173,6 @@ impl<'g> EpContextNode<'g> {
             _ => None,
         }
     }
-}
-
-/// Whether `(op_type, domain)` identifies a `com.microsoft::EPContext` node.
-pub fn is_ep_context_op(op_type: &str, domain: &str) -> bool {
-    op_type == EP_CONTEXT_OP && domain == MS_DOMAIN
 }
 
 /// Read a non-empty string attribute, returning `None` when absent, empty, or

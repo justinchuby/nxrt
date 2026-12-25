@@ -76,6 +76,26 @@ an operational failure in a selected mixed plan remains terminal.
 Automatic and ordered Host covers retain the same source graph and
 initializer store from discovery through compilation. A declined cover
 returns the untouched source to ordinary placement.
+With retained work, a Host plugin can query uncovered source cuts even if
+it offered nothing on the full source. New offers must reproduce the same
+ordered claim at Compile. Projected cuts keep immutable initializers in the
+source boundary without promoting them to graph inputs. One discovery
+runtime per Host registration serves those probes; each callback gets a
+fresh graph projection and support-info handle.
+An unused symbolic input can remain in a Host session's signature without
+being bound to a region. Calls still supply and validate it. Inputs read
+through lexical captures, inputs forwarded as outputs, and inputs sharing
+symbols with region results still require fixed ports.
+When pins fix every Host node's owner, controlled discovery also reserves
+nodes pinned to a different provider before requesting residual offers.
+The reservation does not authorize execution or require those nodes to
+belong to one fused region.
+For partially pinned, region-only cohorts, controlled discovery tries the
+original offers first. If none forms a complete cover within the modeled
+ceilings, it can retry with the other providers' pins reserved.
+Explicit resource-admitted Host placement can make the same retry before
+its admission callback sees a cover. A resource veto or error does not
+start another discovery pass.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an
@@ -90,6 +110,9 @@ when the graph cannot split; all effective pins must agree. Explicit resource
 admission can compare such offers across providers without splitting the
 graph. The provider compiles the bodies under the same Host resource scope.
 A partial offer cannot turn a control-flow body into a region boundary.
+In Host cover planning with pins or exclusions, a hardware limit on a required
+owner is reported before asking for offers when there is no standalone
+alternative. An unassigned node can still be covered by another provider.
 For both automatic and ordered selection, legacy
 boundary checks run before accepted Host offers compile. A legacy boundary
 decline may retry ordinary placement; a compiled-region failure is terminal.
@@ -123,7 +146,22 @@ entire graph without a legacy whole-graph or standalone kernel. When no
 higher-priority region has been selected, a valid whole offer takes
 precedence over that provider's overlapping partial offers. With mixed
 placement enabled, the cover can also span configured EPs and the CPU
-fallback. If an ordered list includes a discrete device and legacy discovery
+fallback. A provider that declares `requires_closed_source_regions` must
+offer ordinary source work as a region; a positive leaf capability cannot
+admit it during scoring or prevent portable function expansion when placement
+falls back to leaves. Only providers allowed by the active exclusion and
+exclusive controls can retain calls on that leaf path. Runtime artifacts
+keep their separate admission path. Explicit strict opset conversion also
+checks region offers rather than leaf support for these providers. For Host
+extraction those offers must include all required source inputs and escaping
+results. Providers that report privately lowered runtime ports keep their
+existing binding contract.
+A plugin with a compiling-only CPU fallback still permits a mixed cover, but
+cannot offer standalone CPU leaf kernels for unclaimed source nodes. QNN also
+requires region offers when it has no standalone Host fallback. When asked for
+alternatives around retained regions, QNN lowers only the uncovered source
+cuts and keeps immutable initializers out of the invocation inputs.
+If an ordered list includes a discrete device and legacy discovery
 finds only the implicit completion CPU, the Host providers can still offer a
 complete cover in their original slots. This does not replace a whole
 fallback or a caller resource scope. Managed-string splits for a CUDA primary
@@ -159,9 +197,15 @@ probe. After all whole candidates decline, an opted-in governed Device can
 retry with closed Host regions if legacy discovery cannot cover the graph.
 The same retry is allowed when legacy discovery only finds the implicit
 completion CPU or proposes an unusable split: one that requires an unsupported
-transfer or assigns a graph-backed claim to a standalone kernel. These
-recoveries require no configured whole fallback or CUDA primary and do not
-supplant an executable legacy split.
+transfer or assigns a graph-backed claim to a standalone kernel. A refusal
+from the legacy splitter's static geometry requirement also permits a retry:
+the governed cover must prove that symbolic extents stay private behind fixed
+ports. These recoveries require no configured whole fallback or CUDA primary
+and do not supplant an executable legacy split.
+The `governed_rocm_retries_ordered_cover_with_private_symbols` hardware test
+checks the unpinned route on ROCm: an `Abs` region hands one fixed tensor to a
+Native CPU `NonZero → Shape` region. The coordinate count can change at run
+time without becoming a transfer port.
 The retry uses the Device provider's original CPU context. If a fallback is
 configured, it must be that exact context; otherwise the context must be a
 provider in the caller's ordered list. The implicit completion CPU is not
@@ -170,19 +214,35 @@ After the Host cover search, a plain-source ordered list made entirely of
 compile-only providers with Host-facing bindings can try the governed
 Device/Host cover before legacy mixed discovery. Such a list cannot form an
 extracted split, and its implicit completion CPU is not authorized to execute
-alone. This shortcut requires no terminal whole fallback; a clean decline
-still uses legacy discovery for diagnostics.
-In plain-source legacy mixed discovery with multiple providers, compile-only
-providers are not queried for leaf coverage. They still report their decline
-for the first uncovered node if no cover is found. The legacy cost-aware
-scorer also excludes these providers and uses their compile-only contract to
-explain the rejection rather than invoking a leaf probe. This does not change
-compiled-cover pricing.
-This keeps both original provider slots and requires mixed placement without
-shared weights. An already governed Device may complete a cover under the
-caller's resource scope: its original Host context and all compiled regions
-use the same prepared envelope without opening a replacement Device factory.
-The GPU-free
+alone. This shortcut requires no terminal whole fallback. If no closed
+cover is admitted, the session reports the primary provider's whole-graph
+decline without retrying per-node discovery.
+An equivalent custom-domain source can try the Device cover before legacy
+discovery as well, including private symbolic shapes behind proved fixed cuts.
+If the cover declines, the session keeps the existing diagnostic without
+repeating the Device retry.
+When ordered Host cover discovery is eligible on plain source and all
+requested candidates offer only compiled Host regions, an explicit Host
+fallback can still complete retained regions. If that closed cover declines,
+the fallback tries the whole graph directly: no requested provider can
+contribute a standalone region to a legacy split or retry a resident Device
+cover. The same rule applies to unprepared custom-domain source without live
+function calls.
+When both the requested providers and the configured fallback are compile-only,
+an eligible governed Device can retry with its exact Host context before
+whole fallback without running legacy per-node discovery. This applies to
+unprepared custom-domain source as well as standard source. For known-rank
+symbolic tensors, a compile-only Host fallback still tries the whole graph
+first. Only a clean preparation decline permits a governed Device retry
+with proved fixed cuts; if no cover is admitted, the original decline is
+returned. Other unsupported geometry keeps the whole-fallback path.
+`governed_rocm_recovers_private_symbols_after_whole_host_fallback_declines`
+exercises this path with the configured fallback in the final Host slot.
+Ordered Device/Host recovery keeps both original provider slots and requires
+mixed placement without shared weights. An already governed Device may
+complete a cover under the caller's resource scope: its original Host context
+and all compiled regions use the same prepared envelope without opening a
+replacement Device factory. The GPU-free
 `ordered_governed_cover_keeps_the_caller_resource_envelope` regression checks
 this path separately, including rejection of a different Host context in the
 same resource domain.
@@ -191,12 +251,387 @@ listed-CPU route against Native CPU on a real ROCm device, including both
 transfers and lease retirement. A GPU-free fixture checks the same placement
 trigger and preserves the mixed opt-out, exact context matching, and explicit
 whole fallback. Its Device regions use ordinary compute and flush, not batching.
+
+Plain sources can use the default ONNX and `ai.onnx.ml` domains without
+model-local function calls or runtime artifacts. Unused function declarations
+remain in the source catalog and count toward source load limits. Function
+legalization queries only live call sites to decide which functions to expand.
+Placement and selected-execution admission check ordinary operator coverage.
+Exposed managed strings introduced by expansion still require Host storage,
+even when their shapes are symbolic.
+The Native Host compiler can expand declined straight-line calls inside
+an isolated offer. It preserves the original claim and ordered ports,
+then checks the expanded body against the same storage and state rules.
+Explicit placement can compare closed Host covers for unprepared custom-domain
+source when all eligible providers are compile-only. Owners and pins still
+apply to the original source nodes. A fixed or exclusive compile-only Host
+reports the cover's boundary or coverage error instead of falling back to a
+generic missing-leaf diagnostic. A fixed strict Device likewise reports
+unsupported source geometry after validating the caller's pins.
+An unpinned or partially pinned governed Device and its exact compile-only
+Host context can also compete for such a cover, using the Device's confirmed
+claims. Partial pins propagate across non-fixed edges that cannot be cut;
+conflicting owners on such an edge still decline before compilation.
+With mixed placement disabled, one effective compile-only owner pin can
+instead require that provider to prove a complete custom-source cover.
+The `governed_rocm_selects_unpinned_custom_source_cover` hardware test checks
+this path with ROCm `Abs` feeding Native CPU `pkg.torch.aten::linalg_inv`.
+The `governed_cuda_completes_partially_pinned_custom_source_cover` test checks
+partial CUDA/Host pins with a private symbolic coordinate tensor on Host.
+Run it with mixed placement enabled.
+Under explicit placement control with no pins, compile-only Host providers
+can select closed offers for a flat graph with model-local calls before
+compatibility legalization. A budget-only expansion check charges the
+live calls cumulatively against the session's limits without changing the
+source or querying providers. A clean decline or an unproven budget leaves
+the compatibility path available.
+An exclusive Native CPU cover can retain a verified GGUF call without
+charging its unused portable body expansion.
+For nested graphs, the legalization budget counts one catalog copy per
+inheriting child; a child with its own catalog does not copy its parent's.
+Explicit node-ID pins can constrain these Host covers in the original source
+coordinates. Pins based on structure retain their compatibility path because
+they may match nodes introduced by expansion. With mixed placement disabled,
+one effective compile-only Host pin can select a complete cover on that owner.
+Ordinary ordered placement can also use those closed Host offers after
+whole-provider probes decline, when all requested providers are compile-only
+Host compilers and mixed placement is enabled.
+With mixed placement disabled, the ordered retry can still select multiple
+closed offers from one compile-only Host provider. The same cumulative
+expansion proof is reused across provider trials on that source, but offers
+from different providers never combine.
+A sole compile-only Host provider with no configured fallback can also retry
+its original flat source with live calls after a clean whole-provider decline.
+A successful ordinary program still wins; a failed accepted compile does not retry.
+For a fixed strict Device owner, the plugin can verify live function calls and
+offer the original whole source without going through legacy leaf admission.
+Unverified calls and structural pins keep the compatibility path.
+With mixed placement disabled, one effective source-node pin can fix the
+whole strict Device owner for a verified function graph.
+The fixed ROCm Q8 source-budget tests check exclusive and exact node-ID
+assignment with a sole strict ROCm provider, against Native CPU.
+`partial_rocm_pin_keeps_a_verified_q8_cover_under_the_opt_out` checks the
+single-owner rule with a competing CPU and an unpinned tail.
+With mixed placement enabled, a compile-only cohort can also compare closed
+split covers if every live function call is pinned to one Device that verifies
+it natively. The Host remainder has no calls to expand and can keep private
+symbolic values behind proved fixed cuts.
+`governed_cuda_keeps_a_pinned_q8_function_with_a_private_host_tail` checks this
+CUDA/Native CPU cover against the source budget and one fixed transfer.
+If live calls are pinned to both owners, the compile-only cover audits the
+Host calls cumulatively while leaving verified Device calls unexpanded.
+A failed audit leaves compatibility placement available.
+`governed_cuda_charges_only_portable_host_calls_in_a_pinned_q8_cover` checks
+this boundary with two Host calls on a physical CUDA/CPU cover.
+With no pins, a compile-only cohort can search closed covers of a flat live
+function source after the full portable expansion audit. Whole and Host-first
+priority remain unchanged; no unassigned call is exempted from the audit.
+Verified packed calls with ownable initializer metadata can appear in raw
+Device proposals. These proposals still need exact region confirmation.
+Device-first recovery can leave an entire raw offer to Host when its ports
+cannot bind static Device tensors or its members violate a pin or hardware
+constraint. It still checks the complete cut and never splits a provider offer.
+Host completion filters out offers that expose symbolic ports or split
+private shape relations. It can retry overlapping Host offers without
+requiring every interior value to have a fixed shape.
+Raw Device proposals that are not schedulable as indivisible regions fail
+with an error before any offer is filtered out or confirmed.
+First-party exporters group ordinary proposals around existing packed offers
+so the two sets remain schedulable together. In this proposal-only mode, a
+node that fails dtype, shape, or source initializer ownership admission does
+not discard a supported neighbor. Ordinary ORT claims keep their existing
+admission rules.
+An optional Host-first trial skips a cut before reserving Device confirmations
+if its ports or private shape relations are invalid, or if a live call cannot
+be retained on Device. Another Host cut can still be tried.
+Within a partially pinned Host-then-Device search, a clean exact decline is
+reused for later complements and identical raw cuts. Only the cut that
+actually declined is skipped; untried cuts can still confirm. A decline
+matches ordered invocation ports, not the position of an owned initializer
+in the source claim.
+Exact confirmations before that decline stay available to later compatible
+covers, including raw recovery. Reuse requires the same source members and
+ordered source ports, including owned initializer positions. It does not
+spend another confirmation slot.
+When pins fix every owner, a clean Device decline can trigger a bounded query
+for smaller offers inside that cut. The provider must offer and confirm a
+complete cover of those same pinned members. Other confirmed cuts stay
+intact, and explicitly selected region boundaries are still exact.
+The pinned plan retains the selected Device admissions. Compile uses the
+original ordered ports and checks the same registration's stream capability
+without running a second placement discovery batch.
+The exact batch must fit the remaining budget before confirmation starts.
+A clean decline returns slots for cuts that were not attempted.
+A clean exact decline can likewise leave that raw offer to Host while
+confirming the rest, provided the batch fits the remaining probe budget and
+the resulting cover still honors every pin. When there are more raw offers
+than confirmation slots, keep those required by pins or hardware constraints
+and fill the remaining slots in provider order. A single whole-source offer is not
+reprobed here. Several disjoint offers may cover the entire source and spend
+one confirmation probe per offer even if all confirm and leave no Host remainder.
+When Device-first offers overlap a Host pin and no earlier offer completes
+the cover, reserve Host-pinned nodes and let the Device provider explore
+convex source remainders. These queries spend the same probe budget as
+other optional proposals. Exact confirmations and clean declines from the
+first raw batch still apply to matching cuts in the retry.
+Query remainders with required Device nodes before optional remainders,
+and protect the confirmation slots needed by eligible required offers.
+Automatic Device discovery retains the legacy singleton probe for unadvertised
+regions. Neither singleton recovery nor coalescing retries a declined raw
+offer with identical membership and ordered invocation ports. Reordering
+provider-owned initializers alone does not change those ports. For
+static Device registrations, a boundary without a nonempty, addressable
+static Device tensor representation does not spend an exact confirmation
+probe. Private symbolic interiors can still be part of a fixed cut.
+If automatic discovery's initial Device offers leave a hole the Host
+cannot fill, a governed provider can offer multi-node regions inside
+uncovered cuts. Confirmed Device offers stay intact. The residual
+proposals and exact confirmations spend the remaining probe budget.
+An accepted whole Device graph needs one capability callback before Compile;
+only a pre-Compile decline can start an automatic cut search.
+Automatic discovery skips a whole-membership hint when it would repeat
+that decline with the same ordered invocation ports and initializer scope.
+Ordered mixed recovery reuses a recorded whole-graph decline from the same
+governed Device registration, without reusing any unconfirmed cut offers.
+The cut search opens its exact Device runtime only when a candidate passes
+geometry checks. Device-first batches and governed static discovery reuse
+that runtime across confirmations, including retained remainders. Each
+callback receives a fresh projection, and discovery never invokes Compile.
+The generic source-region query can also return the independently confirmed
+offers of a mixed-capable governed static provider after a whole-graph
+or retained-remainder decline. A confirmed remainder stays intact even if
+another remainder declines. Raw discovery sees only the declined remainder;
+raw queries across several declined remainders share a proposal-only
+runtime. Each new offer confirms on its exact source boundary using a
+separate ordinary runtime. Even an offer for all
+the same nodes can confirm when its invocation ports differ, such as when it
+does not bind an unused declared input. This recovery does not synthesize
+singleton cuts.
+An unused symbolic input can remain in a governed mixed session's signature
+without being bound or transferred to any Device cut. Calls still supply
+and validate that input; used inputs and exported outputs keep their
+fixed-port checks. `governed_rocm_discovers_mixed_device_cover` exercises
+this boundary on ROCm with two input extents and unchanged transfer edges.
+Explicit whole-program discovery and EPContext export continue to require
+a complete Device offer, including for the primary provider when using a
+disk cache.
+Automatic discovery and controlled Device-first recovery also skip offers
+containing a live function the strict Device ABI cannot retain, before
+spending exact confirmation probes.
+Governed first-party Device adapters also try private lowering for up to eight
+older standard ONNX singletons not already claimed, in source order. This
+check uses only the declarations of owned source initializers, not their
+payloads. A supported node that needs a bounded immutable shape operand
+can be offered separately from its neighbors. Exact confirmation reads and
+validates the operand before Compile. Governed ROCm uses this path for
+`Unsqueeze` with authored axes, preserving the source initializer slot.
+Earlier attribute-based schemas still use private conversion.
+`governed_cuda_recovers_an_unpinned_q8_call_with_a_retained_host_tail` checks
+this recovery on hardware with a retained-only portable Native CPU call.
+After whole providers decline in an ordered cohort of compile-only providers
+with no terminal fallback, a flat live-function source can also try a governed
+Device/Host cover after a cumulative portable expansion audit. Device cuts
+may retain only calls whose canonical declaration and body the exact image
+verifies. Within each projected scope, or one batch of flat exact cuts,
+repeated calls without attributes reuse this verification for the same
+function identity and effective opset. Each cut still confirms separately.
+Other calls can stay in closed Host regions. A clean miss leaves
+the original compatibility path available.
+After function legalization, legacy priority and scored discovery skip
+compile-only leaf queries for ordinary source nodes. Only runtime
+artifacts and markers, including `EPContext`, use provider leaf admission so
+missing or invalid artifacts retain their diagnostics. The artifact does not
+enable leaf probing for its source neighbors.
+With one provider and no preselected
+regions, executor-owned structural operators still work, but do not grant the
+provider standalone coverage of adjacent tensor operators. Preselected Host
+regions must be disjoint and schedulable and declare a closed, addressable
+boundary before any fallback provider is queried. An output consumed by an
+unassigned node must still be declared. Symbolic values and their shape
+relations can remain private but cannot span a retained region and its
+unassigned remainder. The final cover still checks every region, with no
+change to compiled-cover pricing.
+When an explicit placement control applies to plain source and all eligible
+Host providers are compile-only, there is no standalone assignment to preserve.
+Complete closed covers can compete without independent singleton offers.
+With `NXRT_HETERO=0`, an eligible unpinned compile-only Host cohort can still
+select a complete cover, but every selected region must use the same
+provider. Effective pins to a single compile-only Host provider likewise
+restrict the entire cover to that slot, even if the pins name only part of
+the graph. With fixed source geometry and an unconstrained Host allocator,
+a modeled ceiling on the pinned owner can reject the entire assignment
+before discovery; other owners' budgets retain their existing behavior.
+If the bounded search hits its limit, an exact whole offer can
+still win from a provider allowed by the ownership rules. The opt-out does
+not make individually offered pieces into a cross-provider cover.
+An unpinned governed Device cohort with its original compile-only Host can
+likewise compare complete all-Host and all-Device covers under the opt-out,
+without querying mixed alternatives. Missing costs still preserve priority.
+In an unpinned priority search, an admitted cover does not depend on
+independent Compile certification from later Device slots. If the search
+reaches an uncertified Device proposal, it keeps compatibility placement
+rather than skipping that slot.
+The trusted CUDA and ROCm whole-cover fixtures can run with `NXRT_HETERO`
+unset or set to `0`. Their synthetic calibration checks owner selection,
+not throughput. `governed_cuda_whole_cover_keeps_default_capture` checks
+warmup, recording, and replay for a selected all-Device cover without an
+explicit capture request.
+`governed_rocm_prices_a_mixed_cover_with_a_host_negation_tail` compares an
+unpinned whole Host offer with a mixed ROCm/Host cover. If Host-first search
+finds no split in an unpinned priority or calibrated search, the planner can
+use Device source proposals and ask Host to offer the remainder. It confirms
+the exact cuts before Compile and uses the existing Device probe budget.
+Priority search never replaces an admitted Host-first cover.
+It tries Host-first across all eligible Device candidates before starting
+Device-first recovery, which uses the remaining budget for that candidate.
+The same priority phases apply to partial pins; a Device-first proposal must
+honor every resolved owner.
+A fully pinned Device/Host cover for a flat, statically sized source can
+also honor a modeled ceiling on the Device owner. An oversized assignment
+is rejected before Compile without redistributing work. The modeled ceiling
+does not replace the Device's governed allocation check or admit a
+constrained Host allocator.
+For unpinned or partially pinned placement on the same kind of source, an
+effective Device ceiling (caller limit, reported capacity, or sampled
+remaining bytes) lets the planner skip over-budget covers before pricing and
+try the next offer without moving pinned work. Where Device-first
+recovery is enabled, a rejected Host-first cover does not suppress it.
+For unpinned priority search, a whole-Device assignment that already exceeds
+the modeled ceiling does not query the plugin. Mixed alternatives for that
+Device remain eligible.
+Once the cohort is certified, an over-budget required assignment is
+rejected before querying candidate cuts: adding more nodes cannot reduce
+deduplicated initializer bytes or peak modeled activation bytes.
+A raw proposal and its exact-cut confirmation consume separate probes.
+Recovery does not query the Device when only one probe remains.
+The `governed_rocm_recovers_unpinned_custom_source_after_host_first_declines`
+test runs this recovery on ROCm with a retained-only Native CPU compiler.
+For calibrated partial pins, that proposal may also discover a Device
+region around a Host pin or extend a Device region beyond pinned nodes,
+even if a Host-first split was admitted. The alternative must honor every
+resolved pin and must not duplicate an admitted cover. Already confirmed
+Device cuts can be reused without treating different Host partitions as
+equivalent.
+When the current best cover is fully priced, Device-first discovery also
+requires calibrated Device dispatch overhead: an unpriced dispatch
+cannot displace that cover.
+The fixture's synthetic link costs distinguish the one public upload and
+the one Device-to-Host edge; missing calibration or an expensive readback
+keeps the whole Host cover.
+On a strict Device plan, effective partial pins to one Device slot also
+require that slot to cover the graph when mixing is disabled. A modeled
+ceiling on that governed owner can reject the entire assignment when the
+source has fixed geometry; it does not enable a split. The original factory,
+geometry, and resource admission rules still apply. The plan cannot enlist
+Host regions to complete its cover.
+The placement report distinguishes explicitly pinned regions from regions
+that inherit the pinned provider because mixed placement is disabled.
+The session test suite runs these opt-out cases in a separate process so the
+rest of the suite retains its normal placement settings.
+For example, dense FP32 `Relu` and `Sqrt` can carry comparable lowered work
+from both the CPU Host compiler and a governed CUDA registration. For CPU
+and ROCm, comparable work includes dense FP32 `Abs` and `Sqrt`, plus dense, equal-shape
+FP32 `Add`, `Sub`, and `Mul`. The CPU Host compiler also reports dense FP32
+`Neg`.
+If that comparison cannot admit a cover, it reports the region discovery
+or selection failure instead of retrying standalone placement.
+An intermediate with symbolic extents does not force whole-graph placement:
+it can stay private to a selected region with fixed ports. A symbolic port
+or a shape symbol or relation spanning regions still prevents that cut.
+Without an explicit lowered-cost comparison, a compile-only cohort keeps
+its first admitted cover and does not request optional work estimates, even
+when pins constrain the cover. During cost comparison, if the first admitted
+cover has unknown or lower-bound cost, it keeps priority even over a later
+priced cover; missing work is not estimated from the source nodes.
+Resource, geometry, and graph-ownership checks still
+apply. A partial pin filters incompatible offers; unpinned nodes in the
+selected fused region stay with the pinned node. If a partial pin rules out
+an exclusive provider, a compile-only cohort can still choose a closed
+cover without proving independent node assignments. The existing resource
+checks and standalone comparison safeguards still apply.
+A sole compile-only Host already fixes ownership: default explicit control can
+select its complete cover, including multiple regions on that provider with
+mixed placement disabled. It reports a rejected tensor cover directly,
+including when exclusions leave one compile-only Host. When exactly one
+provider is configured, the executor can still handle its own structural
+operators through the existing whole-session path.
+
 A whole-graph assignment from the
 planner is binding. Only the assigned provider may offer a private Host
-root or compile the graph. An already
+root or compile the graph. A standard Device factory may enumerate its own
+ordinal during whole-Device compilation. The placement report records that
+compiled device rather than the plugin's Host tensor binding, without a
+separate probe or replacement factory. A caller-bound ordinal is still
+checked, and unreported lowered work stays unknown. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
+A fixed, compile-only governed Device owner can also accept a modeled
+ceiling for a flat, statically sized source with an unconstrained Host
+allocator. The planner checks the fixed assignment before requesting cuts, without
+changing the governed allocation limit or inferring ownership while mixed
+placement is enabled.
+A strict static Device may admit a whole program with fixed public ports,
+static initializers, and private tensors with symbolic extents or undeclared
+rank. The plugin owns that internal geometry. A tensor of undeclared rank
+must have a known element type and cannot cross a cut.
+If the caller fixes a strict Device owner for a plain tensor graph without
+budget or soft placement controls, an incompatible public boundary is
+reported before querying region coverage.
+If the whole program declines, an
+already governed static registration can look for cuts, but compiles only a
+complete cover with fixed ports and no source shape symbol or relationship
+spanning regions. The same proof applies to caller-selected exact cuts and
+to the Device remainder derived around selected Host regions. A private symbol
+does not authorize a replacement factory.
+When hard pins fix every source node to an already governed static Device or
+its exact compiling Host context, explicit placement can admit closed offers
+for those assignments without asking for standalone kernels. This path
+requires fixed cut ports, region-local symbols and shape relations, no
+additional memory ceiling, and the original provider resource authority. It
+does not spill pinned work, enlist another provider, or open a replacement
+factory. When those are the only eligible providers and both require closed
+regions, partial pins need not name both owners. An all-Host cover needs
+no Device capability query. In an all-Device cover, the exact Host context
+supplies allocation and transfer authority without executing any regions.
+Pins keep non-fixed tensor edges together. If pins in a compile-only cohort
+would cut one of these edges, placement names the value and conflicting
+providers before querying region coverage. If pins fix a Device/Host cut,
+placement reports incompatible hardware or geometry, a declined Device offer,
+an incomplete Host remainder, or a resident value needing an ordered stream
+directly. A trial cover can still decline so
+another owner or cut can be considered. For work still
+unassigned, the planner tries the entire remainder with each provider in
+order. With an explicit cost model and `optimization=none`, it compares
+complete lowered region and transfer totals for both whole-remainder
+assignments and bounded split alternatives when those totals are known.
+Explicit placement can also use this search without pins or with multiple
+governed static Device registrations. For work not fully pinned, every
+non-excluded provider must belong to this cohort: the one compile-only Host
+registration or a governed static Device configured for mixed placement
+with that exact Host. Pinned and calibrated comparisons certify independent
+Compile batches before searching; unpinned priority searches certify each
+Device when they reach its proposal. If any slot needs a
+separate placement memory ceiling or governed Host custody, this search
+does not replace existing placement.
+The planner tries whole-remainder owners in provider order, then searches
+each eligible Device's split alternatives in order. Every proposal uses at
+most one Device registration and never introduces a Device-to-Device
+transfer. If no comparable costs are available, the first admitted cover
+wins without standalone scoring.
+The totals include pageable uploads and readbacks for ordinary Host-facing
+Device I/O. A public result already materialized for a Host consumer uses
+that mirror; it does not incur another readback. Missing or lower-bound
+estimates cannot replace the priority winner. The plan reports public copies
+and a cost-selected cover separately from inter-provider transfers and
+partition pin rationale.
+The split search covers Host pins before adding optional Host offers, then
+asks Device to confirm the exact complement. Device pins reserve nodes
+without forcing them into one region. Recovery can try other Host selections
+covering the pins or leave optional work to Device. Without a comparable
+priority cover, the first admitted cover wins; the split search then runs
+only if no provider can take the entire remainder. Split alternatives for
+each Device share its probe budget, and no region compiles before selection.
 When the placement planner has only one possible owner, a Device provider
 with a bound ordinal and no separate planning budget or resource scope
 proves coverage during session construction. This includes a sole configured
@@ -210,11 +645,18 @@ A standard factory with a caller-supplied hardware candidate already has
 a bound ordinal and does not authorize a probed replacement. Under an
 explicit whole-graph assignment, a standard factory must claim the whole
 graph on its original registration.
-An eligible exclusive Host assignment without a finite budget can keep a
-complete set of declared regions instead of probing standalone ops. Pins must
+An eligible exclusive Host assignment can keep a complete set of declared
+regions instead of probing standalone ops. For a compile-only, non-governed
+Host owner with a flat, statically sized source, a finite ceiling still uses
+the placement estimate (deduplicated initializer bytes plus modeled peak
+activation bytes). Exceeding it rejects the assignment before querying offers;
+it never spills pinned work or promises an actual allocation bound. Pins must
 name the assigned provider. The planner validates their source references
 before discovery without splitting offers. The session compiles those same
-offers against their original source and initializer store. Placement reports
+offers against their original source and initializer store. A compile-only
+assignment reports an incomplete or incompatible cover without retrying
+standalone kernels. Forwarding-only graphs and sole-provider structural
+execution retain their existing executor paths. Placement reports
 price declared lowered work under required-only preparation (`optimization=none`);
 without matching work and calibration, estimates remain unknown rather than
 per-node guesses.
@@ -223,15 +665,33 @@ Host cover does not require mixed placement or a calibrated estimate.
 A fixed-shape provider can keep symbolic intermediates inside a declared
 Host region with static, addressable ports. A symbolic value that crosses
 a region boundary still requires specialization before placement.
-With mixed placement enabled, a pinned Host assignment can also use
-this path when every eligible provider can compile closed offers and
-there is no finite placement budget, governed Host allocation, or soft
-placement preference. A fully pinned graph queries only assigned providers.
+With mixed placement enabled, a pinned Host assignment can also use this path
+when every eligible provider can compile closed offers and no governed Host
+allocation or soft placement preference applies. A fully pinned graph queries
+only assigned providers. For a flat, statically sized source with non-governed
+compile-only owners, a finite ceiling on a region owner uses the same modeled
+footprint check. When owners compete, the tightest of the caller ceiling,
+reported capacity, and sampled remaining bytes rejects over-budget complete
+covers before pricing or compilation so another cover can win without moving
+pinned work. Controlled Host placement checks the required owners' minimum
+footprint before requesting offers. If no cover fits the modeled ceiling,
+search may retry discovery once around partial pins. A caller resource veto or error does not start
+another discovery pass. The bounded search still gives unreached exact whole
+offers a trial if it exhausts its ordinary search.
+Bounded Host cover search and priority recovery count identical offers from
+the same provider only once. Different ordered members, ports, or
+lowered-work estimates remain alternatives.
+Host-first mixed discovery also counts each distinct Host invocation once
+before searching for Device complements. A work estimate alone does not
+create a different invocation.
+This does not bypass a budget or governor on the shared Host allocation owner.
 For unpinned work, every non-excluded candidate must meet the same eligibility
-requirements. When multiple providers compete for a partially pinned graph,
-the planner requires an independent closed offer for every hardware-eligible
-assignment of unpinned nodes. Pinned nodes can use a schedulable set of closed
-offers containing only work pinned to each offering provider. Without that
+requirements. When multiple providers compete for a partially pinned graph
+that still has standalone alternatives, the planner requires an independent
+closed offer for every hardware-eligible assignment of unpinned nodes.
+Pinned nodes can use a schedulable set of closed
+offers containing only work pinned to each offering provider. Repeated
+invocations do not spend extra trials in that proof. Without that
 baseline, the existing planner remains in charge. A cover admitted this way
 instead of through independent pinned offers must also have a complete cost
 estimate to replace legacy placement.
@@ -239,22 +699,27 @@ Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
-supplies a cost model and requests `optimization=none`. The complete cover
-must have a calibrated estimate, not just a lower bound; otherwise the
-existing planner remains in charge. For a graph with private control-flow bodies,
-the comparison requires an exact whole offer from every eligible owner instead
-of independent node offers. It compares the declared whole programs without cuts
-or transfers, even when mixed placement is disabled.
-An unpinned graph without model-local function calls or exclusive candidates can
-also compare exact whole offers when its Host ports are fixed and a private
-dynamic edge prevents independent offers. Exclusive providers retain their
+supplies a cost model and requests `optimization=none`. If the search must
+replace a standalone baseline, the complete cover must have a calibrated
+estimate, not just a lower bound; otherwise the existing planner remains in
+charge. A graph with private control-flow bodies uses exact whole offers
+without cuts or transfers, even when mixed placement is disabled. A missing
+whole offer only keeps the existing planner in charge when there is a
+standalone baseline to preserve.
+When standalone alternatives must be preserved, an unpinned graph without
+model-local function calls or exclusive candidates can also compare exact
+whole offers when its Host ports are fixed and a private dynamic edge
+prevents independent offers. Exclusive providers retain their
 existing whole-offer path. An unused symbolic result does not disable split comparison.
-This keeps budgeted or governed allocation on its existing path and can run
-with mixed placement disabled. An unpriced priority cover leaves legacy
-placement in charge; an unpriced alternative cannot displace a priced winner.
+That whole-offer shortcut keeps budgeted or governed allocation on its existing
+path and can run with mixed placement disabled. An unpriced priority cover
+leaves legacy placement in charge on that path. Compile-only cohorts can still
+select an unpriced split cover by priority.
 With mixed placement enabled, providers requiring exclusive ownership can
 also compete on an unpinned graph with exact whole offers. Their partial offers
-never enter a mixed cover. A missing exact offer keeps legacy placement, and
+never enter a mixed cover. In a compile-only cohort, an exclusive provider
+without an exact offer declines without blocking other covers. Otherwise a
+missing exact offer keeps legacy placement, and
 the other providers still require independent coverage. If mixed search
 reaches its trial limit, it gives each unreached whole-program provider one
 trial. Only a strictly better comparable estimate displaces the best cover
@@ -311,8 +776,12 @@ placement summaries price the physical copies that were actually selected.
 
 For required-only explicit Host covers, the linked CPU provider reports
 modeled tensor traffic and work for privately prepared bodies consisting only
-of dense FP32 `Add` and `Relu`, which the required CPU passes do not fuse.
+of dense FP32 `Add`, `Sub`, `Mul`, `Abs`, `Neg`, `Relu`, and `Sqrt`, which the
+required CPU passes do not fuse in these bodies.
 The report lists each kernel in execution order with no Device launches.
+After private function expansion, unused declarations do not prevent
+pricing the lowered body. Any live function call still leaves the offer
+unpriced.
 Broadcasting, unknown geometry, or an unmodeled kernel leaves the entire
 offer unpriced.
 
@@ -338,7 +807,10 @@ The comparison rejects memory ceilings and soft preferences rather than
 pretending to price memory it does not know. It neither rediscovers nor
 compiles the offers. A calibrated alternative must be strictly faster
 to displace a priced priority cover; missing work, lower bounds, and ties
-preserve priority. `HostRegionOffers::search` can enumerate alternatives from
+preserve priority. An explicit placement report sets `selected_by_region_cost`
+only when a complete calibrated cover displaces the first admitted one.
+Direct pins still explain ownership in the partition rationale.
+`HostRegionOffers::search` can enumerate alternatives from
 the same snapshot, using provider order at each uncovered source node. It
 bounds the additional trials, skips unschedulable covers, and checks memory
 and residency with the caller's admission callback before comparing costs.
@@ -378,14 +850,34 @@ estimate collected for the same offer during the search. It honors
 trials on mixed covers and never retries a failed accepted compile on another
 cover.
 
-The highest-priority provider that supports a node owns it. Unsupported-by-all
-errors report the node/domain/opset, provider order, and each provider's decline
-reason. Quantized GEMM prefill is no longer a forced CPU case: implemented CUDA
-prefill kernels remain on CUDA, and CPU receives only nodes that the selected
-accelerator provider genuinely declines.
-The native priority adapter keeps already selected regions intact when forming
-later leaf-backed offers. It leaves later regions split if grouping them would
-create a cycle in the selected execution graph.
+Native priority placement selects whole offers in provider order.
+Unsupported-by-all errors report the node/domain/opset, provider order, and
+each provider's decline reason. Quantized GEMM prefill is no longer a forced
+CPU case: implemented CUDA prefill kernels remain on CUDA, and CPU receives
+only work that the selected accelerator provider genuinely declines.
+The legacy score path also consumes closed singleton offers from the
+compatibility adapter rather than calling standalone admission itself.
+It preserves legacy ranking and can coalesce selected same-owner singletons.
+When placement legalizes model-local calls, the same compatibility offer can
+retain a legacy call. The adapter does not authorize ordinary model-local
+calls for compile-only providers; those providers must offer a graph-backed
+region to retain the call instead of using portable expansion.
+The legacy strict-conversion comparison uses the same singleton adapter
+with the resolved old or new opset, including in nested scopes. A compile-only
+provider's converted operators still need graph-backed region evidence.
+For Host extraction, an offer must have both a complete source boundary and
+schedulable membership; ports alone cannot justify an opset upgrade.
+For legacy registrations, the compatibility adapter checks standalone
+capability and returns closed offers to placement. It keeps already selected
+regions intact and leaves later offers split if grouping them would create a
+cycle in the execution graph. The adapter rejects ordinary source nodes
+without a standalone probe when the provider requires closed source regions.
+Prepared runtime artifacts and exact EPContext markers keep their runtime
+compatibility checks.
+
+The compile-only CPU also validates each batch before retaining it for the
+next storage mode. If the batch would create a cycle, it keeps the first
+schedulable alternatives in provider order.
 
 For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
 whole offers from providers exposing a Host region compiler. It keeps those
@@ -401,8 +893,9 @@ without expanding model-local functions. The first compatible offer wins;
 missing boundary ports, overlaps, and cycles leave the affected nodes eligible
 for later offers or leaf providers. If the last Host provider's greedy
 selection leaves gaps, a bounded search tries its alternative whole offers
-for the remaining nodes without changing earlier assignments. A candidate
-that exposes a symbolic boundary or violates shape relations is skipped.
+for the remaining nodes without changing earlier assignments. A complete
+greedy selection that exposes a symbolic boundary or violates shape
+relations can also backtrack to another complete set of offers.
 This also applies when completing automatic Device offers with a Host fallback.
 When automatic or ordered Host discovery uses only Host compilers and
 greedy placement is incomplete, a bounded retry can keep a contribution from
@@ -606,6 +1099,11 @@ An unaligned view is staged. A forwarded output must own its storage when the
 loan ends. Bind each graph input exactly once, either as a feed or through an
 external binding. Only the argument positions can be reused between calls.
 
+The Drift workflow's manual `metal_boundaries_only` option checks the
+Native CPU / Metal handoff on one macOS runner. It verifies shared bindings
+for compatible funded backing and explicit transfers when the CPU allocation
+context differs, even if both providers report the same `DeviceId`.
+
 For stable addresses, allocate through the session with the original graph
 names. The session selects the actual region allocator. Pass these bindings
 to `run_with_device_bindings` on the session or its execution lane. A bound
@@ -706,6 +1204,10 @@ Once the regions are ordered, preparation resolves each input to the
 caller's current input, a resident value, or a planned transfer. Only the
 first consumer on a destination requests a copy. A shared Host edge keeps
 the producer's allocation and owner.
+The shared mock plugin exercises the same closed cover with both allocator
+relationships. A fork of the plugin's configured CPU context borrows both
+boundaries with no planned transfers. An independent CPU at the same device ID
+plans two Host boundary copies.
 
 Native regions borrow dense interior buffers directly from their owners.
 The compiler checks output order before slot-based writes. Inputs carry the
@@ -844,6 +1346,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   sibling lanes record independently on the same mixed program. Retiring
   and dropping the verify lane leaves the primary replaying, and outputs
   already returned to the caller remain valid.
+  The GPU-free `declined_verify_recording_keeps_primary_replay_and_allows_explicit_retry`
+  fixture checks a separate case: a clean verify recording decline leaves
+  the primary replaying, while an explicit verify retry reuses its prepared
+  bindings and does not change outputs published by either lane.
 - `enable_fixed_sequence_reuse` cancels a pending default recording and
   keeps fixed eager execution, including eligible cuts that cross an earlier
   eager release. It does not retire already captured graphs.

@@ -224,9 +224,11 @@ fn place_graph(
             [(nxrt_ep_api::EpId(0), ep.as_ref())];
         crate::restore_ep_context_nodes(graph, model_dir, &eps)?;
     }
-    let expanded = !exclusive
-        && crate::legalize_declined_model_functions(graph, ep, limits, executor_owns_node)?;
-    if exclusive || expanded {
+    let has_function_calls = !exclusive && crate::contains_model_function_calls(graph);
+    if has_function_calls {
+        crate::legalize_declined_model_functions(graph, ep, limits, executor_owns_node)?;
+    }
+    if exclusive || has_function_calls {
         reject_unsupported_operators(graph, ep.as_ref(), ordered_probe, false)?;
     }
     let ep_pass_nodes_after = graph.num_nodes();

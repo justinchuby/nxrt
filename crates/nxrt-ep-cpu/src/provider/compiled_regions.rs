@@ -294,6 +294,7 @@ impl CpuExecutionProvider {
         let boundary = OrtGraphView::new(&view);
         let mut covered = HashSet::new();
         let mut selected: Vec<(SourceRegionClaim, TensorBodyOutputStorage)> = Vec::new();
+        let mut rejected_cycle = false;
         for storage in [
             TensorBodyOutputStorage::CallerProvided,
             TensorBodyOutputStorage::KernelOwned,
@@ -305,34 +306,73 @@ impl CpuExecutionProvider {
             let offers = self
                 .discover_compiled_regions(graph, &retained, storage, scope)
                 .map_err(|error| failure(format!("discovering {storage:?} Host offers"), error))?;
-            for offer in offers {
+            let occupy = |offer: &SourceRegionClaim, covered: &mut HashSet<NodeId>| {
                 if offer.node_ids.iter().any(|id| covered.contains(id)) {
-                    continue;
+                    return Ok(false);
                 }
-                if !boundary.exact_source_ports(&offer) {
+                if !boundary.exact_source_ports(offer) {
                     return Err(decline(
                         "CPU compiler did not offer exactly the escaping source boundary; supply all and only the region's external inputs and escaping outputs".into(),
                     ));
                 }
                 covered.extend(offer.node_ids.iter().copied());
-                selected.push((offer, storage));
+                Ok(true)
+            };
+            let mut batch = Vec::new();
+            for (index, offer) in offers.iter().enumerate() {
+                if occupy(offer, &mut covered)? {
+                    batch.push(index);
+                }
             }
+            let schedulable = |batch: &[usize]| {
+                boundary.source_regions_are_schedulable(
+                    retained
+                        .iter()
+                        .copied()
+                        .chain(batch.iter().map(|&index| offers[index].node_ids.as_slice())),
+                )
+            };
+            if !batch.is_empty() && !schedulable(&batch) {
+                for index in batch.drain(..) {
+                    for id in &offers[index].node_ids {
+                        covered.remove(id);
+                    }
+                }
+                for (index, offer) in offers.iter().enumerate() {
+                    if !occupy(offer, &mut covered)? {
+                        continue;
+                    }
+                    batch.push(index);
+                    // Uncovered nodes already act as singleton vertices.
+                    if offer.node_ids.len() > 1 && !schedulable(&batch) {
+                        rejected_cycle = true;
+                        batch.pop();
+                        for id in &offer.node_ids {
+                            covered.remove(id);
+                        }
+                    }
+                }
+            }
+            let mut batch = batch.into_iter().peekable();
+            selected.extend(
+                offers.into_iter().enumerate().filter_map(|(index, offer)| {
+                    batch.next_if_eq(&index).map(|_| (offer, storage))
+                }),
+            );
             if covered.len() == graph.num_nodes() {
                 break;
             }
         }
         if let Some((id, node)) = graph.nodes().iter().find(|(id, _)| !covered.contains(id)) {
+            let cycle = if rejected_cycle {
+                " after rejecting cyclic CPU offers"
+            } else {
+                ""
+            };
             return Err(decline(format!(
-                "source node #{} '{}' ({}) is not covered; use explicit mixed placement or a provider that compiles the complete graph",
+                "source node #{} '{}' ({}) is not covered{cycle}; use explicit mixed placement or a provider that compiles the complete graph",
                 id.0, node.name, node.op_type,
             )));
-        }
-        if !boundary.source_regions_are_schedulable(
-            selected.iter().map(|(offer, _)| offer.node_ids.as_slice()),
-        ) {
-            return Err(decline(
-                "the selected CPU regions do not form an acyclic cover; select a schedulable set of source regions".into(),
-            ));
         }
         let mut retained_initializers = HashSet::new();
         let replacements = selected
@@ -594,10 +634,7 @@ impl HostRegionCompiler for CpuExecutionProvider {
             return Ok(None);
         };
         // Do not price only the outer nodes of a program with nested work.
-        if lowered.num_nodes() == 0
-            || !lowered.subgraphs().is_empty()
-            || !lowered.model_functions.is_empty()
-        {
+        if lowered.num_nodes() == 0 || !lowered.subgraphs().is_empty() {
             return Ok(None);
         }
         let order = lowered.topological_order().map_err(|error| {
@@ -610,11 +647,18 @@ impl HostRegionCompiler for CpuExecutionProvider {
             .map(|id| {
                 let node = lowered.node(id);
                 // CPU scoped passes still run under required-only compilation.
-                // A body containing only Add and Relu cannot trigger their
+                // These standalone arithmetic bodies cannot trigger scoped
                 // fusions; other bodies need a report from after those passes.
                 if node.has_runtime_artifact()
                     || !node.is_default_domain()
-                    || !matches!(node.op_type.as_str(), "Add" | "Relu")
+                    || (!lowered.model_functions.is_empty()
+                        && lowered
+                            .model_functions
+                            .contains_key(&nxrt_ir::ModelFunctionKey::from_node(node)))
+                    || !matches!(
+                        node.op_type.as_str(),
+                        "Add" | "Sub" | "Mul" | "Abs" | "Neg" | "Relu" | "Sqrt"
+                    )
                 {
                     return None;
                 }

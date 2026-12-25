@@ -128,6 +128,18 @@ macro_rules! binary_factory {
         /// Factory (no attributes).
         pub struct $factory;
         impl KernelFactory for $factory {
+            fn lowered_host_work(
+                &self,
+                graph: &nxrt_ir::Graph,
+                node: &Node,
+            ) -> Option<nxrt_ep_api::KernelStructure> {
+                if matches!($variant, BinOp::Sub | BinOp::Mul) {
+                    super::flops::dense_f32_pointwise_work(graph, node, 2)
+                } else {
+                    None
+                }
+            }
+
             fn create(&self, _node: &Node, shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
                 Ok(Box::new(BinaryKernel {
                     op: $variant,
@@ -2140,22 +2152,43 @@ pub struct UnaryKernel {
     flops: Option<u64>,
 }
 
+impl UnaryKernel {
+    fn from_shapes(op: UnOp, shapes: &[Vec<usize>]) -> Self {
+        Self {
+            op,
+            flops: super::flops::elementwise_flops(shapes),
+        }
+    }
+}
+
 macro_rules! unary_factory {
     ($factory:ident, $variant:expr) => {
         /// Factory (no attributes).
         pub struct $factory;
         impl KernelFactory for $factory {
             fn create(&self, _node: &Node, shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-                Ok(Box::new(UnaryKernel {
-                    op: $variant,
-                    flops: super::flops::elementwise_flops(shapes),
-                }))
+                Ok(Box::new(UnaryKernel::from_shapes($variant, shapes)))
             }
         }
     };
 }
 
-unary_factory!(SqrtFactory, UnOp::Sqrt);
+pub struct SqrtFactory;
+
+impl KernelFactory for SqrtFactory {
+    fn lowered_host_work(
+        &self,
+        graph: &nxrt_ir::Graph,
+        node: &Node,
+    ) -> Option<nxrt_ep_api::KernelStructure> {
+        super::flops::dense_f32_pointwise_work(graph, node, 1)
+    }
+
+    fn create(&self, _node: &Node, shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        Ok(Box::new(UnaryKernel::from_shapes(UnOp::Sqrt, shapes)))
+    }
+}
+
 unary_factory!(ErfFactory, UnOp::Erf);
 unary_factory!(TanhFactory, UnOp::Tanh);
 

@@ -19,6 +19,21 @@ pub(crate) struct BorrowedWeight<'a> {
     pub bytes: &'a [u8],
 }
 
+impl BorrowedWeight<'_> {
+    pub(crate) fn matches_metadata(&self, fact: &nxrt_ir::TensorData) -> bool {
+        if self.dtype != fact.dtype || self.dims != fact.dims || self.bytes.len() != fact.data.len()
+        {
+            return false;
+        }
+        if cfg!(target_endian = "little") {
+            return self.bytes == fact.data.as_slice();
+        }
+        let mut bytes = self.bytes.to_vec();
+        metadata_to_little_endian(self.dtype, &mut bytes, true);
+        bytes == fact.data.as_slice()
+    }
+}
+
 // A cold-path optimization budget, not a restriction on executable tensors.
 const MAX_METADATA_BYTES: usize = 512;
 const MAX_METADATA_RANK: usize = 64;
@@ -655,12 +670,7 @@ impl OutboundGraphReader {
         let mut seen = HashSet::new();
         for id in graph.nodes().values().flat_map(|node| node.input_values()) {
             let value = graph.value(id);
-            if value
-                .name
-                .as_ref()
-                .is_some_and(|name| self.constant_initializer_names.contains(name))
-            {
-                self.ownable_initializer(id)?;
+            if self.source_initializer_ownership(id)? {
                 if seen.insert(id) {
                     constants.push(id);
                 }
@@ -695,27 +705,26 @@ impl OutboundGraphReader {
             .iter()
             .flat_map(|&node| self.graph.node(node).input_values())
         {
-            if self
-                .graph
-                .value(id)
-                .name
-                .as_ref()
-                .is_some_and(|name| self.constant_initializer_names.contains(name))
-            {
-                self.ownable_initializer(id)?;
-                owns = true;
-            }
+            owns |= self.source_initializer_ownership(id)?;
         }
         Some(owns)
     }
 
-    fn ownable_initializer(&self, id: ValueId) -> Option<()> {
+    /// Nonconstant values need no ownership; unusable constant declarations decline.
+    pub(crate) fn source_initializer_ownership(&self, id: ValueId) -> Option<bool> {
+        let value = self.graph.value(id);
+        if !value
+            .name
+            .as_ref()
+            .is_some_and(|name| self.constant_initializer_names.contains(name))
+        {
+            return Some(false);
+        }
         if self.graph.inputs().contains(&id) || !self.graph.initializers().contains_key(&id) {
             return None;
         }
-        let value = self.graph.value(id);
         let dims = nxrt_ir::as_static_shape(value.tensor_shape()?)?;
-        (Self::weight_layout(value.dtype(), dims)?.bytes != 0).then_some(())
+        (Self::weight_layout(value.dtype(), dims)?.bytes != 0).then_some(true)
     }
 
     fn weight_layout(dtype: DataType, dims: Vec<usize>) -> Option<MetadataLayout> {
@@ -876,6 +885,35 @@ impl OutboundGraphReader {
         unsafe { self.device_rewrite_metadata_from_api(crate::status::host_api(), graph) }
     }
 
+    /// Identify a shape operand the strict Device planner can inspect at exact
+    /// confirmation. This checks the declaration, not the operand contents.
+    pub(crate) fn owned_shape_operand(
+        &self,
+        node: &nxrt_ir::Node,
+    ) -> Option<(ValueId, Vec<usize>)> {
+        let opset = node.local_opset()?;
+        let supported = match node.op_type.as_str() {
+            "Unsqueeze" => crate::shared_shapes::native_shape_operands(node) == Some(&[1][..]),
+            "Squeeze" => opset >= 13 && node.attr("axes").is_none(),
+            "Reshape" => opset >= 5,
+            _ => false,
+        };
+        if !node.is_default_domain() || !supported {
+            return None;
+        }
+        let id = node.inputs().get(1).copied().flatten()?;
+        if !self.graph.is_constant_initializer(id) {
+            return None;
+        }
+        let value = self.graph.value(id);
+        let dims = nxrt_ir::as_static_shape(value.tensor_shape()?)?;
+        if value.dtype() != DataType::Int64 || dims.len() != 1 {
+            return None;
+        }
+        let layout = bounded_metadata_layout(DataType::Int64, dims)?;
+        (layout.bytes != 0).then_some((id, layout.dims))
+    }
+
     /// Bounded metadata for owned immutable rank-1 `Int64` shape operands that
     /// strict Device planning resolves without a runtime host read: `Reshape`
     /// shapes and input-based `Squeeze`/`Unsqueeze` axes.
@@ -890,26 +928,9 @@ impl OutboundGraphReader {
             .graph
             .nodes()
             .values()
-            .filter(|node| {
-                let opset = node.local_opset().unwrap_or(0);
-                node.is_default_domain()
-                    && match node.op_type.as_str() {
-                        "Unsqueeze" => {
-                            crate::shared_shapes::native_shape_operands(node) == Some(&[1][..])
-                        }
-                        "Squeeze" => opset >= 13 && node.attr("axes").is_none(),
-                        "Reshape" => opset >= 5,
-                        _ => false,
-                    }
-            })
-            .filter_map(|node| node.inputs().get(1).copied().flatten())
-            .filter(|id| owned.contains(id) && self.graph.is_constant_initializer(*id))
-            .filter_map(|id| {
-                let value = self.graph.value(id);
-                let name = value.name.as_deref()?;
-                let dims = nxrt_ir::as_static_shape(value.tensor_shape()?)?;
-                (value.dtype() == DataType::Int64 && dims.len() == 1).then_some((name, dims))
-            })
+            .filter_map(|node| self.owned_shape_operand(node))
+            .filter(|(id, _)| owned.contains(id))
+            .filter_map(|(id, dims)| Some((self.graph.value(id).name.as_deref()?, dims)))
             .collect::<HashMap<_, _>>();
         if names.is_empty() {
             return Ok(HashMap::new());

@@ -341,6 +341,20 @@ macro_rules! math_factory {
         /// Factory (no attributes).
         pub struct $factory;
         impl KernelFactory for $factory {
+            fn lowered_host_work(
+                &self,
+                graph: &nxrt_ir::Graph,
+                node: &Node,
+            ) -> Option<nxrt_ep_api::KernelStructure> {
+                if !matches!($variant, MathOp::Abs | MathOp::Neg)
+                    || !node.attributes.is_empty()
+                    || !node.overload.is_empty()
+                {
+                    return None;
+                }
+                super::flops::dense_f32_pointwise_work(graph, node, 1)
+            }
+
             fn create(&self, node: &Node, _shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
                 Ok(Box::new(UnaryMathKernel {
                     op: $variant,

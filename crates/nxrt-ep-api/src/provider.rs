@@ -2345,6 +2345,13 @@ pub trait ExecutionProvider: Send + Sync {
         layouts: &[TensorLayout],
     ) -> KernelMatch;
 
+    /// Whether a source node may become executable once private lowering
+    /// receives a bounded, immutable shape operand. Only a proposal: normal
+    /// exact confirmation must still prove all geometry and kernel bindings.
+    fn can_lower_with_owned_shape_operand(&self, _node: &Node, _opset: u64) -> bool {
+        false
+    }
+
     /// Query one node through an immutable structural graph lens.
     ///
     /// This compatibility adapter allocates metadata arrays before calling
@@ -3534,6 +3541,14 @@ pub trait ExecutionProvider: Send + Sync {
         false
     }
 
+    /// Require closed region offers when placing ordinary source graph work.
+    /// The planner must not use standalone kernel capability as a substitute
+    /// for an offer. Direct dispatch and executor artifacts have separate
+    /// contracts. Legacy leaf providers leave this unset.
+    fn requires_closed_source_regions(&self) -> bool {
+        false
+    }
+
     /// Optional downcasting seam for session-level wrapper inspection (e.g.
     /// host-side EPContext cache key derivation).
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -3692,6 +3707,14 @@ pub trait ExecutionProvider: Send + Sync {
         _source: &Graph,
     ) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
         Ok(None)
+    }
+
+    /// Describe the complete Device work of an admitted private lowering, in
+    /// execution order, without compiling kernels or allocating Device resources.
+    /// Report only the recipe that Compile will use, excluding transfers at the
+    /// outer region boundary. Return `None` if any lowered work is unknown.
+    fn lowered_device_region_work(&self, _lowered: &Graph) -> Option<Vec<crate::KernelStructure>> {
+        None
     }
 
     /// Optionally compile a claimed partition as one kernel with the graph's

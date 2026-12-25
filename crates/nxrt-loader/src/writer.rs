@@ -35,7 +35,8 @@ use nxrt_ir::{Attribute, Graph, Node, NodeId, ValueId};
 
 use crate::LoaderError;
 use crate::encoder::{Model, encode_model};
-use crate::epcontext::{EP_CONTEXT_OP, MS_DOMAIN, attr};
+use crate::epcontext::attr;
+use nxrt_ir::{EP_CONTEXT_DOMAIN, EP_CONTEXT_OP};
 
 /// Configuration for the EPContext dump path.
 ///
@@ -160,7 +161,7 @@ pub fn dump_ep_context(
 
     // EPContext lives in the `com.microsoft` opset; ensure the produced model
     // declares it so it is a valid ONNX model and round-trips through ORT.
-    graph.ensure_opset_import(MS_DOMAIN, 1);
+    graph.ensure_opset_import(EP_CONTEXT_DOMAIN, 1);
 
     // Splicing removes/inserts nodes and updates value edges, but never rewrites
     // graph.outputs: boundary output values survive and the EPContext node
@@ -241,7 +242,7 @@ fn prepare_partition<'a>(
     };
 
     let mut node = Node::new(NodeId(0), EP_CONTEXT_OP, inputs, outputs);
-    node.set_domain(MS_DOMAIN);
+    node.set_domain(EP_CONTEXT_DOMAIN);
     let attrs = &mut node.attributes;
     attrs.insert(
         attr::MAIN_CONTEXT.to_string(),

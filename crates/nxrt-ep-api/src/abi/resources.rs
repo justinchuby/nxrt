@@ -614,12 +614,18 @@ pub(super) unsafe extern "C" fn get_api(
             {
                 super::device_submission::api_ptr()
             }
+            super::device_region_work::API_NAME
+                if version == super::device_region_work::API_VERSION =>
+            {
+                super::device_region_work::api_ptr()
+            }
             _ => {
                 return Err(format!(
-                    "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION}, nxrt.input_backing version {}, nxrt.model_function version {}, or nxrt.device_submission version {}",
+                    "unsupported provider/version; request nxrt resource API version {RESOURCE_API_VERSION}, nxrt.input_backing version {}, nxrt.model_function version {}, nxrt.device_submission version {}, or nxrt.device_region_work version {}",
                     super::input_backing::API_VERSION,
                     super::model_function::API_VERSION,
                     super::device_submission::API_VERSION,
+                    super::device_region_work::API_VERSION,
                 ));
             }
         };

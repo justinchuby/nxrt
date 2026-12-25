@@ -3,7 +3,8 @@ use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, Partition,
     PlacementDecision, PrepareHostFallback, ProviderPlacement, bind_discovered_host_cover,
 };
-use crate::plugin_provider::DevicePlacement;
+use crate::plugin_provider::WholeDeviceAdmission;
+use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
 
 pub(crate) fn compiled_host_fallback(
     host: &Arc<dyn ExecutionProvider>,
@@ -49,6 +50,11 @@ pub(crate) fn compiled_host_fallback(
     Ok(Some(fork))
 }
 
+fn audit_portable_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
+    crate::hetero::is_flat_host_region_source(graph)
+        && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Cold ordered construction reuses the caller's preparation, model path, and load limits"
@@ -67,14 +73,22 @@ pub(super) fn try_build_ordered_host_cover(
     let Some((completion, requested)) = slots.split_last() else {
         return Ok(None);
     };
-    if requested
-        .iter()
-        .any(|slot| !slot.provider.device_id().is_host_accessible())
+    if requested.is_empty()
+        || requested
+            .iter()
+            .any(|slot| !slot.provider.device_id().is_host_accessible())
         || graph
             .nodes()
             .values()
             .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
+    {
+        return Ok(None);
+    }
+    if nxrt_executor::contains_model_function_calls(graph)
+        && (!requested
+            .iter()
+            .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
+            || !audit_portable_host_source(graph, limits))
     {
         return Ok(None);
     }
@@ -130,36 +144,72 @@ pub(super) fn try_build_ordered_host_cover(
     )
 }
 
-pub(super) fn try_build_homogeneous_host_cover(
+pub(super) fn try_build_ordered_homogeneous_host_cover(
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    providers: impl IntoIterator<Item = ProviderPlacement>,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<Option<SessionPlan>> {
+    // Neither the source nor the caller's expansion limits change between providers.
+    let audit = std::cell::OnceCell::new();
+    for provider in providers {
+        let mode = BuildPlacement {
+            selection: Selection::Ordered(provider.ep),
+            hetero_enabled: false,
+            ..mode
+        };
+        if let Some(session) = try_build_homogeneous_host_cover(
+            graph,
+            weights,
+            provider,
+            mode,
+            selected,
+            HomogeneousHostSearch::PreferWhole(&audit),
+        )? {
+            return Ok(Some(session));
+        }
+    }
+    Ok(None)
+}
+
+fn try_build_homogeneous_host_cover(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     provider: ProviderPlacement,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
+    search: HomogeneousHostSearch<'_>,
 ) -> Result<Option<SessionPlan>> {
-    let ordered = matches!(mode.selection, Selection::Ordered(_));
+    let prefer_whole = matches!(search, HomogeneousHostSearch::PreferWhole(_));
     let Some(compiler) = provider.provider.host_region_compiler() else {
         return Ok(None);
     };
-    if mode.require_cuda
-        || mode.preserve_single_opset
-        || selected.node_state_scope.is_some()
-        || selected.shared_weights.is_some()
+    if !allows_host_region_selection(mode, selected)
         || !provider.provider.device_id().is_host_accessible()
-        || (!ordered && compiler.automatic_host_fallback().is_none())
+        || (!prefer_whole && compiler.automatic_host_fallback().is_none())
         || graph
             .nodes()
             .values()
             .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
     {
         return Ok(None);
     }
 
     let limits = &selected.load_limits;
+    if nxrt_executor::contains_model_function_calls(graph) {
+        let HomogeneousHostSearch::PreferWhole(audit) = search else {
+            return Ok(None);
+        };
+        if !crate::placement::compile_only_host_compiler(provider.provider.as_ref())
+            || !*audit.get_or_init(|| audit_portable_host_source(graph, limits))
+        {
+            return Ok(None);
+        }
+    }
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
-    let plan = if ordered {
+    let plan = if prefer_whole {
         crate::hetero::plan_ordered_host_cover(
             graph,
             &mut providers,
@@ -213,6 +263,44 @@ pub(super) fn try_build_homogeneous_host_cover(
     }
 }
 
+enum HomogeneousHostSearch<'a> {
+    PreferWhole(&'a std::cell::OnceCell<bool>),
+    Automatic,
+}
+
+fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironment) -> bool {
+    !mode.require_cuda
+        && !mode.preserve_single_opset
+        && selected.node_state_scope.is_none()
+        && selected.shared_weights.is_none()
+}
+
+pub(super) fn probe_ordinary_host_candidate(
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    provider: &Arc<dyn ExecutionProvider>,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+    fallback: Option<&Arc<dyn ExecutionProvider>>,
+) -> std::result::Result<Executor, SelectedBuildFailure> {
+    // Let ordinary preparation mutate a private copy without changing the
+    // original coordinates needed for closed Host offers.
+    build_selected_for_session_with_failure_phase(
+        graph.as_ref().clone(),
+        Arc::clone(weights),
+        Arc::clone(provider),
+        mode,
+        BuildEnvironment {
+            load_limits: selected.load_limits,
+            node_state_scope: selected.node_state_scope.clone(),
+            fallback_ep: fallback.cloned(),
+            execution_resources: selected.execution_resources.clone(),
+            model_path: selected.model_path.clone(),
+            shared_weights: selected.shared_weights.clone(),
+        },
+    )
+}
+
 fn build_whole_host_with_offer(
     offer: Partition,
     graph: &Arc<Graph>,
@@ -221,21 +309,13 @@ fn build_whole_host_with_offer(
     mode: BuildPlacement,
     selected: &BuildEnvironment,
 ) -> Result<SessionPlan> {
-    // Let ordinary preparation mutate a private copy without changing the
-    // source coordinates of the reserved offer.
-    let ordinary = build_selected_for_session_with_failure_phase(
-        graph.as_ref().clone(),
-        Arc::clone(weights),
-        Arc::clone(&provider.provider),
+    let ordinary = probe_ordinary_host_candidate(
+        graph,
+        weights,
+        &provider.provider,
         mode,
-        BuildEnvironment {
-            load_limits: selected.load_limits,
-            node_state_scope: selected.node_state_scope.clone(),
-            fallback_ep: selected.fallback_ep.clone(),
-            execution_resources: selected.execution_resources.clone(),
-            model_path: selected.model_path.clone(),
-            shared_weights: selected.shared_weights.clone(),
-        },
+        selected,
+        selected.fallback_ep.as_ref(),
     );
     match ordinary {
         Ok(executor) => Ok(SessionPlan::direct(executor)),
@@ -474,7 +554,7 @@ pub(super) fn build_with_placement(
     if ep.requires_exclusive_graph_claim()
         || matches!(environment.placement_mode.selection, Selection::Assigned(_))
     {
-        return build_whole_candidate(graph, weights, ep, environment);
+        return build_whole_candidate(graph, weights, ep, environment, None);
     }
     let graph = Arc::new(graph);
     if !environment.placement_mode.hetero_enabled
@@ -487,6 +567,7 @@ pub(super) fn build_with_placement(
             },
             environment.placement_mode,
             &environment.selected,
+            HomogeneousHostSearch::Automatic,
         )?
     {
         return Ok(exec);
@@ -501,6 +582,50 @@ pub(super) fn build_with_placement(
         placement_mode,
         selected,
     } = environment;
+    if matches!(placement_mode.selection, Selection::Automatic)
+        && allows_host_region_selection(placement_mode, &selected)
+        && selected.fallback_ep.is_none()
+        && crate::placement::compile_only_host_compiler(ep.as_ref())
+        && !graph.model_functions.is_empty()
+        && nxrt_executor::contains_model_function_calls(&graph)
+        && crate::hetero::is_flat_host_region_source(&graph)
+    {
+        return match probe_ordinary_host_candidate(
+            &graph,
+            &weights,
+            &ep,
+            placement_mode,
+            &selected,
+            None,
+        ) {
+            Ok(executor) => Ok(SessionPlan::direct(executor)),
+            Err(SelectedBuildFailure::ProviderPreparation(error)) => {
+                let decline = SessionError::from(error);
+                if !matches!(
+                    decline,
+                    SessionError::Optimize(
+                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                    )
+                ) {
+                    return Err(decline);
+                }
+                tracing::trace!(%decline, "trying a complete Host cover after the sole compiler declined");
+                try_build_homogeneous_host_cover(
+                    &graph,
+                    &weights,
+                    ProviderPlacement {
+                        ep: EpId(0),
+                        provider: ep,
+                    },
+                    placement_mode,
+                    &selected,
+                    HomogeneousHostSearch::PreferWhole(&std::cell::OnceCell::new()),
+                )?
+                .ok_or(decline)
+            }
+            Err(failure) => Err(failure.into_error().into()),
+        };
+    }
     build_selected_for_session(
         Arc::unwrap_or_clone(graph),
         weights,
@@ -522,6 +647,7 @@ fn certified_device_settings<'a>(
     ep: &'a dyn ExecutionProvider,
     mode: BuildPlacement,
     selected: &BuildEnvironment,
+    audited_function_cuts: bool,
 ) -> Result<Option<CertifiedDevice<'a>>> {
     if (mode.require_cuda && ep.device_type() != DeviceType::Cuda)
         || mode.preserve_single_opset
@@ -529,10 +655,7 @@ fn certified_device_settings<'a>(
     {
         return Ok(None);
     }
-    let Some(plugin) = ep
-        .as_any()
-        .and_then(|provider| provider.downcast_ref::<crate::PluginExecutionProvider>())
-    else {
+    let Some(plugin) = resident_device_plugin(ep) else {
         return Ok(None);
     };
     let Some(memory) = plugin.device_placement()? else {
@@ -541,7 +664,8 @@ fn certified_device_settings<'a>(
     let cpu = plugin.host_context();
     // Splitting cannot change the verified function catalog. Shared weights
     // follow the session guard through both Device cuts and Host preparation.
-    let preserve_whole_program = nxrt_executor::contains_model_function_calls(graph);
+    let preserve_whole_program =
+        !audited_function_cuts && nxrt_executor::contains_model_function_calls(graph);
     let can_govern_cuts = match memory {
         DevicePlacement::Whole => false,
         DevicePlacement::Governed(_) => true,
@@ -561,7 +685,7 @@ fn certified_device_settings<'a>(
             DeviceCoverPolicy::WholeDevice(slot)
         }
     };
-    let policy = if let Selection::Assigned(slot) | Selection::Ordered(slot) = mode.selection {
+    let mut policy = if let Selection::Assigned(slot) | Selection::Ordered(slot) = mode.selection {
         single_device(slot)
     } else if matches!(memory, DevicePlacement::Whole)
         // The plugin's allocator still owns its complete program. A different
@@ -586,7 +710,11 @@ fn certified_device_settings<'a>(
         return Ok(None);
     }
     match crate::hetero::validate_device_source(graph, plugin) {
-        Ok(()) => {}
+        Ok(geometry) => {
+            if !geometry.permits_cuts(plugin.is_governed_static_device()) {
+                policy = DeviceCoverPolicy::WholeDevice(policy.device_slot());
+            }
+        }
         Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
             tracing::trace!(%placement_summary, "keeping strict Device placement for this source graph");
             return Ok(None);
@@ -614,6 +742,7 @@ pub(super) fn build_whole_candidate(
     weights: Arc<WeightStore>,
     ep: Arc<dyn ExecutionProvider>,
     environment: SessionBuildEnvironment,
+    whole_decline: Option<&std::cell::OnceCell<String>>,
 ) -> Result<SessionPlan> {
     let Some(CertifiedDevice {
         plugin,
@@ -624,6 +753,7 @@ pub(super) fn build_whole_candidate(
         ep.as_ref(),
         environment.placement_mode,
         &environment.selected,
+        false,
     )?
     else {
         return build_selected_for_session(
@@ -653,7 +783,7 @@ pub(super) fn build_whole_candidate(
     // The strict plugin has no host-side optimization hook. Keep Native
     // operator validation ahead of the first GetCapability, as in selection.
     nxrt_loader::validate_native_operators(&graph)?;
-    let plan = |device, scratch_bytes, policy| {
+    let plan = |device, scratch_bytes, policy, whole| {
         // SAFETY: whole-only placement compiles once. Splitting requires
         // independent Compile batches on this exact pinned image.
         let result = unsafe {
@@ -665,6 +795,7 @@ pub(super) fn build_whole_candidate(
                 scratch_bytes,
                 &build,
                 policy,
+                whole,
             )
         };
         match result {
@@ -677,8 +808,16 @@ pub(super) fn build_whole_candidate(
         }
     };
     let cover = match memory {
-        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy),
-        DevicePlacement::Governed(scratch_bytes) => plan(ep.clone(), scratch_bytes, policy),
+        DevicePlacement::Whole => plan(ep.clone(), usize::MAX, policy, WholeDeviceAdmission::Probe),
+        DevicePlacement::Governed(scratch_bytes) => plan(
+            ep.clone(),
+            scratch_bytes,
+            policy,
+            whole_decline.map_or(
+                WholeDeviceAdmission::Probe,
+                WholeDeviceAdmission::RecordDecline,
+            ),
+        ),
         #[cfg(any(target_os = "linux", all(test, target_os = "macos")))]
         DevicePlacement::Probe { ordinal } => {
             // The standard factory owns its allocations and may support kernels
@@ -688,6 +827,7 @@ pub(super) fn build_whole_candidate(
                 ep.clone(),
                 usize::MAX,
                 DeviceCoverPolicy::WholeDevice(policy.device_slot()),
+                WholeDeviceAdmission::Probe,
             ) {
                 Ok(cover) => return Ok(cover),
                 Err(
@@ -721,7 +861,12 @@ pub(super) fn build_whole_candidate(
                     SessionError::ExecutionProviderUnavailable(reason)
                 });
             };
-            plan(Arc::new(governed), scratch_bytes, policy)
+            plan(
+                Arc::new(governed),
+                scratch_bytes,
+                policy,
+                WholeDeviceAdmission::Probe,
+            )
         }
     };
     cover.map_err(|error| ordered_device_decline(mode.selection, error))
@@ -733,6 +878,8 @@ pub(super) fn try_build_ordered_device_host_cover(
     slots: &[ProviderPlacement],
     mode: BuildPlacement,
     selected: &BuildEnvironment,
+    audit_function_cuts: bool,
+    whole_declines: &[std::cell::OnceCell<String>],
 ) -> Result<Option<SessionPlan>> {
     if !mode.hetero_enabled || mode.require_cuda || selected.shared_weights.is_some() {
         return Ok(None);
@@ -752,7 +899,14 @@ pub(super) fn try_build_ordered_device_host_cover(
     if explicit_mixed_cpu_owner(hosts).is_none() {
         return Ok(None);
     }
-    for slot in requested {
+    if audit_function_cuts
+        && (!crate::hetero::is_unprepared_region_source(graph)
+            || !audit_portable_host_source(graph, &selected.load_limits))
+    {
+        return Ok(None);
+    }
+    debug_assert_eq!(requested.len(), whole_declines.len());
+    for (slot, whole_decline) in requested.iter().zip(whole_declines) {
         let Some(CertifiedDevice {
             plugin,
             memory: DevicePlacement::Governed(scratch_bytes),
@@ -765,6 +919,7 @@ pub(super) fn try_build_ordered_device_host_cover(
                 ..mode
             },
             selected,
+            audit_function_cuts,
         )?
         else {
             continue;
@@ -790,8 +945,8 @@ pub(super) fn try_build_ordered_device_host_cover(
             )?,
         };
         nxrt_loader::validate_native_operators(graph)?;
-        // Rediscover after the whole declines; their temporary offers do not
-        // outlive the probes.
+        // Only a recorded decline from this governed registration can skip
+        // whole admission. Smaller cuts still need exact confirmation.
         // SAFETY: the Governed arm excludes standard factories and certifies
         // independent Compile batches on this exact pinned image.
         let cover = unsafe {
@@ -806,6 +961,11 @@ pub(super) fn try_build_ordered_device_host_cover(
                     host: completion.ep,
                     device: device_slot,
                 },
+                whole_decline
+                    .get()
+                    .map_or(WholeDeviceAdmission::Probe, |reason| {
+                        WholeDeviceAdmission::PreviousDecline(reason)
+                    }),
             )
         };
         match cover {

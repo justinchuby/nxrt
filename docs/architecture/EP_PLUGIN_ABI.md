@@ -224,7 +224,33 @@ without calling Compile. Given already retained source regions, the provider
 can offer complete strict Device claims for the remaining closed components
 in the original graph's IDs. `strict_device_region_offers` binds each offer to
 that provider, its verified graph projection, and the original initializer
-resolver. Compiling a selected offer validates that same complete region
+resolver.
+
+An EP can negotiate `GetExecutionProviderApi("nxrt.device_region_work", 1, …)`
+and use `add_nodes_with_work` in place of `AddNodesToFuse` for a claim. The
+Native host copies the records into the same claim; incomplete Device
+proposals are still not executable. Report the exact lowered memory traffic,
+compute and launches, excluding host-planned transfers. If lowering work is
+unknown or the host lacks the extension, use the standard unpriced claim.
+This is cost metadata, not permission to compile, allocate, or execute.
+The ORT ABI and ordinary claim callback are unchanged.
+ROCm reports nonempty, fixed, equal-shape dense FP32 and FP64 `Add`, `Sub`,
+`Mul`, `Abs`, and `Sqrt` when the entire admitted recipe uses those kernels
+without initializers. Eligible current-opset source uses the same validated
+recipe. Each record describes one actual launch, logical tensor traffic, and
+modeled arithmetic, not measured bandwidth or hardware FLOPs. Other ROCm
+recipes remain unpriced.
+CUDA reports dense, fixed-shape `Relu` and `Sqrt` when the entire admitted
+private lowering consists of those attribute-free standard unary calls
+without overloads or initializers.
+Each dispatch reports a read and write at its FP32, FP16, or BF16 storage
+width, FP32 arithmetic, and one launch. Half storage requires both CUDA
+half headers. The same validated recipe applies to eligible current-opset
+source; partial proposals and other CUDA recipes remain unpriced. For example,
+ordinary governed `Abs` dispatch includes a stream drain, which the launch-only
+report cannot express.
+
+Compiling a selected offer validates that same complete region
 again and never substitutes another offer or provider. The resulting kernel
 supports the existing resident invocation path. Its prebound dispatch path
 also accepts an explicit stream, completed resident inputs, and exclusive

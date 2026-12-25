@@ -259,14 +259,22 @@ tq run bash scripts/hostlock.sh run --owner "$USER" --reason "mixed CUDA capture
 For a correctness check on the same setup, replace the test filter with
 `mixed_cuda_replay_refills_from_published_host_output`. It checks the
 Host-to-Device edge, captured execution on changed inputs, parity with Native
-CPU and the first Host output's lifetime after dropping the lane.
+CPU, and release of the original Device bindings when fixed sequences are
+disabled. The lane then runs eagerly, records a fresh capture, and replays
+with changed inputs while the first Device and Host results remain live.
 
-The eight balanced samples per arm time synchronous calls through output
-publication and drop, not individual GPU kernels. A final repeat exposes
-drift. The paired warm recapture/no-record runs time the whole invocation
-following retirement, not recording alone. Report the ledger's retained
-Device bytes separately from driver overhead or peak memory. The default
-retained lane tries capture once after warming a single certified eager
+The eight balanced steady batches per arm time synchronous calls through
+output publication and drop, not individual GPU kernels. A final repeat
+exposes drift in those batches. One unmeasured pair warms both retirement
+paths. For the warm recapture/no-record pairs, each arm replays the timed
+input and then the alternate input before retiring its live capture on the
+same prepared lane. The pair uses one timed input and alternates which arm runs
+first; after the no-record arm, the probe restores capture outside the timer.
+`pair_position` records the order. The timer brackets the first synchronous
+invocation after retirement through publication, excluding output drop,
+not recording alone. Report paired deltas by order before pooling them, and
+the ledger's retained Device bytes separately from driver overhead or peak
+memory. The default retained lane tries capture once after warming a single certified eager
 batch that covers all Device work. This probe does not justify extending
 that default to larger cuts or generalizing the timings to models.
 Use `SessionExecutionLane::enable_fixed_sequence_reuse()` before recording
@@ -285,7 +293,7 @@ microseconds per run, median [min, max] of eight 384-run batches per arm:
 Both shapes traced three single-call eager submissions, one three-call
 prepared-eager submission, and one three-call graph replay. Most of the
 observed eager-to-replay difference was already present with fixed
-bindings and one fence. The warm no-record and recapture invocation
+bindings and one fence. The original warm no-record and recapture invocation
 medians were 48.28 and 81.74 us at 256 elements, and 114.52 and 152.85 us
 at 16,384 elements. No-record always preceded recapture, so these are run
 latencies, not isolated capture costs or a break-even estimate.
@@ -296,6 +304,33 @@ and warm clock samples were 1,980 MHz. The closing repeat moved at most
 lanes charged 2 MiB of retained Device backing at both widths under a
 64 MiB ledger limit. This does not resolve sub-granule lifetime differences
 or CUDA graph driver overhead.
+
+### Counterbalanced warm recapture
+
+A release rerun on runtime revision `901b2ffa9`, with the matched-input
+protocol above, used one H200 (driver 580.196.07, CUDA 13.5.79) under the
+shared host lock with four GPU-local CPUs and two Rayon workers. Other GPUs
+on the host were active; no foreign process was sampled on the measured GPU,
+and sampled warm SM clocks held at 1,980 MHz. The trace matched the original
+submission counts, changed-input outputs passed, and each lane still charged
+2 MiB of Device backing.
+
+The table gives paired differences in microseconds per invocation, as
+median [min, max]. Each warm order has four pairs; each steady difference has
+eight pairs of 384-run batches.
+
+| FP32 elements | Recapture minus no-record, no-record first | Recapture minus no-record, recapture first | Fixed eager minus replay |
+|---:|---:|---:|---:|
+| 256 | 31.64 [29.38, 33.95] | 33.93 [31.51, 34.39] | 3.71 [3.67, 6.35] |
+| 16,384 | 36.78 [29.89, 38.81] | 37.71 [33.02, 40.76] | 3.48 [-0.44, 3.85] |
+
+The closing steady repeat moved by at most 0.7%. The largest absolute paired
+eager/null difference was 0.83 us at 256 elements and 2.40 us at 16,384. At
+256 elements, the order-specific warm medians and the paired steady median
+imply roughly 9–10 subsequent replays to recover the extra warm invocation.
+At 16,384 elements, one steady pair favored fixed eager, so this run does not
+give a stable break-even. These are synthetic warm recapture observations,
+not cold capture costs, model throughput, or admission thresholds.
 
 ## Multi-component / routed decoders (step-inputs capture, default-on)
 

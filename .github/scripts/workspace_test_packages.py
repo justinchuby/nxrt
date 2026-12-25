@@ -209,10 +209,17 @@ PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
     },
     "diff-guard.yml": {},
     "drift-ep.yml": {
-        "Drift Android ARM64 (cross-build)": frozenset({_HEAVY_GUARD}),
-        "Drift browser WebGPU (package)": frozenset({_HEAVY_GUARD}),
+        # The boundary-only input is available exclusively on manual dispatch.
+        "Drift Android ARM64 (cross-build)": frozenset(
+            {f"{_HEAVY_GUARD} && !inputs.metal_boundaries_only"}
+        ),
+        "Drift browser WebGPU (package)": frozenset(
+            {f"{_HEAVY_GUARD} && !inputs.metal_boundaries_only"}
+        ),
         "Drift desktop (${{ matrix.os }})": frozenset({_HEAVY_GUARD}),
-        "Drift iOS ARM64 (cross-build)": frozenset({_NOT_PULL_REQUEST}),
+        "Drift iOS ARM64 (cross-build)": frozenset(
+            {f"{_NOT_PULL_REQUEST} && !inputs.metal_boundaries_only"}
+        ),
     },
     "fuzz.yml": {},
     "hostlock.yml": {},

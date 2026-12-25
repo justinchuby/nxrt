@@ -3,10 +3,25 @@
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
 static bool allow_record;
-static uint8_t independent(void) { return 1; }
+static bool disable_streams;
+static size_t declined_recordings, graph_replays;
+static bool independent_enabled = true;
+static size_t independent_queries;
+void fixture_allow_recording(uint8_t allowed) { allow_record = allowed != 0; }
+void fixture_disable_device_streams(void) { disable_streams = true; }
+void fixture_recording_stats(size_t *out) {
+    out[0] = declined_recordings;
+    out[1] = graph_replays;
+}
+void fixture_disable_independent_compute_infos(void) { independent_enabled = false; }
+size_t fixture_independent_compute_info_queries(void) { return independent_queries; }
+static uint8_t independent(void) {
+    ++independent_queries;
+    return independent_enabled ? 1 : 0;
+}
 
 static uint8_t ordered(const OrtNodeComputeInfo *actual, uintptr_t stream) {
-    return mode == 20 && !dynamic_scratch && !deferred_negates && actual == &info && stream;
+    return mode == 20 && !dynamic_scratch && !deferred_negates && !deferred_relu && actual == &info && stream;
 }
 
 // Only the explicit queues fixture offers the optional cross-stream tail.
@@ -77,8 +92,12 @@ static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
                                   const OrtNodeComputeInfo *const *infos, size_t count,
                                   void *context, NxrtRecordBoundDeviceCallsV1 record, void **out) {
     *out = NULL;
-    if (!allow_record || count != 1 || !ordered(infos[0], handle))
+    if (count != 1 || !ordered(infos[0], handle))
         return NULL;
+    if (!allow_record) {
+        ++declined_recordings;
+        return NULL;
+    }
     struct ResidentStream *stream = (struct ResidentStream *)handle;
     struct DeferredCall *call = calloc(1, sizeof(*call));
     if (!call) return api->CreateStatus(ORT_FAIL, "fixture record allocation failed");
@@ -96,6 +115,7 @@ static OrtStatus *record_deferred(OrtEpFactory *factory, uintptr_t handle,
 
 static OrtStatus *replay_deferred(const void *executable) {
     const struct DeferredCall *call = executable;
+    ++graph_replays;
     *call->y = *call->x;
     call->stream->pending = call->y;
     call->stream->fail_flush = *call->x == -2;
@@ -115,16 +135,22 @@ static OrtStatus *governed(const void *memory, const char *name,
                            const OrtApiBase *base, OrtEpFactory **out) {
     bool queues = name && !strcmp(name, "queues");
     dynamic_scratch = name && !strcmp(name, "dynamic");
-    deferred_negates = name && !strcmp(name, "negating");
+    bool priced_negating = name && !strcmp(name, "priced-negating");
+    deferred_negates = priced_negating || (name && !strcmp(name, "negating"));
+    bool priced_relu = name && !strcmp(name, "priced-relu");
+    bool synchronous_relu = name && !strcmp(name, "synchronous-relu");
+    deferred_relu = priced_relu || synchronous_relu;
+    reports_device_work = priced_negating || priced_relu;
     require_scope = name && !strcmp(name, "scoped");
     allow_record = require_scope || (name && !strcmp(name, "record"));
     fail_deferred_compile = name && !strcmp(name, "fail-compile");
-    synchronous_deferred = name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure"));
+    synchronous_deferred = synchronous_relu ||
+        (name && (!strcmp(name, "synchronous") || !strcmp(name, "synchronous-failure")));
     bool stream_change = name && !strcmp(name, "stream-change");
     CHECK(nxrt_ep_create_governed_factory_v1(
-        memory, queues || dynamic_scratch || deferred_negates || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
+        memory, queues || dynamic_scratch || deferred_negates || deferred_relu || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
-    if (stream_change && factory_calls == 3) (*out)->IsStreamAware = NULL;
+    if (disable_streams || (stream_change && factory_calls == 2)) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
     if (synchronous_deferred) {
         (*out)->IsStreamAware = NULL;
@@ -160,8 +186,12 @@ static OrtStatus *configured(const void *memory, const char *name,
     return NULL;
 }
 
+static size_t retain_fixture_calls;
+size_t fixture_retained_function_checks(void) { return retain_fixture_calls; }
+
 // Deliberately permissive. The runtime must still verify the actual body.
 static uint8_t retain_fixture(const uint8_t *data, size_t bytes, uint64_t opset) {
+    ++retain_fixture_calls;
     return data && bytes && opset == 1 ? 14 : 0;
 }
 

@@ -369,6 +369,13 @@ impl AmdGpuExecutionProvider {
                 .copy(src.as_ptr(), dst, bytes, CopyKind::DeviceToHost)
         }
     }
+
+    fn accounts_arithmetic_region_work(&self, graph: &Graph) -> bool {
+        self.governed.is_some()
+            && !self.masked_flash_aggregate
+            && graph.initializers().is_empty()
+            && !graph.nodes().is_empty()
+    }
 }
 
 fn dense_output_match(outputs: usize) -> KernelMatch {
@@ -387,8 +394,30 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             return Ok(None);
         }
         let current = nxrt_ep_ops::optimize::current_opset(source, self.name())?;
-        let std::borrow::Cow::Owned(mut graph) = current.into_graph() else {
-            return Ok(None);
+        let mut graph = match current.into_graph() {
+            std::borrow::Cow::Owned(graph) => graph,
+            std::borrow::Cow::Borrowed(graph) => {
+                // Use the same privately validated recipe for discovery and
+                // Compile. Leave other current-opset sources on their existing path.
+                let uses_owned_axes = graph.nodes().values().any(|node| {
+                    crate::unsqueeze::matches(node)
+                        && node.inputs().get(1).copied().flatten().is_some_and(|id| {
+                            matches!(
+                                graph.initializers().get(&id),
+                                Some(nxrt_ir::WeightRef::Inline(_))
+                            )
+                        })
+                });
+                let reportable = self.accounts_arithmetic_region_work(graph)
+                    && graph
+                        .nodes()
+                        .values()
+                        .all(|node| pointwise::lowered_arithmetic_work(graph, node).is_some());
+                if !uses_owned_axes {
+                    return Ok(reportable.then(|| graph.clone()));
+                }
+                graph.clone()
+            }
         };
         let proofs = graph
             .nodes()
@@ -404,6 +433,21 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             graph.node_mut(node).set_runtime_artifact(proof);
         }
         Ok(Some(graph))
+    }
+
+    fn lowered_device_region_work(
+        &self,
+        lowered: &Graph,
+    ) -> Option<Vec<nxrt_ep_api::KernelStructure>> {
+        if !self.accounts_arithmetic_region_work(lowered) {
+            return None;
+        }
+        lowered
+            .topological_order()
+            .ok()?
+            .into_iter()
+            .map(|id| pointwise::lowered_arithmetic_work(lowered, lowered.node(id)))
+            .collect()
     }
 
     fn optimize_graph(
@@ -1192,6 +1236,16 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
             );
         }
         dense_output_match(1)
+    }
+
+    fn can_lower_with_owned_shape_operand(&self, node: &Node, opset: u64) -> bool {
+        self.governed.is_some()
+            && crate::unsqueeze::matches(node)
+            && opset == crate::ONNX_OPSET
+            && node.attributes.is_empty()
+            && node.overload.is_empty()
+            && matches!(node.inputs(), [Some(_), Some(_)])
+            && matches!(node.outputs(), [Some(_)])
     }
 
     fn supports_node(&self, view: &GraphView<'_>, index: NodeIndex, opset: u64) -> KernelMatch {

@@ -5,6 +5,17 @@ use crate::{
 };
 use nxrt_ep_ops::current_node::{CURRENT_OPSET, CurrentNode, current_node};
 
+fn cuda_unary_work_reporter(
+    graph: &Graph,
+) -> impl Fn(&Node) -> Option<nxrt_ep_api::KernelStructure> + '_ {
+    let half_headers = std::cell::OnceCell::new();
+    move |node| {
+        crate::kernels::elementwise::lowered_unary_work(graph, node, || {
+            *half_headers.get_or_init(crate::runtime::nvrtc_pointwise_half_headers_available)
+        })
+    }
+}
+
 fn specialized_opset(node: &Node) -> u64 {
     if node.domain().is_empty() { 29 } else { 1 }
 }
@@ -171,11 +182,19 @@ impl ExecutionProvider for CudaExecutionProvider {
     }
 
     fn lower_closed_region(&self, source: &Graph) -> nxrt_ir::graph_rewrite::Result<Option<Graph>> {
-        let std::borrow::Cow::Owned(mut graph) =
-            nxrt_ep_ops::optimize::current_opset(source, self.name())?
-                .into_graph_with_static_shape_literals()
-        else {
-            return Ok(None);
+        let mut graph = match nxrt_ep_ops::optimize::current_opset(source, self.name())?
+            .into_graph_with_static_shape_literals()
+        {
+            std::borrow::Cow::Owned(graph) => graph,
+            std::borrow::Cow::Borrowed(graph) => {
+                // Discovery and Compile both validate this private recipe.
+                // Don't clone unrelated current-opset sources just to price them.
+                let report = cuda_unary_work_reporter(graph);
+                let reportable = graph.initializers().is_empty()
+                    && !graph.nodes().is_empty()
+                    && graph.nodes().values().all(|node| report(node).is_some());
+                return Ok(reportable.then(|| graph.clone()));
+            }
         };
         use nxrt_ep_api::shape_operands::{ImmutableI64Operand, reduction_axes_are_input};
         let proofs: Vec<_> = graph
@@ -197,6 +216,22 @@ impl ExecutionProvider for CudaExecutionProvider {
             graph.node_mut(id).set_runtime_artifact(Arc::new(proof));
         }
         Ok(Some(graph))
+    }
+
+    fn lowered_device_region_work(
+        &self,
+        lowered: &Graph,
+    ) -> Option<Vec<nxrt_ep_api::KernelStructure>> {
+        if !lowered.initializers().is_empty() {
+            return None;
+        }
+        let report = cuda_unary_work_reporter(lowered);
+        lowered
+            .topological_order()
+            .ok()?
+            .into_iter()
+            .map(|id| report(lowered.node(id)))
+            .collect()
     }
 
     fn optimize_graph(

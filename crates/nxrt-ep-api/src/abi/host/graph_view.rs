@@ -125,14 +125,26 @@ pub(in crate::abi) struct HostGraph<'resolver> {
 #[derive(Default)]
 #[repr(C)]
 pub(in crate::abi) struct HostSupportInfo {
-    pub(super) fused_groups: Vec<(Vec<NodeId>, bool)>,
+    pub(super) fused_groups: Vec<FusedGroup>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct FusedGroup {
+    pub(super) nodes: Vec<NodeId>,
+    pub(super) owns_initializers: bool,
+    pub(super) lowered_work: Option<Arc<[crate::KernelStructure]>>,
 }
 
 impl HostSupportInfo {
     pub(in crate::abi) fn validate_strict_device_membership(&self, graph: &Graph) -> Result<()> {
         let mut seen = HashSet::new();
-        for (index, (nodes, _)) in self.fused_groups.iter().enumerate() {
-            for &id in nodes {
+        for (index, group) in self.fused_groups.iter().enumerate() {
+            if group.nodes.is_empty() {
+                return Err(EpError::KernelFailed(format!(
+                    "strict Device capability claim #{index} is empty; omit the claim to decline unsupported nodes",
+                )));
+            }
+            for &id in &group.nodes {
                 if graph.try_node(id).is_none() {
                     return Err(EpError::KernelFailed(format!(
                         "strict Device capability claim #{index} names absent source node #{}; return live nodes from the supplied graph",
@@ -151,12 +163,20 @@ impl HostSupportInfo {
     }
 
     pub(in crate::abi) fn owns_initializers_for_complete_claim(&self) -> bool {
-        matches!(self.fused_groups.as_slice(), [(_, true)])
+        matches!(self.fused_groups.as_slice(), [group] if group.owns_initializers)
+    }
+
+    pub(in crate::abi) fn complete_lowered_work(&self) -> Option<Arc<[crate::KernelStructure]>> {
+        match self.fused_groups.as_slice() {
+            [group] => group.lowered_work.clone(),
+            _ => None,
+        }
     }
     /// A native claim is atomic. Never compile an existing opaque runtime
     /// artifact into a new plugin plan; independent source claims stay eligible.
     pub(in crate::abi) fn exclude_runtime_artifacts(&mut self, graph: &Graph) -> Result<()> {
-        for (index, (nodes, _)) in self.fused_groups.iter().enumerate() {
+        for (index, group) in self.fused_groups.iter().enumerate() {
+            let nodes = &group.nodes;
             if let Some(&compiled) = nodes
                 .iter()
                 .find(|&&id| graph.node(id).has_runtime_artifact())
@@ -174,8 +194,9 @@ impl HostSupportInfo {
                 )));
             }
         }
-        self.fused_groups.retain(|(nodes, _)| {
-            nodes
+        self.fused_groups.retain(|group| {
+            group
+                .nodes
                 .iter()
                 .all(|&id| !graph.node(id).has_runtime_artifact())
         });
@@ -202,7 +223,8 @@ impl HostSupportInfo {
         }
         self.fused_groups
             .into_iter()
-            .map(|(node_ids, owns_initializers)| {
+            .map(|group| {
+                let node_ids = group.nodes;
                 let node_set: HashSet<_> = node_ids.iter().copied().collect();
                 let mut input_values = Vec::new();
                 let mut output_values = Vec::new();
@@ -244,7 +266,7 @@ impl HostSupportInfo {
                         output_values,
                         meta_def: None,
                     },
-                    owns_initializers,
+                    group.owns_initializers,
                 )
             })
             .collect()
