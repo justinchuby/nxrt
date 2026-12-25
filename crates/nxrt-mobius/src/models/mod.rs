@@ -41,6 +41,7 @@ pub mod patch_token_encoder;
 pub mod poolformer;
 pub mod relative_bias_vision;
 pub mod resnet;
+pub mod rms_projection;
 pub mod rotary_frame_encoder;
 pub mod rotary_register_vision;
 pub mod semantic_readout;
