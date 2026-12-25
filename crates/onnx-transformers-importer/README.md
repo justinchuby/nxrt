@@ -957,7 +957,10 @@ text-width rows. For multimodal sentence embeddings, pass those rows to
 `import_embedding_gemma2_media_sentence_checkpoint` as `image_features`,
 `video_features`, or `audio_features`, one row per matching placeholder in
 token order. Supply a zero-row tensor for unused modalities. Media towers
-and preprocessing remain separate.
+and preprocessing remain separate. `import_embedding_gemma2_vision_pool_checkpoint`
+builds the weightless spatial readout for the released vision profile. Validate
+the input coordinates and pooling budget with `validate_inputs` before running.
+It pools XY-indexed patch states into packed rows for the vision connector.
 
 ## Descriptor matching
 

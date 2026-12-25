@@ -7,6 +7,73 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_position_pool_packs_xy_groups_without_padded_values() {
+    use onnx_transformers_importer::import_embedding_gemma2_vision_pool_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&json!({
+            "model_type": "embedding_gemma2",
+            "vision_config": {"model_type": "gemma4_vision", "hidden_size": 4, "dtype": "float32",
+                "position_embedding_size": 8, "pooling_kernel_size": 2, "standardize": false}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let m = import_embedding_gemma2_vision_pool_checkpoint(root.path(), ImportOptions::default())
+        .unwrap();
+    let xy = [
+        [2, 1],
+        [0, 0],
+        [1, 0],
+        [3, 0],
+        [2, 0],
+        [1, 1],
+        [0, 1],
+        [3, 1],
+        [1, 0],
+        [-1, -1],
+        [0, 1],
+        [0, 0],
+        [-1, -1],
+        [1, 1],
+        [-1, -1],
+        [-1, -1],
+    ];
+    assert!(m.validate_inputs([2, 8, 4], &xy, 31).is_err());
+    m.validate_inputs([2, 8, 4], &xy, 32).unwrap();
+    let mut bad = xy;
+    bad[0] = [-1, 0];
+    assert!(m.validate_inputs([2, 8, 4], &bad, 32).is_err());
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, Arc::new(nxrt_loader::WeightStore::new()))
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let coords: Vec<_> = xy.into_iter().flatten().collect();
+    let coords = Tensor::from_i64(&[2, 8, 2], &coords).unwrap();
+    let rows: Vec<_> = [
+        10., 1., 2., 20., 30., 3., 4., 40., 1., 999., 1., 1., 999., 1., 999., 999.,
+    ]
+    .into_iter()
+    .flat_map(|x| [x, -x, x * 2., x * 3.])
+    .collect();
+    let rows = Tensor::from_f32(&[2, 8, 4], &rows).unwrap();
+    let out = session
+        .run(&[
+            ("patch_hidden_states", &rows),
+            ("pixel_position_ids", &coords),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [3, 4]);
+    assert_eq!(
+        out[0].to_vec_f32(),
+        [5., -5., 10., 15., 50., -50., 100., 150., 2., -2., 4., 6.]
+    );
+}
+
+#[test]
 fn embedding_gemma2_media_connector_rounds_normalized_rows_before_projection() {
     use half::bf16;
     use nxrt_ir::DataType;
