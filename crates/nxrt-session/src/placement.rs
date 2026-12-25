@@ -947,6 +947,10 @@ impl HostCoverConstraints<'_> {
         self.pinned_nodes.len() == node_count
     }
 
+    pub(crate) fn has_partial_pins(&self, node_count: usize) -> bool {
+        !self.pinned_nodes.is_empty() && !self.pins_cover_source(node_count)
+    }
+
     pub(crate) fn nodes_pinned_elsewhere(&self, ep: EpId) -> impl Iterator<Item = NodeId> + '_ {
         self.pinned_nodes
             .iter()

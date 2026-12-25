@@ -8551,6 +8551,7 @@ fn whole_host_search_skips_mixed_prefixes_before_spending_trials() {
             PlacementCostModel::new(),
             PlacementControl::default(),
             false,
+            false,
             |cover| {
                 assert_eq!(cover.partitions.len(), 1);
                 assert_eq!(cover.partitions[0].ep, EpId(2));
@@ -21221,13 +21222,20 @@ fn host_plugin_refines_a_clean_full_source_decline() {
         "host-retained-after-full-decline",
         "plugin_device_profile.c",
     );
-    // SAFETY: this fixture owns the hook and uses a separate image for this test.
+    // SAFETY: the test owns this image and the counter hook fills three slots.
     let image = unsafe { libloading::Library::new(&path).unwrap() };
     unsafe {
         image
             .get::<unsafe extern "C" fn()>(b"fixture_require_single_host_node\0")
             .unwrap()();
     }
+    let read_stats =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let stats = || {
+        let mut counts = [0; 3];
+        unsafe { read_stats(counts.as_mut_ptr()) };
+        counts
+    };
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
@@ -21294,17 +21302,43 @@ fn host_plugin_refines_a_clean_full_source_decline() {
 
     let partial =
         PlacementControl::new().pin_region(crate::RegionSelector::Nodes([second].into()), EpId(1));
+    let snapshot = HostRegionOffers::query_with_control(
+        &graph,
+        weights.clone(),
+        None,
+        providers
+            .iter()
+            .map(|entry| EpCandidate::from_provider(entry.ep, entry.provider.clone()))
+            .collect(),
+        &limits,
+        partial.clone(),
+    )
+    .unwrap();
+    let before = stats();
+    assert!(matches!(
+        snapshot.search(PlacementCostModel::new(), partial.clone(), |_| {
+            panic!("the snapshot has no complete cover for this pin")
+        }),
+        Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    assert_eq!(stats(), before, "search must not refresh an offer snapshot");
     let full = partial
         .clone()
         .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0));
-    for (mode, control) in [("fully pinned", full), ("partially pinned", partial)] {
-        let mut controlled = crate::InferenceSession::builder()
+    let builder = |control| {
+        crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(providers[0].provider.clone())
                     .then(providers[1].provider.clone()),
             )
             .placement_control(control)
+    };
+    for (mode, control) in [
+        ("fully pinned", full),
+        ("partially pinned", partial.clone()),
+    ] {
+        let mut controlled = builder(control)
             .build()
             .unwrap_or_else(|error| panic!("{mode} Host discovery must recover the cut: {error}"));
         let plan = controlled.heterogeneous_plan().unwrap();
@@ -21317,6 +21351,57 @@ fn host_plugin_refines_a_clean_full_source_decline() {
             controlled.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
             [4., 2.]
         );
+    }
+
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let accepted = admissions.clone();
+    let mut resource_selected = builder(partial)
+        .compiled_host_placement(move |plan| {
+            assert_eq!(
+                plan.node_placement,
+                HashMap::from([(first, EpId(0)), (second, EpId(1))])
+            );
+            accepted.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        })
+        .build()
+        .expect("resource-admitted Host discovery must recover the compatible residual cover");
+    assert_eq!(admissions.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        resource_selected.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [4., 2.]
+    );
+
+    let cpu_pin =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0));
+    for hard_error in [false, true] {
+        let before = stats();
+        let vetoes = Arc::new(AtomicUsize::new(0));
+        let rejected = vetoes.clone();
+        let error = builder(cpu_pin.clone())
+            .compiled_host_placement(move |_| -> Result<bool> {
+                rejected.fetch_add(1, Ordering::Relaxed);
+                if hard_error {
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: "fixture admission error".into(),
+                    });
+                }
+                Ok(false)
+            })
+            .build()
+            .err()
+            .expect("resource admission must still be authoritative");
+        if hard_error {
+            assert!(error.to_string().contains("fixture admission error"));
+        }
+        assert_eq!(
+            vetoes.load(Ordering::Relaxed),
+            1,
+            "do not reconsider a rejected cover"
+        );
+        let after = stats();
+        assert_eq!(after[1] - before[1], 1, "do not retry capability discovery");
+        assert_eq!(after[2], before[2], "do not compile a rejected cover");
     }
 }
 

@@ -93,6 +93,9 @@ belong to one fused region.
 For partially pinned, region-only cohorts, controlled discovery tries the
 original offers first. Only if they cannot form a complete cover does it
 retry with the other providers' pins reserved.
+Explicit resource-admitted Host placement can make the same retry before
+its admission callback sees a cover. A resource veto or error does not
+start another discovery pass.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an

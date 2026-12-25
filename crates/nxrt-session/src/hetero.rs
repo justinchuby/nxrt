@@ -3740,7 +3740,7 @@ impl HostRegionOffers {
         control: PlacementControl,
         admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
-        self.search_with_policy(model, control, true, admit_resources)
+        self.search_with_policy(model, control, true, false, admit_resources)
     }
 
     pub(super) fn search_with_policy(
@@ -3748,20 +3748,60 @@ impl HostRegionOffers {
         model: PlacementCostModel,
         control: PlacementControl,
         allow_split: bool,
-        admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+        retry_partial_pins: bool,
+        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
+        let retry_control =
+            (retry_partial_pins && allow_split && self.source.subgraphs().is_empty())
+                .then(|| control.clone());
         let planner = PlacementPlanner::new(self.candidates.clone())
             .with_cost_model(model)
             .with_control(control);
         let constraints = planner.host_cover_constraints(&self.source)?;
-        self.search_with_constraints(
+        let mut reached_admission = false;
+        let selected = self.search_with_constraints(
             &planner,
             &constraints,
             allow_split,
             &BTreeSet::new(),
             false,
-            admit_resources,
-        )
+            |plan| {
+                reached_admission = true;
+                admit_resources(plan)
+            },
+        );
+        if let Some(control) = retry_control
+            && !reached_admission
+            && constraints.has_partial_pins(self.source.num_nodes())
+            && matches!(
+                &selected,
+                Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+            )
+        {
+            let refined = self.retry_around_partial_pins(control, |_, _| true)?;
+            // Keep the original mismatch if the retry still finds no cover,
+            // but never hide a resource veto or error on a newly found cover.
+            let retried = refined.search_with_constraints(
+                &planner,
+                &constraints,
+                allow_split,
+                &BTreeSet::new(),
+                false,
+                |plan| {
+                    reached_admission = true;
+                    admit_resources(plan)
+                },
+            );
+            if reached_admission
+                || !matches!(
+                    &retried,
+                    Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+                )
+            {
+                return retried;
+            }
+        }
+        selected
     }
 
     /// With `priority_only`, keep the first admitted cover and do not request

@@ -1272,6 +1272,8 @@ impl SessionBuilder {
     /// `admit_resources` checks memory and residency for complete alternatives
     /// before requesting missing lowered-work estimates or pricing. It must
     /// not compile, mutate providers, or reserve resources for a trial cover.
+    /// With partial pins, discovery may retry around the pinned nodes if no
+    /// complete cover reached `admit_resources`. A veto never starts a retry.
     /// Inspect the result with `heterogeneous_plan` and `lowered_cover_cost`.
     pub fn compiled_host_placement(
         mut self,
@@ -2048,7 +2050,7 @@ impl SessionBuilder {
         .map_err(&with_resource_context)?;
         let allow_split = session_build::hetero_placement_env_enabled(true);
         let selected = offers
-            .search_with_policy(model, control, allow_split, admit_resources)
+            .search_with_policy(model, control, allow_split, true, admit_resources)
             .map_err(with_resource_context)?;
         match resources {
             Some(resources) => selected.into_session_with_resources(resources),
