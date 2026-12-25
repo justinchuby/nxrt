@@ -10465,6 +10465,52 @@ fn strict_controlled_placement_selects_a_closed_host_cover() {
 }
 
 #[test]
+fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
+    let graph = fixed_private_if_graph();
+    let store = weights();
+    let cpu = linked_compile_only_cpu(&store, OnnxLoadLimits::default());
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for optimization in ["all", "none"] {
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), store.clone())
+            .execution_provider(cpu.clone())
+            .option("optimization", optimization)
+            .option("opset_conversion", "none")
+            .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+            .build()
+            .expect("a compiled Host cover needs no source opset conversion");
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        let placement = session.placement_plan().unwrap();
+        let cover = &placement.heterogeneous;
+        assert!(cover.is_compiled_host_cover());
+        let [whole] = cover.partitions.as_slice() else {
+            panic!("private control-flow bodies must be kept in one region");
+        };
+        assert_eq!(whole.ep, EpId(0));
+        assert!(cover.transfers.is_empty());
+        assert_eq!(session.graph().opset_import(""), Some(11));
+        for (&(owner, ref attribute), original) in graph.subgraphs() {
+            let body = session.graph().subgraph(owner, attribute).unwrap();
+            assert_eq!(body.opset_imports(), original.opset_imports());
+            assert!(body.nodes().values().any(|node| {
+                node.op_type == "Unsqueeze"
+                    && node.inputs().len() == 1
+                    && node.attributes.contains_key("axes")
+            }));
+        }
+        let x = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[0]).unwrap();
+        assert_eq!(
+            session
+                .run(&[("x", &x), ("condition", &condition)])
+                .unwrap()[0]
+                .to_vec_f32(),
+            [-1., 0., -3., 0.],
+        );
+    }
+}
+
+#[test]
 fn strict_host_cover_conversion_uses_a_complete_cover_not_excluded_leaf_probes() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);
