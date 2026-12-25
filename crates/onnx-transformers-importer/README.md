@@ -855,6 +855,17 @@ geometry and the sample rate when specified by the checkpoint or its family
 default. The text-to-mel model and PyTorch
 `.bin` loading are outside this route.
 
+## MOSS log-mel tower
+
+`import_moss_transcribe_diarize_audio_checkpoint` imports the exact-GELU
+`moss_transcribe_diarize_audio` tower, either standalone or from the nested
+audio weights of a `moss_transcribe_diarize` checkpoint. It preserves the
+original SafeTensors dtype and accepts the published parent config without
+loading any Python code. Supply unmasked `input_features` shaped
+`[batch, mel_bins, 2 * max_source_positions]` in the tower dtype.
+`last_hidden_state` is the output before frame merging and projection. This
+route does not run preprocessing, the text model, transcription, or diarization.
+
 ## Encoder-decoder generation
 
 `import_whisper_checkpoint` imports a Float32 `WhisperForConditionalGeneration`

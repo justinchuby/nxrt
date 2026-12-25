@@ -27,6 +27,8 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
+pub(crate) mod moss;
+
 const INPUT: &str = "input_features";
 const OUTPUT: &str = "last_hidden_state";
 const STRIDES: [i64; 2] = [1, 2];
@@ -259,24 +261,18 @@ fn prepare_encoder(cfg: Config) -> Result<PreparedWhisper> {
             && cfg.num_key_value_heads.is_none_or(|n| n == heads),
         "Whisper geometry aliases disagree with d_model, encoder_layers or encoder_attention_heads; restore the original encoder dimensions"
     );
-    ensure!(
-        (1..=16_384).contains(&hidden)
-            && (1..=16_384).contains(&width)
-            && (1..=16_384).contains(&mel_bins)
-            && (1..=512).contains(&layers)
-            && heads > 0
-            && hidden.is_multiple_of(heads)
-            && positions > 0
-            && positions
-                .checked_pow(2)
-                .and_then(|n| n.checked_mul(heads))
-                .is_some_and(|n| n <= 64 * 1024 * 1024),
-        "Whisper geometry d_model={hidden}, encoder_ffn_dim={width}, num_mel_bins={mel_bins}, encoder_layers={layers}, encoder_attention_heads={heads}, max_source_positions={positions} requires positive widths <= 16384, 1..=512 layers, evenly divided heads and at most 64 Mi attention elements per example"
-    );
-    let mel_frames = positions * STRIDES.iter().product::<i64>() as usize;
+    let geometry = EncoderGeometry {
+        hidden,
+        heads,
+        layers,
+        width,
+        mel_bins,
+        positions,
+    };
+    geometry.validate("Whisper")?;
     let declared = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
     Ok(Box::new(move |source| {
-        let mut tensors = source.tensors().collect::<BTreeMap<_, _>>();
+        let tensors = source.tensors().collect::<BTreeMap<_, _>>();
         let prefixes: Vec<_> = [
             ("", "conv1.weight"),
             ("encoder.", "encoder.conv1.weight"),
@@ -297,6 +293,62 @@ fn prepare_encoder(cfg: Config) -> Result<PreparedWhisper> {
             cfg.architectures,
             expected_prefix
         );
+        geometry.bind(tensors, prefix, declared, "Whisper")
+    }))
+}
+
+struct EncoderGeometry {
+    hidden: usize,
+    heads: usize,
+    layers: usize,
+    width: usize,
+    mel_bins: usize,
+    positions: usize,
+}
+
+impl EncoderGeometry {
+    fn validate(&self, family: &str) -> Result<()> {
+        let Self {
+            hidden,
+            heads,
+            layers,
+            width,
+            mel_bins,
+            positions,
+        } = *self;
+        ensure!(
+            (1..=16_384).contains(&hidden)
+                && (1..=16_384).contains(&width)
+                && (1..=16_384).contains(&mel_bins)
+                && (1..=512).contains(&layers)
+                && heads > 0
+                && hidden.is_multiple_of(heads)
+                && positions > 0
+                && positions
+                    .checked_pow(2)
+                    .and_then(|n| n.checked_mul(heads))
+                    .is_some_and(|n| n <= 64 * 1024 * 1024),
+            "{family} geometry hidden={hidden}, intermediate={width}, mel_bins={mel_bins}, layers={layers}, heads={heads}, max_source_positions={positions} requires positive widths <= 16384, 1..=512 layers, evenly divided heads and at most 64 Mi attention elements per example"
+        );
+        Ok(())
+    }
+
+    fn bind(
+        &self,
+        mut tensors: BTreeMap<&str, &KeyedTensorMetadata>,
+        prefix: &str,
+        declared: Option<DataType>,
+        family: &str,
+    ) -> Result<MelTransformerEncoder> {
+        let Self {
+            hidden,
+            heads,
+            layers,
+            width,
+            mel_bins,
+            positions,
+        } = *self;
+        let mel_frames = positions * STRIDES.iter().product::<i64>() as usize;
         let position_key = format!("{prefix}embed_positions.weight");
         let dtype = tensors
             .get(position_key.as_str())
@@ -310,11 +362,17 @@ fn prepare_encoder(cfg: Config) -> Result<PreparedWhisper> {
                 DataType::Float32 | DataType::Float16 | DataType::BFloat16
             ) && declared.is_none_or(|d| d == dtype)
                 && (dtype != DataType::Float32 || declared == Some(dtype)),
-            "Whisper {position_key} uses {dtype:?} and config declares {declared:?}; supply original homogeneous float16, bfloat16, or explicitly declared float32 weights"
+            "{family} {position_key} uses {dtype:?} and config declares {declared:?}; supply original homogeneous float16, bfloat16, or explicitly declared float32 weights"
         );
         let encoder = {
             let mut take = |role: &str, shape: &[usize]| {
-                parameter(&mut tensors, &format!("{prefix}{role}"), shape, dtype)
+                parameter(
+                    &mut tensors,
+                    &format!("{prefix}{role}"),
+                    shape,
+                    dtype,
+                    family,
+                )
             };
             let mut stem = Vec::with_capacity(2);
             for (layer, input, stride) in [(1, mel_bins, STRIDES[0]), (2, hidden, STRIDES[1])] {
@@ -344,11 +402,11 @@ fn prepare_encoder(cfg: Config) -> Result<PreparedWhisper> {
         };
         if let Some(key) = tensors.keys().find(|key| key.starts_with(prefix)) {
             anyhow::bail!(
-                "Whisper encoder tensor {key:?} has no role in the pinned encoder; restore the original checkpoint instead of discarding it"
+                "{family} encoder tensor {key:?} has no role in the pinned encoder; restore the original checkpoint instead of discarding it"
             );
         }
         Ok(encoder)
-    }))
+    }
 }
 
 struct WhisperDecoder {
@@ -518,13 +576,14 @@ fn parameter(
     key: &str,
     shape: &[usize],
     dtype: DataType,
+    family: &str,
 ) -> Result<Parameter> {
     let tensor = tensors.remove(key).with_context(|| {
-        format!("missing Whisper tensor {key:?}; restore its {shape:?} weights")
+        format!("missing {family} tensor {key:?}; restore its {shape:?} weights")
     })?;
     ensure!(
         tensor.shape == shape && tensor.dtype == dtype,
-        "Whisper {key:?} has {:?} {:?}, expected {dtype:?} {shape:?}; restore the original checkpoint without transposing or retyping",
+        "{family} {key:?} has {:?} {:?}, expected {dtype:?} {shape:?}; restore the original checkpoint without transposing or retyping",
         tensor.dtype,
         tensor.shape
     );

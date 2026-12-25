@@ -239,6 +239,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("vit_msn").with_vision(vit::prepare_msn),
     waveform::WAV2VEC2,
     waveform::WAVLM,
+    whisper::moss::REGISTRATION,
+    whisper::moss::PARENT,
     whisper::REGISTRATION,
     xlm::REGISTRATION,
     FamilyRegistration::new("xlm-roberta").with_encoder(roberta::prepare_xlm, true),
