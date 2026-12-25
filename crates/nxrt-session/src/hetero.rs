@@ -3948,6 +3948,8 @@ impl HostRegionOffers {
         let view = nxrt_ir::GraphView::new(&self.source, &cache);
         let ports = OrtGraphView::new(&view);
         let nodes = self.source.topological_order()?;
+        let compare_work =
+            !priority_only && self.preparation.level == crate::OptimizationLevel::None;
         let mut by_node = HashMap::<_, Vec<_>>::new();
         let mut seen = HashSet::new();
         for offer in &self.offers {
@@ -3958,12 +3960,12 @@ impl HostRegionOffers {
             {
                 continue;
             }
-            // Priority does not compare work estimates. Priced search can
-            // still distinguish reports for the same ordered invocation.
-            let key = if priority_only {
-                (host_invocation_key(&offer.claim), None)
-            } else {
+            // Only comparable work distinguishes reports for the same
+            // ordered invocation. Keep the original claim either way.
+            let key = if compare_work {
                 host_search_offer_key(&offer.claim)
+            } else {
+                (host_invocation_key(&offer.claim), None)
             };
             if !seen.insert((offer.ep(), key)) {
                 continue;
@@ -4018,10 +4020,7 @@ impl HostRegionOffers {
                 Err(error) => return Err(error),
             };
             if admit_resources(&candidate)? {
-                if !priority_only
-                    && !self.required_work_collected
-                    && self.preparation.level == crate::OptimizationLevel::None
-                {
+                if compare_work && !self.required_work_collected {
                     self.collect_admitted_work(&mut candidate, &mut work_cache)?;
                 }
                 self.consider_cover(planner, &mut best, candidate)?;
