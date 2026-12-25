@@ -473,8 +473,9 @@ governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
 A strict static Device may admit a whole program with fixed public ports,
-static initializers, and known-rank private tensors with symbolic extents.
-The plugin owns that internal geometry.
+static initializers, and private tensors with symbolic extents or undeclared
+rank. The plugin owns that internal geometry. A tensor of undeclared rank
+must have a known element type and cannot cross a cut.
 If the caller fixes a strict Device owner for a plain tensor graph without
 budget or soft placement controls, an incompatible public boundary is
 reported before querying region coverage.

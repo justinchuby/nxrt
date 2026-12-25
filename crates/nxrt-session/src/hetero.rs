@@ -624,7 +624,7 @@ pub(crate) fn has_private_dynamic_host_edge(graph: &Graph) -> bool {
 
 pub(crate) enum DeviceSourceGeometry {
     Fixed,
-    PrivateSymbols,
+    PrivateShapes,
     ExplicitExtents,
 }
 
@@ -632,13 +632,13 @@ impl DeviceSourceGeometry {
     pub(crate) fn permits_cuts(&self, governed: bool) -> bool {
         match self {
             Self::Fixed => true,
-            Self::PrivateSymbols => governed,
+            Self::PrivateShapes => governed,
             Self::ExplicitExtents => false,
         }
     }
 
     fn needs_cut_proof(&self) -> bool {
-        matches!(self, Self::PrivateSymbols)
+        matches!(self, Self::PrivateShapes)
     }
 }
 
@@ -665,17 +665,18 @@ pub(crate) fn validate_device_source(
     )?;
     let mut geometry = DeviceSourceGeometry::Fixed;
     for (id, value) in graph.values().iter() {
-        let Some(shape) = value.tensor_shape() else {
+        let shape = value.tensor_shape();
+        if shape.is_none() && value.tensor_dtype().is_none() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "Device value #{} ({}) must be a tensor with known rank; declare its tensor shape or use a compatible Host provider",
+                    "Device value #{} ({}) must be a tensor; declare its tensor type or use a compatible Host provider",
                     id.0,
                     value.name.as_deref().unwrap_or("<unnamed>"),
                 ),
             });
-        };
-        if !nxrt_ir::is_fully_static(shape) {
-            geometry = DeviceSourceGeometry::PrivateSymbols;
+        }
+        if shape.is_none_or(|shape| !nxrt_ir::is_fully_static(shape)) {
+            geometry = DeviceSourceGeometry::PrivateShapes;
         }
     }
     Ok(geometry)
@@ -2509,7 +2510,7 @@ impl SessionPlan {
                     let recovery = if !permit_cuts {
                         "This geometry requires a complete Device program; specialize the source dimensions before selecting cuts or use a compatible whole provider"
                     } else if geometry.needs_cut_proof() {
-                        "Keep symbolic extents private behind fixed cut ports or select a whole provider"
+                        "Keep unresolved shapes private behind fixed cut ports or select a whole provider"
                     } else if matches!(policy, DeviceCoverPolicy::DeviceOnly(_)) {
                         "This candidate cannot use Host completion; select a provider or profile that covers the graph on Device"
                     } else {

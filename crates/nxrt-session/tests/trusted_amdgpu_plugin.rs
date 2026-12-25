@@ -1654,7 +1654,12 @@ fn governed_rocm_offers_and_compiles_unsqueeze_with_owned_axes()
                 limits,
             ))),
     );
-    for (axis, expected_output) in [(0_i64, [1, 4]), (-1, [4, 1]), (2, [1, 4])] {
+    for (axis, expected_output, private_rank_known) in [
+        (0_i64, [1, 4], true),
+        (0, [1, 4], false),
+        (-1, [4, 1], true),
+        (2, [1, 4], true),
+    ] {
         let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
         let device = Arc::new(device);
         ledger.set_limit(Tier::Device, 0);
@@ -1675,6 +1680,9 @@ fn governed_rocm_offers_and_compiles_unsqueeze_with_owned_axes()
         let count = graph.intern_symbol("nonzeros");
         let coordinates =
             graph.create_value(DataType::Int64, vec![nxrt_ir::Dim::Static(2), count.into()]);
+        if !private_rank_known {
+            graph.value_mut(coordinates).clear_shape();
+        }
         let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
         graph.set_inputs(vec![x]);
         graph.set_outputs(vec![value, shape]);
@@ -1749,6 +1757,10 @@ fn governed_rocm_offers_and_compiles_unsqueeze_with_owned_axes()
             continue;
         }
         let mut session = compiled?;
+        assert_eq!(
+            session.graph().value(coordinates).tensor_shape().is_some(),
+            private_rank_known
+        );
         let plan = session.heterogeneous_plan().unwrap();
         let [device, host] = plan.partitions.as_slice() else {
             panic!("expected a ROCm region feeding one Native CPU region");

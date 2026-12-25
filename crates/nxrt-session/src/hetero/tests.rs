@@ -20812,15 +20812,39 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
 
     let mut unknown_rank = graph.clone();
     unknown_rank.value_mut(coords).clear_shape();
+    let before = stats();
     let cuts: &[&[NodeId]] = &[&[neg]];
     for requested in [Some(cuts), None] {
-        let error = build(&unknown_rank, host_offer.clone(), requested)
-            .err()
-            .expect("the mixed cover still requires known-rank private tensors");
+        let mut session = build(&unknown_rank, host_offer.clone(), requested)
+            .expect("the compiled Host region may own a typed tensor with private rank");
+        assert!(session.graph().value(coords).tensor_shape().is_none());
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(plan.transfers[0].value, negated);
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(), [1, 1]);
+    }
+    assert_eq!(stats()[2], before[2] + 2);
+
+    let before = stats();
+    let cuts: &[&[NodeId]] = &[&[neg, nonzero]];
+    for requested in [Some(cuts), None] {
+        let error = build(
+            &unknown_rank,
+            SourceRegionClaim {
+                node_ids: vec![shape],
+                input_values: vec![coords],
+                output_values: vec![output],
+                lowered_work: None,
+            },
+            requested,
+        )
+        .err()
+        .expect("the mixed cover cannot expose a tensor of unknown rank");
         assert!(matches!(
             &error,
             SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                if placement_summary.contains("coords") && placement_summary.contains("must be a tensor with known rank")
+                if placement_summary.contains("coords") && placement_summary.contains("unknown rank")
         ));
     }
     assert_eq!(stats(), before);
@@ -24932,6 +24956,15 @@ fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports(
 
     let mut unknown_rank = graph.clone();
     unknown_rank.value_mut(private).clear_shape();
+    let mut session = build(unknown_rank).expect("a whole Device program owns private tensor rank");
+    assert!(session.graph().value(private).tensor_shape().is_none());
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [6., 2.]
+    );
+    drop(session);
+    assert_eq!(stats(&image), [2, 2, 2]);
+
     let mut container = graph.clone();
     container
         .value_mut(private)
@@ -24941,14 +24974,12 @@ fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports(
             )),
             ..Default::default()
         }));
-    for invalid in [unknown_rank, container] {
-        assert!(matches!(
-            validate_device_source(&invalid, &device),
-            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-                if placement_summary.contains("must be a tensor with known rank")
-        ));
-        assert!(build(invalid).is_err());
-    }
+    assert!(matches!(
+        validate_device_source(&container, &device),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("must be a tensor")
+    ));
+    assert!(build(container).is_err());
     let mut unknown_weight = graph.clone();
     let weight = unknown_weight.create_named_value("weight", DataType::Float32, static_shape([2]));
     unknown_weight.set_initializer(weight, inline_f32(&[2], &[0., 0.]));
@@ -24961,7 +24992,7 @@ fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports(
     assert!(build(unknown_weight).is_err());
     assert_eq!(
         stats(&image),
-        [1, 1, 1],
+        [2, 2, 2],
         "invalid boundaries do not reach the factory"
     );
 
