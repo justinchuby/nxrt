@@ -222,6 +222,8 @@ pub enum EncoderHead {
         projections: Vec<LinearWeights>,
         output_dim: usize,
     },
+    /// Mean-pool visible projected tokens, then normalize each sentence vector.
+    SentenceMeanNormalized { projection: LinearWeights },
     /// Retrieve a first-token embedding, with an optional linear projection.
     FirstTokenEmbedding { projection: Option<LinearWeights> },
     /// Emit per-token vocabulary logits after the checkpoint's masked-language transform.
@@ -1534,6 +1536,14 @@ impl NonCausalEncoder {
                         }
                         Ok((HeadValues::Single(x), "hidden_states", *output_dim, false, None))
                     }
+                    EncoderHead::SentenceMeanNormalized { projection } => {
+                        let projection = self.make_linear(projection)?;
+                        let width = projection.output_width();
+                        let rows = projection.forward(scope, x)?;
+                        let pooled = mean_pool_with_floor(scope, rows, attention_mask.as_ref(), Some(1e-9))?;
+                        let embedding = super::codebook::normalize_rows(scope, &pooled)?;
+                        Ok((HeadValues::Single(embedding), "sentence_embedding", width, false, None))
+                    }
                     EncoderHead::FirstTokenEmbedding { projection } => {
                         let pooled = first_token(scope, &x)?;
                         let (pooled, width) = if let Some(projection) = projection {
@@ -2037,6 +2047,15 @@ pub(crate) fn mean_pool(
     rows: Value,
     mask: Option<&Value>,
 ) -> Result<Value> {
+    mean_pool_with_floor(op, rows, mask, None)
+}
+
+fn mean_pool_with_floor(
+    op: &mut OpBuilder<'_>,
+    rows: Value,
+    mask: Option<&Value>,
+    floor: Option<f32>,
+) -> Result<Value> {
     let Some(mask) = mask else {
         return op.onnx(
             "ReduceMean",
@@ -2046,6 +2065,11 @@ pub(crate) fn mean_pool(
     };
     let count = op.onnx("ReduceSum", &[mask.into(), Input::Ints(&[1])], &[])?;
     let count = op.cast(&count, DataType::Float32)?;
+    let count = if let Some(floor) = floor {
+        op.onnx("Max", &[(&count).into(), Input::F32(floor)], &[])?
+    } else {
+        count
+    };
     let weights = op.cast(mask, DataType::Float32)?;
     let weights = op.onnx("Unsqueeze", &[(&weights).into(), Input::Ints(&[-1])], &[])?;
     let weighted = op.mul(&rows, &weights)?;

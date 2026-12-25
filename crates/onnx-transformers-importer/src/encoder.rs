@@ -10,6 +10,7 @@ pub(crate) mod deberta;
 pub(crate) mod distilbert;
 pub(crate) mod dpr;
 pub(crate) mod electra;
+pub(crate) mod embedding_gemma2;
 pub(crate) mod fnet;
 pub(crate) mod layoutlm;
 pub(crate) mod longformer;
@@ -257,6 +258,17 @@ fn import_encoder_task(
         "encoder checkpoint exceeds the 16384-tensor limit; select a supported encoder"
     );
     let (definition, positions) = resolve(&source)?;
+    build_encoder_component(definition, positions, &source, admission, options, profile)
+}
+
+fn build_encoder_component(
+    definition: EncoderDefinition,
+    positions: EncoderPositions,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    profile: &crate::family_registry::EncoderProfile,
+) -> Result<ImportedEncoderCheckpoint> {
     let token_type_ids = definition.token_types.is_some();
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius encoder; verify source weights and graph limits")?
@@ -275,7 +287,7 @@ fn import_encoder_task(
     let (graph, weights) = crate::bind_component(
         "encoder",
         crate::ComponentArtifact::from_graph(model.graph),
-        &source,
+        source,
         admission,
     )?;
     model.graph = graph.into_parts().0;
