@@ -110,7 +110,10 @@ pub use vision::glm_axial_vision::{ImportedGlm5NextVision, import_glm5_next_visi
 pub use vision::lfm3_vision::{ImportedLfm3Vision, import_lfm3_vision_checkpoint};
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
-pub use vision::qwen4_vision::{ImportedQwen4Vision, import_qwen4_vision_checkpoint};
+pub use vision::qwen4_vision::{
+    ImportedQwen3_5Vision, ImportedQwen4Vision, import_qwen3_5_vision_checkpoint,
+    import_qwen4_vision_checkpoint,
+};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
