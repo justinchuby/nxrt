@@ -11,12 +11,9 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::{
-    clip::{
-        raster_patch_stem::RasterPatchStem,
-        scaled_patch_encoder::{ScaledPatchBlock, ScaledPatchEncoder},
-    },
-    spatial_conv::SpatialProjection,
+use nxrt_mobius::models::clip::{
+    raster_patch_stem::RasterPatchStem,
+    scaled_patch_encoder::{ScaledPatchBlock, ScaledPatchEncoder},
 };
 use nxrt_mobius::nn::{LayerNorm, Linear};
 use serde::Deserialize;
@@ -206,13 +203,8 @@ fn import_visual(
     let mut roles = Roles::in_namespace(&source, PREFIX, REQUIRED[0], dtype)?;
     let dtype = roles.dtype;
     let hidden = v.hidden_size.get();
-    let projection = SpatialProjection {
-        weight: roles.take(REQUIRED[0], &[hidden, channels, patch, patch])?,
-        bias: roles.take(REQUIRED[1], &[hidden])?,
-        stride: patch,
-        padding: 0,
-        groups: 1,
-    };
+    let patch_weight = roles.take_parameter(REQUIRED[0], &[hidden, channels, patch, patch])?;
+    let patch_bias = roles.take_parameter(REQUIRED[1], &[hidden])?;
     let class_token = roles.take_parameter(REQUIRED[2], &[1, 1, hidden])?;
     let positions = roles.take_parameter(REQUIRED[3], &[1, tokens, hidden])?;
     ensure!(
@@ -226,10 +218,12 @@ fn import_visual(
         channels,
         hidden,
         dtype,
-        projection,
-        tensors: roles.bindings,
-        class_token,
+        patch_size: NonZeroUsize::new(patch).context("Qianfan OCR needs a nonempty patch size")?,
+        patch_weight,
+        patch_bias: Some(patch_bias),
+        class_token: Some(class_token),
         positions,
+        pre_norm: None,
     };
     let (component, graph) = if let Some(geometry) = geometry {
         ensure!(

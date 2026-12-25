@@ -2,7 +2,9 @@ use super::{Admission, SourceTensor};
 use half::bf16;
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_step3p7_projector_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_step3p7_projector_checkpoint, import_step3p7_stem_checkpoint,
+};
 use serde_json::json;
 use std::{collections::BTreeMap, fs, sync::Arc};
 
@@ -10,6 +12,11 @@ const S1: &str = "vision_model.vit_downsampler1";
 const S2: &str = "vision_model.vit_downsampler2";
 const PROJECTOR: &str = "vit_large_projector.weight";
 const GRID: usize = 5;
+const PATCH_W: &str = "vision_model.conv1.weight";
+const POS: &str = "vision_model.positional_embedding";
+const NORM_W: &str = "vision_model.ln_pre.weight";
+const NORM_B: &str = "vision_model.ln_pre.bias";
+const STEM_KEYS: [&str; 4] = [PATCH_W, POS, NORM_W, NORM_B];
 
 fn narrow(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
@@ -74,7 +81,10 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
         (format!("{S2}.weight"), vec![8, 4, 3, 3]),
         (format!("{S2}.bias"), vec![8]),
         (PROJECTOR.into(), vec![3, 8]),
-        ("vision_model.conv1.weight".into(), vec![1]),
+        (PATCH_W.into(), vec![hidden, 3, 2, 2]),
+        (POS.into(), vec![GRID * GRID, hidden]),
+        (NORM_W.into(), vec![hidden]),
+        (NORM_B.into(), vec![hidden]),
     ]
     .into_iter()
     .enumerate()
@@ -93,7 +103,7 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
         let mut header = serde_json::Map::new();
         let mut body = Vec::new();
         for (key, tensor) in &fixture {
-            if readout != (key == PROJECTOR || key == "vision_model.conv1.weight") {
+            if readout != (key == PROJECTOR || STEM_KEYS.contains(&key.as_str())) {
                 continue;
             }
             let start = body.len();
@@ -149,7 +159,7 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
     );
     for (key, tensor) in fixture
         .iter()
-        .filter(|(key, _)| key.as_str() != "vision_model.conv1.weight")
+        .filter(|(key, _)| !STEM_KEYS.contains(&key.as_str()))
     {
         let bound = output.weights.named_initializer(key).unwrap();
         let (_, _, len) = output
@@ -215,6 +225,71 @@ fn step3p7_bfloat16_projector_preserves_padding_raster_and_original_shards() {
             "row element {i}: {got} vs {want}"
         );
     }
+    let stem =
+        import_step3p7_stem_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+            .unwrap();
+    assert_eq!(stem.image_size, GRID * 2);
+    assert_eq!(stem.dtype, DataType::BFloat16);
+    for key in STEM_KEYS {
+        let bound = stem.weights.named_initializer(key).unwrap();
+        assert!(
+            stem.weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+        assert_eq!(
+            stem.weights.bytes(bound.weight()).unwrap(),
+            encode(&fixture[key].values)
+        );
+    }
+    assert!(stem.weights.named_initializer(PROJECTOR).is_none());
+    let size = GRID * 2;
+    let pixels: Vec<_> = (0..2 * 3 * size * size)
+        .map(|i| ((i * 7 + i / 13) % 67) as f32 / 31. - 1.)
+        .collect();
+    let mut expected = Vec::new();
+    for tile in pixels.chunks_exact(3 * size * size) {
+        for y in (0..size).step_by(2) {
+            for x in (0..size).step_by(2) {
+                let mut patch = Vec::new();
+                for channel in 0..3 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            patch.push(narrow(tile[(channel * size + y + dy) * size + x + dx]));
+                        }
+                    }
+                }
+                let row = y / 2 * GRID + x / 2;
+                let z: [f32; 2] = std::array::from_fn(|i| {
+                    let dot: f32 = patch
+                        .iter()
+                        .zip(&fixture[PATCH_W].values[i * 12..][..12])
+                        .map(|(a, b)| a * b)
+                        .sum();
+                    narrow(narrow(dot) + fixture[POS].values[row * hidden + i])
+                });
+                let mean = (z[0] + z[1]) * 0.5;
+                let variance = ((z[0] - mean).powi(2) + (z[1] - mean).powi(2)) * 0.5;
+                expected.extend(z.into_iter().enumerate().map(|(i, z)| {
+                    narrow(
+                        (z - mean) / (variance + 1e-5).sqrt() * fixture[NORM_W].values[i]
+                            + fixture[NORM_B].values[i],
+                    )
+                }));
+            }
+        }
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(stem.graph, stem.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[2, 3, size, size], &pixels).unwrap();
+    let result = session.run(&[("pixel_values", &input)]).unwrap();
+    assert_eq!(result[0].shape, [2, GRID * GRID, 2]);
+    assert_eq!(result[0].dtype, DataType::BFloat16);
+    assert_eq!(result[0].as_bytes(), encode(&expected));
     config["projector_bias"] = json!(true);
     fs::write(&cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let err = import().err().expect("reject missing affine bias");
