@@ -113,6 +113,7 @@ struct AcceleratorEp {
     legacy_default_domain: Option<&'static str>,
     compiled_host_source_domain: Option<&'static str>,
     legacy_optimizer_decline: Option<&'static str>,
+    legacy_optimizer_decline_min_nodes: usize,
     prepared_host_decline: Option<&'static str>,
     host_rollback_failure: bool,
 }
@@ -177,6 +178,7 @@ impl AcceleratorEp {
             legacy_default_domain: None,
             compiled_host_source_domain: None,
             legacy_optimizer_decline: None,
+            legacy_optimizer_decline_min_nodes: 0,
             prepared_host_decline: None,
             host_rollback_failure: false,
         }
@@ -380,6 +382,7 @@ impl ExecutionProvider for AcceleratorEp {
             });
         }
         if let Some(reason) = self.legacy_optimizer_decline
+            && graph.num_nodes() >= self.legacy_optimizer_decline_min_nodes
             && !graph.nodes().values().any(Node::has_runtime_artifact)
         {
             if let Some(events) = &self.host_search_events {
@@ -18801,7 +18804,7 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
     let limits = OnnxLoadLimits::default();
     let compiles = Arc::new(AtomicUsize::new(0));
     let fail_compile = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let head = Arc::new(
+    let native_head = || {
         CpuExecutionProvider::initialized_with_resources(Default::default())
             .unwrap()
             .with_host_region_compiler(Arc::new(SubsetCompiler {
@@ -18811,27 +18814,68 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
                 compiled: compiles.clone(),
                 fail_compile: fail_compile.clone(),
                 work_requests: None,
-            })),
-    );
-    for (available, fail) in [(true, false), (false, false), (true, true)] {
+            }))
+    };
+    for (standalone, available, fail, empty_fork) in [
+        (false, true, false, false),
+        (false, false, false, false),
+        (false, true, true, false),
+        (true, true, false, false),
+        (true, true, false, true),
+    ] {
+        let standalone_head = standalone.then(|| {
+            let mut head = AcceleratorEp::new(vec!["Neg"]);
+            head.device = DeviceId::cpu();
+            head.host_model_paths = Some(ModelPathLog::default());
+            head.host_offers = Some(vec![SourceRegionClaim {
+                node_ids: vec![neg],
+                input_values: graph.node(neg).input_values().collect(),
+                output_values: graph.node(neg).output_values().collect(),
+                lowered_work: None,
+            }]);
+            head.return_host_artifact = true;
+            head.legacy_optimizer_decline = Some("fixture requires a split");
+            assert!(
+                nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, neg)
+                    .unwrap()
+                    .offer(&head)
+                    .is_ok()
+            );
+            Arc::new(head)
+        });
+        let head: Arc<dyn ExecutionProvider> = standalone_head.as_ref().map_or_else(
+            || Arc::new(native_head()) as Arc<dyn ExecutionProvider>,
+            |head| head.clone(),
+        );
         fail_compile.store(fail, Ordering::SeqCst);
         let compiles_before = compiles.load(Ordering::SeqCst);
         let forks = Arc::new(AtomicUsize::new(0));
         let mut tail = AcceleratorEp::new(vec!["Relu"]);
         tail.device = DeviceId::cpu();
         tail.legacy_optimizer_decline = Some("fixture requires a split");
+        if empty_fork {
+            tail.legacy_optimizer_decline_min_nodes = 2;
+        }
         tail.host_compiler_forks = available.then(|| forks.clone());
+        if empty_fork {
+            let mut compiler = AcceleratorEp::new(vec![]);
+            compiler.device = DeviceId::cpu();
+            compiler.host_model_paths = Some(ModelPathLog::default());
+            compiler.host_offers = Some(vec![]);
+            tail.host_compiler_fork_result = Some(Arc::new(compiler));
+        }
         let trailing_forks = Arc::new(AtomicUsize::new(0));
         let mut unused = AcceleratorEp::new(vec!["Relu"]);
         unused.device = DeviceId::cpu();
         unused.legacy_optimizer_decline = Some("unused provider declined the whole program");
         unused.host_compiler_forks = Some(trailing_forks.clone());
-        unused.host_compiler_fork_failure = Some("the trailing provider must not be forked");
+        unused.host_compiler_fork_failure =
+            (!empty_fork).then_some("the trailing provider must not be forked");
         let leaf_probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let result = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights.clone(),
-            crate::ExecutionProviderOrder::new(head.clone())
+            crate::ExecutionProviderOrder::new(head)
                 .then(Arc::new(tail))
                 .then(Arc::new(unused)),
             false,
@@ -18852,8 +18896,15 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
             continue;
         }
         assert_eq!(forks.load(Ordering::SeqCst), 1);
-        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), leaf_probes);
-        assert_eq!(compiles.load(Ordering::SeqCst), compiles_before + 1);
+        if !empty_fork {
+            assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), leaf_probes);
+        }
+        if let Some(head) = standalone_head {
+            assert_eq!(head.compiled_host_claims.lock().unwrap().len(), 1);
+            assert_eq!(compiles.load(Ordering::SeqCst), compiles_before);
+        } else {
+            assert_eq!(compiles.load(Ordering::SeqCst), compiles_before + 1);
+        }
         if fail {
             let error = result
                 .err()
@@ -18872,7 +18923,7 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
             plan.node_placement,
             HashMap::from([(neg, EpId(0)), (relu, EpId(1))])
         );
-        assert!(plan.is_compiled_host_cover());
+        assert_eq!(plan.is_compiled_host_cover(), !empty_fork);
         let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
         assert_eq!(
             session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
