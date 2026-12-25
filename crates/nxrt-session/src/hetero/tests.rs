@@ -23190,8 +23190,15 @@ fn governed_device_query_confirms_a_whole_membership_with_distinct_ports() {
         "plugin_ordered_regions.c",
     );
     let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
-    let provider = fixture.with_mixed_device_placement(0).unwrap();
+    let provider =
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu_slot(0).provider)
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap();
     let mut graph = build_chain(&["Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
     let input = graph.inputs()[0];
     let extent = graph.intern_symbol("unused_extent");
     let unused = graph.create_named_value("unused", DataType::Float32, vec![extent.into()]);
@@ -23214,6 +23221,65 @@ fn governed_device_query_confirms_a_whole_membership_with_distinct_ports() {
     assert_eq!(offer.input_values, [input]);
     assert_eq!(offer.output_values, graph.outputs());
     assert_eq!(stats()[3], 0);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let neg = offer.node_ids[0];
+    let intermediate = graph.outputs()[0];
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    let relu = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(intermediate)],
+        vec![output],
+    ));
+    graph.set_outputs(vec![output]);
+
+    let mut consumed = graph.clone();
+    consumed.set_node_inputs(neg, vec![Some(unused)]);
+    assert!(matches!(
+        validate_device_source(&consumed, &provider),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("unused")
+    ));
+    let built = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(Arc::new(provider))
+        .build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(built.is_err(), "opting out still forbids Host completion");
+        assert_eq!(stats()[3], 0);
+        return;
+    }
+    let mut session = built.expect("an unused symbolic input must not block a fixed mixed cover");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected Device Neg followed by Host Relu");
+    };
+    assert!(device.is_compiled_device());
+    assert_eq!(device.nodes, [neg]);
+    assert_eq!(device.inputs, [input]);
+    assert_eq!(host.nodes, [relu]);
+    assert!(session.inputs().iter().any(|port| port.name == "unused"));
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert!(
+        session
+            .run(&[("x", &x)])
+            .unwrap_err()
+            .to_string()
+            .contains("missing required graph input 'unused'")
+    );
+    let before = stats();
+    for (n, value, expected) in [(2, -3., 3.), (3, 5., 0.)] {
+        let unused = Tensor::from_f32(&[n], &vec![7.; n]).unwrap();
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("unused", &unused), ("x", &x)]).unwrap()[0].to_vec_f32(),
+            [expected]
+        );
+    }
+    assert_eq!(stats()[1] - before[1], 2 * size_of::<f32>());
+    assert_eq!(stats()[3], 1);
+    drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 

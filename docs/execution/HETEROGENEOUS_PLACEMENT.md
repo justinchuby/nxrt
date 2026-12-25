@@ -381,6 +381,10 @@ each new offer confirms on its exact source boundary. Even an offer for all
 the same nodes can confirm when its invocation ports differ, such as when it
 does not bind an unused declared input. This recovery does not synthesize
 singleton cuts.
+An unused symbolic input can remain in a governed mixed session's signature
+without being bound or transferred to any Device cut. Calls still supply
+and validate that input; used inputs and exported outputs keep their
+fixed-port checks.
 Explicit whole-program discovery and EPContext export continue to require
 a complete Device offer, including for the primary provider when using a
 disk cache.

@@ -652,14 +652,15 @@ pub(crate) fn validate_device_source(
         // Explicit extents are currently certified only for whole programs.
         return Ok(DeviceSourceGeometry::ExplicitExtents);
     }
-    // The strict ABI binds only the public ports of a whole program. Its
-    // provider owns the private geometry, but splitting would need a new
-    // proof for every exposed cut.
+    // Mixed cuts bind only the source inputs they read. Unused declarations
+    // remain in the session signature; a strict whole-program probe still
+    // checks every declared port. Outputs also cover forwarded inputs.
     validate_static_values(
         graph,
         graph
             .inputs()
             .iter()
+            .filter(|&&id| !graph.consumers(id).is_empty())
             .chain(graph.outputs())
             .chain(graph.initializers().keys())
             .copied(),
