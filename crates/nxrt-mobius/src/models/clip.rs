@@ -10,6 +10,7 @@ pub mod packed_patches;
 pub mod pooled;
 pub mod probe;
 pub mod raster_mlp_projector;
+pub mod raster_patch_stem;
 
 use crate::{
     MobiusError, Result,

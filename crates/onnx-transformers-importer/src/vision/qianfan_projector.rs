@@ -67,6 +67,29 @@ fn roles(mut contains: impl FnMut(&str) -> bool) -> Result<[&'static str; 3]> {
     Ok(stems)
 }
 
+pub(super) fn open_visual_shard(
+    directory: &Path,
+    index: &ShardIndex,
+    keys: &[String],
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<AdmittedSafeTensors> {
+    let first = keys
+        .first()
+        .context("Qianfan OCR needs at least one visual tensor role")?;
+    let member = index.weight_map.get(first).with_context(|| {
+        format!("Qianfan OCR index is missing {first:?}; restore the original index")
+    })?;
+    for key in keys {
+        ensure!(
+            index.weight_map.get(key) == Some(member),
+            "Qianfan OCR index must locate {key:?} in the same original visual shard {member:?}; restore the released layout"
+        );
+    }
+    // The release includes unrelated duplicate text keys in the visual shard.
+    AdmittedSafeTensors::open(directory, SafeTensorsLayout::Single(member), 1, admission)
+        .context("admit the original Qianfan OCR visual shard")
+}
+
 pub struct ImportedQianfanOcrProjector {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
@@ -162,30 +185,11 @@ pub fn import_qianfan_ocr_projector_checkpoint(
         )?)
         .context("read original Qianfan OCR SafeTensors index")?;
         let names = roles(|key| index.weight_map.contains_key(key))?;
-        let member = index
-            .weight_map
-            .get(&format!("{}.weight", names[0]))
-            .context(
-                "Qianfan OCR index is missing the projector norm; restore the original index",
-            )?;
-        for stem in names {
-            for suffix in ["weight", "bias"] {
-                let key = format!("{stem}.{suffix}");
-                ensure!(
-                    index.weight_map.get(&key) == Some(member),
-                    "Qianfan OCR index must locate {key:?} in the same original projector shard {member:?}; restore the released layout"
-                );
-            }
-        }
-        // The release has unrelated duplicate text keys in this file. The index locates
-        // the six selected roles; validate the complete shard independently of those duplicates.
-        let source = AdmittedSafeTensors::open(
-            directory,
-            SafeTensorsLayout::Single(member),
-            1,
-            admission.clone(),
-        )
-        .context("admit the original Qianfan OCR projector shard")?;
+        let keys = names
+            .into_iter()
+            .flat_map(|stem| ["weight", "bias"].map(|suffix| format!("{stem}.{suffix}")))
+            .collect::<Vec<_>>();
+        let source = open_visual_shard(directory, &index, &keys, admission.clone())?;
         (source, names)
     } else {
         let source = open_checkpoint_weights(directory, admission.clone())?;
