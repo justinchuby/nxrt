@@ -746,12 +746,16 @@ using pre-downsample raster rows from the vision transformer.
 This route does not run the vision transformer, combine local crops, or
 load the language model.
 
-`import_exaone45_merger_checkpoint` imports EXAONE 4.5's vision merger from
+`import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
+patch projection from the original parent. Pass Float32 `pixel_values` as
+flattened channel/time/height/width rows from the processor; `patch_embeddings`
+preserves row order and checkpoint precision.
+`import_exaone45_merger_checkpoint` imports the vision merger from
 the original parent checkpoint. Feed `patch_hidden_states` in checkpoint dtype
 as `[blocks, spatial_merge_size², vision_width]`, with row-major patches within
 each block. `pooler_output` keeps the supplied block order and has
-`vision_config.out_hidden_size` columns. Patch embedding, window attention,
-restoring processor order, and language generation are separate.
+`vision_config.out_hidden_size` columns. Window attention, restoring processor
+order, and language generation are separate.
 
 `import_qwen3_5_vision_checkpoint` imports standalone and parent packed vision
 towers for Qwen3.5 and Qwen3.5-MoE with scalar patch sizes, using the same input
