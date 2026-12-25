@@ -4,7 +4,7 @@ pub(crate) mod dinov2;
 pub(crate) mod dinov3_convnext;
 pub(crate) mod dinov3_vit;
 pub(crate) mod efficientnet;
-pub(crate) mod exaone45_merger;
+pub(crate) mod exaone45;
 pub(crate) mod glm_axial_vision;
 pub(crate) mod internvl_vision;
 pub(crate) mod levit;
