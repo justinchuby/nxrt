@@ -1,5 +1,5 @@
 //! Packed-QKV patch transformer with checkpoint-precision residual branches.
-use super::raster_patch_stem::RasterPatchStem;
+use super::{raster_mlp_projector::RasterMlpProjector, raster_patch_stem::RasterPatchStem};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -31,6 +31,24 @@ pub struct ScaledPatchEncoder {
 
 impl ScaledPatchEncoder {
     pub fn build_raster(&self, stem: &RasterPatchStem, limits: Limits) -> Result<Graph> {
+        self.build_raster_graph(stem, None, limits)
+    }
+
+    pub fn build_projected_raster(
+        &self,
+        stem: &RasterPatchStem,
+        projector: &RasterMlpProjector,
+        limits: Limits,
+    ) -> Result<Graph> {
+        self.build_raster_graph(stem, Some(projector), limits)
+    }
+
+    fn build_raster_graph(
+        &self,
+        stem: &RasterPatchStem,
+        projector: Option<&RasterMlpProjector>,
+        limits: Limits,
+    ) -> Result<Graph> {
         if stem.hidden != self.hidden.get() || stem.dtype != self.dtype {
             return Err(MobiusError::InvalidArgument(
                 "raster stem and scaled patch encoder must agree on hidden width and dtype".into(),
@@ -57,6 +75,20 @@ impl ScaledPatchEncoder {
             ],
             &[],
         )?;
+        if let Some(p) = projector {
+            if p.channels != self.hidden
+                || p.dtype != self.dtype
+                || stem.image_size.get().checked_div(stem.projection.stride) != Some(p.grid.get())
+            {
+                return Err(MobiusError::InvalidArgument(
+                    "raster encoder and projector must agree on grid, hidden width and dtype"
+                        .into(),
+                ));
+            }
+            let y = op.with_scope("projector", |op| p.forward(op, patches))?;
+            graph.output("projected_features", &y)?;
+            return graph.finish();
+        }
         graph.output("last_hidden_state", &x)?;
         graph.output("image_features", &patches)?;
         graph.finish()

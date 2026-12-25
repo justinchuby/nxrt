@@ -1,4 +1,8 @@
-use super::{Size, qianfan_projector::open_visual_shard, square_patch_grid};
+use super::{
+    Size,
+    qianfan_projector::{bind_projector, open_visual_shard, role_keys, roles as projector_roles},
+    square_patch_grid,
+};
 use crate::{
     CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, ShardIndex, bind_component,
     config::declared_dtype, open_checkpoint_weights, read_checkpoint_metadata, resolver,
@@ -66,6 +70,13 @@ pub struct ImportedQianfanOcrStem {
     pub dtype: DataType,
 }
 
+#[derive(Clone, Copy)]
+enum Output {
+    Stem,
+    Encoded,
+    Projected,
+}
+
 /// Import the original Qianfan OCR patch convolution, class token and position table.
 /// Pass normalized Float32 `pixel_values` at training resolution in NCHW order.
 /// `patch_embeddings` contains the class token followed by raster patch rows.
@@ -74,7 +85,7 @@ pub fn import_qianfan_ocr_stem_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedQianfanOcrStem> {
-    import_visual(directory, admission, options, false)
+    import_visual(directory, admission, options, Output::Stem)
 }
 
 /// Import the fixed-grid Qianfan OCR stem and packed-QKV transformer.
@@ -85,14 +96,25 @@ pub fn import_qianfan_ocr_vision_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedQianfanOcrStem> {
-    import_visual(directory, admission, options, true)
+    import_visual(directory, admission, options, Output::Encoded)
+}
+
+/// Import normalized fixed-resolution tiles directly to language-width features.
+/// The output, `projected_features`, excludes the class token and retains the
+/// raster order of the original v2 spatial merge.
+pub fn import_qianfan_ocr_projected_vision_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedQianfanOcrStem> {
+    import_visual(directory, admission, options, Output::Projected)
 }
 
 fn import_visual(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    encode: bool,
+    output: Output,
 ) -> Result<ImportedQianfanOcrStem> {
     ensure!(
         options.context_limit.is_none(),
@@ -133,10 +155,11 @@ fn import_visual(
         cfg.dtype.as_deref(),
         cfg.torch_dtype.as_deref(),
     )?);
-    let geometry = encode
+    let geometry = (!matches!(output, Output::Stem))
         .then(|| EncoderGeometry::resolve(&v, tokens))
         .transpose()?;
-    let source = if directory
+    let projected = matches!(output, Output::Projected);
+    let (source, projector_names) = if directory
         .join(INDEX)
         .try_exists()
         .context("inspect Qianfan OCR SafeTensors index")?
@@ -157,6 +180,12 @@ fn import_visual(
                     .cloned(),
             );
         }
+        let names = projected
+            .then(|| projector_roles(|key| index.weight_map.contains_key(key)))
+            .transpose()?;
+        if let Some(names) = names {
+            keys.extend(role_keys(names));
+        }
         let source = open_visual_shard(directory, &index, &keys, admission.clone())?;
         if geometry.is_some() {
             for (key, _) in source.tensors().filter(|(key, _)| key.starts_with(BLOCKS)) {
@@ -166,9 +195,13 @@ fn import_visual(
                 );
             }
         }
-        source
+        (source, names)
     } else {
-        open_checkpoint_weights(directory, admission.clone())?
+        let source = open_checkpoint_weights(directory, admission.clone())?;
+        let names = projected
+            .then(|| projector_roles(|key| source.tensors().any(|(name, _)| name == key)))
+            .transpose()?;
+        (source, names)
     };
     let mut roles = Roles::in_namespace(&source, PREFIX, REQUIRED[0], dtype)?;
     let dtype = roles.dtype;
@@ -206,12 +239,22 @@ fn import_visual(
             "Qianfan OCR fixed-grid route does not use a terminal LayerNorm; restore the original released config and weights"
         );
         let encoder = geometry.bind(&source, v.hidden_size, dtype)?;
-        (
-            "qianfan_ocr_vision",
-            encoder.build_raster(&stem, options.graph_limits).context(
-                "build the Qianfan OCR packed-QKV transformer with standard ONNX opset 29",
-            )?,
-        )
+        if let Some(names) = projector_names {
+            let projector = bind_projector(&bytes, &source, names)?;
+            (
+                "qianfan_ocr_projected_vision",
+                encoder
+                    .build_projected_raster(&stem, &projector, options.graph_limits)
+                    .context("build the combined Qianfan OCR encoder and projector")?,
+            )
+        } else {
+            (
+                "qianfan_ocr_vision",
+                encoder.build_raster(&stem, options.graph_limits).context(
+                    "build the Qianfan OCR packed-QKV transformer with standard ONNX opset 29",
+                )?,
+            )
+        }
     } else {
         (
             "qianfan_ocr_stem",

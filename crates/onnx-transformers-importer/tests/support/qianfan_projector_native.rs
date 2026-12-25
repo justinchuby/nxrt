@@ -3,7 +3,8 @@ use half::bf16;
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_qianfan_ocr_projector_checkpoint, import_qianfan_ocr_stem_checkpoint,
+    ImportOptions, import_qianfan_ocr_projected_vision_checkpoint,
+    import_qianfan_ocr_projector_checkpoint, import_qianfan_ocr_stem_checkpoint,
     import_qianfan_ocr_vision_checkpoint,
 };
 use serde_json::json;
@@ -186,14 +187,14 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
             expected.extend(linear(&weights, "mlp1.3", &up).into_iter().map(narrow));
         }
     }
-    let mut session = InferenceSession::builder()
+    let mut projector = InferenceSession::builder()
         .model_graph(output.graph, output.weights)
         .device(DevicePreference::Cpu)
         .option("optimization", "none")
         .build()
         .unwrap();
     let input = Tensor::from_raw(DataType::BFloat16, vec![2, 16, 2], &encode(&x)).unwrap();
-    let result = session.run(&[("image_features", &input)]).unwrap();
+    let result = projector.run(&[("image_features", &input)]).unwrap();
     assert_eq!(result[0].shape, [2, 4, 3]);
     assert_eq!(result[0].dtype, DataType::BFloat16);
     for (i, (bytes, want)) in result[0]
@@ -208,10 +209,6 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
             "row element {i}: {got} vs {want}"
         );
     }
-    config["ps_version"] = json!("v1");
-    fs::write(&cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
-    let err = import().err().expect("v1 uses a different raster order");
-    assert!(format!("{err:#}").contains("v2 patch shuffle"));
 
     let import_stem = || {
         import_qianfan_ocr_stem_checkpoint(
@@ -368,6 +365,37 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
                 .collect::<Vec<_>>()
         )
     );
+    let expected = projector.run(&[("image_features", &result[1])]).unwrap();
+    let combined = import_qianfan_ocr_projected_vision_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    for key in [PATCH_W, qkv_key.as_str(), "mlp1.3.weight"] {
+        let bound = combined.weights.named_initializer(key).unwrap();
+        assert!(
+            combined
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+    }
+    assert!(combined.weights.named_initializer(EXTRA).is_none());
+    let mut combined = InferenceSession::builder()
+        .model_graph(combined.graph, combined.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let projected = combined.run(&[("pixel_values", &pixels)]).unwrap();
+    assert_eq!(projected.len(), 1);
+    assert_eq!(projected[0].shape, [2, 4, 3]);
+    assert_eq!(projected[0].as_bytes(), expected[0].as_bytes());
+    config["ps_version"] = json!("v1");
+    fs::write(&cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let err = import().err().expect("v1 uses a different raster order");
+    assert!(format!("{err:#}").contains("v2 patch shuffle"));
     config["vision_config"]["use_absolute_position_embeddings"] = json!(false);
     fs::write(cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
     assert!(format!("{:#}", import_stem().err().unwrap()).contains("learned positions"));

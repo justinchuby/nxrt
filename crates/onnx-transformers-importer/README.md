@@ -743,6 +743,8 @@ raster patch rows in checkpoint dtype.
 `import_qianfan_ocr_vision_checkpoint` runs the stem and packed-QKV transformer.
 Feed its class-free `image_features` directly to the projector; `last_hidden_state`
 also includes the class token. Tile selection and OCR generation are separate.
+`import_qianfan_ocr_projected_vision_checkpoint` runs the same stages plus the
+projector in one graph, returning `projected_features` at language width.
 
 `import_step3p7_projector_checkpoint` imports the Step 3.7 Flash stride-2
 downsamplers and Linear from the original vision weight shards. Feed
