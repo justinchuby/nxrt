@@ -10396,6 +10396,121 @@ fn session_builder_executes_a_compiled_host_cover_with_caller_policy_and_metadat
 }
 
 #[test]
+fn strict_controlled_placement_selects_a_closed_host_cover() {
+    let graph = fixed_private_if_graph();
+    let store = weights();
+    let cpu = linked_compile_only_cpu(&store, OnnxLoadLimits::default());
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph, store)
+        .execution_provider(cpu)
+        .option("opset_conversion", "strict")
+        .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+        .build()
+        .expect(
+            "strict conversion must not send the eligible compile-only provider to leaf scoring",
+        );
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let placement = session.placement_plan().unwrap();
+    assert!(placement.heterogeneous.is_compiled_host_cover());
+    assert!(placement.heterogeneous.transfers.is_empty());
+    let [whole] = placement.heterogeneous.partitions.as_slice() else {
+        panic!("private control-flow bodies must be kept in one region");
+    };
+    assert_eq!(whole.ep, EpId(0));
+    let source = placement.heterogeneous.legalized_graph.as_deref().unwrap();
+    assert_eq!(source.opset_import(""), Some(29));
+    assert_eq!(whole.nodes.len(), source.num_nodes());
+    assert_eq!(source.subgraphs().len(), 2);
+    let x = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    for (branch, expected) in [(1, [1., 0., 3., 0.]), (0, [-1., 0., -3., 0.])] {
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[branch]).unwrap();
+        assert_eq!(
+            session
+                .run(&[("x", &x), ("condition", &condition)])
+                .unwrap()[0]
+                .to_vec_f32(),
+            expected,
+        );
+    }
+
+    let mut flat = build_chain(&["Neg", "Relu"]);
+    flat.set_opset_import("", 11);
+    let store = weights();
+    let limits = OnnxLoadLimits::default();
+    let chosen = linked_compile_only_cpu(&store, limits);
+    let control = PlacementControl::new().exclude_ep(EpId(1)).pin_region(
+        crate::RegionSelector::Nodes([flat.nodes().keys().next().unwrap()].into()),
+        EpId(0),
+    );
+    let build = |other| {
+        crate::InferenceSession::builder()
+            .model_graph(flat.clone(), store.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(chosen.clone()).then(other))
+            .option("opset_conversion", "strict")
+            .placement_control(control.clone())
+            .build()
+    };
+    let closed = build(linked_compile_only_cpu(&store, limits)).unwrap();
+    let plan = &closed.placement_plan().unwrap().heterogeneous;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        flat.nodes().keys().map(|id| (id, EpId(0))).collect()
+    );
+    assert!(matches!(
+        build(cpu_slot(1).provider),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+}
+
+#[test]
+fn controlled_host_cover_with_conversion_disabled_preserves_the_source_opset() {
+    let graph = fixed_private_if_graph();
+    let store = weights();
+    let cpu = linked_compile_only_cpu(&store, OnnxLoadLimits::default());
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for optimization in ["all", "none"] {
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), store.clone())
+            .execution_provider(cpu.clone())
+            .option("optimization", optimization)
+            .option("opset_conversion", "none")
+            .placement_control(PlacementControl::new().require_exclusive(EpId(0)))
+            .build()
+            .expect("a compiled Host cover needs no source opset conversion");
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+        let placement = session.placement_plan().unwrap();
+        let cover = &placement.heterogeneous;
+        assert!(cover.is_compiled_host_cover());
+        let [whole] = cover.partitions.as_slice() else {
+            panic!("private control-flow bodies must be kept in one region");
+        };
+        assert_eq!(whole.ep, EpId(0));
+        assert!(cover.transfers.is_empty());
+        assert_eq!(session.graph().opset_import(""), Some(11));
+        for (&(owner, ref attribute), original) in graph.subgraphs() {
+            let body = session.graph().subgraph(owner, attribute).unwrap();
+            assert_eq!(body.opset_imports(), original.opset_imports());
+            assert!(body.nodes().values().any(|node| {
+                node.op_type == "Unsqueeze"
+                    && node.inputs().len() == 1
+                    && node.attributes.contains_key("axes")
+            }));
+        }
+        let x = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+        let condition = Tensor::from_raw(DataType::Bool, vec![], &[0]).unwrap();
+        assert_eq!(
+            session
+                .run(&[("x", &x), ("condition", &condition)])
+                .unwrap()[0]
+                .to_vec_f32(),
+            [-1., 0., -3., 0.],
+        );
+    }
+}
+
+#[test]
 fn strict_host_cover_conversion_uses_a_complete_cover_not_excluded_leaf_probes() {
     let mut graph = Graph::new();
     graph.set_opset_import("", 11);

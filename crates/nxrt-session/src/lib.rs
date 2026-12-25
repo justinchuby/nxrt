@@ -1596,13 +1596,14 @@ impl SessionBuilder {
             }
         }
 
-        let prefer_compiled_host_root = opset_conversion == OpsetConversionPolicy::Auto
-            && !ep_context_config.enable
+        let allows_compiled_placement = !ep_context_config.enable
             && !self.runtime_policy.require_cuda
             && !self.runtime_policy.log_growing_symbols
             && self.sibling_storage.is_none()
             && self.weight_sharing_group.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
+        let prefer_compiled_host_root =
+            allows_compiled_placement && opset_conversion == OpsetConversionPolicy::Auto;
 
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
@@ -1779,13 +1780,18 @@ impl SessionBuilder {
                 control.shared_weight_group = Some(group.clone());
             }
             let candidates = placement_candidates(&providers);
+            let can_plan_closed_regions = allows_compiled_placement
+                && (opset_conversion == OpsetConversionPolicy::Auto
+                    || candidates.iter().all(|candidate| {
+                        placement::compile_only_host_compiler(candidate.provider.as_ref())
+                    }));
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
             let cost_model = self.placement_cost_model.take();
             let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
             if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
-            let region_planning = (prefer_compiled_host_root
+            let region_planning = (can_plan_closed_regions
                 && self.cpu_fallback_provider.is_none()
                 && self.execution_resources.is_none()
                 && self.varying_boundary_extents.is_empty()

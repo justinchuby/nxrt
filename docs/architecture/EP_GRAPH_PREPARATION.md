@@ -32,6 +32,9 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   domain on the candidate. Export suppresses automatic upgrades.
 - `opset_conversion=none` pins authored versions. For example, use it with
   `optimization=basic` to keep bounded folding on CPU without upgrading.
+  Explicit placement controls can select closed covers from eligible
+  compile-only Host providers on that authored source. A provider's
+  required private lowering does not change the source imports.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
   conversion against the configured providers before placement and fails
   the build if it cannot complete the upgrade. Subsequent passes keep those
@@ -356,6 +359,11 @@ disjoint and schedulable together. This check does not require offers for
 unchanged nodes. An exact whole Host offer on unprepared standard source
 can prove changed nodes inside its private control-flow bodies without
 querying those bodies as standalone graphs.
+After strict conversion, explicit placement controls can select a closed
+cover from an eligible compile-only Host cohort on the converted source.
+Those compilers must preserve the converted opset imports. The conversion
+evidence check still uses the configured provider order before the placement
+planner applies pins and exclusions.
 Opt-in compiled Host placement proves provider coverage
 by selecting a complete cover of the converted source instead of probing
 changed nodes individually.
