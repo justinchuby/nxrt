@@ -1346,6 +1346,8 @@ fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider()
                 order: &order,
                 cpu_fallback: None,
                 require_cuda: false,
+                whole_device_offers_only: false,
+                primary_cache_requested: false,
                 model_path: None,
             }),
         );
@@ -22605,6 +22607,106 @@ fn automatic_device_coalescing_does_not_repeat_a_declined_raw_pair() {
         "coalescing must not repeat the same declined pair"
     );
     assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_device_provider_query_returns_confirmed_offers_after_whole_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-source-offers",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
+    let mut graph = build_chain(&["Neg", "Neg", "Relu"]);
+    let [neg, hidden, _] = graph.topological_order().unwrap().try_into().unwrap();
+    graph.node_mut(neg).set_name("raw_only");
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    assert!(
+        SourceRegionClaim::query(fixture.as_ref(), &graph, &resolver, None)
+            .unwrap()
+            .is_empty(),
+        "whole-only registration must not offer partial regions"
+    );
+    let provider = Arc::new(fixture.with_mixed_device_placement(0).unwrap());
+    assert!(
+        provider
+            .strict_device_region_offers(&graph, &resolver, None, &[])
+            .unwrap()
+            .is_empty(),
+        "explicit whole-program discovery retains its original contract"
+    );
+    let offers = SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None).unwrap();
+    let [offer] = offers.as_slice() else {
+        panic!("expected the provider's confirmed Neg region, got {offers:?}");
+    };
+    assert_eq!(offer.node_ids, [neg]);
+    assert_eq!(offer.input_values, graph.inputs());
+    assert_eq!(
+        offer.output_values,
+        graph.node(hidden).input_values().collect::<Vec<_>>()
+    );
+    let mut authored = build_chain(&["Neg", "Relu"]);
+    authored.set_opset_import("", 11);
+    authored.set_opset_import("fixture", 1);
+    let tail = authored.topological_order().unwrap()[1];
+    authored.node_mut(tail).set_domain("fixture");
+    let order = crate::ExecutionProviderOrder::new(provider.clone());
+    let convert = |whole_device_offers_only, graph: &mut Graph| {
+        crate::convert_strict(
+            graph,
+            &weights,
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                whole_device_offers_only,
+                primary_cache_requested: false,
+                model_path: None,
+            }),
+        )
+    };
+    let mut export = authored.clone();
+    assert!(matches!(
+        convert(true, &mut export),
+        Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("unsupported after conversion")
+    ));
+    assert_eq!(export.opset_import(""), Some(11));
+    let cache = path.parent().unwrap().join("epcontext-cache");
+    let result = crate::InferenceSession::builder()
+        .model_graph(authored.clone(), weights.clone())
+        .execution_provider(provider.clone())
+        .ep_context_cache_dir(&cache)
+        .option("opset_conversion", "strict")
+        .build();
+    assert!(matches!(
+        result,
+        Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("unsupported after conversion")
+    ));
+    assert!(
+        !cache.exists(),
+        "conversion must decline before cache creation"
+    );
+    convert(false, &mut authored).unwrap();
+    assert_eq!(authored.opset_import(""), Some(29));
+    // SAFETY: the test owns the matching image and the hook's argument has the fixture ABI.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
+            .unwrap()(0);
+    }
+    assert!(
+        SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None)
+            .unwrap()
+            .is_empty(),
+        "a declined raw hint does not authorize itself or the unproposed Neg"
+    );
+    assert_eq!(stats()[3], 0);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

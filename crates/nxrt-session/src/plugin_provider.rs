@@ -107,6 +107,24 @@ pub(crate) enum WholeDeviceAdmission<'a> {
 
 pub(crate) const MAX_OPTIONAL_DEVICE_REGION_PROBES: usize = 64;
 
+pub(crate) fn validate_static_device_source_offer(
+    projection: &Graph,
+    claim: &SourceRegionClaim,
+) -> nxrt_ep_api::Result<()> {
+    StrictDeviceProbe::validate_static_ports(
+        projection,
+        claim
+            .input_values
+            .iter()
+            .chain(&claim.output_values)
+            .copied(),
+    )?;
+    if !projection.model_functions.is_empty() {
+        StrictDeviceProbe::validate_retained_functions(projection, claim.node_ids.iter().copied())?;
+    }
+    Ok(())
+}
+
 enum StrictDeviceRegions<'a> {
     Remaining {
         retained: &'a [&'a [NodeId]],
@@ -577,6 +595,42 @@ impl PluginExecutionProvider {
         .map(Into::into)
         .collect();
         Ok((projection, claims))
+    }
+
+    fn offered_governed_device_cuts<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        let (projection, claims) =
+            self.source_device_candidates(graph, initializers, model_path)?;
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let mut bindable = Vec::new();
+        for claim in claims {
+            if !boundary.exact_source_ports(&claim) {
+                return Err(EpError::KernelFailed(format!(
+                    "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
+                    self.name(),
+                    claim.node_ids,
+                )));
+            }
+            if claim.node_ids.len() == graph.num_nodes() {
+                // This query is reached only after the whole graph declined.
+                continue;
+            }
+            if bindable.len() == MAX_OPTIONAL_DEVICE_REGION_PROBES {
+                continue;
+            }
+            if let Err(reason) = validate_static_device_source_offer(&projection, &claim) {
+                tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining unbindable Device source offer");
+                continue;
+            }
+            bindable.push(claim);
+        }
+        self.confirm_raw_device_candidates(graph, initializers, model_path, bindable)
     }
 
     pub(crate) fn device_proposal_projection<'g>(&self, graph: &'g Graph) -> Cow<'g, Graph> {
@@ -1939,11 +1993,17 @@ impl ExecutionProvider for PluginExecutionProvider {
         retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         if self.spec().contract().resident_binding().is_some() {
-            return Ok(self
-                .strict_device_region_offers(graph, initializers, model_path, retained)?
-                .into_iter()
-                .map(|offer| offer.claim)
-                .collect());
+            let mut offers =
+                self.strict_device_region_offers(graph, initializers, model_path, retained)?;
+            if offers.is_empty()
+                && retained.is_empty()
+                && graph.subgraphs().is_empty()
+                && self.requests_governed_device_cover()
+                && matches!(self.device_placement()?, Some(DevicePlacement::Governed(_)))
+            {
+                offers = self.offered_governed_device_cuts(graph, initializers, model_path)?;
+            }
+            return Ok(offers.into_iter().map(|offer| offer.claim).collect());
         }
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(

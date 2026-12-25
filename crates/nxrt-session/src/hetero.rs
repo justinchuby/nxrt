@@ -2292,25 +2292,9 @@ impl SessionPlan {
                     Some("Device offer conflicts with a Host pin or hardware constraint".into())
                 } else {
                     // Pinned region placement only admits governed static registrations.
-                    StrictDeviceProbe::validate_static_ports(
-                        graph,
-                        claim
-                            .input_values
-                            .iter()
-                            .chain(&claim.output_values)
-                            .copied(),
-                    )
-                    .and_then(|()| {
-                        if projection.model_functions.is_empty() {
-                            return Ok(());
-                        }
-                        StrictDeviceProbe::validate_retained_functions(
-                            &projection,
-                            claim.node_ids.iter().copied(),
-                        )
-                    })
-                    .err()
-                    .map(|error| error.to_string())
+                    crate::plugin_provider::validate_static_device_source_offer(&projection, claim)
+                        .err()
+                        .map(|error| error.to_string())
                 };
                 if let Some(reason) = rejection {
                     tracing::trace!(%reason, "leaving the ineligible Device proposal to Host");

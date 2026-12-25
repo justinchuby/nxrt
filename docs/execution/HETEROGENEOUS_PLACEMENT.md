@@ -337,6 +337,11 @@ The cut search opens its exact Device runtime only when a candidate passes
 geometry checks. Exact confirmations in Device-first batches and governed
 static assignments reuse that runtime without reusing claims or invoking
 Compile.
+The generic source-region query can also return the independently confirmed
+offers of a mixed-capable governed static provider after a whole-graph
+decline. It does not synthesize singleton cuts. Explicit whole-program
+discovery and EPContext export validation continue to require one complete
+Device offer, including for the primary provider when using a disk cache.
 Automatic discovery and controlled Device-first recovery also skip offers
 containing a live function the strict Device ABI cannot retain, before
 spending exact confirmation probes.

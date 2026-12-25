@@ -1690,6 +1690,9 @@ impl SessionBuilder {
                 order: &providers,
                 cpu_fallback: self.cpu_fallback_provider.as_deref(),
                 require_cuda: self.runtime_policy.require_cuda,
+                whole_device_offers_only: ep_context_config.enable,
+                primary_cache_requested: self.ep_context_cache_dir.is_some()
+                    && parameter_inputs.is_empty(),
                 model_path: model_path.as_deref(),
             }),
         )?;
@@ -2312,6 +2315,8 @@ struct ConversionProviders<'a> {
     order: &'a ExecutionProviderOrder,
     cpu_fallback: Option<&'a dyn nxrt_ep_api::ExecutionProvider>,
     require_cuda: bool,
+    whole_device_offers_only: bool,
+    primary_cache_requested: bool,
     model_path: Option<&'a Path>,
 }
 
@@ -2433,6 +2438,8 @@ fn prepare_cpu_graph(
             order: &order,
             cpu_fallback: None,
             require_cuda: false,
+            whole_device_offers_only: false,
+            primary_cache_requested: false,
             model_path: None,
         }),
     )?;
@@ -2506,6 +2513,8 @@ fn changed_provider_decline(
     } else {
         None
     };
+    let whole_device_offers_only = providers.whole_device_offers_only;
+    let primary_cache_requested = providers.primary_cache_requested;
     let providers = std::iter::once(order.primary.as_ref())
         .chain(additional.iter().map(AsRef::as_ref))
         .chain(fallback)
@@ -2528,14 +2537,35 @@ fn changed_provider_decline(
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
-                nxrt_ep_api::SourceRegionClaim::query(provider, scope, &initializers, model_path)
-                    .map(|regions| {
-                        regions
-                            .into_iter()
-                            .flat_map(|region| region.node_ids)
-                            .collect::<std::collections::HashSet<_>>()
-                    })
-                    .map_err(|error| error.to_string())
+                let claimed: nxrt_ep_api::Result<std::collections::HashSet<_>> =
+                    if (whole_device_offers_only || (index == 0 && primary_cache_requested))
+                        && let Some(plugin) = plugin_provider::resident_device_plugin(provider)
+                    {
+                        // Explicit export and a disk cache miss cannot compile
+                        // partial Device cuts.
+                        plugin
+                            .strict_device_region_offers(scope, &initializers, model_path, &[])
+                            .map(|offers| {
+                                offers
+                                    .iter()
+                                    .flat_map(|offer| offer.claim().node_ids.iter().copied())
+                                    .collect()
+                            })
+                    } else {
+                        nxrt_ep_api::SourceRegionClaim::query(
+                            provider,
+                            scope,
+                            &initializers,
+                            model_path,
+                        )
+                        .map(|regions| {
+                            regions
+                                .into_iter()
+                                .flat_map(|region| region.node_ids)
+                                .collect()
+                        })
+                    };
+                claimed.map_err(|error| error.to_string())
             });
         match claimed {
             Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
