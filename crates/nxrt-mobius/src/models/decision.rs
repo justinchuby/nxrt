@@ -6,6 +6,8 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 
+pub mod marked_ranges;
+
 /// Compiled pure-ONNX decision graph paired with its external source bindings.
 pub struct BuiltDecisionModel {
     pub graph: Graph,
