@@ -5,15 +5,21 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
-    clip::raster_patch_stem::RasterPatchStem, spatial_conv::SpatialProjection,
+    clip::{
+        raster_patch_stem::RasterPatchStem,
+        scaled_patch_encoder::{ScaledPatchBlock, ScaledPatchEncoder},
+    },
+    spatial_conv::SpatialProjection,
 };
+use nxrt_mobius::nn::{LayerNorm, Linear};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 const PREFIX: &str = "vision_model.embeddings.";
+const BLOCKS: &str = "vision_model.encoder.layers.";
 const REQUIRED: [&str; 4] = [
     "patch_embedding.weight",
     "patch_embedding.bias",
@@ -41,6 +47,16 @@ struct Vision {
     use_mask_token: Option<bool>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    num_hidden_layers: Option<NonZeroUsize>,
+    num_attention_heads: Option<NonZeroUsize>,
+    intermediate_size: Option<NonZeroUsize>,
+    layer_norm_eps: Option<f32>,
+    hidden_act: Option<String>,
+    norm_type: Option<String>,
+    qkv_bias: Option<bool>,
+    attention_bias: Option<bool>,
+    use_qk_norm: Option<bool>,
+    use_mean_pooling: Option<bool>,
 }
 
 pub struct ImportedQianfanOcrStem {
@@ -57,6 +73,26 @@ pub fn import_qianfan_ocr_stem_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+) -> Result<ImportedQianfanOcrStem> {
+    import_visual(directory, admission, options, false)
+}
+
+/// Import the fixed-grid Qianfan OCR stem and packed-QKV transformer.
+/// Pass normalized Float32 NCHW tiles. `image_features` skips the class token
+/// and feeds the standalone projector; `last_hidden_state` includes it.
+pub fn import_qianfan_ocr_vision_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedQianfanOcrStem> {
+    import_visual(directory, admission, options, true)
+}
+
+fn import_visual(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    encode: bool,
 ) -> Result<ImportedQianfanOcrStem> {
     ensure!(
         options.context_limit.is_none(),
@@ -97,6 +133,9 @@ pub fn import_qianfan_ocr_stem_checkpoint(
         cfg.dtype.as_deref(),
         cfg.torch_dtype.as_deref(),
     )?);
+    let geometry = encode
+        .then(|| EncoderGeometry::resolve(&v, tokens))
+        .transpose()?;
     let source = if directory
         .join(INDEX)
         .try_exists()
@@ -108,8 +147,26 @@ pub fn import_qianfan_ocr_stem_checkpoint(
             64 * 1024 * 1024,
         )?)
         .context("read original Qianfan OCR SafeTensors index")?;
-        let keys = REQUIRED.map(|key| format!("{PREFIX}{key}"));
-        open_visual_shard(directory, &index, &keys, admission.clone())?
+        let mut keys = REQUIRED.map(|key| format!("{PREFIX}{key}")).to_vec();
+        if geometry.is_some() {
+            keys.extend(
+                index
+                    .weight_map
+                    .keys()
+                    .filter(|key| key.starts_with(BLOCKS))
+                    .cloned(),
+            );
+        }
+        let source = open_visual_shard(directory, &index, &keys, admission.clone())?;
+        if geometry.is_some() {
+            for (key, _) in source.tensors().filter(|(key, _)| key.starts_with(BLOCKS)) {
+                ensure!(
+                    index.weight_map.contains_key(key),
+                    "Qianfan OCR visual tensor {key:?} is absent from the weight index; restore the original index"
+                );
+            }
+        }
+        source
     } else {
         open_checkpoint_weights(directory, admission.clone())?
     };
@@ -131,7 +188,7 @@ pub fn import_qianfan_ocr_stem_checkpoint(
         roles.source.keys().next()
     );
     let image_size = NonZeroUsize::new(image).context("Qianfan OCR needs a nonempty image grid")?;
-    let graph = RasterPatchStem {
+    let stem = RasterPatchStem {
         image_size,
         channels,
         hidden,
@@ -140,11 +197,30 @@ pub fn import_qianfan_ocr_stem_checkpoint(
         tensors: roles.bindings,
         class_token,
         positions,
-    }
-    .build(options.graph_limits)
-    .context("build the Qianfan OCR patch stem with standard ONNX opset 29")?;
+    };
+    let (component, graph) = if let Some(geometry) = geometry {
+        ensure!(
+            !source
+                .tensors()
+                .any(|(key, _)| key.starts_with("vision_model.layernorm.")),
+            "Qianfan OCR fixed-grid route does not use a terminal LayerNorm; restore the original released config and weights"
+        );
+        let encoder = geometry.bind(&source, v.hidden_size, dtype)?;
+        (
+            "qianfan_ocr_vision",
+            encoder.build_raster(&stem, options.graph_limits).context(
+                "build the Qianfan OCR packed-QKV transformer with standard ONNX opset 29",
+            )?,
+        )
+    } else {
+        (
+            "qianfan_ocr_stem",
+            stem.build(options.graph_limits)
+                .context("build the Qianfan OCR patch stem with standard ONNX opset 29")?,
+        )
+    };
     let (artifact, weights) = bind_component(
-        "qianfan_ocr_stem",
+        component,
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
@@ -155,4 +231,112 @@ pub fn import_qianfan_ocr_stem_checkpoint(
         image_size,
         dtype,
     })
+}
+
+struct EncoderGeometry {
+    depth: usize,
+    heads: NonZeroUsize,
+    intermediate: usize,
+    epsilon: f32,
+    qkv: usize,
+}
+
+impl EncoderGeometry {
+    fn resolve(v: &Vision, tokens: usize) -> Result<Self> {
+        let depth = v
+            .num_hidden_layers
+            .context("Qianfan OCR vision requires num_hidden_layers")?
+            .get();
+        let heads = v
+            .num_attention_heads
+            .context("Qianfan OCR vision requires num_attention_heads")?;
+        let intermediate = v
+            .intermediate_size
+            .context("Qianfan OCR vision requires intermediate_size")?
+            .get();
+        let epsilon = v.layer_norm_eps.unwrap_or(1e-6);
+        ensure!(
+            depth <= 512
+                && v.hidden_size.get().is_multiple_of(heads.get())
+                && i64::try_from(intermediate).is_ok()
+                && epsilon.is_finite()
+                && epsilon > 0.
+                && v.hidden_act.as_deref().is_none_or(|a| a == "gelu")
+                && v.norm_type.as_deref().is_none_or(|n| n == "layer_norm")
+                && v.use_qk_norm != Some(true)
+                && v.use_mean_pooling != Some(false)
+                && v.qkv_bias != Some(false)
+                && v.attention_bias != Some(false),
+            "Qianfan OCR vision requires valid head geometry and the released biased QKV, pre-LayerNorm, exact GELU profile without Q/K or terminal normalization"
+        );
+        ensure!(
+            tokens
+                .checked_mul(tokens)
+                .and_then(|n| n.checked_mul(heads.get()))
+                .is_some_and(|n| n <= 64 * 1024 * 1024),
+            "Qianfan OCR grid with {tokens} tokens and {heads} heads exceeds the per-tile dense attention bound"
+        );
+        let qkv = v
+            .hidden_size
+            .get()
+            .checked_mul(3)
+            .filter(|&w| i64::try_from(w).is_ok())
+            .context("Qianfan OCR packed QKV width must fit Int64")?;
+        Ok(Self {
+            depth,
+            heads,
+            intermediate,
+            epsilon,
+            qkv,
+        })
+    }
+
+    fn bind(
+        &self,
+        source: &AdmittedSafeTensors,
+        hidden: NonZeroUsize,
+        dtype: DataType,
+    ) -> Result<ScaledPatchEncoder> {
+        let h = hidden.get();
+        let mut roles = Roles::in_namespace(source, BLOCKS, "0.attn.qkv.weight", Some(dtype))?;
+        let mut blocks = Vec::with_capacity(self.depth);
+        for i in 0..self.depth {
+            let norm = |r: &mut Roles<'_>, name| -> Result<_> {
+                Ok(LayerNorm::new(
+                    r.take_parameter(&format!("{i}.{name}.weight"), &[h])?,
+                    Some(r.take_parameter(&format!("{i}.{name}.bias"), &[h])?),
+                    self.epsilon,
+                    DataType::Float32,
+                )?)
+            };
+            let affine = |r: &mut Roles<'_>, name, out, inp| -> Result<_> {
+                Ok(Linear::new(
+                    r.take_parameter(&format!("{i}.{name}.weight"), &[out, inp])?,
+                    Some(r.take_parameter(&format!("{i}.{name}.bias"), &[out])?),
+                    DataType::Float32,
+                )?)
+            };
+            blocks.push(ScaledPatchBlock {
+                attention_norm: norm(&mut roles, "norm1")?,
+                qkv: affine(&mut roles, "attn.qkv", self.qkv, h)?,
+                attention_out: affine(&mut roles, "attn.proj", h, h)?,
+                attention_scale: roles.take_parameter(&format!("{i}.ls1"), &[h])?,
+                ffn_norm: norm(&mut roles, "norm2")?,
+                ffn_up: affine(&mut roles, "mlp.fc1", self.intermediate, h)?,
+                ffn_down: affine(&mut roles, "mlp.fc2", h, self.intermediate)?,
+                ffn_scale: roles.take_parameter(&format!("{i}.ls2"), &[h])?,
+            });
+        }
+        ensure!(
+            roles.source.is_empty(),
+            "unexpected Qianfan OCR vision block tensor {:?}; restore the original packed-QKV weights",
+            roles.source.keys().next()
+        );
+        Ok(ScaledPatchEncoder {
+            hidden,
+            heads: self.heads,
+            dtype,
+            blocks,
+        })
+    }
 }
