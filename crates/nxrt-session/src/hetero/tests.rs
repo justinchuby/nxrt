@@ -23105,6 +23105,53 @@ fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn governed_device_confirms_a_whole_hint_with_narrower_initializer_scope() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-narrower-initializers",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, ledger, stats) = deferred_region_provider(path, "negating");
+    let provider = provider.with_mixed_device_placement(0).unwrap();
+    let mut graph = build_chain(&["Neg"]);
+    let orphan = graph.create_named_value("orphan", DataType::Float32, static_shape([1]));
+    graph.set_initializer(
+        orphan,
+        WeightRef::Unresolved {
+            dtype: DataType::Float32,
+            dims: vec![1],
+        },
+    );
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = provider
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+            crate::plugin_provider::WholeDeviceAdmission::Probe,
+        )
+        .unwrap()
+    else {
+        panic!("whole-program validation must reject the unresolved initializer");
+    };
+    let [offer] = offers.as_slice() else {
+        panic!("the isolated cut does not need the unreferenced initializer");
+    };
+    assert_eq!(offer.claim().node_ids, graph.topological_order().unwrap());
+    assert_eq!(offer.claim().input_values, graph.inputs());
+    assert_eq!(offer.claim().output_values, graph.outputs());
+    assert_eq!(
+        SourceRegionClaim::query(&provider, &graph, &resolver, None).unwrap(),
+        [offer.claim().clone()],
+    );
+    assert_eq!(stats()[3], 0);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_device_coalescing_does_not_repeat_a_declined_raw_pair() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-declined-pair",
@@ -23501,43 +23548,51 @@ fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
         "an exact decline and a raw whole remainder hint with identical invocation ports"
     );
 
-    // Let automatic discovery see the two weighted nodes first. Their
-    // singleton confirmations succeed, but regrouping would give Compile
-    // the same invocation ports as the already declined raw pair.
-    let tail = graph.outputs()[0];
-    let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
-    let tail_node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(tail)], vec![output]));
-    graph.set_outputs(vec![output]);
     let input = graph.inputs()[0];
     let mut inputs = graph.node(first).inputs().to_vec();
     inputs[1] = Some(input);
     graph.set_node_inputs(first, inputs);
     graph.remove_node(host);
 
-    let before = counts();
-    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = provider
-        .automatic_device_offers(
-            &graph,
-            &resolver,
-            None,
-            DeviceCoverPolicy::SuppliedHostCompiler,
-            true,
-            crate::plugin_provider::WholeDeviceAdmission::Probe,
-        )
-        .unwrap()
-    else {
-        panic!("the fixture must decline the whole graph");
+    let automatic_counts = |graph: &Graph| {
+        let before = counts();
+        let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = provider
+            .automatic_device_offers(
+                graph,
+                &resolver,
+                None,
+                DeviceCoverPolicy::SuppliedHostCompiler,
+                true,
+                crate::plugin_provider::WholeDeviceAdmission::Probe,
+            )
+            .unwrap()
+        else {
+            panic!("the fixture must decline the whole graph");
+        };
+        assert_eq!(
+            offers
+                .iter()
+                .map(|offer| offer.claim().node_ids.as_slice())
+                .collect::<Vec<_>>(),
+            [&[first][..], &[last][..]],
+        );
+        let after = counts();
+        std::array::from_fn(|i| after[i] - before[i])
     };
     assert_eq!(
-        offers
-            .iter()
-            .map(|offer| offer.claim().node_ids.as_slice())
-            .collect::<Vec<_>>(),
-        [&[first][..], &[last][..]],
+        automatic_counts(&graph),
+        [3, 4, 0],
+        "whole decline, raw query and two singleton confirmations, without re-probing the whole cut"
     );
-    let after = counts();
+
+    // With unrelated Host work, the raw pair is a different cut. Its exact
+    // decline cannot justify skipping either singleton or retrying coalescing.
+    let tail = graph.outputs()[0];
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    let tail_node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(tail)], vec![output]));
+    graph.set_outputs(vec![output]);
     assert_eq!(
-        std::array::from_fn(|i| after[i] - before[i]),
+        automatic_counts(&graph),
         [3, 6, 0],
         "coalescing does not retry the pair when only the initializer order changes"
     );

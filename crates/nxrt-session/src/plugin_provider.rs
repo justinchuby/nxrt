@@ -342,12 +342,19 @@ pub(crate) fn strict_device_runtime_inputs<'a>(
         .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
 }
 
-// Call only after validating that every member is unique and live in `source`.
+// Call only after validating unique, live members and exact source ports.
+// Equal runtime ports alone are insufficient: isolation can prune initializers.
 fn repeats_device_invocation(graph: &Graph, source: &Graph, claim: &SourceRegionClaim) -> bool {
     claim.node_ids.len() == source.num_nodes()
         && strict_device_runtime_inputs(graph, &claim.input_values)
             .eq(source.inputs().iter().copied())
         && claim.output_values == source.outputs()
+        && claim
+            .input_values
+            .iter()
+            .filter(|&&id| source.is_initializer(id))
+            .count()
+            == source.initializers().len() + source.sparse_initializers().len()
 }
 
 fn resolve_device_model_path(model_path: Option<&Path>) -> nxrt_ep_api::Result<Option<Arc<Path>>> {
@@ -914,6 +921,13 @@ impl PluginExecutionProvider {
                     self.name(),
                     claim.node_ids,
                 )));
+            }
+            if repeats_device_invocation(&projection, &projection, &claim) {
+                tracing::trace!(
+                    provider = self.name(),
+                    "skipping an identical declined whole Device invocation"
+                );
+                return Ok(None);
             }
             if geometry == PluginDeviceGeometry::Static
                 && let Err(reason) = StrictDeviceProbe::validate_static_ports(
