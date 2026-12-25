@@ -3176,55 +3176,108 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
     graph.set_initializer(other_bias, inline_f32(&[4], &[4., 3., 2., 1.]));
     graph.set_node_inputs(offers[1].node_ids[0], vec![Some(x), Some(other_bias)]);
     offers[1].input_values[1] = other_bias;
-    let mut exclusive = AcceleratorEp::new(vec!["Add"]);
-    exclusive.device = DeviceId::cpu();
-    exclusive.exclusive_host = true;
-    exclusive.compiled_regions_only = true;
-    let discovery = ModelPathLog::default();
-    exclusive.host_model_paths = Some(discovery.clone());
-    exclusive.host_offers = Some(offers.to_vec());
-    exclusive.return_host_artifact = true;
-    let exclusive = Arc::new(exclusive);
-    let order = crate::ExecutionProviderOrder::new(fallback).then(exclusive.clone());
-    let partial_pin = PlacementControl::new().pin_region(
-        crate::RegionSelector::Nodes([offers[0].node_ids[0]].into()),
-        ep,
-    );
-    let build_pinned = |ceiling| {
-        crate::InferenceSession::builder()
-            .model_graph(graph.clone(), weights.clone())
-            .execution_providers(order.clone())
-            .placement_control(partial_pin.clone().max_device_bytes(ep, ceiling))
-            .build()
-    };
-    let Err(error) = build_pinned(63) else {
-        panic!("an exclusive pin must not bypass the owner's ceiling");
-    };
-    assert!(
-        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-            if placement_summary.contains("required Host assignment already exceeds")
-                && placement_summary.contains("requires 64 bytes")
-                && placement_summary.contains("exceeds its budget of 63 bytes")),
-        "{error}"
-    );
-    assert!(discovery.lock().unwrap().is_empty());
-    assert!(exclusive.compiled_host_claims.lock().unwrap().is_empty());
+    for exclusive_first in [false, true] {
+        let mut exclusive = AcceleratorEp::new(vec!["Add"]);
+        exclusive.device = DeviceId::cpu();
+        exclusive.exclusive_host = true;
+        exclusive.compiled_regions_only = true;
+        let discovery = ModelPathLog::default();
+        exclusive.host_model_paths = Some(discovery.clone());
+        exclusive.host_offers = Some(offers.to_vec());
+        exclusive.return_host_artifact = true;
+        let exclusive = Arc::new(exclusive);
+        let owner: Arc<dyn ExecutionProvider> = exclusive.clone();
+        let order = if exclusive_first {
+            crate::ExecutionProviderOrder::new(exclusive.clone()).then(fallback.clone())
+        } else {
+            crate::ExecutionProviderOrder::new(fallback.clone()).then(exclusive.clone())
+        };
+        let ep = EpId(u32::from(!exclusive_first));
+        let partial_pin = PlacementControl::new().pin_region(
+            crate::RegionSelector::Nodes([offers[0].node_ids[0]].into()),
+            ep,
+        );
+        let build_pinned = |ceiling| {
+            crate::InferenceSession::builder()
+                .model_graph(graph.clone(), weights.clone())
+                .execution_providers(order.clone())
+                .placement_control(partial_pin.clone().max_device_bytes(ep, ceiling))
+                .build()
+        };
+        let Err(error) = build_pinned(63) else {
+            panic!("an exclusive pin must not bypass the owner's ceiling");
+        };
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Host assignment already exceeds")
+                    && placement_summary.contains("requires 64 bytes")
+                    && placement_summary.contains("exceeds its budget of 63 bytes")),
+            "{error}"
+        );
+        assert!(discovery.lock().unwrap().is_empty());
+        assert!(exclusive.compiled_host_claims.lock().unwrap().is_empty());
 
-    let mut pinned = build_pinned(64).expect("a partial pin fixes the complete exclusive cover");
-    let report = pinned.placement_plan().unwrap();
-    assert!(report.heterogeneous.is_compiled_host_cover());
-    assert!(
-        report
-            .heterogeneous
-            .node_placement
-            .values()
-            .all(|&owner| owner == ep)
-    );
-    assert!(report.heterogeneous.transfers.is_empty());
-    assert_eq!(*exclusive.compiled_host_claims.lock().unwrap(), offers);
-    let outputs = pinned.run(&[("x", &input)]).unwrap();
-    assert_eq!(outputs[0].to_vec_f32(), [0., 4., 0., 8.]);
-    assert_eq!(outputs[1].to_vec_f32(), [3., 5., -1., 5.]);
+        let mut pinned =
+            build_pinned(64).expect("a partial pin fixes the complete exclusive cover");
+        let report = pinned.placement_plan().unwrap();
+        assert!(report.heterogeneous.is_compiled_host_cover());
+        assert_eq!(
+            report.heterogeneous.node_placement,
+            graph.nodes().keys().map(|id| (id, ep)).collect()
+        );
+        assert!(report.heterogeneous.transfers.is_empty());
+        assert!(Arc::ptr_eq(pinned.exec.allocation_provider(), &owner));
+        assert_eq!(*exclusive.compiled_host_claims.lock().unwrap(), offers);
+        let outputs = pinned.run(&[("x", &input)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [0., 4., 0., 8.]);
+        assert_eq!(outputs[1].to_vec_f32(), [3., 5., -1., 5.]);
+
+        if exclusive_first {
+            let mut other = AcceleratorEp::new(vec!["Add"]);
+            other.device = DeviceId::cpu();
+            other.compiled_regions_only = true;
+            let other_discovery = ModelPathLog::default();
+            other.host_model_paths = Some(other_discovery.clone());
+            other.host_offers = Some(offers.to_vec());
+            let order = crate::ExecutionProviderOrder::new(owner.clone())
+                .then(Arc::new(other))
+                .then(cpu_slot(2).provider);
+            let build = |control| {
+                crate::InferenceSession::builder()
+                    .model_graph(graph.clone(), weights.clone())
+                    .execution_providers(order.clone())
+                    .placement_control(control)
+                    .build()
+            };
+            let before = discovery.lock().unwrap().len();
+            let budget = PlacementControl::new().max_device_bytes(EpId(0), 64);
+            let Err(error) = build(budget.clone().pin_region(
+                crate::RegionSelector::Nodes(graph.nodes().keys().collect()),
+                EpId(1),
+            )) else {
+                panic!("a different owner cannot use the allocator's budget exception");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("cannot satisfy PlacementControl::pin_region")
+                    && error.to_string().contains("EpId(1)"),
+                "{error}"
+            );
+            let legacy = build(budget).expect("keep the standalone competitor");
+            let report = legacy.placement_plan().unwrap();
+            assert!(!report.heterogeneous.is_compiled_host_cover());
+            assert!(
+                report
+                    .heterogeneous
+                    .node_placement
+                    .values()
+                    .all(|&owner| owner == EpId(2))
+            );
+            assert_eq!(discovery.lock().unwrap().len(), before);
+            assert!(other_discovery.lock().unwrap().is_empty());
+        }
+    }
 }
 
 #[test]
