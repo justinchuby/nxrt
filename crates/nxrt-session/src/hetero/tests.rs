@@ -93,6 +93,7 @@ struct AcceleratorEp {
     host_work_failure_for: Option<Vec<NodeId>>,
     hardware_profile: Option<EpHardwareProfile>,
     host_offers: Option<Vec<SourceRegionClaim>>,
+    host_tree_offers: Option<Vec<SourceRegionClaim>>,
     host_retained_offers: Option<Vec<SourceRegionClaim>>,
     exclusive_host: bool,
     compiled_host_claims: Mutex<Vec<SourceRegionClaim>>,
@@ -150,6 +151,7 @@ impl AcceleratorEp {
             host_work_failure_for: None,
             hardware_profile: None,
             host_offers: None,
+            host_tree_offers: None,
             host_retained_offers: None,
             exclusive_host: false,
             compiled_host_claims: Mutex::default(),
@@ -306,6 +308,11 @@ impl ExecutionProvider for AcceleratorEp {
             .push(model_path.map(Path::to_path_buf));
         if !retained.is_empty()
             && let Some(offers) = &self.host_retained_offers
+        {
+            return Ok(offers.clone());
+        }
+        if !graph.subgraphs().is_empty()
+            && let Some(offers) = &self.host_tree_offers
         {
             return Ok(offers.clone());
         }
@@ -1673,6 +1680,88 @@ fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider()
         }
         assert_eq!(claims.lock().unwrap().len(), 1);
         assert!(probes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn strict_opset_conversion_requires_exact_whole_offer_for_private_bodies() {
+    let mut graph = fixed_private_if_graph();
+    graph.set_opset_import("", 29);
+    for body in graph.subgraph_values_mut() {
+        body.set_opset_import("", 11);
+    }
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members: Vec<_> = view.nodes().collect();
+    let whole = SourceRegionClaim::from_membership(&view, &members, |_| true);
+    let split: Vec<_> = members
+        .iter()
+        .map(|&index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
+        .collect();
+    let mut extra_output = whole.clone();
+    extra_output.output_values.push(
+        graph
+            .node(view.node_id(members[0]))
+            .output_values()
+            .next()
+            .unwrap(),
+    );
+    let mut invalid = whole.clone();
+    invalid.node_ids.clear();
+    for (root_offers, body_supports_ops, accepted) in [
+        (vec![whole], false, true),
+        (split, false, false),
+        (vec![extra_output], false, false),
+        (vec![invalid.clone()], true, true),
+        (vec![invalid], false, false),
+    ] {
+        let invalid_root = root_offers[0].node_ids.is_empty();
+        let mut provider = AcceleratorEp::new(if body_supports_ops {
+            vec!["Constant", "Unsqueeze", "Squeeze", "Identity", "Neg"]
+        } else {
+            Vec::new()
+        });
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_tree_offers = Some(root_offers);
+        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        let mut candidate = graph.clone();
+        let result = crate::convert_strict(
+            &mut candidate,
+            &weights(),
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                whole_device_offers_only: false,
+                primary_cache_requested: false,
+                model_path: None,
+            }),
+        );
+        if accepted {
+            result.unwrap();
+            assert!(
+                candidate
+                    .subgraphs()
+                    .values()
+                    .all(|body| body.opset_import("") == Some(29))
+            );
+        } else {
+            assert!(
+                matches!(&result, Err(SessionError::OpsetConversion { diagnostics })
+                    if diagnostics.contains("branch")
+                        && diagnostics.contains("requires a closed source region")
+                        && (!invalid_root || diagnostics.contains("whole Host offer query"))),
+                "{result:?}"
+            );
+            assert!(
+                candidate
+                    .subgraphs()
+                    .values()
+                    .all(|body| body.opset_import("") == Some(11))
+            );
+        }
     }
 }
 
@@ -7811,7 +7900,7 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             scope: GraphKernelScope,
             search: HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
-            if scope != GraphKernelScope::Unscoped {
+            if scope != GraphKernelScope::Unscoped || graph.subgraphs().is_empty() {
                 return Ok(Vec::new());
             }
             self.0
@@ -8038,6 +8127,36 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
         );
         assert!(incompatible.compiled_host_claims.lock().unwrap().is_empty());
     }
+
+    let mut strict = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_provider(cpu)
+        .option("opset_conversion", "strict")
+        .build()
+        .expect("the root offer, not separate branch offers, proves private conversion");
+    let converted = strict.graph();
+    assert_eq!(converted.opset_import(""), Some(29));
+    assert_eq!(converted.subgraphs().len(), 2);
+    assert!(converted.subgraphs().values().all(|body| {
+        body.nodes()
+            .values()
+            .any(|node| node.op_type == "Unsqueeze" && node.inputs().len() == 2)
+    }));
+    check_branches(&mut strict.exec);
+
+    let mut declining = AcceleratorEp::new(Vec::new());
+    declining.compiled_regions_only = true;
+    declining.host_model_paths = Some(ModelPathLog::default());
+    declining.host_offers = Some(Vec::new());
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(Arc::new(declining))
+        .option("opset_conversion", "strict")
+        .build();
+    assert!(
+        matches!(result, Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("requires a closed source region"))
+    );
 }
 
 #[test]
