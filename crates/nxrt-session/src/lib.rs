@@ -1780,18 +1780,18 @@ impl SessionBuilder {
                 control.shared_weight_group = Some(group.clone());
             }
             let candidates = placement_candidates(&providers);
-            let strict_host_cover = opset_conversion == OpsetConversionPolicy::Strict
-                && candidates.iter().all(|candidate| {
-                    placement::compile_only_host_compiler(candidate.provider.as_ref())
-                });
+            let can_plan_closed_regions = allows_compiled_placement
+                && (opset_conversion == OpsetConversionPolicy::Auto
+                    || candidates.iter().all(|candidate| {
+                        placement::compile_only_host_compiler(candidate.provider.as_ref())
+                    }));
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
             let cost_model = self.placement_cost_model.take();
             let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
             if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
-            let region_planning = (allows_compiled_placement
-                && (opset_conversion == OpsetConversionPolicy::Auto || strict_host_cover)
+            let region_planning = (can_plan_closed_regions
                 && self.cpu_fallback_provider.is_none()
                 && self.execution_resources.is_none()
                 && self.varying_boundary_extents.is_empty()
