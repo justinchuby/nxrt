@@ -2568,25 +2568,33 @@ fn changed_provider_decline(
             && (structural_evidence_required || !executor::executor_owns_node(node))
     };
     let mut changed_host_nodes = HashMap::<_, Vec<_>>::new();
-    let mut private_host_scopes = std::collections::HashSet::new();
+    let mut private_host_scopes = HashMap::new();
+    if !require_cuda
+        && !whole_device_offers_only
+        && !primary_cache_requested
+        && (providers.len() == 1 || fallback.is_none())
+        && providers
+            .iter()
+            .all(|&provider| placement::compile_only_host_compiler(provider))
+    {
+        // A move diagnostic compares the original body against its own
+        // enclosing graph, not against offers for the converted root.
+        for root in std::iter::once(graph).chain((providers.len() > 1).then_some(original)) {
+            if root.subgraphs().is_empty() || !hetero::is_plain_region_tree(root) {
+                continue;
+            }
+            let mut remaining: Vec<_> = root.subgraphs().values().collect();
+            while let Some(scope) = remaining.pop() {
+                private_host_scopes.insert(std::ptr::from_ref(scope), root);
+                remaining.extend(scope.subgraphs().values());
+            }
+        }
+    }
     if let [provider] = providers.as_slice()
         && provider.requires_closed_source_regions()
         && provider.host_region_compiler().is_some()
         && provider.device_id().is_host_accessible()
     {
-        if !require_cuda
-            && !whole_device_offers_only
-            && !primary_cache_requested
-            && placement::compile_only_host_compiler(*provider)
-            && !graph.subgraphs().is_empty()
-            && hetero::is_plain_region_tree(graph)
-        {
-            let mut remaining: Vec<_> = graph.subgraphs().values().collect();
-            while let Some(scope) = remaining.pop() {
-                private_host_scopes.insert(std::ptr::from_ref(scope));
-                remaining.extend(scope.subgraphs().values());
-            }
-        }
         for changed in &report.changed_nodes {
             if let Some(scope) = changed.resolve_scope(graph)
                 && let Some(node) = scope.try_node(changed.node_id)
@@ -2664,10 +2672,10 @@ fn changed_provider_decline(
                                 .flat_map(|region| region.node_ids.iter().copied())
                                 .collect();
                             let whole_host = !private_host_scopes.is_empty()
-                                && std::ptr::eq(scope, graph)
+                                && (std::ptr::eq(scope, graph) || std::ptr::eq(scope, original))
                                 && ports.as_ref().is_some_and(|ports| {
                                     regions.iter().any(|claim| {
-                                        hetero::is_exact_whole_host_offer(ports, graph.num_nodes(), claim)
+                                        hetero::is_exact_whole_host_offer(ports, scope.num_nodes(), claim)
                                     })
                                 });
                             if !whole_host
@@ -2705,8 +2713,8 @@ fn changed_provider_decline(
                       node: &nxrt_ir::Node,
                       opset|
      -> std::result::Result<(), String> {
-        let root_error = if private_host_scopes.contains(&std::ptr::from_ref(scope)) {
-            match source_admits(index, provider, graph, None) {
+        let root_error = if let Some(&root) = private_host_scopes.get(&std::ptr::from_ref(scope)) {
+            match source_admits(index, provider, root, None) {
                 Ok(true) => return Ok(()),
                 Ok(false) => None,
                 Err(error) => Some(error),
