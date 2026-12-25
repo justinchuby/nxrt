@@ -93,8 +93,10 @@ pub use encodec::{
 };
 pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
 pub use encoder::embedding_gemma2::audio_conv::{
-    EmbeddingGemma2AudioFeedForward, ImportedEmbeddingGemma2AudioConv,
-    ImportedEmbeddingGemma2AudioFeedForward, import_embedding_gemma2_audio_conv_checkpoint,
+    EmbeddingGemma2AudioFeedForward, ImportedEmbeddingGemma2AudioAttention,
+    ImportedEmbeddingGemma2AudioConv, ImportedEmbeddingGemma2AudioFeedForward,
+    import_embedding_gemma2_audio_attention_checkpoint,
+    import_embedding_gemma2_audio_conv_checkpoint,
     import_embedding_gemma2_audio_feed_forward_checkpoint,
 };
 pub use encoder::embedding_gemma2::audio_readout::{
