@@ -352,9 +352,11 @@ accelerator without a configured or provider-selected fallback skips
 standalone discovery on the implicit CPU. That CPU cannot form a split on
 its own.
 With mixed placement enabled, a caller-configured CPU can complete an
-eligible graph's closed Host cover after the sole compile-only Host
-provider declines whole preparation. This doesn't override a
-provider-selected fallback or authorize the CPU to take the whole graph.
+eligible graph's closed Host cover after a compile-only primary declines
+whole preparation. On flat source without live calls, a compile-only CPU
+fallback can also finish a cover from a standalone-capable non-CPU Host compiler:
+it cannot join a standalone split. Neither path overrides a provider-selected
+fallback or authorizes the CPU to take the whole graph.
 Outputs, inputs that a region reads or uses to constrain shapes, and cuts
 must prove fixed geometry. Symbolic values may stay private to a compiled
 region.
