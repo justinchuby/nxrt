@@ -127,6 +127,8 @@ pub struct Ports<'a> {
 }
 
 pub enum FrameOutput<'a> {
+    /// Input to the first post-norm block, followed by each block's output.
+    Stack { name: &'a str },
     Features {
         hidden: &'a str,
         extracted: Option<&'a str>,
@@ -537,6 +539,18 @@ impl WaveformTransformerEncoder {
     /// convolution/normalization. A present mask gates positions and attention
     /// keys, but neither returned tensor is forced to zero at padded queries.
     pub fn build(&self, limits: Limits, ports: Ports<'_>) -> Result<(Graph, WaveformGeometry)> {
+        let stack = matches!(ports.output, FrameOutput::Stack { .. });
+        if stack
+            && (!matches!(
+                self.normalization,
+                EncoderNormalization::PostResidual { .. }
+            ) || self.squeeze.is_some()
+                || self.first_layer_conv.is_some())
+        {
+            return Err(invalid(
+                "hidden-state stacks require an unsqueezed post-norm encoder with no external block convolution",
+            ));
+        }
         if self.stem.is_empty() || self.layers.is_empty() || self.heads == 0 {
             return Err(invalid(
                 "a nonempty stem and encoder with positive head count are required",
@@ -613,8 +627,16 @@ impl WaveformTransformerEncoder {
             let layer_key = match &ports.output {
                 FrameOutput::Logits { layer_weights, .. }
                 | FrameOutput::XVector { layer_weights, .. } => *layer_weights,
-                FrameOutput::Features { .. } => None,
+                FrameOutput::Features { .. } | FrameOutput::Stack { .. } => None,
             };
+            let mut taps = Vec::new();
+            let mut capture = |op: &mut OpBuilder<'_>, x: &Value| -> Result<()> {
+                if stack {
+                    taps.push(op.onnx("Unsqueeze", &[x.into(), Input::Ints(&[1])], &[])?);
+                }
+                Ok(())
+            };
+            capture(op, &x)?;
             let layer_weights = if let Some(key) = layer_key {
                 let weights = self.parameter(key, Some(&[self.layers.len() + 1]))?;
                 let logits = read_parameter(op, &weights, DTYPE)?;
@@ -641,6 +663,7 @@ impl WaveformTransformerEncoder {
                     });
                     self.layer(op, layer, x, keys.as_ref(), width, relative)
                 })?;
+                capture(op, &x)?;
                 if let (Some(weights), Some(sum)) = (&layer_weights, &mut mixed) {
                     let term = weighted(op, &x, weights, i + 1)?;
                     *sum = op.add(sum, &term)?;
@@ -684,9 +707,14 @@ impl WaveformTransformerEncoder {
                 }
                 visible
             };
+            if stack {
+                let inputs = taps.iter().map(Input::Value).collect::<Vec<_>>();
+                x = op.onnx("Concat", &inputs, &[("axis", Attribute::Int(1))])?;
+            }
             Ok((x, features, width, visible))
         })?;
         match ports.output {
+            FrameOutput::Stack { name } => graph.output(name, &hidden)?,
             FrameOutput::Features {
                 hidden: name,
                 extracted,
