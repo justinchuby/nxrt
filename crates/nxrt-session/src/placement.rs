@@ -1384,17 +1384,27 @@ impl PlacementPlanner {
         let mixed_allocator = crate::session_build::explicit_mixed_cpu_owner(providers);
         let restricted_allocator = mixed_allocator
             .is_some_and(|owner| restricted_resources(owner.ep, owner.provider.as_ref()));
+        let excluded_modeled_allocator = mixed_allocator.is_some_and(|owner| {
+            hard.excluded.contains(&owner.ep)
+                && effective_budgets[&owner.ep].is_some()
+                && !has_governed_host_resources(owner.provider.as_ref())
+        });
+        let supports_fixed_host_budget = |provider: &dyn ExecutionProvider| {
+            compile_only_host_compiler(provider)
+                && !has_governed_host_resources(provider)
+                && !self.has_executor_placement_fallback(&source)
+                && *fixed_budget_geometry
+        };
         let fixed_allocator_budget = mixed_allocator
             .filter(|owner| {
-                restricted_allocator
-                    && compile_only_host_compiler(owner.provider.as_ref())
-                    && !has_governed_host_resources(owner.provider.as_ref())
-                    && !self.has_executor_placement_fallback(&source)
-                    && *fixed_budget_geometry
+                restricted_allocator && supports_fixed_host_budget(owner.provider.as_ref())
             })
             .map(|owner| owner.ep);
         if caller_byte_ceilings
-            && (!plain_source || (restricted_allocator && fixed_allocator_budget.is_none()))
+            && (!plain_source
+                || (restricted_allocator
+                    && !excluded_modeled_allocator
+                    && fixed_allocator_budget.is_none()))
         {
             tracing::trace!(
                 "keeping legacy placement for a non-plain source or restricted Host allocator"
@@ -1913,10 +1923,15 @@ impl PlacementPlanner {
             owners.len() == 1
                 && (ownership_pinned || self.candidates.len() > 1 || sole_compile_only)
         });
-        // Only a fixed cover on the allocator itself can treat its ceiling
-        // as a region budget. Mixed and other-owner covers keep the guard.
+        // A fixed cover owns its allocations. Keep the shared-allocator
+        // guard unless that allocator owns the whole cover or is excluded
+        // and restricted only by its modeled ceiling.
         let restricted_host_allocator = restricted_allocator
-            && !fixed_owner.is_some_and(|ep| fixed_allocator_budget == Some(ep));
+            && !fixed_owner.is_some_and(|ep| {
+                fixed_allocator_budget == Some(ep)
+                    || (excluded_modeled_allocator
+                        && supports_fixed_host_budget(candidates[&ep].provider.as_ref()))
+            });
         // A compile-only cohort has no legacy leaf assignment to preserve.
         // Compare its complete covers even without singleton offers or prices.
         let region_only_comparison = fixed_owner.is_none() && region_only_cohort;
