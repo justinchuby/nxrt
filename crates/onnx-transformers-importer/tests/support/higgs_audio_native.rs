@@ -8,6 +8,97 @@ use serde_json::json;
 use std::{num::NonZeroUsize, sync::Arc};
 
 #[test]
+fn higgs_semantic_readout_averages_all_taps_and_selects_even_frames() {
+    use onnx_transformers_importer::import_higgs_audio_v2_semantic_readout_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let weights: Weights = [
+        ("conv.weight", vec![1, 1, 3], vec![0., 1., 0.]),
+        (
+            "conv_blocks.0.res_units.0.conv1.weight",
+            vec![1, 1, 3],
+            vec![0., 1., 0.],
+        ),
+        (
+            "conv_blocks.0.res_units.0.conv2.weight",
+            vec![1, 1, 1],
+            vec![1.],
+        ),
+        ("conv_blocks.0.conv.weight", vec![1, 1, 3], vec![0., 2., 0.]),
+        ("conv_blocks.0.conv.bias", vec![1], vec![0.5]),
+    ]
+    .into_iter()
+    .map(|(key, shape, values)| (key.into(), SourceTensor { shape, values }))
+    .collect();
+    let cfg = json!({
+        "model_type": "higgs_audio_v2_tokenizer", "dtype": "float32",
+        "codebook_dim": 1, "codebook_size": 2, "sample_rate": 24000, "target_bandwidths": [2.],
+        "acoustic_model_config": {"model_type": "dac", "hidden_size": 1, "decoder_hidden_size": 2,
+            "downsampling_ratios": [8, 5, 4, 2, 3], "upsampling_ratios": [8, 5, 4, 2, 3]},
+        "semantic_model_config": {"model_type": "hubert", "hidden_size": 1, "num_hidden_layers": 1},
+        "semantic_sample_rate": 16000, "downsample_factor": 320,
+        "kernel_size": 3, "unit_kernel_size": 3, "strides": [1],
+        "channel_ratios": [1], "block_dilations": [2],
+    });
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &cfg,
+        |key| Some(format!("encoder_semantic.{key}")),
+        &[("semantic_model.foreign", &[1], &[1.])],
+    );
+    let imported = import_higgs_audio_v2_semantic_readout_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(imported.hidden_state_count, 2);
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .values()
+            .all(|n| n.is_default_domain())
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("semantic_model.foreign")
+            .is_none()
+    );
+    let bound = imported
+        .weights
+        .named_initializer("encoder_semantic.conv.weight")
+        .unwrap();
+    assert!(
+        imported
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let taps = Tensor::from_f32(
+        &[1, 2, 5, 1],
+        &[-3., 98., 1., 98., -2., 1., 100., 3., 100., -4.],
+    )
+    .unwrap();
+    let out = session.run(&[("hidden_states", &taps)]).unwrap();
+    assert_eq!(out[0].shape, [1, 1, 3]);
+    let elu = |x: f32| if x >= 0. { x } else { x.exp_m1() };
+    for (got, x) in out[0].to_vec_f32().iter().zip([-1., 2., -3.]) {
+        let want = 2. * (x + elu(elu(x))) + 0.5;
+        assert!((got - want).abs() < 1e-5, "{got} vs {want}");
+    }
+}
+
+#[test]
 fn higgs_quantizer_uses_residuals_and_original_euclidean_tie_order() {
     let root = tempfile::tempdir().unwrap();
     let mut weights = Weights::new();
