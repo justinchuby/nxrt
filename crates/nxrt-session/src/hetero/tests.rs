@@ -22729,8 +22729,104 @@ fn mixed_device_provider_query_returns_confirmed_offers_after_whole_decline() {
             .is_empty(),
         "a declined raw hint does not authorize itself or the unproposed Neg"
     );
+    let retained = [&[neg][..]];
+    assert!(
+        provider
+            .strict_device_region_offers(&graph, &resolver, None, &retained)
+            .unwrap()
+            .is_empty(),
+        "the retained-region complement cannot compile as a single cut"
+    );
+    let residual = SourceRegionClaim::query_with_retained_regions(
+        provider.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &retained,
+    )
+    .unwrap();
+    let [offer] = residual.as_slice() else {
+        panic!("expected the provider to offer the Neg in the remainder, got {residual:?}");
+    };
+    assert_eq!(offer.node_ids, [hidden]);
+    assert_eq!(
+        offer.input_values,
+        graph.node(hidden).input_values().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        offer.output_values,
+        graph.node(hidden).output_values().collect::<Vec<_>>()
+    );
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let budget = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
+    let many = build_chain(&["Neg"; crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES + 1]);
+    let order = many.topological_order().unwrap();
+    let bounded = SourceRegionClaim::query(provider.as_ref(), &many, &resolver, None).unwrap();
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|offer| offer.node_ids[0])
+            .collect::<Vec<_>>(),
+        order[..budget],
+        "whole-source raw discovery preserves the full confirmation budget"
+    );
     assert_eq!(stats()[3], 0);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn retained_device_remainder_does_not_repeat_a_decline_when_only_weight_order_changes() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-reordered-source-weights",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, _) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: the test owns the live fixture and both hooks match its ABI.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_reordered_owned_remainder\0")
+            .unwrap()();
+    }
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut stats = [0; 3];
+        unsafe { counters(stats.as_mut_ptr()) };
+        stats
+    };
+    let provider = fixture.with_mixed_device_placement(0).unwrap();
+    let mut graph = build_chain(&["Identity", "Add", "Add"]);
+    let [host, first, last] = graph.topological_order().unwrap().try_into().unwrap();
+    for (node, name) in [(first, "w1"), (last, "w2")] {
+        let weight = graph.create_named_value(name, DataType::Float32, static_shape([4]));
+        graph.set_initializer(weight, inline_f32(&[4], &[1.; 4]));
+        let x = graph.node(node).inputs()[0];
+        graph.set_node_inputs(node, vec![Some(weight), x]);
+    }
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let before = counts();
+    let offers = SourceRegionClaim::query_with_retained_regions(
+        &provider,
+        &graph,
+        &resolver,
+        None,
+        &[&[host]],
+    )
+    .unwrap();
+    assert!(offers.is_empty());
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [2, 2, 0],
+        "an exact decline and a raw whole remainder hint with identical invocation ports"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

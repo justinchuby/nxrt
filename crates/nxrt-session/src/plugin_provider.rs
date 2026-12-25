@@ -282,15 +282,19 @@ fn isolate_strict_device_region(
 ) -> Result<Graph, nxrt_ir::IrError> {
     let mut region =
         graph.isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)?;
-    region.set_inputs(
-        claim
-            .input_values
-            .iter()
-            .copied()
-            .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
-            .collect(),
-    );
+    region.set_inputs(strict_device_runtime_inputs(graph, claim).collect());
     Ok(region)
+}
+
+fn strict_device_runtime_inputs<'a>(
+    graph: &'a Graph,
+    claim: &'a SourceRegionClaim,
+) -> impl Iterator<Item = ValueId> + 'a {
+    claim
+        .input_values
+        .iter()
+        .copied()
+        .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
 }
 
 fn resolve_device_model_path(model_path: Option<&Path>) -> nxrt_ep_api::Result<Option<Arc<Path>>> {
@@ -602,33 +606,57 @@ impl PluginExecutionProvider {
         graph: &'a Graph,
         initializers: &'a dyn InitializerResolver,
         model_path: Option<&Path>,
+        retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
-        let (projection, claims) =
-            self.source_device_candidates(graph, initializers, model_path)?;
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let mut remaining = MAX_OPTIONAL_DEVICE_REGION_PROBES;
         let mut bindable = Vec::new();
-        for claim in claims {
-            if !boundary.exact_source_ports(&claim) {
-                return Err(EpError::KernelFailed(format!(
-                    "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
-                    self.name(),
-                    claim.node_ids,
-                )));
+        let mut discover = |source: &Graph, is_remainder: bool| {
+            if is_remainder {
+                // Unlike the one whole-source callback, a retained cover
+                // can produce arbitrarily many discovery projections.
+                remaining -= 1;
             }
-            if claim.node_ids.len() == graph.num_nodes() {
-                // This query is reached only after the whole graph declined.
-                continue;
+            let (projection, claims) =
+                self.source_device_candidates(source, initializers, model_path)?;
+            for claim in claims {
+                if !boundary.exact_source_ports(&claim) {
+                    return Err(EpError::KernelFailed(format!(
+                        "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
+                        self.name(),
+                        claim.node_ids,
+                    )));
+                }
+                let repeats_decline = claim.node_ids.len() == source.num_nodes()
+                    && (!is_remainder
+                        || (strict_device_runtime_inputs(graph, &claim)
+                            .eq(source.inputs().iter().copied())
+                            && claim.output_values == source.outputs()));
+                if repeats_decline || remaining == 0 {
+                    continue;
+                }
+                if let Err(reason) = validate_static_device_source_offer(&projection, &claim) {
+                    tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining unbindable Device source offer");
+                    continue;
+                }
+                remaining -= 1;
+                bindable.push(claim);
             }
-            if bindable.len() == MAX_OPTIONAL_DEVICE_REGION_PROBES {
-                continue;
+            Ok(remaining > 1)
+        };
+        if retained.is_empty() {
+            discover(graph, false)?;
+        } else {
+            // This complement supplies provider discovery context only.
+            // It never authorizes a region that the provider did not offer.
+            for remainder in propose_remaining_device_regions(&boundary, retained)? {
+                let source = isolate_strict_device_region(graph, &remainder)?;
+                if !discover(&source, true)? {
+                    break;
+                }
             }
-            if let Err(reason) = validate_static_device_source_offer(&projection, &claim) {
-                tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining unbindable Device source offer");
-                continue;
-            }
-            bindable.push(claim);
         }
         self.confirm_raw_device_candidates(graph, initializers, model_path, bindable)
     }
@@ -1996,12 +2024,12 @@ impl ExecutionProvider for PluginExecutionProvider {
             let mut offers =
                 self.strict_device_region_offers(graph, initializers, model_path, retained)?;
             if offers.is_empty()
-                && retained.is_empty()
                 && graph.subgraphs().is_empty()
                 && self.requests_governed_device_cover()
                 && matches!(self.device_placement()?, Some(DevicePlacement::Governed(_)))
             {
-                offers = self.offered_governed_device_cuts(graph, initializers, model_path)?;
+                offers =
+                    self.offered_governed_device_cuts(graph, initializers, model_path, retained)?;
             }
             return Ok(offers.into_iter().map(|offer| offer.claim).collect());
         }

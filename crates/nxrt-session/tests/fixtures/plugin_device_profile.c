@@ -34,6 +34,9 @@ void fixture_offer_neg_pair_only_on_source(void) {
 size_t fixture_neg_pair_confirmations(void) { return neg_pair_confirmations; }
 static bool offer_all_profile_nodes;
 void fixture_offer_all_profile_nodes(void) { offer_all_profile_nodes = true; }
+static bool offer_reordered_owned_remainder;
+static int device_proposals;
+void fixture_offer_reordered_owned_remainder(void) { offer_reordered_owned_remainder = true; }
 static bool decline_raw_only_node;
 static bool malformed_raw_only_node;
 void fixture_decline_raw_only_node(uint8_t malformed) {
@@ -191,6 +194,13 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (offer_reordered_owned_remainder && count == 2) {
+        if (!device_proposals)
+            return NULL;
+        const OrtNode *reversed[] = {nodes[1], nodes[0]};
+        OrtNodeFusionOptions owns = {ORT_API_VERSION, true};
+        return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, reversed, 2, &owns);
+    }
     if (decline_raw_only_node && count == 1) {
         const char *name = NULL;
         CHECK(api->Node_GetName(nodes[0], &name));
@@ -1021,6 +1031,8 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
     int staged = 0;
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
+    if (offer_reordered_owned_remainder)
+        CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.device_region_proposals_only", &device_proposals));
     if (staged != (mode == 6 || mode == 22))
         return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
     if (mode != 17 && count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)
