@@ -2010,6 +2010,21 @@ impl SessionPlan {
             {
                 return Ok(None);
             }
+            if require_complete_cover
+                && placement.len() == graph.num_nodes()
+                && !raw_candidates
+                && let Some(budget) = budget.as_deref_mut()
+            {
+                // Required exact cuts do not spend the optional search budget.
+                // The provider may spend it on a finer cover of a declined cut.
+                return Ok(Some(plugin.pinned_device_cover_offers(
+                    graph,
+                    &resolver,
+                    build.model_path,
+                    claims,
+                    budget,
+                )?));
+            }
             let expected = claims.len();
             if let Some(budget) = budget.as_deref_mut() {
                 // Bound the attempt before making any callbacks.
@@ -2124,7 +2139,7 @@ impl SessionPlan {
                 let Some(offers) = discover(claims, budget, raw_candidates)? else {
                     return Ok(None);
                 };
-                if !raw_candidates && offers.len() != expected {
+                if !raw_candidates && !require_complete_cover && offers.len() != expected {
                     return Ok(None);
                 }
                 fresh = offers;
@@ -2240,7 +2255,13 @@ impl SessionPlan {
                 .into_iter()
                 .map(SourceRegionClaim::from)
                 .collect();
-            return match confirm(claims, None, None, false, &mut declined_cuts)? {
+            return match confirm(
+                claims,
+                None,
+                require_complete_cover.then_some(remaining),
+                false,
+                &mut declined_cuts,
+            )? {
                 Some(plan) => visit(plan),
                 None => Ok(true),
             };

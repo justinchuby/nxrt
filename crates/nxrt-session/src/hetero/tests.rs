@@ -21055,6 +21055,113 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-provider-owned-device-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the image and the hook enables independent Neg offers.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let provider = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg", "Relu", "Neg", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [first, bridge, middle, last] = graph.topological_order().unwrap().try_into().unwrap();
+    let graph = Arc::new(graph);
+    let slots = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: cpu,
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider,
+        },
+    ];
+    let owners = HashMap::from([
+        (first, slots[1].ep),
+        (bridge, slots[0].ep),
+        (middle, slots[1].ep),
+        (last, slots[1].ep),
+    ]);
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let discover = |remaining: &mut usize| {
+        let mut selected = None;
+        SessionPlan::visit_pinned_device_host_covers(
+            &graph,
+            &weights,
+            [&slots[0], &slots[1]],
+            PinnedDeviceHostAssignment::Required(&owners),
+            &build,
+            remaining,
+            |_, _| true,
+            |plan| {
+                selected = Some(plan);
+                Ok(false)
+            },
+        )?;
+        Ok::<_, SessionError>(selected.expect("all pinned members must be covered"))
+    };
+
+    let error = discover(&mut 2).unwrap_err();
+    assert!(
+        matches!(error, SessionError::Ep(EpError::KernelFailed(reason))
+        if reason.contains("declined proposed Device region #1"))
+    );
+    assert_eq!(stats()[3], 0);
+
+    let mut remaining = 3;
+    let plan = discover(&mut remaining).unwrap();
+    assert_eq!(remaining, 0, "one proposal and two exact confirmations");
+    assert_eq!(plan.node_placement, owners);
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .filter(|partition| partition.is_compiled_device())
+            .map(|partition| partition.nodes.as_slice())
+            .collect::<Vec<_>>(),
+        [&[first][..], &[middle][..], &[last][..]],
+    );
+    assert_eq!(stats()[3], 0, "discovery must not compile");
+    assert_eq!(
+        plan.transfers.len(),
+        2,
+        "only the Host bridge crosses devices"
+    );
+    let mut selected =
+        SessionPlan::compile_pinned_device_host_cover(plan, &weights, &slots, &build).unwrap();
+    assert_eq!(stats()[3], 3, "compile each selected region exactly once");
+    let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(
+        selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [3.]
+    );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn partially_pinned_device_placement_does_not_require_a_host_pin() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "partial-device-pins",

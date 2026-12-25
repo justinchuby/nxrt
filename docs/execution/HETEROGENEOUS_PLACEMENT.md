@@ -329,6 +329,10 @@ reused for later complements and identical raw cuts. Only the cut that
 actually declined is skipped; untried cuts can still confirm. A decline
 matches ordered invocation ports, not the position of an owned initializer
 in the source claim.
+When pins fix every owner, a clean Device decline can trigger a bounded query
+for smaller offers inside that cut. The provider must offer and confirm a
+complete cover of those same pinned members. Other confirmed cuts stay
+intact, and explicitly selected region boundaries are still exact.
 The exact batch must fit the remaining budget before confirmation starts.
 A clean decline returns slots for cuts that were not attempted.
 A clean exact decline can likewise leave that raw offer to Host while
