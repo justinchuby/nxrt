@@ -1154,7 +1154,6 @@ fn try_build(
     if !discover_host && !legacy_source_is_eligible(&mut environment.placement_mode)? {
         return Ok(None);
     }
-
     let cpu = match host_fallback {
         Some(cpu) => {
             validate_cpu_fallback(cpu.as_ref())?;
@@ -1162,6 +1161,21 @@ fn try_build(
         }
         None => resolve_cpu_fallback(environment.selected.fallback_ep.as_ref())?,
     };
+    if !discover_host
+        && environment.selected.fallback_ep.is_none()
+        && ep.device_type() != DeviceType::Cuda
+        && crate::placement::compile_only_host_compiler(ep.as_ref())
+        && crate::hetero::is_plain_region_source(graph)
+    {
+        // The implicit CPU cannot form a split without a source assignment
+        // on the requested provider. Keep the legacy source-limit check,
+        // but let the selected Host compiler admit the graph instead.
+        nxrt_loader::function_inline::IrFunctionExpansionBudget::new(
+            &environment.selected.load_limits,
+        )
+        .graph(graph, 0)?;
+        return Ok(None);
+    }
     let installed_host_compiler = discover_host && cpu.host_region_compiler().is_some();
     let original_resources = if installed_host_compiler {
         environment.selected.execution_resources.clone()
