@@ -2728,6 +2728,60 @@ fn selected_host_root_uses_provider_offer_without_concrete_type_dispatch() {
 }
 
 #[test]
+fn ordered_terminal_fallback_uses_closed_host_root_without_reopening_placement() {
+    let graph = build_chain(&["Relu"]);
+    let requested_probes = Arc::new(AtomicUsize::new(0));
+    let declined = || {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_root_probes = Some(requested_probes.clone());
+        Arc::new(provider)
+    };
+    let order = crate::ExecutionProviderOrder::new(declined()).then(declined());
+    let fallback_probes = Arc::new(AtomicUsize::new(0));
+    let fallback = |failure| {
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.device = DeviceId::cpu();
+        provider.host_root_probes = Some(fallback_probes.clone());
+        provider.host_root_failure = failure;
+        Arc::new(provider)
+    };
+
+    let configured: Arc<dyn ExecutionProvider> = fallback(None);
+    let mut session = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights())
+        .execution_providers(order.clone())
+        .cpu_fallback_provider(configured.clone())
+        .build()
+        .unwrap();
+    assert!(session.exec.adopted_native_host_program());
+    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &configured));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 2., 0., 4.]
+    );
+
+    let Err(error) = crate::InferenceSession::from_graph_with_providers(
+        graph,
+        weights(),
+        Path::new("."),
+        order,
+        Some(fallback(Some("terminal Host compilation failed"))),
+    ) else {
+        panic!("an accepted terminal Host root must not retry ordinary execution");
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("terminal Host compilation failed")
+    );
+    assert_eq!(fallback_probes.load(Ordering::Relaxed), 2);
+    assert_eq!(requested_probes.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
     let graph = build_chain(&["Neg", "Relu"]);
     let offers: Vec<_> = graph
@@ -16730,9 +16784,11 @@ fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
     let id = graph.nodes().keys().next().unwrap();
     graph.node_mut(id).set_domain("fixture.relu");
     let forks = Arc::new(AtomicUsize::new(0));
+    let root_probes = Arc::new(AtomicUsize::new(0));
     let mut fallback = AcceleratorEp::new(vec!["Relu"]);
     fallback.device = DeviceId::cpu();
     fallback.legacy_default_domain = Some("fixture.relu");
+    fallback.host_root_probes = Some(root_probes.clone());
     fallback.host_compiler_forks = Some(forks.clone());
     fallback.host_compiler_fork_failure =
         Some("the terminal fallback must not fork a region compiler");
@@ -16774,6 +16830,24 @@ fn ordered_terminal_fallback_prepares_an_operator_without_a_raw_source_offer() {
     assert!(
         matches!(error, SessionError::UnsupportedOp { .. }),
         "{error}"
+    );
+
+    let mut session = crate::InferenceSession::from_graph_with_providers(
+        graph.clone(),
+        weights(),
+        Path::new("."),
+        crate::ExecutionProviderOrder::new(Arc::new(AcceleratorEp::new(vec![])))
+            .then(Arc::new(AcceleratorEp::new(vec![]))),
+        Some(fallback.clone()),
+    )
+    .unwrap();
+    assert_eq!(root_probes.load(Ordering::Relaxed), 1);
+    assert!(!session.exec.adopted_native_host_program());
+    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &fallback));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [0., 2., 0., 4.]
     );
 }
 

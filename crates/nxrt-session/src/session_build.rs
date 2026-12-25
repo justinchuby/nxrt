@@ -469,19 +469,30 @@ fn build_ordered_with_policy(
         model_path,
         shared_weights,
     };
-    let probe_host_root = |graph: &Graph, provider: &dyn ExecutionProvider| {
+    let probe_host_root = |graph: &Graph,
+                           weights: &Arc<WeightStore>,
+                           provider: &dyn ExecutionProvider,
+                           selected: &BuildEnvironment| {
         if !try_host_root || require_cuda || preserve_single_opset {
             return Ok(None);
         }
         try_compile_host_root(
             graph,
-            &weights,
+            weights,
             provider,
             preparation,
             limits,
             selected.model_path.as_deref(),
             selected.execution_resources.as_ref(),
         )
+    };
+    // A requested program may still need the configured fallback for child
+    // execution. The terminal fallback itself has no further fallback.
+    let probe_requested_host_root = |graph: &Graph, provider: &dyn ExecutionProvider| {
+        if selected.fallback_ep.is_some() {
+            return Ok(None);
+        }
+        probe_host_root(graph, &weights, provider, &selected)
     };
     // Honor an explicit PlacementPlanner assignment directly so hard
     // caller controls (require_exclusive, exclude_ep, pin_region, budget
@@ -552,7 +563,7 @@ fn build_ordered_with_policy(
             let mut effective_graph = plan.legalized_graph.as_deref().cloned().unwrap_or(graph);
             mixed::prepare_for_placement(&mut effective_graph, selected.fallback_ep.as_ref())?;
             if assigned.is_some()
-                && let Some(exec) = probe_host_root(&effective_graph, chosen.as_ref())?
+                && let Some(exec) = probe_requested_host_root(&effective_graph, chosen.as_ref())?
             {
                 return Ok(SessionPlan::direct(exec));
             }
@@ -602,7 +613,7 @@ fn build_ordered_with_policy(
         )));
     }
     if additional.is_empty() || require_cuda {
-        if let Some(exec) = probe_host_root(&graph, primary.as_ref())? {
+        if let Some(exec) = probe_requested_host_root(&graph, primary.as_ref())? {
             return Ok(SessionPlan::direct(exec));
         }
         return mixed::build_with_placement(
@@ -637,7 +648,7 @@ fn build_ordered_with_policy(
         .take(1 + additional.len())
         .collect();
     for (index, ep) in std::iter::once(&primary).chain(&additional).enumerate() {
-        if let Some(exec) = probe_host_root(&graph, ep.as_ref())? {
+        if let Some(exec) = probe_requested_host_root(&graph, ep.as_ref())? {
             return Ok(SessionPlan::direct(exec));
         }
         match mixed::build_whole_candidate(
@@ -691,8 +702,11 @@ fn build_ordered_with_policy(
     let graph = Arc::new(graph);
     // The configured terminal fallback runs whole, without reopening placement.
     let build_terminal_fallback =
-        |graph, weights, mut selected: BuildEnvironment, primary_decline| {
+        |graph: Arc<Graph>, weights, mut selected: BuildEnvironment, primary_decline| {
             let cpu = selected.fallback_ep.take().ok_or(primary_decline)?;
+            if let Some(exec) = probe_host_root(&graph, &weights, cpu.as_ref(), &selected)? {
+                return Ok(SessionPlan::direct_with_memory_owner(exec, cpu));
+            }
             mixed::build_whole_candidate(
                 Arc::unwrap_or_clone(graph),
                 weights,
