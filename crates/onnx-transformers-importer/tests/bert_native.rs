@@ -99,6 +99,8 @@ mod postnorm_rotary;
 mod pretraining;
 #[path = "support/qa_native.rs"]
 mod qa;
+#[path = "support/qianfan_projector_native.rs"]
+mod qianfan_projector;
 #[path = "support/qwen2_vl_tower_native.rs"]
 mod qwen2_vl_tower;
 #[path = "support/qwen4_vision_native.rs"]
