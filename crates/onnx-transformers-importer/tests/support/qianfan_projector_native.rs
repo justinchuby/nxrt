@@ -4,6 +4,7 @@ use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_qianfan_ocr_projector_checkpoint, import_qianfan_ocr_stem_checkpoint,
+    import_qianfan_ocr_vision_checkpoint,
 };
 use serde_json::json;
 use std::{fs, sync::Arc};
@@ -14,6 +15,7 @@ const PATCH_W: &str = "vision_model.embeddings.patch_embedding.weight";
 const PATCH_B: &str = "vision_model.embeddings.patch_embedding.bias";
 const CLS: &str = "vision_model.embeddings.class_embedding";
 const POS: &str = "vision_model.embeddings.position_embedding";
+const BLOCK: &str = "vision_model.encoder.layers.0";
 
 fn narrow(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
@@ -32,11 +34,12 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     let mut config = json!({
         "model_type": "qianfan_ocr",
         "architectures": ["QianfanOCRForConditionalGeneration"],
-        "vision_config": {"model_type": "qianfan_ocr_vision", "hidden_size": 2, "image_size": 8, "patch_size": 2},
+        "vision_config": {"model_type": "qianfan_ocr_vision", "hidden_size": 2, "image_size": 8,
+            "patch_size": 2, "num_attention_heads": 1, "num_hidden_layers": 1, "intermediate_size": 3},
         "text_config": {"hidden_size": 3}, "downsample_ratio": 0.5,
         "ps_version": "v2", "torch_dtype": "bfloat16",
     });
-    let weights: Weights = [
+    let mut weights: Weights = [
         ("mlp1.0.weight", vec![8]),
         ("mlp1.0.bias", vec![8]),
         ("mlp1.1.weight", vec![3, 8]),
@@ -63,6 +66,39 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
         (name.to_owned(), SourceTensor { shape, values })
     })
     .collect();
+    for (i, (role, shape)) in [
+        ("norm1.weight", vec![2]),
+        ("norm1.bias", vec![2]),
+        ("attn.qkv.weight", vec![6, 2]),
+        ("attn.qkv.bias", vec![6]),
+        ("attn.proj.weight", vec![2, 2]),
+        ("attn.proj.bias", vec![2]),
+        ("ls1", vec![2]),
+        ("norm2.weight", vec![2]),
+        ("norm2.bias", vec![2]),
+        ("mlp.fc1.weight", vec![3, 2]),
+        ("mlp.fc1.bias", vec![3]),
+        ("mlp.fc2.weight", vec![2, 3]),
+        ("mlp.fc2.bias", vec![2]),
+        ("ls2", vec![2]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let values = (0..shape.iter().product())
+            .map(|j| {
+                narrow(
+                    ((i * 19 + j * 7) % 29) as f32 / 32. - 0.375
+                        + if role == "norm1.weight" || role == "norm2.weight" {
+                            1.
+                        } else {
+                            0.
+                        },
+                )
+            })
+            .collect();
+        weights.insert(format!("{BLOCK}.{role}"), SourceTensor { shape, values });
+    }
     let mut index = serde_json::Map::new();
     let mut header = serde_json::Map::new();
     let mut body = Vec::new();
@@ -247,6 +283,91 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     assert_eq!(result[0].shape, [2, 17, 2]);
     assert_eq!(result[0].dtype, DataType::BFloat16);
     assert_eq!(result[0].as_bytes(), encode(&expected));
+    let vision = import_qianfan_ocr_vision_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let qkv_key = format!("{BLOCK}.attn.qkv.weight");
+    let qkv = vision.weights.named_initializer(&qkv_key).unwrap();
+    assert!(
+        vision
+            .weights
+            .external_mmap_provenance(qkv.weight())
+            .is_some()
+    );
+    assert_eq!(
+        vision.weights.bytes(qkv.weight()).unwrap(),
+        encode(&weights[&qkv_key].values)
+    );
+    let affine = |role: &str, x: &[f32]| {
+        linear(&weights, &format!("{BLOCK}.{role}"), x)
+            .into_iter()
+            .map(narrow)
+            .collect::<Vec<_>>()
+    };
+    let normed = |role: &str, x: &[f32]| {
+        norm(&weights, &format!("{BLOCK}.{role}"), x, 1e-6)
+            .into_iter()
+            .map(narrow)
+            .collect::<Vec<_>>()
+    };
+    let mut trunk_expected = Vec::new();
+    for tile in expected.chunks_exact(34) {
+        let packed: Vec<_> = tile
+            .chunks_exact(2)
+            .map(|row| affine("attn.qkv", &normed("norm1", row)))
+            .collect();
+        for (row, q) in tile.chunks_exact(2).zip(&packed) {
+            let scores: Vec<_> = packed
+                .iter()
+                .map(|k| {
+                    narrow(narrow(q[0] * k[2] + q[1] * k[3]) * std::f32::consts::FRAC_1_SQRT_2)
+                })
+                .collect();
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let exp: Vec<_> = scores.iter().map(|&s| (s - max).exp()).collect();
+            let sum: f32 = exp.iter().sum();
+            let ctx: [f32; 2] = std::array::from_fn(|i| {
+                narrow(
+                    exp.iter()
+                        .zip(&packed)
+                        .map(|(p, v)| narrow(p / sum) * v[4 + i])
+                        .sum(),
+                )
+            });
+            let z = affine("attn.proj", &ctx);
+            let row: Vec<_> = (0..2)
+                .map(|i| narrow(row[i] + narrow(z[i] * weights[&format!("{BLOCK}.ls1")].values[i])))
+                .collect();
+            let z = affine("mlp.fc1", &normed("norm2", &row));
+            let z: Vec<_> = z.into_iter().map(|x| narrow(gelu_exact(x))).collect();
+            let z = affine("mlp.fc2", &z);
+            trunk_expected.extend((0..2).map(|i| {
+                narrow(row[i] + narrow(z[i] * weights[&format!("{BLOCK}.ls2")].values[i]))
+            }));
+        }
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(vision.graph, vision.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let result = session.run(&[("pixel_values", &pixels)]).unwrap();
+    assert_eq!(result[0].shape, [2, 17, 2]);
+    assert_eq!(result[0].as_bytes(), encode(&trunk_expected));
+    assert_eq!(result[1].shape, [2, 16, 2]);
+    assert_eq!(
+        result[1].as_bytes(),
+        encode(
+            &trunk_expected
+                .chunks_exact(34)
+                .flat_map(|tile| tile[2..].iter().copied())
+                .collect::<Vec<_>>()
+        )
+    );
     config["vision_config"]["use_absolute_position_embeddings"] = json!(false);
     fs::write(cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
     assert!(format!("{:#}", import_stem().err().unwrap()).contains("learned positions"));

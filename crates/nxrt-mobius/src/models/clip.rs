@@ -11,6 +11,7 @@ pub mod pooled;
 pub mod probe;
 pub mod raster_mlp_projector;
 pub mod raster_patch_stem;
+pub mod scaled_patch_encoder;
 
 use crate::{
     MobiusError, Result,
