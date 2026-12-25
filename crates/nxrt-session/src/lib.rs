@@ -2504,8 +2504,8 @@ fn changed_provider_decline(
 ) -> Option<String> {
     let order = providers.order;
     let model_path = providers.model_path;
-    let alternatives_allowed =
-        !providers.require_cuda && !order.primary.requires_exclusive_graph_claim();
+    let require_cuda = providers.require_cuda;
+    let alternatives_allowed = !require_cuda && !order.primary.requires_exclusive_graph_claim();
     let additional = if alternatives_allowed {
         order.additional.as_slice()
     } else {
@@ -2527,11 +2527,25 @@ fn changed_provider_decline(
             && !(additional.is_empty() && executor::executor_owns_node(node))
     };
     let mut changed_host_nodes = HashMap::<_, Vec<_>>::new();
+    let mut private_host_scopes = std::collections::HashSet::new();
     if let [provider] = providers.as_slice()
         && provider.requires_closed_source_regions()
         && provider.host_region_compiler().is_some()
         && provider.device_id().is_host_accessible()
     {
+        if !require_cuda
+            && !whole_device_offers_only
+            && !primary_cache_requested
+            && placement::compile_only_host_compiler(*provider)
+            && !graph.subgraphs().is_empty()
+            && hetero::is_plain_region_tree(graph)
+        {
+            let mut remaining: Vec<_> = graph.subgraphs().values().collect();
+            while let Some(scope) = remaining.pop() {
+                private_host_scopes.insert(std::ptr::from_ref(scope));
+                remaining.extend(scope.subgraphs().values());
+            }
+        }
         for changed in &report.changed_nodes {
             if let Some(scope) = changed.resolve_scope(graph)
                 && let Some(node) = scope.try_node(changed.node_id)
@@ -2547,24 +2561,16 @@ fn changed_provider_decline(
     }
     let initializers =
         nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
+    struct SourceEvidence {
+        members: std::collections::HashSet<nxrt_ir::NodeId>,
+        whole_host: bool,
+    }
     let mut source_claims = HashMap::new();
-    let mut admits = |index: usize,
-                      provider: &dyn nxrt_ep_api::ExecutionProvider,
-                      scope: &nxrt_ir::Graph,
-                      node: &nxrt_ir::Node,
-                      opset|
-     -> std::result::Result<(), String> {
-        let singleton =
-            nxrt_ep_api::abi::NativeLeafSingleton::new(scope, node.id()).ok_or_else(|| {
-                format!(
-                    "node #{} has no live source singleton; retain the source opset",
-                    node.id().0
-                )
-            })?;
-        let leaf_decline = match singleton.offer_at_opset(provider, opset) {
-            Ok(_) => return Ok(()),
-            Err(decline) => decline.into_reason(),
-        };
+    let mut source_admits = |index: usize,
+                             provider: &dyn nxrt_ep_api::ExecutionProvider,
+                             scope: &nxrt_ir::Graph,
+                             node: Option<nxrt_ir::NodeId>|
+     -> std::result::Result<bool, String> {
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
@@ -2576,11 +2582,12 @@ fn changed_provider_decline(
                         // partial Device cuts.
                         plugin
                             .strict_device_region_offers(scope, &initializers, model_path, &[])
-                            .map(|offers| {
-                                offers
+                            .map(|offers| SourceEvidence {
+                                members: offers
                                     .iter()
                                     .flat_map(|offer| offer.claim().node_ids.iter().copied())
-                                    .collect()
+                                    .collect(),
+                                whole_host: false,
                             })
                             .map_err(query_failed)
                     } else {
@@ -2615,7 +2622,15 @@ fn changed_provider_decline(
                                 .iter()
                                 .flat_map(|region| region.node_ids.iter().copied())
                                 .collect();
-                            if let (Some(ports), Some(required)) =
+                            let whole_host = !private_host_scopes.is_empty()
+                                && std::ptr::eq(scope, graph)
+                                && ports.as_ref().is_some_and(|ports| {
+                                    regions.iter().any(|claim| {
+                                        hetero::is_exact_whole_host_offer(ports, graph.num_nodes(), claim)
+                                    })
+                                });
+                            if !whole_host
+                                && let (Some(ports), Some(required)) =
                                 (&ports, changed_host_nodes.get(&std::ptr::from_ref(scope)))
                                 && required.len() > 1
                                 && required.iter().all(|id| members.contains(id))
@@ -2632,16 +2647,52 @@ fn changed_provider_decline(
                                     }
                                 }
                             }
-                            Ok(members)
+                            Ok(SourceEvidence { members, whole_host })
                         })
                     }
             });
         match claimed {
-            Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
-            Err(error) => return Err(error.clone()),
-            Ok(_) => {}
+            Ok(evidence) => {
+                Ok(node.map_or(evidence.whole_host, |id| evidence.members.contains(&id)))
+            }
+            Err(error) => Err(error.clone()),
         }
-        Err(leaf_decline.into_owned())
+    };
+    let mut admits = |index: usize,
+                      provider: &dyn nxrt_ep_api::ExecutionProvider,
+                      scope: &nxrt_ir::Graph,
+                      node: &nxrt_ir::Node,
+                      opset|
+     -> std::result::Result<(), String> {
+        let root_error = if private_host_scopes.contains(&std::ptr::from_ref(scope)) {
+            match source_admits(index, provider, graph, None) {
+                Ok(true) => return Ok(()),
+                Ok(false) => None,
+                Err(error) => Some(error),
+            }
+        } else {
+            None
+        };
+        let singleton =
+            nxrt_ep_api::abi::NativeLeafSingleton::new(scope, node.id()).ok_or_else(|| {
+                format!(
+                    "node #{} has no live source singleton; retain the source opset",
+                    node.id().0
+                )
+            })?;
+        let leaf_decline = match singleton.offer_at_opset(provider, opset) {
+            Ok(_) => return Ok(()),
+            Err(decline) => decline.into_reason(),
+        };
+        let decline = match source_admits(index, provider, scope, Some(node.id())) {
+            Ok(true) => return Ok(()),
+            Ok(false) => leaf_decline.into_owned(),
+            Err(error) => error,
+        };
+        if let Some(error) = root_error {
+            return Err(format!("{decline}; whole Host offer query: {error}"));
+        }
+        Err(decline)
     };
     for changed in &report.changed_nodes {
         let Some((scope, node)) = changed
