@@ -193,8 +193,8 @@ pub use vision::qianfan_projector::{
     ImportedQianfanOcrProjector, import_qianfan_ocr_projector_checkpoint,
 };
 pub use vision::qianfan_stem::{
-    ImportedQianfanOcrStem, import_qianfan_ocr_stem_checkpoint,
-    import_qianfan_ocr_vision_checkpoint,
+    ImportedQianfanOcrStem, import_qianfan_ocr_projected_vision_checkpoint,
+    import_qianfan_ocr_stem_checkpoint, import_qianfan_ocr_vision_checkpoint,
 };
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
 pub use vision::qwen4_vision::{
