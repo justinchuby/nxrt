@@ -42,9 +42,9 @@ use nxrt_memory_governor::MemoryGovernor;
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
-    DeviceBuild, DeviceCoverVisit, DeviceHostTrialOrder, HeterogeneousPlan, HostCoverSearchPolicy,
-    HostOfferConstraints, HostPinReservations, HostRegionOffers, MixedHostWorkCache,
-    ProviderPlacement, plan_assigned,
+    DeviceBuild, DeviceCoverVisit, DeviceHostTrialOrder, HeterogeneousPlan, HostCompilerFork,
+    HostCoverSearchPolicy, HostOfferConstraints, HostPinReservations, HostRegionOffers,
+    MixedHostWorkCache, ProviderPlacement, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -955,8 +955,11 @@ impl HardPlacementConstraints<'_> {
 }
 
 fn implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
+    provider.host_region_compiler().is_some() && allows_implicit_host_compiler(provider)
+}
+
+fn allows_implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
     provider.device_id().is_host_accessible()
-        && provider.host_region_compiler().is_some()
         && provider
             .as_any()
             .and_then(|any| any.downcast_ref::<crate::PluginExecutionProvider>())
@@ -2066,12 +2069,23 @@ impl PlacementPlanner {
         let priority_only =
             (region_only_cohort || pin_requires_cover) && !context.compare_unpinned_covers;
         let mut whole_program_owners = BTreeSet::new();
+        let mut fork_candidates = Vec::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
-            if (!budgeted_host && restricted_resources(ep, candidate.provider.as_ref()))
-                || !implicit_host_compiler(candidate.provider.as_ref())
-            {
+            let provider = candidate.provider.as_ref();
+            if !budgeted_host && restricted_resources(ep, provider) {
                 return Ok(None);
+            }
+            if !implicit_host_compiler(provider) {
+                if !pin_requires_cover
+                    || fixed_owner.is_some()
+                    || provider.host_region_compiler().is_some()
+                    || !allows_implicit_host_compiler(provider)
+                    || resident_device_plugin(provider).is_some()
+                {
+                    return Ok(None);
+                }
+                fork_candidates.push(ep);
             }
             if fixed_owner.is_none()
                 && (compare_whole_programs || candidate.provider.requires_exclusive_graph_claim())
@@ -2160,11 +2174,69 @@ impl PlacementPlanner {
                 ),
             });
         }
+        let mut offer_candidates = Vec::with_capacity(self.candidates.len());
+        let mut forks = Vec::new();
+        for mut candidate in self.candidates.iter().cloned() {
+            if !fork_candidates.contains(&candidate.ep) {
+                offer_candidates.push(candidate);
+                continue;
+            }
+            let Some(compiler) = crate::session_build::compiled_host_fallback(
+                &candidate.provider,
+                context.weights,
+                limits,
+            )?
+            else {
+                if let Some(node) = source
+                    .nodes()
+                    .keys()
+                    .find(|&node| constraints.pinned_owner(node) == Some(candidate.ep))
+                {
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: format!(
+                            "pinned Host provider '{}' (EpId({})) cannot offer a compiler for source node #{} ({}); choose a compiling provider or relax the pin",
+                            candidate.provider.name(),
+                            candidate.ep.0,
+                            node.0,
+                            source.node(node).op_type,
+                        ),
+                    });
+                }
+                tracing::trace!(
+                    provider = candidate.provider.name(),
+                    "skipping an optional Host registration without a compiler"
+                );
+                continue;
+            };
+            let incompatible = if has_governed_host_resources(compiler.as_ref()) {
+                Some("the fork introduced governed Host resources")
+            } else if !implicit_host_compiler(compiler.as_ref()) {
+                Some("the fork cannot offer ordinary caller-bound Host regions")
+            } else if resident_device_plugin(compiler.as_ref()).is_some() {
+                Some("the fork introduced Device placement")
+            } else {
+                None
+            };
+            if let Some(reason) = incompatible {
+                return Err(SessionError::Internal(format!(
+                    "provider '{}' (EpId({})) returned an incompatible Host compiler fork: {reason}; preserve the registered Host admission contract when forking",
+                    candidate.provider.name(),
+                    candidate.ep.0,
+                )));
+            }
+            forks.push(HostCompilerFork {
+                ep: candidate.ep,
+                registration: Arc::downgrade(&candidate.provider),
+                compiler: Arc::clone(&compiler),
+            });
+            candidate.provider = compiler;
+            offer_candidates.push(candidate);
+        }
         let result = HostRegionOffers::query_for_providers(
             Arc::new(source),
             Arc::clone(context.weights),
             context.model_path,
-            self.candidates.clone(),
+            offer_candidates,
             limits,
             HostOfferConstraints::Resolved(&constraints),
             context.preparation,
@@ -2275,7 +2347,8 @@ impl PlacementPlanner {
                     tracing::trace!("keeping legacy placement without a priced Host cover");
                     return Ok(None);
                 }
-                let (plan, cost, selected_by_cost) = selected.into_costed_plan();
+                let (mut plan, cost, selected_by_cost) = selected.into_costed_plan();
+                plan.bind_host_compiler_forks(forks);
                 let narrowed_by_pin = pinned_homogeneous_host
                     && !already_pinned
                     && !pinned_exclusive
@@ -2351,6 +2424,15 @@ impl PlacementPlanner {
         graph: &Graph,
         cover: &HeterogeneousPlan,
     ) -> Result<LoweredCoverCost> {
+        self.lowered_cover_cost_for_candidates(graph, cover, &self.candidates)
+    }
+
+    pub(super) fn lowered_cover_cost_for_candidates(
+        &self,
+        graph: &Graph,
+        cover: &HeterogeneousPlan,
+        candidates: &[EpCandidate],
+    ) -> Result<LoweredCoverCost> {
         let graph = cover.legalized_graph.as_deref().unwrap_or(graph);
         let work_is_priced = cover
             .host_preparation
@@ -2364,14 +2446,14 @@ impl PlacementPlanner {
                     partition.ep.0, partition.device,
                 ))
             };
-            let candidate = self
-                .candidates
+            let candidate = candidates
                 .iter()
                 .find(|candidate| candidate.ep == partition.ep)
                 .ok_or_else(missing_candidate)?;
             // A compiled offer binds its own execution device. The plugin
             // may expose a different device for ordinary tensor bindings.
-            let offer = partition.selected_source_offer(graph, &candidate.provider)?;
+            let provider = cover.host_execution_provider(partition.ep, &candidate.provider)?;
+            let offer = partition.selected_source_offer(graph, provider)?;
             if offer.is_none() && candidate.provider.device_id() != partition.device {
                 return Err(missing_candidate());
             }

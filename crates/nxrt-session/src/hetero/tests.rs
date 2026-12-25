@@ -4398,6 +4398,106 @@ fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
 }
 
 #[test]
+fn compile_only_host_pin_can_use_an_ordinary_native_cpu_registration() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiles = Arc::new(AtomicUsize::new(0));
+    let head = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Neg",
+                requires_retained: false,
+                compiled: compiles.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let cpu = cpu_slot(0).provider;
+    assert!(cpu.host_region_compiler().is_none());
+    let extra_cpu = cpu_slot(1).provider;
+    let mut optional = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    optional.device = DeviceId::cpu();
+    let optional = Arc::new(optional);
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let result = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(cpu.clone())
+                .then(extra_cpu)
+                .then(head.clone())
+                .then(optional),
+        )
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(2)),
+        )
+        .build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(
+            result.is_err(),
+            "the pinned provider cannot cover Relu alone"
+        );
+        assert_eq!(compiles.load(Ordering::SeqCst), 0);
+        return;
+    }
+    let mut session = result.expect("the CPU registration can compile the region left by the pin");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(nodes[0], EpId(2)), (nodes[1], EpId(0))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert!(std::ptr::eq(session.exec.memory_owner(), cpu.as_ref()));
+    assert_eq!(plan.host_compiler_forks.len(), 1);
+    assert_eq!(plan.host_compiler_forks[0].ep, EpId(0));
+    assert!(cpu.host_region_compiler().is_none());
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    let planner = PlacementPlanner::new(vec![
+        EpCandidate::from_provider(EpId(0), cpu.clone()),
+        EpCandidate::from_provider(EpId(2), head.clone()),
+    ]);
+    assert!(planner.lowered_cover_cost(&graph, plan).is_ok());
+    let replacement = cpu_slot(0);
+    let stale_planner = PlacementPlanner::new(vec![
+        EpCandidate::from_provider(EpId(0), replacement.provider.clone()),
+        EpCandidate::from_provider(EpId(2), head.clone()),
+    ]);
+    let stale = "Host compiler fork on EpId(0) lost its original registration";
+    let error = stale_planner.lowered_cover_cost(&graph, plan).unwrap_err();
+    assert!(error.to_string().contains(stale), "{error}");
+    let error = SessionPlan::build(
+        plan.clone(),
+        &graph,
+        &weights,
+        &[
+            ProviderPlacement {
+                ep: EpId(2),
+                provider: head,
+            },
+            replacement,
+        ],
+        &cpu,
+        None,
+        &limits,
+    )
+    .err()
+    .expect("another CPU at the same EpId cannot use the bound compiler");
+    assert!(error.to_string().contains(stale), "{error}");
+    assert_eq!(compiles.load(Ordering::SeqCst), 1);
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn fixed_host_placement_applies_pins_and_exclusions_to_whole_offers() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
