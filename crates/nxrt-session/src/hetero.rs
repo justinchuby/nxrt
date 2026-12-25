@@ -5122,6 +5122,7 @@ fn select_priority_regions<'a>(
             &prepare,
             Some(HostCandidatePreparation::Requested { first_fork, .. }) if *first_fork == index
         );
+        let first_fork_completion = first_fork && !regions.is_empty();
         let slot = match &prepare {
             Some(HostCandidatePreparation::Terminal(prepare)) if last => {
                 if regions.is_empty() {
@@ -5131,9 +5132,12 @@ fn select_priority_regions<'a>(
                 prepare()?
             }
             Some(HostCandidatePreparation::Requested { prepare, .. }) => {
-                // A requested fork is also completion-only. Keep existing
-                // ownership and stop before crossing an unavailable slot.
-                if regions.is_empty() && slot.provider.host_region_compiler().is_none() {
+                // The leading slot may seed a split. A later fork only
+                // completes retained work, and cannot skip an unavailable slot.
+                if index != 0
+                    && regions.is_empty()
+                    && slot.provider.host_region_compiler().is_none()
+                {
                     return Ok(PriorityRegionSelection::NoRetainedRegion);
                 }
                 let Some(prepared) = prepare(index)? else {
@@ -5227,9 +5231,12 @@ fn select_priority_regions<'a>(
                 &regions,
                 &covered,
                 offers.iter(),
-                (last || first_fork)
+                (last || first_fork_completion)
                     .then_some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
             )?;
+            if index == 0 && first_fork && selected.is_empty() {
+                return Ok(PriorityRegionSelection::NoRetainedRegion);
+            }
             for offer in selected {
                 for id in &offer.node_ids {
                     covered.insert(*id);
@@ -5246,7 +5253,7 @@ fn select_priority_regions<'a>(
                 });
                 // Give the original single-fork prefix its existing recovery
                 // opportunity before consulting later registrations.
-                if first_fork
+                if first_fork_completion
                     && !last
                     && let Some(recovered) = recover_priority_host_cover(
                         graph,

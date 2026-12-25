@@ -18882,6 +18882,125 @@ fn ordered_host_cover_uses_the_requested_cpu_compiler_after_whole_decline() {
 }
 
 #[test]
+fn ordered_host_cover_can_start_with_a_native_cpu_compiler_fork() {
+    let mut graph = build_chain(&["Neg", "Relu"]);
+    let [neg, relu] = graph.topological_order().unwrap().try_into().unwrap();
+    graph.set_opset_import("fixture.relu", 1);
+    graph.node_mut(relu).set_domain("fixture.relu");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = cpu_slot(0).provider;
+    assert!(cpu.host_region_compiler().is_none());
+    let mut custom = AcceleratorEp::new(vec![]);
+    custom.device = DeviceId::cpu();
+    custom.compiled_regions_only = true;
+    custom.host_model_paths = Some(ModelPathLog::default());
+    custom.legacy_optimizer_decline = Some("fixture supports only a source region");
+    custom.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![relu],
+        input_values: graph.node(relu).input_values().collect(),
+        output_values: graph.node(relu).output_values().collect(),
+        lowered_work: None,
+    }]);
+    custom.compiled_host_source_domain = Some("fixture.relu");
+    custom.return_host_artifact = true;
+    let custom = Arc::new(custom);
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let build = |mix| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(cpu.clone()).then(custom.clone()),
+            false,
+            mix,
+            None,
+            None,
+            &limits,
+        )
+    };
+    let mut session = build(true).expect("the CPU compiles the prefix and the peer owns Relu");
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(neg, EpId(0)), (relu, EpId(1))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+    assert_eq!(custom.compiled_host_claims.lock().unwrap().len(), 1);
+    assert!(cpu.host_region_compiler().is_none());
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+    assert!(
+        build(false).is_err(),
+        "neither provider can own the whole graph"
+    );
+    assert_eq!(custom.compiled_host_claims.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn ordered_host_cover_does_not_continue_after_a_leading_fork_offers_nothing() {
+    let mut graph = build_chain(&["Neg", "Relu"]);
+    let [neg, _] = graph.topological_order().unwrap().try_into().unwrap();
+    graph.set_opset_import("fixture.neg", 1);
+    graph.node_mut(neg).set_domain("fixture.neg");
+    let host = |ops| {
+        let mut provider = AcceleratorEp::new(ops);
+        provider.device = DeviceId::cpu();
+        provider
+    };
+    let mut empty = host(vec![]);
+    empty.host_model_paths = Some(ModelPathLog::default());
+    empty.host_offers = Some(vec![]);
+    let leading_forks = Arc::new(AtomicUsize::new(0));
+    let mut leading = host(vec![]);
+    leading.required_leaf_opset = Some(999);
+    leading.host_compiler_forks = Some(leading_forks.clone());
+    leading.host_compiler_fork_result = Some(Arc::new(empty));
+    leading.legacy_optimizer_decline = Some("fixture cannot prepare the whole source");
+    let mut custom = host(vec![]);
+    custom.compiled_regions_only = true;
+    custom.host_model_paths = Some(ModelPathLog::default());
+    custom.legacy_optimizer_decline = Some("fixture supports only a source region");
+    custom.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![neg],
+        input_values: graph.node(neg).input_values().collect(),
+        output_values: graph.node(neg).output_values().collect(),
+        lowered_work: None,
+    }]);
+    custom.compiled_host_source_domain = Some("fixture.neg");
+    custom.return_host_artifact = true;
+    let tail_forks = Arc::new(AtomicUsize::new(0));
+    let mut tail = host(vec!["Relu"]);
+    tail.host_compiler_forks = Some(tail_forks.clone());
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights(),
+        crate::ExecutionProviderOrder::new(Arc::new(leading))
+            .then(Arc::new(custom))
+            .then(Arc::new(tail)),
+        false,
+        true,
+        None,
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .expect("ordinary ordered placement can still extract the Relu tail");
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(!plan.is_compiled_host_cover());
+    assert_eq!(leading_forks.load(Ordering::SeqCst), 1);
+    assert_eq!(tail_forks.load(Ordering::SeqCst), 0);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn ordered_host_cover_can_complete_across_two_requested_compiler_forks() {
     let graph = build_chain(&["Neg", "Abs", "Relu"]);
     let [neg, abs, relu] = graph.topological_order().unwrap().try_into().unwrap();
