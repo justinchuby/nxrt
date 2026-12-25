@@ -592,6 +592,57 @@ fn build_sole_host_with_recovery(
     }
 }
 
+fn build_explicit_host_pair(
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    provider: Arc<dyn ExecutionProvider>,
+    fallback: Arc<dyn ExecutionProvider>,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<SessionPlan> {
+    if provider.device_type() != DeviceType::Cpu {
+        // Legacy mixed discovery checked the source before the whole build.
+        nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
+            .graph(graph, 0)?;
+    }
+    match probe_ordinary_host_candidate(graph, weights, &provider, mode, selected, Some(&fallback))
+    {
+        Ok(executor) => Ok(SessionPlan::direct(executor)),
+        Err(SelectedBuildFailure::ProviderPreparation(error)) => {
+            let decline = SessionError::from(error);
+            if !matches!(
+                decline,
+                SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                )
+            ) {
+                return Err(decline);
+            }
+            let slots = [
+                ProviderPlacement {
+                    ep: EpId(0),
+                    provider,
+                },
+                ProviderPlacement {
+                    ep: EpId(1),
+                    provider: fallback.clone(),
+                },
+            ];
+            try_build_ordered_host_cover(
+                graph,
+                weights,
+                &slots,
+                &fallback,
+                mode.preparation,
+                mode.log_growing_symbols,
+                selected,
+            )?
+            .ok_or(decline)
+        }
+        Err(failure) => Err(failure.into_error().into()),
+    }
+}
+
 pub(super) fn recover_sole_host_cover(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
@@ -686,6 +737,20 @@ pub(super) fn build_with_placement(
         None
     } else {
         automatic_host_fallback(&graph, &ep, &environment)
+    };
+    let host_fallback = match host_fallback {
+        Some(AutomaticHostFallback::Explicit(cpu)) => {
+            return build_explicit_host_pair(
+                &graph,
+                &weights,
+                ep,
+                cpu,
+                environment.placement_mode,
+                &environment.selected,
+            );
+        }
+        Some(AutomaticHostFallback::Declared(cpu)) => Some(cpu),
+        None => None,
     };
     let may_retry_host_cover = !homogeneous_host_discovery_attempted && host_fallback.is_none();
     if !exclusive
@@ -1079,11 +1144,16 @@ fn ordered_device_decline(selection: Selection, error: SessionError) -> SessionE
     }
 }
 
+enum AutomaticHostFallback {
+    Declared(Arc<dyn ExecutionProvider>),
+    Explicit(Arc<dyn ExecutionProvider>),
+}
+
 fn automatic_host_fallback(
     graph: &Graph,
     ep: &Arc<dyn ExecutionProvider>,
     environment: &SessionBuildEnvironment,
-) -> Option<Arc<dyn ExecutionProvider>> {
+) -> Option<AutomaticHostFallback> {
     let selected = &environment.selected;
     if !environment.placement_mode.hetero_enabled
         || environment.placement_mode.preserve_single_opset
@@ -1092,27 +1162,42 @@ fn automatic_host_fallback(
     {
         return None;
     }
-    let fallback = ep.host_region_compiler()?.automatic_host_fallback()?;
-    if Arc::ptr_eq(ep, &fallback)
-        || selected
-            .fallback_ep
-            .as_ref()
-            .is_some_and(|configured| !Arc::ptr_eq(configured, &fallback))
-        || graph.values().values().any(|value| {
-            value
-                .tensor_dtype()
-                .is_none_or(|dtype| dtype == nxrt_ir::DataType::String)
-        })
-        || graph
-            .nodes()
-            .values()
-            .any(|node| node.has_runtime_artifact())
+    let declared = ep.host_region_compiler()?.automatic_host_fallback();
+    let configured = selected.fallback_ep.as_ref();
+    if declared.is_none() && configured.is_none() {
+        return None;
+    }
+    if declared.as_ref().is_some_and(|fallback| {
+        Arc::ptr_eq(ep, fallback) || configured.is_some_and(|cpu| !Arc::ptr_eq(cpu, fallback))
+    }) {
+        return None;
+    }
+    if graph.values().values().any(|value| {
+        value
+            .tensor_dtype()
+            .is_none_or(|dtype| dtype == nxrt_ir::DataType::String)
+    }) || graph
+        .nodes()
+        .values()
+        .any(|node| node.has_runtime_artifact())
         || nxrt_executor::contains_model_function_calls(graph)
         || nxrt_loader::ep_context_nodes(graph).next().is_some()
     {
         return None;
     }
-    Some(fallback)
+    if let Some(fallback) = declared {
+        return Some(AutomaticHostFallback::Declared(fallback));
+    }
+    let fallback = configured?;
+    (matches!(environment.placement_mode.selection, Selection::Automatic)
+        && selected.execution_resources.is_none()
+        && ep.device_type() != DeviceType::Cuda
+        && crate::placement::compile_only_host_compiler(ep.as_ref())
+        && !Arc::ptr_eq(ep, fallback)
+        && graph.subgraphs().is_empty()
+        && crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
+        && crate::hetero::validate_execution_subset(graph).is_ok())
+    .then(|| AutomaticHostFallback::Explicit(fallback.clone()))
 }
 
 fn try_build(

@@ -326,6 +326,10 @@ For eligible unprepared graphs without live calls, a sole compile-only Host
 accelerator without a configured or provider-selected fallback skips
 standalone discovery on the implicit CPU. That CPU cannot form a split on
 its own.
+With mixed placement enabled, a caller-configured CPU can complete an
+eligible fixed-shape graph's closed Host cover after the sole compile-only Host
+provider declines whole preparation. This doesn't override a
+provider-selected fallback or authorize the CPU to take the whole graph.
 For a standard source with private control-flow bodies, the same retry
 requires one exact whole offer. Partial offers cannot split the bodies.
 For a fixed strict Device owner, the plugin can verify live function calls and

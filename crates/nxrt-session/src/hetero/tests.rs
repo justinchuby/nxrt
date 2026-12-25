@@ -17358,6 +17358,126 @@ fn costed_split_rejects_graph_claims_only_on_its_assigned_extracted_nodes() {
 }
 
 #[test]
+fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let ids = graph.topological_order().unwrap();
+    let node = graph.node(ids[0]);
+    let claim = SourceRegionClaim {
+        node_ids: vec![node.id()],
+        input_values: node.input_values().collect(),
+        output_values: node.output_values().collect(),
+        lowered_work: None,
+    };
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    for (mixed, declines, issues_offer, rollback_fails) in [
+        (true, true, true, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, true, true, false),
+        (true, true, true, true),
+    ] {
+        let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(issues_offer.then(|| claim.clone()).into_iter().collect());
+        provider.return_host_artifact = true;
+        provider.legacy_optimizer_decline = declines.then_some("fixture declined the whole graph");
+        provider.host_rollback_failure = rollback_fails;
+        let provider = Arc::new(provider);
+        let build = |limits: &OnnxLoadLimits| {
+            crate::session_build::build_ordered_with_mode(
+                graph.clone(),
+                weights.clone(),
+                crate::ExecutionProviderOrder::new(provider.clone()),
+                false,
+                mixed,
+                Some(cpu.clone()),
+                None,
+                limits,
+            )
+        };
+        if !declines {
+            let limited = OnnxLoadLimits {
+                expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
+                ..limits
+            };
+            assert!(matches!(
+                build(&limited),
+                Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                    limit: "expanded_nodes",
+                    ..
+                }))
+            ));
+        }
+        let result = build(&limits);
+        let expects_cover = mixed && declines && issues_offer && !rollback_fails;
+        assert_eq!(
+            provider.compiled_host_claims.lock().unwrap().len(),
+            usize::from(expects_cover),
+        );
+        if declines && !expects_cover {
+            let Err(error) = result else {
+                panic!("an incomplete closed cover must not run");
+            };
+            if rollback_fails {
+                assert!(
+                    error
+                        .to_string()
+                        .contains("injected whole Host rollback failure"),
+                    "{error}"
+                );
+                assert!(
+                    provider
+                        .host_model_paths
+                        .as_ref()
+                        .unwrap()
+                        .lock()
+                        .unwrap()
+                        .is_empty()
+                );
+                continue;
+            }
+            assert!(
+                error
+                    .to_string()
+                    .contains("fixture declined the whole graph"),
+                "{error}"
+            );
+            continue;
+        }
+        let mut session = result.unwrap();
+        if expects_cover {
+            let plan = &session.routing().unwrap().program.plan;
+            assert!(plan.is_compiled_host_cover());
+            assert_eq!(
+                plan.node_placement,
+                HashMap::from([(ids[0], EpId(0)), (ids[1], EpId(1))])
+            );
+            assert_eq!(plan.transfers.len(), 1);
+            assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
+        } else {
+            assert!(session.single().is_some());
+            assert!(
+                provider
+                    .host_model_paths
+                    .as_ref()
+                    .unwrap()
+                    .lock()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 0., 3., 0.]
+        );
+    }
+}
+
+#[test]
 fn automatic_host_cover_prepares_only_a_needed_compiling_fallback() {
     let graph = build_chain(&["Neg", "Relu"]);
     let offers: Vec<_> = graph
