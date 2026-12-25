@@ -22787,6 +22787,41 @@ fn mixed_device_provider_query_returns_confirmed_offers_after_whole_decline() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn governed_device_query_confirms_a_whole_membership_with_distinct_ports() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-whole-membership-with-distinct-ports",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let provider = fixture.with_mixed_device_placement(0).unwrap();
+    let mut graph = build_chain(&["Neg"]);
+    let input = graph.inputs()[0];
+    let extent = graph.intern_symbol("unused_extent");
+    let unused = graph.create_named_value("unused", DataType::Float32, vec![extent.into()]);
+    graph.set_inputs(vec![unused, input]);
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    assert!(
+        provider
+            .strict_device_region_offers(&graph, &resolver, None, &[])
+            .unwrap()
+            .is_empty(),
+        "the full declared Device boundary still requires a static unused input"
+    );
+
+    let offers = SourceRegionClaim::query(&provider, &graph, &resolver, None).unwrap();
+    let [offer] = offers.as_slice() else {
+        panic!("expected an offer limited to the referenced ports, got {offers:?}");
+    };
+    assert_eq!(offer.node_ids, graph.topological_order().unwrap());
+    assert_eq!(offer.input_values, [input]);
+    assert_eq!(offer.output_values, graph.outputs());
+    assert_eq!(stats()[3], 0);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn governed_device_query_recovers_declined_remainder_beside_confirmed_cut() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "governed-partial-remainder",

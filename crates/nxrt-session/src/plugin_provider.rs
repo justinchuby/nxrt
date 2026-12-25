@@ -630,10 +630,9 @@ impl PluginExecutionProvider {
                     )));
                 }
                 let repeats_decline = claim.node_ids.len() == source.num_nodes()
-                    && (!is_remainder
-                        || (strict_device_runtime_inputs(graph, &claim.input_values)
-                            .eq(source.inputs().iter().copied())
-                            && claim.output_values == source.outputs()));
+                    && strict_device_runtime_inputs(graph, &claim.input_values)
+                        .eq(source.inputs().iter().copied())
+                    && claim.output_values == source.outputs();
                 if repeats_decline || remaining == 0 {
                     continue;
                 }

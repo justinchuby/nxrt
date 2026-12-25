@@ -357,8 +357,10 @@ The generic source-region query can also return the independently confirmed
 offers of a mixed-capable governed static provider after a whole-graph
 or retained-remainder decline. A confirmed remainder stays intact even if
 another remainder declines. Raw discovery sees only the declined remainder;
-each new offer confirms on its exact source boundary. This recovery does
-not synthesize singleton cuts.
+each new offer confirms on its exact source boundary. Even an offer for all
+the same nodes can confirm when its invocation ports differ, such as when it
+does not bind an unused declared input. This recovery does not synthesize
+singleton cuts.
 Explicit whole-program discovery and EPContext export continue to require
 a complete Device offer, including for the primary provider when using a
 disk cache.
