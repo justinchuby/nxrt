@@ -170,6 +170,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     FamilyRegistration::new("ijepa").with_vision(vit::prepare_ijepa),
     layoutlm::REGISTRATION,
     crate::lfm3::REGISTRATION,
+    crate::minimax_m3_projector::REGISTRATION,
     crate::vision::lfm3_vision::REGISTRATION,
     crate::vision::lfm3_vision::PARENT,
     levit::REGISTRATION,

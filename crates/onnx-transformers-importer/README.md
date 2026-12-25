@@ -690,6 +690,12 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_minimax_m3_projector_checkpoint` imports the two-stage MiniMax M3
+vision projector (including M3.1 Flash) from original parent SafeTensors.
+Supply `image_features` in merge-block order and the returned dtype. Every
+`patches_per_output` consecutive rows yields one `projected_features` row.
+This component does not run the vision or text towers.
+
 `import_lfm3_vision_checkpoint` imports LFM3-VL packed vision. Supply Float32
 CTHW patches in merge-block order as `pixel_values` and one Int64 `grid_thw`
 row per invocation. Videos may contain multiple frames of that grid. Validate
