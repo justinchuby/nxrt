@@ -750,7 +750,9 @@ restrictions are unchanged.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph
 that still has standalone alternatives, the planner requires an independent
-closed offer for every hardware-eligible assignment of unpinned nodes.
+closed offer for every hardware-eligible assignment of unpinned nodes to
+providers with a standalone path. For unprepared source, compile-only
+providers can compete using only the regions they can actually compile.
 Pinned nodes can use a schedulable set of closed
 offers containing only work pinned to each offering provider. Repeated
 invocations do not spend extra trials in that proof. Without that

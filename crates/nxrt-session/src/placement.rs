@@ -2183,7 +2183,8 @@ impl PlacementPlanner {
             && !owners.is_subset(&whole_program_owners)
         {
             // Prove the region search can represent the existing independent
-            // assignments without asking providers about standalone kernels.
+            // assignments without probing standalone kernels. A compile-only
+            // provider cannot contribute to that baseline on unprepared source.
             let Some(basis) = offers.independent_node_offers(&constraints.pinned_nodes)? else {
                 tracing::trace!("keeping legacy placement without a schedulable pinned Host cover");
                 return Ok(None);
@@ -2195,6 +2196,8 @@ impl PlacementPlanner {
                 }
                 if owners.iter().any(|&ep| {
                     !whole_program_owners.contains(&ep)
+                        && !(unprepared_source
+                            && candidates[&ep].provider.requires_closed_source_regions())
                         && constraints.region_violation(ep, &[node]).is_none()
                         && hardware_rejection(
                             analysis,
