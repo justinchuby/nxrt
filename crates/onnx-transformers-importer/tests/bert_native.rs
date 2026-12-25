@@ -69,6 +69,8 @@ mod longformer;
 mod masked_lm;
 #[path = "support/mgp_str_native.rs"]
 mod mgp_str_native;
+#[path = "support/minimax_m3_projector_native.rs"]
+mod minimax_m3_projector;
 #[path = "support/mobilenet_native.rs"]
 mod mobilenet;
 #[path = "support/mobilevit_native.rs"]
