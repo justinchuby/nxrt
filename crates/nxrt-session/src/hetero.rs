@@ -4221,6 +4221,75 @@ fn visit_disjoint_covers<'a, T>(
     Ok(false)
 }
 
+pub(super) enum HostConversionEvidence {
+    Schedulable,
+    Incompatible,
+    SearchExhausted,
+}
+
+pub(super) fn check_host_conversion_evidence(
+    ports: &OrtGraphView<'_, '_>,
+    required: &[NodeId],
+    offers: &[SourceRegionClaim],
+) -> Result<HostConversionEvidence> {
+    let singleton_nodes: HashSet<_> = offers
+        .iter()
+        .filter_map(|offer| match offer.node_ids.as_slice() {
+            [node] => Some(*node),
+            _ => None,
+        })
+        .collect();
+    // Uncontracted nodes are already scheduling vertices. A singleton is
+    // always available if no selected larger region owns that node.
+    let required: Vec<_> = required
+        .iter()
+        .copied()
+        .filter(|node| !singleton_nodes.contains(node))
+        .collect();
+    if required.is_empty() {
+        return Ok(HostConversionEvidence::Schedulable);
+    }
+    let required_nodes: HashSet<_> = required.iter().copied().collect();
+    let mut by_node = HashMap::<_, Vec<_>>::new();
+    let mut seen = HashSet::new();
+    for offer in offers {
+        if offer.node_ids.iter().any(|id| required_nodes.contains(id)) {
+            // Geometry depends on the member set, not any of the offer's
+            // orderings. Keep the original invocation unmodified.
+            let mut membership = offer.node_ids.clone();
+            membership.sort_unstable();
+            if !seen.insert(membership) {
+                continue;
+            }
+            for &node in &offer.node_ids {
+                if required_nodes.contains(&node) {
+                    by_node.entry(node).or_default().push(offer);
+                }
+            }
+        }
+    }
+    let mut found = false;
+    let limit_reached = visit_disjoint_covers(
+        &required,
+        &by_node,
+        |offer| offer.node_ids.as_slice(),
+        |_, _| true,
+        |selected| {
+            found = ports.source_regions_are_schedulable(
+                selected.iter().map(|offer| offer.node_ids.as_slice()),
+            );
+            Ok(!found)
+        },
+    )?;
+    Ok(if found {
+        HostConversionEvidence::Schedulable
+    } else if limit_reached {
+        HostConversionEvidence::SearchExhausted
+    } else {
+        HostConversionEvidence::Incompatible
+    })
+}
+
 fn require_host_region_compiler(
     slot: &ProviderPlacement,
 ) -> Result<&dyn nxrt_ep_api::HostRegionCompiler> {

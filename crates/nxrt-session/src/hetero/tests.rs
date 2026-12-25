@@ -1513,6 +1513,104 @@ fn strict_opset_conversion_rejects_an_unschedulable_host_offer() {
 }
 
 #[test]
+fn strict_opset_conversion_requires_joint_host_evidence() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let [x, a, b, c, d] = ["x", "a", "b", "c", "d"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.add_input(x);
+    graph.add_output(c);
+    graph.add_output(d);
+    let [a, b, c, d] = [
+        ("Relu", vec![Some(x)], a),
+        ("Relu", vec![Some(x)], b),
+        ("Add", vec![Some(a), Some(b)], c),
+        ("Sub", vec![Some(a), Some(b)], d),
+    ]
+    .map(|(op, inputs, output)| graph.insert_node(Node::new(NodeId(0), op, inputs, vec![output])));
+    // Independent changed nodes must not consume alternative-search trials.
+    let padding: Vec<_> = (0..70)
+        .map(|index| {
+            let out = graph.create_named_value(
+                format!("padding_{index}"),
+                DataType::Float32,
+                static_shape([2]),
+            );
+            graph.add_output(out);
+            graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![out]))
+        })
+        .collect();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let offer = |nodes: &[NodeId]| {
+        let members: Vec<_> = nodes
+            .iter()
+            .map(|&node| view.node_index(node).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
+    };
+    let incompatible = [offer(&[a, c]), offer(&[b, d])];
+    assert!(
+        incompatible
+            .iter()
+            .all(|claim| ports.closed_source_ports(claim)
+                && ports.source_regions_are_schedulable([claim.node_ids.as_slice()]))
+    );
+    assert!(!ports.source_regions_are_schedulable(
+        incompatible.iter().map(|claim| claim.node_ids.as_slice())
+    ));
+    for (add_alternatives, permute_members) in [(false, false), (true, false), (true, true)] {
+        let mut candidate = graph.clone();
+        let mut offers = incompatible.to_vec();
+        offers.extend(padding.iter().map(|&node| offer(&[node])));
+        if permute_members {
+            let mut larger_members = vec![b, d];
+            larger_members.extend(&padding);
+            let mut losing = offer(&larger_members);
+            for _ in 0..losing.node_ids.len() {
+                offers.push(losing.clone());
+                losing.node_ids.rotate_left(1);
+            }
+        }
+        if add_alternatives {
+            offers.extend([offer(&[b]), offer(&[d, padding[0]])]);
+        }
+        let claims = ModelPathLog::default();
+        let mut provider = AcceleratorEp::new(Vec::new());
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(claims.clone());
+        provider.host_offers = Some(offers);
+        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        let result = crate::convert_strict(
+            &mut candidate,
+            &weights(),
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                whole_device_offers_only: false,
+                primary_cache_requested: false,
+                model_path: None,
+            }),
+        );
+        if add_alternatives {
+            result.unwrap();
+            assert_eq!(candidate.opset_import(""), Some(29));
+        } else {
+            assert!(
+                matches!(&result, Err(SessionError::OpsetConversion { diagnostics })
+                    if diagnostics.contains("jointly schedulable Host cover")),
+                "{result:?}"
+            );
+            assert_eq!(candidate.opset_import(""), Some(11));
+        }
+        assert_eq!(claims.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
 fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider() {
     for (omit_port, offers_region) in [(false, false), (true, false), (false, true)] {
         let mut graph = build_chain(&["Relu"]);

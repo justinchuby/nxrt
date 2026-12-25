@@ -2522,6 +2522,29 @@ fn changed_provider_decline(
         .chain(additional.iter().map(AsRef::as_ref))
         .chain(fallback)
         .collect::<Vec<_>>();
+    let requires_evidence = |node: &nxrt_ir::Node| {
+        (node.is_default_domain() || onnx_std::OpsetDomain::Ml.matches(node.domain()))
+            && !(additional.is_empty() && executor::executor_owns_node(node))
+    };
+    let mut changed_host_nodes = HashMap::<_, Vec<_>>::new();
+    if let [provider] = providers.as_slice()
+        && provider.requires_closed_source_regions()
+        && provider.host_region_compiler().is_some()
+        && provider.device_id().is_host_accessible()
+    {
+        for changed in &report.changed_nodes {
+            if let Some(scope) = changed.resolve_scope(graph)
+                && let Some(node) = scope.try_node(changed.node_id)
+                && requires_evidence(node)
+                && !nxrt_ep_api::abi::uses_runtime_leaf_compatibility(node)
+            {
+                changed_host_nodes
+                    .entry(std::ptr::from_ref(scope))
+                    .or_default()
+                    .push(node.id());
+            }
+        }
+    }
     let initializers =
         nxrt_executor::WeightStoreInitializerResolver(std::sync::Arc::clone(weights));
     let mut source_claims = HashMap::new();
@@ -2545,8 +2568,8 @@ fn changed_provider_decline(
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
-                let claimed: nxrt_ep_api::Result<std::collections::HashSet<_>> =
-                    if (whole_device_offers_only || (index == 0 && primary_cache_requested))
+                let query_failed = |error| format!("could not query source graph claims: {error}");
+                if (whole_device_offers_only || (index == 0 && primary_cache_requested))
                         && let Some(plugin) = plugin_provider::resident_device_plugin(provider)
                     {
                         // Explicit export and a disk cache miss cannot compile
@@ -2559,6 +2582,7 @@ fn changed_provider_decline(
                                     .flat_map(|offer| offer.claim().node_ids.iter().copied())
                                     .collect()
                             })
+                            .map_err(query_failed)
                     } else {
                         nxrt_ep_api::SourceRegionClaim::query(
                             provider,
@@ -2566,13 +2590,20 @@ fn changed_provider_decline(
                             &initializers,
                             model_path,
                         )
+                        .map_err(query_failed)
                         .and_then(|mut regions| {
-                            if !regions.is_empty() && provider.host_region_compiler().is_some() {
-                                // Host extraction uses the source boundary, not
-                                // the runtime ports of a privately lowered graph.
-                                let cache = nxrt_ir::GraphViewCache::build(scope)?;
-                                let view = nxrt_ir::GraphView::new(scope, &cache);
-                                let ports = nxrt_ep_api::abi::OrtGraphView::new(&view);
+                            // Host extraction uses the source boundary, not
+                            // the runtime ports of a privately lowered graph.
+                            let cache =
+                                (!regions.is_empty() && provider.host_region_compiler().is_some())
+                                    .then(|| nxrt_ir::GraphViewCache::build(scope))
+                                    .transpose()
+                                    .map_err(|error| {
+                                        format!("could not validate source graph claims: {error}")
+                                    })?;
+                            let view = cache.as_ref().map(|cache| nxrt_ir::GraphView::new(scope, cache));
+                            let ports = view.as_ref().map(nxrt_ep_api::abi::OrtGraphView::new);
+                            if let Some(ports) = &ports {
                                 regions.retain(|region| {
                                     let members = region.node_ids.as_slice();
                                     ports.closed_source_ports(region)
@@ -2580,17 +2611,34 @@ fn changed_provider_decline(
                                             || ports.source_regions_are_schedulable([members]))
                                 });
                             }
-                            Ok(regions
-                                .into_iter()
-                                .flat_map(|region| region.node_ids)
-                                .collect())
+                            let members: std::collections::HashSet<_> = regions
+                                .iter()
+                                .flat_map(|region| region.node_ids.iter().copied())
+                                .collect();
+                            if let (Some(ports), Some(required)) =
+                                (&ports, changed_host_nodes.get(&std::ptr::from_ref(scope)))
+                                && required.len() > 1
+                                && required.iter().all(|id| members.contains(id))
+                            {
+                                match hetero::check_host_conversion_evidence(ports, required, &regions)
+                                    .map_err(|error| error.to_string())?
+                                {
+                                    hetero::HostConversionEvidence::Schedulable => {}
+                                    hetero::HostConversionEvidence::Incompatible => {
+                                        return Err("no jointly schedulable Host cover of the changed source nodes; offer compatible regions for this scope".into());
+                                    }
+                                    hetero::HostConversionEvidence::SearchExhausted => {
+                                        return Err("search for a jointly schedulable Host cover of the changed source nodes reached its trial limit; offer fewer overlapping alternatives for this scope".into());
+                                    }
+                                }
+                            }
+                            Ok(members)
                         })
-                    };
-                claimed.map_err(|error| error.to_string())
+                    }
             });
         match claimed {
             Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
-            Err(error) => return Err(format!("could not query source graph claims: {error}")),
+            Err(error) => return Err(error.clone()),
             Ok(_) => {}
         }
         Err(leaf_decline.into_owned())
@@ -2605,9 +2653,7 @@ fn changed_provider_decline(
                 changed.scope, changed.node_id.0, changed.op_type
             ));
         };
-        if !(node.is_default_domain() || onnx_std::OpsetDomain::Ml.matches(node.domain()))
-            || (additional.is_empty() && executor::executor_owns_node(node))
-        {
+        if !requires_evidence(node) {
             continue;
         }
         let opset = scope
