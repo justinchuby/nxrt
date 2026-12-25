@@ -76,10 +76,10 @@ an operational failure in a selected mixed plan remains terminal.
 Automatic and ordered Host covers retain the same source graph and
 initializer store from discovery through compilation. A declined cover
 returns the untouched source to ordinary placement.
-When a Host plugin offer overlaps retained work, its adapter can query
-uncovered source cuts without the retained nodes. Any new selection must
-reproduce the same ordered claim at Compile. Projected cuts keep immutable
-initializers in the source boundary without promoting them to graph inputs.
+With retained work, a Host plugin can query uncovered source cuts even if
+it offered nothing on the full source. New offers must reproduce the same
+ordered claim at Compile. Projected cuts keep immutable initializers in the
+source boundary without promoting them to graph inputs.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an

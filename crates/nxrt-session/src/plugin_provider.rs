@@ -2277,17 +2277,16 @@ impl ExecutionProvider for PluginExecutionProvider {
                 )));
             }
         }
-        let original_count = offers.len();
         offers.retain(|claim| !overlaps_retained(claim));
-        if offers.len() == original_count {
-            return Ok(offers);
-        }
 
         let offered: HashSet<_> = offers
             .iter()
             .filter(|claim| source.closed_source_ports(claim))
             .flat_map(|claim| claim.node_ids.iter().copied())
             .collect();
+        if occupied.len() + offered.len() == graph.num_nodes() {
+            return Ok(offers);
+        }
         let query_cut = |cut: &SourceRegionClaim| {
             let region = isolate_host_plugin_region(graph, cut)?;
             let cache = nxrt_ir::GraphViewCache::build(&region)?;

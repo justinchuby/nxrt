@@ -51,6 +51,8 @@ void fixture_fail_priced_split(uint8_t fail) { fail_priced_split = fail != 0; }
 size_t fixture_priced_split_claims(void) { return priced_split_claims; }
 static bool duplicate_deferred_claim;
 void fixture_offer_duplicate_nodes(void) { duplicate_deferred_claim = true; }
+static bool host_requires_single_node;
+void fixture_require_single_host_node(void) { host_requires_single_node = true; }
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
     counts[0] = factory_calls;
@@ -251,6 +253,8 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
         const OrtNode *repeated[] = {nodes[0], nodes[0]};
         return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, repeated, 2, NULL);
     }
+    if (mode == 17 && host_requires_single_node && count != 1)
+        return NULL;
     if (mode == 17 || mode == 19 || mode == 20) {
         for (size_t i = 0; i < count; ++i) {
             const char *op = NULL;

@@ -21054,6 +21054,103 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn host_add_plugin(path: &Path, cpu: Arc<dyn ExecutionProvider>) -> Arc<dyn ExecutionProvider> {
+    Arc::new(
+        crate::PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path.to_path_buf(),
+                Some("host-add".into()),
+                "fixture",
+                "cpu",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            cpu,
+        )
+        .unwrap(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn host_plugin_refines_a_clean_full_source_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "host-retained-after-full-decline",
+        "plugin_device_profile.c",
+    );
+    // SAFETY: this fixture owns the hook and uses a separate image for this test.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_require_single_host_node\0")
+            .unwrap()();
+    }
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let plugin = host_add_plugin(&path, cpu.clone());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, activated, bias, y] = ["x", "activated", "bias", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[2], &[4., -1.]));
+    let first = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![activated]));
+    let second = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(activated), Some(bias)],
+        vec![y],
+    ));
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    assert!(
+        SourceRegionClaim::query(plugin.as_ref(), &graph, &resolver, None)
+            .unwrap()
+            .is_empty()
+    );
+    let mut retained = SourceRegionClaim::query_with_retained_regions(
+        cpu.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &[&[second]],
+    )
+    .unwrap();
+    let claim = retained.pop().expect("CPU offers the retained Relu");
+    assert!(retained.is_empty());
+    assert_eq!(claim.node_ids, [first]);
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: cpu.clone(),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: plugin,
+        },
+    ];
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), claim)],
+        &weights,
+        None,
+        &limits,
+    )
+    .expect("the clean full-source decline must not hide a valid residual offer");
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(first, EpId(0)), (second, EpId(1))])
+    );
+    let mut session =
+        SessionPlan::build(plan, &graph, &weights, &providers, &cpu, None, &limits).unwrap();
+    let x = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4., 2.]);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn ordered_host_plugins_discover_and_compile_around_retained_work() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -21063,23 +21160,7 @@ fn ordered_host_plugins_discover_and_compile_around_retained_work() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
-    let host_add = || {
-        Arc::new(
-            crate::PluginExecutionProvider::new(
-                crate::plugin_interop::NativePluginSpec::host(
-                    path.clone(),
-                    Some("host-add".into()),
-                    "fixture",
-                    "cpu",
-                    Default::default(),
-                    crate::plugin_interop::PluginPlacement::AllowCpuFallback,
-                )
-                .unwrap(),
-                cpu.clone(),
-            )
-            .unwrap(),
-        )
-    };
+    let host_add = || host_add_plugin(&path, cpu.clone());
     let mut providers = [
         ProviderPlacement {
             ep: EpId(0),
