@@ -127,7 +127,6 @@ impl RasterConvProjector {
         let rows = height
             .checked_mul(width)
             .ok_or_else(|| invalid("raster row count overflows"))?;
-        let [h, w, c] = [dim(height)?, dim(width)?, dim(self.channels)?];
         dim(rows)?;
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
@@ -136,7 +135,15 @@ impl RasterConvProjector {
             self.dtype,
             vec![batch, rows.into(), self.channels.into()],
         )?;
-        let op = &mut graph.ops();
+        let projected = self.forward(&mut graph.ops(), rows)?;
+        graph.output("projected_features", &projected)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(&self, op: &mut OpBuilder<'_>, rows: Value) -> Result<Value> {
+        use super::patch_token_encoder::dim;
+
+        let [h, w, c] = [dim(self.grid[0])?, dim(self.grid[1])?, dim(self.channels)?];
         let raster = op.reshape_to(&rows, &[0, h, w, c])?;
         let mut x = op.transpose(&raster, &[0, 3, 1, 2])?;
         let mut width = self.channels;
@@ -151,8 +158,6 @@ impl RasterConvProjector {
         }
         let x = op.transpose(&x, &[0, 2, 3, 1])?;
         let x = op.reshape_to(&x, &[0, -1, dim(width)?])?;
-        let projected = self.projection.forward(op, x)?;
-        graph.output("projected_features", &projected)?;
-        graph.finish()
+        self.projection.forward(op, x)
     }
 }

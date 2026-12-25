@@ -211,7 +211,8 @@ pub use vision::step3p7_projector::{
     ImportedStep3p7Projector, import_step3p7_projector_checkpoint,
 };
 pub use vision::step3p7_stem::{
-    ImportedStep3p7Stem, import_step3p7_stem_checkpoint, import_step3p7_vision_checkpoint,
+    ImportedStep3p7Stem, import_step3p7_projected_vision_checkpoint,
+    import_step3p7_stem_checkpoint, import_step3p7_vision_checkpoint,
 };
 pub use vision::{
     ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
