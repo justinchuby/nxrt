@@ -695,6 +695,9 @@ Host-first mixed discovery also counts each distinct Host invocation once
 before searching for Device complements. A work estimate alone does not
 create a different invocation.
 This does not bypass a budget or governor on the shared Host allocation owner.
+A sole compile-only Host provider is not a shared allocation owner: on an
+eligible static source, its own modeled ceiling can reject the required
+assignment before discovery without changing allocation custody.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph
 that still has standalone alternatives, the planner requires an independent

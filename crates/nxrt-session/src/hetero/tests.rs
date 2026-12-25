@@ -3127,6 +3127,46 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
     for output in session.run(&[("x", &input)]).unwrap() {
         assert_eq!(output.to_vec_f32(), [0., 4., 0., 8.]);
     }
+
+    // The same owner is fixed without an explicit exclusivity request when
+    // it is the only provider. Its modeled budget is not a shared allocator.
+    let before = discovery.lock().unwrap().len();
+    let build_sole = |ceiling| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_provider(chosen.clone())
+            .placement_control(PlacementControl::new().max_device_bytes(EpId(0), ceiling))
+            .build()
+    };
+    let Err(error) = build_sole(47) else {
+        panic!("an over-budget sole Host cover must not compile");
+    };
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("required Host assignment already exceeds")
+                && placement_summary.contains("requires 48 bytes")
+                && placement_summary.contains("exceeds its budget of 47 bytes")),
+        "{error}"
+    );
+    assert_eq!(discovery.lock().unwrap().len(), before);
+    assert_eq!(
+        chosen.compiled_host_claims.lock().unwrap().len(),
+        offers.len()
+    );
+
+    let mut sole = build_sole(48).expect("the sole Host cover fits at the modeled ceiling");
+    let report = sole.placement_plan().unwrap();
+    assert!(report.heterogeneous.is_compiled_host_cover());
+    assert!(report.heterogeneous.transfers.is_empty());
+    assert_eq!(report.ep_summaries[0].assigned_weight_bytes, 16);
+    assert_eq!(report.ep_summaries[0].budget_bytes, Some(48));
+    assert_eq!(
+        chosen.compiled_host_claims.lock().unwrap().len(),
+        2 * offers.len()
+    );
+    for output in sole.run(&[("x", &input)]).unwrap() {
+        assert_eq!(output.to_vec_f32(), [0., 4., 0., 8.]);
+    }
 }
 
 #[test]
@@ -4071,6 +4111,41 @@ fn fixed_host_placement_keeps_post_expansion_pins_when_competing_is_unavailable(
             }
         }
     }
+
+    let mut bounded = AcceleratorEp::new(vec!["Add", "Relu"]);
+    bounded.device = DeviceId::cpu();
+    bounded.compiled_regions_only = true;
+    bounded.host_model_paths = Some(ModelPathLog::default());
+    bounded.hardware_profile = Some(
+        EpHardwareProfile::from_device_profile(DeviceProfile::new("bounded compile-only CPU"))
+            .with_memory_capacity_bytes(1 << 20),
+    );
+    let bounded = Arc::new(bounded);
+    let Err(error) = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(bounded.clone())
+        .placement_control(
+            PlacementControl::new()
+                .pin_region(crate::RegionSelector::Nodes([added].into()), EpId(0)),
+        )
+        .build()
+    else {
+        panic!("the fixture has no executable closed offers");
+    };
+    assert!(
+        matches!(&error, SessionError::UnsupportedOp { reason, .. }
+                if reason.contains("requires a closed source region")),
+        "the retained capacity must not cause early pin validation on the unexpanded graph: {error}"
+    );
+    assert!(
+        bounded
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -4275,8 +4350,15 @@ fn default_explicit_placement_keeps_single_owner_closed_regions() {
 
     let budgeted = builder(cpu)
         .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 1 << 20))
-        .build();
-    assert!(matches!(budgeted, Err(SessionError::UnsupportedOp { .. })));
+        .build()
+        .expect("a sole compile-only CPU can use a complete cover under its own ceiling");
+    assert!(
+        budgeted
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .is_compiled_host_cover()
+    );
 
     let manager = ProcessMemoryManager::new().unwrap();
     let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
