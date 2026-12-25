@@ -60,6 +60,7 @@ pub mod hybrid_causal;
 pub mod hybrid_mtp;
 pub mod language_embedding_encoder;
 pub mod mel_transformer_encoder;
+pub mod mutual_descriptor_assignment;
 
 pub mod gemma4;
 pub mod lfm3;

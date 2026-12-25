@@ -917,6 +917,14 @@ audio placeholder, then pass `inputs_embeds`, explicit `position_ids`, and
 KV state to the decoder. For ordinary decode use an empty feature tensor.
 Callers own preprocessing, tokenization, token selection, and transcript parsing.
 
+## Descriptor matching
+
+`import_lightglue_assignment_checkpoint` imports the learned assignment of
+one LightGlue layer. Supply Float32 `descriptors` as
+`[pairs, 2, keypoints, descriptor_dim]`, and a Bool `mask` if requested.
+`matches` and `matching_scores` refer to the supplied rows, not the original
+unpruned keypoint indices. This does not run detection or the matching transformer.
+
 ## Decision readout
 
 `import_jev_decision_head_checkpoint` imports a consolidated `JevForDecision`
