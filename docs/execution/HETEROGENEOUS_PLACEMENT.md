@@ -333,6 +333,9 @@ provider-selected fallback or authorize the CPU to take the whole graph.
 Outputs, inputs that a region reads or uses to constrain shapes, and cuts
 must prove fixed geometry. Symbolic values may stay private to a compiled
 region.
+If the caller supplies execution resources, every selected region and
+the Host allocation owner must use that prepared resource scope. An
+incompatible selected provider fails before any region compiles.
 For a standard source with private control-flow bodies, the same retry
 requires one exact whole offer. Partial offers cannot split the bodies.
 For a fixed strict Device owner, the plugin can verify live function calls and
