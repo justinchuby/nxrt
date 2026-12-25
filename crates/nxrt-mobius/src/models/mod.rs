@@ -60,6 +60,7 @@ pub mod spectrogram_patches;
 pub mod squeeze_excited_mbconv;
 pub mod trajectory_transformer;
 
+pub mod causal_glu_conv;
 pub mod decoder;
 pub mod hybrid_causal;
 pub mod hybrid_mtp;
