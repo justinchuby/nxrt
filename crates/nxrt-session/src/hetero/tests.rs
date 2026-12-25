@@ -5265,21 +5265,22 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let compiled = Arc::new(AtomicUsize::new(0));
-    let provider = |op| {
+    let provider = |op, requires_retained| {
         Arc::new(
             CpuExecutionProvider::initialized_with_resources(Default::default())
                 .unwrap()
                 .with_host_region_compiler(Arc::new(SubsetCompiler {
                     native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
                     op,
-                    requires_retained: false,
+                    requires_retained,
                     compiled: compiled.clone(),
                     fail_compile: Arc::new(Default::default()),
                     work_requests: None,
                 })),
         )
     };
-    let order = crate::ExecutionProviderOrder::new(provider("linalg_inv")).then(provider("Neg"));
+    let order = crate::ExecutionProviderOrder::new(provider("linalg_inv", false))
+        .then(provider("Neg", false));
     let build = |control| {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
@@ -5288,25 +5289,23 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
             .placement_control(control)
             .build()
     };
-    let assert_closed_region_decline = |result| {
-        assert!(matches!(
-            result,
-            Err(SessionError::UnsupportedOp { domain, op_type, reason, .. })
-                if domain == nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN
-                    && op_type == "linalg_inv"
-                    && reason.contains(CLOSED_SOURCE_REGION_REQUIRED)
-        ));
-    };
     let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        assert_closed_region_decline(build(PlacementControl::new()));
+        let error = build(PlacementControl::new())
+            .err()
+            .expect("the two partial offers cannot form a homogeneous cover");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("NXRT_HETERO=0 forbids mixed covers")),
+            "{error}"
+        );
         assert_eq!(compiled.load(Ordering::SeqCst), 0);
 
         let all_host = linked_compile_only_cpu(&weights, limits);
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(
-                crate::ExecutionProviderOrder::new(provider("Neg")).then(all_host.clone()),
+                crate::ExecutionProviderOrder::new(provider("Neg", false)).then(all_host.clone()),
             )
             .option("optimization", "none")
             .placement_control(
@@ -5365,10 +5364,43 @@ fn controlled_compile_only_hosts_select_closed_custom_source_offers() {
         assert_eq!(compiled.load(Ordering::SeqCst), 2 * (run + 1));
     }
 
-    assert_closed_region_decline(build(
+    let mut recovered = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(provider("linalg_inv", true))
+                .then(provider("Neg", false)),
+        )
+        .option("optimization", "none")
+        .placement_control(
+            PlacementControl::new().pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(1)),
+        )
+        .build()
+        .expect("reserving the pinned Neg lets the first provider offer the inverse");
+    let plan = recovered.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(inv, EpId(0)), (neg, EpId(1))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(plan.transfers[0].value, inverse);
+    let input = Tensor::from_f32(&[2, 2], &[2., 0., 0., 4.]).unwrap();
+    assert_eq!(
+        recovered.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0.5, 0., 0., -0.25]
+    );
+    let error = build(
         PlacementControl::new().pin_region(crate::RegionSelector::Nodes([inv].into()), EpId(1)),
-    ));
-    assert_eq!(compiled.load(Ordering::SeqCst), 4);
+    )
+    .err()
+    .expect("no eligible provider can offer the pinned inverse");
+    assert!(
+        matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+            if placement_summary.contains("no compatible closed Host offer")
+                && placement_summary.contains("(pkg.torch.aten::linalg_inv) pinned to EpId(1)")),
+        "{error}"
+    );
+    assert_eq!(compiled.load(Ordering::SeqCst), 6);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 }
 
