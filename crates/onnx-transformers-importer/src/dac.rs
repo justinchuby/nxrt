@@ -394,6 +394,7 @@ fn roles(source: &AdmittedSafeTensors) -> Result<Roles<'_>> {
         source: source.tensors().collect(),
         bindings: Default::default(),
         dtype: FLOAT,
+        namespace: "",
     })
 }
 

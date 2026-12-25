@@ -431,6 +431,7 @@ impl Profile<'_> {
             source: source.tensors().collect(),
             bindings: Default::default(),
             dtype: FLOAT,
+            namespace: "",
         })
     }
 

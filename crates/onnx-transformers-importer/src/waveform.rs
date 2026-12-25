@@ -1012,6 +1012,7 @@ fn prepare(
             source: set.tensors().collect(),
             bindings: Default::default(),
             dtype: DataType::Float32,
+            namespace: "",
         };
         let mut stem = Vec::with_capacity(conv_dim.len());
         let mut channels = 1;
