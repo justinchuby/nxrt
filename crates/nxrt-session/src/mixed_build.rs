@@ -599,8 +599,10 @@ fn build_explicit_host_pair(
     fallback: Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
     mut selected: BuildEnvironment,
+    has_live_functions: bool,
 ) -> Result<SessionPlan> {
-    if provider.device_type() != DeviceType::Cpu
+    if !has_live_functions
+        && provider.device_type() != DeviceType::Cpu
         && crate::hetero::validate_execution_subset(graph).is_ok()
     {
         // Legacy mixed discovery checked the source before the whole build.
@@ -746,7 +748,18 @@ pub(super) fn build_with_placement(
         automatic_host_fallback(&graph, &ep, &environment)
     };
     let host_fallback = match host_fallback {
-        Some(AutomaticHostFallback::Explicit(cpu)) => {
+        Some(AutomaticHostFallback::Explicit {
+            cpu,
+            has_live_functions,
+        }) => {
+            if has_live_functions {
+                // Keep legacy legalization and its diagnostics ahead of this
+                // retry where they already applied. Closed discovery still
+                // uses the unmodified source and audits portable expansion.
+                if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, None)? {
+                    return Ok(exec);
+                }
+            }
             return build_explicit_host_pair(
                 &graph,
                 &weights,
@@ -754,6 +767,7 @@ pub(super) fn build_with_placement(
                 cpu,
                 environment.placement_mode,
                 environment.selected,
+                has_live_functions,
             );
         }
         Some(AutomaticHostFallback::Declared(cpu)) => Some(cpu),
@@ -1153,7 +1167,10 @@ fn ordered_device_decline(selection: Selection, error: SessionError) -> SessionE
 
 enum AutomaticHostFallback {
     Declared(Arc<dyn ExecutionProvider>),
-    Explicit(Arc<dyn ExecutionProvider>),
+    Explicit {
+        cpu: Arc<dyn ExecutionProvider>,
+        has_live_functions: bool,
+    },
 }
 
 fn automatic_host_fallback(
@@ -1187,13 +1204,13 @@ fn automatic_host_fallback(
         .nodes()
         .values()
         .any(|node| node.has_runtime_artifact())
-        || nxrt_executor::contains_model_function_calls(graph)
         || nxrt_loader::ep_context_nodes(graph).next().is_some()
     {
         return None;
     }
+    let has_live_functions = nxrt_executor::contains_model_function_calls(graph);
     if let Some(fallback) = declared {
-        return Some(AutomaticHostFallback::Declared(fallback));
+        return (!has_live_functions).then_some(AutomaticHostFallback::Declared(fallback));
     }
     let fallback = configured?;
     (matches!(environment.placement_mode.selection, Selection::Automatic)
@@ -1201,9 +1218,13 @@ fn automatic_host_fallback(
         && crate::placement::compile_only_host_compiler(ep.as_ref())
         && !Arc::ptr_eq(ep, fallback)
         && graph.subgraphs().is_empty()
-        && crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
+        && crate::hetero::is_unprepared_region_source(graph)
+        && (!has_live_functions || crate::hetero::is_flat_host_region_source(graph))
         && crate::hetero::validate_host_split_boundary(graph).is_ok())
-    .then(|| AutomaticHostFallback::Explicit(fallback.clone()))
+    .then(|| AutomaticHostFallback::Explicit {
+        cpu: fallback.clone(),
+        has_live_functions,
+    })
 }
 
 fn try_build(
