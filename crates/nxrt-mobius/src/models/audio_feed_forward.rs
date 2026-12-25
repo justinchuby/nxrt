@@ -19,6 +19,18 @@ pub struct AudioFeedForward {
 }
 
 impl AudioFeedForward {
+    pub(super) fn finish_block(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: &Value,
+        norm: &RmsNorm,
+    ) -> Result<Value> {
+        let x = clip_audio(op, x, self.clip, self.dtype)?;
+        let x = op.cast(&x, DataType::Float32)?;
+        let x = norm.forward(op, x)?;
+        op.cast(&x, self.dtype)
+    }
+
     pub fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         if !matches!(self.dtype, DataType::Float32 | DataType::BFloat16)
             || !self.clip.is_finite()
@@ -62,10 +74,7 @@ impl AudioFeedForward {
         let op = &mut graph.ops();
         let mut x = self.forward(op, input)?;
         if let Some(norm) = output_norm {
-            x = clip_audio(op, &x, self.clip, self.dtype)?;
-            x = op.cast(&x, DataType::Float32)?;
-            x = norm.forward(op, x)?;
-            x = op.cast(&x, self.dtype)?;
+            x = self.finish_block(op, &x, norm)?;
         }
         graph.output("audio_feed_forward_states", &x)?;
         graph.finish()

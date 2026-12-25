@@ -12,6 +12,7 @@ use nxrt_mobius::{
         audio_feed_forward::AudioFeedForward,
         causal_glu_conv::{CausalGluConv, ClippedProjection},
         chunked_audio_attention::ChunkedAudioAttention,
+        chunked_audio_encoder::{self, ChunkedAudioBlock},
     },
     nn::{Activation, Linear, RmsNorm},
 };
@@ -185,14 +186,6 @@ pub fn import_embedding_gemma2_audio_attention_checkpoint(
     );
     let parent = Parent::read(directory, layer)?;
     let audio = &parent.audio_config;
-    let width = audio.hidden_size.get();
-    let heads = audio
-        .num_attention_heads
-        .context("EmbeddingGemma 2 audio attention needs num_attention_heads")?;
-    ensure!(
-        width.is_multiple_of(heads.get()) && width.is_multiple_of(2),
-        "EmbeddingGemma 2 audio hidden width {width} must be even and divisible by {heads} heads"
-    );
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let path = format!("audio_tower.layers.{layer}.");
     let namespaces = [format!("model.{path}"), path];
@@ -203,43 +196,7 @@ pub fn import_embedding_gemma2_audio_attention_checkpoint(
         parent.declared_dtype()?,
     )?;
     let dtype = roles.dtype;
-    let norm = |r: &mut Roles<'_>, role: &str| -> Result<RmsNorm> {
-        Ok(RmsNorm::new(
-            r.take_parameter(role, &[width])?,
-            1e-6,
-            DataType::Float32,
-        )?)
-    };
-    let attention = ChunkedAudioAttention {
-        heads,
-        chunk: audio
-            .attention_chunk_size
-            .context("EmbeddingGemma 2 audio attention needs attention_chunk_size")?,
-        left: audio
-            .attention_context_left
-            .context("EmbeddingGemma 2 audio attention needs attention_context_left")?,
-        right: audio.attention_context_right.unwrap_or(0),
-        cap: audio.attention_logit_cap.unwrap_or(50.),
-        invalid_logit: audio.attention_invalid_logits_value.unwrap_or(-1e9),
-        clip: audio.clip(dtype)?,
-        dtype,
-        pre_norm: norm(&mut roles, "norm_pre_attn.weight")?,
-        post_norm: norm(&mut roles, "norm_post_attn.weight")?,
-        query: audio.projection(&mut roles, "self_attn.q_proj", width, width)?,
-        key: audio.projection(&mut roles, "self_attn.k_proj", width, width)?,
-        value: audio.projection(&mut roles, "self_attn.v_proj", width, width)?,
-        output: audio.projection(&mut roles, "self_attn.post", width, width)?,
-        relative_key: Linear::new(
-            roles.take_parameter("self_attn.relative_k_proj.weight", &[width, width])?,
-            None,
-            dtype,
-        )?,
-        dim_scale: roles.take_parameter("self_attn.per_dim_scale", &[width / heads.get()])?,
-    };
-    ensure!(
-        !roles.source.keys().any(|key| key.starts_with("self_attn.")),
-        "unexpected EmbeddingGemma 2 audio attention tensor in layer {layer}; restore the original source layout"
-    );
+    let attention = bind_attention(audio, &mut roles)?;
     let graph = attention.build(options.graph_limits)
         .context("build the EmbeddingGemma 2 chunk-relative audio attention graph with standard ONNX opset 29")?;
     let (artifact, weights) = bind_component(
@@ -253,6 +210,58 @@ pub fn import_embedding_gemma2_audio_attention_checkpoint(
         weights,
         dtype,
     })
+}
+
+fn default_norm(roles: &mut Roles<'_>, role: &str, width: usize) -> Result<RmsNorm> {
+    Ok(RmsNorm::new(
+        roles.take_parameter(role, &[width])?,
+        1e-6,
+        DataType::Float32,
+    )?)
+}
+
+fn bind_attention(audio: &Audio, roles: &mut Roles<'_>) -> Result<ChunkedAudioAttention> {
+    let width = audio.hidden_size.get();
+    let heads = audio
+        .num_attention_heads
+        .context("EmbeddingGemma 2 audio attention needs num_attention_heads")?;
+    ensure!(
+        width.is_multiple_of(heads.get()) && width.is_multiple_of(2),
+        "EmbeddingGemma 2 audio hidden width {width} must be even and divisible by {heads} heads"
+    );
+    let dtype = roles.dtype;
+    let attention = ChunkedAudioAttention {
+        heads,
+        chunk: audio
+            .attention_chunk_size
+            .context("EmbeddingGemma 2 audio attention needs attention_chunk_size")?,
+        left: audio
+            .attention_context_left
+            .context("EmbeddingGemma 2 audio attention needs attention_context_left")?,
+        right: audio.attention_context_right.unwrap_or(0),
+        cap: audio.attention_logit_cap.unwrap_or(50.),
+        invalid_logit: audio.attention_invalid_logits_value.unwrap_or(-1e9),
+        clip: audio.clip(dtype)?,
+        dtype,
+        pre_norm: default_norm(roles, "norm_pre_attn.weight", width)?,
+        post_norm: default_norm(roles, "norm_post_attn.weight", width)?,
+        query: audio.projection(roles, "self_attn.q_proj", width, width)?,
+        key: audio.projection(roles, "self_attn.k_proj", width, width)?,
+        value: audio.projection(roles, "self_attn.v_proj", width, width)?,
+        output: audio.projection(roles, "self_attn.post", width, width)?,
+        relative_key: Linear::new(
+            roles.take_parameter("self_attn.relative_k_proj.weight", &[width, width])?,
+            None,
+            dtype,
+        )?,
+        dim_scale: roles.take_parameter("self_attn.per_dim_scale", &[width / heads.get()])?,
+    };
+    ensure!(
+        !roles.source.keys().any(|key| key.starts_with("self_attn.")),
+        "unexpected EmbeddingGemma 2 audio tensor under {}self_attn.; restore the original source layout",
+        roles.namespace
+    );
+    Ok(attention)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -282,11 +291,6 @@ pub fn import_embedding_gemma2_audio_feed_forward_checkpoint(
     );
     let parent = Parent::read(directory, layer)?;
     let audio = &parent.audio_config;
-    let width = audio.hidden_size.get();
-    let inner = width
-        .checked_mul(4)
-        .filter(|&w| i64::try_from(w).is_ok())
-        .context("EmbeddingGemma 2 audio intermediate width exceeds Int64")?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let (stem, final_norm) = match stage {
         EmbeddingGemma2AudioFeedForward::BeforeAttention => ("feed_forward1", false),
@@ -297,41 +301,15 @@ pub fn import_embedding_gemma2_audio_feed_forward_checkpoint(
     let anchor = format!("{stem}.ffw_layer_1.linear.weight");
     let mut roles = block_roles(&source, &namespaces, &anchor, parent.declared_dtype()?)?;
     let dtype = roles.dtype;
-    // The source's feed-forward and block-final norms use Gemma4RMSNorm's
-    // default epsilon, unlike convolution norms which take rms_norm_eps.
-    let norm = |r: &mut Roles<'_>, role: &str| -> Result<RmsNorm> {
-        Ok(RmsNorm::new(
-            r.take_parameter(role, &[width])?,
-            1e-6,
-            DataType::Float32,
-        )?)
-    };
-    let pre_norm = norm(&mut roles, &format!("{stem}.pre_layer_norm.weight"))?;
-    let post_norm = norm(&mut roles, &format!("{stem}.post_layer_norm.weight"))?;
+    let ff = bind_feed_forward(audio, &mut roles, stem)?;
     let output_norm = final_norm
-        .then(|| norm(&mut roles, "norm_out.weight"))
+        .then(|| default_norm(&mut roles, "norm_out.weight", audio.hidden_size.get()))
         .transpose()?;
-    let up = audio.projection(&mut roles, &format!("{stem}.ffw_layer_1"), inner, width)?;
-    let down = audio.projection(&mut roles, &format!("{stem}.ffw_layer_2"), width, inner)?;
-    ensure!(
-        !roles
-            .source
-            .keys()
-            .any(|key| key.starts_with(&format!("{stem}."))),
-        "unexpected EmbeddingGemma 2 audio {stem} tensor in layer {layer}; restore the original bias and clipping layout"
-    );
-    let graph = AudioFeedForward {
-        pre_norm,
-        up,
-        down,
-        post_norm,
-        activation: audio.activation()?,
-        clip: audio.clip(dtype)?,
-        residual_weight: audio.residual_weight.unwrap_or(0.5),
-        dtype,
-    }
-    .build(output_norm.as_ref(), options.graph_limits)
-    .context("build the EmbeddingGemma 2 audio feed-forward graph with standard ONNX opset 29")?;
+    let graph = ff
+        .build(output_norm.as_ref(), options.graph_limits)
+        .context(
+            "build the EmbeddingGemma 2 audio feed-forward graph with standard ONNX opset 29",
+        )?;
     let (artifact, weights) = bind_component(
         "embedding_gemma2_audio_feed_forward",
         ComponentArtifact::from_graph(graph),
@@ -341,6 +319,39 @@ pub fn import_embedding_gemma2_audio_feed_forward_checkpoint(
     Ok(ImportedEmbeddingGemma2AudioFeedForward {
         graph: artifact.into_parts().0,
         weights,
+        dtype,
+    })
+}
+
+fn bind_feed_forward(audio: &Audio, roles: &mut Roles<'_>, stem: &str) -> Result<AudioFeedForward> {
+    let width = audio.hidden_size.get();
+    let inner = width
+        .checked_mul(4)
+        .filter(|&w| i64::try_from(w).is_ok())
+        .context("EmbeddingGemma 2 audio intermediate width exceeds Int64")?;
+    let dtype = roles.dtype;
+    // The source's feed-forward and block-final norms use Gemma4RMSNorm's
+    // default epsilon, unlike convolution norms which take rms_norm_eps.
+    let pre_norm = default_norm(roles, &format!("{stem}.pre_layer_norm.weight"), width)?;
+    let post_norm = default_norm(roles, &format!("{stem}.post_layer_norm.weight"), width)?;
+    let up = audio.projection(roles, &format!("{stem}.ffw_layer_1"), inner, width)?;
+    let down = audio.projection(roles, &format!("{stem}.ffw_layer_2"), width, inner)?;
+    ensure!(
+        !roles
+            .source
+            .keys()
+            .any(|key| key.starts_with(&format!("{stem}."))),
+        "unexpected EmbeddingGemma 2 audio {stem} tensor under {}; restore the original bias and clipping layout",
+        roles.namespace
+    );
+    Ok(AudioFeedForward {
+        pre_norm,
+        up,
+        down,
+        post_norm,
+        activation: audio.activation()?,
+        clip: audio.clip(dtype)?,
+        residual_weight: audio.residual_weight.unwrap_or(0.5),
         dtype,
     })
 }
@@ -359,44 +370,21 @@ pub fn import_embedding_gemma2_audio_conv_checkpoint(
     );
     let parent = Parent::read(directory, layer)?;
     let audio = &parent.audio_config;
-    let width = audio.hidden_size.get();
-    let twice = width
-        .checked_mul(2)
-        .filter(|&w| i64::try_from(w).is_ok())
-        .context("EmbeddingGemma 2 GLU width exceeds Int64")?;
-    let activation = audio.activation()?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let anchor = "linear_start.linear.weight";
     let stem = format!("audio_tower.layers.{layer}.lconv1d.");
     let namespaces = [format!("model.{stem}"), stem];
     let mut r = block_roles(&source, &namespaces, anchor, parent.declared_dtype()?)?;
     let dtype = r.dtype;
-    let input_projection = audio.projection(&mut r, "linear_start", twice, width)?;
-    let output_projection = audio.projection(&mut r, "linear_end", width, width)?;
-    let pre_norm = audio.norm(&mut r, "pre_layer_norm.weight", width)?;
-    let conv_norm = audio.norm(&mut r, "conv_norm.weight", width)?;
-    let kernel = r.take_parameter(
-        "depthwise_conv1d.weight",
-        &[width, 1, audio.conv_kernel_size.get()],
-    )?;
+    let conv = bind_convolution(audio, &mut r, "")?;
     ensure!(
         r.source.is_empty(),
         "unexpected EmbeddingGemma 2 audio convolution tensor in layer {layer}: {:?}",
         r.source.keys().next()
     );
-    let conv_clip = audio.clip(dtype)?;
-    let graph = CausalGluConv {
-        pre_norm,
-        input_projection,
-        kernel,
-        conv_norm,
-        output_projection,
-        activation,
-        conv_clip,
-        dtype,
-    }
-    .build(options.graph_limits)
-    .context("build the EmbeddingGemma 2 causal GLU convolution with standard ONNX opset 29")?;
+    let graph = conv
+        .build(options.graph_limits)
+        .context("build the EmbeddingGemma 2 causal GLU convolution with standard ONNX opset 29")?;
     let (artifact, weights) = bind_component(
         "embedding_gemma2_audio_conv",
         ComponentArtifact::from_graph(graph),
@@ -408,4 +396,111 @@ pub fn import_embedding_gemma2_audio_conv_checkpoint(
         weights,
         dtype,
     })
+}
+
+fn bind_convolution(audio: &Audio, r: &mut Roles<'_>, prefix: &str) -> Result<CausalGluConv> {
+    let width = audio.hidden_size.get();
+    let twice = width
+        .checked_mul(2)
+        .filter(|&w| i64::try_from(w).is_ok())
+        .context("EmbeddingGemma 2 GLU width exceeds Int64")?;
+    let dtype = r.dtype;
+    Ok(CausalGluConv {
+        pre_norm: audio.norm(r, &format!("{prefix}pre_layer_norm.weight"), width)?,
+        input_projection: audio.projection(r, &format!("{prefix}linear_start"), twice, width)?,
+        kernel: r.take_parameter(
+            &format!("{prefix}depthwise_conv1d.weight"),
+            &[width, 1, audio.conv_kernel_size.get()],
+        )?,
+        conv_norm: audio.norm(r, &format!("{prefix}conv_norm.weight"), width)?,
+        output_projection: audio.projection(r, &format!("{prefix}linear_end"), width, width)?,
+        activation: audio.activation()?,
+        conv_clip: audio.clip(dtype)?,
+        dtype,
+    })
+}
+
+/// Import all the released audio transformer blocks, before the audio readout.
+/// Feed the subsampler's `audio_embeddings` and reduced Bool `audio_attention_mask`.
+pub fn import_embedding_gemma2_audio_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEmbeddingGemma2AudioEncoder> {
+    ensure!(
+        options.context_limit.is_none(),
+        "EmbeddingGemma 2 audio encoder does not take a text context_limit"
+    );
+    let parent = Parent::read(directory, 0)?;
+    let audio = &parent.audio_config;
+    let declared = parent.declared_dtype()?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let count = audio.num_hidden_layers.get();
+    ensure!(
+        count <= 512,
+        "EmbeddingGemma 2 audio encoder depth {count} exceeds 512"
+    );
+    let anchor = "self_attn.q_proj.linear.weight";
+    let roots = ["audio_tower.layers.", "model.audio_tower.layers."];
+    let mut found = roots.into_iter().filter(|root| {
+        source
+            .tensors()
+            .any(|(key, _)| key == format!("{root}0.{anchor}"))
+    });
+    let (Some(root), None) = (found.next(), found.next()) else {
+        bail!("EmbeddingGemma 2 needs a single original audio encoder namespace");
+    };
+    let mut blocks = Vec::with_capacity(count);
+    let mut dtype = declared;
+    for (key, _) in source.tensors() {
+        if let Some(role) = key.strip_prefix(root) {
+            let valid = role.split_once('.').is_some_and(|(i, _)| {
+                i.parse::<usize>()
+                    .is_ok_and(|n| n < count && n.to_string() == i)
+            });
+            ensure!(
+                valid,
+                "EmbeddingGemma 2 tensor {key:?} is outside the configured {count} audio blocks"
+            );
+        }
+    }
+    for i in 0..count {
+        let prefix = format!("{root}{i}.");
+        let mut roles = Roles::in_namespace(&source, &prefix, anchor, dtype)
+            .with_context(|| format!("bind EmbeddingGemma 2 audio block {i}"))?;
+        dtype = Some(roles.dtype);
+        blocks.push(ChunkedAudioBlock {
+            before_attention: bind_feed_forward(audio, &mut roles, "feed_forward1")?,
+            attention: bind_attention(audio, &mut roles)?,
+            convolution: bind_convolution(audio, &mut roles, "lconv1d.")?,
+            after_convolution: bind_feed_forward(audio, &mut roles, "feed_forward2")?,
+            output_norm: default_norm(&mut roles, "norm_out.weight", audio.hidden_size.get())?,
+        });
+        ensure!(
+            roles.source.is_empty(),
+            "unexpected EmbeddingGemma 2 audio block {i} tensor: {:?}",
+            roles.source.keys().next()
+        );
+    }
+    let dtype = dtype.context("EmbeddingGemma 2 audio encoder has no source block dtype")?;
+    let graph =
+        chunked_audio_encoder::build(&blocks, audio.hidden_size, dtype, options.graph_limits)
+            .context("build the EmbeddingGemma 2 audio transformer with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "embedding_gemma2_audio_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedEmbeddingGemma2AudioEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
+    })
+}
+
+pub struct ImportedEmbeddingGemma2AudioEncoder {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
 }
