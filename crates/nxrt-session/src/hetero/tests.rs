@@ -19001,23 +19001,25 @@ fn ordered_host_cover_does_not_continue_after_a_leading_fork_offers_nothing() {
 }
 
 #[test]
-fn ordered_host_cover_can_complete_across_two_requested_compiler_forks() {
+fn ordered_host_cover_can_complete_across_requested_and_fallback_compiler_forks() {
     let graph = build_chain(&["Neg", "Abs", "Relu"]);
     let [neg, abs, relu] = graph.topological_order().unwrap().try_into().unwrap();
     let weights = weights();
     let limits = OnnxLoadLimits::default();
-    let head = Arc::new(
-        CpuExecutionProvider::initialized_with_resources(Default::default())
-            .unwrap()
-            .with_host_region_compiler(Arc::new(SubsetCompiler {
-                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
-                op: "Neg",
-                requires_retained: false,
-                compiled: Arc::new(AtomicUsize::new(0)),
-                fail_compile: Arc::new(Default::default()),
-                work_requests: None,
-            })),
-    );
+    let head = || {
+        Arc::new(
+            CpuExecutionProvider::initialized_with_resources(Default::default())
+                .unwrap()
+                .with_host_region_compiler(Arc::new(SubsetCompiler {
+                    native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                    op: "Neg",
+                    requires_retained: false,
+                    compiled: Arc::new(AtomicUsize::new(0)),
+                    fail_compile: Arc::new(Default::default()),
+                    work_requests: None,
+                })),
+        )
+    };
     let mut abs_compiler = AcceleratorEp::new(vec![]);
     abs_compiler.device = DeviceId::cpu();
     abs_compiler.host_model_paths = Some(ModelPathLog::default());
@@ -19037,47 +19039,63 @@ fn ordered_host_cover_can_complete_across_two_requested_compiler_forks() {
         provider.host_compiler_forks = Some(forks.clone());
         (provider, forks)
     };
-    let (mut middle, middle_forks) = make_peer("Abs");
-    middle.host_compiler_fork_result = Some(abs_compiler.clone());
-    let (tail, tail_forks) = make_peer("Relu");
-    let (mut unused, unused_forks) = make_peer("Relu");
-    unused.host_compiler_fork_failure = Some("the trailing provider must not be forked");
-    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
-    let mut session = crate::session_build::build_ordered_with_mode(
-        graph,
-        weights,
-        crate::ExecutionProviderOrder::new(head)
-            .then(Arc::new(middle))
-            .then(Arc::new(tail))
-            .then(Arc::new(unused)),
-        false,
-        true,
-        None,
-        None,
-        &limits,
-    )
-    .expect("two requested compilers can complete the prefix without leaf discovery");
-    let plan = &session.routing().unwrap().program.plan;
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(
-        plan.node_placement,
-        HashMap::from([(neg, EpId(0)), (abs, EpId(1)), (relu, EpId(2))])
-    );
-    assert_eq!(plan.transfers.len(), 2);
-    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
-    assert_eq!(middle_forks.load(Ordering::SeqCst), 1);
-    assert_eq!(tail_forks.load(Ordering::SeqCst), 1);
-    assert_eq!(unused_forks.load(Ordering::SeqCst), 0);
-    assert_eq!(abs_compiler.compiled_host_claims.lock().unwrap().len(), 1);
     let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    assert_eq!(
-        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
-        [1., 2., 3., 4.]
-    );
+    for terminal in [false, true] {
+        let (mut middle, middle_forks) = make_peer("Abs");
+        middle.host_compiler_fork_result = Some(abs_compiler.clone());
+        let (tail, tail_forks) = make_peer("Relu");
+        let mut order = crate::ExecutionProviderOrder::new(head()).then(Arc::new(middle));
+        let mut unused_forks = None;
+        let fallback: Option<Arc<dyn ExecutionProvider>> = if terminal {
+            Some(Arc::new(tail))
+        } else {
+            let (mut unused, forks) = make_peer("Relu");
+            unused.host_compiler_fork_failure = Some("the trailing provider must not be forked");
+            unused_forks = Some(forks);
+            order = order.then(Arc::new(tail)).then(Arc::new(unused));
+            None
+        };
+        let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order,
+            false,
+            true,
+            fallback.clone(),
+            None,
+            &limits,
+        )
+        .expect("compilers can complete the prefix without leaf discovery");
+        let plan = &session.routing().unwrap().program.plan;
+        assert!(
+            plan.is_compiled_host_cover(),
+            "terminal fallback: {terminal}"
+        );
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(neg, EpId(0)), (abs, EpId(1)), (relu, EpId(2))])
+        );
+        assert_eq!(plan.transfers.len(), 2);
+        assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+        assert_eq!(middle_forks.load(Ordering::SeqCst), 1);
+        assert_eq!(tail_forks.load(Ordering::SeqCst), 1);
+        if let Some(forks) = unused_forks {
+            assert_eq!(forks.load(Ordering::SeqCst), 0);
+        }
+        if let Some(fallback) = fallback {
+            assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+        }
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., 2., 3., 4.]
+        );
+    }
+    assert_eq!(abs_compiler.compiled_host_claims.lock().unwrap().len(), 2);
 }
 
 #[test]
-fn ordered_host_cover_recovers_the_earlier_fork_before_querying_a_later_one() {
+fn ordered_host_cover_recovers_the_earlier_fork_before_querying_completion() {
     let graph = build_chain(&["Neg", "Abs", "Relu"]);
     let nodes = graph.topological_order().unwrap();
     let weights = weights();
@@ -19101,7 +19119,7 @@ fn ordered_host_cover_recovers_the_earlier_fork_before_querying_a_later_one() {
         ));
         provider
     };
-    let head = configured(vec![offer(&members[..2]), offer(&members[..1])]);
+    let head = Arc::new(configured(vec![offer(&members[..2]), offer(&members[..1])]));
     let mut body = configured(vec![offer(&members[1..])]);
     body.host_retained_offers = Some(vec![]);
     let mut middle = AcceleratorEp::new(vec!["Abs", "Relu"]);
@@ -19109,35 +19127,92 @@ fn ordered_host_cover_recovers_the_earlier_fork_before_querying_a_later_one() {
     middle.legacy_optimizer_decline = Some("fixture supports only a region");
     middle.host_compiler_forks = Some(Arc::new(AtomicUsize::new(0)));
     middle.host_compiler_fork_result = Some(Arc::new(body));
-    let tail_forks = Arc::new(AtomicUsize::new(0));
-    let mut tail = AcceleratorEp::new(vec!["Relu"]);
-    tail.device = DeviceId::cpu();
-    tail.legacy_optimizer_decline = Some("fixture supports only a region");
-    tail.host_compiler_forks = Some(tail_forks.clone());
-    let mut session = crate::session_build::build_ordered_with_mode(
-        graph,
-        weights,
-        crate::ExecutionProviderOrder::new(Arc::new(head))
-            .then(Arc::new(middle))
-            .then(Arc::new(tail)),
-        false,
-        true,
-        None,
-        None,
-        &limits,
-    )
-    .expect("the earlier fork and prefix can cover the source");
-    let plan = &session.routing().unwrap().program.plan;
-    let [prefix, suffix] = plan.partitions.as_slice() else {
-        panic!("expected the recovered split");
-    };
-    assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &nodes[..1]));
-    assert_eq!((suffix.ep, suffix.nodes.as_slice()), (EpId(1), &nodes[1..]));
-    assert_eq!(tail_forks.load(Ordering::SeqCst), 0);
+    let middle = Arc::new(middle);
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    assert_eq!(
-        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [1., 2., 3., 4.]
+    for terminal in [false, true] {
+        let tail_forks = Arc::new(AtomicUsize::new(0));
+        let mut tail = AcceleratorEp::new(vec!["Relu"]);
+        tail.device = DeviceId::cpu();
+        tail.legacy_optimizer_decline = Some("fixture supports only a region");
+        tail.host_compiler_forks = Some(tail_forks.clone());
+        let tail = Arc::new(tail);
+        let order = crate::ExecutionProviderOrder::new(head.clone()).then(middle.clone());
+        let (order, fallback) = if terminal {
+            (order, Some(tail as Arc<dyn ExecutionProvider>))
+        } else {
+            (order.then(tail), None)
+        };
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            order,
+            false,
+            true,
+            fallback,
+            None,
+            &limits,
+        )
+        .expect("the earlier fork and prefix can cover the source");
+        let plan = &session.routing().unwrap().program.plan;
+        let [prefix, suffix] = plan.partitions.as_slice() else {
+            panic!("expected the recovered split");
+        };
+        assert_eq!((prefix.ep, prefix.nodes.as_slice()), (EpId(0), &nodes[..1]));
+        assert_eq!((suffix.ep, suffix.nodes.as_slice()), (EpId(1), &nodes[1..]));
+        assert_eq!(tail_forks.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 2., 3., 4.]
+        );
+    }
+}
+
+#[test]
+fn ordered_host_cover_terminal_cannot_replace_retained_requested_regions() {
+    let graph = build_chain(&["Neg", "Abs", "Relu", "Neg"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes = view.nodes().collect::<Vec<_>>();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |node| members.contains(&node))
+    };
+    let slot = |ep, offers, retained| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        provider.host_retained_offers = retained;
+        ProviderPlacement {
+            ep: EpId(ep),
+            provider: Arc::new(provider),
+        }
+    };
+    let requested_fork = slot(1, vec![offer(&nodes[2..3])], None);
+    let terminal = slot(2, vec![offer(&nodes[1..])], Some(vec![]));
+    let providers = [
+        slot(0, vec![offer(&nodes[..2]), offer(&nodes[..1])], None),
+        cpu_slot(1),
+        terminal,
+    ];
+    let result = discover_ordered_host_cover_with_compilers(
+        &graph,
+        &providers,
+        &weights(),
+        &OnnxLoadLimits::default(),
+        None,
+        1,
+        true,
+        &|index| {
+            Ok(Some(if index == 1 {
+                &requested_fork
+            } else {
+                &providers[index]
+            }))
+        },
+    );
+    assert!(
+        matches!(result, Err(SessionError::UnsupportedOp { .. })),
+        "the fallback can only offer a cover by replacing already retained work"
     );
 }
 
