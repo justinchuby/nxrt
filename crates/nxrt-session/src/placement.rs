@@ -2489,6 +2489,7 @@ impl PlacementPlanner {
         // For a fixed owner the session, not the legacy leaf scorer, checks
         // Device coverage against the original source before Compile.
         let unbudgeted_device = |ep| !caller_byte_ceilings && effective_budgets[&ep].is_none();
+        let mut fixed_device_analyses = None;
         let assigned_device = if let Some((slot, _)) = fixed_slot
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
@@ -2513,10 +2514,47 @@ impl PlacementPlanner {
             match crate::hetero::validate_device_source(graph, plugin) {
                 // A standard factory can enumerate its ordinal during
                 // compilation. Its owner is fixed even before then.
-                Ok(_) => Some((
-                    slot.ep,
-                    plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(slot.ep))?,
-                )),
+                Ok(_) => {
+                    if let Some(ceiling) = effective_budgets[&slot.ep] {
+                        hard.validate_source(graph)?;
+                        let analyses = source_pin_analysis
+                            .as_ref()
+                            .map(|(analyses, _)| analyses)
+                            .unwrap_or_else(|| {
+                                &*fixed_device_analyses.insert(analyze_graph(graph, phase).nodes)
+                            });
+                        let candidate = self
+                            .candidates
+                            .iter()
+                            .find(|candidate| candidate.ep == slot.ep)
+                            .expect("fixed Device owner is a registered candidate");
+                        let budgets =
+                            ModeledCoverBudgets::new(graph, [slot.ep], &effective_budgets);
+                        if analyses.values().all(|analysis| {
+                            hardware_rejection(
+                                analysis,
+                                &candidate.hardware_profile,
+                                ShapeAdmission::SourceNodes,
+                            )
+                            .is_none()
+                        }) && let Some(decline) =
+                            budgets.decline_owner(slot.ep, ceiling, graph.nodes().keys(), analyses)
+                        {
+                            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                                placement_summary: format!(
+                                    "The required Device assignment already exceeds the modeled ceilings. {}",
+                                    decline.message(slot.provider.name()),
+                                ),
+                            });
+                        }
+                    }
+                    Some((
+                        slot.ep,
+                        plugin.region_device(crate::hetero::DeviceCoverPolicy::WholeDevice(
+                            slot.ep,
+                        ))?,
+                    ))
+                }
                 Err(error @ SessionError::HeterogeneousExecutionUnsupported { .. })
                     if crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
                         && slot.provider.requires_closed_source_regions()
@@ -2740,6 +2778,7 @@ impl PlacementPlanner {
                     None,
                     exclusive_host_analyses
                         .filter(|_| declared_cover.is_some())
+                        .or(fixed_device_analyses)
                         .unwrap_or_else(|| analyze_graph(&planned_graph, phase).nodes),
                     None,
                     RegionCoverSelection::default(),

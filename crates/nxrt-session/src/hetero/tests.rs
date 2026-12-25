@@ -21017,6 +21017,11 @@ fn fixed_governed_device_assignment_checks_modeled_ceiling_before_compile() {
         .err()
         .expect("the tighter phase ceiling must reject the fixed Device owner");
         let detail = error.to_string();
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Device assignment already exceeds")),
+            "{detail}"
+        );
         assert!(detail.contains("requires 8 bytes"), "{detail}");
         assert!(detail.contains("exceeds its budget of 7 bytes"), "{detail}");
         assert_eq!(stats()[3], compiled_before);

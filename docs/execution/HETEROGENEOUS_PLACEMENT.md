@@ -568,7 +568,7 @@ Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
 A fixed, compile-only governed Device owner can also accept a modeled
 ceiling for a flat, statically sized source with an unconstrained Host
-allocator. The planner checks that ceiling before compilation without
+allocator. The planner checks the fixed assignment before requesting cuts, without
 changing the governed allocation limit or inferring ownership while mixed
 placement is enabled.
 A strict static Device may admit a whole program with fixed public ports,
