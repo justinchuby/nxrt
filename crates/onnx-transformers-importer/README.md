@@ -974,7 +974,10 @@ and a reduced Bool `audio_attention_mask`.
 `import_embedding_gemma2_audio_readout_checkpoint` projects final transformer
 states with the original biased Linear and packs rows selected by that mask,
 in batch/frame order. The packed `media_features` feed the audio connector.
-The audio transformer itself is separate.
+`import_embedding_gemma2_audio_conv_checkpoint` imports a selected audio
+block's offline causal GLU convolution and residual. It accepts
+`audio_hidden_states` in checkpoint precision and returns
+`convolved_audio_states`. This component is not the complete audio transformer.
 
 ## Descriptor matching
 
