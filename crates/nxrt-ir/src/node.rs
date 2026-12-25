@@ -24,6 +24,15 @@ use crate::value::ValueId;
 /// not a naming preference.
 pub const RUNTIME_DOMAIN: &str = "pkg.nxrt._private";
 
+/// Operator and domain tags for the opaque ORT EP context interchange node.
+pub const EP_CONTEXT_OP: &str = "EPContext";
+pub const EP_CONTEXT_DOMAIN: &str = "com.microsoft";
+
+/// Match the exact ORT interchange tag, not an alias in another domain.
+pub fn is_ep_context_op(op_type: &str, domain: &str) -> bool {
+    op_type == EP_CONTEXT_OP && domain == EP_CONTEXT_DOMAIN
+}
+
 /// Unique identifier for a [`Node`] within a [`Graph`](crate::Graph).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct NodeId(pub u32);

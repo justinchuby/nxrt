@@ -31,9 +31,9 @@ use nxrt_cost_model::{
     NodeWorkloadAnalysis, PhaseKind, PlacementCostModel, RooflineRegime, WorkloadClass,
     analyze_graph, tensor_storage_bytes,
 };
-use nxrt_ep_api::abi::NativeLeafSingleton;
+use nxrt_ep_api::abi::{NativeLeafDecline, NativeLeafSingleton};
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
-use nxrt_executor::{legalize_for_placement, uses_runtime_leaf_compatibility};
+use nxrt_executor::legalize_for_placement;
 use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
@@ -2595,25 +2595,6 @@ impl PlacementPlanner {
             ShapeAdmission::SourceNodes
         };
         let topo_order = planned_graph.topological_order()?;
-        let closed_only_rejections = if declared_cover.is_none() && assigned_device.is_none() {
-            self.candidates
-                .iter()
-                .map(|candidate| {
-                    candidate
-                        .provider
-                        .requires_closed_source_regions()
-                        .then(|| {
-                            format!(
-                                "{} {}",
-                                candidate.provider.name(),
-                                crate::hetero::CLOSED_SOURCE_REGION_REQUIRED
-                            )
-                        })
-                })
-                .collect::<Vec<_>>()
-        } else {
-            Vec::new()
-        };
 
         // Precompute whole-graph structural workload analysis ONCE via shared
         // MatchSession + declarative IR patterns + AffineMatMul recognition,
@@ -2768,18 +2749,26 @@ impl PlacementPlanner {
                     continue;
                 }
                 if let Some(singleton) = &singleton {
-                    if !uses_runtime_leaf_compatibility(node)
-                        && let Some(reason) = closed_only_rejections
-                            .get(cand_idx)
-                            .and_then(Option::as_ref)
-                    {
-                        rejections.push((cand.ep, reason.clone()));
-                        continue;
-                    }
+                    let offer = singleton.offer(cand.provider.as_ref());
                     #[cfg(test)]
-                    SCORED_SOURCE_LEAF_PROBES.set(SCORED_SOURCE_LEAF_PROBES.get() + 1);
-                    if let Err(reason) = singleton.offer(cand.provider.as_ref()) {
-                        rejections.push((cand.ep, format!("{}: {reason}", cand.provider.name())));
+                    if !matches!(offer, Err(NativeLeafDecline::ClosedSourceRequired)) {
+                        SCORED_SOURCE_LEAF_PROBES.set(SCORED_SOURCE_LEAF_PROBES.get() + 1);
+                    }
+                    if let Err(decline) = offer {
+                        let separator =
+                            if matches!(decline, NativeLeafDecline::ClosedSourceRequired) {
+                                " "
+                            } else {
+                                ": "
+                            };
+                        rejections.push((
+                            cand.ep,
+                            format!(
+                                "{}{separator}{}",
+                                cand.provider.name(),
+                                decline.into_reason()
+                            ),
+                        ));
                         continue;
                     }
                 }

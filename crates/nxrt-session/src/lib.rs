@@ -2531,22 +2531,16 @@ fn changed_provider_decline(
                       node: &nxrt_ir::Node,
                       opset|
      -> std::result::Result<(), String> {
-        let leaf_decline = if !provider.requires_closed_source_regions()
-            || nxrt_executor::uses_runtime_leaf_compatibility(node)
-        {
-            let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(scope, node.id())
-                .ok_or_else(|| {
-                    format!(
-                        "node #{} has no live source singleton; retain the source opset",
-                        node.id().0,
-                    )
-                })?;
-            match singleton.offer_at_opset(provider, opset) {
-                Ok(_) => return Ok(()),
-                Err(reason) => reason,
-            }
-        } else {
-            hetero::CLOSED_SOURCE_REGION_REQUIRED.into()
+        let singleton =
+            nxrt_ep_api::abi::NativeLeafSingleton::new(scope, node.id()).ok_or_else(|| {
+                format!(
+                    "node #{} has no live source singleton; retain the source opset",
+                    node.id().0
+                )
+            })?;
+        let leaf_decline = match singleton.offer_at_opset(provider, opset) {
+            Ok(_) => return Ok(()),
+            Err(decline) => decline.into_reason(),
         };
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))

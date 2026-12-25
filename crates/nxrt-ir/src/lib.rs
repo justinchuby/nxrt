@@ -166,7 +166,10 @@ pub use layout::{
     ContiguousStridePlan, MemoryFormat, TensorLayout, ViewElementRange, ViewElementRangeError,
     broadcast_shapes, compute_contiguous_strides, is_contiguous, is_dense,
 };
-pub use node::{Attribute, Node, NodeId, NodeMut, RUNTIME_DOMAIN};
+pub use node::{
+    Attribute, EP_CONTEXT_DOMAIN, EP_CONTEXT_OP, Node, NodeId, NodeMut, RUNTIME_DOMAIN,
+    is_ep_context_op,
+};
 pub use scan_inline::inline_single_trip_scan_bodies;
 pub use shape::{
     Dim, Shape, SymbolConstraints, SymbolId, as_static_shape, is_fully_static, static_shape,

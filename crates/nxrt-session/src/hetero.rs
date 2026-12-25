@@ -45,8 +45,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{
-    NativeLeafNodePolicy, NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation,
-    PluginDevicePorts, PluginOutputDisposition, StrictDeviceProbe,
+    CLOSED_SOURCE_REGION_REQUIRED, NativeLeafNodePolicy, NativeLeafRegionOffers, OrtGraphView,
+    PluginDeviceAllocation, PluginDevicePorts, PluginOutputDisposition, StrictDeviceProbe,
+    uses_runtime_leaf_compatibility,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{
@@ -62,7 +63,6 @@ use nxrt_executor::{
         OutputPositions, RegionBuffer, RegionFeed, RegionInputs, RegionOutputs, SuppliedHostInputs,
         TensorInputPlan,
     },
-    uses_runtime_leaf_compatibility,
 };
 use nxrt_ir::{
     DataType, Graph, GraphViewCache, Node, NodeId, TensorLayout, ValueId, WeightRef,
@@ -4656,8 +4656,6 @@ pub(crate) fn host_source_fits_function_expansion_budget(
     true
 }
 
-pub(crate) const CLOSED_SOURCE_REGION_REQUIRED: &str = "requires a closed source region; supply a compatible offer or select a provider with standalone kernels";
-
 fn recover_priority_host_cover(
     graph: &Graph,
     view: &OrtGraphView<'_, '_>,
@@ -4985,8 +4983,6 @@ fn select_priority_regions<'a>(
             |node| {
                 if providers.len() == 1 && executor_owns_node(node) {
                     NativeLeafNodePolicy::ExecutorOwned
-                } else if closed_regions_only && !uses_runtime_leaf_compatibility(node) {
-                    NativeLeafNodePolicy::Excluded(CLOSED_SOURCE_REGION_REQUIRED.into())
                 } else {
                     NativeLeafNodePolicy::ProbeProvider
                 }

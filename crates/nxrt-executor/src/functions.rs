@@ -66,14 +66,6 @@ fn function_legalization_bound(graph: &Graph) -> usize {
     bound(graph, graph)
 }
 
-/// Runtime markers still need their provider's missing-artifact diagnostics
-/// even when the source carries no in-process artifact.
-pub fn uses_runtime_leaf_compatibility(node: &Node) -> bool {
-    node.has_runtime_artifact()
-        || node.domain() == nxrt_ir::RUNTIME_DOMAIN
-        || nxrt_loader::is_ep_context_op(&node.op_type, node.domain())
-}
-
 fn declined_function_calls(
     graph: &Graph,
     providers: &[&dyn ExecutionProvider],
@@ -99,11 +91,9 @@ fn declined_function_calls(
                     id.0,
                 ))
             })?;
-            providers.iter().any(|&provider| {
-                (!provider.requires_closed_source_regions()
-                    || uses_runtime_leaf_compatibility(node))
-                    && singleton.offer(provider).is_ok()
-            })
+            providers
+                .iter()
+                .any(|&provider| singleton.offer(provider).is_ok())
         } else {
             providers
                 .iter()

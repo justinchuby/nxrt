@@ -479,6 +479,32 @@ pub enum NativeLeafNodePolicy {
     Excluded(Cow<'static, str>),
 }
 
+pub const CLOSED_SOURCE_REGION_REQUIRED: &str = "requires a closed source region; supply a compatible offer or select a provider with standalone kernels";
+
+/// Prepared artifacts and interchange markers need their provider's runtime
+/// diagnostics; they are not ordinary source work.
+pub fn uses_runtime_leaf_compatibility(node: &Node) -> bool {
+    node.has_runtime_artifact()
+        || node.domain() == nxrt_ir::RUNTIME_DOMAIN
+        || nxrt_ir::is_ep_context_op(&node.op_type, node.domain())
+}
+
+/// Distinguish a source-policy refusal from a provider's standalone decline.
+#[derive(Debug)]
+pub enum NativeLeafDecline {
+    ClosedSourceRequired,
+    Provider(Cow<'static, str>),
+}
+
+impl NativeLeafDecline {
+    pub fn into_reason(self) -> Cow<'static, str> {
+        match self {
+            Self::ClosedSourceRequired => CLOSED_SOURCE_REGION_REQUIRED.into(),
+            Self::Provider(reason) => reason,
+        }
+    }
+}
+
 /// One source singleton that legacy providers may offer for independent scoring.
 pub struct NativeLeafSingleton<'graph> {
     graph: &'graph Graph,
@@ -507,7 +533,7 @@ impl<'graph> NativeLeafSingleton<'graph> {
     pub fn offer(
         &self,
         provider: &dyn ExecutionProvider,
-    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, Cow<'static, str>> {
+    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, NativeLeafDecline> {
         let opset = self.graph.effective_opset(self.node).unwrap_or(u64::MAX);
         self.offer_at_opset(provider, opset)
     }
@@ -518,7 +544,7 @@ impl<'graph> NativeLeafSingleton<'graph> {
         &self,
         provider: &dyn ExecutionProvider,
         opset: u64,
-    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, Cow<'static, str>> {
+    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, NativeLeafDecline> {
         probe_native_leaf(self.graph, self.node, opset, provider)?;
         Ok(NativeLeafSingletonOffer {
             graph: self.graph,
@@ -552,10 +578,13 @@ fn probe_native_leaf(
     node: &Node,
     opset: u64,
     provider: &dyn ExecutionProvider,
-) -> std::result::Result<(), Cow<'static, str>> {
+) -> std::result::Result<(), NativeLeafDecline> {
+    if provider.requires_closed_source_regions() && !uses_runtime_leaf_compatibility(node) {
+        return Err(NativeLeafDecline::ClosedSourceRequired);
+    }
     match crate::capability::node_capability_at_opset(graph, node, opset, provider) {
         KernelMatch::Supported { .. } => Ok(()),
-        KernelMatch::Unsupported { reason } => Err(reason),
+        KernelMatch::Unsupported { reason } => Err(NativeLeafDecline::Provider(reason)),
     }
 }
 
@@ -2272,7 +2301,9 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
                 NativeLeafNodePolicy::ProbeProvider => {
                     let graph = self.view.graph();
                     let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-                    probe_native_leaf(graph, node, opset, ep).err()
+                    probe_native_leaf(graph, node, opset, ep)
+                        .err()
+                        .map(NativeLeafDecline::into_reason)
                 }
                 NativeLeafNodePolicy::ExecutorOwned => None,
                 NativeLeafNodePolicy::Excluded(reason) => Some(reason),

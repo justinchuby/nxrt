@@ -1333,6 +1333,87 @@ fn controlled_leaf_placement_expands_calls_only_excluded_providers_can_retain() 
 }
 
 #[test]
+fn legacy_adapter_reserves_ordinary_source_for_closed_region_compilers() {
+    use nxrt_ep_api::abi::{NativeLeafDecline, NativeLeafSingleton};
+
+    let mut graph = build_chain(&["Relu", "RuntimeMarker", "EPContext", "EPContext", "Neg"]);
+    let [source, runtime, interchange, wrong_domain, artifact] =
+        graph.topological_order().unwrap().try_into().unwrap();
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(nxrt_ir::EP_CONTEXT_DOMAIN, 1);
+    graph.node_mut(runtime).set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    graph
+        .node_mut(interchange)
+        .set_domain(nxrt_ir::EP_CONTEXT_DOMAIN);
+    graph.node_mut(artifact).set_runtime_artifact(Arc::new(()));
+
+    let mut provider = AcceleratorEp::claim_only(vec!["Relu", "RuntimeMarker", "EPContext", "Neg"]);
+    provider.compiled_regions_only = true;
+    let probes = ProbeLog::default();
+    provider.probes = Some(probes.clone());
+    for node in [source, wrong_domain] {
+        assert!(matches!(
+            NativeLeafSingleton::new(&graph, node)
+                .unwrap()
+                .offer(&provider),
+            Err(NativeLeafDecline::ClosedSourceRequired)
+        ));
+    }
+    assert!(probes.lock().unwrap().is_empty());
+    for node in [runtime, interchange, artifact] {
+        assert!(
+            NativeLeafSingleton::new(&graph, node)
+                .unwrap()
+                .offer(&provider)
+                .is_ok(),
+            "runtime node #{node:?} must reach provider validation"
+        );
+    }
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let mut denied = Vec::new();
+    let offers = ports
+        .offer_native_leaf_regions(
+            &provider,
+            [],
+            |_| NativeLeafNodePolicy::ProbeProvider,
+            |node, reason| {
+                assert_eq!(reason, CLOSED_SOURCE_REGION_REQUIRED);
+                denied.push(node);
+            },
+        )
+        .unwrap();
+    let NativeLeafRegionOffers::Partial(offers) = offers else {
+        panic!("an ordinary source node cannot enter a compatibility offer");
+    };
+    assert_eq!(denied, [source, wrong_domain]);
+    assert_eq!(
+        offers
+            .into_iter()
+            .flat_map(|offer| offer.node_ids)
+            .collect::<Vec<_>>(),
+        [runtime, interchange, artifact]
+    );
+    assert_eq!(
+        probes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&(_, node)| node)
+            .collect::<Vec<_>>(),
+        [
+            runtime,
+            interchange,
+            artifact,
+            runtime,
+            interchange,
+            artifact
+        ]
+    );
+}
+
+#[test]
 fn legacy_singleton_uses_the_explicit_opset_without_changing_its_source() {
     let mut graph = build_chain(&["Relu"]);
     graph.set_opset_import("", 11);
@@ -1342,7 +1423,8 @@ fn legacy_singleton_uses_the_explicit_opset_without_changing_its_source() {
     let offer = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
     assert!(matches!(
         offer.offer(&provider),
-        Err(reason) if reason == "fixture requires opset 29, got 11"
+        Err(nxrt_ep_api::abi::NativeLeafDecline::Provider(reason))
+            if reason == "fixture requires opset 29, got 11"
     ));
     let accepted = offer.offer_at_opset(&provider, 29).unwrap();
     let cache = source_view_cache(&graph).unwrap();
@@ -3675,7 +3757,8 @@ fn legacy_singleton_offer_preserves_ordered_source_ports() {
         let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
         assert!(matches!(
             singleton.offer(&unsupported),
-            Err(reason) if reason == "accelerator does not support this op"
+            Err(nxrt_ep_api::abi::NativeLeafDecline::Provider(reason))
+                if reason == "accelerator does not support this op"
         ));
         let offer = singleton
             .offer(&provider)

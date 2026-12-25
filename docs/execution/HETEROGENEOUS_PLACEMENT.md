@@ -848,7 +848,10 @@ provider's converted operators still need graph-backed region evidence.
 For legacy registrations, the compatibility adapter checks standalone
 capability and returns closed offers to placement. It keeps already selected
 regions intact and leaves later offers split if grouping them would create a
-cycle in the execution graph.
+cycle in the execution graph. The adapter rejects ordinary source nodes
+without a standalone probe when the provider requires closed source regions.
+Prepared runtime artifacts and exact EPContext markers keep their runtime
+compatibility checks.
 
 For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
 whole offers from providers exposing a Host region compiler. It keeps those
