@@ -2649,6 +2649,47 @@ mod tests {
         Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
     };
 
+    #[test]
+    fn legacy_placement_does_not_probe_exclusive_qnn_for_leaf_support() {
+        use nxrt_ep_api::EpId;
+        use nxrt_session::{EpCandidate, OnnxLoadLimits, PlacementPlanner};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let input = add_val(&mut graph, "x", DataType::Float32, &[2]);
+        let output = add_val(&mut graph, "y", DataType::Float32, &[2]);
+        graph.add_input(input);
+        graph.add_output(output);
+        let relu = add_op(&mut graph, "Relu", vec![Some(input)], vec![Some(output)]);
+        let mut cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+        cpu.initialize(&Default::default()).unwrap();
+        let cpu: Arc<dyn ExecutionProvider> = Arc::new(cpu);
+        for fallback in [None, Some(cpu.clone())] {
+            let exclusive = fallback.is_none();
+            let (runtime, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let mut npu = QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            );
+            if let Some(fallback) = fallback {
+                npu = npu.with_host_fallback(fallback).unwrap();
+            }
+            let plan = PlacementPlanner::new(vec![
+                EpCandidate::from_provider(EpId(0), Arc::new(npu)),
+                EpCandidate::from_provider(EpId(1), cpu.clone()),
+            ])
+            .plan(&graph, None, &OnnxLoadLimits::default())
+            .unwrap();
+            assert_eq!(
+                plan.summary().contains("requires a closed source region"),
+                exclusive
+            );
+            if exclusive {
+                assert_eq!(plan.heterogeneous.node_placement[&relu], EpId(1));
+            }
+        }
+    }
+
     fn add_val(g: &mut Graph, name: &str, dt: DataType, dims: &[usize]) -> ValueId {
         g.create_named_value(name, dt, static_shape(dims.iter().copied()))
     }
