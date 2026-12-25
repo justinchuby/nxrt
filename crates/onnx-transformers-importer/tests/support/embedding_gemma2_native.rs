@@ -115,7 +115,11 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
         );
     };
     let vocab = [1., 2., -2., 0.5];
-    add("embed_tokens.weight", &[2, 2], &vocab);
+    add(
+        "embed_tokens.weight",
+        &[5, 2],
+        &[1., 2., -2., 0.5, 9., 8., 7., 6., 5., 4.],
+    );
     add(
         "ple.per_layer_model_projection.weight",
         &[2, 2],
@@ -163,10 +167,11 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     );
     let cfg = json!({
         "model_type": "embedding_gemma2", "architectures": ["EmbeddingGemma2Model"], "dtype": "float32",
+        "image_token_id": 2, "video_token_id": 3, "audio_token_id": 4,
         "text_config": {
             "model_type": "embedding_gemma2_text", "hidden_size": 2, "intermediate_size": 2,
             "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1,
-            "head_dim": 4, "vocab_size": 2, "max_position_embeddings": 8,
+            "head_dim": 4, "vocab_size": 5, "max_position_embeddings": 8,
             "hidden_size_per_layer_input": 2, "embedding_dim": 2, "rms_norm_eps": 0.001,
             "sliding_window": 2, "layer_types": ["full_attention"], "per_layer_config": {"00": {"head_dim": 2}},
             "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1000000.}}
@@ -177,7 +182,15 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
         &weights,
         &cfg,
         |key| Some(format!("language_model.{key}")),
-        &[("vision_tower.foreign", &[1], &[1.])],
+        &[
+            ("vision_tower.foreign", &[1], &[1.]),
+            (
+                "embed_vision.embedding_projection.weight",
+                &[2, 2],
+                &[0.; 4],
+            ),
+            ("embed_audio.embedding_projection.weight", &[2, 2], &[0.; 4]),
+        ],
     );
     let m = import_encoder_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
         .unwrap_or_else(|e| panic!("{e:#}"));
@@ -277,6 +290,7 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
             assert!((got - want).abs() < 5e-5, "{got} vs {want}");
         }
     }
+    check_media_sentence(root.path(), &mut sentence);
     write(
         &["1_Pooling", "config.json"],
         &json!({
@@ -287,4 +301,54 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
         .err()
         .expect("different pooling mode must not be ignored");
     assert!(format!("{err:#}").contains("requires mean pooling"));
+}
+
+fn check_media_sentence(root: &std::path::Path, sentence: &mut InferenceSession) {
+    use onnx_transformers_importer::import_embedding_gemma2_media_sentence_checkpoint;
+    let model = import_embedding_gemma2_media_sentence_checkpoint(
+        root,
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        model
+            .weights
+            .named_initializer("embed_audio.embedding_projection.weight")
+            .is_none()
+    );
+    let mut media = InferenceSession::builder()
+        .model_graph(model.model.graph, model.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let scale = 2f32.sqrt();
+    let first = Tensor::from_f32(&[1, 2], &[scale, 2. * scale]).unwrap();
+    let second = Tensor::from_f32(&[1, 2], &[-2. * scale, 0.5 * scale]).unwrap();
+    let empty = Tensor::from_f32(&[0, 2], &[]).unwrap();
+    for (tokens, reference, image, video, audio) in [
+        ([0, 2, 3, 4, 1], [0, 1, 0, 1, 1], &second, &first, &second),
+        ([0, 0, 1, 4, 1], [0, 0, 1, 0, 1], &empty, &empty, &first),
+    ] {
+        let ids = Tensor::from_i64(&[1, 5], &tokens).unwrap();
+        let reference = Tensor::from_i64(&[1, 5], &reference).unwrap();
+        let mask = Tensor::from_i64(&[1, 5], &[1, 1, 1, 1, 1]).unwrap();
+        let out = media
+            .run(&[
+                ("input_ids", &ids),
+                ("attention_mask", &mask),
+                ("image_features", image),
+                ("video_features", video),
+                ("audio_features", audio),
+            ])
+            .unwrap();
+        let want = sentence
+            .run(&[("input_ids", &reference), ("attention_mask", &mask)])
+            .unwrap();
+        assert_eq!(out[0].shape, [1, 2]);
+        for (got, want) in out[0].to_vec_f32().iter().zip(want[0].to_vec_f32()) {
+            assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+        }
+    }
 }

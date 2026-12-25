@@ -92,10 +92,12 @@ pub use encodec::{
     import_encodec_decoder_checkpoint, import_encodec_encoder_checkpoint,
 };
 pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
-pub use encoder::embedding_gemma2::import_embedding_gemma2_sentence_checkpoint;
 pub use encoder::embedding_gemma2::media::{
     EmbeddingGemma2Media, ImportedEmbeddingGemma2MediaProjector,
     import_embedding_gemma2_media_projector_checkpoint,
+};
+pub use encoder::embedding_gemma2::{
+    import_embedding_gemma2_media_sentence_checkpoint, import_embedding_gemma2_sentence_checkpoint,
 };
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
 pub use encoder::siglip_text::{ImportedSiglipText, import_siglip_text_checkpoint};

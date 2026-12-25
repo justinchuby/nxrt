@@ -6,6 +6,7 @@ use crate::{
     open_checkpoint_weights, read_checkpoint_metadata, resolver,
 };
 use anyhow::{Context, Result, bail, ensure};
+use nxrt_ir::DataType;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::{
@@ -13,7 +14,7 @@ use nxrt_mobius::{
         encoder::{
             EncoderDefinition, EncoderFfn, EncoderHead, EncoderLayerDefinition,
             EncoderNormPlacement, EncoderPooling, EncoderPosEncoding, EncoderPositions,
-            EncoderQkNorm, NormSpec, PerLayerEmbedInput, PerLayerEmbedLayer,
+            EncoderQkNorm, MediaPlaceholder, NormSpec, PerLayerEmbedInput, PerLayerEmbedLayer,
         },
     },
     nn::Activation,
@@ -62,6 +63,33 @@ pub fn import_embedding_gemma2_sentence_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_sentence(directory, admission, options, false)
+}
+
+/// Import normalized sentence embeddings with packed, already projected
+/// image, video, and audio rows. Each input has one row per corresponding
+/// placeholder, in token order. Supply a zero-row tensor for unused modalities.
+pub fn import_embedding_gemma2_media_sentence_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    import_sentence(directory, admission, options, true)
+}
+
+#[derive(Deserialize)]
+struct PlaceholderIds {
+    image_token_id: i64,
+    video_token_id: i64,
+    audio_token_id: i64,
+}
+
+fn import_sentence(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    include_media: bool,
 ) -> Result<ImportedEncoderCheckpoint> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     ensure!(
@@ -135,7 +163,50 @@ pub fn import_embedding_gemma2_sentence_checkpoint(
     definition.pooling = EncoderPooling::Mean;
     let profile = family_registry::encoder(PARENT_TYPE)
         .context("EmbeddingGemma 2 parent encoder is not registered")?;
-    build_encoder_component(definition, positions, &source, admission, options, profile)
+    let mut media = Vec::new();
+    if include_media {
+        let ids: PlaceholderIds = serde_json::from_slice(&bytes)
+            .context("read EmbeddingGemma 2 image, video, and audio placeholder IDs")?;
+        for (name, token_id, key) in [
+            (
+                "image_features",
+                ids.image_token_id,
+                "embed_vision.embedding_projection.weight",
+            ),
+            (
+                "video_features",
+                ids.video_token_id,
+                "embed_vision.embedding_projection.weight",
+            ),
+            (
+                "audio_features",
+                ids.audio_token_id,
+                "embed_audio.embedding_projection.weight",
+            ),
+        ] {
+            let dtype = source
+                .tensors()
+                .find_map(|(k, meta)| (k == key).then_some(meta.dtype))
+                .with_context(|| {
+                    format!("missing original EmbeddingGemma 2 media connector {key:?}")
+                })?;
+            ensure!(
+                matches!(
+                    dtype,
+                    DataType::Float32 | DataType::BFloat16 | DataType::Float16
+                ),
+                "EmbeddingGemma 2 media connector {key:?} uses unsupported precision {dtype:?}"
+            );
+            media.push(MediaPlaceholder {
+                name,
+                token_id,
+                dtype,
+            });
+        }
+    }
+    build_encoder_component(
+        definition, positions, &source, admission, options, profile, &media,
+    )
 }
 
 #[derive(Deserialize)]

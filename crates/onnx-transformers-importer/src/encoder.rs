@@ -31,7 +31,8 @@ use anyhow::{Context, Result, ensure};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::encoder::{
-    BuiltEncoderModel, EncoderDefinition, EncoderPositions, EncoderRequestPorts, NonCausalEncoder,
+    BuiltEncoderModel, EncoderDefinition, EncoderPositions, EncoderRequestPorts, MediaPlaceholder,
+    NonCausalEncoder,
 };
 use std::{path::Path, sync::Arc};
 
@@ -258,7 +259,15 @@ fn import_encoder_task(
         "encoder checkpoint exceeds the 16384-tensor limit; select a supported encoder"
     );
     let (definition, positions) = resolve(&source)?;
-    build_encoder_component(definition, positions, &source, admission, options, profile)
+    build_encoder_component(
+        definition,
+        positions,
+        &source,
+        admission,
+        options,
+        profile,
+        &[],
+    )
 }
 
 fn build_encoder_component(
@@ -268,18 +277,20 @@ fn build_encoder_component(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     profile: &crate::family_registry::EncoderProfile,
+    media: &[MediaPlaceholder<'_>],
 ) -> Result<ImportedEncoderCheckpoint> {
     let token_type_ids = definition.token_types.is_some();
     let module = NonCausalEncoder::new(definition, options.graph_limits.max_inline_bytes)
         .context("construct the Mobius encoder; verify source weights and graph limits")?
         .with_embedding_sum_order(profile.embedding_sum_order);
     let mut model = module
-        .build_with_token_ports(
+        .build_with_media_ports(
             EncoderRequestPorts {
                 attention_mask: profile.attention_mask,
                 token_type_ids,
                 positions,
             },
+            media,
             options.context_limit,
             options.graph_limits,
         )
