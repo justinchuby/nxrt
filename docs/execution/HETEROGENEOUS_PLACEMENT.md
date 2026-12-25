@@ -943,6 +943,11 @@ An unaligned view is staged. A forwarded output must own its storage when the
 loan ends. Bind each graph input exactly once, either as a feed or through an
 external binding. Only the argument positions can be reused between calls.
 
+The Drift workflow's manual `metal_boundaries_only` option checks the
+Native CPU / Metal handoff on one macOS runner. It verifies shared bindings
+for compatible funded backing and explicit transfers when the CPU allocation
+context differs, even if both providers report the same `DeviceId`.
+
 For stable addresses, allocate through the session with the original graph
 names. The session selects the actual region allocator. Pass these bindings
 to `run_with_device_bindings` on the session or its execution lane. A bound

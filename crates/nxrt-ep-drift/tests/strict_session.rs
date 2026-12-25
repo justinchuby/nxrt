@@ -23111,8 +23111,13 @@ fn strict_rotary_position_lowering() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native Metal backend libraries"]
 fn mixed_shared_boundary_runs() -> anyhow::Result<()> {
-    for (width, funded) in [(4096, false), (128, true), (4096, true)] {
-        check_shared_boundary(width, funded, false)?;
+    for (width, backing) in [
+        (4096, BoundaryBacking::Unfunded),
+        (128, BoundaryBacking::Compatible),
+        (4096, BoundaryBacking::Compatible),
+        (4096, BoundaryBacking::Distinct),
+    ] {
+        check_shared_boundary(width, backing, false)?;
     }
     Ok(())
 }
@@ -23120,25 +23125,42 @@ fn mixed_shared_boundary_runs() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires built Drift plugin and native Metal backend libraries"]
 fn mixed_verify_reuses_primary_boundaries_after_interleaved_calls() -> anyhow::Result<()> {
-    check_shared_boundary(4096, true, true)
+    check_shared_boundary(4096, BoundaryBacking::Compatible, true)
 }
 
-fn check_shared_boundary(width: usize, funded: bool, verify: bool) -> anyhow::Result<()> {
+#[derive(Clone, Copy)]
+enum BoundaryBacking {
+    Unfunded,
+    Compatible,
+    Distinct,
+}
+
+fn check_shared_boundary(
+    width: usize,
+    backing: BoundaryBacking,
+    verify: bool,
+) -> anyhow::Result<()> {
+    use nxrt_ep_api::{EpId, ExecutionProvider as _};
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
     use nxrt_session::plugin_interop::{NativePluginSpec, PluginPlacement};
+    use nxrt_session::{EpCandidate, PlacementControl, RegionSelector, hetero::HostRegionOffers};
+    let funded = !matches!(backing, BoundaryBacking::Unfunded);
+    let foreign_cpu = matches!(backing, BoundaryBacking::Distinct);
     let plugin = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the Drift Metal plugin")?,
     );
     let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
-        DeviceKey::HOST,
-        0,
-        64 << 20,
-        0,
-    )));
-    let memory = CpuBufferMemory::governed(&manager, books)?;
+    let host_books = || {
+        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            64 << 20,
+            0,
+        )))
+    };
+    let memory = CpuBufferMemory::governed(&manager, host_books())?;
     let mut resources = CpuMemoryResources::default();
     if funded {
         resources = resources.with_buffer_memory(memory.clone())?;
@@ -23153,7 +23175,7 @@ fn check_shared_boundary(width: usize, funded: bool, verify: bool) -> anyhow::Re
             Default::default(),
             PluginPlacement::AllowCpuFallback,
         )?,
-        cpu,
+        cpu.clone(),
     )?);
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -23165,32 +23187,73 @@ fn check_shared_boundary(width: usize, funded: bool, verify: bool) -> anyhow::Re
     let y = graph.create_named_value("y", DataType::Int32, static_shape(shape));
     graph.add_input(x);
     graph.add_output(y);
-    for (src, dst, dtype) in [(x, f, DataType::Float32), (out, y, DataType::Int32)] {
+    let casts = [(x, f, DataType::Float32), (out, y, DataType::Int32)].map(|(src, dst, dtype)| {
         let mut cast = Node::new(NodeId(0), "Cast", vec![Some(src)], vec![dst]);
         cast.attributes
             .insert("to".into(), Attribute::Int(i64::from(dtype.to_onnx())));
-        graph.insert_node(cast);
-    }
-    graph.insert_node(Node::new(
+        graph.insert_node(cast)
+    });
+    let mul = graph.insert_node(Node::new(
         NodeId(0),
         "Mul",
         vec![Some(f), Some(f)],
         vec![sq],
     ));
-    graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sq)], vec![out]));
-    let mut session = InferenceSession::builder()
-        .model_graph(graph, Default::default())
-        .execution_provider(provider)
-        .build()?;
+    let neg = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sq)], vec![out]));
+    let mut foreign_memory = None;
+    let mut session = if foreign_cpu {
+        let backing = CpuBufferMemory::governed(&manager, host_books())?;
+        assert_ne!(memory.authority_id(), backing.authority_id());
+        let separate = Arc::new(CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default().with_buffer_memory(backing.clone())?,
+        )?);
+        assert_eq!(cpu.device_id(), separate.device_id());
+        assert!(!cpu.shares_host_allocation_context(&separate));
+        foreign_memory = Some(backing);
+        let (drift, host) = (EpId(0), EpId(1));
+        let control = PlacementControl::new()
+            .pin_region(RegionSelector::Nodes([mul, neg].into()), drift)
+            .pin_region(RegionSelector::Nodes(casts.into()), host);
+        let offers = HostRegionOffers::query_with_control(
+            &graph,
+            Arc::new(Default::default()),
+            None,
+            vec![
+                EpCandidate::from_provider(drift, provider),
+                EpCandidate::from_provider(host, separate),
+            ],
+            &Default::default(),
+            control.clone(),
+        )?;
+        let cover = offers.search(Default::default(), control, |_| Ok(true))?;
+        let plan = cover.plan();
+        assert_eq!(plan.partitions.len(), 3);
+        assert_eq!(
+            plan.transfers
+                .iter()
+                .map(|edge| (edge.value, edge.from_ep, edge.to_ep))
+                .collect::<Vec<_>>(),
+            [(f, host, drift), (out, drift, host)],
+        );
+        cover.into_session()?
+    } else {
+        InferenceSession::builder()
+            .model_graph(graph, Default::default())
+            .execution_provider(provider)
+            .build()?
+    };
     let report = session
         .heterogeneous_placement_report()
         .context("expected CPU / Drift / CPU")?;
-    assert!(
-        report.contains("3 partition(s)") && report.contains("borrowing shared Host boundaries"),
+    assert_eq!(
+        report.contains("borrowing shared Host boundaries"),
+        !foreign_cpu,
         "{report}"
     );
     assert!(
-        report.contains("2 node(s) on ml_drift") && report.contains("2 node(s) on cpu_ep"),
+        report.contains("3 partition(s)")
+            && report.contains("2 node(s) on ml_drift")
+            && report.contains("2 node(s) on cpu_ep"),
         "{report}"
     );
     let reservations = || -> anyhow::Result<Vec<_>> {
@@ -23217,7 +23280,7 @@ fn check_shared_boundary(width: usize, funded: bool, verify: bool) -> anyhow::Re
             prepared = reservations()?;
             assert_eq!(
                 prepared.len(),
-                if !funded {
+                if !funded || foreign_cpu {
                     0
                 } else if verify {
                     4
@@ -23256,6 +23319,9 @@ fn check_shared_boundary(width: usize, funded: bool, verify: bool) -> anyhow::Re
     }
     drop(session);
     memory.trim_idle(u64::MAX)?;
+    if let Some(backing) = foreign_memory {
+        backing.trim_idle(u64::MAX)?;
+    }
     assert_eq!(manager.process_used(Tier::Host), 0);
     Ok(())
 }
@@ -23280,12 +23346,11 @@ fn mixed_shared_boundaries() -> anyhow::Result<()> {
         .lines()
         .filter(|line| line.starts_with("drift-metal inputs="))
         .collect::<Vec<_>>();
-    assert_eq!(calls.len(), 9, "{trace}");
+    assert_eq!(calls.len(), 12, "{trace}");
     for (index, call) in calls.iter().enumerate() {
         let has = |field| call.split_ascii_whitespace().any(|value| value == field);
-        if index < 3 {
-            // An ordinary Host allocation is accessible to both providers
-            // but lacks an admitted shared Metal owner.
+        if !(3..9).contains(&index) {
+            // Unfunded and separately owned Host backing must stage.
             assert!(
                 has("shared_inputs=0") && has("shared_outputs=0") && has("host_input_bytes=16384"),
                 "{call}"
