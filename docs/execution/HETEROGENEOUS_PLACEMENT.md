@@ -68,13 +68,16 @@ a partially covered graph. With no accepted region from the preceding
 providers, the runtime keeps the ordinary whole-provider policy.
 After whole attempts decline on eligible flat Host source, the ordered path
 can use private compiler forks from multiple requested providers to complete
-a prefix of closed offers. A leading provider such as Native CPU can also
-use a fork to offer the prefix when a later compile-only provider can finish
-the cover. The planner prepares each fork only when work reaches its slot,
-stops discovery once the cover is complete, and does not assign extracted
-leaf regions in that trial. If the requested providers cannot finish a
-cover that uses a requested fork, an ungoverned Host fallback can complete it
-in its original slot. The implicit CPU only completes covers with work from
+a prefix of closed offers. On source without live calls, a prefix of
+standalone-capable compilers can also let the next requested provider
+compile the complete tail. If that fork cannot finish, ordinary discovery
+retains that provider's standalone priority. A leading provider such as
+Native CPU can also use a fork to offer the prefix when a later compile-only
+provider can finish the cover. The planner prepares each fork only when work
+reaches its slot, stops discovery once the cover is complete, and does not
+assign extracted leaf regions in that trial. If the requested providers
+cannot finish a cover that uses a requested fork, an ungoverned Host fallback
+can complete it in its original slot. The implicit CPU only completes covers with work from
 more than one requested provider. The fallback is not queried before the
 requested providers have had their existing recovery opportunity.
 A declined compiler or cover leaves the original ordered fallback path
