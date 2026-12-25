@@ -23466,20 +23466,22 @@ fn governed_device_query_recovers_declined_remainder_beside_confirmed_cut() {
     };
 
     let provider = fixture.with_mixed_device_placement(0).unwrap();
-    let graph = build_chain(&["Neg", "Identity", "Neg", "Relu"]);
-    let [first, host, recovered, _] = graph.topological_order().unwrap().try_into().unwrap();
+    let graph = build_chain(&["Neg", "Identity", "Neg", "Relu", "Identity", "Neg"]);
+    let [first, host, recovered, _, later_host, last] =
+        graph.topological_order().unwrap().try_into().unwrap();
     let weights = weights();
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-    let retained = [&[host][..]];
+    let retained = [&[host][..], &[later_host][..]];
     let before = counts();
     let offers = SourceRegionClaim::query_with_retained_regions(
         &provider, &graph, &resolver, None, &retained,
     )
     .unwrap();
-    let [intact, extra] = offers.as_slice() else {
-        panic!("keep the accepted cut and recover inside the declined cut, got {offers:?}");
+    let [intact, later, extra] = offers.as_slice() else {
+        panic!("keep both accepted cuts and recover inside the declined cut, got {offers:?}");
     };
     assert_eq!(intact.node_ids, [first]);
+    assert_eq!(later.node_ids, [last]);
     assert_eq!(extra.node_ids, [recovered]);
     assert_eq!(
         extra.input_values,
@@ -23492,8 +23494,8 @@ fn governed_device_query_recovers_declined_remainder_beside_confirmed_cut() {
     let after = counts();
     assert_eq!(
         std::array::from_fn(|i| after[i] - before[i]),
-        [4, 4, 0],
-        "two initial exact cuts, one raw callback for the declined cut, and one confirmation"
+        [3, 5, 0],
+        "one factory for three initial exact cuts, one for the declined cut's raw callback, and one for the recovered confirmation"
     );
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }

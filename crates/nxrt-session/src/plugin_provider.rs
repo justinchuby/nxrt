@@ -1115,7 +1115,7 @@ impl PluginExecutionProvider {
         };
         let exact = matches!(&selection, StrictDeviceRegions::Exact { .. });
         let reuse_probe = matches!(&selection, StrictDeviceRegions::RawCandidates(_))
-            || (exact && self.is_governed_static_device());
+            || self.is_governed_static_device();
         let mut batch_probe = reuse_probe
             .then(|| StrictDeviceProbe::new(&library, spec.registration(), geometry))
             .transpose()?;

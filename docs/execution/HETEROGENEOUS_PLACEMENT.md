@@ -380,9 +380,9 @@ that decline with the same ordered invocation ports and initializer scope.
 Ordered mixed recovery reuses a recorded whole-graph decline from the same
 governed Device registration, without reusing any unconfirmed cut offers.
 The cut search opens its exact Device runtime only when a candidate passes
-geometry checks. Exact confirmations in Device-first batches and governed
-static assignments reuse that runtime without reusing claims or invoking
-Compile.
+geometry checks. Device-first batches and governed static discovery reuse
+that runtime across confirmations, including retained remainders. Each
+callback receives a fresh projection, and discovery never invokes Compile.
 The generic source-region query can also return the independently confirmed
 offers of a mixed-capable governed static provider after a whole-graph
 or retained-remainder decline. A confirmed remainder stays intact even if
