@@ -876,8 +876,13 @@ selected prefix. The graph returns unclipped mono `audio_values` as
 `[batch, 1, frames * hop_length]`.
 `import_higgs_audio_v2_quantizer_checkpoint` produces these codes from
 aligned Float32 `acoustic_latents` and `semantic_latents` shaped
-`[batch, channels, frames]`. The waveform encoders and text/audio generation
-remain separate.
+`[batch, channels, frames]`.
+`import_higgs_audio_v2_acoustic_encoder_checkpoint` supplies the acoustic
+latents from Float32 mono `input_values` shaped `[batch, 1, samples]` at the
+checkpoint's sample rate. When unpadded acoustic and semantic frame counts
+differ, apply the source's zero padding of `hop_length / 2` per side before
+running the acoustic graph. The semantic waveform encoder and text/audio
+generation remain separate.
 
 `import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer
 HiFi-GAN generator weights from dense SafeTensors. It accepts current and

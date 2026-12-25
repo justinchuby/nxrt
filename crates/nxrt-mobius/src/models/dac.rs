@@ -2,7 +2,7 @@
 
 mod encoder;
 pub mod projected_rvq;
-pub use encoder::{DacDownsample, DacEncoder, DacQuantizer};
+pub use encoder::{DacAnalysis, DacDownsample, DacEncoder, DacQuantizer};
 
 use super::audio_convolution::{AudioConvolution, is_original_float};
 use crate::{

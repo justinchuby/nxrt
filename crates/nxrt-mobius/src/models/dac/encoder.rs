@@ -18,12 +18,48 @@ pub struct DacDownsample {
     pub stride: usize,
 }
 
-pub struct DacEncoder {
+pub struct DacAnalysis {
     pub input: AudioConvolution,
     pub downsample: Vec<DacDownsample>,
     pub output_alpha: Parameter,
     pub output: AudioConvolution,
+}
+
+pub struct DacEncoder {
+    pub analysis: DacAnalysis,
     pub quantizers: Vec<DacQuantizer>,
+}
+
+impl DacAnalysis {
+    /// Analyze an already padded mono waveform, returning pre-quantizer latents.
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("dac_analysis");
+        let batch = graph.symbol("audio_batch")?;
+        let samples = graph.symbol("audio_samples")?;
+        let signal = graph.input("input_values", FLOAT, vec![batch, 1.into(), samples])?;
+        let latents = self.forward(&mut graph.ops(), &signal)?;
+        graph.output("acoustic_latents", &latents)?;
+        graph.finish()
+    }
+
+    fn forward(&self, op: &mut OpBuilder<'_>, signal: &Value) -> Result<Value> {
+        if self.downsample.is_empty() {
+            return Err(invalid(
+                "at least one encoder downsampling stage is required",
+            ));
+        }
+        let (_, mut channels, _) = self.input.dimensions(false)?;
+        let (_, width, _) = self.output.dimensions(false)?;
+        let mut x = self.input.same_length(op, signal, [1, channels], 1)?;
+        for (i, stage) in self.downsample.iter().enumerate() {
+            (x, channels) = op.with_scope(format!("downsample/{i}"), |op| {
+                stage.forward(op, x, channels)
+            })?;
+        }
+        let x = snake(op, &x, &self.output_alpha, channels)?;
+        self.output.same_length(op, &x, [channels, width], 1)
+    }
 }
 
 impl DacEncoder {
@@ -35,27 +71,14 @@ impl DacEncoder {
         let [first, remaining @ ..] = self.quantizers.as_slice() else {
             return Err(invalid("select a nonempty encoder codebook prefix"));
         };
-        if self.downsample.is_empty() {
-            return Err(invalid(
-                "at least one encoder downsampling stage is required",
-            ));
-        }
-        let (_, mut channels, _) = self.input.dimensions(false)?;
-        let (_, width, _) = self.output.dimensions(false)?;
+        let (_, width, _) = self.analysis.output.dimensions(false)?;
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("dac_encoder");
         let batch = graph.symbol("audio_batch")?;
         let samples = graph.symbol("audio_samples")?;
         let signal = graph.input("input_values", FLOAT, vec![batch, 1.into(), samples])?;
         let mut op = graph.ops();
-        let mut x = self.input.same_length(&mut op, &signal, [1, channels], 1)?;
-        for (i, stage) in self.downsample.iter().enumerate() {
-            (x, channels) = op.with_scope(format!("downsample/{i}"), |op| {
-                stage.forward(op, x, channels)
-            })?;
-        }
-        let x = snake(&mut op, &x, &self.output_alpha, channels)?;
-        let mut residual = self.output.same_length(&mut op, &x, [channels, width], 1)?;
+        let mut residual = self.analysis.forward(&mut op, &signal)?;
         let (mut last, first_codes, first_latent) =
             op.with_scope("quantizers/0", |op| first.forward(op, &residual, width))?;
         let mut sum = last.clone();

@@ -459,6 +459,77 @@ fn code_reference(w: &Weights, mut residual: Rows, count: usize) -> (Rows, Vec<i
 }
 
 #[test]
+fn higgs_acoustic_analysis_matches_dac_stem_without_loading_quantizer() {
+    use onnx_transformers_importer::import_higgs_audio_v2_acoustic_encoder_checkpoint;
+
+    let w = encoder_fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = serde_json::json!({
+        "model_type": "higgs_audio_v2_tokenizer", "dtype": "float32",
+        "codebook_dim": 1, "codebook_size": 2, "sample_rate": 24000, "target_bandwidths": [2.],
+        "acoustic_model_config": {"model_type": "dac", "hidden_size": WIDTH,
+            "encoder_hidden_size": 1, "decoder_hidden_size": 4, "downsampling_ratios": [2, 3],
+            "upsampling_ratios": [3, 2]},
+        "semantic_model_config": {"hidden_size": 1}
+    });
+    write_mapped_checkpoint(
+        dir.path(),
+        &w,
+        &cfg,
+        |key| {
+            key.strip_prefix("encoder.")
+                .map(|name| format!("acoustic_encoder.{name}"))
+        },
+        &[("quantizer.foreign", &[1], &[1.])],
+    );
+    let model = import_higgs_audio_v2_acoustic_encoder_checkpoint(
+        dir.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!((model.hop_length, model.sample_rate), (6, 24000));
+    assert_eq!(model.graph.opset_import(""), Some(29));
+    assert!(model.graph.nodes().values().all(|n| n.is_default_domain()));
+    assert!(
+        model
+            .weights
+            .named_initializer("quantizer.foreign")
+            .is_none()
+    );
+    let original = model
+        .weights
+        .named_initializer("acoustic_encoder.conv1.weight")
+        .unwrap();
+    assert!(
+        model
+            .weights
+            .external_mmap_provenance(original.weight())
+            .is_some()
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(model.graph, model.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    for length in [17, 23] {
+        let waveform: Vec<_> = (0..length).map(|i| (0.19 * i as f32).sin()).collect();
+        let expected = analysis_reference(&w, &waveform);
+        let input = Tensor::from_f32(&[1, 1, length], &waveform).unwrap();
+        let out = session.run(&[("input_values", &input)]).unwrap();
+        assert_eq!(out[0].shape, [1, WIDTH, expected.len()]);
+        let values = out[0].to_vec_f32();
+        for (frame, row) in expected.iter().enumerate() {
+            for (channel, &want) in row.iter().enumerate() {
+                let got = values[channel * expected.len() + frame];
+                assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+            }
+        }
+    }
+}
+
+#[test]
 fn dac_encoder_preserves_frame_geometry_and_residual_code_sequence() {
     let w = encoder_fixture();
     let dir = tempfile::tempdir().unwrap();
