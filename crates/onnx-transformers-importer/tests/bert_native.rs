@@ -71,6 +71,8 @@ mod masked_lm;
 mod mgp_str_native;
 #[path = "support/minimax_m3_projector_native.rs"]
 mod minimax_m3_projector;
+#[path = "support/mistral_large4_projector_native.rs"]
+mod mistral_large4_projector;
 #[path = "support/mobilenet_native.rs"]
 mod mobilenet;
 #[path = "support/mobilevit_native.rs"]

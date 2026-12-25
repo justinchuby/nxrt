@@ -690,6 +690,13 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_mistral_large4_projector_checkpoint` imports the visual patch merger
+and adapter from the released consolidated shards or a canonical checkpoint.
+Supply the reported vision layer as raster-ordered `image_features` in the
+returned dtype and use `layout.patch_indices` to prepare `patch_indices`
+from the original image sizes. Incomplete border windows are discarded.
+The result is `projected_features`; the vision and text towers are separate.
+
 `import_minimax_m3_projector_checkpoint` imports the two-stage MiniMax M3
 vision projector (including M3.1 Flash) from original parent SafeTensors.
 Supply `image_features` in merge-block order and the returned dtype. Every
