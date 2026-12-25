@@ -151,6 +151,7 @@ pub use waveform::{
     import_wav2vec2_checkpoint, import_waveform_classification_checkpoint,
     import_waveform_ctc_checkpoint, import_waveform_xvector_checkpoint, import_wavlm_checkpoint,
 };
+pub use whisper::moss::{ImportedMossAudio, import_moss_transcribe_diarize_audio_checkpoint};
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,
     import_whisper_encoder_checkpoint,
