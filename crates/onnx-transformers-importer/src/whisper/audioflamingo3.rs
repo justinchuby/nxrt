@@ -38,6 +38,22 @@ struct Parent {
     audio_config: Config,
 }
 
+impl Parent {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.header
+                .architectures
+                .as_deref()
+                .is_none_or(|a| a == ["AudioFlamingo3ForConditionalGeneration"]
+                    || a == ["AudioFlamingo3Model"]),
+            "unsupported AudioFlamingo3 parent architecture; restore the original config"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) mod projector;
+
 #[derive(Deserialize)]
 struct Config {
     #[serde(flatten)]
@@ -109,15 +125,7 @@ pub fn import_audioflamingo3_encoder_checkpoint(
         "audioflamingo3" => {
             let parent: Parent = serde_json::from_slice(&bytes)
                 .context("read AudioFlamingo3 parent audio_config")?;
-            ensure!(
-                parent
-                    .header
-                    .architectures
-                    .as_deref()
-                    .is_none_or(|a| a == ["AudioFlamingo3ForConditionalGeneration"]
-                        || a == ["AudioFlamingo3Model"]),
-                "unsupported AudioFlamingo3 parent architecture; restore the original config"
-            );
+            parent.validate()?;
             let dtype = parent.header.dtype()?;
             (
                 parent.audio_config,
