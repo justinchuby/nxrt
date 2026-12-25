@@ -910,8 +910,12 @@ loading any Python code. Supply unmasked `input_features` shaped
 rows as `audio_features` and the original Int64 `input_features_mask`, one
 row per chunk. Pass chunks in source sample/chunk order. The projector
 rounds each valid prefix up to a group, retains the corresponding encoded
-tail rows, and returns packed `projected_features`. These routes do not run
-preprocessing, the text model, transcription, or diarization.
+tail rows, and returns packed `projected_features`.
+`import_moss_transcribe_diarize_text_checkpoint` imports the placeholder
+embedding graph and tied Qwen3 decoder. Supply one packed feature row per
+audio placeholder, then pass `inputs_embeds`, explicit `position_ids`, and
+KV state to the decoder. For ordinary decode use an empty feature tensor.
+Callers own preprocessing, tokenization, token selection, and transcript parsing.
 
 ## Encoder-decoder generation
 

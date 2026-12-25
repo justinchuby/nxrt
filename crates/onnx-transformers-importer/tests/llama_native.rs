@@ -1618,15 +1618,30 @@ fn qwen2_preserves_separate_query_key_value_biases() {
 
 #[test]
 fn audioflamingo3_replaces_placeholders_and_replays_nested_qwen2_cache() {
-    use onnx_transformers_importer::import_audioflamingo3_text_checkpoint;
+    check_audio_placeholder_decoder(false);
+}
+
+#[test]
+fn moss_replaces_placeholders_and_replays_tied_qwen3_cache() {
+    check_audio_placeholder_decoder(true);
+}
+
+fn check_audio_placeholder_decoder(moss: bool) {
+    use onnx_transformers_importer::{
+        import_audioflamingo3_text_checkpoint, import_moss_transcribe_diarize_text_checkpoint,
+    };
 
     let root = tempfile::tempdir().unwrap();
     let standalone = tempfile::tempdir().unwrap();
-    let fixture = oracle::qwen(false, false);
-    let mut text = qwen_config(false, false);
+    let fixture = oracle::qwen(moss, false);
+    let mut text = qwen_config(moss, false);
+    text["tie_word_embeddings"] = json!(moss);
     text["dtype"] = json!("bfloat16");
     text.as_object_mut().unwrap().remove("torch_dtype");
     let mut tensors = hf_tensors(&fixture, false, "BF16");
+    if moss {
+        tensors.retain(|tensor| tensor.name != HEAD_KEY);
+    }
     write_checkpoint(standalone.path(), &text, &tensors, false);
     let embedding = tensors
         .iter()
@@ -1635,28 +1650,59 @@ fn audioflamingo3_replaces_placeholders_and_replays_nested_qwen2_cache() {
     let width = fixture.hidden;
     let audio = embedding.bytes[3 * width * 2..4 * width * 2].to_vec();
     for tensor in &mut tensors {
-        tensor.name = format!("language_model.{}", tensor.name);
+        tensor.name = if moss {
+            format!(
+                "model.language_model.{}",
+                tensor.name.strip_prefix("model.").unwrap()
+            )
+        } else {
+            format!("language_model.{}", tensor.name)
+        };
     }
     text.as_object_mut().unwrap().remove("dtype");
-    text["model_max_length"] = json!(CONTEXT);
+    if !moss {
+        text["model_max_length"] = json!(CONTEXT);
+    }
     let cfg = json!({
-        "model_type": "audioflamingo3", "dtype": "float32",
-        "architectures": ["AudioFlamingo3ForConditionalGeneration"],
-        "audio_config": {"model_type": "audioflamingo3_encoder"},
+        "model_type": if moss { "moss_transcribe_diarize" } else { "audioflamingo3" },
+        "dtype": if moss { "bfloat16" } else { "float32" },
+        "architectures": [if moss { "MossTranscribeDiarizeForConditionalGeneration" } else { "AudioFlamingo3ForConditionalGeneration" }],
+        "audio_config": {"model_type": if moss { "moss_transcribe_diarize_audio" } else { "audioflamingo3_encoder" }},
         "text_config": text, "audio_token_id": 2,
     });
     write_checkpoint(root.path(), &cfg, &tensors, true);
-    let imported = import_audioflamingo3_text_checkpoint(
-        root.path(),
-        Arc::new(Admission::default()),
-        ImportOptions::default(),
-        DataType::BFloat16,
-    )
-    .unwrap_or_else(|e| panic!("{e:#}"));
-    assert_eq!(imported.audio_token_id, 2);
+    let (graph, embedding_weights, imported, token) = if moss {
+        let m = import_moss_transcribe_diarize_text_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            DataType::BFloat16,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        (
+            m.embeddings,
+            m.embedding_weights,
+            m.decoder,
+            m.audio_token_id,
+        )
+    } else {
+        let m = import_audioflamingo3_text_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+            DataType::BFloat16,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        (
+            m.embeddings,
+            m.embedding_weights,
+            m.decoder,
+            m.audio_token_id,
+        )
+    };
+    assert_eq!(token, 2);
     assert_eq!(
         imported
-            .decoder
             .model
             .decoder
             .state_groups
@@ -1665,23 +1711,26 @@ fn audioflamingo3_replaces_placeholders_and_replays_nested_qwen2_cache() {
             .sum::<usize>(),
         2 * fixture.head_dims.len()
     );
-    let bound = imported
-        .embedding_weights
-        .named_initializer("language_model.model.embed_tokens.weight")
-        .unwrap();
+    let key = if moss {
+        "model.language_model.embed_tokens.weight"
+    } else {
+        "language_model.model.embed_tokens.weight"
+    };
+    let bound = embedding_weights.named_initializer(key).unwrap();
     assert_eq!(bound.weight().dtype(), DataType::BFloat16);
     assert!(
-        imported
-            .embedding_weights
+        embedding_weights
             .external_mmap_provenance(bound.weight())
             .is_some()
     );
-    let mut embed = session(imported.embeddings, imported.embedding_weights, "none");
-    let mut decoder = session(
-        imported.decoder.model.graph,
-        imported.decoder.weights,
-        "none",
-    );
+    if moss {
+        assert!(
+            imported.weights.named_initializer(key).is_some(),
+            "tied output must share the source embedding"
+        );
+    }
+    let mut embed = session(graph, embedding_weights, "none");
+    let mut decoder = session(imported.model.graph, imported.weights, "none");
     let expected = import_checkpoint(
         standalone.path(),
         Arc::new(Admission::default()),

@@ -178,6 +178,7 @@ pub use whisper::audioflamingo3::{
 pub use whisper::moss::projector::{
     ImportedMossAudioProjector, import_moss_transcribe_diarize_projector_checkpoint,
 };
+pub use whisper::moss::text::{ImportedMossText, import_moss_transcribe_diarize_text_checkpoint};
 pub use whisper::moss::{ImportedMossAudio, import_moss_transcribe_diarize_audio_checkpoint};
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,
@@ -659,7 +660,7 @@ fn definition(
     declared_dtype: Option<DataType>,
     set: &AdmittedSafeTensors,
 ) -> Result<DecoderDefinition> {
-    definition_in_namespace(config, geometry, declared_dtype, set, "")
+    definition_in_namespace(config, geometry, declared_dtype, set, "", "model.")
 }
 
 fn definition_in_namespace(
@@ -668,12 +669,14 @@ fn definition_in_namespace(
     declared_dtype: Option<DataType>,
     set: &AdmittedSafeTensors,
     namespace: &str,
+    trunk: &str,
 ) -> Result<DecoderDefinition> {
-    let mut roles = Roles::in_namespace(set, namespace, EMBEDDING, declared_dtype)?;
+    let embedding_role = format!("{trunk}embed_tokens.weight");
+    let mut roles = Roles::in_namespace(set, namespace, &embedding_role, declared_dtype)?;
     let hidden = config.hidden_size;
     let vocab = config.vocab_size;
     let intermediate = config.intermediate_size;
-    let embedding = roles.take(EMBEDDING, &[vocab, hidden])?;
+    let embedding = roles.take(&embedding_role, &[vocab, hidden])?;
     let output = if geometry.tied_head {
         if roles.source.contains_key(HEAD) {
             let head = roles.take(HEAD, &[vocab, hidden])?;
@@ -697,32 +700,29 @@ fn definition_in_namespace(
             .linear("lm_head", vocab, hidden, geometry.tensor_roles.head_bias)
             .context("tie_word_embeddings=false requires an independent lm_head.weight")?
     };
+    let norm_role = geometry
+        .tensor_roles
+        .final_norm
+        .strip_prefix("model.")
+        .context("dense final normalization role is not under the model trunk")?;
+    let norm_role = format!("{trunk}{norm_role}");
     let output_norm = match geometry.normalization {
         config::Normalization::PreLayerWithoutAffine => NormalizationWeights::NonAffine,
-        config::Normalization::PreOffsetRms(offset) => roles.offset_rms_norm(
-            &format!("{}.weight", geometry.tensor_roles.final_norm),
-            hidden,
-            offset,
-        )?,
-        config::Normalization::SandwichRms { offset, .. } => roles.rms_with_offset(
-            &format!("{}.weight", geometry.tensor_roles.final_norm),
-            hidden,
-            offset,
-        )?,
-        config::Normalization::PreAffineLayer(_) => {
-            roles.affine_layer_norm(geometry.tensor_roles.final_norm, hidden)?
+        config::Normalization::PreOffsetRms(offset) => {
+            roles.offset_rms_norm(&format!("{norm_role}.weight"), hidden, offset)?
         }
+        config::Normalization::SandwichRms { offset, .. } => {
+            roles.rms_with_offset(&format!("{norm_role}.weight"), hidden, offset)?
+        }
+        config::Normalization::PreAffineLayer(_) => roles.affine_layer_norm(&norm_role, hidden)?,
         config::Normalization::PreOffsetLayer { offset, .. } => {
-            roles.offset_layer_norm(geometry.tensor_roles.final_norm, hidden, offset)?
+            roles.offset_layer_norm(&norm_role, hidden, offset)?
         }
-        _ => roles.norm(
-            &format!("{}.weight", geometry.tensor_roles.final_norm),
-            hidden,
-        )?,
+        _ => roles.norm(&format!("{norm_role}.weight"), hidden)?,
     };
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for i in 0..config.num_hidden_layers {
-        let path = |role: &str| format!("model.layers.{i}.{role}");
+        let path = |role: &str| format!("{trunk}layers.{i}.{role}");
         let key = |role: &str| format!("{}.weight", path(role));
         let q = geometry.query_width;
         let kv = geometry.kv_width;

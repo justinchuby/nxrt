@@ -1,14 +1,13 @@
 use super::Parent;
+use crate::whisper::text::bind_placeholder_decoder;
 use crate::{
-    CONFIG, ComponentArtifact, EMBEDDING, INDEX, ImportOptions, ImportedCheckpoint, ShardIndex,
-    TaskOptions, bind_component, build_dense, config, definition_in_namespace,
-    open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,
+    CONFIG, EMBEDDING, INDEX, ImportOptions, ImportedCheckpoint, ShardIndex, config,
+    definition_in_namespace, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,
 };
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::{builder::Parameter, models::embedding::build_placeholder_embeddings};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{path::Path, sync::Arc};
@@ -119,45 +118,20 @@ pub fn import_audioflamingo3_text_checkpoint(
         config
             .declared_dtype()?
             .or(cfg.parent.header.dtype()?.filter(|d| *d == storage));
-    let definition = definition_in_namespace(config, geometry, declared, &source, prefix)?;
-    let embedding = definition
-        .model
-        .tensors
-        .get(&anchor)
-        .cloned()
-        .context("original AudioFlamingo3 token embedding lost its initializer binding")?;
-    let embeddings = build_placeholder_embeddings(
-        Parameter::new(embedding),
-        cfg.audio_token_id,
-        feature_dtype,
-        options.graph_limits,
-    )?;
-    let (embeddings, embedding_weights) = bind_component(
-        "audioflamingo3_embeddings",
-        embeddings,
-        &source,
-        admission.clone(),
-    )?;
-    let mut model = build_dense(
+    let definition =
+        definition_in_namespace(config, geometry, declared, &source, prefix, "model.")?;
+    let (embeddings, embedding_weights, decoder) = bind_placeholder_decoder(
         definition,
-        TaskOptions {
-            context_limit: options.context_limit,
-            ..TaskOptions::default()
-        }
-        .with_inputs_embeds(),
-        options.graph_limits,
-    )?;
-    let (artifact, weights) = bind_component(
-        "audioflamingo3_decoder",
-        ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),
         &source,
         admission,
+        options,
+        cfg.audio_token_id,
+        feature_dtype,
     )?;
-    (model.graph, model.decoder.state_groups) = artifact.into_parts();
     Ok(ImportedAudioFlamingo3Text {
-        embeddings: embeddings.into_parts().0,
+        embeddings,
         embedding_weights,
-        decoder: ImportedCheckpoint { model, weights },
+        decoder,
         audio_token_id: cfg.audio_token_id,
     })
 }
