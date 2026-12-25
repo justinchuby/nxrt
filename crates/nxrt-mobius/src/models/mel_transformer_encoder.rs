@@ -6,7 +6,7 @@ use crate::{
     functional::{self, ConvGeometry},
     nn::{self, Activation, LayerNorm},
 };
-use nxrt_ir::{Attribute, DataType};
+use nxrt_ir::{Attribute, DataType, TensorData};
 
 pub struct FeatureConvolution {
     pub weight: Parameter,
@@ -93,6 +93,27 @@ impl MelTransformerEncoder {
         output_name: &str,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
+        self.build_impl(input_name, output_name, None, limits)
+    }
+
+    /// Apply a binary mel-frame mask to attention keys, then pool pairs before final norm.
+    pub fn build_with_pooled_mask(
+        &self,
+        input_name: &str,
+        output_name: &str,
+        mask_name: &str,
+        limits: Limits,
+    ) -> Result<ComponentArtifact> {
+        self.build_impl(input_name, output_name, Some(mask_name), limits)
+    }
+
+    fn build_impl(
+        &self,
+        input_name: &str,
+        output_name: &str,
+        pooled_mask: Option<&str>,
+        limits: Limits,
+    ) -> Result<ComponentArtifact> {
         let &[positions, hidden] = self.positions.binding().logical_shape.as_slice() else {
             return Err(invalid(
                 "position table must have [sequence, hidden] geometry",
@@ -128,7 +149,42 @@ impl MelTransformerEncoder {
             dtype,
             vec![batch, self.mel_bins.into(), self.mel_frames.into()],
         )?;
+        if pooled_mask.is_some()
+            && (positions < 2 || positions.checked_mul(2) != Some(self.mel_frames))
+        {
+            return Err(invalid(
+                "masked pooling requires at least two encoded positions and exactly twice as many mel frames",
+            ));
+        }
+        let mask = pooled_mask
+            .map(|name| graph.input(name, DataType::Int64, vec![batch, self.mel_frames.into()]))
+            .transpose()?;
         let mut op = graph.ops();
+        let keep = mask
+            .map(|mask| -> Result<Value> {
+                let lengths = op.onnx(
+                    "ReduceSum",
+                    &[(&mask).into(), Input::Ints(&[1])],
+                    &[("keepdims", Attribute::Int(1))],
+                )?;
+                let lengths = op.onnx("Add", &[(&lengths).into(), Input::I64(1)], &[])?;
+                let lengths = op.onnx("Div", &[(&lengths).into(), Input::I64(2)], &[])?;
+                let bytes = positions
+                    .checked_mul(8)
+                    .ok_or_else(|| invalid("mask position table exceeds addressable bytes"))?;
+                op.check_inline_budget(bytes)?;
+                let values = (0..onnx_size(positions)?)
+                    .flat_map(i64::to_le_bytes)
+                    .collect();
+                let offsets = op.constant(&TensorData::from_raw(
+                    DataType::Int64,
+                    vec![positions],
+                    values,
+                ))?;
+                let keep = op.onnx("Less", &[(&offsets).into(), (&lengths).into()], &[])?;
+                op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
+            })
+            .transpose()?;
         for conv in &self.stem {
             x = conv.forward(&mut op, &x, dtype)?;
         }
@@ -166,7 +222,14 @@ impl MelTransformerEncoder {
             let k = split_heads(&mut op, &k, &[0, 2, 3, 1])?;
             let v = split_heads(&mut op, &v, &[0, 2, 1, 3])?;
             let scores = op.matmul(&q, &k)?;
-            let scores = op.cast(&scores, DataType::Float32)?;
+            let mut scores = op.cast(&scores, DataType::Float32)?;
+            if let Some(keep) = &keep {
+                scores = op.onnx(
+                    "Where",
+                    &[keep.into(), (&scores).into(), Input::F32(f32::NEG_INFINITY)],
+                    &[],
+                )?;
+            }
             let probabilities = op.onnx(
                 "Softmax",
                 &[(&scores).into()],
@@ -187,6 +250,20 @@ impl MelTransformerEncoder {
             if let Some((low, high)) = &clip {
                 x = op.onnx("Clip", &[(&x).into(), low.into(), high.into()], &[])?;
             }
+        }
+        if pooled_mask.is_some() {
+            let x_wide = op.cast(&x, DataType::Float32)?;
+            let x_wide = op.transpose(&x_wide, &[0, 2, 1])?;
+            let pooled = op.onnx(
+                "AveragePool",
+                &[(&x_wide).into()],
+                &[
+                    ("kernel_shape", Attribute::Ints(vec![2])),
+                    ("strides", Attribute::Ints(vec![2])),
+                ],
+            )?;
+            let pooled = op.transpose(&pooled, &[0, 2, 1])?;
+            x = cast_back(&mut op, pooled, dtype)?;
         }
         let x = normalize(&mut op, &self.final_norm, &x, dtype)?;
         graph.output(output_name, &x)?;

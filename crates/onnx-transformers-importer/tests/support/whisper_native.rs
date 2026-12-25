@@ -3,7 +3,8 @@ use half::{bf16, f16};
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_moss_transcribe_diarize_audio_checkpoint, import_whisper_checkpoint,
+    ImportOptions, import_audioflamingo3_encoder_checkpoint,
+    import_moss_transcribe_diarize_audio_checkpoint, import_whisper_checkpoint,
     import_whisper_encoder_checkpoint,
 };
 use serde_json::{Value, json};
@@ -305,6 +306,13 @@ fn decoder_reference(
 }
 
 fn reference(weights: &Weights, features: &[f32]) -> Vec<f32> {
+    encoder_rows(weights, features, POSITIONS)
+        .iter()
+        .flat_map(|row| norm(weights, "layer_norm", row, EPS))
+        .collect()
+}
+
+fn encoder_rows(weights: &Weights, features: &[f32], valid: usize) -> Vec<Vec<f32>> {
     let x = conv(weights, "conv1", features, FRAMES, 1);
     let x = conv(weights, "conv2", &x, FRAMES, 2);
     let table = &weights["embed_positions.weight"].values;
@@ -326,7 +334,7 @@ fn reference(weights: &Weights, features: &[f32]) -> Vec<f32> {
             &name("self_attn"),
             HEADS,
             &normalized,
-            &normalized,
+            &normalized[..valid],
             None,
         );
         for (row, attended) in rows.iter_mut().zip(attended) {
@@ -344,9 +352,120 @@ fn reference(weights: &Weights, features: &[f32]) -> Vec<f32> {
             }
         }
     }
-    rows.iter()
-        .flat_map(|row| norm(weights, "layer_norm", row, EPS))
-        .collect()
+    rows
+}
+
+#[test]
+fn audioflamingo3_uses_prefix_key_lengths_and_pools_before_norm() {
+    let root = tempfile::tempdir().unwrap();
+    let weights = fixture();
+    let config = json!({
+        "model_type": "audioflamingo3", "dtype": "float32",
+        "architectures": ["AudioFlamingo3ForConditionalGeneration"],
+        "audio_config": {
+            "model_type": "audioflamingo3_encoder", "hidden_size": HIDDEN,
+            "num_attention_heads": HEADS, "num_hidden_layers": LAYERS, "intermediate_size": FF,
+            "num_mel_bins": MEL, "max_source_positions": POSITIONS,
+        },
+    });
+    let prefix = "audio_tower.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config,
+        |name| Some(format!("{prefix}{name}")),
+        &[("projector.weight", &[1], &[1.])],
+    );
+    fs::rename(
+        root.path().join("model.safetensors"),
+        root.path().join("audio.safetensors"),
+    )
+    .unwrap();
+    let mut index: serde_json::Map<_, _> = weights
+        .keys()
+        .map(|key| (format!("{prefix}{key}"), json!("audio.safetensors")))
+        .collect();
+    index.insert("projector.weight".into(), json!("audio.safetensors"));
+    index.insert(
+        "language_model.weight".into(),
+        json!("not-needed.safetensors"),
+    );
+    fs::write(
+        root.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({"weight_map":index})).unwrap(),
+    )
+    .unwrap();
+    let imported = import_audioflamingo3_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(imported.output_frames, POSITIONS / 2);
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .iter()
+            .all(|(_, n)| n.is_default_domain())
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("projector.weight")
+            .is_none()
+    );
+    let conv = imported
+        .weights
+        .named_initializer("audio_tower.conv1.weight")
+        .unwrap();
+    assert!(
+        imported
+            .weights
+            .external_mmap_provenance(conv.weight())
+            .is_some()
+    );
+    let features: Vec<_> = (0..2 * MEL * FRAMES)
+        .map(|i| (i as f32 * 0.39).sin())
+        .collect();
+    let valid_frames = [3usize, FRAMES];
+    let mask: Vec<_> = valid_frames
+        .into_iter()
+        .flat_map(|n| (0..FRAMES).map(move |i| i64::from(i < n)))
+        .collect();
+    let expected: Vec<_> = features
+        .chunks_exact(MEL * FRAMES)
+        .zip(valid_frames)
+        .flat_map(|(frame, length)| {
+            encoder_rows(&weights, frame, length.div_ceil(2))
+                .chunks_exact(2)
+                .flat_map(|rows| {
+                    let mean: Vec<_> = rows[0]
+                        .iter()
+                        .zip(&rows[1])
+                        .map(|(a, b)| (a + b) * 0.5)
+                        .collect();
+                    norm(&weights, "layer_norm", &mean, EPS)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[2, MEL, FRAMES], &features).unwrap();
+    let keep = Tensor::from_i64(&[2, FRAMES], &mask).unwrap();
+    let out = session
+        .run(&[("input_features", &input), ("input_features_mask", &keep)])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, POSITIONS / 2, HIDDEN]);
+    for (got, want) in out[0].to_vec_f32().iter().zip(expected) {
+        assert!((got - want).abs() < 4e-4, "{got} vs {want}");
+    }
 }
 
 #[test]
