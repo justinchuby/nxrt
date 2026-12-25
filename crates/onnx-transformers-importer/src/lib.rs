@@ -192,6 +192,7 @@ pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
 pub use vision::qianfan_projector::{
     ImportedQianfanOcrProjector, import_qianfan_ocr_projector_checkpoint,
 };
+pub use vision::qianfan_stem::{ImportedQianfanOcrStem, import_qianfan_ocr_stem_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
 pub use vision::qwen4_vision::{
     ImportedQwen3_5Vision, ImportedQwen4Vision, import_qwen3_5_vision_checkpoint,
