@@ -1762,7 +1762,11 @@ pub(crate) enum DeviceCoverPolicy {
     WholeDevice(EpId),
     DeviceOnly(EpId),
     SuppliedHostCompiler,
-    AllowHostCompilerFork { host: EpId, device: EpId },
+    AllowHostCompilerFork {
+        host: EpId,
+        device: EpId,
+        optional: bool,
+    },
 }
 
 impl DeviceCoverPolicy {
@@ -2721,7 +2725,11 @@ impl SessionPlan {
             } => {
                 let decline = AutomaticDeviceCoverDecline {
                     whole_decline,
-                    allow_no_cover: matches!(policy, DeviceCoverPolicy::SuppliedHostCompiler),
+                    allow_no_cover: matches!(
+                        policy,
+                        DeviceCoverPolicy::SuppliedHostCompiler
+                            | DeviceCoverPolicy::AllowHostCompilerFork { optional: true, .. }
+                    ),
                 };
                 let mut completion = Self::complete_device_cuts(
                     graph,

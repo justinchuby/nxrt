@@ -861,6 +861,11 @@ fn build_ordered_with_policy(
                         {
                             // A working whole fallback still wins for symbolic
                             // sources. Only its preparation can authorize retry.
+                            if let Some(exec) =
+                                probe_host_root(&graph, &weights, cpu.as_ref(), &selected)?
+                            {
+                                return Ok(SessionPlan::direct_with_memory_owner(exec, cpu));
+                            }
                             let decline = match mixed::probe_ordinary_host_candidate(
                                 &graph,
                                 &weights,
@@ -883,7 +888,22 @@ fn build_ordered_with_policy(
                             ) {
                                 return Err(decline);
                             }
-                            return try_device_cover(false)?.ok_or(decline);
+                            if let Some(exec) = try_device_cover(false)? {
+                                return Ok(exec);
+                            }
+                            let mut selected = selected;
+                            selected.fallback_ep = None;
+                            return mixed::recover_sole_host_cover(
+                                &graph,
+                                &weights,
+                                ProviderPlacement {
+                                    ep: terminal_slot,
+                                    provider: cpu,
+                                },
+                                whole(Selection::Automatic),
+                                &selected,
+                                decline,
+                            );
                         }
                         Ok(Some(placement_summary)) => {
                             tracing::trace!(%placement_summary, "keeping the configured whole fallback without an eligible ordered Device retry");

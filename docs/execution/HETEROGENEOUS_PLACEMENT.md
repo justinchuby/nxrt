@@ -242,8 +242,11 @@ whole fallback without running legacy per-node discovery. This applies to
 unprepared custom-domain source as well as standard source. For known-rank
 symbolic tensors, a compile-only Host fallback still tries the whole graph
 first. Only a clean preparation decline permits a governed Device retry
-with proved fixed cuts; if no cover is admitted, the original decline is
-returned. Other unsupported geometry keeps the whole-fallback path.
+with proved fixed cuts. If no Device cover is available before compilation,
+the terminal fallback may still provide its own complete closed Host cover.
+A failure building an accepted cover is terminal. If neither cover is
+admitted, the original decline is returned. Other unsupported geometry
+keeps the whole-fallback path.
 `governed_rocm_recovers_private_symbols_after_whole_host_fallback_declines`
 exercises this path with the configured fallback in the final Host slot.
 Ordered Device/Host recovery keeps both original provider slots and requires

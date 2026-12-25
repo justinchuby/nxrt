@@ -585,19 +585,33 @@ fn build_sole_host_with_recovery(
             ) {
                 return Err(decline);
             }
-            tracing::trace!(%decline, "trying a complete Host cover after the sole compiler declined");
-            try_build_homogeneous_host_cover(
-                graph,
-                weights,
-                slot,
-                mode,
-                selected,
-                HomogeneousHostSearch::PreferWhole(&std::cell::OnceCell::new()),
-            )?
-            .ok_or(decline)
+            recover_sole_host_cover(graph, weights, slot, mode, selected, decline)
         }
         Err(failure) => Err(failure.into_error().into()),
     }
+}
+
+pub(super) fn recover_sole_host_cover(
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    slot: ProviderPlacement,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+    decline: SessionError,
+) -> Result<SessionPlan> {
+    if !can_recover_sole_host(graph, slot.provider.as_ref(), mode, selected) {
+        return Err(decline);
+    }
+    tracing::trace!(%decline, "trying a complete Host cover after the sole compiler declined");
+    try_build_homogeneous_host_cover(
+        graph,
+        weights,
+        slot,
+        mode,
+        selected,
+        HomogeneousHostSearch::PreferWhole(&std::cell::OnceCell::new()),
+    )?
+    .ok_or(decline)
 }
 
 pub(super) fn build_terminal_candidate(
@@ -774,6 +788,7 @@ fn certified_device_settings<'a>(
         DeviceCoverPolicy::AllowHostCompilerFork {
             host: EpId(0),
             device: EpId(1),
+            optional: false,
         }
     };
     if graph
@@ -1034,6 +1049,7 @@ pub(super) fn try_build_ordered_device_host_cover(
                 DeviceCoverPolicy::AllowHostCompilerFork {
                     host: completion.ep,
                     device: device_slot,
+                    optional: true,
                 },
                 whole_decline
                     .get()
@@ -1042,15 +1058,10 @@ pub(super) fn try_build_ordered_device_host_cover(
                     }),
             )
         };
-        match cover {
-            Ok(Some(cover)) => return Ok(Some(cover)),
-            Ok(None) => {}
-            Err(
-                error @ SessionError::Optimize(
-                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. },
-                ),
-            ) => tracing::trace!(%error, "ordered Device/Host coverage declined"),
-            Err(error) => return Err(error),
+        // Only admission can decline optional coverage. An error from an
+        // accepted Device/Host build must not admit another candidate.
+        if let Some(cover) = cover? {
+            return Ok(Some(cover));
         }
     }
     Ok(None)
