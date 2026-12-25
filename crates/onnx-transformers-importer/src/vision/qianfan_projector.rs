@@ -15,7 +15,7 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-const ENTRY: &str = "import_qianfan_ocr_vision_checkpoint";
+const ENTRY: &str = "import_qianfan_ocr_projected_vision_checkpoint";
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("qianfan_ocr").with_explicit_component(ENTRY);
 
@@ -55,7 +55,7 @@ struct Config {
     torch_dtype: Option<String>,
 }
 
-fn roles(mut contains: impl FnMut(&str) -> bool) -> Result<[&'static str; 3]> {
+pub(super) fn roles(mut contains: impl FnMut(&str) -> bool) -> Result<[&'static str; 3]> {
     let mut found = ROLE_LAYOUTS
         .into_iter()
         .filter(|[norm, _, _]| contains(&format!("{norm}.weight")));
@@ -65,6 +65,12 @@ fn roles(mut contains: impl FnMut(&str) -> bool) -> Result<[&'static str; 3]> {
         );
     };
     Ok(stems)
+}
+
+pub(super) fn role_keys(names: [&str; 3]) -> impl Iterator<Item = String> {
+    names
+        .into_iter()
+        .flat_map(|stem| ["weight", "bias"].map(|suffix| format!("{stem}.{suffix}")))
 }
 
 pub(super) fn open_visual_shard(
@@ -113,7 +119,54 @@ pub fn import_qianfan_ocr_projector_checkpoint(
         resolver::checkpoint_identity(&bytes)?.model_type == "qianfan_ocr",
         "Qianfan OCR projector requires the original qianfan_ocr parent config"
     );
-    let config: Config = serde_json::from_slice(&bytes)
+    let (source, names) = if directory
+        .join(INDEX)
+        .try_exists()
+        .context("inspect Qianfan OCR SafeTensors index")?
+    {
+        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
+            directory,
+            INDEX,
+            64 * 1024 * 1024,
+        )?)
+        .context("read original Qianfan OCR SafeTensors index")?;
+        let names = roles(|key| index.weight_map.contains_key(key))?;
+        let source = open_visual_shard(
+            directory,
+            &index,
+            &role_keys(names).collect::<Vec<_>>(),
+            admission.clone(),
+        )?;
+        (source, names)
+    } else {
+        let source = open_checkpoint_weights(directory, admission.clone())?;
+        let names = roles(|key| source.tensors().any(|(name, _)| name == key))?;
+        (source, names)
+    };
+    let projector = bind_projector(&bytes, &source, names)?;
+    let graph = projector
+        .build(options.graph_limits)
+        .context("build the Qianfan OCR patch projector with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "qianfan_ocr_projector",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedQianfanOcrProjector {
+        graph: artifact.into_parts().0,
+        weights,
+        input_grid: projector.grid.get(),
+        dtype: projector.dtype,
+    })
+}
+
+pub(super) fn bind_projector(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    [norm, first, second]: [&str; 3],
+) -> Result<RasterMlpProjector> {
+    let config: Config = serde_json::from_slice(bytes)
         .context("read Qianfan OCR projector geometry from the parent config")?;
     ensure!(
         config
@@ -173,30 +226,7 @@ pub fn import_qianfan_ocr_projector_checkpoint(
         declared_dtype(config.dtype.as_deref(), config.torch_dtype.as_deref())?,
     );
 
-    let (source, [norm, first, second]) = if directory
-        .join(INDEX)
-        .try_exists()
-        .context("inspect Qianfan OCR SafeTensors index")?
-    {
-        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
-            directory,
-            INDEX,
-            64 * 1024 * 1024,
-        )?)
-        .context("read original Qianfan OCR SafeTensors index")?;
-        let names = roles(|key| index.weight_map.contains_key(key))?;
-        let keys = names
-            .into_iter()
-            .flat_map(|stem| ["weight", "bias"].map(|suffix| format!("{stem}.{suffix}")))
-            .collect::<Vec<_>>();
-        let source = open_visual_shard(directory, &index, &keys, admission.clone())?;
-        (source, names)
-    } else {
-        let source = open_checkpoint_weights(directory, admission.clone())?;
-        let names = roles(|key| source.tensors().any(|(name, _)| name == key))?;
-        (source, names)
-    };
-    let mut r = Roles::new(&source, &format!("{norm}.weight"), declared)?;
+    let mut r = Roles::new(source, &format!("{norm}.weight"), declared)?;
     let dtype = r.dtype;
     ensure!(
         matches!(dtype, DataType::Float32 | DataType::BFloat16),
@@ -220,26 +250,12 @@ pub fn import_qianfan_ocr_projector_checkpoint(
         linear(second, output)?,
         Activation::GeluErf,
     )?;
-    let graph = RasterMlpProjector {
+    Ok(RasterMlpProjector {
         grid,
         channels,
         merge,
         dtype,
         norm,
         mlp,
-    }
-    .build(options.graph_limits)
-    .context("build the Qianfan OCR patch projector with standard ONNX opset 29")?;
-    let (artifact, weights) = bind_component(
-        "qianfan_ocr_projector",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedQianfanOcrProjector {
-        graph: artifact.into_parts().0,
-        weights,
-        input_grid: grid.get(),
-        dtype,
     })
 }
