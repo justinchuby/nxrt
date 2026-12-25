@@ -142,8 +142,13 @@ pub(super) fn try_build_ordered_host_cover(
         && requested
             .iter()
             .all(|slot| resident_device_plugin(slot.provider.as_ref()).is_none())
-        && let Some(plan) =
-            plan_ordered_with_host_compiler_fork(graph, weights, &providers, preparation, selected)?
+        && let Some(plan) = plan_ordered_with_host_compiler_forks(
+            graph,
+            weights,
+            &providers,
+            preparation,
+            selected,
+        )?
     {
         return build_host_candidate(
             plan,
@@ -189,7 +194,7 @@ pub(super) fn try_build_ordered_host_cover(
     )
 }
 
-fn plan_ordered_with_host_compiler_fork(
+fn plan_ordered_with_host_compiler_forks(
     graph: &Arc<Graph>,
     weights: &Arc<WeightStore>,
     providers: &[ProviderPlacement],
@@ -202,64 +207,90 @@ fn plan_ordered_with_host_compiler_fork(
     else {
         return Ok(None);
     };
-    let registration = &providers[index];
     if !providers[..index]
         .iter()
         .any(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
         || !crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-        || providers[..=index].iter().any(|slot| {
-            !crate::placement::allows_implicit_host_compiler(slot.provider.as_ref())
-                || crate::placement::has_governed_host_resources(slot.provider.as_ref())
-        })
     {
         return Ok(None);
     }
-    // Prepare the first requested slot without a compiler only if discovery
-    // reaches uncovered work after retaining the earlier providers' offers.
-    let mut candidates = providers[..=index].to_vec();
-    let prepare = || {
-        let compiler =
-            optional_host_compiler(&registration.provider, weights, &selected.load_limits)?;
-        if let Some(compiler) = &compiler {
-            crate::placement::validate_unrestricted_host_compiler(
-                registration.ep,
-                &registration.provider,
-                compiler,
-            )?;
+    let prepared: Vec<_> = (0..providers.len())
+        .map(|_| std::cell::OnceCell::new())
+        .collect();
+    let prepare = |index: usize| {
+        let slot = &providers[index];
+        if !crate::placement::allows_implicit_host_compiler(slot.provider.as_ref())
+            || crate::placement::has_governed_host_resources(slot.provider.as_ref())
+        {
+            return Ok(None);
         }
-        Ok(compiler)
+        if slot.provider.host_region_compiler().is_some() {
+            return Ok(Some(slot));
+        }
+        let Some(compiler) =
+            optional_host_compiler(&slot.provider, weights, &selected.load_limits)?
+        else {
+            return Ok(None);
+        };
+        crate::placement::validate_unrestricted_host_compiler(slot.ep, &slot.provider, &compiler)?;
+        Ok(Some(prepared[index].get_or_init(|| ProviderPlacement {
+            ep: slot.ep,
+            provider: compiler,
+        })))
     };
-    match crate::hetero::plan_ordered_host_cover(
+    let regions = match crate::hetero::discover_ordered_host_cover_with_compilers(
         graph,
-        &mut candidates,
+        providers,
         weights,
         &selected.load_limits,
         selected.model_path.as_deref(),
-        preparation,
-        Some(&prepare),
+        index,
+        &prepare,
     ) {
-        Ok(Some(mut plan))
-            if plan
-                .partitions
-                .iter()
-                .any(|region| region.ep == registration.ep)
-                && plan
-                    .partitions
-                    .iter()
-                    .any(|region| region.ep != registration.ep) =>
-        {
-            plan.bind_host_compiler_forks(vec![HostCompilerFork {
-                ep: registration.ep,
-                registration: Arc::downgrade(&registration.provider),
-                compiler: Arc::clone(&candidates[index].provider),
-            }]);
-            Ok(Some(plan))
-        }
-        Ok(_)
+        Ok(Some(regions)) => regions,
+        Ok(None)
         | Err(
             SessionError::UnsupportedOp { .. }
             | SessionError::HeterogeneousExecutionUnsupported { .. },
-        ) => Ok(None),
+        ) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let Some(first) = regions.first() else {
+        return Ok(None);
+    };
+    if regions.iter().all(|region| region.ep == first.ep) {
+        return Ok(None);
+    }
+    let mut candidates = providers.to_vec();
+    let mut forks = Vec::new();
+    for (candidate, fork) in candidates.iter_mut().zip(prepared) {
+        if let Some(fork) = fork.into_inner()
+            && regions.iter().any(|region| region.ep == fork.ep)
+        {
+            forks.push(HostCompilerFork {
+                ep: fork.ep,
+                registration: Arc::downgrade(&candidate.provider),
+                compiler: Arc::clone(&fork.provider),
+            });
+            *candidate = fork;
+        }
+    }
+    if forks.is_empty() {
+        return Ok(None);
+    }
+    match bind_discovered_host_cover(
+        graph,
+        regions,
+        &candidates,
+        weights,
+        selected.model_path.as_deref(),
+        preparation,
+    ) {
+        Ok(mut plan) => {
+            plan.bind_host_compiler_forks(forks);
+            Ok(Some(plan))
+        }
+        Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => Ok(None),
         Err(error) => Err(error),
     }
 }
