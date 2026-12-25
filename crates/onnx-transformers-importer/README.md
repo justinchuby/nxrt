@@ -953,7 +953,11 @@ the input and keep their mask bits set, as the checkpoint specifies.
 `import_embedding_gemma2_media_projector_checkpoint` imports the audio or
 shared image/video connector separately. Feed valid, selected tower rows as
 `media_features` in the returned dtype; `projected_features` returns
-text-width rows. Media towers and placeholder replacement are not included.
+text-width rows. For multimodal sentence embeddings, pass those rows to
+`import_embedding_gemma2_media_sentence_checkpoint` as `image_features`,
+`video_features`, or `audio_features`, one row per matching placeholder in
+token order. Supply a zero-row tensor for unused modalities. Media towers
+and preprocessing remain separate.
 
 ## Descriptor matching
 

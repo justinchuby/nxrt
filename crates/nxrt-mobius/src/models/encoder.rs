@@ -441,6 +441,12 @@ pub struct EncoderRequestPorts {
     pub positions: EncoderPositions,
 }
 
+pub struct MediaPlaceholder<'a> {
+    pub name: &'a str,
+    pub token_id: i64,
+    pub dtype: DataType,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub enum EncoderPositions {
     #[default]
@@ -794,6 +800,7 @@ impl NonCausalEncoder {
             EncoderRequestPorts::default(),
             context_limit,
             limits,
+            &[],
         )
     }
 
@@ -808,6 +815,24 @@ impl NonCausalEncoder {
             ports,
             context_limit,
             limits,
+            &[],
+        )
+    }
+
+    /// Replace selected token rows with caller-supplied text-width feature rows.
+    pub fn build_with_media_ports(
+        &self,
+        ports: EncoderRequestPorts,
+        media: &[MediaPlaceholder<'_>],
+        context_limit: Option<std::num::NonZeroUsize>,
+        limits: Limits,
+    ) -> Result<BuiltEncoderModel> {
+        self.build_with_ports(
+            nxrt_metadata::SequenceInputKind::TokenIds,
+            ports,
+            context_limit,
+            limits,
+            media,
         )
     }
 
@@ -817,6 +842,7 @@ impl NonCausalEncoder {
         ports: EncoderRequestPorts,
         context_limit: Option<std::num::NonZeroUsize>,
         limits: Limits,
+        media: &[MediaPlaceholder<'_>],
     ) -> Result<BuiltEncoderModel> {
         let _ = self.max_inline_bytes;
         if ports.token_type_ids && self.def.token_types.is_none() {
@@ -864,6 +890,27 @@ impl NonCausalEncoder {
             .attention_mask
             .then(|| graph.input("attention_mask", DataType::Int64, token_shape.clone()))
             .transpose()?;
+        let mut feature_rows = Vec::with_capacity(media.len());
+        for (i, port) in media.iter().enumerate() {
+            if usize::try_from(port.token_id).map_or(true, |id| id >= self.def.input_vocab)
+                || media[..i].iter().any(|p| p.token_id == port.token_id)
+                || !matches!(
+                    port.dtype,
+                    DataType::Float32 | DataType::BFloat16 | DataType::Float16
+                )
+            {
+                return Err(bad(format!(
+                    "media port {:?} needs a unique in-vocabulary placeholder ID and floating rows",
+                    port.name
+                )));
+            }
+            let rows = graph.symbol(&format!("media_rows_{i}"))?;
+            feature_rows.push(graph.input(
+                port.name,
+                port.dtype,
+                vec![rows, self.def.hidden.into()],
+            )?);
+        }
         let token_type_ids = ports
             .token_type_ids
             .then(|| graph.input("token_type_ids", DataType::Int64, token_shape))
@@ -1013,6 +1060,16 @@ impl NonCausalEncoder {
             let mask = op.cast(mask, DataType::Float32)?;
             let mask = op.onnx("Unsqueeze", &[(&mask).into(), Input::Ints(&[-1])], &[])?;
             x = op.mul(&x, &mask)?;
+        }
+
+        for (port, rows) in media.iter().zip(&feature_rows) {
+            x = super::embedding::replace_token_rows(
+                &mut graph.ops(),
+                &seq_port,
+                x,
+                port.token_id,
+                rows,
+            )?;
         }
 
         // Optional EmbeddingGemma2 per-layer input projection: [1, seq, n_layer, n_embd_per_layer]
