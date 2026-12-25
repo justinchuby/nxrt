@@ -3682,13 +3682,17 @@ pub(crate) mod domain_tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn compile_device_fixture(label: &str, source: &str) -> (impl Drop, PathBuf) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+        let fixture = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        // Bazel exposes the checkout as read-only and grants a private test
-        // directory. Keep Cargo's existing build location for local fixtures.
+        // Separate images keep C statics private even when parallel tests share a label.
+        // Bazel's checkout is read-only, so use its writable test directory when supplied.
         let dir = std::env::var_os("TEST_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| manifest.join("target"))
-            .join(format!("device-{label}-{}", std::process::id()));
+            .join(format!("device-{label}-{}-{fixture}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {
