@@ -1145,10 +1145,15 @@ enum HostCandidatePreparation<'a, 'b> {
     Terminal(&'b dyn Fn() -> Result<&'a ProviderPlacement>),
     Requested {
         first_fork: usize,
+        has_terminal: bool,
         prepare: &'b PrepareRequestedHost<'a>,
     },
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Ordered discovery binds source, limits, and the lazy compiler boundary"
+)]
 pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
     graph: &Graph,
     providers: &'a [ProviderPlacement],
@@ -1156,6 +1161,7 @@ pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     first_fork: usize,
+    has_terminal: bool,
     prepare: &PrepareRequestedHost<'a>,
 ) -> Result<Option<Vec<Partition>>> {
     discover_host_region_cover(
@@ -1167,6 +1173,7 @@ pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
         HostOfferMode::PreferWhole,
         Some(HostCandidatePreparation::Requested {
             first_fork,
+            has_terminal,
             prepare,
         }),
     )
@@ -5113,6 +5120,7 @@ fn select_priority_regions<'a>(
             .as_ref()
             .is_some_and(|discovery| !matches!(discovery.mode, HostOfferMode::All)))
     .then(Vec::new);
+    let mut retained_requested_fork = false;
     for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
@@ -5123,6 +5131,18 @@ fn select_priority_regions<'a>(
             Some(HostCandidatePreparation::Requested { first_fork, .. }) if *first_fork == index
         );
         let first_fork_completion = first_fork && !regions.is_empty();
+        let has_terminal = matches!(
+            &prepare,
+            Some(HostCandidatePreparation::Requested {
+                has_terminal: true,
+                ..
+            })
+        );
+        let end_of_requested = has_terminal && index + 2 == providers.len();
+        let is_terminal = has_terminal && last;
+        let is_requested_fork = !is_terminal
+            && matches!(&prepare, Some(HostCandidatePreparation::Requested { .. }))
+            && slot.provider.host_region_compiler().is_none();
         let slot = match &prepare {
             Some(HostCandidatePreparation::Terminal(prepare)) if last => {
                 if regions.is_empty() {
@@ -5132,12 +5152,17 @@ fn select_priority_regions<'a>(
                 prepare()?
             }
             Some(HostCandidatePreparation::Requested { prepare, .. }) => {
+                if is_terminal {
+                    if !retained_requested_fork {
+                        return Ok(PriorityRegionSelection::NoRetainedRegion);
+                    }
+                    // Requested recovery already ran. The fallback can only
+                    // complete the regions we retained, not replace them.
+                    recovery_batches = None;
+                }
                 // The leading slot may seed a split. A later fork only
                 // completes retained work, and cannot skip an unavailable slot.
-                if index != 0
-                    && regions.is_empty()
-                    && slot.provider.host_region_compiler().is_none()
-                {
+                if index != 0 && regions.is_empty() && is_requested_fork {
                     return Ok(PriorityRegionSelection::NoRetainedRegion);
                 }
                 let Some(prepared) = prepare(index)? else {
@@ -5231,12 +5256,13 @@ fn select_priority_regions<'a>(
                 &regions,
                 &covered,
                 offers.iter(),
-                (last || first_fork_completion)
+                (last || first_fork_completion || end_of_requested)
                     .then_some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
             )?;
             if index == 0 && first_fork && selected.is_empty() {
                 return Ok(PriorityRegionSelection::NoRetainedRegion);
             }
+            retained_requested_fork |= is_requested_fork && !selected.is_empty();
             for offer in selected {
                 for id in &offer.node_ids {
                     covered.insert(*id);
@@ -5253,7 +5279,7 @@ fn select_priority_regions<'a>(
                 });
                 // Give the original single-fork prefix its existing recovery
                 // opportunity before consulting later registrations.
-                if first_fork_completion
+                if (first_fork_completion || end_of_requested)
                     && !last
                     && let Some(recovered) = recover_priority_host_cover(
                         graph,
