@@ -15,7 +15,7 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
-const ENTRY: &str = "import_qianfan_ocr_projector_checkpoint";
+const ENTRY: &str = "import_qianfan_ocr_vision_checkpoint";
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("qianfan_ocr").with_explicit_component(ENTRY);
 
