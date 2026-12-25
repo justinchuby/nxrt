@@ -4462,7 +4462,7 @@ fn select_host_offers<'a>(
         }
         let mut by_node = HashMap::<_, Vec<_>>::new();
         let mut seen = HashSet::new();
-        for offer in eligible().filter(|offer| seen.insert(host_search_offer_key(offer))) {
+        for offer in eligible().filter(|offer| seen.insert(host_invocation_key(offer))) {
             for &node in &offer.node_ids {
                 by_node.entry(node).or_default().push(offer);
             }

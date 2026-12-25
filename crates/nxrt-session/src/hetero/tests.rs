@@ -15798,6 +15798,9 @@ fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
         SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
     };
     let mut offers = vec![claim(&nodes[..2]); 80];
+    for (index, offer) in offers.iter_mut().enumerate().skip(1) {
+        offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(index as u64)]));
+    }
     offers.extend([claim(&nodes[..1]), claim(&nodes[1..])]);
     let selected = select_host_offers(
         &ports,
@@ -15814,7 +15817,7 @@ fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
             .map(|offer| offer.node_ids.as_slice())
             .collect::<Vec<_>>(),
         [&ids[..1], &ids[1..]],
-        "identical dead-end prefixes must not hide a complete cover",
+        "identical dead-end invocations must not hide a complete cover",
     );
 }
 
