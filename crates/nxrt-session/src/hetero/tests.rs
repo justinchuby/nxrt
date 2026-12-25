@@ -15655,6 +15655,12 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
         let primary_queries = ModelPathLog::default();
         primary.host_model_paths = Some(primary_queries.clone());
         let mut first = vec![offer(&order[..2])];
+        if alternate == Some(0) && !exclusive && independent_tail {
+            first.extend((1..80).map(|bytes| SourceRegionClaim {
+                lowered_work: Some(Arc::from([KernelStructure::from_bytes(bytes)])),
+                ..offer(&order[..2])
+            }));
+        }
         if let Some(alternate) = alternate {
             first.push(offer(&order[alternate..=alternate]));
         }
@@ -15874,6 +15880,89 @@ fn priority_host_recovery_tries_the_gap_before_optional_cuts() {
     assert_eq!(head.nodes, nodes[..1]);
     assert_eq!(tail.ep, EpId(1));
     assert_eq!(tail.nodes, nodes[1..]);
+}
+
+#[test]
+fn priority_host_recovery_keeps_pivot_order_when_deduplicating_invocations() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    graph.add_input(input);
+    let nodes: Vec<_> = (0..9)
+        .map(|index| {
+            let output =
+                graph.create_named_value(format!("y{index}"), DataType::Float32, static_shape([4]));
+            graph.add_output(output);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Relu",
+                vec![Some(input)],
+                vec![output],
+            ))
+        })
+        .collect();
+    let graph = Arc::new(graph);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |members: &[NodeId]| {
+        let indices: Vec<_> = members
+            .iter()
+            .map(|&id| view.node_index(id).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &indices, |index| indices.contains(&index))
+    };
+    let greedy = offer(&[nodes[0], nodes[8]]);
+    let repeat = SourceRegionClaim {
+        lowered_work: Some(Arc::from([KernelStructure::from_bytes(16)])),
+        ..greedy.clone()
+    };
+    let flexible = nodes[1..7].iter().map(|&id| offer(&[id]));
+    let mut primary = AcceleratorEp::new(Vec::new());
+    primary.host_model_paths = Some(ModelPathLog::default());
+    primary.host_offers = Some(
+        [greedy, repeat, offer(&nodes[..1])]
+            .into_iter()
+            .chain(flexible.clone())
+            .collect(),
+    );
+    let gap = offer(&nodes[7..]);
+    let mut other_order = gap.clone();
+    other_order.output_values.reverse();
+    let mut terminal = AcceleratorEp::new(Vec::new());
+    terminal.host_model_paths = Some(ModelPathLog::default());
+    terminal.host_retained_offers = Some(Vec::new());
+    terminal.host_offers = Some([gap, other_order].into_iter().chain(flexible).collect());
+    let mut providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(primary),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(terminal),
+        },
+    ];
+    // Moving node 0 ahead of the mandatory gap after deduplication would
+    // spend the trial budget on all the flexible choices below its dead end.
+    let plan = plan_ordered_host_cover(
+        &graph,
+        &mut providers,
+        &weights(),
+        &OnnxLoadLimits::default(),
+        None,
+        Default::default(),
+        None,
+    )
+    .unwrap()
+    .expect("dropping estimate variants must not make the valid cover unreachable");
+    assert_eq!(
+        plan.node_placement,
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| (id, EpId(u32::from(index >= 7))))
+            .collect()
+    );
 }
 
 #[test]
