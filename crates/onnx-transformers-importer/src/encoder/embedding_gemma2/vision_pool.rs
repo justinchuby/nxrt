@@ -1,10 +1,16 @@
 use super::PARENT_TYPE;
-use crate::{CONFIG, ImportOptions, config::declared_dtype, read_checkpoint_metadata, resolver};
+use super::{vision_encoder::bind_encoder, vision_stem::bind_stem};
+use crate::{
+    CONFIG, ComponentArtifact, ImportOptions, bind_component, config::declared_dtype,
+    open_checkpoint_weights, read_checkpoint_metadata, resolver,
+};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
+use nxrt_loader::WeightStore;
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::position_pool::PositionPool;
 use serde::Deserialize;
-use std::{num::NonZeroUsize, path::Path};
+use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 #[derive(Deserialize)]
 struct Parent {
@@ -29,6 +35,11 @@ pub struct ImportedEmbeddingGemma2VisionPool {
     pub graph: Graph,
     pub dtype: DataType,
     pub width: NonZeroUsize,
+    geometry: PoolGeometry,
+}
+
+struct PoolGeometry {
+    width: NonZeroUsize,
     kernel: NonZeroUsize,
     position_count: NonZeroUsize,
 }
@@ -36,6 +47,18 @@ pub struct ImportedEmbeddingGemma2VisionPool {
 impl ImportedEmbeddingGemma2VisionPool {
     /// Check coordinate geometry and bound the pooling membership matrix.
     pub fn validate_inputs(
+        &self,
+        shape: [usize; 3],
+        positions: &[[i64; 2]],
+        max_pool_elements: usize,
+    ) -> Result<()> {
+        self.geometry
+            .validate_inputs(shape, positions, max_pool_elements)
+    }
+}
+
+impl PoolGeometry {
+    fn validate_inputs(
         &self,
         shape: [usize; 3],
         positions: &[[i64; 2]],
@@ -104,11 +127,24 @@ pub fn import_embedding_gemma2_vision_pool_checkpoint(
         "EmbeddingGemma 2 spatial pooling does not take a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let (pool, geometry) = pool_config(&bytes)?;
+    let graph = pool
+        .build(options.graph_limits)
+        .context("build the EmbeddingGemma 2 vision spatial readout")?;
+    Ok(ImportedEmbeddingGemma2VisionPool {
+        graph,
+        dtype: pool.dtype,
+        width: pool.hidden,
+        geometry,
+    })
+}
+
+fn pool_config(bytes: &[u8]) -> Result<(PositionPool, PoolGeometry)> {
     ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == PARENT_TYPE,
+        resolver::checkpoint_identity(bytes)?.model_type == PARENT_TYPE,
         "EmbeddingGemma 2 spatial pooling requires the original parent config"
     );
-    let parent: Parent = serde_json::from_slice(&bytes)
+    let parent: Parent = serde_json::from_slice(bytes)
         .context("read the original EmbeddingGemma 2 vision pooling config")?;
     let vision = parent.vision_config;
     ensure!(
@@ -126,18 +162,99 @@ pub fn import_embedding_gemma2_vision_pool_checkpoint(
             parent.torch_dtype.as_deref(),
         )?)
         .context("EmbeddingGemma 2 spatial pooling needs the original vision dtype declaration")?;
-    let graph = PositionPool {
-        hidden: vision.hidden_size,
-        kernel: vision.pooling_kernel_size,
-        dtype,
+    Ok((
+        PositionPool {
+            hidden: vision.hidden_size,
+            kernel: vision.pooling_kernel_size,
+            dtype,
+        },
+        PoolGeometry {
+            width: vision.hidden_size,
+            kernel: vision.pooling_kernel_size,
+            position_count: vision.position_embedding_size,
+        },
+    ))
+}
+
+pub struct ImportedEmbeddingGemma2VisionTower {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+    pub patch_size: NonZeroUsize,
+    patch_width: usize,
+    heads: NonZeroUsize,
+    geometry: PoolGeometry,
+}
+
+impl ImportedEmbeddingGemma2VisionTower {
+    /// Check patch shape, XY coordinates and the two dense workspace budgets.
+    pub fn validate_inputs(
+        &self,
+        shape: [usize; 3],
+        positions: &[[i64; 2]],
+        max_attention_elements: usize,
+        max_pool_elements: usize,
+    ) -> Result<()> {
+        let [batch, patches, pixels] = shape;
+        ensure!(
+            pixels == self.patch_width,
+            "EmbeddingGemma 2 vision tower expects {} pixel channels per RGB patch, got {pixels}",
+            self.patch_width
+        );
+        self.geometry.validate_inputs(
+            [batch, patches, self.geometry.width.get()],
+            positions,
+            max_pool_elements,
+        )?;
+        ensure!(
+            positions
+                .len()
+                .checked_mul(patches)
+                .and_then(|n| n.checked_mul(self.heads.get()))
+                .is_some_and(|n| n <= max_attention_elements),
+            "EmbeddingGemma 2 dense vision attention exceeds the {max_attention_elements}-element budget; split the batch"
+        );
+        Ok(())
     }
-    .build(options.graph_limits)
-    .context("build the EmbeddingGemma 2 vision spatial readout")?;
-    Ok(ImportedEmbeddingGemma2VisionPool {
-        graph,
-        dtype,
-        width: vision.hidden_size,
-        kernel: vision.pooling_kernel_size,
-        position_count: vision.position_embedding_size,
+}
+
+/// Import patch projection, axial transformer and spatial pooling as one graph.
+/// Pass Float32 RGB patches in `[0, 1]` and Int64 XY coordinates. The packed
+/// `last_hidden_state` output feeds the standalone vision connector.
+pub fn import_embedding_gemma2_vision_tower_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEmbeddingGemma2VisionTower> {
+    ensure!(
+        options.context_limit.is_none(),
+        "EmbeddingGemma 2 vision tower does not take a text context_limit"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let (pool, geometry) = pool_config(&bytes)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (stem, patch_size, _, stem_prefix) = bind_stem(&bytes, &source)?;
+    let (encoder, encoder_prefix) = bind_encoder(&bytes, &source)?;
+    ensure!(
+        stem_prefix.strip_suffix("patch_embedder.") == encoder_prefix.strip_suffix("encoder."),
+        "EmbeddingGemma 2 patch embedder and encoder must belong to the same original vision tower namespace"
+    );
+    let graph = encoder
+        .build_tower(&stem, &pool, options.graph_limits)
+        .context("build the EmbeddingGemma 2 vision tower with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "embedding_gemma2_vision_tower",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedEmbeddingGemma2VisionTower {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype: encoder.dtype,
+        patch_size,
+        patch_width: stem.projection.input_width(),
+        heads: encoder.heads,
+        geometry,
     })
 }

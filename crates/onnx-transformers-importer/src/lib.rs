@@ -114,7 +114,9 @@ pub use encoder::embedding_gemma2::vision_encoder::{
     ImportedEmbeddingGemma2VisionEncoder, import_embedding_gemma2_vision_encoder_checkpoint,
 };
 pub use encoder::embedding_gemma2::vision_pool::{
-    ImportedEmbeddingGemma2VisionPool, import_embedding_gemma2_vision_pool_checkpoint,
+    ImportedEmbeddingGemma2VisionPool, ImportedEmbeddingGemma2VisionTower,
+    import_embedding_gemma2_vision_pool_checkpoint,
+    import_embedding_gemma2_vision_tower_checkpoint,
 };
 pub use encoder::embedding_gemma2::vision_stem::{
     ImportedEmbeddingGemma2VisionStem, import_embedding_gemma2_vision_stem_checkpoint,

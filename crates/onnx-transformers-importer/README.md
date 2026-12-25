@@ -967,6 +967,10 @@ Int64 `pixel_position_ids`, returning `patch_embeddings` in the original dtype.
 `import_embedding_gemma2_vision_encoder_checkpoint` takes those patch
 embeddings and the same XY positions, returning `patch_hidden_states` for
 the spatial pool. Validate the dense attention budget before running.
+`import_embedding_gemma2_vision_tower_checkpoint` combines these three stages:
+pass `pixel_values` and `pixel_position_ids` once and feed its packed
+`last_hidden_state` to the vision connector as `media_features`. Call the tower's
+`validate_inputs` with both the attention and pooling element budgets first.
 `import_embedding_gemma2_audio_stem_checkpoint` imports the two-layer
 audio subsampler. It takes Float32 log-mel `input_features` and Bool
 `input_features_mask`, emitting checkpoint-precision `audio_embeddings`
