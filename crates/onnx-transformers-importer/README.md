@@ -873,8 +873,11 @@ uncropped transpose-convolution samples, matching the source stereo profile.
 the original Float32 Higgs Audio V2 tokenizer. Feed Int64 `audio_codes` as
 `[batch, codebooks, frames]`, using the full source codebook stack or a
 selected prefix. The graph returns unclipped mono `audio_values` as
-`[batch, 1, frames * hop_length]`. Latent encoding and text/audio generation
-are not part of this import.
+`[batch, 1, frames * hop_length]`.
+`import_higgs_audio_v2_quantizer_checkpoint` produces these codes from
+aligned Float32 `acoustic_latents` and `semantic_latents` shaped
+`[batch, channels, frames]`. The waveform encoders and text/audio generation
+remain separate.
 
 `import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer
 HiFi-GAN generator weights from dense SafeTensors. It accepts current and
