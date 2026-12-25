@@ -361,9 +361,10 @@ can prove changed nodes inside its private control-flow bodies without
 querying those bodies as standalone graphs.
 After strict conversion, explicit placement controls can select a closed
 cover from an eligible compile-only Host cohort on the converted source.
-Those compilers must preserve the converted opset imports. The conversion
-evidence check still uses the configured provider order before the placement
-planner applies pins and exclusions.
+Those compilers must preserve the converted opset imports. On unprepared
+standard source, when exclusivity or effective exclusions leave one eligible
+compile-only Host owner, the conversion evidence comes from that owner alone.
+Other cases still use the configured provider order before region placement.
 Opt-in compiled Host placement proves provider coverage
 by selecting a complete cover of the converted source instead of probing
 changed nodes individually.

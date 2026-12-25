@@ -1229,20 +1229,55 @@ impl PlacementPlanner {
     }
 
     fn hard_constraints(&self) -> Result<HardPlacementConstraints<'_>> {
-        let phase = self.control.phase;
-        let phase_ov = self.control.phase_overrides.get(&phase.kind());
-        let mut excluded = self.control.excluded_eps.clone();
-        let mut pins: Vec<_> = self.control.pinned_regions.iter().collect();
-        if let Some(ov) = phase_ov {
-            excluded.extend(ov.excluded_eps.iter().copied());
-            pins.extend(&ov.pinned_regions);
-        }
         let known_eps: BTreeSet<_> = self
             .candidates
             .iter()
             .map(|candidate| candidate.ep)
             .collect();
-        let exclusive = self.control.require_exclusive;
+        Self::resolve_hard_constraints(&self.control, &known_eps)
+    }
+
+    pub(super) fn fixed_host_conversion_owner<'a>(
+        providers: &'a crate::ExecutionProviderOrder,
+        control: &PlacementControl,
+    ) -> Result<Option<&'a crate::Provider>> {
+        let registered = std::iter::once(&providers.primary).chain(&providers.additional);
+        if providers.additional.is_empty()
+            || control.shared_weight_group.is_some()
+            || (control.require_exclusive.is_none()
+                && !Self::supports_region_cover_preferences(control))
+            || !registered
+                .clone()
+                .all(|provider| compile_only_host_compiler(provider.as_ref()))
+        {
+            return Ok(None);
+        }
+        let known_eps = registered
+            .clone()
+            .zip(0..)
+            .map(|(_, index)| EpId(index))
+            .collect();
+        let constraints = Self::resolve_hard_constraints(control, &known_eps)?;
+        let mut allowed = registered
+            .zip(0..)
+            .filter(|(_, index)| constraints.allows_provider(EpId(*index)))
+            .map(|(provider, _)| provider);
+        let first = allowed.next();
+        Ok(first.filter(|_| allowed.next().is_none()))
+    }
+
+    fn resolve_hard_constraints<'a>(
+        control: &'a PlacementControl,
+        known_eps: &BTreeSet<EpId>,
+    ) -> Result<HardPlacementConstraints<'a>> {
+        let phase_ov = control.phase_overrides.get(&control.phase.kind());
+        let mut excluded = control.excluded_eps.clone();
+        let mut pins: Vec<_> = control.pinned_regions.iter().collect();
+        if let Some(ov) = phase_ov {
+            excluded.extend(ov.excluded_eps.iter().copied());
+            pins.extend(&ov.pinned_regions);
+        }
+        let exclusive = control.require_exclusive;
         if let Some(required) = exclusive {
             if !known_eps.contains(&required) {
                 return Err(SessionError::Internal(format!(
@@ -1315,14 +1350,16 @@ impl PlacementPlanner {
     }
 
     fn has_supported_region_cover_preferences(&self) -> bool {
-        self.control.shared_weight_group.is_none()
-            && self.control.latency_vs_memory_bias
-                == PlacementControl::default().latency_vs_memory_bias
-            && self.control.kv_placement == KvPlacementPreference::Auto
-            && self
-                .control
+        Self::supports_region_cover_preferences(&self.control)
+    }
+
+    fn supports_region_cover_preferences(control: &PlacementControl) -> bool {
+        control.shared_weight_group.is_none()
+            && control.latency_vs_memory_bias == PlacementControl::default().latency_vs_memory_bias
+            && control.kv_placement == KvPlacementPreference::Auto
+            && control
                 .phase_overrides
-                .get(&self.control.phase.kind())
+                .get(&control.phase.kind())
                 .is_none_or(|ov| ov.latency_vs_memory_bias.is_none() && ov.kv_placement.is_none())
     }
 
