@@ -41,8 +41,8 @@ use nxrt_memory_governor::MemoryGovernor;
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
-    DeviceBuild, DeviceHostTrialOrder, HeterogeneousPlan, HostPinReservations, HostRegionOffers,
-    MixedHostWorkCache, ProviderPlacement, plan_assigned,
+    DeviceBuild, DeviceHostTrialOrder, HeterogeneousPlan, HostCoverSearchPolicy,
+    HostPinReservations, HostRegionOffers, MixedHostWorkCache, ProviderPlacement, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -1083,6 +1083,10 @@ impl PlacementPlanner {
         self
     }
 
+    pub(crate) fn control(&self) -> &PlacementControl {
+        &self.control
+    }
+
     fn hard_constraints(&self) -> Result<HardPlacementConstraints<'_>> {
         let phase = self.control.phase;
         let phase_ov = self.control.phase_overrides.get(&phase.kind());
@@ -1822,34 +1826,17 @@ impl PlacementPlanner {
             &whole_program_owners
         };
         let allow_split = can_compete && fixed_owner.is_none() && !compare_whole_programs;
-        let search = |offers: &HostRegionOffers| {
-            offers.search_with_constraints(
-                self,
-                &constraints,
+        let selected = offers.search_with_recovery(
+            self,
+            &constraints,
+            HostCoverSearchPolicy {
                 allow_split,
                 reserved_whole_owners,
                 priority_only,
-                |_| Ok(true),
-            )
-        };
-        let mut selected = search(&offers);
-        if allow_split
-            && region_only_admission
-            && !ownership_pinned
-            && !constraints.pinned_nodes.is_empty()
-            && matches!(
-                &selected,
-                Err(SessionError::HeterogeneousExecutionUnsupported { .. })
-            )
-        {
-            // Partial pins may already fit a fused offer. Only revisit
-            // discovery if no complete closed cover could honor them.
-            let refined = offers.retry_around_partial_pins(self.control.clone(), admits_members)?;
-            match search(&refined) {
-                Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {}
-                result => selected = result,
-            }
-        }
+            },
+            (region_only_admission && !ownership_pinned).then_some(admits_members),
+            |_| Ok(true),
+        );
         match selected {
             Ok(selected) => {
                 if requires_priced_cover

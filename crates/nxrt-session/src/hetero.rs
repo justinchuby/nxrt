@@ -3119,6 +3119,13 @@ pub(crate) enum HostPinReservations {
     IncludePartial,
 }
 
+pub(crate) struct HostCoverSearchPolicy<'a> {
+    pub allow_split: bool,
+    pub reserved_whole_owners: &'a BTreeSet<EpId>,
+    /// Keep the first admitted cover without requesting optional work estimates.
+    pub priority_only: bool,
+}
+
 type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
 
 struct RankedHostCover {
@@ -3506,7 +3513,7 @@ impl HostRegionOffers {
         })
     }
 
-    pub(crate) fn retry_around_partial_pins(
+    fn retry_around_partial_pins(
         &self,
         control: PlacementControl,
         admits_members: impl Fn(EpId, &[NodeId]) -> bool,
@@ -3749,72 +3756,80 @@ impl HostRegionOffers {
         control: PlacementControl,
         allow_split: bool,
         retry_partial_pins: bool,
-        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+        admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
-        let retry_control =
-            (retry_partial_pins && allow_split && self.source.subgraphs().is_empty())
-                .then(|| control.clone());
         let planner = PlacementPlanner::new(self.candidates.clone())
             .with_cost_model(model)
             .with_control(control);
         let constraints = planner.host_cover_constraints(&self.source)?;
-        let mut reached_admission = false;
-        let selected = self.search_with_constraints(
+        self.search_with_recovery(
             &planner,
             &constraints,
-            allow_split,
-            &BTreeSet::new(),
-            false,
-            |plan| {
-                reached_admission = true;
-                admit_resources(plan)
-            },
-        );
-        if let Some(control) = retry_control
-            && !reached_admission
-            && constraints.has_partial_pins(self.source.num_nodes())
-            && matches!(
-                &selected,
-                Err(SessionError::HeterogeneousExecutionUnsupported { .. })
-            )
-        {
-            let refined = self.retry_around_partial_pins(control, |_, _| true)?;
-            // Keep the original mismatch if the retry still finds no cover,
-            // but never hide a resource veto or error on a newly found cover.
-            let retried = refined.search_with_constraints(
-                &planner,
-                &constraints,
+            HostCoverSearchPolicy {
                 allow_split,
-                &BTreeSet::new(),
-                false,
-                |plan| {
-                    reached_admission = true;
-                    admit_resources(plan)
-                },
-            );
-            if reached_admission
-                || !matches!(
-                    &retried,
-                    Err(SessionError::HeterogeneousExecutionUnsupported { .. })
-                )
-            {
-                return retried;
-            }
-        }
-        selected
+                reserved_whole_owners: &BTreeSet::new(),
+                priority_only: false,
+            },
+            retry_partial_pins.then_some(|_, _: &[NodeId]| true),
+            admit_resources,
+        )
     }
 
-    /// With `priority_only`, keep the first admitted cover and do not request
-    /// optional work estimates from providers.
-    pub(crate) fn search_with_constraints(
+    pub(crate) fn search_with_recovery(
         &self,
         planner: &PlacementPlanner,
         constraints: &crate::placement::HostCoverConstraints<'_>,
-        allow_split: bool,
-        reserved_whole_owners: &BTreeSet<EpId>,
-        priority_only: bool,
+        policy: HostCoverSearchPolicy<'_>,
+        recovery_membership: Option<impl Fn(EpId, &[NodeId]) -> bool>,
         mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
     ) -> Result<SelectedHostCover> {
+        let mut reached_admission = false;
+        let mut search = |offers: &Self, reached_admission: &mut bool| {
+            offers.search_with_constraints(planner, constraints, &policy, |plan| {
+                *reached_admission = true;
+                admit_resources(plan)
+            })
+        };
+        let selected = search(self, &mut reached_admission);
+        let Some(admits_members) = recovery_membership.filter(|_| {
+            policy.allow_split
+                && !reached_admission
+                && self.source.subgraphs().is_empty()
+                && constraints.has_partial_pins(self.source.num_nodes())
+                && matches!(
+                    &selected,
+                    Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+                )
+        }) else {
+            return selected;
+        };
+        let refined = self.retry_around_partial_pins(planner.control().clone(), admits_members)?;
+        let retried = search(&refined, &mut reached_admission);
+        // Keep the original mismatch if rediscovery finds no cover either.
+        if !reached_admission
+            && matches!(
+                &retried,
+                Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+            )
+        {
+            selected
+        } else {
+            retried
+        }
+    }
+
+    fn search_with_constraints(
+        &self,
+        planner: &PlacementPlanner,
+        constraints: &crate::placement::HostCoverConstraints<'_>,
+        policy: &HostCoverSearchPolicy<'_>,
+        mut admit_resources: impl FnMut(&HeterogeneousPlan) -> Result<bool>,
+    ) -> Result<SelectedHostCover> {
+        let HostCoverSearchPolicy {
+            allow_split,
+            reserved_whole_owners,
+            priority_only,
+        } = *policy;
         let cache = source_view_cache(&self.source)?;
         let view = nxrt_ir::GraphView::new(&self.source, &cache);
         let ports = OrtGraphView::new(&view);

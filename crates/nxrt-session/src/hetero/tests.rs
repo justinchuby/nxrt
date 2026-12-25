@@ -21355,7 +21355,7 @@ fn host_plugin_refines_a_clean_full_source_decline() {
 
     let admissions = Arc::new(AtomicUsize::new(0));
     let accepted = admissions.clone();
-    let mut resource_selected = builder(partial)
+    let mut resource_selected = builder(partial.clone())
         .compiled_host_placement(move |plan| {
             assert_eq!(
                 plan.node_placement,
@@ -21370,6 +21370,22 @@ fn host_plugin_refines_a_clean_full_source_decline() {
     assert_eq!(
         resource_selected.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [4., 2.]
+    );
+
+    let error = builder(partial)
+        .compiled_host_placement(move |plan| {
+            assert_eq!(plan.node_placement.get(&second), Some(&EpId(1)));
+            Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "fixture rejected a recovered cover".into(),
+            })
+        })
+        .build()
+        .err()
+        .expect("resource admission must still run after recovery");
+    assert!(
+        error
+            .to_string()
+            .contains("fixture rejected a recovered cover")
     );
 
     let cpu_pin =
