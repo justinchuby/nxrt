@@ -26,7 +26,7 @@ pub use artifacts::{
 };
 pub use epcontext::{EpContextPlacement, restore_ep_context_nodes, validate_ep_context_opsets};
 pub use functions::{
-    MANAGED_STRING_DEVICE_DECLINE, ProviderPlacement, assign_nodes, contains_model_function_calls,
+    MANAGED_STRING_DEVICE_DECLINE, ProviderPlacement, contains_model_function_calls,
     expand_model_function_nodes, legalize_declined_model_functions, legalize_for_placement,
     node_capability, node_capability_at_opset, uses_managed_strings,
     uses_runtime_leaf_compatibility, validate_portable_function_expansion,

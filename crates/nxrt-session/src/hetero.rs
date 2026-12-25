@@ -45,8 +45,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use nxrt_ep_api::abi::{
-    NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation, PluginDevicePorts,
-    PluginOutputDisposition, StrictDeviceProbe,
+    NativeLeafNodePolicy, NativeLeafRegionOffers, OrtGraphView, PluginDeviceAllocation,
+    PluginDevicePorts, PluginOutputDisposition, StrictDeviceProbe,
 };
 use nxrt_ep_api::executor_artifacts::ExecutorKernelScope;
 use nxrt_ep_api::{
@@ -4738,18 +4738,11 @@ fn select_priority_regions<'a>(
             regions.iter().map(|region| region.nodes.as_slice()),
             |node| {
                 if providers.len() == 1 && executor_owns_node(node) {
-                    None
+                    NativeLeafNodePolicy::ExecutorOwned
                 } else if closed_regions_only && !uses_runtime_leaf_compatibility(node) {
-                    Some(CLOSED_SOURCE_REGION_REQUIRED.into())
+                    NativeLeafNodePolicy::Excluded(CLOSED_SOURCE_REGION_REQUIRED.into())
                 } else {
-                    match nxrt_ep_api::capability::node_capability(
-                        graph,
-                        node,
-                        slot.provider.as_ref(),
-                    ) {
-                        nxrt_ep_api::KernelMatch::Unsupported { reason } => Some(reason),
-                        nxrt_ep_api::KernelMatch::Supported { .. } => None,
-                    }
+                    NativeLeafNodePolicy::ProbeProvider
                 }
             },
             |node, reason| {

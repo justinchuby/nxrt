@@ -779,14 +779,15 @@ estimate collected for the same offer during the search. It honors
 trials on mixed covers and never retries a failed accepted compile on another
 cover.
 
-The highest-priority provider that supports a node owns it. Unsupported-by-all
-errors report the node/domain/opset, provider order, and each provider's decline
-reason. Quantized GEMM prefill is no longer a forced CPU case: implemented CUDA
-prefill kernels remain on CUDA, and CPU receives only nodes that the selected
-accelerator provider genuinely declines.
-The native priority adapter keeps already selected regions intact when forming
-later leaf-backed offers. It leaves later regions split if grouping them would
-create a cycle in the selected execution graph.
+Native priority placement selects whole offers in provider order.
+Unsupported-by-all errors report the node/domain/opset, provider order, and
+each provider's decline reason. Quantized GEMM prefill is no longer a forced
+CPU case: implemented CUDA prefill kernels remain on CUDA, and CPU receives
+only work that the selected accelerator provider genuinely declines.
+For legacy registrations, the compatibility adapter checks standalone
+capability and returns closed offers to placement. It keeps already selected
+regions intact and leaves later offers split if grouping them would create a
+cycle in the execution graph.
 
 For Host graphs with fixed ports, `hetero::plan_with_selected_host_regions` accepts
 whole offers from providers exposing a Host region compiler. It keeps those

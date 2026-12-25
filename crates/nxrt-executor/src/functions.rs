@@ -1,16 +1,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nxrt_ep_api::{EpId, ExecutionProvider, KernelMatch};
+use nxrt_ep_api::{EpId, ExecutionProvider};
 use nxrt_ir::{Graph, ModelFunction, ModelFunctionKey, Node, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, function_inline::IrFunctionExpansionBudget};
 
-use crate::{PreparationError, Result, UnsupportedOperator};
+use crate::{PreparationError, Result};
 
-/// One caller-supplied provider participating in node coverage and legalization.
-///
-/// The order of a `&[ProviderPlacement]` is the priority order: the first entry
-/// that supports a node wins that node.
+/// One caller-supplied provider slot for placement and source legalization.
 #[derive(Clone)]
 pub struct ProviderPlacement {
     /// Runtime-local identity, used to key partitions and the execution map.
@@ -23,58 +20,6 @@ pub struct ProviderPlacement {
 pub use nxrt_ep_api::capability::{
     MANAGED_STRING_DEVICE_DECLINE, node_capability, node_capability_at_opset, uses_managed_strings,
 };
-
-/// Assign every node to the highest-priority provider that supports it.
-///
-/// Returns an error naming the first node no provider can run, so placement
-/// fails before any execution.
-pub fn assign_nodes(
-    graph: &Graph,
-    providers: &[ProviderPlacement],
-    executor_owns_node: fn(&Node) -> bool,
-) -> Result<HashMap<NodeId, EpId>> {
-    let mut placement = HashMap::new();
-    for (node_id, node) in graph.nodes().iter() {
-        if let [provider] = providers
-            && executor_owns_node(node)
-        {
-            placement.insert(node_id, provider.ep);
-            continue;
-        }
-        let mut declines = Vec::new();
-        let chosen = providers.iter().find(|slot| {
-            match node_capability(graph, node, slot.provider.as_ref()) {
-                KernelMatch::Supported { .. } => true,
-                KernelMatch::Unsupported { reason } => {
-                    declines.push((slot.provider.name(), reason));
-                    false
-                }
-            }
-        });
-        match chosen {
-            Some(slot) => {
-                placement.insert(node_id, slot.ep);
-            }
-            None => {
-                let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-                let providers = declines
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let reason = declines
-                    .iter()
-                    .map(|(name, reason)| format!("{name}: {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(
-                    UnsupportedOperator::new(node, node_id, opset, providers, reason).into(),
-                );
-            }
-        }
-    }
-    Ok(placement)
-}
 
 fn model_function_key(node: &Node) -> ModelFunctionKey {
     ModelFunctionKey::from_node(node)

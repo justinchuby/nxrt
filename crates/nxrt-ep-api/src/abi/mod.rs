@@ -9,6 +9,7 @@
 /// Both import and export reject deeper structures before recursive traversal.
 pub const MAX_GRAPH_NESTING: usize = 128;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::path::Path;
@@ -466,6 +467,16 @@ pub enum NativeLeafRegionOffers {
     WholeGraph,
     /// Closed regions formed from the available, admitted nodes.
     Partial(Vec<crate::SourceRegionClaim>),
+}
+
+/// Caller policy before the legacy adapter checks provider capability.
+pub enum NativeLeafNodePolicy {
+    /// Ask the provider for standalone kernel support.
+    ProbeProvider,
+    /// The caller's executor owns this structural node, not the provider.
+    ExecutorOwned,
+    /// Leave the node uncovered with the caller's reason.
+    Excluded(Cow<'static, str>),
 }
 
 /// Result of asking an ORT plugin EP factory whether a cached `EPContext`
@@ -2124,14 +2135,14 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
 
     /// Adapt native leaf support into closed source offers for the existing
     /// mixed executor. Keep previously selected regions indivisible and inspect
-    /// only uncovered nodes. The caller supplies the compatibility admission
-    /// rule; graph-backed claims are not included.
+    /// only uncovered nodes. The caller supplies ownership and exclusion
+    /// policy; this adapter handles standalone kernel admission.
     pub fn offer_native_leaf_regions<'regions>(
         &self,
         ep: &dyn ExecutionProvider,
         retained: impl IntoIterator<Item = &'regions [NodeId]>,
-        mut rejection: impl FnMut(&Node) -> Option<std::borrow::Cow<'static, str>>,
-        mut decline: impl FnMut(NodeId, std::borrow::Cow<'static, str>),
+        mut policy: impl FnMut(&Node) -> NativeLeafNodePolicy,
+        mut decline: impl FnMut(NodeId, Cow<'static, str>),
     ) -> Result<NativeLeafRegionOffers> {
         let total = self.view.nodes().len();
         let (covered, retained_dag) = self.retained_source_regions(retained)?;
@@ -2145,7 +2156,17 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             {
                 continue;
             }
-            if let Some(reason) = rejection(node) {
+            let rejection = match policy(node) {
+                NativeLeafNodePolicy::ProbeProvider => {
+                    match crate::capability::node_capability(self.view.graph(), node, ep) {
+                        KernelMatch::Supported { .. } => None,
+                        KernelMatch::Unsupported { reason } => Some(reason),
+                    }
+                }
+                NativeLeafNodePolicy::ExecutorOwned => None,
+                NativeLeafNodePolicy::Excluded(reason) => Some(reason),
+            };
+            if let Some(reason) = rejection {
                 decline(node.id(), reason);
                 continue;
             }
