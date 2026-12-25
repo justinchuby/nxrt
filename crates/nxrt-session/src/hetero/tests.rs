@@ -26409,6 +26409,7 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     let result = build(control.clone());
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(result.is_err());
+        assert!(build(control.clone().max_device_bytes(EpId(1), 8)).is_err());
         assert_eq!(stats()[3], 0);
         assert_eq!(host_compiles.load(Ordering::SeqCst), 0);
         return;
@@ -26437,12 +26438,39 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     drop(session);
     assert_eq!(stats()[3], 2);
     assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    let over_budget = build(control.clone().max_device_bytes(EpId(1), 7));
+    assert!(matches!(
+        over_budget,
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("No confirmed Device/Host cover fits")
+                && placement_summary.contains("exceeds its budget of 7 bytes")
+    ));
+    assert_eq!(stats()[3], 2);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    let mut budgeted = build(control.clone().max_device_bytes(EpId(1), 8))
+        .expect("an exact-fit ceiling must keep both partial pins and complete the remainder");
+    let plan = budgeted.heterogeneous_plan().unwrap();
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([
+            (first, EpId(1)),
+            (bridge, EpId(0)),
+            (middle, EpId(1)),
+            (tail, EpId(0))
+        ])
+    );
+    assert_eq!(plan.transfers.len(), 3);
+    assert_eq!(budgeted.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+    drop(budgeted);
+    assert_eq!(stats()[3], 4);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 4);
     assert!(matches!(
         build(control.pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(1))),
         Err(SessionError::UnsupportedOp { .. })
     ));
-    assert_eq!(stats()[3], 2, "cannot move pinned work to Host");
-    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(stats()[3], 4, "cannot move pinned work to Host");
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 4);
     let missing_host = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([middle].into()), EpId(1))
         .pin_region(
@@ -26458,8 +26486,8 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
                 && placement_summary.contains("no complete closed cover")),
         "{error}"
     );
-    assert_eq!(stats()[3], 2);
-    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(stats()[3], 4);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 4);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     let (pinned, owner) = if requires_retained {
         (first, EpId(1))
@@ -26533,7 +26561,7 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
         assert_eq!(extra_stats()[3], 0);
         assert_eq!(extra_ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    let expected = if requires_retained { 4 } else { 10 };
+    let expected = if requires_retained { 6 } else { 12 };
     assert_eq!(stats()[3], expected);
     assert_eq!(host_compiles.load(Ordering::SeqCst), expected);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);

@@ -488,10 +488,10 @@ also honor a modeled ceiling on the Device owner. An oversized assignment
 is rejected before Compile without redistributing work. The modeled ceiling
 does not replace the Device's governed allocation check or admit a
 constrained Host allocator.
-For unpinned priority placement on the same kind of source, a caller Device
-ceiling lets the planner skip over-budget covers and try the next offer.
-Cost-compared and partially pinned Device cohorts keep their current budget
-eligibility rules.
+For unpinned or partially pinned priority placement on the same kind of
+source, a caller Device ceiling lets the planner skip over-budget covers and
+try the next offer without moving pinned work. Cost-compared Device cohorts
+keep their existing budget eligibility rules.
 A raw proposal and its exact-cut confirmation consume separate probes.
 Recovery does not query the Device when only one probe remains.
 The `governed_rocm_recovers_unpinned_custom_source_after_host_first_declines`

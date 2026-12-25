@@ -1267,6 +1267,21 @@ impl PlacementPlanner {
                 .is_some_and(|ov| !ov.max_device_bytes.is_empty())
     }
 
+    fn caller_byte_ceiling(&self, ep: EpId) -> Option<u64> {
+        let phase_limit = self
+            .control
+            .phase_overrides
+            .get(&self.control.phase.kind())
+            .and_then(|ov| ov.max_device_bytes.get(&ep));
+        self.control
+            .max_device_bytes
+            .get(&ep)
+            .into_iter()
+            .chain(phase_limit)
+            .copied()
+            .min()
+    }
+
     fn has_supported_region_cover_preferences(&self) -> bool {
         self.control.shared_weight_group.is_none()
             && self.control.latency_vs_memory_bias
@@ -1372,14 +1387,13 @@ impl PlacementPlanner {
                     .iter()
                     .any(|ep| effective_budgets[ep].is_some()));
         let budgeted_device_cover = (can_compete || allow_homogeneous_comparison)
-            && (fixed_device_ceiling
-                || (unpinned && caller_byte_ceilings && !context.compare_unpinned_covers))
+            && (fixed_device_ceiling || (caller_byte_ceilings && !context.compare_unpinned_covers))
             && providers.iter().any(|slot| {
                 resident_device_plugin(slot.provider.as_ref()).is_some()
                     && if fully_pinned {
                         pinned_owners.contains(&slot.ep)
                     } else {
-                        hard.allows_provider(slot.ep) && effective_budgets[&slot.ep].is_some()
+                        hard.allows_provider(slot.ep) && self.caller_byte_ceiling(slot.ep).is_some()
                     }
             })
             && crate::hetero::has_fixed_host_budget_geometry(&source);
@@ -2278,11 +2292,8 @@ impl PlacementPlanner {
             if let Some(cap) = cand.hardware_profile.memory_capacity_bytes {
                 budget = Some(budget.map_or(cap, |b| b.min(cap)));
             }
-            if let Some(&caller_cap) = self.control.max_device_bytes.get(&cand.ep) {
+            if let Some(caller_cap) = self.caller_byte_ceiling(cand.ep) {
                 budget = Some(budget.map_or(caller_cap, |b| b.min(caller_cap)));
-            }
-            if let Some(&phase_cap) = phase_ov.and_then(|ov| ov.max_device_bytes.get(&cand.ep)) {
-                budget = Some(budget.map_or(phase_cap, |b| b.min(phase_cap)));
             }
             effective_budgets.insert(cand.ep, budget);
         }

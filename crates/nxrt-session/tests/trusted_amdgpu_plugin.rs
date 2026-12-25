@@ -908,6 +908,7 @@ fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std
         &["Abs", "Neg", "Abs", "Neg"],
         &[&[0], &[1], &[2], &[3]],
         [-3., -2.],
+        Some(16),
     )
 }
 
@@ -919,6 +920,7 @@ fn governed_rocm_tries_another_host_cut_after_device_declines()
         &["Abs", "Neg", "Neg", "Abs"],
         &[&[0], &[1, 2], &[3]],
         [3., 2.],
+        None,
     )
 }
 
@@ -929,6 +931,7 @@ fn governed_rocm_tries_another_optional_host_cut() -> Result<(), Box<dyn std::er
         &["Abs", "Neg", "Abs", "Neg", "Neg", "Abs"],
         &[&[0], &[1], &[2], &[3, 4], &[5]],
         [3., 2.],
+        None,
     )
 }
 
@@ -936,6 +939,7 @@ fn check_rocm_partially_pinned_remainder(
     ops: &[&str],
     regions: &[&[usize]],
     expected: [f32; 2],
+    modeled_device_ceiling: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
@@ -979,12 +983,26 @@ fn check_rocm_partially_pinned_remainder(
             .execution_providers(ExecutionProviderOrder::new(host.clone()).then(device.clone()))
             .placement_control(control)
     };
-    let mut session = builder(
-        PlacementControl::new()
-            .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
-            .pin_region(RegionSelector::Nodes([nodes[1]].into()), EpId(0)),
-    )
-    .build()?;
+    let control = PlacementControl::new()
+        .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(RegionSelector::Nodes([nodes[1]].into()), EpId(0));
+    let control = if let Some(ceiling) = modeled_device_ceiling {
+        let Err(error) = builder(control.clone().max_device_bytes(EpId(1), ceiling - 1)).build()
+        else {
+            panic!("a ceiling below the fixed Device work must reject the cover");
+        };
+        assert!(
+            matches!(&error, nxrt_session::SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("No confirmed Device/Host cover fits")
+                    && placement_summary.contains("exceeds its budget")),
+            "{error}"
+        );
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        control.max_device_bytes(EpId(1), ceiling)
+    } else {
+        control
+    };
+    let mut session = builder(control).build()?;
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.transfers.len(), regions.len() - 1);
     assert_eq!(plan.partitions.len(), regions.len());
