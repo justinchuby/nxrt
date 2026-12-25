@@ -977,7 +977,10 @@ in batch/frame order. The packed `media_features` feed the audio connector.
 `import_embedding_gemma2_audio_conv_checkpoint` imports a selected audio
 block's offline causal GLU convolution and residual. It accepts
 `audio_hidden_states` in checkpoint precision and returns
-`convolved_audio_states`. This component is not the complete audio transformer.
+`convolved_audio_states`. `import_embedding_gemma2_audio_feed_forward_checkpoint`
+imports either the pre-attention or post-convolution feed-forward residual.
+The post-convolution route also applies the layer's final clip and norm.
+The chunked attention and complete audio transformer are not included.
 
 ## Descriptor matching
 
