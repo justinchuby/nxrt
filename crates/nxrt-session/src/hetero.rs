@@ -4606,7 +4606,7 @@ pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
         && !nxrt_executor::contains_model_function_calls(graph)
 }
 
-pub(crate) fn has_fixed_host_budget_geometry(graph: &Graph) -> bool {
+pub(crate) fn has_fixed_source_budget_geometry(graph: &Graph) -> bool {
     graph.subgraphs().is_empty()
         && is_plain_region_source(graph)
         && graph.nodes().values().all(|node| {

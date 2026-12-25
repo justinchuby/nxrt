@@ -1396,7 +1396,7 @@ impl PlacementPlanner {
                         hard.allows_provider(slot.ep) && self.caller_byte_ceiling(slot.ep).is_some()
                     }
             })
-            && crate::hetero::has_fixed_host_budget_geometry(&source);
+            && crate::hetero::has_fixed_source_budget_geometry(&source);
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
         if (!caller_byte_ceilings || budgeted_device_cover)
             && (can_compete || allow_homogeneous_comparison)
@@ -1857,7 +1857,7 @@ impl PlacementPlanner {
                 let provider = candidates[ep].provider.as_ref();
                 compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
             })
-            && crate::hetero::has_fixed_host_budget_geometry(&source);
+            && crate::hetero::has_fixed_source_budget_geometry(&source);
         if caller_byte_ceilings && !budgeted_host {
             tracing::trace!("keeping legacy placement without an eligible budgeted Host cohort");
             return Ok(None);
@@ -2323,12 +2323,18 @@ impl PlacementPlanner {
                     .any(|node| node.has_runtime_artifact())
         });
         let live_functions = nxrt_executor::contains_model_function_calls(graph);
+        let caller_byte_ceilings = self.has_caller_byte_ceilings();
+        let budgetable_fixed_source = std::cell::LazyCell::new(|| {
+            !self.has_executor_placement_fallback(graph)
+                && crate::hetero::has_fixed_source_budget_geometry(graph)
+        });
         let mut source_pin_analysis = None;
         let fixed_slot = if region_planning.is_some()
             && provider_slots
                 .iter()
                 .any(|slot| resident_device_plugin(slot.provider.as_ref()).is_some())
-            && self.validate_region_cover_control().is_ok()
+            && self.has_supported_region_cover_preferences()
+            && (!caller_byte_ceilings || *budgetable_fixed_source)
             && !graph.nodes().is_empty()
             && (!live_functions || hard.pins_use_source_node_ids())
         {
@@ -2380,16 +2386,28 @@ impl PlacementPlanner {
         };
         // For a fixed owner the session, not the legacy leaf scorer, checks
         // Device coverage against the original source before Compile.
-        let assigned_device = if let Some((slot, _)) = fixed_slot
-            && effective_budgets[&slot.ep].is_none()
+        let unbudgeted_device = |ep| !caller_byte_ceilings && effective_budgets[&ep].is_none();
+        let assigned_device = if let Some((slot, partial)) = fixed_slot
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
+            && (unbudgeted_device(slot.ep)
+                || (!partial
+                    && effective_budgets[&slot.ep].is_some()
+                    && slot.provider.requires_closed_source_regions()
+                    && *budgetable_fixed_source
+                    && !has_governed_host_resources(plugin.host_context().as_ref())
+                    && !provider_slots.iter().any(|owner| {
+                        Arc::ptr_eq(&owner.provider, plugin.host_context())
+                            && effective_budgets[&owner.ep].is_some()
+                    })))
             // Only native retention can use the original function call in
             // a fixed Device assignment. Preserve compatibility otherwise.
             && (!live_functions
                 || (hard.validate_source(graph).is_ok()
                     && plugin.verifies_live_device_functions(graph)))
-            && plugin.device_placement()?.is_some()
+            && let Some(placement) = plugin.device_placement()?
+            && (unbudgeted_device(slot.ep)
+                || matches!(placement, crate::plugin_provider::DevicePlacement::Governed(_)))
         {
             match crate::hetero::validate_device_source(graph, plugin) {
                 // A standard factory can enumerate its ordinal during
@@ -2439,7 +2457,7 @@ impl PlacementPlanner {
                     compile_only_host_compiler(provider)
                         && !has_governed_host_resources(provider)
                         && !self.has_executor_placement_fallback(graph)
-                        && crate::hetero::has_fixed_host_budget_geometry(graph)
+                        && crate::hetero::has_fixed_source_budget_geometry(graph)
                 });
                 if let Some(slot) = eligible {
                     let mut source = graph.clone();

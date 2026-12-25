@@ -438,6 +438,61 @@ fn check_governed_rocm_mixed_cover(
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_runs_budgeted_fixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_memory_api::Tier;
+    use nxrt_session::{ExecutionProviderOrder, PlacementControl};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let order = ExecutionProviderOrder::new(host)
+        .then(Arc::new(device.with_mixed_device_placement(64 << 10)?));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+    let ep = EpId(1);
+    let build = |ceiling| {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .require_exclusive(ep)
+                    .max_device_bytes(ep, ceiling),
+            )
+            .build()
+    };
+    let Err(error) = build(15) else {
+        panic!("a budget below the modeled footprint must refuse the fixed Device cover");
+    };
+    assert!(
+        error.to_string().contains("exceeds its budget of 15 bytes"),
+        "{error}"
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    let mut session = build(16)?;
+    assert_whole_rocm(&session);
+    let x = Tensor::from_f32(&[2], &[-3., 2.])?;
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [3., 2.]);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};

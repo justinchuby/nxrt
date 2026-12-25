@@ -20676,6 +20676,81 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn fixed_governed_device_assignment_checks_modeled_ceiling_before_compile() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "budgeted-fixed-device",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let node = graph.topological_order().unwrap()[0];
+    let ep = EpId(1);
+    let order = crate::ExecutionProviderOrder::new(host).then(device);
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(control)
+            .build()
+    };
+    let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for control in [
+        PlacementControl::new().require_exclusive(ep),
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([node].into()), ep),
+    ] {
+        let compiled_before = stats()[3];
+        let budgeted = control.max_device_bytes(ep, 8);
+        let error = build(budgeted.clone().phase_override(
+            crate::PhaseKind::General,
+            crate::PhasePlacementOverride {
+                max_device_bytes: [(ep, 7)].into(),
+                ..Default::default()
+            },
+        ))
+        .err()
+        .expect("the tighter phase ceiling must reject the fixed Device owner");
+        let detail = error.to_string();
+        assert!(detail.contains("requires 8 bytes"), "{detail}");
+        assert!(detail.contains("exceeds its budget of 7 bytes"), "{detail}");
+        assert_eq!(stats()[3], compiled_before);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+        assert!(matches!(
+            build(budgeted.clone().max_device_bytes(EpId(0), 1 << 20)),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+        let mut session =
+            build(budgeted).expect("an exact-fit ceiling keeps the fixed Device owner");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement.get(&node), Some(&ep));
+        assert!(plan.partitions.iter().all(Partition::is_compiled_device));
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            session.placement_plan().unwrap().ep_summaries[1].budget_bytes,
+            Some(8)
+        );
+        assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [3.]);
+        drop(session);
+        assert_eq!(stats()[3], compiled_before + 1);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fixed_device_policy_defers_admission_to_assigned_regions() {
     use crate::PlacementRationale;
 

@@ -554,6 +554,11 @@ checked, and unreported lowered work stays unknown. An already
 governed Device registration can satisfy that assignment with a complete
 Device-only cover on its original ordinal and provider slot. Assignment
 does not authorize a new factory, Host completion, or another provider.
+A fixed, compile-only governed Device owner can also accept a modeled
+ceiling for a flat, statically sized source with an unconstrained Host
+allocator. The planner checks that ceiling before compilation without
+changing the governed allocation limit or inferring ownership from partial
+pins.
 A strict static Device may admit a whole program with fixed public ports,
 static initializers, and private tensors with symbolic extents or undeclared
 rank. The plugin owns that internal geometry. A tensor of undeclared rank
