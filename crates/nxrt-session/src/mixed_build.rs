@@ -1,7 +1,8 @@
 use super::*;
 use crate::hetero::{
-    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, Partition,
-    PlacementDecision, PrepareHostFallback, ProviderPlacement, bind_discovered_host_cover,
+    AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, HostCompilerFork,
+    Partition, PlacementDecision, PrepareHostFallback, ProviderPlacement,
+    bind_discovered_host_cover,
 };
 use crate::plugin_provider::WholeDeviceAdmission;
 use crate::plugin_provider::{DevicePlacement, resident_device_plugin};
@@ -50,6 +51,30 @@ pub(crate) fn compiled_host_fallback(
     Ok(Some(fork))
 }
 
+pub(crate) fn optional_host_compiler(
+    host: &Arc<dyn ExecutionProvider>,
+    weights: &Arc<WeightStore>,
+    limits: &nxrt_loader::OnnxLoadLimits,
+) -> Result<Option<Arc<dyn ExecutionProvider>>> {
+    match compiled_host_fallback(host, weights, limits) {
+        Err(
+            error @ SessionError::Ep(
+                nxrt_ep_api::EpError::KernelFailed(_)
+                | nxrt_ep_api::EpError::NotInitialized
+                | nxrt_ep_api::EpError::OutOfMemory { .. },
+            ),
+        ) => {
+            tracing::warn!(
+                provider = host.name(),
+                %error,
+                "keeping standalone Host placement after optional compiler setup failed"
+            );
+            Ok(None)
+        }
+        other => other,
+    }
+}
+
 fn audit_portable_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
     crate::hetero::is_flat_host_region_source(graph)
         && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
@@ -67,6 +92,7 @@ pub(super) fn try_build_ordered_host_cover(
     preparation: crate::PreparationOptions,
     log_growing_symbols: bool,
     selected: &BuildEnvironment,
+    allow_requested_fork: bool,
 ) -> Result<Option<SessionPlan>> {
     let limits = &selected.load_limits;
     let model_path = selected.model_path.as_deref();
@@ -111,6 +137,25 @@ pub(super) fn try_build_ordered_host_cover(
     if providers.is_empty() {
         return Ok(None);
     }
+    if allow_requested_fork
+        && selected.execution_resources.is_none()
+        && requested
+            .iter()
+            .all(|slot| resident_device_plugin(slot.provider.as_ref()).is_none())
+        && let Some(plan) =
+            plan_ordered_with_host_compiler_fork(graph, weights, &providers, preparation, selected)?
+    {
+        return build_host_candidate(
+            plan,
+            graph,
+            weights,
+            &providers,
+            Some(cpu),
+            log_growing_symbols,
+            preparation,
+            selected,
+        );
+    }
     providers.push(completion.clone());
     let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
     let plan = match crate::hetero::plan_ordered_host_cover(
@@ -142,6 +187,81 @@ pub(super) fn try_build_ordered_host_cover(
         preparation,
         selected,
     )
+}
+
+fn plan_ordered_with_host_compiler_fork(
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    providers: &[ProviderPlacement],
+    preparation: crate::PreparationOptions,
+    selected: &BuildEnvironment,
+) -> Result<Option<HeterogeneousPlan>> {
+    let Some(index) = providers
+        .iter()
+        .position(|slot| slot.provider.host_region_compiler().is_none())
+    else {
+        return Ok(None);
+    };
+    let registration = &providers[index];
+    if !providers[..index]
+        .iter()
+        .any(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
+        || !crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
+        || providers[..=index].iter().any(|slot| {
+            !crate::placement::allows_implicit_host_compiler(slot.provider.as_ref())
+                || crate::placement::has_governed_host_resources(slot.provider.as_ref())
+        })
+    {
+        return Ok(None);
+    }
+    // Prepare the first requested slot without a compiler only if discovery
+    // reaches uncovered work after retaining the earlier providers' offers.
+    let mut candidates = providers[..=index].to_vec();
+    let prepare = || {
+        let compiler =
+            optional_host_compiler(&registration.provider, weights, &selected.load_limits)?;
+        if let Some(compiler) = &compiler {
+            crate::placement::validate_unrestricted_host_compiler(
+                registration.ep,
+                &registration.provider,
+                compiler,
+            )?;
+        }
+        Ok(compiler)
+    };
+    match crate::hetero::plan_ordered_host_cover(
+        graph,
+        &mut candidates,
+        weights,
+        &selected.load_limits,
+        selected.model_path.as_deref(),
+        preparation,
+        Some(&prepare),
+    ) {
+        Ok(Some(mut plan))
+            if plan
+                .partitions
+                .iter()
+                .any(|region| region.ep == registration.ep)
+                && plan
+                    .partitions
+                    .iter()
+                    .any(|region| region.ep != registration.ep) =>
+        {
+            plan.bind_host_compiler_forks(vec![HostCompilerFork {
+                ep: registration.ep,
+                registration: Arc::downgrade(&registration.provider),
+                compiler: Arc::clone(&candidates[index].provider),
+            }]);
+            Ok(Some(plan))
+        }
+        Ok(_)
+        | Err(
+            SessionError::UnsupportedOp { .. }
+            | SessionError::HeterogeneousExecutionUnsupported { .. },
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn try_build_ordered_homogeneous_host_cover(
@@ -645,6 +765,7 @@ fn build_explicit_host_pair(
                 mode.preparation,
                 mode.log_growing_symbols,
                 &selected,
+                false,
             )?
             .ok_or(decline)
         }
