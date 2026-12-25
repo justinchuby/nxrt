@@ -1631,6 +1631,80 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
     check_media_placeholder_decoder(PlaceholderDecoder::Qianfan);
 }
 
+#[test]
+fn step3p7_assembles_projected_image_rows_in_placeholder_order() {
+    use onnx_transformers_importer::import_step3p7_embeddings_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "step3p7", "architectures": ["Step3p7ForConditionalGeneration"],
+        "image_token_id": 3, "text_config": {
+            "model_type": "step3p5", "hidden_size": 2, "vocab_size": 4, "torch_dtype": "bfloat16",
+        },
+    });
+    let bf16 = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let tensors = [
+        SourceTensor {
+            name: EMBEDDING.into(),
+            shape: vec![4, 2],
+            dtype: "BF16",
+            bytes: bf16(&[0., 1., 2., 3., 4., 5., 6., 7.]),
+        },
+        SourceTensor {
+            name: HEAD_KEY.into(),
+            shape: vec![4, 2],
+            dtype: "BF16",
+            bytes: vec![0; 16],
+        },
+    ];
+    write_checkpoint(root.path(), &config, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let imported = import_step3p7_embeddings_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        DataType::BFloat16,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(imported.image_token_id, 3);
+    let table = imported.weights.named_initializer(EMBEDDING).unwrap();
+    assert!(
+        imported
+            .weights
+            .external_mmap_provenance(table.weight())
+            .is_some()
+    );
+    assert_eq!(
+        imported.weights.bytes(table.weight()).unwrap(),
+        tensors[0].bytes
+    );
+    assert!(imported.weights.named_initializer(HEAD_KEY).is_none());
+    let mut m = session(imported.graph, imported.weights, "none");
+    let ids = Tensor::from_i64(&[1, 4], &[3, 1, 3, 2]).unwrap();
+    let features =
+        Tensor::from_raw(DataType::BFloat16, vec![2, 2], &bf16(&[-1., -2., -3., -4.])).unwrap();
+    let out = m
+        .run(&[("input_ids", &ids), ("projected_features", &features)])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 4, 2]);
+    assert_eq!(out[0].to_vec_f32(), [-1., -2., 2., 3., -3., -4., 4., 5.]);
+    let empty = Tensor::from_raw(DataType::BFloat16, vec![0, 2], &[]).unwrap();
+    assert!(
+        m.run(&[("input_ids", &ids), ("projected_features", &empty)])
+            .is_err()
+    );
+    let ids = Tensor::from_i64(&[1, 1], &[0]).unwrap();
+    let out = m
+        .run(&[("input_ids", &ids), ("projected_features", &empty)])
+        .unwrap();
+    assert_eq!(out[0].to_vec_f32(), [0., 1.]);
+}
+
 enum PlaceholderDecoder {
     AudioFlamingo,
     Moss,

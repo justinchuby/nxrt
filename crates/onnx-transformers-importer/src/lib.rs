@@ -207,6 +207,9 @@ pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
     import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
 };
+pub use vision::step3p7_embeddings::{
+    ImportedStep3p7Embeddings, import_step3p7_embeddings_checkpoint,
+};
 pub use vision::step3p7_projector::{
     ImportedStep3p7Projector, import_step3p7_projector_checkpoint,
 };
