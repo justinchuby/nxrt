@@ -5975,6 +5975,14 @@ pub fn classify_placement(
     limits: &OnnxLoadLimits,
 ) -> Result<PlacementDecision> {
     let (graph, legalized) = legalize_for_placement(graph, providers, limits, executor_owns_node)?;
+    classify_legalized_placement(graph, legalized, providers)
+}
+
+fn classify_legalized_placement(
+    graph: Graph,
+    legalized: bool,
+    providers: &[ProviderPlacement],
+) -> Result<PlacementDecision> {
     let cache = source_view_cache(&graph)?;
     let selection = select_priority_regions(&graph, &cache, providers, Vec::new(), None, None)?;
     match &selection {
@@ -6047,7 +6055,33 @@ pub(crate) fn classify_ordered_mixed_placement(
     if let Some(placement_summary) = ordered_legacy_shape_refusal(graph)? {
         return Ok(OrderedMixedPlacement::NonStaticSource { placement_summary });
     }
-    let decision = classify_placement(graph, providers, limits)?;
+    finish_ordered_mixed_placement(
+        graph,
+        providers,
+        classify_placement(graph, providers, limits)?,
+    )
+}
+
+pub(crate) fn classify_ordered_legalized_placement(
+    source: &Graph,
+    graph: Graph,
+    legalized: bool,
+    providers: &[ProviderPlacement],
+) -> Result<OrderedMixedPlacement> {
+    #[cfg(test)]
+    ORDERED_LEGACY_DISCOVERY_CALLS.set(ORDERED_LEGACY_DISCOVERY_CALLS.get() + 1);
+    finish_ordered_mixed_placement(
+        source,
+        providers,
+        classify_legalized_placement(graph, legalized, providers)?,
+    )
+}
+
+fn finish_ordered_mixed_placement(
+    graph: &Graph,
+    providers: &[ProviderPlacement],
+    decision: PlacementDecision,
+) -> Result<OrderedMixedPlacement> {
     if let PlacementDecision::Heterogeneous(plan) = &decision
         && let Some(placement_summary) = extracted_graph_claim_conflict(
             plan.legalized_graph.as_deref().unwrap_or(graph),

@@ -761,6 +761,7 @@ fn build_ordered_with_policy(
             })
             .collect::<Vec<_>>();
         let compiled_host_eligible = !preserve_single_opset && selected.shared_weights.is_none();
+        let portable_host_audit = std::cell::OnceCell::new();
         let try_host_cover = |slots, allow_requested_fork| {
             mixed::try_build_ordered_host_cover(
                 &graph,
@@ -771,6 +772,7 @@ fn build_ordered_with_policy(
                 log_growing_symbols,
                 &selected,
                 allow_requested_fork,
+                &portable_host_audit,
             )
         };
         if compiled_host_eligible && let Some(exec) = try_host_cover(&slots, true)? {
@@ -790,6 +792,7 @@ fn build_ordered_with_policy(
             )
         };
         let mut custom_device_declined = false;
+        let mut legalized_leaf_source = None;
         if !primary_has_legacy_whole_fallback
             && let Some((requested, plain_source)) =
                 ordered_closed_region_candidates(&graph, &slots, no_terminal_whole_fallback)
@@ -817,30 +820,46 @@ fn build_ordered_with_policy(
             if no_terminal_whole_fallback
                 && compiled_host_eligible
                 && (*has_resident_device
-                    || crate::hetero::can_skip_closed_provider_leaf_discovery(&graph))
+                    || crate::hetero::can_skip_closed_provider_leaf_discovery(&graph)
+                    || portable_host_audit.get() == Some(&true))
             {
                 match crate::hetero::ordered_legacy_shape_refusal(&graph) {
                     Ok(shape_refusal) if shape_refusal.is_none() || known_rank_tensors() => {
                         // Only legacy-eligible geometry used to reach
                         // legalization. Device admission still checks the
                         // source budget before discovery for all geometry.
-                        if shape_refusal.is_none() {
+                        if shape_refusal.is_none() && portable_host_audit.get() != Some(&true) {
                             nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                                 .graph(&graph, 0)?;
                         }
                         if !*has_resident_device {
-                            // The implicit CPU cannot win alone, and none of
-                            // these requested providers can offer a leaf cut.
-                            return Err(primary_decline);
+                            if portable_host_audit.get() != Some(&true) {
+                                return Err(primary_decline);
+                            }
+                            if shape_refusal.is_none() {
+                                // The budget audit does not validate inferred shapes
+                                // or rule out compatibility nodes inside live calls.
+                                let (source, changed) = nxrt_executor::legalize_for_placement(
+                                    &graph,
+                                    &slots,
+                                    limits,
+                                    crate::executor::executor_owns_node,
+                                )?;
+                                if crate::hetero::can_skip_closed_provider_leaf_discovery(&source) {
+                                    return Err(primary_decline);
+                                }
+                                legalized_leaf_source = Some((source, changed));
+                            }
+                        } else {
+                            if let Some(exec) = try_device_cover(
+                                nxrt_executor::contains_model_function_calls(&graph),
+                            )? {
+                                return Ok(exec);
+                            }
+                            // Keep the legacy custom-source diagnostic on a clean
+                            // decline, but don't query the same Device again.
+                            custom_device_declined = true;
                         }
-                        if let Some(exec) =
-                            try_device_cover(nxrt_executor::contains_model_function_calls(&graph))?
-                        {
-                            return Ok(exec);
-                        }
-                        // Keep the legacy custom-source diagnostic on a clean
-                        // decline, but don't query the same Device again.
-                        custom_device_declined = true;
                     }
                     // A non-tensor or unknown-rank value isn't a symbolic
                     // tensor interior. Keep its existing diagnostic path.
@@ -935,7 +954,12 @@ fn build_ordered_with_policy(
                 }
             }
         }
-        let discovery = crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits);
+        let discovery = match legalized_leaf_source {
+            Some((source, changed)) => {
+                crate::hetero::classify_ordered_legalized_placement(&graph, source, changed, &slots)
+            }
+            None => crate::hetero::classify_ordered_mixed_placement(&graph, &slots, limits),
+        };
         let only_implicit_cpu = no_terminal_whole_fallback
             && matches!(
                 &discovery,
