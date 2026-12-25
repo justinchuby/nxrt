@@ -96,6 +96,9 @@ pub use encoder::embedding_gemma2::media::{
     EmbeddingGemma2Media, ImportedEmbeddingGemma2MediaProjector,
     import_embedding_gemma2_media_projector_checkpoint,
 };
+pub use encoder::embedding_gemma2::vision_encoder::{
+    ImportedEmbeddingGemma2VisionEncoder, import_embedding_gemma2_vision_encoder_checkpoint,
+};
 pub use encoder::embedding_gemma2::vision_pool::{
     ImportedEmbeddingGemma2VisionPool, import_embedding_gemma2_vision_pool_checkpoint,
 };

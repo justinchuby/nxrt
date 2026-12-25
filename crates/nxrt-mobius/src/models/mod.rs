@@ -8,6 +8,7 @@ pub mod audio_convolution;
 pub mod audio_mmproj;
 pub mod axial_patch_encoder;
 pub mod axial_patch_stem;
+pub mod axial_vision_encoder;
 pub mod bounding_box_encoder;
 pub mod causal_audio;
 mod causal_stack;
