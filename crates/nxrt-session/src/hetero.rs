@@ -4549,6 +4549,18 @@ pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
         && !nxrt_executor::contains_model_function_calls(graph)
 }
 
+pub(crate) fn has_fixed_host_budget_geometry(graph: &Graph) -> bool {
+    graph.subgraphs().is_empty()
+        && is_plain_region_source(graph)
+        && graph.nodes().values().all(|node| {
+            node.input_values().chain(node.output_values()).all(|id| {
+                graph.try_value(id).is_some()
+                    && ((graph.initializers().contains_key(&id) && !graph.inputs().contains(&id))
+                        || validate_host_region_ports(graph, [id]).is_ok())
+            })
+        })
+}
+
 pub(crate) fn can_skip_closed_provider_leaf_discovery(graph: &Graph) -> bool {
     is_unprepared_region_source(graph) && !nxrt_executor::contains_model_function_calls(graph)
 }

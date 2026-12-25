@@ -2191,11 +2191,22 @@ impl PlacementPlanner {
                 || supports_closed_cover_priority(&provider_slots))
         {
             if let Some(ep) = hard.exclusive {
-                if effective_budgets[&ep].is_none()
-                    && let Some(slot) = provider_slots.iter().find(|slot| {
-                        slot.ep == ep && implicit_host_compiler(slot.provider.as_ref())
-                    })
-                {
+                let eligible = provider_slots.iter().find(|slot| {
+                    if slot.ep != ep {
+                        return false;
+                    }
+                    let provider = slot.provider.as_ref();
+                    if effective_budgets[&ep].is_none() {
+                        return implicit_host_compiler(provider);
+                    }
+                    // The owner is fixed, so the existing footprint estimate
+                    // below can veto the whole cover without moving any work.
+                    compile_only_host_compiler(provider)
+                        && !has_governed_host_resources(provider)
+                        && !self.has_executor_placement_fallback(graph)
+                        && crate::hetero::has_fixed_host_budget_geometry(graph)
+                });
+                if let Some(slot) = eligible {
                     let mut source = graph.clone();
                     context
                         .preparation

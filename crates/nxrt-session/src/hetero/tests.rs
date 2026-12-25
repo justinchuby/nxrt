@@ -2547,6 +2547,89 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
 }
 
 #[test]
+fn exclusive_host_budget_checks_closed_offers_before_compilation() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, first, second] = ["x", "bias", "first", "second"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![first, second]);
+    graph.set_initializer(bias, inline_f32(&[4], &[1., 2., 3., 4.]));
+    let offers = [first, second].map(|output| {
+        let id = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(bias)],
+            vec![output],
+        ));
+        SourceRegionClaim {
+            node_ids: vec![id],
+            input_values: vec![x, bias],
+            output_values: vec![output],
+            lowered_work: None,
+        }
+    });
+    let mut chosen = AcceleratorEp::new(vec![]);
+    chosen.device = DeviceId::cpu();
+    chosen.compiled_regions_only = true;
+    chosen.host_model_paths = Some(ModelPathLog::default());
+    chosen.host_offers = Some(offers.to_vec());
+    chosen.return_host_artifact = true;
+    let chosen = Arc::new(chosen);
+    let ep = EpId(1);
+    let control = PlacementControl::new().require_exclusive(ep);
+    let order = crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(chosen.clone());
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(order.clone())
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for control in [
+        control.clone().max_device_bytes(ep, 47),
+        control.clone().max_device_bytes(ep, 48).phase_override(
+            crate::PhaseKind::General,
+            crate::PhasePlacementOverride {
+                max_device_bytes: [(ep, 47)].into(),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let error = build(control)
+            .err()
+            .expect("an over-budget closed cover must not compile");
+        let detail = error.to_string();
+        assert!(detail.contains("requires 48 bytes"), "{detail}");
+        assert!(
+            detail.contains("exceeds its budget of 47 bytes"),
+            "{detail}"
+        );
+        assert!(chosen.compiled_host_claims.lock().unwrap().is_empty());
+    }
+
+    let mut session = build(control.max_device_bytes(ep, 48))
+        .expect("the exact budget covers one shared weight and the modeled peak activations");
+    let report = session.placement_plan().unwrap();
+    assert!(report.heterogeneous.is_compiled_host_cover());
+    assert!(report.heterogeneous.transfers.is_empty());
+    let usage = report
+        .ep_summaries
+        .iter()
+        .find(|usage| usage.ep == ep)
+        .unwrap();
+    assert_eq!(usage.assigned_weight_bytes, 16);
+    assert_eq!(usage.budget_bytes, Some(48));
+    assert_eq!(*chosen.compiled_host_claims.lock().unwrap(), offers);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for output in session.run(&[("x", &input)]).unwrap() {
+        assert_eq!(output.to_vec_f32(), [0., 4., 0., 8.]);
+    }
+}
+
+#[test]
 fn exclusive_host_placement_reports_only_lowered_work_matching_compile_policy() {
     let graph = build_chain(&["Neg", "Relu"]);
     let mut profile = DeviceProfile::new("calibrated Host memory");
@@ -3636,12 +3719,17 @@ fn default_explicit_placement_keeps_single_owner_closed_regions() {
                 limits,
             ))),
     );
-    assert!(matches!(
-        builder(governed)
-            .placement_control(PlacementControl::new())
-            .build(),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    for control in [
+        PlacementControl::new(),
+        PlacementControl::new()
+            .require_exclusive(EpId(0))
+            .max_device_bytes(EpId(0), 1 << 20),
+    ] {
+        assert!(matches!(
+            builder(governed.clone()).placement_control(control).build(),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+    }
 }
 
 fn ml_scaler(input: ValueId, output: ValueId) -> Node {
@@ -10864,6 +10952,20 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
         weights: &weights,
         compare_unpinned_covers: false,
     };
+    let budgeted = PlacementPlanner::new(
+        providers
+            .iter()
+            .map(|slot| EpCandidate::from_provider(slot.ep, slot.provider.clone()))
+            .collect(),
+    )
+    .with_control(
+        PlacementControl::new()
+            .require_exclusive(EpId(1))
+            .max_device_bytes(EpId(1), 1 << 20),
+    )
+    .plan_for_session(&graph, Some(&weights), &limits, Some(context()));
+    assert!(matches!(budgeted, Err(SessionError::UnsupportedOp { .. })));
+
     for control in [
         PlacementControl::new().require_exclusive(EpId(1)),
         PlacementControl::new().exclude_ep(EpId(0)),
