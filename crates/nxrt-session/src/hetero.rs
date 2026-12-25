@@ -2087,6 +2087,7 @@ impl SessionPlan {
         };
         let reuse_device_offers =
             matches!(trial_order, DeviceHostTrialOrder::HostThenDevice) && !placement.is_empty();
+        let has_host_pins = placement.values().any(|&owner| owner == host.ep);
         let mut confirmed_cuts = HashMap::new();
         let mut declined_cuts = HashSet::new();
         let confirmed_key =
@@ -2126,7 +2127,7 @@ impl SessionPlan {
                 false
             };
             let expected = claims.len();
-            let offers = if reuse_device_offers {
+            let offers = if reuse_device_offers || (raw_candidates && has_host_pins) {
                 if !raw_candidates
                     && claims
                         .iter()
@@ -2140,46 +2141,44 @@ impl SessionPlan {
                     .zip(&keys)
                     .filter_map(|(claim, key)| (!confirmed.contains_key(key)).then_some(claim))
                     .collect();
-                let mut raw_confirmed = HashMap::new();
                 if !unconfirmed.is_empty() {
-                    let ordered_declines = (!raw_candidates)
-                        .then(|| unconfirmed.iter().map(decline_key).collect::<Vec<_>>());
+                    let attempted: Vec<_> = unconfirmed
+                        .iter()
+                        .map(|claim| (confirmed_key(claim), decline_key(claim)))
+                        .collect();
                     let Some(offers) = discover(unconfirmed, budget, raw_candidates)? else {
                         return Ok(None);
                     };
                     let accepted = offers.len();
-                    if let Some(keys) = ordered_declines {
+                    confirmed.extend(offers.into_iter().map(|offer| {
+                        (confirmed_key(offer.claim()), Arc::clone(offer.admission()))
+                    }));
+                    if raw_candidates {
+                        // Raw discovery attempts every cut in the submitted batch.
+                        // Missing admissions are clean declines, not skipped cuts.
+                        declined.extend(attempted.into_iter().filter_map(|(key, rejected)| {
+                            (!confirmed.contains_key(&key)).then_some(rejected)
+                        }));
+                    } else {
                         // Keep the accepted prefix even when the next cut
                         // declined. The untried suffix has no evidence.
-                        confirmed.extend(offers.into_iter().map(|offer| {
-                            (confirmed_key(offer.claim()), Arc::clone(offer.admission()))
-                        }));
-                        if let Some(key) = keys.into_iter().nth(accepted) {
+                        if let Some((_, key)) = attempted.into_iter().nth(accepted) {
                             declined.insert(key);
                             return Ok(None);
                         }
-                    } else {
-                        raw_confirmed.extend(
-                            offers
-                                .into_iter()
-                                .map(|offer| (confirmed_key(offer.claim()), offer)),
-                        );
                     }
                 }
                 let selected: Vec<_> = keys
                     .into_iter()
                     .filter_map(|key| {
-                        confirmed
-                            .get(&key)
-                            .map(|admission| {
-                                StrictDeviceRegionOffer::from_selected_admission(
-                                    plugin,
-                                    graph,
-                                    &resolver,
-                                    Arc::clone(admission),
-                                )
-                            })
-                            .or_else(|| raw_confirmed.remove(&key))
+                        confirmed.get(&key).map(|admission| {
+                            StrictDeviceRegionOffer::from_selected_admission(
+                                plugin,
+                                graph,
+                                &resolver,
+                                Arc::clone(admission),
+                            )
+                        })
                     })
                     .collect();
                 if !raw_candidates && selected.len() != expected {
@@ -2405,12 +2404,13 @@ impl SessionPlan {
             OPTIONAL_DEVICE_FIRST_PROBES.set(OPTIONAL_DEVICE_FIRST_PROBES.get() + 1);
             let (projection, claims) =
                 plugin.source_device_candidates(graph, &resolver, build.model_path)?;
-            let overlaps_host_pin = claims.iter().any(|claim| {
-                claim
-                    .node_ids
-                    .iter()
-                    .any(|id| placement.get(id) == Some(&host.ep))
-            });
+            let overlaps_host_pin = has_host_pins
+                && claims.iter().any(|claim| {
+                    claim
+                        .node_ids
+                        .iter()
+                        .any(|id| placement.get(id) == Some(&host.ep))
+                });
             let mut submit_raw =
                 |mut claims: Vec<SourceRegionClaim>,
                  remaining: &mut usize,
@@ -2447,7 +2447,8 @@ impl SessionPlan {
                 }
             });
                     let needs_probe = |claim: &SourceRegionClaim| {
-                        !reuse_device_offers || !confirmed_cuts.contains_key(&confirmed_key(claim))
+                        confirmed_cuts.is_empty()
+                            || !confirmed_cuts.contains_key(&confirmed_key(claim))
                     };
                     if claims.iter().filter(|claim| needs_probe(claim)).count() > *remaining {
                         let required_on_device = |claim: &SourceRegionClaim| {

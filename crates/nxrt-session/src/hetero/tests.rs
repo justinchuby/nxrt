@@ -23230,13 +23230,53 @@ fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn device_first_discovery_recovers_fused_regions_around_a_host_pin() {
+    check_device_first_recovery_around_host_pin(false);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_first_host_pin_recovery_reuses_confirmed_and_declined_raw_cuts() {
+    check_device_first_recovery_around_host_pin(true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_device_first_recovery_around_host_pin(with_prior_hints: bool) {
+    let label = if with_prior_hints {
+        "pinned-device-remainder-reuses-raw-cuts"
+    } else {
+        "pinned-device-provider-remainder"
+    };
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
-        "pinned-device-provider-remainder",
+        label,
         "plugin_ordered_regions.c",
     );
     let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
-    let graph = Arc::new(retained_device_pair_graph(&path));
+    let mut graph = retained_device_pair_graph(&path);
     let [seed, neg, identity, tail] = graph.topological_order().unwrap().try_into().unwrap();
+    // SAFETY: this test owns the image and the fixture hooks have the declared ABI.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let independent = if with_prior_hints {
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn()>(b"fixture_offer_retained_neg_identity_with_hints\0")
+                .unwrap()();
+        }
+        graph.node_mut(tail).set_name("hinted_relu");
+        let output =
+            graph.create_named_value("independent_output", DataType::Float32, static_shape([1]));
+        let mut node = Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(graph.inputs()[0])],
+            vec![output],
+        );
+        node.name = "independent".into();
+        graph.add_output(output);
+        Some(graph.insert_node(node))
+    } else {
+        None
+    };
+    let graph = Arc::new(graph);
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let singleton = |id| {
@@ -23261,7 +23301,15 @@ fn device_first_discovery_recovers_fused_regions_around_a_host_pin() {
         ),
     };
     let limits = OnnxLoadLimits::default();
-    let mut remaining = 3;
+    let mut remaining = if with_prior_hints { 6 } else { 3 };
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut counters_out = [0; 3];
+        unsafe { counters(counters_out.as_mut_ptr()) };
+        counters_out
+    };
+    let before = counts();
     let mut selected = None;
     SessionPlan::visit_pinned_device_host_covers(
         &graph,
@@ -23288,23 +23336,31 @@ fn device_first_discovery_recovers_fused_regions_around_a_host_pin() {
     )
     .unwrap();
     let plan = selected.expect("the provider must see the Device pair without the Host pin");
-    assert_eq!(
-        plan.node_placement,
-        HashMap::from([
-            (seed, host.ep),
-            (neg, device.ep),
-            (identity, device.ep),
-            (tail, host.ep),
-        ])
-    );
+    let mut expected = HashMap::from([
+        (seed, host.ep),
+        (neg, device.ep),
+        (identity, device.ep),
+        (tail, host.ep),
+    ]);
+    if let Some(independent) = independent {
+        expected.insert(independent, device.ep);
+    }
+    assert_eq!(plan.node_placement, expected);
     assert!(
         plan.partitions
             .iter()
             .any(|part| part.is_compiled_device() && part.nodes == [neg, identity])
     );
+    assert_eq!(remaining, 0);
+    let after = counts();
     assert_eq!(
-        remaining, 0,
-        "source query, projected query and one exact confirmation"
+        std::array::from_fn(|i| after[i] - before[i]),
+        if with_prior_hints {
+            [4, 6, 0]
+        } else {
+            [3, 3, 0]
+        },
+        "only new cuts should be confirmed after the projected queries"
     );
     assert_eq!(stats()[3], 0);
 }

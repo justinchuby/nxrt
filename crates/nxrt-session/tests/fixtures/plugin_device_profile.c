@@ -55,6 +55,10 @@ static bool host_requires_single_node;
 void fixture_require_single_host_node(void) { host_requires_single_node = true; }
 static bool offer_retained_neg_identity;
 void fixture_offer_retained_neg_identity(void) { offer_retained_neg_identity = true; }
+void fixture_offer_retained_neg_identity_with_hints(void) {
+    offer_retained_neg_identity = true;
+    offer_all_profile_nodes = true;
+}
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
     counts[0] = factory_calls;
@@ -259,14 +263,19 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
         return NULL;
     if (mode == 20 && offer_retained_neg_identity) {
         const OrtNode *pair[2] = {NULL, NULL};
+        const OrtNode *seed = NULL;
         for (size_t i = 0; i < count; ++i) {
             const char *name = NULL;
             CHECK(api->Node_GetName(nodes[i], &name));
-            if (name && !strcmp(name, "seed"))
-                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL);
-            if (name && !strcmp(name, "paired_neg")) pair[0] = nodes[i];
-            if (name && !strcmp(name, "paired_identity")) pair[1] = nodes[i];
+            if (!name) continue;
+            if (!strcmp(name, "seed")) seed = nodes[i];
+            if (!strcmp(name, "paired_neg")) pair[0] = nodes[i];
+            if (!strcmp(name, "paired_identity")) pair[1] = nodes[i];
+            if (!strcmp(name, "independent") || (device_proposals && !strcmp(name, "hinted_relu")))
+                CHECK(api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL));
         }
+        if (seed)
+            return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &seed, 1, NULL);
         if (pair[0] && pair[1])
             return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, pair, 2, NULL);
         return NULL;
@@ -1066,7 +1075,7 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
     int staged = 0;
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
-    if (offer_reordered_owned_remainder)
+    if (offer_reordered_owned_remainder || offer_retained_neg_identity)
         CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.device_region_proposals_only", &device_proposals));
     if (staged != (mode == 6 || mode == 22))
         return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
