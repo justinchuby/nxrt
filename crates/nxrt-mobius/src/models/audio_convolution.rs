@@ -106,6 +106,7 @@ impl AudioConvolution {
         x: &Value,
         stride: usize,
         pad: usize,
+        output_padding: usize,
     ) -> Result<Value> {
         let weight = read_parameter(op, &self.weight, FLOAT)?;
         let bias = read_parameter(op, &self.bias, FLOAT)?;
@@ -115,6 +116,10 @@ impl AudioConvolution {
             &[
                 ("strides", Attribute::Ints(vec![stride as i64])),
                 ("pads", Attribute::Ints(vec![pad as i64; 2])),
+                (
+                    "output_padding",
+                    Attribute::Ints(vec![output_padding as i64]),
+                ),
             ],
         )
     }

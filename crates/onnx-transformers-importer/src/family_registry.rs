@@ -129,6 +129,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     dac::REGISTRATION,
     crate::decision_transformer::REGISTRATION,
     crate::jev_head::REGISTRATION,
+    crate::higgs_audio::REGISTRATION,
     FamilyRegistration::new("data2vec-text").with_encoder(roberta::prepare_data2vec_text, true),
     waveform::DATA2VEC_AUDIO,
     relative_bias::DATA2VEC_VISION,

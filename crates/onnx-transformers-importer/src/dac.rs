@@ -398,7 +398,11 @@ fn roles(source: &AdmittedSafeTensors) -> Result<Roles<'_>> {
     })
 }
 
-fn bind_residuals(roles: &mut Roles<'_>, prefix: &str, width: usize) -> Result<Vec<DacResidual>> {
+pub(crate) fn bind_residuals(
+    roles: &mut Roles<'_>,
+    prefix: &str,
+    width: usize,
+) -> Result<Vec<DacResidual>> {
     [1, 3, 9]
         .into_iter()
         .enumerate()
@@ -426,7 +430,7 @@ fn reject_leftover(roles: &Roles<'_>, namespace: &str) -> Result<()> {
     Ok(())
 }
 
-fn convolution(
+pub(crate) fn convolution(
     roles: &mut Roles<'_>,
     stem: &str,
     shape: [usize; 3],
