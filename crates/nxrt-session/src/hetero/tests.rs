@@ -1594,7 +1594,12 @@ fn strict_opset_conversion_requires_joint_host_evidence() {
     assert!(!ports.source_regions_are_schedulable(
         incompatible.iter().map(|claim| claim.node_ids.as_slice())
     ));
-    for (add_alternatives, permute_members) in [(false, false), (true, false), (true, true)] {
+    for (add_alternatives, permute_members, complete_offer) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, false, true),
+    ] {
         let mut candidate = graph.clone();
         let mut offers = incompatible.to_vec();
         offers.extend(padding.iter().map(|&node| offer(&[node])));
@@ -1609,6 +1614,12 @@ fn strict_opset_conversion_requires_joint_host_evidence() {
         }
         if add_alternatives {
             offers.extend([offer(&[b]), offer(&[d, padding[0]])]);
+        }
+        if complete_offer {
+            // Every distinct variant conflicts with [a, c]. The late
+            // complete claim covers all required nodes without a search.
+            offers.extend(padding.iter().map(|&node| offer(&[b, d, node])));
+            offers.push(offer(&[a, b, c, d]));
         }
         let claims = ModelPathLog::default();
         let mut provider = AcceleratorEp::new(Vec::new());
@@ -1629,7 +1640,7 @@ fn strict_opset_conversion_requires_joint_host_evidence() {
                 model_path: None,
             }),
         );
-        if add_alternatives {
+        if add_alternatives || complete_offer {
             result.unwrap();
             assert_eq!(candidate.opset_import(""), Some(29));
         } else {
