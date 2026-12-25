@@ -760,6 +760,10 @@ struct HardPlacementConstraints<'a> {
 }
 
 impl HardPlacementConstraints<'_> {
+    fn allows_provider(&self, ep: EpId) -> bool {
+        self.exclusive.is_none_or(|required| ep == required) && !self.excluded.contains(&ep)
+    }
+
     fn pins_use_source_node_ids(&self) -> bool {
         self.pins
             .iter()
@@ -2072,9 +2076,9 @@ impl PlacementPlanner {
             && !graph.nodes().is_empty()
             && (!live_functions || hard.pins_use_source_node_ids())
         {
-            let mut available = provider_slots.iter().filter(|slot| {
-                hard.exclusive.is_none_or(|ep| slot.ep == ep) && !excluded.contains(&slot.ep)
-            });
+            let mut available = provider_slots
+                .iter()
+                .filter(|slot| hard.allows_provider(slot.ep));
             let first = available.next();
             if available.next().is_none() {
                 first.map(|slot| (slot, false))
@@ -2269,10 +2273,35 @@ impl PlacementPlanner {
             hard.validate_source(graph)?;
             (std::borrow::Cow::Borrowed(graph), false)
         } else {
-            let (planned, legalized) =
-                legalize_for_placement(graph, &provider_slots, limits, executor_owns_node)?;
-            hard.validate_source(&planned)?;
-            (std::borrow::Cow::Owned(planned), legalized)
+            let scoped_providers =
+                (live_functions && (hard.exclusive.is_some() || !excluded.is_empty())).then(|| {
+                    provider_slots
+                        .iter()
+                        .filter(|slot| hard.allows_provider(slot.ep))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                });
+            let providers = scoped_providers.as_deref().unwrap_or(&provider_slots);
+            if providers.is_empty() {
+                // Let scoring report the exclusion against the original call;
+                // no allowed provider could execute its expansion either.
+                nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
+                    .graph(graph, 0)?;
+                hard.validate_source(graph)?;
+                (std::borrow::Cow::Borrowed(graph), false)
+            } else {
+                // Filtering providers must not activate the separate
+                // single-provider structural executor path.
+                let structural: fn(&nxrt_ir::Node) -> bool = if provider_slots.len() == 1 {
+                    executor_owns_node
+                } else {
+                    |_| false
+                };
+                let (planned, legalized) =
+                    legalize_for_placement(graph, providers, limits, structural)?;
+                hard.validate_source(&planned)?;
+                (std::borrow::Cow::Owned(planned), legalized)
+            }
         };
         let shapes = if declared_cover.is_some() {
             ShapeAdmission::StaticRegionPorts

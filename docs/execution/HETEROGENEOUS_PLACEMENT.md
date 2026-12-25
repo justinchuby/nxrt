@@ -129,7 +129,9 @@ placement enabled, the cover can also span configured EPs and the CPU
 fallback. A provider that declares `requires_closed_source_regions` must
 offer ordinary source work as a region; a positive leaf capability cannot
 admit it during scoring or prevent portable function expansion when placement
-falls back to leaves. Runtime artifacts keep their separate admission path.
+falls back to leaves. Only providers allowed by the active exclusion and
+exclusive controls can retain calls on that leaf path. Runtime artifacts
+keep their separate admission path.
 If an ordered list includes a discrete device and legacy discovery
 finds only the implicit completion CPU, the Host providers can still offer a
 complete cover in their original slots. This does not replace a whole

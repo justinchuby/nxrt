@@ -1250,7 +1250,8 @@ fn live_function_legalization_only_probes_function_calls() {
 #[test]
 fn legacy_placement_expands_calls_without_a_compatible_leaf_owner() {
     let source = kept_fused_add_relu_graph(false);
-    let mut compiler = AcceleratorEp::new(vec!["FusedAddRelu"]);
+    let mut compiler = AcceleratorEp::new(vec![]);
+    compiler.claim_only = vec!["FusedAddRelu"];
     compiler.compiled_regions_only = true;
     let probes = ProbeLog::default();
     compiler.probes = Some(probes.clone());
@@ -1267,6 +1268,58 @@ fn legacy_placement_expands_calls_without_a_compatible_leaf_owner() {
     let cover = plan(&source, &providers, &OnnxLoadLimits::default()).unwrap();
     assert_eq!(cover.node_placement.len(), 2);
     assert!(cover.node_placement.values().all(|&owner| owner == EpId(1)));
+    assert!(probes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn controlled_leaf_placement_expands_calls_only_excluded_providers_can_retain() {
+    let source = kept_fused_add_relu_graph(false);
+    let call = source.nodes().keys().next().unwrap();
+    let probes = ProbeLog::default();
+    let mut native_call = AcceleratorEp::new(vec![]);
+    native_call.claim_only = vec!["FusedAddRelu"];
+    native_call.probes = Some(probes.clone());
+    let candidates = vec![
+        EpCandidate::from_provider(EpId(0), Arc::new(native_call)),
+        EpCandidate::from_provider(EpId(1), Arc::new(AcceleratorEp::new(vec!["Add", "Relu"]))),
+    ];
+    let limits = OnnxLoadLimits::default();
+    let planner = PlacementPlanner::new(candidates.clone());
+    let unrestricted = planner.plan(&source, None, &limits).unwrap();
+    assert_eq!(
+        unrestricted.heterogeneous.node_placement,
+        HashMap::from([(call, EpId(0))])
+    );
+    probes.lock().unwrap().clear();
+
+    for control in [
+        PlacementControl::new().exclude_ep(EpId(0)),
+        PlacementControl::new().require_exclusive(EpId(1)),
+    ] {
+        let selected = PlacementPlanner::new(candidates.clone())
+            .with_control(control)
+            .plan(&source, None, &limits)
+            .expect("a disallowed function owner must not block portable fallback");
+        assert_eq!(selected.heterogeneous.node_placement.len(), 2);
+        assert!(
+            selected
+                .heterogeneous
+                .node_placement
+                .values()
+                .all(|&owner| owner == EpId(1))
+        );
+    }
+    let result = PlacementPlanner::new(candidates)
+        .with_control(
+            PlacementControl::new()
+                .exclude_ep(EpId(0))
+                .exclude_ep(EpId(1)),
+        )
+        .plan(&source, None, &limits);
+    assert!(matches!(
+        result,
+        Err(SessionError::UnsupportedOp { reason, .. }) if reason.contains("excluded by PlacementControl")
+    ));
     assert!(probes.lock().unwrap().is_empty());
 }
 
