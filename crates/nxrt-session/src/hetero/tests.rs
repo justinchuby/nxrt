@@ -6398,6 +6398,87 @@ fn fixed_private_if_graph() -> Graph {
 }
 
 #[test]
+fn closed_host_covers_keep_unused_symbolic_inputs_at_ingress() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let query = |graph: &Graph| {
+        HostRegionOffers::query(
+            graph,
+            weights.clone(),
+            None,
+            vec![EpCandidate::from_provider(EpId(0), cpu.clone())],
+            &limits,
+        )
+    };
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    for mut graph in [build_chain(&["Relu"]), fixed_private_if_graph()] {
+        let rows = graph.intern_symbol("unused_rows");
+        let unused = graph.create_named_value("unused", DataType::Float32, vec![rows.into()]);
+        graph.add_input(unused);
+        let snapshot = query(&graph).expect("unused symbolic inputs must not block Host offers");
+        let selected = snapshot
+            .search(PlacementCostModel::new(), PlacementControl::new(), |_| {
+                Ok(true)
+            })
+            .unwrap();
+        let [region] = selected.plan().partitions.as_slice() else {
+            panic!("expected one compiled Host region");
+        };
+        assert!(!region.inputs.contains(&unused));
+        let mut session = selected.into_session().unwrap();
+        let mut inputs = vec![("x", &input)];
+        if !graph.subgraphs().is_empty() {
+            inputs.push(("condition", &condition));
+        }
+        assert!(
+            session
+                .run(&inputs)
+                .unwrap_err()
+                .to_string()
+                .contains("missing required graph input 'unused'")
+        );
+        for rows in [2, 3] {
+            let extra = Tensor::from_f32(&[rows], &vec![7.; rows]).unwrap();
+            let mut invocation = inputs.clone();
+            invocation.push(("unused", &extra));
+            assert_eq!(
+                session.run(&invocation).unwrap()[0].to_vec_f32(),
+                [0., 2., 0., 4.]
+            );
+        }
+
+        if graph.subgraphs().is_empty() {
+            graph.add_output(unused);
+        } else {
+            let body = graph.subgraph_values_mut().next().unwrap();
+            let captured = body
+                .values()
+                .iter()
+                .find(|(_, value)| value.name.as_deref() == Some("captured"))
+                .map(|(id, _)| id)
+                .unwrap();
+            body.value_mut(captured).set_name(Some("unused".into()));
+            assert!(
+                graph
+                    .captured_inputs_by_node()
+                    .values()
+                    .any(|ids| ids.contains(&unused))
+            );
+        }
+        assert!(
+            matches!(
+                query(&graph),
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                    if placement_summary.contains("unused")
+            ),
+            "lexical reads and forwarded outputs still require fixed ports"
+        );
+    }
+}
+
+#[test]
 fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline() {
     use nxrt_ep_api::{
         GraphKernelCompiler, GraphKernelRequest, GraphKernelScope, HostRegionSearch,

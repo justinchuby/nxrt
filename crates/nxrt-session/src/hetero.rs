@@ -657,13 +657,7 @@ pub(crate) fn validate_device_source(
     // checks every declared port. Outputs also cover forwarded inputs.
     validate_static_values(
         graph,
-        graph
-            .inputs()
-            .iter()
-            .filter(|&&id| !graph.consumers(id).is_empty())
-            .chain(graph.outputs())
-            .chain(graph.initializers().keys())
-            .copied(),
+        source_ports_requiring_fixed_geometry(graph).chain(graph.initializers().keys().copied()),
     )?;
     let mut geometry = DeviceSourceGeometry::Fixed;
     for (id, value) in graph.values().iter() {
@@ -706,6 +700,29 @@ fn validate_static_values(graph: &Graph, ids: impl IntoIterator<Item = ValueId>)
         static_region_value_shape(graph, value_id)?;
     }
     Ok(())
+}
+
+fn source_ports_requiring_fixed_geometry(graph: &Graph) -> impl Iterator<Item = ValueId> + '_ {
+    let captured: HashSet<_> = graph
+        .captured_inputs_by_node()
+        .into_values()
+        .flatten()
+        .collect();
+    graph
+        .inputs()
+        .iter()
+        .copied()
+        .filter(move |&id| {
+            let value = graph.value(id);
+            // Only relax an unfixed, known-type input that no region reads.
+            !graph.consumers(id).is_empty()
+                || captured.contains(&id)
+                || value.tensor_dtype().is_none()
+                || value
+                    .tensor_shape()
+                    .is_some_and(|shape| nxrt_ir::is_fully_static(shape))
+        })
+        .chain(graph.outputs().iter().copied())
 }
 
 /// Extend pins only where a symbolic edge rules out a fixed-port cut.
@@ -3987,7 +4004,7 @@ fn validate_source_for_host_regions(
 ) -> Result<()> {
     validate_region_source(graph, providers, limits)?;
     validate_mixed_tensor_graph(graph)?;
-    validate_static_values(graph, graph.inputs().iter().chain(graph.outputs()).copied())
+    validate_static_values(graph, source_ports_requiring_fixed_geometry(graph))
 }
 
 fn validate_source_for_whole_host_region(
@@ -3998,7 +4015,7 @@ fn validate_source_for_whole_host_region(
     validate_region_source(graph, providers, limits)?;
     validate_tensor_program_boundary(graph, true)?;
     validate_immutable_initializer_inputs(graph)?;
-    validate_host_region_ports(graph, graph.inputs().iter().chain(graph.outputs()).copied())
+    validate_host_region_ports(graph, source_ports_requiring_fixed_geometry(graph))
 }
 
 fn is_exact_whole_host_offer(

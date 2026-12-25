@@ -82,6 +82,10 @@ ordered claim at Compile. Projected cuts keep immutable initializers in the
 source boundary without promoting them to graph inputs. One discovery
 runtime per Host registration serves those probes; each callback gets a
 fresh graph projection and support-info handle.
+An unused symbolic input can remain in a Host session's signature without
+being bound to a region. Calls still supply and validate it. Inputs read
+through lexical captures and inputs forwarded as outputs still require
+fixed ports.
 When pins fix every Host node's owner, controlled discovery also reserves
 nodes pinned to a different provider before requesting residual offers.
 The reservation does not authorize execution or require those nodes to
