@@ -2223,6 +2223,10 @@ impl PlacementPlanner {
                 &whole_program_owners
             };
         let allow_split = can_compete && fixed_owner.is_none() && !compare_whole_programs;
+        // Audited function calls can also be reserved as source nodes. A
+        // failed search still leaves their legacy legalization available.
+        let retry_partial_pins =
+            region_only_admission || (host_function_source && region_only_cohort);
         let mut budget_decline = None;
         let selected = offers.search_with_recovery(
             self,
@@ -2232,7 +2236,7 @@ impl PlacementPlanner {
                 reserved_whole_owners,
                 priority_only,
             },
-            (region_only_admission && !ownership_pinned).then_some(admits_members),
+            (retry_partial_pins && !ownership_pinned).then_some(admits_members),
             |plan| {
                 if budget_competition
                     && let Some(rejection) = cover_budgets.decline(plan, &analyses)
