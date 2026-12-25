@@ -62,6 +62,7 @@ pub mod squeeze_excited_mbconv;
 pub mod trajectory_transformer;
 
 pub mod causal_glu_conv;
+pub mod chunked_audio_attention;
 pub mod decoder;
 pub mod hybrid_causal;
 pub mod hybrid_mtp;

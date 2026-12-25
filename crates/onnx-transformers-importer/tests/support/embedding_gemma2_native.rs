@@ -7,6 +7,130 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_audio_attention_matches_block_relative_scores() {
+    use nxrt_ir::DataType;
+    use onnx_transformers_importer::import_embedding_gemma2_audio_attention_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = Weights::new();
+    let mut add = |key: String, shape, values| {
+        weights.insert(key, SourceTensor { shape, values });
+    };
+    for norm in ["norm_pre_attn", "norm_post_attn"] {
+        add(format!("{norm}.weight"), vec![2], vec![1.; 2]);
+    }
+    for role in ["q_proj", "k_proj", "v_proj", "post"] {
+        add(
+            format!("self_attn.{role}.linear.weight"),
+            vec![2, 2],
+            vec![1., 0., 0., 1.],
+        );
+    }
+    add(
+        "self_attn.relative_k_proj.weight".into(),
+        vec![2, 2],
+        vec![1., 0., 0., 1.],
+    );
+    add("self_attn.per_dim_scale".into(), vec![2], vec![0.; 2]);
+    let prefix = "audio_tower.layers.0.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "audio_config": {"model_type": "gemma4_audio", "hidden_size": 2, "num_hidden_layers": 1, "conv_kernel_size": 2,
+                "num_attention_heads": 1, "attention_chunk_size": 2, "attention_context_left": 3, "attention_context_right": 0,
+                "attention_logit_cap": 2., "attention_invalid_logits_value": -1e9}
+        }),
+        |key| Some(format!("{prefix}{key}")),
+        &[],
+    );
+    let m = import_embedding_gemma2_audio_attention_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        0,
+    )
+    .unwrap();
+    assert_eq!(m.graph.opset_import(""), Some(29));
+    let initializer = m
+        .weights
+        .named_initializer(&format!("{prefix}self_attn.relative_k_proj.weight"))
+        .unwrap();
+    assert!(
+        m.weights
+            .external_mmap_provenance(initializer.weight())
+            .is_some()
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let rows = [[1., 0.], [3., 4.], [1., 2.], [-1., 1.], [2., -1.]];
+    let keep = [1, 0, 1, 1, 1];
+    let input = Tensor::from_f32(&[1, 5, 2], &rows.concat()).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 5], &keep).unwrap();
+    let out = session
+        .run(&[
+            ("audio_hidden_states", &input),
+            ("audio_attention_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 5, 2]);
+    let rms = |x: [f32; 2]| {
+        let d = (0.5 * (x[0] * x[0] + x[1] * x[1]) + 1e-6).sqrt();
+        x.map(|v| v / d)
+    };
+    let dot = |a: [f32; 2], b: [f32; 2]| a[0] * b[0] + a[1] * b[1];
+    let values = rows.map(rms);
+    for (i, got) in out[0].to_vec_f32().chunks_exact(2).enumerate() {
+        let w = i % 2;
+        let q = values[i].map(|x| x / 2f32.sqrt());
+        let mut shifted = Vec::new();
+        for _ in 0..2 {
+            shifted.extend([2f32, 1., 0.].map(|v| dot(q, [v.sin(), v.cos()])));
+            shifted.extend([0., 0.]);
+        }
+        let mut num = [0.; 2];
+        let mut den = 0.;
+        for j in 0..4 {
+            let k = (i - w) as i64 + j as i64 - 2;
+            if k < 0 || k > i as i64 || i as i64 - k >= 2 || keep[k as usize] == 0 {
+                continue;
+            }
+            let v = values[k as usize];
+            let k = v.map(|x| x * std::f32::consts::E.ln_1p() / 2f32.ln());
+            let score = (2. * ((dot(q, k) + shifted[w * 4 + j]) / 2.).tanh()).exp();
+            den += score;
+            for a in 0..2 {
+                num[a] += score * v[a];
+            }
+        }
+        let expected = rms(num.map(|x| x / den));
+        for a in 0..2 {
+            assert!(
+                (got[a] - rows[i][a] - expected[a]).abs() < 5e-5,
+                "frame {i} channel {a}"
+            );
+        }
+    }
+    let path = root.path().join("config.json");
+    let mut bad: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    bad["audio_config"]["attention_chunk_size"] = json!(8);
+    fs::write(path, serde_json::to_vec(&bad).unwrap()).unwrap();
+    let error = import_embedding_gemma2_audio_attention_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+        0,
+    )
+    .err()
+    .expect("nonzero cross-query relative shifts are not implemented");
+    assert!(format!("{error:#}").contains("nonzero score from the previous query"));
+}
+
+#[test]
 fn embedding_gemma2_audio_feed_forward_preserves_residual_and_stage_final_norm() {
     use onnx_transformers_importer::{
         EmbeddingGemma2AudioFeedForward as Stage,

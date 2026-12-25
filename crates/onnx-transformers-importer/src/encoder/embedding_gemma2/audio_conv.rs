@@ -11,6 +11,7 @@ use nxrt_mobius::{
     models::{
         audio_feed_forward::AudioFeedForward,
         causal_glu_conv::{CausalGluConv, ClippedProjection},
+        chunked_audio_attention::ChunkedAudioAttention,
     },
     nn::{Activation, Linear, RmsNorm},
 };
@@ -38,6 +39,12 @@ struct Audio {
     residual_weight: Option<f32>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    num_attention_heads: Option<NonZeroUsize>,
+    attention_chunk_size: Option<NonZeroUsize>,
+    attention_context_left: Option<NonZeroUsize>,
+    attention_context_right: Option<usize>,
+    attention_logit_cap: Option<f32>,
+    attention_invalid_logits_value: Option<f32>,
 }
 
 pub struct ImportedEmbeddingGemma2AudioConv {
@@ -155,6 +162,97 @@ fn block_roles<'a>(
         );
     };
     Roles::in_namespace(source, prefix, anchor, declared)
+}
+
+pub struct ImportedEmbeddingGemma2AudioAttention {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub dtype: DataType,
+}
+
+/// Import one audio block's chunk-relative attention and residual.
+/// Pass `audio_hidden_states` from its pre-attention feed-forward stage and
+/// the subsampler's reduced Bool `audio_attention_mask`.
+pub fn import_embedding_gemma2_audio_attention_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    layer: usize,
+) -> Result<ImportedEmbeddingGemma2AudioAttention> {
+    ensure!(
+        options.context_limit.is_none(),
+        "EmbeddingGemma 2 audio attention does not take a text context_limit"
+    );
+    let parent = Parent::read(directory, layer)?;
+    let audio = &parent.audio_config;
+    let width = audio.hidden_size.get();
+    let heads = audio
+        .num_attention_heads
+        .context("EmbeddingGemma 2 audio attention needs num_attention_heads")?;
+    ensure!(
+        width.is_multiple_of(heads.get()) && width.is_multiple_of(2),
+        "EmbeddingGemma 2 audio hidden width {width} must be even and divisible by {heads} heads"
+    );
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let path = format!("audio_tower.layers.{layer}.");
+    let namespaces = [format!("model.{path}"), path];
+    let mut roles = block_roles(
+        &source,
+        &namespaces,
+        "self_attn.q_proj.linear.weight",
+        parent.declared_dtype()?,
+    )?;
+    let dtype = roles.dtype;
+    let norm = |r: &mut Roles<'_>, role: &str| -> Result<RmsNorm> {
+        Ok(RmsNorm::new(
+            r.take_parameter(role, &[width])?,
+            1e-6,
+            DataType::Float32,
+        )?)
+    };
+    let attention = ChunkedAudioAttention {
+        heads,
+        chunk: audio
+            .attention_chunk_size
+            .context("EmbeddingGemma 2 audio attention needs attention_chunk_size")?,
+        left: audio
+            .attention_context_left
+            .context("EmbeddingGemma 2 audio attention needs attention_context_left")?,
+        right: audio.attention_context_right.unwrap_or(0),
+        cap: audio.attention_logit_cap.unwrap_or(50.),
+        invalid_logit: audio.attention_invalid_logits_value.unwrap_or(-1e9),
+        clip: audio.clip(dtype)?,
+        dtype,
+        pre_norm: norm(&mut roles, "norm_pre_attn.weight")?,
+        post_norm: norm(&mut roles, "norm_post_attn.weight")?,
+        query: audio.projection(&mut roles, "self_attn.q_proj", width, width)?,
+        key: audio.projection(&mut roles, "self_attn.k_proj", width, width)?,
+        value: audio.projection(&mut roles, "self_attn.v_proj", width, width)?,
+        output: audio.projection(&mut roles, "self_attn.post", width, width)?,
+        relative_key: Linear::new(
+            roles.take_parameter("self_attn.relative_k_proj.weight", &[width, width])?,
+            None,
+            dtype,
+        )?,
+        dim_scale: roles.take_parameter("self_attn.per_dim_scale", &[width / heads.get()])?,
+    };
+    ensure!(
+        !roles.source.keys().any(|key| key.starts_with("self_attn.")),
+        "unexpected EmbeddingGemma 2 audio attention tensor in layer {layer}; restore the original source layout"
+    );
+    let graph = attention.build(options.graph_limits)
+        .context("build the EmbeddingGemma 2 chunk-relative audio attention graph with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "embedding_gemma2_audio_attention",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedEmbeddingGemma2AudioAttention {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype,
+    })
 }
 
 #[derive(Clone, Copy, Debug)]

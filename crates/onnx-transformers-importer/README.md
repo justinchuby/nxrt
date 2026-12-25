@@ -980,7 +980,11 @@ block's offline causal GLU convolution and residual. It accepts
 `convolved_audio_states`. `import_embedding_gemma2_audio_feed_forward_checkpoint`
 imports either the pre-attention or post-convolution feed-forward residual.
 The post-convolution route also applies the layer's final clip and norm.
-The chunked attention and complete audio transformer are not included.
+`import_embedding_gemma2_audio_attention_checkpoint` imports a selected
+layer's chunk-relative attention and residual. Feed the pre-attention
+feed-forward output and reduced Bool `audio_attention_mask`. Projected
+key and value context is windowed by the original chunk geometry.
+The audio transformer stages are imported separately.
 
 ## Descriptor matching
 
