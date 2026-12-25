@@ -10571,36 +10571,119 @@ fn host_cover_discovery_honors_hard_controls_when_retaining_hints() {
 }
 
 #[test]
-fn host_cover_discovery_keeps_one_residual_for_identical_members_and_ports() {
+fn host_cover_discovery_keeps_distinct_residual_estimates_only_when_priced() {
     let graph = build_chain(&["Relu", "Abs", "Neg"]);
     let cache = source_view_cache(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let nodes: Vec<_> = view.nodes().collect();
     let tail =
         SourceRegionClaim::from_membership(&view, &nodes[1..], |node| nodes[1..].contains(&node));
+    let work = |bytes| {
+        Arc::from([KernelStructure::from_bytes(bytes)
+            .with_flops(0)
+            .with_launch_count(0)])
+    };
     let mut reversed = tail.clone();
     reversed.node_ids.reverse();
-    let mut first = AcceleratorEp::new(vec!["Relu"]);
-    first.host_model_paths = Some(ModelPathLog::default());
-    let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs", "Neg"]);
-    fallback.host_model_paths = Some(ModelPathLog::default());
-    fallback.host_retained_offers = Some(vec![reversed.clone(), tail]);
-    let snapshot = HostRegionOffers::query(
-        &graph,
-        weights(),
-        None,
-        vec![
-            EpCandidate::from_provider(EpId(0), Arc::new(first)),
-            EpCandidate::from_provider(EpId(1), Arc::new(fallback)),
-        ],
-        &OnnxLoadLimits::default(),
-    )
-    .unwrap();
-    let [_, whole, residual] = snapshot.offers() else {
-        panic!("keep one residual and the original offers");
+    let first_report = SourceRegionClaim {
+        lowered_work: Some(work(64)),
+        ..reversed.clone()
     };
-    assert_eq!(whole.claim().node_ids.len(), 3);
-    assert_eq!(residual.claim(), &reversed);
+    let cheaper = SourceRegionClaim {
+        lowered_work: Some(work(32)),
+        ..reversed.clone()
+    };
+    let reordered = SourceRegionClaim {
+        lowered_work: Some(work(1)),
+        ..tail
+    };
+    let mut profile = DeviceProfile::new("calibrated Host memory");
+    profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
+    let hardware =
+        EpHardwareProfile::from_device_profile(profile).with_dispatch_overhead(Duration::ZERO);
+    let mut model = PlacementCostModel::new();
+    model.set_transfer_profile(
+        DeviceKey::cpu(),
+        DeviceKey::cpu(),
+        TransferProfile {
+            latency_base: Some(Duration::from_micros(3)),
+            pageable_bandwidth: Some(1.0e6),
+            ..Default::default()
+        },
+    );
+    for preparation in [
+        crate::PreparationOptions::DISABLED,
+        crate::PreparationOptions::default(),
+    ] {
+        let mut first = AcceleratorEp::new(vec!["Relu"]);
+        first.device = DeviceId::cpu();
+        first.hardware_profile = Some(hardware.clone());
+        first.host_model_paths = Some(ModelPathLog::default());
+        first.host_lowered_work = Some(work(16));
+        let mut fallback = AcceleratorEp::new(vec!["Relu", "Abs", "Neg"]);
+        fallback.device = DeviceId::cpu();
+        fallback.hardware_profile = Some(hardware.clone());
+        fallback.host_model_paths = Some(ModelPathLog::default());
+        fallback.host_work_failure = Some("an unknown duplicate must not request work");
+        fallback.host_work_failure_for = Some(reversed.node_ids.clone());
+        fallback.host_retained_offers = Some(vec![
+            first_report.clone(),
+            reversed.clone(),
+            reordered.clone(),
+            cheaper.clone(),
+            cheaper.clone(),
+        ]);
+        let snapshot = HostRegionOffers::query_for_preparation(
+            &graph,
+            weights(),
+            None,
+            vec![
+                EpCandidate::from_provider(EpId(0), Arc::new(first)),
+                EpCandidate::from_provider(EpId(1), Arc::new(fallback)),
+            ],
+            &OnnxLoadLimits::default(),
+            PlacementControl::new(),
+            preparation,
+        )
+        .unwrap();
+        let [prefix, whole, residual @ ..] = snapshot.offers() else {
+            panic!("keep the original offers before residual discovery");
+        };
+        assert_eq!(whole.claim().node_ids.len(), 3);
+        let expected: &[&SourceRegionClaim] = if preparation.level == crate::OptimizationLevel::None
+        {
+            &[&first_report, &cheaper]
+        } else {
+            &[&first_report]
+        };
+        assert_eq!(
+            residual
+                .iter()
+                .map(HostRegionOffer::claim)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        if let [first, cheaper_offer] = residual {
+            let selected = snapshot
+                .plan(
+                    [vec![prefix, first], vec![prefix, cheaper_offer]],
+                    model.clone(),
+                    PlacementControl::new(),
+                )
+                .unwrap();
+            let region = &selected.plan().partitions[1];
+            assert_eq!(region.ep, EpId(1));
+            let PartitionExecution::CompiledHost(offer) = &region.execution else {
+                panic!("pricing must select an unchanged compiled Host offer");
+            };
+            assert_eq!(offer.claim.as_ref(), &cheaper);
+            assert!(
+                selected
+                    .estimated_cost()
+                    .is_some_and(|cost| !cost.is_lower_bound)
+            );
+        }
+    }
 }
 
 #[test]
