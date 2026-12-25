@@ -681,6 +681,9 @@ offers a trial if it exhausts its ordinary search.
 Bounded Host cover search and priority recovery count identical offers from
 the same provider only once. Different ordered members, ports, or
 lowered-work estimates remain alternatives.
+Host-first mixed discovery also counts each distinct Host invocation once
+before searching for Device complements. A work estimate alone does not
+create a different invocation.
 This does not bypass a budget or governor on the shared Host allocation owner.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph

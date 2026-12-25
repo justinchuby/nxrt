@@ -3169,20 +3169,16 @@ struct HostCoverSearchProgress {
 }
 
 type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
-type HostSearchOfferKey<'a> = (
-    &'a [NodeId],
-    &'a [ValueId],
-    &'a [ValueId],
-    Option<&'a [KernelStructure]>,
-);
+type HostInvocationKey<'a> = (&'a [NodeId], &'a [ValueId], &'a [ValueId]);
 
-fn host_search_offer_key(claim: &SourceRegionClaim) -> HostSearchOfferKey<'_> {
-    (
-        &claim.node_ids,
-        &claim.input_values,
-        &claim.output_values,
-        claim.lowered_work.as_deref(),
-    )
+fn host_invocation_key(claim: &SourceRegionClaim) -> HostInvocationKey<'_> {
+    (&claim.node_ids, &claim.input_values, &claim.output_values)
+}
+
+fn host_search_offer_key(
+    claim: &SourceRegionClaim,
+) -> (HostInvocationKey<'_>, Option<&[KernelStructure]>) {
+    (host_invocation_key(claim), claim.lowered_work.as_deref())
 }
 
 struct RankedHostCover {
@@ -4431,24 +4427,22 @@ fn visit_pinned_host_cuts<'a>(
     offers: &'a [SourceRegionClaim],
     mut visit: impl FnMut(Vec<Partition>) -> Result<bool>,
 ) -> Result<()> {
+    let mut seen = HashSet::new();
     let eligible: Vec<_> = offers
         .iter()
         .filter(|claim| {
             claim.node_ids.iter().all(|node| !occupied.contains(node))
                 && ports.exact_source_ports(claim)
         })
+        // Match the complete-cover visitor: work estimates do not change
+        // the invocation or the cuts submitted for Device confirmation.
+        .filter(|claim| seen.insert(host_invocation_key(claim)))
         .collect();
     let mut tried = HashSet::new();
     let mut visit_once = |claims: &[&'a SourceRegionClaim]| {
         let mut key: Vec<_> = claims
             .iter()
-            .map(|claim| {
-                (
-                    claim.node_ids.as_slice(),
-                    claim.input_values.as_slice(),
-                    claim.output_values.as_slice(),
-                )
-            })
+            .map(|claim| host_invocation_key(claim))
             .collect();
         key.sort_unstable();
         if !tried.insert(key) {

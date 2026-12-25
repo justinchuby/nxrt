@@ -27335,6 +27335,31 @@ fn split_remainder_host_selection_honors_pins_and_can_defer_optional_work() {
     )
     .unwrap();
     assert_eq!(attempts, [vec![optional, pinned], vec![pinned]]);
+
+    // Deduplicating only at the visitor still lets the repeated fused cut
+    // exhaust the trial allowance before reaching the pinned singleton.
+    let mut offers = vec![claim(&[optional, pinned]); 80];
+    offers.push(claim(&[pinned]));
+    attempts.clear();
+    visit_pinned_host_cuts(
+        &ports,
+        &host,
+        &HashSet::from([device]),
+        &[pinned],
+        &offers,
+        |regions| {
+            let nodes: Vec<_> = regions.into_iter().flat_map(|part| part.nodes).collect();
+            let keep_searching = nodes != [pinned];
+            attempts.push(nodes);
+            Ok(keep_searching)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        attempts,
+        [vec![optional, pinned], vec![pinned]],
+        "repeated Host cuts must not hide a distinct Device complement"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
