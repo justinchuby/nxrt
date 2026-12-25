@@ -2519,8 +2519,10 @@ fn changed_provider_decline(
                       node: &nxrt_ir::Node,
                       opset|
      -> std::result::Result<(), String> {
-        let leaf = nxrt_executor::node_capability_at_opset(scope, node, opset, provider);
-        if leaf.is_supported() {
+        let leaf = (!provider.requires_closed_source_regions()
+            || nxrt_executor::uses_runtime_leaf_compatibility(node))
+        .then(|| nxrt_executor::node_capability_at_opset(scope, node, opset, provider));
+        if leaf.as_ref().is_some_and(|claim| claim.is_supported()) {
             return Ok(());
         }
         let claimed = source_claims
@@ -2540,7 +2542,12 @@ fn changed_provider_decline(
             Err(error) => return Err(format!("could not query source graph claims: {error}")),
             Ok(_) => {}
         }
-        Err(leaf.reason().unwrap_or("no actionable claim reason").into())
+        Err(leaf
+            .as_ref()
+            .map_or(hetero::CLOSED_SOURCE_REGION_REQUIRED, |claim| {
+                claim.reason().unwrap_or("no actionable claim reason")
+            })
+            .into())
     };
     for changed in &report.changed_nodes {
         let Some((scope, node)) = changed

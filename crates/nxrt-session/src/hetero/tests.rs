@@ -1324,6 +1324,52 @@ fn controlled_leaf_placement_expands_calls_only_excluded_providers_can_retain() 
 }
 
 #[test]
+fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider() {
+    for offers_region in [false, true] {
+        let mut graph = build_chain(&["Relu"]);
+        graph.set_opset_import("", 11);
+        let probes = ProbeLog::default();
+        let claims = ModelPathLog::default();
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.compiled_regions_only = true;
+        provider.probes = Some(probes.clone());
+        provider.host_model_paths = Some(claims.clone());
+        if !offers_region {
+            provider.host_offers = Some(Vec::new());
+        }
+        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        let result = crate::convert_strict(
+            &mut graph,
+            &weights(),
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                model_path: None,
+            }),
+        );
+        if offers_region {
+            result.unwrap();
+            assert_eq!(graph.opset_import(""), Some(29));
+        } else {
+            assert!(
+                matches!(
+                    &result,
+                    Err(SessionError::OpsetConversion { diagnostics })
+                        if diagnostics.contains("unsupported after conversion")
+                            && diagnostics.contains("requires a closed source region")
+                ),
+                "{result:?}"
+            );
+            assert_eq!(graph.opset_import(""), Some(11));
+        }
+        assert_eq!(claims.lock().unwrap().len(), 1);
+        assert!(probes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn selected_device_rejects_symbolic_strings_introduced_by_function_expansion() {
     let name = "StringRoundTrip";
     let domain = "fixture.functions";
