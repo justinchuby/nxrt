@@ -2757,6 +2757,47 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
         assert!(chosen.compiled_host_claims.lock().unwrap().is_empty());
     }
 
+    let discovery = chosen.host_model_paths.as_ref().unwrap();
+    let before_discovery = discovery.lock().unwrap().len();
+    let weights = weights();
+    let fallback = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    for nodes in [vec![offers[0].node_ids[0]], graph.nodes().keys().collect()] {
+        if nodes.len() < graph.num_nodes()
+            && !crate::session_build::hetero_placement_env_enabled(true)
+        {
+            continue;
+        }
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(fallback.clone()).then(chosen.clone()),
+            )
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(
+                        crate::RegionSelector::Nodes(nodes.into_iter().collect()),
+                        ep,
+                    )
+                    .max_device_bytes(ep, 47),
+            )
+            .build()
+            .err()
+            .expect("even the required subset exceeds the modeled ceiling");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Host assignment already exceeds")
+                    && placement_summary.contains("requires 48 bytes")
+                    && placement_summary.contains("exceeds its budget of 47 bytes")),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        discovery.lock().unwrap().len(),
+        before_discovery,
+        "required footprint must be checked before requesting any Host offers"
+    );
+    assert!(chosen.compiled_host_claims.lock().unwrap().is_empty());
+
     let mut session = build(control.max_device_bytes(ep, 48))
         .expect("the exact budget covers one shared weight and the modeled peak activations");
     let report = session.placement_plan().unwrap();

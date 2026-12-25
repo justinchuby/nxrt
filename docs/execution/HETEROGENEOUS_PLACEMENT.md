@@ -668,8 +668,9 @@ compile-only owners, a finite ceiling on a region owner uses the same modeled
 footprint check. When owners compete, the tightest of the caller ceiling,
 reported capacity, and sampled remaining bytes rejects over-budget complete
 covers before pricing or compilation so another cover can win without moving
-pinned work. If no cover fits the modeled ceiling, search may retry discovery
-once around partial pins. A caller resource veto or error does not start
+pinned work. Controlled Host placement checks the required owners' minimum
+footprint before requesting offers. If no cover fits the modeled ceiling,
+search may retry discovery once around partial pins. A caller resource veto or error does not start
 another discovery pass. The bounded search still gives unreached exact whole
 offers a trial if it exhausts its ordinary search.
 This does not bypass a budget or governor on the shared Host allocation owner.

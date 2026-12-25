@@ -862,18 +862,16 @@ impl ModeledCoverBudgets {
         })
     }
 
-    fn decline_required_assignment(
+    fn decline_required_assignment<I: Iterator<Item = (NodeId, EpId)>>(
         &self,
-        assignment: &HashMap<NodeId, EpId>,
+        assignment: impl Fn() -> I,
         analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
     ) -> Option<ModeledBudgetDecline> {
         self.owners.iter().find_map(|&(ep, ceiling)| {
             self.decline_owner(
                 ep,
                 ceiling,
-                assignment
-                    .iter()
-                    .filter_map(|(&node, &owner)| (owner == ep).then_some(node)),
+                assignment().filter_map(|(node, owner)| (owner == ep).then_some(node)),
                 analyses,
             )
         })
@@ -1611,8 +1609,10 @@ impl PlacementPlanner {
                         || assignment
                             .iter()
                             .all(|(&node, &ep)| admits_hardware(node, ep)))
-                    && let Some(decline) =
-                        cover_budgets.decline_required_assignment(&assignment, source_analyses)
+                    && let Some(decline) = cover_budgets.decline_required_assignment(
+                        || assignment.iter().map(|(&node, &ep)| (node, ep)),
+                        source_analyses,
+                    )
                 {
                     let provider = assigned
                         .iter()
@@ -2039,13 +2039,28 @@ impl PlacementPlanner {
                         .is_none()
                 })
         };
-        // Fixed assignments have the same modeled footprint for every cover.
-        // Only competing owners need this check before the final budget pass.
-        let cover_budgets = if budgeted_host && !ownership_pinned && fixed_owner.is_none() {
+        let cover_budgets = if budgeted_host {
             ModeledCoverBudgets::new(&source, owners.iter().copied(), effective_budgets)
         } else {
             ModeledCoverBudgets::default()
         };
+        let required_assignment = || {
+            source.nodes().keys().filter_map(|node| {
+                fixed_owner
+                    .or_else(|| constraints.pinned_nodes.get(&node).map(|&(ep, _)| ep))
+                    .map(|ep| (node, ep))
+            })
+        };
+        if let Some(decline) =
+            cover_budgets.decline_required_assignment(required_assignment, &analyses)
+        {
+            return Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: format!(
+                    "The required Host assignment already exceeds the modeled ceilings. {}",
+                    decline.message(candidates[&decline.ep].provider.name()),
+                ),
+            });
+        }
         let result = HostRegionOffers::query_for_providers(
             Arc::new(source),
             Arc::clone(context.weights),
@@ -2115,8 +2130,10 @@ impl PlacementPlanner {
         }
         // Keep exact whole offers reachable if a homogeneous search spends
         // its trial budget on an earlier provider's incomplete alternatives.
+        let budget_competition =
+            fixed_owner.is_none() && !ownership_pinned && !cover_budgets.owners.is_empty();
         let reserved_whole_owners =
-            if compare_homogeneous || pinned_homogeneous_host || !cover_budgets.owners.is_empty() {
+            if compare_homogeneous || pinned_homogeneous_host || budget_competition {
                 &owners
             } else {
                 &whole_program_owners
@@ -2133,7 +2150,9 @@ impl PlacementPlanner {
             },
             (region_only_admission && !ownership_pinned).then_some(admits_members),
             |plan| {
-                if let Some(rejection) = cover_budgets.decline(plan, &analyses) {
+                if budget_competition
+                    && let Some(rejection) = cover_budgets.decline(plan, &analyses)
+                {
                     budget_decline.get_or_insert(rejection);
                     return false;
                 }
