@@ -3606,18 +3606,33 @@ fn legacy_singleton_offer_preserves_ordered_source_ports() {
         (first, &[x][..], doubled),
         (second, &[bias, doubled][..], y),
     ] {
-        let singleton = adapter.native_leaf_singleton(node).unwrap();
+        let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
         assert!(matches!(
             singleton.offer(&unsupported),
             Err(reason) if reason == "accelerator does not support this op"
         ));
-        let offer = singleton.offer(&provider).unwrap().into_claim();
+        let offer = singleton
+            .offer(&provider)
+            .unwrap()
+            .into_claim(&view)
+            .unwrap();
         assert_eq!(offer.node_ids, [node]);
         assert_eq!(offer.input_values, inputs);
         assert_eq!(offer.output_values, [output]);
         assert!(adapter.exact_source_ports(&offer));
-        assert_eq!(offer, singleton.offer(&other).unwrap().into_claim());
+        assert_eq!(
+            offer,
+            singleton.offer(&other).unwrap().into_claim(&view).unwrap()
+        );
     }
+    let unrelated = graph.clone();
+    let unrelated_cache = source_view_cache(&unrelated).unwrap();
+    let unrelated_view = nxrt_ir::GraphView::new(&unrelated, &unrelated_cache);
+    let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, second).unwrap();
+    assert!(matches!(
+        singleton.offer(&provider).unwrap().into_claim(&unrelated_view),
+        Err(nxrt_ep_api::EpError::KernelFailed(reason)) if reason.contains("original source view")
+    ));
 
     let planner = PlacementPlanner::new(vec![EpCandidate::from_provider(
         EpId(0),
@@ -11993,7 +12008,7 @@ fn partition_assembly_keeps_assignments_without_leaf_admission() {
         (nodes[2], EpId(1)),
     ]);
 
-    let plan = plan_assigned(graph, false, &providers, placement, None).unwrap();
+    let plan = plan_assigned(graph, false, &providers, placement).unwrap();
     assert_eq!(plan.partitions.len(), 2);
     assert_eq!(plan.partitions[0].nodes, nodes[..2]);
     assert_eq!(plan.partitions[0].outputs, [boundary]);
@@ -20640,7 +20655,7 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
             cpu_slot(1),
         ];
         let placement = graph.nodes().keys().map(|id| (id, EpId(0))).collect();
-        let plan = plan_assigned(graph.clone(), false, &slots, placement, None).unwrap();
+        let plan = plan_assigned(graph.clone(), false, &slots, placement).unwrap();
         let order =
             crate::ExecutionProviderOrder::new(device.clone()).then(slots[1].provider.clone());
         crate::session_build::build_ordered(

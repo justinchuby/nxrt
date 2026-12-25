@@ -31,10 +31,10 @@ use nxrt_cost_model::{
     NodeWorkloadAnalysis, PhaseKind, PlacementCostModel, RooflineRegime, WorkloadClass,
     analyze_graph, tensor_storage_bytes,
 };
-use nxrt_ep_api::abi::OrtGraphView;
+use nxrt_ep_api::abi::NativeLeafSingleton;
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
 use nxrt_executor::{legalize_for_placement, uses_runtime_leaf_compatibility};
-use nxrt_ir::{DeviceId, Graph, GraphView, NodeId, ValueId, WeightRef};
+use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
@@ -44,7 +44,7 @@ use crate::executor::executor_owns_node;
 use crate::hetero::{
     DeviceBuild, DeviceCoverVisit, DeviceHostTrialOrder, HeterogeneousPlan, HostCoverSearchPolicy,
     HostOfferConstraints, HostPinReservations, HostRegionOffers, MixedHostWorkCache,
-    ProviderPlacement, plan_assigned, source_view_cache,
+    ProviderPlacement, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -2595,13 +2595,6 @@ impl PlacementPlanner {
             ShapeAdmission::SourceNodes
         };
         let topo_order = planned_graph.topological_order()?;
-        let legacy_cache = (declared_cover.is_none() && assigned_device.is_none())
-            .then(|| source_view_cache(&planned_graph))
-            .transpose()?;
-        let source_view = legacy_cache
-            .as_ref()
-            .map(|cache| GraphView::new(&planned_graph, cache));
-        let legacy_offers = source_view.as_ref().map(OrtGraphView::new);
         let closed_only_rejections = if declared_cover.is_none() && assigned_device.is_none() {
             self.candidates
                 .iter()
@@ -2731,9 +2724,16 @@ impl PlacementPlanner {
             } else {
                 assigned_device.map(|(ep, _)| ep)
             };
-            let singleton = legacy_offers
-                .as_ref()
-                .and_then(|offers| offers.native_leaf_singleton(nid));
+            let singleton = if bound_owner.is_none() {
+                Some(NativeLeafSingleton::new(&planned_graph, nid).ok_or_else(|| {
+                    SessionError::Internal(format!(
+                        "legacy placement has no source singleton for node #{}; rebuild the placement graph",
+                        nid.0,
+                    ))
+                })?)
+            } else {
+                None
+            };
 
             // Evaluate eligibility across all candidates.
             let mut eligible: Vec<(&EpCandidate, usize)> = Vec::new();
@@ -2767,7 +2767,7 @@ impl PlacementPlanner {
                     eligible.push((cand, cand_idx));
                     continue;
                 }
-                if bound_owner.is_none() {
+                if let Some(singleton) = &singleton {
                     if !uses_runtime_leaf_compatibility(node)
                         && let Some(reason) = closed_only_rejections
                             .get(cand_idx)
@@ -2778,12 +2778,6 @@ impl PlacementPlanner {
                     }
                     #[cfg(test)]
                     SCORED_SOURCE_LEAF_PROBES.set(SCORED_SOURCE_LEAF_PROBES.get() + 1);
-                    let singleton = singleton.as_ref().ok_or_else(|| {
-                        SessionError::Internal(format!(
-                            "legacy placement has no source singleton for node #{}; rebuild the placement graph",
-                            nid.0,
-                        ))
-                    })?;
                     if let Err(reason) = singleton.offer(cand.provider.as_ref()) {
                         rejections.push((cand.ep, format!("{}: {reason}", cand.provider.name())));
                         continue;
@@ -3332,7 +3326,6 @@ impl PlacementPlanner {
                 legalized,
                 &provider_slots,
                 node_placement,
-                legacy_cache,
             )?,
         };
         if let Some((_, Some(device))) = assigned_device {

@@ -838,6 +838,10 @@ only work that the selected accelerator provider genuinely declines.
 The legacy score path also consumes closed singleton offers from the
 compatibility adapter rather than calling standalone admission itself.
 It preserves legacy ranking and can coalesce selected same-owner singletons.
+When placement legalizes model-local calls, the same compatibility offer can
+retain a legacy call. The adapter does not authorize ordinary model-local
+calls for compile-only providers; those providers must offer a graph-backed
+region to retain the call instead of using portable expansion.
 For legacy registrations, the compatibility adapter checks standalone
 capability and returns closed offers to placement. It keeps already selected
 regions intact and leaves later offers split if grouping them would create a

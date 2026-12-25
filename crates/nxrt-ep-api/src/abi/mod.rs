@@ -481,47 +481,67 @@ pub enum NativeLeafNodePolicy {
 
 /// One source singleton that legacy providers may offer for independent scoring.
 pub struct NativeLeafSingleton<'graph> {
-    view: GraphView<'graph>,
-    index: NodeIndex,
+    graph: &'graph Graph,
+    node: &'graph Node,
 }
 
 /// A provider's accepted compatibility singleton. Membership and ordered
-/// ports are fixed by the borrowed source view, without allocating a boundary
+/// ports are fixed by the borrowed source graph, without allocating a boundary
 /// for a caller that only needs admission.
 pub struct NativeLeafSingletonOffer<'graph> {
-    view: GraphView<'graph>,
-    index: NodeIndex,
+    graph: &'graph Graph,
+    node: NodeId,
 }
 
 impl<'graph> NativeLeafSingleton<'graph> {
+    /// Bind one live source node for independent compatibility offers.
+    pub fn new(graph: &'graph Graph, node: NodeId) -> Option<Self> {
+        Some(Self {
+            graph,
+            node: graph.try_node(node)?,
+        })
+    }
+
     /// Ask the provider for a standalone compatibility offer, not a compiled
     /// region. A decline keeps the provider's original diagnostic.
     pub fn offer(
         &self,
         provider: &dyn ExecutionProvider,
     ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, Cow<'static, str>> {
-        probe_native_leaf(self.view, self.index, provider)?;
+        probe_native_leaf(self.graph, self.node, provider)?;
         Ok(NativeLeafSingletonOffer {
-            view: self.view,
-            index: self.index,
+            graph: self.graph,
+            node: self.node.id(),
         })
     }
 }
 
 impl NativeLeafSingletonOffer<'_> {
-    pub fn into_claim(self) -> crate::SourceRegionClaim {
-        crate::SourceRegionClaim::from_membership(&self.view, &[self.index], |node| {
-            node == self.index
-        })
+    pub fn into_claim(self, view: &GraphView<'_>) -> Result<crate::SourceRegionClaim> {
+        let invalid_source = || {
+            EpError::KernelFailed(format!(
+                "legacy singleton offer for source node #{} requires its original source view; derive the claim from the graph used to query the offer",
+                self.node.0,
+            ))
+        };
+        if !std::ptr::eq(view.graph(), self.graph) {
+            return Err(invalid_source());
+        }
+        let index = view.node_index(self.node).ok_or_else(invalid_source)?;
+        Ok(crate::SourceRegionClaim::from_membership(
+            view,
+            &[index],
+            |node| node == index,
+        ))
     }
 }
 
 fn probe_native_leaf(
-    view: GraphView<'_>,
-    index: NodeIndex,
+    graph: &Graph,
+    node: &Node,
     provider: &dyn ExecutionProvider,
 ) -> std::result::Result<(), Cow<'static, str>> {
-    match crate::capability::node_capability(view.graph(), view.node(index), provider) {
+    match crate::capability::node_capability(graph, node, provider) {
         KernelMatch::Supported { .. } => Ok(()),
         KernelMatch::Unsupported { reason } => Err(reason),
     }
@@ -2213,14 +2233,6 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         })
     }
 
-    /// Bind one live source node for independent compatibility offers.
-    pub fn native_leaf_singleton(&self, node: NodeId) -> Option<NativeLeafSingleton<'graph>> {
-        Some(NativeLeafSingleton {
-            view: *self.view,
-            index: self.view.node_index(node)?,
-        })
-    }
-
     /// Adapt native leaf support into closed source offers for the existing
     /// mixed executor. Keep previously selected regions indivisible and inspect
     /// only uncovered nodes. The caller supplies ownership and exclusion
@@ -2246,7 +2258,7 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             }
             let rejection = match policy(node) {
                 NativeLeafNodePolicy::ProbeProvider => {
-                    probe_native_leaf(*self.view, index, ep).err()
+                    probe_native_leaf(self.view.graph(), node, ep).err()
                 }
                 NativeLeafNodePolicy::ExecutorOwned => None,
                 NativeLeafNodePolicy::Excluded(reason) => Some(reason),

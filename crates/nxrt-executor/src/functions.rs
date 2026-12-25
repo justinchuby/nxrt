@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use nxrt_ep_api::abi::NativeLeafSingleton;
 use nxrt_ep_api::{EpId, ExecutionProvider};
 use nxrt_ir::{Graph, ModelFunction, ModelFunctionKey, Node, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, function_inline::IrFunctionExpansionBudget};
@@ -78,30 +79,41 @@ fn declined_function_calls(
     providers: &[&dyn ExecutionProvider],
     executor_owns_node: fn(&Node) -> bool,
     for_placement: bool,
-) -> Vec<NodeId> {
+) -> Result<Vec<NodeId>> {
     if graph.model_functions.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    graph
-        .nodes()
-        .iter()
-        .filter_map(|(id, node)| {
-            if (providers.len() == 1 && executor_owns_node(node))
-                || !graph
-                    .model_functions
-                    .contains_key(&model_function_key(node))
-            {
-                return None;
-            }
-            (!providers.iter().any(|&provider| {
-                (!for_placement
-                    || !provider.requires_closed_source_regions()
+    let mut declined = Vec::new();
+    for (id, node) in graph.nodes().iter() {
+        if (providers.len() == 1 && executor_owns_node(node))
+            || !graph
+                .model_functions
+                .contains_key(&model_function_key(node))
+        {
+            continue;
+        }
+        let supported = if for_placement {
+            let singleton = NativeLeafSingleton::new(graph, id).ok_or_else(|| {
+                PreparationError::Internal(format!(
+                    "function fallback lost the source singleton for node #{}; retry legalization from the original graph",
+                    id.0,
+                ))
+            })?;
+            providers.iter().any(|&provider| {
+                (!provider.requires_closed_source_regions()
                     || uses_runtime_leaf_compatibility(node))
-                    && node_capability(graph, node, provider).is_supported()
-            }))
-            .then_some(id)
-        })
-        .collect()
+                    && singleton.offer(provider).is_ok()
+            })
+        } else {
+            providers
+                .iter()
+                .any(|&provider| node_capability(graph, node, provider).is_supported())
+        };
+        if !supported {
+            declined.push(id);
+        }
+    }
+    Ok(declined)
 }
 
 fn value_by_name(graph: &Graph, name: &str) -> Option<ValueId> {
@@ -428,7 +440,7 @@ fn legalize_function_fallbacks(
             providers,
             executor_owns_node,
             matches!(scope, FunctionBodyScope::Placement),
-        );
+        )?;
         if depth == 0
             && let FunctionBodyScope::BudgetOnly(retained) = scope
         {
