@@ -7,6 +7,84 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_audio_stem_masks_before_striding_and_preserves_odd_length() {
+    use nxrt_ir::DataType;
+    use onnx_transformers_importer::import_embedding_gemma2_audio_stem_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let kernel = |len| {
+        let mut values = vec![0.; len];
+        values[4] = 1.;
+        values
+    };
+    let weights: Weights = [
+        ("layer0.conv.weight", vec![4, 1, 3, 3], kernel(36)),
+        ("layer0.norm.weight", vec![4], vec![1.; 4]),
+        ("layer1.conv.weight", vec![2, 4, 3, 3], kernel(72)),
+        ("layer1.norm.weight", vec![2], vec![1.; 2]),
+        ("input_proj_linear.weight", vec![1, 2], vec![2., 0.]),
+    ]
+    .into_iter()
+    .map(|(key, shape, values)| (key.into(), SourceTensor { shape, values }))
+    .collect();
+    let prefix = "audio_tower.subsample_conv_projection.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "audio_config": {"model_type": "gemma4_audio", "hidden_size": 1,
+                "subsampling_conv_channels": [4,2], "rms_norm_eps": 0.01}
+        }),
+        |key| Some(format!("{prefix}{key}")),
+        &[("audio_tower.output_proj.bias", &[1], &[1.])],
+    );
+    fs::write(
+        root.path().join("preprocessor_config.json"),
+        serde_json::to_vec(&json!({
+            "feature_extractor_type": "Gemma4AudioFeatureExtractor", "feature_size": 4
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let m = import_embedding_gemma2_audio_stem_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(m.mel_bins.get(), 4);
+    assert_eq!(m.graph.opset_import(""), Some(29));
+    let bound = m
+        .weights
+        .named_initializer(&format!("{prefix}layer0.conv.weight"))
+        .unwrap();
+    assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+    assert!(
+        m.weights
+            .named_initializer("audio_tower.output_proj.bias")
+            .is_none()
+    );
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let mel = Tensor::from_f32(&[1, 9, 4], &[1.; 36]).unwrap();
+    let keep = Tensor::from_raw(DataType::Bool, vec![1, 9], &[1, 1, 1, 1, 0, 1, 1, 1, 1]).unwrap();
+    let out = session
+        .run(&[("input_features", &mel), ("input_features_mask", &keep)])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 3, 1]);
+    assert_eq!(out[1].as_bytes(), &[1, 0, 1]);
+    let a = 0.75 / (0.1875f32 + 0.01).sqrt();
+    let expected = a / (a * a * 0.25 + 0.01).sqrt();
+    for (got, want) in out[0].to_vec_f32().iter().zip([expected, 0., expected]) {
+        assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+    }
+}
+
+#[test]
 fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     use onnx_transformers_importer::import_embedding_gemma2_vision_encoder_checkpoint;
     let root = tempfile::tempdir().unwrap();
