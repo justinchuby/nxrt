@@ -336,6 +336,9 @@ region.
 If the caller supplies execution resources, every selected region and
 the Host allocation owner must use that prepared resource scope. An
 incompatible selected provider fails before any region compiles.
+On flat graphs with live model-local calls, closed discovery audits the
+cumulative portable expansion and keeps the original call in placement.
+Any existing legacy legalization checks still run before this retry.
 For a standard source with private control-flow bodies, the same retry
 requires one exact whole offer. Partial offers cannot split the bodies.
 For a fixed strict Device owner, the plugin can verify live function calls and
