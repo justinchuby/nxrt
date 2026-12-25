@@ -57,6 +57,8 @@ mod hifi_gan;
 mod idefics3_connector_native;
 #[path = "support/internvl_vision_native.rs"]
 mod internvl_vision;
+#[path = "support/jev_head_native.rs"]
+mod jev_head;
 #[path = "support/layoutlm_native.rs"]
 mod layoutlm;
 #[path = "support/levit_native.rs"]
