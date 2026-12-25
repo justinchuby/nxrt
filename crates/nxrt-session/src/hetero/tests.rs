@@ -14879,6 +14879,37 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
 }
 
 #[test]
+fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
+    let graph = build_chain(&["Neg", "Relu", "Abs"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let nodes: Vec<_> = view.nodes().collect();
+    let claim = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    let mut offers = vec![claim(&nodes[..2]); 80];
+    offers.extend([claim(&nodes[..1]), claim(&nodes[1..])]);
+    let selected = select_host_offers(
+        &ports,
+        &[],
+        &HashSet::new(),
+        offers.iter(),
+        Some((&graph, &|_: &[&SourceRegionClaim]| Ok(()))),
+    )
+    .unwrap();
+    let ids = graph.topological_order().unwrap();
+    assert_eq!(
+        selected
+            .iter()
+            .map(|offer| offer.node_ids.as_slice())
+            .collect::<Vec<_>>(),
+        [&ids[..1], &ids[1..]],
+        "identical dead-end prefixes must not hide a complete cover",
+    );
+}
+
+#[test]
 fn priority_host_recovery_tries_the_gap_before_optional_cuts() {
     let graph = Arc::new(build_chain(&["Relu"; 19]));
     let nodes = graph.topological_order().unwrap();

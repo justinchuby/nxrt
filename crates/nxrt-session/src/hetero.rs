@@ -3170,12 +3170,20 @@ struct HostCoverSearchProgress {
 
 type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
 type HostSearchOfferKey<'a> = (
-    EpId,
     &'a [NodeId],
     &'a [ValueId],
     &'a [ValueId],
     Option<&'a [KernelStructure]>,
 );
+
+fn host_search_offer_key(claim: &SourceRegionClaim) -> HostSearchOfferKey<'_> {
+    (
+        &claim.node_ids,
+        &claim.input_values,
+        &claim.output_values,
+        claim.lowered_work.as_deref(),
+    )
+}
 
 struct RankedHostCover {
     plan: HeterogeneousPlan,
@@ -3899,7 +3907,7 @@ impl HostRegionOffers {
         let ports = OrtGraphView::new(&view);
         let nodes = self.source.topological_order()?;
         let mut by_node = HashMap::<_, Vec<_>>::new();
-        let mut seen = HashSet::<HostSearchOfferKey<'_>>::new();
+        let mut seen = HashSet::new();
         for offer in &self.offers {
             if constraints
                 .region_violation(offer.ep(), &offer.claim.node_ids)
@@ -3910,13 +3918,7 @@ impl HostRegionOffers {
             }
             // Identical offers should not consume search trials. Preserve
             // provider identity, ordered ports and distinct work estimates.
-            if !seen.insert((
-                offer.ep(),
-                &offer.claim.node_ids,
-                &offer.claim.input_values,
-                &offer.claim.output_values,
-                offer.claim.lowered_work.as_deref(),
-            )) {
+            if !seen.insert((offer.ep(), host_search_offer_key(&offer.claim))) {
                 continue;
             }
             for &node in &offer.claim.node_ids {
@@ -4373,7 +4375,8 @@ fn select_host_offers<'a>(
         && covered.len() + occupied.len() < graph.num_nodes()
     {
         let mut by_node = HashMap::<_, Vec<_>>::new();
-        for offer in eligible() {
+        let mut seen = HashSet::new();
+        for offer in eligible().filter(|offer| seen.insert(host_search_offer_key(offer))) {
             for &node in &offer.node_ids {
                 by_node.entry(node).or_default().push(offer);
             }
@@ -4733,6 +4736,7 @@ fn recover_priority_host_cover(
         }
         batch.unseeded_offers = Some(claims);
     }
+    let mut seen = HashSet::new();
     let offers: Vec<_> = batches
         .iter()
         .filter(|batch| !batch.slot.provider.requires_exclusive_graph_claim())
@@ -4749,6 +4753,7 @@ fn recover_priority_host_cover(
                 })
                 .map(|claim| (batch.slot, claim))
         })
+        .filter(|(slot, claim)| seen.insert((slot.ep, host_search_offer_key(claim))))
         .collect();
     let mut by_node = HashMap::<_, Vec<_>>::new();
     for offer in &offers {
