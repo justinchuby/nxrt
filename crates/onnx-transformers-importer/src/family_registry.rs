@@ -243,6 +243,8 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     waveform::WAV2VEC2,
     waveform::WAVLM,
     whisper::moss::REGISTRATION,
+    whisper::audioflamingo3::REGISTRATION,
+    whisper::audioflamingo3::PARENT,
     whisper::moss::PARENT,
     whisper::REGISTRATION,
     xlm::REGISTRATION,
