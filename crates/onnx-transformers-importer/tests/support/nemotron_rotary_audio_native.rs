@@ -5,7 +5,7 @@ use half::bf16;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, NemotronAudioComponent as Kind, NemotronRotaryAudioPorts,
-    import_nemotron_rotary_audio_checkpoint,
+    import_nemotron_rotary_audio_checkpoint, import_nemotron_speaker_fusion_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
@@ -19,6 +19,195 @@ const THETA: f32 = 49.;
 const RESIDUAL: f32 = 0.3;
 const ATTENTION: &str = "layers.0.self_attn";
 const LEGACY: &str = "perception.encoder.asr_encoder.";
+
+#[test]
+fn nemotron_speaker_fusion_binds_release_ranges_and_rejects_unaligned_frames() {
+    const PREFIX: &str = "perception.encoder.";
+    const SPEAKERS: usize = 3;
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type": "nemo_speechlm",
+        "architectures": ["Nemotron3_5TranscribeForConditionalGeneration"],
+        "dtype": "bfloat16",
+        "audio_config": {
+            "model_type": "nemotron3_5_transcribe_audio",
+            "asr_config": {"hidden_size": H, "subsampling_factor": FACTOR},
+            "diarization_config": {
+                "audio_config": {"subsampling_factor": FACTOR},
+                "head_config": {"num_speakers": SPEAKERS, "subsampling_factor": FACTOR}
+            },
+        },
+        "spk_kernel_scale": 1
+    });
+    let parameter = |values: &[f32]| SourceTensor {
+        shape: vec![values.len()],
+        values: values.to_vec(),
+    };
+    let weights = Weights::from([
+        ("asr_norm.weight".into(), parameter(&[1., 0.75, 1.25, 1.5])),
+        ("asr_norm.bias".into(), parameter(&[0.25, -0.5, 0., 0.125])),
+        ("diar_norm.weight".into(), parameter(&[1., 0.75, 1.25])),
+        ("diar_norm.bias".into(), parameter(&[0., 0.25, -0.125])),
+    ]);
+    let encode = |values: &[f32]| -> Vec<_> {
+        values
+            .iter()
+            .flat_map(|&x| bf16::from_f32(x).to_le_bytes())
+            .collect()
+    };
+    let mut data = Vec::new();
+    let mut header = serde_json::Map::new();
+    for (role, param) in &weights {
+        let start = data.len();
+        data.extend(encode(&param.values));
+        header.insert(
+            format!("{PREFIX}{role}"),
+            json!({
+                "dtype": "BF16", "shape": param.shape, "data_offsets": [start, data.len()]
+            }),
+        );
+    }
+    let unused = "perception.proj.bias";
+    header.insert(
+        unused.into(),
+        json!({
+            "dtype": "BF16", "shape": [1], "data_offsets": [data.len(), data.len() + 2]
+        }),
+    );
+    data.extend(encode(&[0.]));
+    let mut header_bytes = serde_json::to_vec(&header).unwrap();
+    header_bytes.resize(header_bytes.len().next_multiple_of(8), b' ');
+    let header_end = 8 + header_bytes.len();
+    let file = [
+        (header_bytes.len() as u64).to_le_bytes().to_vec(),
+        header_bytes,
+        data,
+    ]
+    .concat();
+    fs::write(root.path().join("model.safetensors"), &file).unwrap();
+    let config_path = root.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let import = || {
+        import_nemotron_speaker_fusion_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+    };
+    let imported = import().unwrap();
+    assert_eq!(imported.dtype, nxrt_ir::DataType::BFloat16);
+    assert_eq!(imported.frames_per_feature, FACTOR);
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .iter()
+            .all(|(_, n)| n.is_default_domain())
+    );
+    assert!(imported.weights.named_initializer(unused).is_none());
+    for role in weights.keys() {
+        let key = format!("{PREFIX}{role}");
+        let bound = imported.weights.named_initializer(&key).unwrap();
+        let (_, start, len) = imported
+            .weights
+            .external_mmap_provenance(bound.weight())
+            .unwrap();
+        assert_eq!(
+            start,
+            header_end + header[&key]["data_offsets"][0].as_u64().unwrap() as usize
+        );
+        assert_eq!(len, weights[role].values.len() * 2);
+        assert_eq!(bound.weight().dtype(), nxrt_ir::DataType::BFloat16);
+        assert_eq!(
+            imported.weights.bytes(bound.weight()).unwrap(),
+            &file[start..start + len]
+        );
+    }
+
+    let states = [1., 0.5, -1., 2., 0., -1., 1., 4.];
+    let all_logits = [8., 0., 8., 2., 0., -6., -2., -6., 0., -4., 8., 2.];
+    let make_tensor = |shape, values| {
+        Tensor::from_raw(nxrt_ir::DataType::BFloat16, shape, &encode(values)).unwrap()
+    };
+    let state_input = make_tensor(vec![1, 2, H], &states);
+    let logits_input = make_tensor(vec![1, 2 * FACTOR, SPEAKERS], &all_logits);
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let out = session
+        .run(&[
+            ("asr_states", &state_input),
+            ("diarization_logits", &logits_input),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 2, H]);
+    assert_eq!(out[1].as_bytes(), state_input.as_bytes());
+    assert_eq!(out[2].as_bytes(), logits_input.as_bytes());
+    let round = |x| bf16::from_f32(x).to_f32();
+    let expected = states
+        .chunks_exact(H)
+        .zip(all_logits.chunks_exact(FACTOR * SPEAKERS))
+        .flat_map(|(state, logits)| {
+            let active: Vec<_> = (0..SPEAKERS)
+                .map(|i| {
+                    let mean = logits
+                        .iter()
+                        .skip(i)
+                        .step_by(SPEAKERS)
+                        .map(|&x| round(1. / (1. + (-x).exp())))
+                        .sum::<f32>()
+                        / FACTOR as f32;
+                    if round(mean) > 0.5 { 1. } else { 0. }
+                })
+                .collect();
+            let speaker = norm(&weights, "diar_norm", &active, EPS);
+            norm(&weights, "asr_norm", state, EPS)
+                .into_iter()
+                .enumerate()
+                .map(move |(dim, asr)| {
+                    let value: f32 = speaker
+                        .iter()
+                        .enumerate()
+                        .map(|(slot, &x)| {
+                            let phase =
+                                slot as f32 / 10000_f32.powf((dim / 2 * 2) as f32 / H as f32);
+                            round(x)
+                                * round(if dim.is_multiple_of(2) {
+                                    phase.sin()
+                                } else {
+                                    phase.cos()
+                                })
+                        })
+                        .sum();
+                    round(round(asr) + round(value))
+                })
+        });
+    for (i, (bytes, want)) in out[0].as_bytes().chunks_exact(2).zip(expected).enumerate() {
+        let got = bf16::from_le_bytes(bytes.try_into().unwrap()).to_f32();
+        assert!((got - want).abs() <= 0.02, "element {i}: {got} vs {want}");
+    }
+    let too_short = make_tensor(vec![1, FACTOR, SPEAKERS], &all_logits[..FACTOR * SPEAKERS]);
+    assert!(
+        session
+            .run(&[
+                ("asr_states", &state_input),
+                ("diarization_logits", &too_short)
+            ])
+            .is_err()
+    );
+
+    cfg["audio_config"]["diarization_config"]["head_config"]["subsampling_factor"] =
+        json!(FACTOR + 1);
+    fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let error = import()
+        .err()
+        .expect("conflicting frame ratios must be rejected");
+    assert!(format!("{error:#}").contains("frame ratios differ"));
+}
 
 fn fixture(kind: Kind, narrow: bool) -> Weights {
     let mut weights = Weights::new();
