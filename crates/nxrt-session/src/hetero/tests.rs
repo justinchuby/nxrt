@@ -23151,6 +23151,29 @@ fn governed_device_confirms_a_whole_hint_with_narrower_initializer_scope() {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn retained_device_pair_graph(path: &Path) -> Graph {
+    // SAFETY: the test owns this fixture image and the hook takes no arguments.
+    unsafe {
+        let image = libloading::Library::new(path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_retained_neg_identity\0")
+            .unwrap()();
+    }
+    let mut graph = build_chain(&["Neg", "Neg", "Identity", "Relu"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    for (node, name) in graph.topological_order().unwrap().into_iter().zip([
+        "seed",
+        "paired_neg",
+        "paired_identity",
+    ]) {
+        graph.node_mut(node).set_name(name);
+    }
+    graph
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
@@ -23158,13 +23181,6 @@ fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
         "plugin_ordered_regions.c",
     );
     let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
-    // SAFETY: this test owns the image and enables its Neg -> Identity fixture.
-    unsafe {
-        let image = libloading::Library::new(&path).unwrap();
-        image
-            .get::<unsafe extern "C" fn()>(b"fixture_offer_retained_neg_identity\0")
-            .unwrap()();
-    }
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let mut host = AcceleratorEp::new(vec!["Relu"]);
@@ -23181,18 +23197,8 @@ fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
     let device = Arc::new(
         crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone()).unwrap(),
     );
-    let mut graph = build_chain(&["Neg", "Neg", "Identity", "Relu"]);
-    for id in graph.values().keys().collect::<Vec<_>>() {
-        graph.value_mut(id).set_shape(static_shape([1]));
-    }
+    let graph = retained_device_pair_graph(&path);
     let [seed, neg, identity, tail] = graph.topological_order().unwrap().try_into().unwrap();
-    for (node, name) in [
-        (seed, "seed"),
-        (neg, "paired_neg"),
-        (identity, "paired_identity"),
-    ] {
-        graph.node_mut(node).set_name(name);
-    }
 
     // SAFETY: each fixture Compile returns the fixed unary ComputeInfo for
     // either Neg or the equivalent Neg -> Identity region.
@@ -23219,6 +23225,88 @@ fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
     assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [3.]);
     drop(session);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_first_discovery_recovers_fused_regions_around_a_host_pin() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-device-provider-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    let graph = Arc::new(retained_device_pair_graph(&path));
+    let [seed, neg, identity, tail] = graph.topological_order().unwrap().try_into().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let singleton = |id| {
+        let index = view.node_index(id).unwrap();
+        SourceRegionClaim::from_membership(&view, &[index], |node| node == index)
+    };
+    let mut host = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_retained_offers = Some(vec![singleton(seed), singleton(tail)]);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let limits = OnnxLoadLimits::default();
+    let mut remaining = 3;
+    let mut selected = None;
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::from([(seed, host.ep)]),
+            order: DeviceHostTrialOrder::DeviceFirstOnly,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &limits,
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let plan = selected.expect("the provider must see the Device pair without the Host pin");
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([
+            (seed, host.ep),
+            (neg, device.ep),
+            (identity, device.ep),
+            (tail, host.ep),
+        ])
+    );
+    assert!(
+        plan.partitions
+            .iter()
+            .any(|part| part.is_compiled_device() && part.nodes == [neg, identity])
+    );
+    assert_eq!(
+        remaining, 0,
+        "source query, projected query and one exact confirmation"
+    );
+    assert_eq!(stats()[3], 0);
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

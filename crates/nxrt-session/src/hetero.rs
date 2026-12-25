@@ -2403,10 +2403,23 @@ impl SessionPlan {
             *remaining -= 1;
             #[cfg(test)]
             OPTIONAL_DEVICE_FIRST_PROBES.set(OPTIONAL_DEVICE_FIRST_PROBES.get() + 1);
-            let (projection, mut claims) =
+            let (projection, claims) =
                 plugin.source_device_candidates(graph, &resolver, build.model_path)?;
-            let mut device_nodes = checked_device_proposal_members(&ports, plugin.name(), &claims)?;
-            claims.retain(|claim| {
+            let overlaps_host_pin = claims.iter().any(|claim| {
+                claim
+                    .node_ids
+                    .iter()
+                    .any(|id| placement.get(id) == Some(&host.ep))
+            });
+            let mut submit_raw =
+                |mut claims: Vec<SourceRegionClaim>,
+                 remaining: &mut usize,
+                 confirmed_cuts: &mut HashMap<DeviceRegionKey, Arc<StrictDeviceAdmission>>,
+                 declined_cuts: &mut HashSet<DeviceRegionKey>|
+                 -> Result<Option<HeterogeneousPlan>> {
+                    let mut device_nodes =
+                        checked_device_proposal_members(&ports, plugin.name(), &claims)?;
+                    claims.retain(|claim| {
                 let rejection = if !declined_cuts.is_empty()
                     && declined_cuts.contains(&decline_key(claim))
                 {
@@ -2433,58 +2446,89 @@ impl SessionPlan {
                     true
                 }
             });
-            let needs_probe = |claim: &SourceRegionClaim| {
-                !reuse_device_offers || !confirmed_cuts.contains_key(&confirmed_key(claim))
-            };
-            if claims.iter().filter(|claim| needs_probe(claim)).count() > *remaining {
-                let required_on_device = |claim: &SourceRegionClaim| {
-                    claim.node_ids.iter().any(|node| {
-                        placement.get(node) == Some(&device.ep) || !admits_hardware(*node, host.ep)
-                    })
+                    let needs_probe = |claim: &SourceRegionClaim| {
+                        !reuse_device_offers || !confirmed_cuts.contains_key(&confirmed_key(claim))
+                    };
+                    if claims.iter().filter(|claim| needs_probe(claim)).count() > *remaining {
+                        let required_on_device = |claim: &SourceRegionClaim| {
+                            claim.node_ids.iter().any(|node| {
+                                placement.get(node) == Some(&device.ep)
+                                    || !admits_hardware(*node, host.ep)
+                            })
+                        };
+                        let required = claims
+                            .iter()
+                            .filter(|claim| needs_probe(claim) && required_on_device(claim))
+                            .count();
+                        let Some(mut optional) = remaining.checked_sub(required) else {
+                            tracing::trace!(
+                                required,
+                                "required Device offers exceed remaining probe budget"
+                            );
+                            return Ok(None);
+                        };
+                        // Preserve provider order among admitted offers, but reserve
+                        // enough confirmations for every forced Device assignment.
+                        claims.retain(|claim| {
+                            if !needs_probe(claim) || required_on_device(claim) {
+                                return true;
+                            }
+                            if optional > 0 {
+                                optional -= 1;
+                                return true;
+                            }
+                            for node in &claim.node_ids {
+                                device_nodes.remove(node);
+                            }
+                            false
+                        });
+                    }
+                    // A full union can leave a Host remainder only when it contains
+                    // independent offers and at least one declines confirmation.
+                    if claims.is_empty()
+                        || (device_nodes.len() == graph.num_nodes() && claims.len() == 1)
+                        || !allows_raw_members(&device_nodes)
+                    {
+                        return Ok(None);
+                    }
+                    confirm(
+                        claims,
+                        None,
+                        Some(remaining),
+                        true,
+                        confirmed_cuts,
+                        declined_cuts,
+                    )
                 };
-                let required = claims
-                    .iter()
-                    .filter(|claim| needs_probe(claim) && required_on_device(claim))
-                    .count();
-                let Some(mut optional) = remaining.checked_sub(required) else {
-                    tracing::trace!(
-                        required,
-                        "required Device offers exceed remaining probe budget"
-                    );
-                    return Ok(keep_searching);
-                };
-                // Preserve provider order among admitted offers, but reserve
-                // enough confirmations for every forced Device assignment.
-                claims.retain(|claim| {
-                    if !needs_probe(claim) || required_on_device(claim) {
-                        return true;
-                    }
-                    if optional > 0 {
-                        optional -= 1;
-                        return true;
-                    }
-                    for node in &claim.node_ids {
-                        device_nodes.remove(node);
-                    }
-                    false
-                });
-            }
-            // A full union can leave a Host remainder only when it contains
-            // independent offers and at least one declines confirmation.
-            if !claims.is_empty()
-                && (device_nodes.len() < graph.num_nodes() || claims.len() > 1)
-                && allows_raw_members(&device_nodes)
-                && let Some(plan) = confirm(
-                    claims,
-                    None,
-                    Some(remaining),
-                    true,
-                    &mut confirmed_cuts,
-                    &mut declined_cuts,
-                )?
+            if let Some(plan) =
+                submit_raw(claims, remaining, &mut confirmed_cuts, &mut declined_cuts)?
                 && !admitted_covers.contains(&mixed_cover_key(&plan))
             {
                 return visit(plan);
+            }
+            if overlaps_host_pin && !admitted_host_first && *remaining > 1 {
+                let pinned_host: Vec<_> = view
+                    .nodes()
+                    .map(|index| view.node_id(index))
+                    .filter(|node| placement.get(node) == Some(&host.ep))
+                    .collect();
+                if !pinned_host.is_empty() {
+                    // A provider can offer a different cut when the Host
+                    // pins are absent. They are reservations, not claims.
+                    let retained: Vec<_> = pinned_host.iter().map(std::slice::from_ref).collect();
+                    let claims = plugin.source_device_remainder_candidates(
+                        graph,
+                        &resolver,
+                        build.model_path,
+                        &retained,
+                        remaining,
+                    )?;
+                    if let Some(plan) =
+                        submit_raw(claims, remaining, &mut confirmed_cuts, &mut declined_cuts)?
+                    {
+                        return visit(plan);
+                    }
+                }
             }
         }
         Ok(keep_searching)

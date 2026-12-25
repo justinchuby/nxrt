@@ -725,6 +725,47 @@ impl PluginExecutionProvider {
         Ok((projection, claims))
     }
 
+    pub(crate) fn source_device_remainder_candidates(
+        &self,
+        graph: &Graph,
+        initializers: &dyn InitializerResolver,
+        model_path: Option<&Path>,
+        retained: &[&[NodeId]],
+        remaining: &mut usize,
+    ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let cuts = propose_remaining_device_regions(&boundary, retained)?;
+        let model_path = resolve_device_model_path(model_path)?;
+        let (spec, library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())?;
+        let mut probe =
+            StrictDeviceProbe::new(&library, spec.registration(), PluginDeviceGeometry::Static)?;
+        let mut claims = Vec::new();
+        for cut in cuts {
+            if *remaining <= 1 {
+                break;
+            }
+            *remaining -= 1;
+            let source = isolate_strict_device_region(graph, &cut)?;
+            let projection = self.device_proposal_projection(&source);
+            claims.extend(
+                probe
+                    .propose(
+                        &projection,
+                        Some(initializers),
+                        model_path.as_deref(),
+                        self.cpu.resource_domain(),
+                    )?
+                    .into_iter()
+                    .map(SourceRegionClaim::from),
+            );
+        }
+        Ok(claims)
+    }
+
     fn offered_governed_device_cuts<'a>(
         &'a self,
         graph: &'a Graph,
