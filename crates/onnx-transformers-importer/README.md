@@ -984,7 +984,10 @@ The post-convolution route also applies the layer's final clip and norm.
 layer's chunk-relative attention and residual. Feed the pre-attention
 feed-forward output and reduced Bool `audio_attention_mask`. Projected
 key and value context is windowed by the original chunk geometry.
-The audio transformer stages are imported separately.
+`import_embedding_gemma2_audio_encoder_checkpoint` assembles all audio
+transformer blocks in one graph. Pass `audio_embeddings` and the reduced Bool
+`audio_attention_mask` from the subsampler, then feed `audio_hidden_states`
+and the same mask to the audio readout. The per-stage imports remain available.
 
 ## Descriptor matching
 
