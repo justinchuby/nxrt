@@ -881,8 +881,12 @@ aligned Float32 `acoustic_latents` and `semantic_latents` shaped
 latents from Float32 mono `input_values` shaped `[batch, 1, samples]` at the
 checkpoint's sample rate. When unpadded acoustic and semantic frame counts
 differ, apply the source's zero padding of `hop_length / 2` per side before
-running the acoustic graph. The semantic waveform encoder and text/audio
-generation remain separate.
+running the acoustic graph. `import_higgs_audio_v2_semantic_readout_checkpoint`
+consumes the original HuBERT `hidden_states` stack as `[batch, layers + 1,
+frames, hidden]`, including the input to the first transformer block. It
+averages the taps, decimates frames, and runs the learned convolutional
+adapter to produce `semantic_latents` for the quantizer. Waveform resampling,
+HuBERT execution, and text/audio generation remain separate.
 
 `import_hifi_gan_checkpoint` imports Float32 SpeechT5 and FastSpeech2-Conformer
 HiFi-GAN generator weights from dense SafeTensors. It accepts current and

@@ -20,6 +20,7 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 const MODEL: &str = "higgs_audio_v2_tokenizer";
+pub(crate) mod semantic;
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new(MODEL)
     .with_explicit_component("import_higgs_audio_v2_decoder_checkpoint");
 
@@ -70,11 +71,15 @@ struct Geometry {
 impl Config {
     fn read(directory: &Path) -> Result<Self> {
         let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        Self::from_bytes(&bytes)
+    }
+
+    fn from_bytes(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            resolver::checkpoint_identity(&bytes)?.model_type == MODEL,
+            resolver::checkpoint_identity(bytes)?.model_type == MODEL,
             "Higgs Audio V2 requires the original tokenizer config"
         );
-        let cfg: Self = serde_json::from_slice(&bytes)
+        let cfg: Self = serde_json::from_slice(bytes)
             .context("read original Higgs Audio V2 tokenizer and DAC geometry")?;
         ensure!(
             cfg.architectures
