@@ -1141,11 +1141,17 @@ fn discover_host_cover_with_fallback(
 
 type PrepareRequestedHost<'a> = dyn Fn(usize) -> Result<Option<&'a ProviderPlacement>> + 'a;
 
+#[derive(Clone, Copy)]
+pub(super) enum OrderedHostTerminal {
+    Configured,
+    Implicit,
+}
+
 enum HostCandidatePreparation<'a, 'b> {
     Terminal(&'b dyn Fn() -> Result<&'a ProviderPlacement>),
     Requested {
         first_fork: usize,
-        has_terminal: bool,
+        terminal: Option<OrderedHostTerminal>,
         prepare: &'b PrepareRequestedHost<'a>,
     },
 }
@@ -1161,7 +1167,7 @@ pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
     limits: &OnnxLoadLimits,
     model_path: Option<&Path>,
     first_fork: usize,
-    has_terminal: bool,
+    terminal: Option<OrderedHostTerminal>,
     prepare: &PrepareRequestedHost<'a>,
 ) -> Result<Option<Vec<Partition>>> {
     discover_host_region_cover(
@@ -1173,7 +1179,7 @@ pub(super) fn discover_ordered_host_cover_with_compilers<'a>(
         HostOfferMode::PreferWhole,
         Some(HostCandidatePreparation::Requested {
             first_fork,
-            has_terminal,
+            terminal,
             prepare,
         }),
     )
@@ -5131,15 +5137,12 @@ fn select_priority_regions<'a>(
             Some(HostCandidatePreparation::Requested { first_fork, .. }) if *first_fork == index
         );
         let first_fork_completion = first_fork && !regions.is_empty();
-        let has_terminal = matches!(
-            &prepare,
-            Some(HostCandidatePreparation::Requested {
-                has_terminal: true,
-                ..
-            })
-        );
-        let end_of_requested = has_terminal && index + 2 == providers.len();
-        let is_terminal = has_terminal && last;
+        let terminal = match &prepare {
+            Some(HostCandidatePreparation::Requested { terminal, .. }) => *terminal,
+            _ => None,
+        };
+        let end_of_requested = terminal.is_some() && index + 2 == providers.len();
+        let is_terminal = terminal.is_some() && last;
         let is_requested_fork = !is_terminal
             && matches!(&prepare, Some(HostCandidatePreparation::Requested { .. }))
             && slot.provider.host_region_compiler().is_none();
@@ -5153,7 +5156,12 @@ fn select_priority_regions<'a>(
             }
             Some(HostCandidatePreparation::Requested { prepare, .. }) => {
                 if is_terminal {
-                    if !retained_requested_fork {
+                    // An implicit CPU cannot take the place of the requested
+                    // peer that justified trying a leading compiler fork.
+                    if !retained_requested_fork
+                        || (matches!(terminal, Some(OrderedHostTerminal::Implicit))
+                            && !regions.iter().any(|region| region.ep != providers[0].ep))
+                    {
                         return Ok(PriorityRegionSelection::NoRetainedRegion);
                     }
                     // Requested recovery already ran. The fallback can only
