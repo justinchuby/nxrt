@@ -7,6 +7,80 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_audio_readout_projects_and_packs_valid_rows_in_batch_order() {
+    use nxrt_ir::DataType;
+    use onnx_transformers_importer::import_embedding_gemma2_audio_readout_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let weights = Weights::from([
+        (
+            "weight".into(),
+            SourceTensor {
+                shape: vec![2, 1],
+                values: vec![2., -1.],
+            },
+        ),
+        (
+            "bias".into(),
+            SourceTensor {
+                shape: vec![2],
+                values: vec![0.5, 1.],
+            },
+        ),
+    ]);
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "audio_config": {"model_type": "gemma4_audio", "hidden_size": 1, "output_proj_dims": 2}
+        }),
+        |key| Some(format!("audio_tower.output_proj.{key}")),
+        &[("audio_tower.layers.0.foreign", &[1], &[1.])],
+    );
+    let m = import_embedding_gemma2_audio_readout_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(m.graph.opset_import(""), Some(29));
+    assert!(
+        m.weights
+            .named_initializer("audio_tower.layers.0.foreign")
+            .is_none()
+    );
+    for key in weights.keys() {
+        let bound = m
+            .weights
+            .named_initializer(&format!("audio_tower.output_proj.{key}"))
+            .unwrap();
+        assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let rows = Tensor::from_f32(&[2, 3, 1], &[1., 99., 2., 98., 3., 97.]).unwrap();
+    for (mask, expected) in [
+        ([1, 0, 1, 0, 1, 0], &[2.5, 0., 4.5, -1., 6.5, -2.][..]),
+        ([0; 6], &[][..]),
+    ] {
+        let mask = Tensor::from_raw(DataType::Bool, vec![2, 3], &mask).unwrap();
+        let out = session
+            .run(&[
+                ("audio_hidden_states", &rows),
+                ("audio_attention_mask", &mask),
+            ])
+            .unwrap();
+        assert_eq!(out[0].shape, [expected.len() / 2, 2]);
+        assert_eq!(out[0].to_vec_f32(), expected);
+    }
+}
+
+#[test]
 fn embedding_gemma2_audio_stem_masks_before_striding_and_preserves_odd_length() {
     use nxrt_ir::DataType;
     use onnx_transformers_importer::import_embedding_gemma2_audio_stem_checkpoint;
