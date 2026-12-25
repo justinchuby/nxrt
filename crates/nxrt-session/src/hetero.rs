@@ -292,9 +292,53 @@ pub struct HeterogeneousPlan {
     // Keep pricing and compilation on the same rewrite policy.
     pub(crate) host_preparation: Option<crate::PreparationOptions>,
     shared_host_boundaries: Box<[(EpId, EpId)]>,
+    host_compiler_forks: Vec<HostCompilerFork>,
+}
+
+#[derive(Clone)]
+pub(super) struct HostCompilerFork {
+    pub(super) ep: EpId,
+    pub(super) registration: Weak<dyn ExecutionProvider>,
+    pub(super) compiler: Arc<dyn ExecutionProvider>,
+}
+
+impl std::fmt::Debug for HostCompilerFork {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HostCompilerFork")
+            .field("ep", &self.ep)
+            .field("compiler", &self.compiler.name())
+            .finish_non_exhaustive()
+    }
 }
 
 impl HeterogeneousPlan {
+    pub(super) fn bind_host_compiler_forks(&mut self, mut forks: Vec<HostCompilerFork>) {
+        forks.retain(|fork| {
+            self.partitions
+                .iter()
+                .any(|partition| partition.ep == fork.ep)
+        });
+        self.host_compiler_forks = forks;
+    }
+
+    pub(super) fn host_execution_provider<'a>(
+        &'a self,
+        ep: EpId,
+        registration: &'a Arc<dyn ExecutionProvider>,
+    ) -> Result<&'a Arc<dyn ExecutionProvider>> {
+        let Some(fork) = self.host_compiler_forks.iter().find(|fork| fork.ep == ep) else {
+            return Ok(registration);
+        };
+        if !fork.registration.ptr_eq(&Arc::downgrade(registration)) {
+            return Err(SessionError::Internal(format!(
+                "selected Host compiler fork on EpId({}) lost its original registration; rebuild the cover with the configured providers",
+                ep.0
+            )));
+        }
+        Ok(&fork.compiler)
+    }
+
     pub(crate) fn is_compiled_host_cover(&self) -> bool {
         !self.partitions.is_empty()
             && self
@@ -4171,7 +4215,11 @@ impl HostRegionOffers {
         {
             return Ok(());
         }
-        let cost = planner.lowered_cover_cost(&self.source, &candidate)?;
+        let cost = planner.lowered_cover_cost_for_candidates(
+            &self.source,
+            &candidate,
+            &self.candidates,
+        )?;
         if best
             .as_ref()
             .is_none_or(|winner| cost.is_cheaper_than(&winner.cost))
@@ -5513,6 +5561,7 @@ fn plan_selected_regions(
         pinned_device_host_owner: None,
         host_preparation: None,
         shared_host_boundaries: Box::default(),
+        host_compiler_forks: Vec::new(),
     })
 }
 
@@ -7382,8 +7431,12 @@ impl SessionPlan {
             .unwrap_or_else(|| Arc::new(graph.clone()));
         let provider_by_ep: HashMap<EpId, Arc<dyn ExecutionProvider>> = providers
             .iter()
-            .map(|slot| (slot.ep, Arc::clone(&slot.provider)))
-            .collect();
+            .map(|slot| {
+                // Use the exact offer issuer. Allocation ownership is unchanged.
+                let provider = plan.host_execution_provider(slot.ep, &slot.provider)?;
+                Ok((slot.ep, Arc::clone(provider)))
+            })
+            .collect::<Result<_>>()?;
 
         if device_kernels.is_empty()
             && plan
