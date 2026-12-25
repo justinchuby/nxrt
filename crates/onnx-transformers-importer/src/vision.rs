@@ -13,6 +13,7 @@ pub(crate) mod mobilenet;
 pub(crate) mod mobilenet_v1;
 pub(crate) mod mobilevit;
 pub(crate) mod poolformer;
+pub(crate) mod qianfan_projector;
 pub(crate) mod qwen2_vl_tower;
 pub(crate) mod qwen4_vision;
 pub(crate) mod regnet;

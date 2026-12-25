@@ -731,6 +731,13 @@ Int64 `grid_thw`; check the input and attention budget with `layout.validate_inp
 The downsampled and merged outputs retain checkpoint dtype. The text decoder
 and multimodal generation are separate.
 
+`import_qianfan_ocr_projector_checkpoint` imports the v2 patch shuffle and
+multimodal MLP from the original Qianfan OCR projector shard. Feed
+`image_features` as `[batch, input_grid², vision_width]` in the returned dtype,
+without the class token. The output `projected_features` contains one row
+per merged patch window at language width. Vision encoding, tile selection,
+and OCR generation are separate.
+
 `import_step3p7_projector_checkpoint` imports the Step 3.7 Flash stride-2
 downsamplers and Linear from the original vision weight shards. Feed
 `image_features` as `[batch, input_grid², vision_width]` in the returned dtype,
