@@ -2973,6 +2973,12 @@ pub(crate) struct HostAssignmentBasis {
     pub uses_fused_pins: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HostPinReservations {
+    FixedOwnership,
+    IncludePartial,
+}
+
 type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
 
 struct RankedHostCover {
@@ -3150,6 +3156,7 @@ impl HostRegionOffers {
             limits,
             control,
             preparation,
+            HostPinReservations::FixedOwnership,
             |_, _| true,
         )?;
         offers.populate_required_work()?;
@@ -3168,6 +3175,7 @@ impl HostRegionOffers {
         limits: &OnnxLoadLimits,
         control: PlacementControl,
         preparation: crate::PreparationOptions,
+        pin_reservations: HostPinReservations,
         admits_members: impl Fn(EpId, &[NodeId]) -> bool,
     ) -> Result<Self> {
         validate_host_offer_path(model_path)?;
@@ -3188,7 +3196,8 @@ impl HostRegionOffers {
         let admission_nodes = whole_graph_nodes.as_deref().unwrap_or_default();
         let planner = PlacementPlanner::new(candidates.clone()).with_control(control);
         let constraints = planner.host_cover_constraints(&source)?;
-        let fully_pinned = constraints.pins_cover_source(source.num_nodes());
+        let reserve_pins = constraints.pins_cover_source(source.num_nodes())
+            || matches!(pin_reservations, HostPinReservations::IncludePartial);
         let cache = source_view_cache(&source)?;
         let view = nxrt_ir::GraphView::new(&source, &cache);
         let ports = OrtGraphView::new(&view);
@@ -3240,7 +3249,7 @@ impl HostRegionOffers {
             }
             let retain_hints = !provider.provider.requires_exclusive_graph_claim()
                 && occupied.len() < source.num_nodes();
-            let mut pinned_elsewhere: Vec<_> = if retain_hints && fully_pinned {
+            let mut pinned_elsewhere: Vec<_> = if retain_hints && reserve_pins {
                 constraints
                     .nodes_pinned_elsewhere(provider.ep)
                     .filter(|id| !occupied.contains(id))
@@ -3263,7 +3272,7 @@ impl HostRegionOffers {
                 });
             let uncovered_pins = !crosses_preferred
                 && retain_hints
-                && fully_pinned
+                && reserve_pins
                 && !unavailable.is_empty()
                 && unavailable.len() < source.num_nodes()
                 && {
@@ -3355,6 +3364,24 @@ impl HostRegionOffers {
             preparation,
             required_work_collected: false,
         })
+    }
+
+    pub(crate) fn retry_around_partial_pins(
+        &self,
+        control: PlacementControl,
+        admits_members: impl Fn(EpId, &[NodeId]) -> bool,
+    ) -> Result<Self> {
+        Self::query_for_providers(
+            self.source.clone(),
+            self.weights.clone(),
+            self.model_path.as_deref(),
+            self.candidates.clone(),
+            &self.limits,
+            control,
+            self.preparation,
+            HostPinReservations::IncludePartial,
+            admits_members,
+        )
     }
 
     fn populate_required_work(&mut self) -> Result<()> {

@@ -4287,15 +4287,40 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         );
     }
 
-    let before = counts();
+    let before_split = counts();
     let split_pin = pin
         .clone()
         .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0));
-    let error = build(order.clone(), split_pin).err().unwrap();
+    let mut split = build(order.clone(), split_pin).unwrap();
+    let plan = split.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (EpId(0), &nodes[..1]),
+            (EpId(1), &nodes[1..2]),
+            (EpId(2), &nodes[2..]),
+        ]
+    );
+    assert_eq!(counts(), before_split.map(|count| count + 1));
+    assert_eq!(
+        split.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
+    );
+    drop(split);
+
+    let before = counts();
+    let unsupported_pin = pin
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([nodes[2]].into()), EpId(0));
+    let error = build(order.clone(), unsupported_pin).err().unwrap();
     assert!(
         matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
             if placement_summary.contains("no compatible closed Host offer covers source node")
-                && placement_summary.contains("Relu")),
+                && placement_summary.contains("Neg")),
         "{error}"
     );
     for control in [
@@ -21150,28 +21175,32 @@ fn host_plugin_refines_a_clean_full_source_decline() {
     assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4., 2.]);
     drop(session);
 
-    let control = PlacementControl::new()
-        .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0))
-        .pin_region(crate::RegionSelector::Nodes([second].into()), EpId(1));
-    let mut controlled = crate::InferenceSession::builder()
-        .model_graph(graph, weights)
-        .execution_providers(
-            crate::ExecutionProviderOrder::new(providers[0].provider.clone())
-                .then(providers[1].provider.clone()),
-        )
-        .placement_control(control)
-        .build()
-        .expect("pinned Host discovery must ask both providers about their assigned cuts");
-    let plan = controlled.heterogeneous_plan().unwrap();
-    assert!(plan.is_compiled_host_cover());
-    assert_eq!(
-        plan.node_placement,
-        HashMap::from([(first, EpId(0)), (second, EpId(1))])
-    );
-    assert_eq!(
-        controlled.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
-        [4., 2.]
-    );
+    let partial =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([second].into()), EpId(1));
+    let full = partial
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0));
+    for (mode, control) in [("fully pinned", full), ("partially pinned", partial)] {
+        let mut controlled = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(providers[0].provider.clone())
+                    .then(providers[1].provider.clone()),
+            )
+            .placement_control(control)
+            .build()
+            .unwrap_or_else(|error| panic!("{mode} Host discovery must recover the cut: {error}"));
+        let plan = controlled.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(first, EpId(0)), (second, EpId(1))])
+        );
+        assert_eq!(
+            controlled.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [4., 2.]
+        );
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

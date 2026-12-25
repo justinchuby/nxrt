@@ -2042,6 +2042,7 @@ impl SessionBuilder {
             &self.load_limits,
             control.clone(),
             preparation,
+            hetero::HostPinReservations::FixedOwnership,
             |_, _| true,
         )
         .map_err(&with_resource_context)?;

@@ -86,6 +86,9 @@ When pins fix every Host node's owner, controlled discovery also reserves
 nodes pinned to a different provider before requesting residual offers.
 The reservation does not authorize execution or require those nodes to
 belong to one fused region.
+For partially pinned, region-only cohorts, controlled discovery tries the
+original offers first. Only if they cannot form a complete cover does it
+retry with the other providers' pins reserved.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an

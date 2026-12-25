@@ -41,8 +41,8 @@ use nxrt_memory_governor::MemoryGovernor;
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
-    DeviceBuild, DeviceHostTrialOrder, HeterogeneousPlan, HostRegionOffers, MixedHostWorkCache,
-    ProviderPlacement, plan_assigned,
+    DeviceBuild, DeviceHostTrialOrder, HeterogeneousPlan, HostPinReservations, HostRegionOffers,
+    MixedHostWorkCache, ProviderPlacement, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -1735,6 +1735,14 @@ impl PlacementPlanner {
             hard: hard.clone(),
             pinned_nodes: pinned,
         };
+        let admits_members = |ep, nodes: &[NodeId]| {
+            owners.contains(&ep)
+                && constraints.region_violation(ep, nodes).is_none()
+                && nodes.iter().all(|node| {
+                    hardware_rejection(&analyses[node], &candidates[&ep].hardware_profile, shapes)
+                        .is_none()
+                })
+        };
         let result = HostRegionOffers::query_for_providers(
             Arc::new(source),
             Arc::clone(context.weights),
@@ -1743,18 +1751,8 @@ impl PlacementPlanner {
             limits,
             self.control.clone(),
             context.preparation,
-            |ep, nodes| {
-                owners.contains(&ep)
-                    && constraints.region_violation(ep, nodes).is_none()
-                    && nodes.iter().all(|node| {
-                        hardware_rejection(
-                            &analyses[node],
-                            &candidates[&ep].hardware_profile,
-                            shapes,
-                        )
-                        .is_none()
-                    })
-            },
+            HostPinReservations::FixedOwnership,
+            admits_members,
         );
         let mut offers = match result {
             Ok(offers) => offers,
@@ -1819,14 +1817,36 @@ impl PlacementPlanner {
         } else {
             &whole_program_owners
         };
-        match offers.search_with_constraints(
-            self,
-            &constraints,
-            can_compete && fixed_owner.is_none() && !compare_whole_programs,
-            reserved_whole_owners,
-            priority_only,
-            |_| Ok(true),
-        ) {
+        let allow_split = can_compete && fixed_owner.is_none() && !compare_whole_programs;
+        let search = |offers: &HostRegionOffers| {
+            offers.search_with_constraints(
+                self,
+                &constraints,
+                allow_split,
+                reserved_whole_owners,
+                priority_only,
+                |_| Ok(true),
+            )
+        };
+        let mut selected = search(&offers);
+        if allow_split
+            && region_only_admission
+            && !ownership_pinned
+            && !constraints.pinned_nodes.is_empty()
+            && matches!(
+                &selected,
+                Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+            )
+        {
+            // Partial pins may already fit a fused offer. Only revisit
+            // discovery if no complete closed cover could honor them.
+            let refined = offers.retry_around_partial_pins(self.control.clone(), admits_members)?;
+            match search(&refined) {
+                Err(SessionError::HeterogeneousExecutionUnsupported { .. }) => {}
+                result => selected = result,
+            }
+        }
+        match selected {
             Ok(selected) => {
                 if requires_priced_cover
                     && selected
