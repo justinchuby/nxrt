@@ -4315,21 +4315,27 @@ fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
     );
     let weights = weights();
     let limits = OnnxLoadLimits::default();
-    let control = PlacementControl::new().pin_region(
-        crate::RegionSelector::Nodes(nodes[..2].iter().copied().collect()),
-        EpId(0),
-    );
-    for (pinned, independent, priced, can_compare) in [
-        (true, true, true, true),
-        (true, false, true, false),
-        (false, true, true, false),
-        (true, true, false, false),
+    for (pinned, independent, priced, compile_only, cost_requested, can_compare) in [
+        (true, true, true, false, true, true),
+        (true, false, true, false, true, false),
+        (false, true, true, false, true, false),
+        (true, true, false, false, true, false),
+        (true, false, false, true, true, true),
+        (true, false, false, true, false, true),
     ] {
-        let provider = |offers| {
+        let pin_count = if compile_only { 1 } else { 2 };
+        let control = PlacementControl::new().pin_region(
+            crate::RegionSelector::Nodes(nodes[..pin_count].iter().copied().collect()),
+            EpId(0),
+        );
+        let provider = |offers, compile_only| {
             let mut provider = AcceleratorEp::new(vec![]);
             provider.device = DeviceId::cpu();
             provider.host_model_paths = Some(ModelPathLog::default());
             provider.host_offers = Some(offers);
+            provider.compiled_regions_only = compile_only;
+            provider.host_work_failure =
+                (!cost_requested).then_some("priority-only placement requested lowered work");
             Arc::new(provider)
         };
         let prefix = if pinned { &members[..2] } else { &members };
@@ -4341,13 +4347,14 @@ fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
         if independent {
             primary_offers.push(offer(&members[2..], 100));
         }
-        let first = provider(primary_offers);
-        let second = provider(vec![offer(&members[2..], 5)]);
+        let first = provider(primary_offers, compile_only);
+        let second = provider(vec![offer(&members[2..], 5)], false);
+        let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         let plan = PlacementPlanner::new(vec![
             EpCandidate::new(EpId(0), first.clone(), hardware.clone()),
             EpCandidate::new(EpId(1), second.clone(), hardware.clone()),
         ])
-        .with_control(control.clone())
+        .with_control(control)
         .with_cost_model(model.clone())
         .plan_for_session(
             &graph,
@@ -4357,7 +4364,7 @@ fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
                 model_path: None,
                 preparation: crate::PreparationOptions::DISABLED,
                 weights: &weights,
-                compare_unpinned_covers: true,
+                compare_unpinned_covers: cost_requested,
             }),
         );
         if can_compare && crate::session_build::hetero_placement_env_enabled(true) {
@@ -4371,7 +4378,17 @@ fn partially_pinned_host_placement_keeps_pinned_regions_intact() {
             assert_eq!(tail.nodes, nodes[2..]);
             assert_eq!(tail.ep, EpId(1));
             assert_eq!(plan.heterogeneous.transfers.len(), 1);
-            assert_eq!(plan.total_estimated_time, Some(Duration::from_micros(64)));
+            assert_eq!(
+                plan.total_estimated_time,
+                priced.then_some(Duration::from_micros(64))
+            );
+            assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+        } else if compile_only {
+            assert!(
+                matches!(plan, Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                    if placement_summary.contains("no compatible closed Host offer")
+                        && placement_summary.contains("ai.onnx::Relu"))
+            );
         } else {
             assert!(matches!(plan, Err(SessionError::UnsupportedOp { .. })));
         }
@@ -5756,12 +5773,25 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     legacy.device = DeviceId::cpu();
     legacy.host_model_paths = Some(ModelPathLog::default());
     let order = order.then(Arc::new(legacy));
-    let pinned_error = build(order.clone(), pin).err().unwrap();
-    assert!(
-        pinned_error
-            .to_string()
-            .contains("cannot satisfy PlacementControl::pin_region")
+    let mut pinned = build(order.clone(), pin).expect("the pinned Host has no standalone path");
+    let plan = pinned.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [(EpId(1), &nodes[..2]), (EpId(2), &nodes[2..])]
     );
+    assert_eq!(
+        pinned.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
+    );
+    assert_eq!(
+        counts(),
+        [before_legacy[0], before_legacy[1] + 1, before_legacy[2] + 1]
+    );
+    let after_pinned = counts();
     let default = builder(order.clone(), PlacementControl::new())
         .option("optimization", "basic")
         .build()
@@ -5781,7 +5811,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
             .iter()
             .all(|node| plan.heterogeneous.node_placement[node] == EpId(3))
     );
-    assert_eq!(counts(), before_legacy);
+    assert_eq!(counts(), after_pinned);
 }
 
 #[test]
