@@ -1,10 +1,13 @@
 //! Packed-QKV patch transformer with checkpoint-precision residual branches.
-use super::{raster_mlp_projector::RasterMlpProjector, raster_patch_stem::RasterPatchStem};
+use super::{
+    PatchGrid, RopeMode, apply_vision_rope, build_2d_rope_tables,
+    raster_mlp_projector::RasterMlpProjector, raster_patch_stem::RasterPatchStem,
+};
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    models::grid_rotary_vision::round_source,
-    nn::{Activation, LayerNorm, Linear, read_parameter, split_last},
+    models::grid_rotary_vision::{GridRotaryActivation, round_source},
+    nn::{LayerNorm, Linear, read_parameter, split_last},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
@@ -26,7 +29,14 @@ pub struct ScaledPatchEncoder {
     pub hidden: NonZeroUsize,
     pub heads: NonZeroUsize,
     pub dtype: DataType,
+    pub attention: ScaledPatchAttention,
+    pub activation: GridRotaryActivation,
     pub blocks: Vec<ScaledPatchBlock>,
+}
+
+pub enum ScaledPatchAttention {
+    Eager,
+    AxialSdpa { theta: f32 },
 }
 
 impl ScaledPatchEncoder {
@@ -64,7 +74,8 @@ impl ScaledPatchEncoder {
         )?;
         let op = &mut graph.ops();
         let x = stem.forward(op, input)?;
-        let x = self.forward(op, x)?;
+        let grid = stem.image_size.get() / stem.patch_size.get();
+        let x = self.forward(op, x, grid, stem.class_token.is_some())?;
         let patches = if stem.class_token.is_some() {
             op.onnx(
                 "Slice",
@@ -98,7 +109,13 @@ impl ScaledPatchEncoder {
         graph.finish()
     }
 
-    fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+    fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        grid: usize,
+        has_class: bool,
+    ) -> Result<Value> {
         let invalid = || {
             MobiusError::InvalidArgument(
             "scaled patch encoder requires head-divisible hidden width, nonempty blocks and Float32 or BFloat16 states".into(),
@@ -115,6 +132,27 @@ impl ScaledPatchEncoder {
         let h = i64::try_from(hidden).map_err(|_| invalid())?;
         let nh = i64::try_from(heads).map_err(|_| invalid())?;
         let d = h / nh;
+        let phases = match self.attention {
+            ScaledPatchAttention::Eager => None,
+            ScaledPatchAttention::AxialSdpa { theta } => {
+                if d % 4 != 0 || !theta.is_finite() || theta <= 0. || has_class {
+                    return Err(MobiusError::InvalidArgument(
+                        "column-first axial SDPA requires finite positive theta, head width divisible by four and a patch-only grid".into(),
+                    ));
+                }
+                Some(build_2d_rope_tables(
+                    op,
+                    PatchGrid::square(grid),
+                    None,
+                    d as usize,
+                    theta,
+                    true,
+                    false,
+                    false,
+                    false,
+                )?)
+            }
+        };
         let round = |op: &mut OpBuilder<'_>, x| round_source(op, x, self.dtype);
         let residual = |op: &mut OpBuilder<'_>, x: &Value, value: Value, scale: &Parameter| {
             let scale = read_parameter(op, scale, F32)?;
@@ -138,15 +176,29 @@ impl ScaledPatchEncoder {
                 let q = heads(op, &qkv[0])?;
                 let k = heads(op, &qkv[1])?;
                 let v = heads(op, &qkv[2])?;
-                let k = op.transpose(&k, &[0, 1, 3, 2])?;
-                let z = op.matmul(&q, &k)?;
-                let z = round(op, z)?;
                 let scale = (d as f64).sqrt().recip() as f32;
-                let z = op.onnx("Mul", &[(&z).into(), scale.into()], &[])?;
-                let z = round(op, z)?;
-                let z = op.onnx("Softmax", &[(&z).into()], &[("axis", Attribute::Int(-1))])?;
-                let z = round(op, z)?;
-                let z = op.matmul(&z, &v)?;
+                let z = if let Some((cos, sin)) = &phases {
+                    let rotate = |op: &mut OpBuilder<'_>, x: &Value| {
+                        let z = apply_vision_rope(op, x, cos, sin, d, RopeMode::Interleaved)?;
+                        round(op, z)
+                    };
+                    let q = rotate(op, &q)?;
+                    let k = rotate(op, &k)?;
+                    op.onnx(
+                        "Attention",
+                        &[(&q).into(), (&k).into(), (&v).into()],
+                        &[("scale", Attribute::Float(scale))],
+                    )?
+                } else {
+                    let k = op.transpose(&k, &[0, 1, 3, 2])?;
+                    let z = op.matmul(&q, &k)?;
+                    let z = round(op, z)?;
+                    let z = op.onnx("Mul", &[(&z).into(), scale.into()], &[])?;
+                    let z = round(op, z)?;
+                    let z = op.onnx("Softmax", &[(&z).into()], &[("axis", Attribute::Int(-1))])?;
+                    let z = round(op, z)?;
+                    op.matmul(&z, &v)?
+                };
                 let z = round(op, z)?;
                 let z = op.transpose(&z, &[0, 2, 1, 3])?;
                 let z = op.reshape_to(&z, &[0, 0, h])?;
@@ -157,8 +209,7 @@ impl ScaledPatchEncoder {
                 let z = round(op, z)?;
                 let z = b.ffn_up.forward(op, z)?;
                 let z = round(op, z)?;
-                let z = Activation::GeluErf.forward(op, z)?;
-                let z = round(op, z)?;
+                let z = self.activation.forward_source(op, z, self.dtype)?;
                 let z = b.ffn_down.forward(op, z)?;
                 let z = round(op, z)?;
                 residual(op, &x, z, &b.ffn_scale)

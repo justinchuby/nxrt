@@ -762,8 +762,10 @@ load the language model.
 `import_step3p7_stem_checkpoint` imports the released patch convolution,
 absolute positions, and pre-LayerNorm. Pass normalized Float32 NCHW tiles at
 the original resolution; `patch_embeddings` returns raster rows without a
-class token in checkpoint precision. The transformer between the stem and
-projector is a separate stage.
+class token in checkpoint precision. `import_step3p7_vision_checkpoint`
+includes the packed-QKV transformer with column-first interleaved axial
+rotary attention. Feed its class-free `image_features` to the projector.
+Both routes use the original fixed training grid.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as

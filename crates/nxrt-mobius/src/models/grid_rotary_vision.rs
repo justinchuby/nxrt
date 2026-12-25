@@ -116,6 +116,27 @@ pub enum GridRotaryActivation {
     Standard(Activation),
 }
 
+impl GridRotaryActivation {
+    pub(super) fn forward_source(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        dtype: DataType,
+    ) -> Result<Value> {
+        let y = match self {
+            Self::QuickGelu => {
+                let gate = op.onnx("Mul", &[(&x).into(), 1.702f32.into()], &[])?;
+                let gate = round_source(op, gate, dtype)?;
+                let gate = op.unary("Sigmoid", &gate)?;
+                let gate = round_source(op, gate, dtype)?;
+                op.mul(&x, &gate)?
+            }
+            Self::Standard(activation) => activation.forward(op, x)?,
+        };
+        round_source(op, y, dtype)
+    }
+}
+
 pub struct GridRotaryBlock {
     pub attention_norm: GridRotaryNorm,
     pub qkv: LinearWeights,
@@ -633,17 +654,7 @@ impl GridRotaryVision {
                     let x = self.round(op, x)?;
                     let y = self.norm(op, x.clone(), &block.mlp_norm)?;
                     let y = self.linear(op, y, &block.mlp_in)?;
-                    let y = match &self.block_activation {
-                        GridRotaryActivation::QuickGelu => {
-                            let gate = op.onnx("Mul", &[(&y).into(), 1.702f32.into()], &[])?;
-                            let gate = self.round(op, gate)?;
-                            let gate = op.unary("Sigmoid", &gate)?;
-                            let gate = self.round(op, gate)?;
-                            op.mul(&y, &gate)?
-                        }
-                        GridRotaryActivation::Standard(activation) => activation.forward(op, y)?,
-                    };
-                    let y = self.round(op, y)?;
+                    let y = self.block_activation.forward_source(op, y, self.dtype)?;
                     let y = self.linear(op, y, &block.mlp_out)?;
                     let x = op.add(&x, &y)?;
                     self.round(op, x)

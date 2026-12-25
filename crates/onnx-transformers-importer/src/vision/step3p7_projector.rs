@@ -15,7 +15,7 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-const ENTRY: &str = "import_step3p7_projector_checkpoint";
+const ENTRY: &str = "import_step3p7_vision_checkpoint";
 pub(crate) const REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("step3p7").with_explicit_component(ENTRY);
 

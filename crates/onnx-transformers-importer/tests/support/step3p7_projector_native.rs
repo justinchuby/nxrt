@@ -1,9 +1,10 @@
-use super::{Admission, SourceTensor};
+use super::{Admission, SourceTensor, Weights, linear, norm, write_mapped_checkpoint};
 use half::bf16;
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_step3p7_projector_checkpoint, import_step3p7_stem_checkpoint,
+    import_step3p7_vision_checkpoint,
 };
 use serde_json::json;
 use std::{collections::BTreeMap, fs, sync::Arc};
@@ -17,6 +18,168 @@ const POS: &str = "vision_model.positional_embedding";
 const NORM_W: &str = "vision_model.ln_pre.weight";
 const NORM_B: &str = "vision_model.ln_pre.bias";
 const STEM_KEYS: [&str; 4] = [PATCH_W, POS, NORM_W, NORM_B];
+
+#[test]
+fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
+    let root = tempfile::tempdir().unwrap();
+    let block = "transformer.resblocks.0";
+    let mut weights = Weights::new();
+    let mut add = |key: String, shape: &[usize], values: Vec<f32>| {
+        weights.insert(
+            key,
+            SourceTensor {
+                shape: shape.to_vec(),
+                values,
+            },
+        );
+    };
+    let identity = vec![
+        1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+    ];
+    let patch = vec![1., 0., 0., 0., 1., 0., 0., 0., 1., 0.5, -1., 0.25];
+    let positions: Vec<_> = (0..16).map(|i| (i as f32 - 7.) / 32.).collect();
+    add("conv1.weight".into(), &[4, 3, 1, 1], patch.clone());
+    add("positional_embedding".into(), &[4, 4], positions.clone());
+    for prefix in [
+        "ln_pre".into(),
+        format!("{block}.ln_1"),
+        format!("{block}.ln_2"),
+    ] {
+        add(format!("{prefix}.weight"), &[4], vec![1., 0.75, 1.25, 1.]);
+        add(format!("{prefix}.bias"), &[4], vec![0.125, 0., -0.125, 0.]);
+    }
+    let qkv: Vec<_> = identity
+        .iter()
+        .cycle()
+        .take(48)
+        .copied()
+        .enumerate()
+        .map(|(i, x)| x * (i / 16 + 1) as f32 / 2.)
+        .collect();
+    add(format!("{block}.attn.in_proj_weight"), &[12, 4], qkv);
+    add(format!("{block}.attn.in_proj_bias"), &[12], vec![0.; 12]);
+    add(
+        format!("{block}.attn.out_proj.weight"),
+        &[4, 4],
+        identity.clone(),
+    );
+    add(format!("{block}.attn.out_proj.bias"), &[4], vec![0.; 4]);
+    add(
+        format!("{block}.mlp.c_fc.weight"),
+        &[4, 4],
+        identity.clone(),
+    );
+    add(format!("{block}.mlp.c_fc.bias"), &[4], vec![0.125; 4]);
+    add(format!("{block}.mlp.c_proj.weight"), &[4, 4], identity);
+    add(format!("{block}.mlp.c_proj.bias"), &[4], vec![0.; 4]);
+    for scale in ["ls_1.gamma", "ls_2.gamma"] {
+        add(format!("{block}.{scale}"), &[4], vec![0.25, 0.5, 0.75, 1.]);
+    }
+    let mut config = json!({
+        "model_type": "step3p7", "dtype": "float32",
+        "vision_config": {"model_type": "perception_encoder", "image_size": 2, "patch_size": 1,
+            "width": 4, "heads": 1, "layers": 1, "mlp_ratio": 1.}
+    });
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config,
+        |key| Some(format!("vision_model.{key}")),
+        &[("vision_model.vit_downsampler1.weight", &[1], &[1.])],
+    );
+    let import = || {
+        import_step3p7_vision_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
+    };
+    let m = import().unwrap();
+    assert_eq!(m.graph.opset_import(""), Some(29));
+    let bound = m
+        .weights
+        .named_initializer(&format!("vision_model.{block}.attn.in_proj_weight"))
+        .unwrap();
+    assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+    assert!(
+        m.weights
+            .named_initializer("vision_model.vit_downsampler1.weight")
+            .is_none()
+    );
+    let pixels = [
+        0.25, -0.5, 1., -1., -1., 0.5, 1., 0.25, 0.125, 0.75, -1., 0.5,
+    ];
+    let x: Vec<_> = (0..4)
+        .map(|row| {
+            let z: Vec<_> = patch
+                .chunks_exact(3)
+                .enumerate()
+                .map(|(i, w)| {
+                    (0..3).map(|c| w[c] * pixels[c * 4 + row]).sum::<f32>() + positions[row * 4 + i]
+                })
+                .collect();
+            norm(&weights, "ln_pre", &z, 1e-5)
+        })
+        .collect();
+    let pre: Vec<_> = x
+        .iter()
+        .map(|x| norm(&weights, &format!("{block}.ln_1"), x, 1e-5))
+        .collect();
+    let rotate = |x: &[f32], row: usize| {
+        let (sx, cx) = ((row % 2) as f32).sin_cos();
+        let (sy, cy) = ((row / 2) as f32).sin_cos();
+        [
+            x[0] * cx - x[1] * sx,
+            x[1] * cx + x[0] * sx,
+            x[2] * cy - x[3] * sy,
+            x[3] * cy + x[2] * sy,
+        ]
+    };
+    let mut expected = Vec::new();
+    for (i, row) in x.iter().enumerate() {
+        let q = rotate(&pre[i], i);
+        let probs: Vec<_> = pre
+            .iter()
+            .enumerate()
+            .map(|(j, p)| {
+                (q.iter().zip(rotate(p, j)).map(|(a, b)| a * b).sum::<f32>() * 0.25).exp()
+            })
+            .collect();
+        let total: f32 = probs.iter().sum();
+        let y: Vec<_> = row
+            .iter()
+            .enumerate()
+            .map(|(lane, x)| {
+                let v = probs
+                    .iter()
+                    .zip(&pre)
+                    .map(|(p, v)| p * v[lane] * 1.5 / total)
+                    .sum::<f32>();
+                x + v * weights[&format!("{block}.ls_1.gamma")].values[lane]
+            })
+            .collect();
+        let z = norm(&weights, &format!("{block}.ln_2"), &y, 1e-5);
+        let z = linear(&weights, &format!("{block}.mlp.c_fc"), &z);
+        expected.extend(y.iter().zip(z).enumerate().map(|(lane, (y, z))| {
+            y + z / (1. + (-1.702 * z).exp()) * weights[&format!("{block}.ls_2.gamma")].values[lane]
+        }));
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let input = Tensor::from_f32(&[1, 3, 2, 2], &pixels).unwrap();
+    let out = session.run(&[("pixel_values", &input)]).unwrap();
+    assert_eq!(out[1].shape, [1, 4, 4]);
+    for (a, b) in out[1].to_vec_f32().iter().zip(expected) {
+        assert!((a - b).abs() < 3e-5, "{a} vs {b}");
+    }
+    config["vision_config"]["use_rope2d"] = json!(false);
+    fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&config).unwrap(),
+    )
+    .unwrap();
+    assert!(format!("{:#}", import().err().unwrap()).contains("axial QuickGELU"));
+}
 
 fn narrow(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
