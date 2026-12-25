@@ -1,8 +1,10 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_encoder_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_embedding_gemma2_sentence_checkpoint, import_encoder_checkpoint,
+};
 use serde_json::json;
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 #[test]
 fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
@@ -59,14 +61,18 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     );
     add("layers.0.layer_scalar", &[1], &[0.625]);
     add("norm.weight", &[2], &[1., 1.]);
-    add("embedding_projection.weight", &[1, 2], &[1., -0.5]);
+    add(
+        "embedding_projection.weight",
+        &[2, 2],
+        &[1., -0.5, 0.25, 1.],
+    );
     let cfg = json!({
         "model_type": "embedding_gemma2", "architectures": ["EmbeddingGemma2Model"], "dtype": "float32",
         "text_config": {
             "model_type": "embedding_gemma2_text", "hidden_size": 2, "intermediate_size": 2,
             "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1,
             "head_dim": 4, "vocab_size": 2, "max_position_embeddings": 8,
-            "hidden_size_per_layer_input": 2, "embedding_dim": 1, "rms_norm_eps": 0.001,
+            "hidden_size_per_layer_input": 2, "embedding_dim": 2, "rms_norm_eps": 0.001,
             "sliding_window": 2, "layer_types": ["full_attention"], "per_layer_config": {"00": {"head_dim": 2}},
             "rope_parameters": {"full_attention": {"rope_type": "default", "rope_theta": 1000000.}}
         }
@@ -102,18 +108,88 @@ fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     let out = session
         .run(&[("input_ids", &ids), ("attention_mask", &mask)])
         .unwrap();
-    assert_eq!(out[0].shape, [1, 2, 1]);
+    assert_eq!(out[0].shape, [1, 2, 2]);
     let rms = |[a, b]: [f32; 2]| {
         let d = ((a * a + b * b) * 0.5 + 0.001).sqrt();
         [a / d, b / d]
     };
     let gelu = |x: f32| 0.5 * x * (1. + (0.7978846 * (x + 0.044715 * x.powi(3))).tanh());
-    for (got, row) in out[0].to_vec_f32().iter().zip(vocab.chunks_exact(2)) {
-        let x = [row[0] * 2f32.sqrt(), row[1] * 2f32.sqrt()];
-        let [a, b] = rms([row[0], row[1]]);
-        let [u, v] = rms([gelu(x[1]) * b, gelu(x[0]) * a]);
-        let [a, b] = rms([(x[0] + u) * 0.625, (x[1] + v) * 0.625]);
-        let want = a - 0.5 * b;
+    let projected: Vec<_> = vocab
+        .chunks_exact(2)
+        .map(|row| {
+            let x = [row[0] * 2f32.sqrt(), row[1] * 2f32.sqrt()];
+            let [a, b] = rms([row[0], row[1]]);
+            let [u, v] = rms([gelu(x[1]) * b, gelu(x[0]) * a]);
+            let [a, b] = rms([(x[0] + u) * 0.625, (x[1] + v) * 0.625]);
+            [a - 0.5 * b, 0.25 * a + b]
+        })
+        .collect();
+    for (got, want) in out[0].to_vec_f32().iter().zip(projected.iter().flatten()) {
         assert!((got - want).abs() < 5e-5, "{got} vs {want}");
     }
+
+    let write = |parts: &[&str], value: &serde_json::Value| {
+        let path = parts
+            .iter()
+            .fold(root.path().to_owned(), |path, part| path.join(part));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    };
+    write(
+        &["modules.json"],
+        &json!([
+            {"idx":0,"name":"0","path":"","type":"sentence_transformers.base.modules.transformer.Transformer"},
+            {"idx":1,"name":"1","path":"1_Pooling","type":"sentence_transformers.sentence_transformer.modules.pooling.Pooling"},
+            {"idx":2,"name":"2","path":"2_Normalize","type":"sentence_transformers.base.modules.normalize.Normalize"}
+        ]),
+    );
+    write(
+        &["1_Pooling", "config.json"],
+        &json!({
+            "embedding_dimension": 2, "pooling_mode": "mean", "include_prompt": true
+        }),
+    );
+    write(
+        &["2_Normalize", "config.json"],
+        &json!({
+            "module_input_name": "sentence_embedding", "module_output_name": "sentence_embedding"
+        }),
+    );
+    let import_sentence = || {
+        import_embedding_gemma2_sentence_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+    };
+    let m = import_sentence().unwrap();
+    assert_eq!(m.model.output_name, "sentence_embedding");
+    let mut sentence = InferenceSession::builder()
+        .model_graph(m.model.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    for bits in [[1, 1], [1, 0]] {
+        let [x, y] = std::array::from_fn(|i| projected[0][i] + bits[1] as f32 * projected[1][i]);
+        let width = x.hypot(y);
+        let mask = Tensor::from_i64(&[1, 2], &bits).unwrap();
+        let out = sentence
+            .run(&[("input_ids", &ids), ("attention_mask", &mask)])
+            .unwrap();
+        assert_eq!(out[0].shape, [1, 2]);
+        for (got, want) in out[0].to_vec_f32().iter().zip([x / width, y / width]) {
+            assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+        }
+    }
+    write(
+        &["1_Pooling", "config.json"],
+        &json!({
+            "embedding_dimension": 2, "pooling_mode": "max", "include_prompt": true
+        }),
+    );
+    let err = import_sentence()
+        .err()
+        .expect("different pooling mode must not be ignored");
+    assert!(format!("{err:#}").contains("requires mean pooling"));
 }

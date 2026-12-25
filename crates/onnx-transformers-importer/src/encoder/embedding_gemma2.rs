@@ -1,6 +1,12 @@
-use super::{EncoderTask, PreparedEncoder};
-use crate::{Roles, config::declared_dtype, family_registry::FamilyRegistration};
+use super::{EncoderTask, ImportedEncoderCheckpoint, PreparedEncoder, build_encoder_component};
+use crate::{
+    CONFIG, ImportOptions, Roles,
+    config::declared_dtype,
+    family_registry::{self, FamilyRegistration},
+    open_checkpoint_weights, read_checkpoint_metadata, resolver,
+};
 use anyhow::{Context, Result, bail, ensure};
+use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::{
         dense::{NormalizationKind, QkvWeights, RotaryFactors, RotaryLayout},
@@ -13,14 +19,123 @@ use nxrt_mobius::{
     nn::Activation,
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 const TEXT_TYPE: &str = "embedding_gemma2_text";
 const PARENT_TYPE: &str = "embedding_gemma2";
 pub(crate) const TEXT: FamilyRegistration =
     FamilyRegistration::new(TEXT_TYPE).with_encoder(prepare, true);
-pub(crate) const COMPOSITE: FamilyRegistration =
-    FamilyRegistration::new(PARENT_TYPE).with_encoder(prepare, true);
+pub(crate) const COMPOSITE: FamilyRegistration = FamilyRegistration::new(PARENT_TYPE)
+    .with_encoder(prepare, true)
+    .with_explicit_component("import_embedding_gemma2_sentence_checkpoint");
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SentenceModule {
+    idx: usize,
+    #[serde(rename = "name")]
+    _name: String,
+    path: String,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pooling {
+    embedding_dimension: usize,
+    pooling_mode: String,
+    include_prompt: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Normalize {
+    module_input_name: String,
+    module_output_name: String,
+}
+
+/// Import the published EmbeddingGemma 2 text sentence-embedding pipeline.
+/// Prompts are included in the masked mean, as declared by the checkpoint.
+pub fn import_embedding_gemma2_sentence_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedEncoderCheckpoint> {
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    ensure!(
+        resolver::checkpoint_identity(&bytes)?.model_type == PARENT_TYPE,
+        "EmbeddingGemma 2 sentence import requires the original parent config and pooling sidecars"
+    );
+    let expected = [
+        (
+            "",
+            "sentence_transformers.base.modules.transformer.Transformer",
+        ),
+        (
+            "1_Pooling",
+            "sentence_transformers.sentence_transformer.modules.pooling.Pooling",
+        ),
+        (
+            "2_Normalize",
+            "sentence_transformers.base.modules.normalize.Normalize",
+        ),
+    ];
+    let read = |member| read_checkpoint_metadata(directory, member, 64 * 1024);
+    let modules: Vec<SentenceModule> = serde_json::from_slice(&read("modules.json")?)
+        .context("read the original EmbeddingGemma 2 sentence module list")?;
+    ensure!(
+        modules.len() == expected.len()
+            && modules
+                .iter()
+                .zip(expected)
+                .enumerate()
+                .all(|(i, (module, (path, kind)))| module.idx == i
+                    && module.path == path
+                    && module.kind == kind),
+        "EmbeddingGemma 2 sentence import requires the published Transformer → Pooling → Normalize chain, without custom modules"
+    );
+    let pool: Pooling = serde_json::from_slice(&read("1_Pooling/config.json")?)
+        .context("read original EmbeddingGemma 2 mean-pooling config")?;
+    ensure!(
+        pool.pooling_mode == "mean" && pool.include_prompt,
+        "EmbeddingGemma 2 sentence import requires mean pooling with include_prompt=true"
+    );
+    let normalize: Normalize = serde_json::from_slice(&read("2_Normalize/config.json")?)
+        .context("read original EmbeddingGemma 2 normalization config")?;
+    ensure!(
+        normalize.module_input_name == "sentence_embedding"
+            && normalize.module_output_name == "sentence_embedding",
+        "EmbeddingGemma 2 Normalize must read and write sentence_embedding; restore the original module config"
+    );
+    let resolve = prepare(&bytes, EncoderTask::Features)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    ensure!(
+        source.tensors().count() <= 16_384,
+        "EmbeddingGemma 2 checkpoint exceeds the 16384-tensor encoder limit"
+    );
+    let (mut definition, positions) = resolve(&source)?;
+    let EncoderHead::HiddenStates {
+        projections,
+        output_dim,
+    } = definition.head
+    else {
+        bail!("EmbeddingGemma 2 sentence import requires the original text projection");
+    };
+    let [projection] = <[_; 1]>::try_from(projections).map_err(|_| {
+        anyhow::anyhow!("EmbeddingGemma 2 sentence import requires exactly one text projection")
+    })?;
+    ensure!(
+        output_dim == pool.embedding_dimension,
+        "EmbeddingGemma 2 projected width {output_dim} disagrees with pooling embedding_dimension {}; restore the original configs",
+        pool.embedding_dimension
+    );
+    definition.head = EncoderHead::SentenceMeanNormalized { projection };
+    definition.pooling = EncoderPooling::Mean;
+    let profile = family_registry::encoder(PARENT_TYPE)
+        .context("EmbeddingGemma 2 parent encoder is not registered")?;
+    build_encoder_component(definition, positions, &source, admission, options, profile)
+}
 
 #[derive(Deserialize)]
 struct Envelope {
