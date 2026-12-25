@@ -371,6 +371,8 @@ the cover, reserve Host-pinned nodes and let the Device provider explore
 convex source remainders. These queries spend the same probe budget as
 other optional proposals. Exact confirmations and clean declines from the
 first raw batch still apply to matching cuts in the retry.
+Query remainders with required Device nodes before optional remainders,
+and protect the confirmation slots needed by eligible required offers.
 Automatic Device discovery retains the legacy singleton probe for unadvertised
 regions. Neither singleton recovery nor coalescing retries a declined raw
 offer with identical membership and ordered invocation ports. Reordering

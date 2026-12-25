@@ -109,6 +109,12 @@ pub(crate) struct DeviceRemainderRetry {
     declined: HashMap<NodeId, Vec<SubgraphClaim>>,
 }
 
+pub(crate) struct DeviceRemainderBudget<'a> {
+    pub remaining: &'a mut usize,
+    pub requires_device: &'a dyn Fn(NodeId) -> bool,
+    pub needs_confirmation: &'a dyn Fn(&SourceRegionClaim) -> bool,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) enum WholeDeviceAdmission<'a> {
     #[default]
@@ -731,12 +737,15 @@ impl PluginExecutionProvider {
         initializers: &dyn InitializerResolver,
         model_path: Option<&Path>,
         retained: &[&[NodeId]],
-        remaining: &mut usize,
+        budget: DeviceRemainderBudget<'_>,
     ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
-        let cuts = propose_remaining_device_regions(&boundary, retained)?;
+        let mut cuts = propose_remaining_device_regions(&boundary, retained)?;
+        let requires_device =
+            |claim: &SourceRegionClaim| claim.node_ids.iter().copied().any(budget.requires_device);
+        cuts.sort_by_key(|claim| !requires_device(claim));
         let model_path = resolve_device_model_path(model_path)?;
         let (spec, library) = self
             .identity
@@ -744,24 +753,31 @@ impl PluginExecutionProvider {
         let mut probe =
             StrictDeviceProbe::new(&library, spec.registration(), PluginDeviceGeometry::Static)?;
         let mut claims = Vec::new();
+        let mut reserved = 0;
         for cut in cuts {
-            if *remaining <= 1 {
+            // A projection query and at least one novel confirmation must
+            // fit without consuming slots already needed by required offers.
+            if budget.remaining.saturating_sub(reserved) <= 1 {
                 break;
             }
-            *remaining -= 1;
+            *budget.remaining -= 1;
             let source = isolate_strict_device_region(graph, &cut)?;
             let projection = self.device_proposal_projection(&source);
-            claims.extend(
-                probe
-                    .propose(
-                        &projection,
-                        Some(initializers),
-                        model_path.as_deref(),
-                        self.cpu.resource_domain(),
-                    )?
-                    .into_iter()
-                    .map(SourceRegionClaim::from),
-            );
+            for claim in probe
+                .propose(
+                    &projection,
+                    Some(initializers),
+                    model_path.as_deref(),
+                    self.cpu.resource_domain(),
+                )?
+                .into_iter()
+                .map(SourceRegionClaim::from)
+            {
+                if requires_device(&claim) && (budget.needs_confirmation)(&claim) {
+                    reserved += 1;
+                }
+                claims.push(claim);
+            }
         }
         Ok(claims)
     }

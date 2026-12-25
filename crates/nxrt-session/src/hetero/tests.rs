@@ -23367,6 +23367,119 @@ fn check_device_first_recovery_around_host_pin(with_prior_hints: bool) {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn device_first_retry_reserves_probes_for_required_remainders() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-device-required-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the image and both hooks take no arguments.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        for hook in [
+            c"fixture_offer_retained_neg_identity",
+            c"fixture_offer_all_profile_nodes",
+        ] {
+            image
+                .get::<unsafe extern "C" fn()>(hook.to_bytes_with_nul())
+                .unwrap()();
+        }
+    }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, background, stem, middle, bridge, second, y] =
+        ["x", "background", "stem", "middle", "bridge", "second", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![background, y]);
+    let [optional, seed, neg, identity, next_neg, tail] = [
+        ("Neg", "optional", x, background),
+        ("Neg", "seed", x, stem),
+        ("Neg", "paired_neg", stem, middle),
+        ("Identity", "paired_identity", middle, bridge),
+        ("Neg", "remainder_neg", bridge, second),
+        ("Relu", "tail", second, y),
+    ]
+    .map(|(op, name, input, output)| {
+        let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+        node.name = name.into();
+        graph.insert_node(node)
+    });
+    assert_eq!(graph.topological_order().unwrap()[0], optional);
+    let graph = Arc::new(graph);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let mut host = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_retained_offers = Some(
+        [optional, seed, tail]
+            .into_iter()
+            .map(|id| {
+                let index = view.node_index(id).unwrap();
+                SourceRegionClaim::from_membership(&view, &[index], |node| node == index)
+            })
+            .collect(),
+    );
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let limits = OnnxLoadLimits::default();
+    let mut remaining = 4;
+    let mut selected = None;
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::from([(seed, host.ep), (neg, device.ep), (next_neg, device.ep)]),
+            order: DeviceHostTrialOrder::DeviceFirstOnly,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &limits,
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let plan = selected.expect("the optional remainder must not take the required Device probe");
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([
+            (optional, host.ep),
+            (seed, host.ep),
+            (neg, device.ep),
+            (identity, device.ep),
+            (next_neg, device.ep),
+            (tail, host.ep),
+        ])
+    );
+    assert_eq!(remaining, 0);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_device_coalescing_does_not_repeat_a_declined_raw_pair() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-declined-pair",

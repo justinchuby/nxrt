@@ -264,6 +264,7 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     if (mode == 20 && offer_retained_neg_identity) {
         const OrtNode *pair[2] = {NULL, NULL};
         const OrtNode *seed = NULL;
+        const OrtNode *remainder_neg = NULL;
         for (size_t i = 0; i < count; ++i) {
             const char *name = NULL;
             CHECK(api->Node_GetName(nodes[i], &name));
@@ -271,11 +272,14 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
             if (!strcmp(name, "seed")) seed = nodes[i];
             if (!strcmp(name, "paired_neg")) pair[0] = nodes[i];
             if (!strcmp(name, "paired_identity")) pair[1] = nodes[i];
+            if (!strcmp(name, "remainder_neg")) remainder_neg = nodes[i];
             if (!strcmp(name, "independent") || (device_proposals && !strcmp(name, "hinted_relu")))
                 CHECK(api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL));
         }
         if (seed)
             return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &seed, 1, NULL);
+        if (remainder_neg)
+            CHECK(api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &remainder_neg, 1, NULL));
         if (pair[0] && pair[1])
             return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, pair, 2, NULL);
         return NULL;

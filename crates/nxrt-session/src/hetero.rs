@@ -1844,6 +1844,7 @@ fn checked_device_proposal_members(
 }
 
 type DeviceRegionKey = (Vec<NodeId>, Vec<ValueId>, Vec<ValueId>);
+type ConfirmedDeviceCuts = HashMap<DeviceRegionKey, Arc<StrictDeviceAdmission>>;
 
 fn device_region_key(claim: &SourceRegionClaim, inputs: Vec<ValueId>) -> DeviceRegionKey {
     let mut members = claim.node_ids.clone();
@@ -2103,7 +2104,7 @@ impl SessionPlan {
                            host_regions: Option<Vec<Partition>>,
                            budget: Option<&mut usize>,
                            raw_candidates: bool,
-                           confirmed: &mut HashMap<DeviceRegionKey, Arc<StrictDeviceAdmission>>,
+                           confirmed: &mut ConfirmedDeviceCuts,
                            declined: &mut HashSet<DeviceRegionKey>|
          -> Result<Option<HeterogeneousPlan>> {
             // Exact confirmation preserves the proposed membership and ports,
@@ -2411,18 +2412,12 @@ impl SessionPlan {
                         .iter()
                         .any(|id| placement.get(id) == Some(&host.ep))
                 });
-            let mut submit_raw =
-                |mut claims: Vec<SourceRegionClaim>,
-                 remaining: &mut usize,
-                 confirmed_cuts: &mut HashMap<DeviceRegionKey, Arc<StrictDeviceAdmission>>,
-                 declined_cuts: &mut HashSet<DeviceRegionKey>|
-                 -> Result<Option<HeterogeneousPlan>> {
-                    let mut device_nodes =
-                        checked_device_proposal_members(&ports, plugin.name(), &claims)?;
-                    claims.retain(|claim| {
-                let rejection = if !declined_cuts.is_empty()
-                    && declined_cuts.contains(&decline_key(claim))
-                {
+            let requires_device =
+                |node| placement.get(&node) == Some(&device.ep) || !admits_hardware(node, host.ep);
+            let required_on_device =
+                |claim: &SourceRegionClaim| claim.node_ids.iter().copied().any(requires_device);
+            let raw_rejection = |claim: &SourceRegionClaim, declined: &HashSet<DeviceRegionKey>| {
+                if !declined.is_empty() && declined.contains(&decline_key(claim)) {
                     Some("Device offer already declined exact confirmation".into())
                 } else if claim.node_ids.iter().any(|node| {
                     placement.get(node) == Some(&host.ep) || !admits_hardware(*node, device.ep)
@@ -2433,74 +2428,76 @@ impl SessionPlan {
                     crate::plugin_provider::validate_static_device_source_offer(&projection, claim)
                         .err()
                         .map(|error| error.to_string())
-                };
-                if let Some(reason) = rejection {
-                    tracing::trace!(%reason, "leaving the ineligible Device proposal to Host");
-                    // Raw offers are indivisible. Removing a hint does not
-                    // authorize a split of its members.
-                    for node in &claim.node_ids {
-                        device_nodes.remove(node);
-                    }
-                    false
-                } else {
-                    true
                 }
-            });
-                    let needs_probe = |claim: &SourceRegionClaim| {
-                        confirmed_cuts.is_empty()
-                            || !confirmed_cuts.contains_key(&confirmed_key(claim))
-                    };
-                    if claims.iter().filter(|claim| needs_probe(claim)).count() > *remaining {
-                        let required_on_device = |claim: &SourceRegionClaim| {
-                            claim.node_ids.iter().any(|node| {
-                                placement.get(node) == Some(&device.ep)
-                                    || !admits_hardware(*node, host.ep)
-                            })
-                        };
-                        let required = claims
-                            .iter()
-                            .filter(|claim| needs_probe(claim) && required_on_device(claim))
-                            .count();
-                        let Some(mut optional) = remaining.checked_sub(required) else {
-                            tracing::trace!(
-                                required,
-                                "required Device offers exceed remaining probe budget"
-                            );
-                            return Ok(None);
-                        };
-                        // Preserve provider order among admitted offers, but reserve
-                        // enough confirmations for every forced Device assignment.
-                        claims.retain(|claim| {
-                            if !needs_probe(claim) || required_on_device(claim) {
-                                return true;
-                            }
-                            if optional > 0 {
-                                optional -= 1;
-                                return true;
-                            }
-                            for node in &claim.node_ids {
-                                device_nodes.remove(node);
-                            }
-                            false
-                        });
+            };
+            let mut submit_raw = |mut claims: Vec<SourceRegionClaim>,
+                                  remaining: &mut usize,
+                                  confirmed_cuts: &mut ConfirmedDeviceCuts,
+                                  declined_cuts: &mut HashSet<DeviceRegionKey>|
+             -> Result<Option<HeterogeneousPlan>> {
+                let mut device_nodes =
+                    checked_device_proposal_members(&ports, plugin.name(), &claims)?;
+                claims.retain(|claim| {
+                    if let Some(reason) = raw_rejection(claim, declined_cuts) {
+                        tracing::trace!(%reason, "leaving the ineligible Device proposal to Host");
+                        // Raw offers are indivisible. Removing a hint does not
+                        // authorize a split of its members.
+                        for node in &claim.node_ids {
+                            device_nodes.remove(node);
+                        }
+                        false
+                    } else {
+                        true
                     }
-                    // A full union can leave a Host remainder only when it contains
-                    // independent offers and at least one declines confirmation.
-                    if claims.is_empty()
-                        || (device_nodes.len() == graph.num_nodes() && claims.len() == 1)
-                        || !allows_raw_members(&device_nodes)
-                    {
-                        return Ok(None);
-                    }
-                    confirm(
-                        claims,
-                        None,
-                        Some(remaining),
-                        true,
-                        confirmed_cuts,
-                        declined_cuts,
-                    )
+                });
+                let needs_probe = |claim: &SourceRegionClaim| {
+                    confirmed_cuts.is_empty() || !confirmed_cuts.contains_key(&confirmed_key(claim))
                 };
+                if claims.iter().filter(|claim| needs_probe(claim)).count() > *remaining {
+                    let required = claims
+                        .iter()
+                        .filter(|claim| needs_probe(claim) && required_on_device(claim))
+                        .count();
+                    let Some(mut optional) = remaining.checked_sub(required) else {
+                        tracing::trace!(
+                            required,
+                            "required Device offers exceed remaining probe budget"
+                        );
+                        return Ok(None);
+                    };
+                    // Preserve provider order among admitted offers, but reserve
+                    // enough confirmations for every forced Device assignment.
+                    claims.retain(|claim| {
+                        if !needs_probe(claim) || required_on_device(claim) {
+                            return true;
+                        }
+                        if optional > 0 {
+                            optional -= 1;
+                            return true;
+                        }
+                        for node in &claim.node_ids {
+                            device_nodes.remove(node);
+                        }
+                        false
+                    });
+                }
+                // A full union can leave a Host remainder only when it contains
+                // independent offers and at least one declines confirmation.
+                if claims.is_empty()
+                    || (device_nodes.len() == graph.num_nodes() && claims.len() == 1)
+                    || !allows_raw_members(&device_nodes)
+                {
+                    return Ok(None);
+                }
+                confirm(
+                    claims,
+                    None,
+                    Some(remaining),
+                    true,
+                    confirmed_cuts,
+                    declined_cuts,
+                )
+            };
             if let Some(plan) =
                 submit_raw(claims, remaining, &mut confirmed_cuts, &mut declined_cuts)?
                 && !admitted_covers.contains(&mixed_cover_key(&plan))
@@ -2522,7 +2519,15 @@ impl SessionPlan {
                         &resolver,
                         build.model_path,
                         &retained,
-                        remaining,
+                        crate::plugin_provider::DeviceRemainderBudget {
+                            remaining,
+                            requires_device: &requires_device,
+                            needs_confirmation: &|claim| {
+                                (confirmed_cuts.is_empty()
+                                    || !confirmed_cuts.contains_key(&confirmed_key(claim)))
+                                    && raw_rejection(claim, &declined_cuts).is_none()
+                            },
+                        },
                     )?;
                     if let Some(plan) =
                         submit_raw(claims, remaining, &mut confirmed_cuts, &mut declined_cuts)?
