@@ -198,7 +198,7 @@ fn try_build_homogeneous_host_cover(
 
     let limits = &selected.load_limits;
     if nxrt_executor::contains_model_function_calls(graph) {
-        let HomogeneousHostSearch::PreferWhole(audit) = search else {
+        let HomogeneousHostSearch::PreferWhole(audit) = &search else {
             return Ok(None);
         };
         if !crate::placement::compile_only_host_compiler(provider.provider.as_ref())
@@ -206,6 +206,9 @@ fn try_build_homogeneous_host_cover(
         {
             return Ok(None);
         }
+    }
+    if let HomogeneousHostSearch::Automatic(attempted) = search {
+        *attempted = true;
     }
     let path = selected.model_path.as_deref();
     let mut providers = [provider];
@@ -265,7 +268,7 @@ fn try_build_homogeneous_host_cover(
 
 enum HomogeneousHostSearch<'a> {
     PreferWhole(&'a std::cell::OnceCell<bool>),
-    Automatic,
+    Automatic(&'a mut bool),
 }
 
 fn allows_host_region_selection(mode: BuildPlacement, selected: &BuildEnvironment) -> bool {
@@ -557,6 +560,7 @@ pub(super) fn build_with_placement(
         return build_whole_candidate(graph, weights, ep, environment, None);
     }
     let graph = Arc::new(graph);
+    let mut homogeneous_host_discovery_attempted = false;
     if !environment.placement_mode.hetero_enabled
         && let Some(exec) = try_build_homogeneous_host_cover(
             &graph,
@@ -567,12 +571,18 @@ pub(super) fn build_with_placement(
             },
             environment.placement_mode,
             &environment.selected,
-            HomogeneousHostSearch::Automatic,
+            HomogeneousHostSearch::Automatic(&mut homogeneous_host_discovery_attempted),
         )?
     {
         return Ok(exec);
     }
-    if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment)? {
+    let host_fallback = if environment.placement_mode.require_cuda {
+        None
+    } else {
+        automatic_host_fallback(&graph, &ep, &environment)
+    };
+    let may_retry_flat_host = !homogeneous_host_discovery_attempted && host_fallback.is_none();
+    if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, host_fallback)? {
         if let Some(scope) = &environment.selected.node_state_scope {
             scope.mark_mixed_placement()?;
         }
@@ -586,8 +596,7 @@ pub(super) fn build_with_placement(
         && allows_host_region_selection(placement_mode, &selected)
         && selected.fallback_ep.is_none()
         && crate::placement::compile_only_host_compiler(ep.as_ref())
-        && !graph.model_functions.is_empty()
-        && nxrt_executor::contains_model_function_calls(&graph)
+        && may_retry_flat_host
         && crate::hetero::is_flat_host_region_source(&graph)
     {
         return match probe_ordinary_host_candidate(
@@ -1034,6 +1043,7 @@ fn try_build(
     weights: &Arc<WeightStore>,
     ep: &Arc<dyn ExecutionProvider>,
     environment: &mut SessionBuildEnvironment,
+    host_fallback: Option<Arc<dyn ExecutionProvider>>,
 ) -> Result<Option<SessionPlan>> {
     let BuildPlacement {
         require_cuda,
@@ -1044,7 +1054,6 @@ fn try_build(
     if require_cuda {
         return Ok(None);
     }
-    let host_fallback = automatic_host_fallback(graph, ep, environment);
     let discover_host = host_fallback.is_some();
     if ep.device_type() == DeviceType::Cpu && !discover_host {
         return Ok(None);

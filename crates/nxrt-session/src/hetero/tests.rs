@@ -16377,6 +16377,85 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
 }
 
 #[test]
+fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let nodes = graph.topological_order().unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offers: Vec<_> = view
+        .nodes()
+        .map(|index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
+        .collect();
+    for (heterogeneous, complete, automatic) in [
+        (false, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
+        provider.device = DeviceId::cpu();
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.legacy_optimizer_decline = Some("fixture declines ordinary whole preparation");
+        provider.return_host_artifact = true;
+        provider.automatic_host_fallback = automatic.then(|| cpu_slot(1).provider);
+        provider.host_offers =
+            Some(offers[..if complete { 2 } else { usize::from(!automatic) }].to_vec());
+        let provider = Arc::new(provider);
+        let result = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(provider.clone()),
+            false,
+            heterogeneous,
+            None,
+            None,
+            &OnnxLoadLimits::default(),
+        );
+        assert_eq!(
+            provider.compiled_host_claims.lock().unwrap().len(),
+            if complete { 2 } else { 0 },
+        );
+        assert_eq!(
+            provider
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            if complete { 3 } else { 1 },
+            "exactly one Host discovery, including after a clean whole decline",
+        );
+        if complete {
+            let mut session = result.unwrap();
+            let plan = &session.routing().unwrap().program.plan;
+            assert_eq!(
+                plan.node_placement,
+                HashMap::from([(nodes[0], EpId(0)), (nodes[1], EpId(0))])
+            );
+            assert!(plan.transfers.is_empty());
+            let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+                [1., 0., 3., 0.]
+            );
+        } else {
+            let Err(error) = result else {
+                panic!("a partial Host cover must not compile");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("fixture declines ordinary whole preparation")
+            );
+        }
+    }
+}
+
+#[test]
 fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
     use std::sync::atomic::AtomicBool;
 
