@@ -1325,7 +1325,7 @@ fn controlled_leaf_placement_expands_calls_only_excluded_providers_can_retain() 
 
 #[test]
 fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider() {
-    for offers_region in [false, true] {
+    for (omit_port, offers_region) in [(false, false), (true, false), (false, true)] {
         let mut graph = build_chain(&["Relu"]);
         graph.set_opset_import("", 11);
         let probes = ProbeLog::default();
@@ -1334,7 +1334,14 @@ fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider()
         provider.compiled_regions_only = true;
         provider.probes = Some(probes.clone());
         provider.host_model_paths = Some(claims.clone());
-        if !offers_region {
+        if omit_port {
+            provider.host_offers = Some(vec![SourceRegionClaim {
+                node_ids: graph.nodes().keys().collect(),
+                input_values: graph.inputs().to_vec(),
+                output_values: Vec::new(),
+                lowered_work: None,
+            }]);
+        } else if !offers_region {
             provider.host_offers = Some(Vec::new());
         }
         let order = crate::ExecutionProviderOrder::new(Arc::new(provider));

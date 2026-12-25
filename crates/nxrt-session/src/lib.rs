@@ -2558,11 +2558,19 @@ fn changed_provider_decline(
                             &initializers,
                             model_path,
                         )
-                        .map(|regions| {
-                            regions
+                        .and_then(|mut regions| {
+                            if !regions.is_empty() && provider.host_region_compiler().is_some() {
+                                // Host extraction uses the source boundary, not
+                                // the runtime ports of a privately lowered graph.
+                                let cache = nxrt_ir::GraphViewCache::build(scope)?;
+                                let view = nxrt_ir::GraphView::new(scope, &cache);
+                                let ports = nxrt_ep_api::abi::OrtGraphView::new(&view);
+                                regions.retain(|region| ports.closed_source_ports(region));
+                            }
+                            Ok(regions
                                 .into_iter()
                                 .flat_map(|region| region.node_ids)
-                                .collect()
+                                .collect())
                         })
                     };
                 claimed.map_err(|error| error.to_string())
