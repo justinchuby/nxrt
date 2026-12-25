@@ -7,6 +7,101 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_media_connector_rounds_normalized_rows_before_projection() {
+    use half::bf16;
+    use nxrt_ir::DataType;
+    use onnx_transformers_importer::{
+        EmbeddingGemma2Media, import_embedding_gemma2_media_projector_checkpoint,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "embedding_gemma2", "architectures": ["EmbeddingGemma2Model"], "dtype": "bfloat16",
+        "text_config": {"model_type": "embedding_gemma2_text", "hidden_size": 1},
+        "vision_config": {"model_type": "gemma4_vision", "hidden_size": 2, "rms_norm_eps": 0.01},
+        "audio_config": {"model_type": "gemma4_audio", "hidden_size": 2, "output_proj_dims": 3, "rms_norm_eps": 0.02}
+    });
+    let roles = [
+        (
+            "embed_audio.embedding_projection.weight",
+            &[0.75, -0.5, 0.25][..],
+        ),
+        (
+            "embed_vision.embedding_projection.weight",
+            &[1., -0.125][..],
+        ),
+    ];
+    let encode = |values: &[f32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&x| bf16::from_f32(x).to_le_bytes())
+            .collect()
+    };
+    let mut body = Vec::new();
+    let mut header = serde_json::Map::new();
+    for (key, row) in roles {
+        let start = body.len();
+        body.extend(encode(row));
+        header.insert(
+            key.into(),
+            json!({"dtype":"BF16","shape":[1,row.len()],"data_offsets":[start,body.len()]}),
+        );
+    }
+    let mut header = serde_json::to_vec(&header).unwrap();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    fs::write(
+        root.path().join("model.safetensors"),
+        [(header.len() as u64).to_le_bytes().to_vec(), header, body].concat(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    for (i, media, eps, input) in [
+        (0, EmbeddingGemma2Media::Audio, 0.02, &[1., -2., 0.5][..]),
+        (1, EmbeddingGemma2Media::Vision, 0.01, &[2., -1.][..]),
+    ] {
+        let m = import_embedding_gemma2_media_projector_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            media,
+        )
+        .unwrap();
+        assert_eq!(
+            (m.dtype, m.input_width, m.output_width),
+            (DataType::BFloat16, input.len(), 1)
+        );
+        let original = m.weights.named_initializer(roles[i].0).unwrap();
+        assert!(
+            m.weights
+                .external_mmap_provenance(original.weight())
+                .is_some()
+        );
+        assert!(m.weights.named_initializer(roles[1 - i].0).is_none());
+        let mut session = InferenceSession::builder()
+            .model_graph(m.graph, m.weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let tensor =
+            Tensor::from_raw(DataType::BFloat16, vec![1, input.len()], &encode(input)).unwrap();
+        let out = session.run(&[("media_features", &tensor)]).unwrap();
+        let rms = (input.iter().map(|x| x * x).sum::<f32>() / input.len() as f32 + eps).sqrt();
+        let expected: f32 = input
+            .iter()
+            .zip(roles[i].1)
+            .map(|(&x, &w)| bf16::from_f32(x / rms).to_f32() * w)
+            .sum();
+        assert_eq!(out[0].shape, [1, 1]);
+        assert_eq!(out[0].as_bytes(), &bf16::from_f32(expected).to_le_bytes());
+    }
+}
+
+#[test]
 fn embedding_gemma2_binds_parent_text_weights_and_executes_ple_projection() {
     let root = tempfile::tempdir().unwrap();
     let mut weights = Weights::new();

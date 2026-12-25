@@ -22,6 +22,7 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 const TEXT_TYPE: &str = "embedding_gemma2_text";
+pub(crate) mod media;
 const PARENT_TYPE: &str = "embedding_gemma2";
 pub(crate) const TEXT: FamilyRegistration =
     FamilyRegistration::new(TEXT_TYPE).with_encoder(prepare, true);

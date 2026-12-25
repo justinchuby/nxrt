@@ -950,7 +950,10 @@ For the published sentence model, `import_embedding_gemma2_sentence_checkpoint`
 reads the original Transformer, mean-pooling, and normalization sidecars
 and returns an L2-normalized `sentence_embedding`. Include prompt tokens in
 the input and keep their mask bits set, as the checkpoint specifies.
-Media processing and placeholder replacement are not included.
+`import_embedding_gemma2_media_projector_checkpoint` imports the audio or
+shared image/video connector separately. Feed valid, selected tower rows as
+`media_features` in the returned dtype; `projected_features` returns
+text-width rows. Media towers and placeholder replacement are not included.
 
 ## Descriptor matching
 
