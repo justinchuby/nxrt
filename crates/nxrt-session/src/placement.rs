@@ -41,7 +41,7 @@ use nxrt_memory_governor::MemoryGovernor;
 use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
-    DeviceBuild, DeviceHostTrialOrder, HeterogeneousPlan, HostCoverSearchPolicy,
+    DeviceBuild, DeviceCoverVisit, DeviceHostTrialOrder, HeterogeneousPlan, HostCoverSearchPolicy,
     HostOfferConstraints, HostPinReservations, HostRegionOffers, MixedHostWorkCache,
     ProviderPlacement, plan_assigned,
 };
@@ -1387,7 +1387,7 @@ impl PlacementPlanner {
                     .iter()
                     .any(|ep| effective_budgets[ep].is_some()));
         let budgeted_device_cover = (can_compete || allow_homogeneous_comparison)
-            && (fixed_device_ceiling || (caller_byte_ceilings && !context.compare_unpinned_covers))
+            && (fixed_device_ceiling || caller_byte_ceilings)
             && providers.iter().any(|slot| {
                 resident_device_plugin(slot.provider.as_ref()).is_some()
                     && if fully_pinned {
@@ -1675,7 +1675,7 @@ impl PlacementPlanner {
                         |mut plan| {
                             if let Some(rejection) = cover_budgets.decline(&plan, source_analyses) {
                                 budget_decline.get_or_insert(rejection);
-                                return Ok(true);
+                                return Ok(DeviceCoverVisit::Decline);
                             }
                             admitted = true;
                             let mut cost = self.lowered_cover_cost(&source, &plan)?;
@@ -1690,10 +1690,17 @@ impl PlacementPlanner {
                                 selected_by_cost = best.is_some();
                                 best = Some((plan, cost));
                             }
-                            Ok(compare
-                                && best
-                                    .as_ref()
-                                    .is_some_and(|(_, winner)| winner.comparable_time().is_some()))
+                            Ok(
+                                if compare
+                                    && best.as_ref().is_some_and(|(_, winner)| {
+                                        winner.comparable_time().is_some()
+                                    })
+                                {
+                                    DeviceCoverVisit::AcceptAndContinue
+                                } else {
+                                    DeviceCoverVisit::AcceptAndStop
+                                },
+                            )
                         },
                     )?;
                     if !admitted {

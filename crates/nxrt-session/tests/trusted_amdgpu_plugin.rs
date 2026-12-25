@@ -1394,10 +1394,14 @@ fn check_rocm_unpinned_covers(
     model.set_transfer_profile(host_key.clone(), device_key.clone(), link.clone());
     let cheap = model.clone();
     let mut cases = vec![
-        (None, false),
-        (Some(incomplete), false),
-        (Some(model.clone()), true),
+        (None, false, None),
+        (Some(incomplete), false, None),
+        (Some(model.clone()), true, None),
     ];
+    if ordinals.len() == 1 && !with_host_tail {
+        cases.push((Some(model.clone()), true, Some(24)));
+        cases.push((Some(model.clone()), false, Some(15)));
+    }
     if with_host_tail {
         let mut expensive = model.clone();
         expensive.set_transfer_profile(
@@ -1408,14 +1412,14 @@ fn check_rocm_unpinned_covers(
                 ..link.clone()
             },
         );
-        cases.push((Some(expensive), false));
+        cases.push((Some(expensive), false, None));
     }
     if ordinals.len() > 1 {
         for key in other_keys {
             model.set_transfer_profile(host_key.clone(), key.clone(), link.clone());
             model.set_transfer_profile(key, host_key.clone(), link.clone());
         }
-        cases.push((Some(model), true));
+        cases.push((Some(model), true, None));
     }
 
     let mut source = Graph::new();
@@ -1444,13 +1448,16 @@ fn check_rocm_unpinned_covers(
         source.set_outputs(vec![negative]);
         source.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![negative]))
     });
-    for (calibration, on_device) in cases {
+    for (calibration, on_device, ceiling) in cases {
         let comparison_requested = calibration.is_some();
+        let control = ceiling.map_or_else(PlacementControl::new, |ceiling| {
+            PlacementControl::new().max_device_bytes(EpId(1), ceiling)
+        });
         let mut builder = InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(order.clone())
             .option("optimization", "none")
-            .placement_control(PlacementControl::new());
+            .placement_control(control);
         if let Some(model) = calibration {
             builder = builder.placement_cost_model(model);
         }

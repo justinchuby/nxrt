@@ -23252,7 +23252,7 @@ fn host_first_saves_the_last_probe_for_a_bindable_complement() {
         &build,
         &mut remaining,
         |_, _| true,
-        |_| panic!("an unbindable required complement is terminal"),
+        |_| -> Result<bool> { panic!("an unbindable required complement is terminal") },
     )
     .unwrap_err();
     assert!(
@@ -24521,7 +24521,7 @@ fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
             &build,
             &mut remaining,
             |_, _| true,
-            |_| panic!("the fixture never confirms the two-node Device cut"),
+            |_| -> Result<bool> { panic!("the fixture never confirms the two-node Device cut") },
         )
         .unwrap();
         assert_eq!(
@@ -25360,6 +25360,82 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn rejected_host_first_cover_does_not_skip_device_first_discovery() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "unpinned-rejected-host-first-cover",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the image and changes only its proposal mode.
+    let _image = unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+        image
+    };
+    let graph = Arc::new(build_chain(&["Neg", "Relu", "Neg"]));
+    let cache = GraphViewCache::build(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let bridge = view.nodes().nth(1).unwrap();
+    let offer = SourceRegionClaim::from_membership(&view, &[bridge], |node| node == bridge);
+    let mut cpu = AcceleratorEp::new(vec!["Relu"]);
+    cpu.device = DeviceId::cpu();
+    cpu.host_model_paths = Some(ModelPathLog::default());
+    cpu.host_offers = Some(vec![offer.clone()]);
+    cpu.host_retained_offers = Some(vec![offer]);
+    let cpu: Arc<dyn ExecutionProvider> = Arc::new(cpu);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: cpu.clone(),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu)
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    let mut visits = 0;
+    let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::new(),
+            order: DeviceHostTrialOrder::HostThenDevice,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &OnnxLoadLimits::default(),
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |_| {
+            visits += 1;
+            Ok(DeviceCoverVisit::Decline)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        OPTIONAL_DEVICE_FIRST_PROBES.get() - before,
+        1,
+        "a modeled rejection is not an admitted Host-first cover"
+    );
+    assert_eq!(visits, 1, "do not revisit the identical rejected cover");
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
     check_raw_recovery_after_a_host_first_decline(false);
 }
@@ -25592,14 +25668,32 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 
-    let priced = crate::InferenceSession::builder()
-        .model_graph(graph.clone(), weights.clone())
-        .execution_providers(crate::ExecutionProviderOrder::new(relu.clone()).then(cpu.clone()))
-        .option("optimization", "none")
-        .placement_cost_model(model.clone())
-        .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 8))
-        .build();
-    assert!(matches!(priced, Err(SessionError::UnsupportedOp { .. })));
+    for (ceiling, expected_owner) in [(8, EpId(1)), (7, EpId(0))] {
+        let compiled_before = relu_stats()[3];
+        let mut priced = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(relu.clone()))
+            .option("optimization", "none")
+            .placement_cost_model(model.clone())
+            .placement_control(PlacementControl::new().max_device_bytes(EpId(1), ceiling))
+            .build()
+            .expect("price only covers within the modeled Device ceiling");
+        let report = priced.placement_plan().unwrap();
+        assert_eq!(report.selected_by_region_cost, expected_owner == EpId(1));
+        let [part] = report.heterogeneous.partitions.as_slice() else {
+            panic!("expected a whole cover");
+        };
+        assert_eq!(part.ep, expected_owner);
+        assert_eq!(part.is_compiled_device(), expected_owner == EpId(1));
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(priced.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+        drop(priced);
+        assert_eq!(
+            relu_stats()[3] - compiled_before,
+            usize::from(expected_owner == EpId(1))
+        );
+        assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
 
     let no_cover_host = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())

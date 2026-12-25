@@ -1799,6 +1799,29 @@ pub(crate) enum DeviceHostTrialOrder {
     DeviceFirstOnly,
 }
 
+pub(crate) enum DeviceCoverVisit {
+    Decline,
+    AcceptAndContinue,
+    AcceptAndStop,
+}
+
+impl DeviceCoverVisit {
+    fn keep_searching(&self) -> bool {
+        !matches!(self, Self::AcceptAndStop)
+    }
+}
+
+#[cfg(test)]
+impl From<bool> for DeviceCoverVisit {
+    fn from(keep_searching: bool) -> Self {
+        if keep_searching {
+            Self::AcceptAndContinue
+        } else {
+            Self::AcceptAndStop
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum PinnedDeviceHostAssignment<'a> {
     /// Pins fix every owner and there is no standalone alternative.
@@ -1921,7 +1944,7 @@ impl SessionPlan {
         clippy::too_many_arguments,
         reason = "The caller shares the Device probe budget across priority phases"
     )]
-    pub(crate) fn visit_pinned_device_host_covers(
+    pub(crate) fn visit_pinned_device_host_covers<T: Into<DeviceCoverVisit>>(
         graph: &Arc<Graph>,
         weights: &Arc<WeightStore>,
         [host, device]: [&ProviderPlacement; 2],
@@ -1929,8 +1952,9 @@ impl SessionPlan {
         build: &DeviceBuild<'_>,
         remaining: &mut usize,
         admits_hardware: impl Fn(NodeId, EpId) -> bool,
-        mut visit: impl FnMut(HeterogeneousPlan) -> Result<bool>,
+        mut visit: impl FnMut(HeterogeneousPlan) -> Result<T>,
     ) -> Result<bool> {
+        let mut visit = |plan| visit(plan).map(Into::into);
         let (placement, require_complete_cover, trial_order) = match assignment {
             PinnedDeviceHostAssignment::Required(owners) => {
                 (owners, true, DeviceHostTrialOrder::HostFirst)
@@ -1954,7 +1978,9 @@ impl SessionPlan {
                 build.preparation,
                 None,
             ) {
-                Ok(Some(plan)) if plan.is_compiled_host_cover() => visit(plan),
+                Ok(Some(plan)) if plan.is_compiled_host_cover() => {
+                    Ok(visit(plan)?.keep_searching())
+                }
                 Ok(_)
                 | Err(
                     SessionError::UnsupportedOp { .. }
@@ -2320,14 +2346,14 @@ impl SessionPlan {
                 &mut confirmed_cuts,
                 &mut declined_cuts,
             )? {
-                Some(plan) => visit(plan),
+                Some(plan) => Ok(visit(plan)?.keep_searching()),
                 None => Ok(true),
             };
         }
 
         let mut keep_searching = true;
         let mut admitted_host_first = false;
-        let mut admitted_covers = HashSet::new();
+        let mut visited_covers = HashSet::new();
         if !matches!(trial_order, DeviceHostTrialOrder::DeviceFirstOnly) {
             #[cfg(test)]
             HOST_FIRST_SPLIT_QUERIES.set(HOST_FIRST_SPLIT_QUERIES.get() + 1);
@@ -2377,11 +2403,12 @@ impl SessionPlan {
                     &mut confirmed_cuts,
                     &mut declined_cuts,
                 )? {
-                    admitted_host_first = true;
-                    if reuse_device_offers {
-                        admitted_covers.insert(mixed_cover_key(&plan));
+                    if matches!(trial_order, DeviceHostTrialOrder::HostThenDevice) {
+                        visited_covers.insert(mixed_cover_key(&plan));
                     }
-                    keep_searching = visit(plan)?;
+                    let outcome = visit(plan)?;
+                    admitted_host_first |= !matches!(outcome, DeviceCoverVisit::Decline);
+                    keep_searching = outcome.keep_searching();
                     if !keep_searching {
                         return Ok(false);
                     }
@@ -2500,9 +2527,12 @@ impl SessionPlan {
             };
             if let Some(plan) =
                 submit_raw(claims, remaining, &mut confirmed_cuts, &mut declined_cuts)?
-                && !admitted_covers.contains(&mixed_cover_key(&plan))
+                && visited_covers.insert(mixed_cover_key(&plan))
             {
-                return visit(plan);
+                let outcome = visit(plan)?;
+                if !matches!(outcome, DeviceCoverVisit::Decline) {
+                    return Ok(outcome.keep_searching());
+                }
             }
             if overlaps_host_pin && !admitted_host_first && *remaining > 1 {
                 let pinned_host: Vec<_> = view
@@ -2531,8 +2561,9 @@ impl SessionPlan {
                     )?;
                     if let Some(plan) =
                         submit_raw(claims, remaining, &mut confirmed_cuts, &mut declined_cuts)?
+                        && visited_covers.insert(mixed_cover_key(&plan))
                     {
-                        return visit(plan);
+                        return Ok(visit(plan)?.keep_searching());
                     }
                 }
             }
