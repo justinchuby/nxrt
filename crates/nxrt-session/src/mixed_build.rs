@@ -598,7 +598,7 @@ fn build_explicit_host_pair(
     provider: Arc<dyn ExecutionProvider>,
     fallback: Arc<dyn ExecutionProvider>,
     mode: BuildPlacement,
-    selected: &BuildEnvironment,
+    mut selected: BuildEnvironment,
 ) -> Result<SessionPlan> {
     if provider.device_type() != DeviceType::Cpu
         && crate::hetero::validate_execution_subset(graph).is_ok()
@@ -607,7 +607,7 @@ fn build_explicit_host_pair(
         nxrt_loader::function_inline::IrFunctionExpansionBudget::new(&selected.load_limits)
             .graph(graph, 0)?;
     }
-    match probe_ordinary_host_candidate(graph, weights, &provider, mode, selected, Some(&fallback))
+    match probe_ordinary_host_candidate(graph, weights, &provider, mode, &selected, Some(&fallback))
     {
         Ok(executor) => Ok(SessionPlan::direct(executor)),
         Err(SelectedBuildFailure::ProviderPreparation(error)) => {
@@ -620,6 +620,11 @@ fn build_explicit_host_pair(
             ) {
                 return Err(decline);
             }
+            selected.execution_resources = crate::executor::bind_execution_resources(
+                provider.as_ref(),
+                weights,
+                selected.execution_resources.as_ref(),
+            )?;
             let slots = [
                 ProviderPlacement {
                     ep: EpId(0),
@@ -637,7 +642,7 @@ fn build_explicit_host_pair(
                 &fallback,
                 mode.preparation,
                 mode.log_growing_symbols,
-                selected,
+                &selected,
             )?
             .ok_or(decline)
         }
@@ -748,7 +753,7 @@ pub(super) fn build_with_placement(
                 ep,
                 cpu,
                 environment.placement_mode,
-                &environment.selected,
+                environment.selected,
             );
         }
         Some(AutomaticHostFallback::Declared(cpu)) => Some(cpu),
@@ -1192,7 +1197,6 @@ fn automatic_host_fallback(
     }
     let fallback = configured?;
     (matches!(environment.placement_mode.selection, Selection::Automatic)
-        && selected.execution_resources.is_none()
         && ep.device_type() != DeviceType::Cuda
         && crate::placement::compile_only_host_compiler(ep.as_ref())
         && !Arc::ptr_eq(ep, fallback)
