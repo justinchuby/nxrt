@@ -547,6 +547,88 @@ pub(super) fn prepare_for_placement(
     Ok(prepare_execution(graph)?)
 }
 
+fn can_recover_sole_host(
+    graph: &Graph,
+    ep: &dyn ExecutionProvider,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> bool {
+    matches!(mode.selection, Selection::Automatic)
+        && allows_host_region_selection(mode, selected)
+        && selected.fallback_ep.is_none()
+        && crate::placement::compile_only_host_compiler(ep)
+        && if graph.subgraphs().is_empty() {
+            crate::hetero::is_flat_host_region_source(graph)
+        } else {
+            // Private bodies require an exact whole offer. Live
+            // function calls still require an independent audit.
+            crate::hetero::is_plain_region_tree(graph)
+        }
+}
+
+fn build_sole_host_with_recovery(
+    graph: &Arc<Graph>,
+    weights: &Arc<WeightStore>,
+    slot: ProviderPlacement,
+    mode: BuildPlacement,
+    selected: &BuildEnvironment,
+) -> Result<SessionPlan> {
+    match probe_ordinary_host_candidate(graph, weights, &slot.provider, mode, selected, None) {
+        Ok(executor) => Ok(SessionPlan::direct(executor)),
+        Err(SelectedBuildFailure::ProviderPreparation(error)) => {
+            let decline = SessionError::from(error);
+            if !matches!(
+                decline,
+                SessionError::Optimize(
+                    nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
+                )
+            ) {
+                return Err(decline);
+            }
+            tracing::trace!(%decline, "trying a complete Host cover after the sole compiler declined");
+            try_build_homogeneous_host_cover(
+                graph,
+                weights,
+                slot,
+                mode,
+                selected,
+                HomogeneousHostSearch::PreferWhole(&std::cell::OnceCell::new()),
+            )?
+            .ok_or(decline)
+        }
+        Err(failure) => Err(failure.into_error().into()),
+    }
+}
+
+pub(super) fn build_terminal_candidate(
+    graph: Arc<Graph>,
+    weights: Arc<WeightStore>,
+    slot: ProviderPlacement,
+    environment: SessionBuildEnvironment,
+) -> Result<SessionPlan> {
+    if can_recover_sole_host(
+        &graph,
+        slot.provider.as_ref(),
+        environment.placement_mode,
+        &environment.selected,
+    ) {
+        return build_sole_host_with_recovery(
+            &graph,
+            &weights,
+            slot,
+            environment.placement_mode,
+            &environment.selected,
+        );
+    }
+    build_whole_candidate(
+        Arc::unwrap_or_clone(graph),
+        weights,
+        slot.provider,
+        environment,
+        None,
+    )
+}
+
 pub(super) fn build_with_placement(
     mut graph: Graph,
     weights: Arc<WeightStore>,
@@ -555,22 +637,13 @@ pub(super) fn build_with_placement(
 ) -> Result<SessionPlan> {
     prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
     let exclusive = ep.requires_exclusive_graph_claim();
-    let can_recover_sole_host =
-        |graph: &Graph, mode: BuildPlacement, selected: &BuildEnvironment| {
-            matches!(mode.selection, Selection::Automatic)
-                && allows_host_region_selection(mode, selected)
-                && selected.fallback_ep.is_none()
-                && crate::placement::compile_only_host_compiler(ep.as_ref())
-                && if graph.subgraphs().is_empty() {
-                    crate::hetero::is_flat_host_region_source(graph)
-                } else {
-                    // Private bodies require an exact whole offer. Live
-                    // function calls still require an independent audit.
-                    crate::hetero::is_plain_region_tree(graph)
-                }
-        };
     let exclusive_host_recovery = exclusive
-        && can_recover_sole_host(&graph, environment.placement_mode, &environment.selected);
+        && can_recover_sole_host(
+            &graph,
+            ep.as_ref(),
+            environment.placement_mode,
+            &environment.selected,
+        );
     if matches!(environment.placement_mode.selection, Selection::Assigned(_))
         || (exclusive && !exclusive_host_recovery)
     {
@@ -613,43 +686,19 @@ pub(super) fn build_with_placement(
         selected,
     } = environment;
     if may_retry_host_cover
-        && (exclusive_host_recovery || can_recover_sole_host(&graph, placement_mode, &selected))
+        && (exclusive_host_recovery
+            || can_recover_sole_host(&graph, ep.as_ref(), placement_mode, &selected))
     {
-        return match probe_ordinary_host_candidate(
+        return build_sole_host_with_recovery(
             &graph,
             &weights,
-            &ep,
+            ProviderPlacement {
+                ep: EpId(0),
+                provider: ep,
+            },
             placement_mode,
             &selected,
-            None,
-        ) {
-            Ok(executor) => Ok(SessionPlan::direct(executor)),
-            Err(SelectedBuildFailure::ProviderPreparation(error)) => {
-                let decline = SessionError::from(error);
-                if !matches!(
-                    decline,
-                    SessionError::Optimize(
-                        nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined { .. }
-                    )
-                ) {
-                    return Err(decline);
-                }
-                tracing::trace!(%decline, "trying a complete Host cover after the sole compiler declined");
-                try_build_homogeneous_host_cover(
-                    &graph,
-                    &weights,
-                    ProviderPlacement {
-                        ep: EpId(0),
-                        provider: ep,
-                    },
-                    placement_mode,
-                    &selected,
-                    HomogeneousHostSearch::PreferWhole(&std::cell::OnceCell::new()),
-                )?
-                .ok_or(decline)
-            }
-            Err(failure) => Err(failure.into_error().into()),
-        };
+        );
     }
     build_selected_for_session(
         Arc::unwrap_or_clone(graph),
