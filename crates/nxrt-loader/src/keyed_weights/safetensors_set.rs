@@ -12,6 +12,10 @@ use crate::{AdmittedWeightSource, ExternalMappingAdmission, LoaderError, OpenedW
 pub enum SafeTensorsLayout<'a> {
     Single(&'a str),
     Indexed(&'a BTreeMap<String, String>),
+    /// Use the index to declare all members and keys, but resolve ownership
+    /// from the validated headers. The observed keys must match the declared
+    /// set exactly, with no duplicates across members.
+    IndexedByHeader(&'a BTreeMap<String, String>),
 }
 
 /// The exact mapped containers and validated tensor namespace used to bind a graph.
@@ -31,9 +35,10 @@ impl AdmittedSafeTensors {
         max_shards: usize,
         admission: Arc<dyn ExternalMappingAdmission>,
     ) -> Result<Self, LoaderError> {
+        let verify_index_owners = !matches!(layout, SafeTensorsLayout::IndexedByHeader(_));
         let (members, declared) = match layout {
             SafeTensorsLayout::Single(member) => (BTreeSet::from([member]), None),
-            SafeTensorsLayout::Indexed(map) => {
+            SafeTensorsLayout::IndexedByHeader(map) | SafeTensorsLayout::Indexed(map) => {
                 (map.values().map(String::as_str).collect(), Some(map))
             }
         };
@@ -85,7 +90,10 @@ impl AdmittedSafeTensors {
         if let Some(declared) = declared {
             for (key, (index, _)) in &tensors {
                 let actual = sources[*index].source().logical_label();
-                if declared.get(key).map(String::as_str) != Some(actual) {
+                if declared
+                    .get(key)
+                    .is_none_or(|member| verify_index_owners && member != actual)
+                {
                     return Err(invalid(format!(
                         "key {key:?} is stored in {actual:?}, but the index declares {:?}; restore a matching index and shards",
                         declared.get(key)

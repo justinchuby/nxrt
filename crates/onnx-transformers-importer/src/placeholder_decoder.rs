@@ -9,7 +9,7 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{builder::Parameter, models::embedding::build_placeholder_embeddings};
 use std::sync::Arc;
 
-pub(super) fn bind_placeholder_decoder(
+pub(crate) fn bind_placeholder_decoder(
     definition: DecoderDefinition,
     source: &AdmittedSafeTensors,
     admission: Arc<dyn ExternalMappingAdmission>,
@@ -30,7 +30,7 @@ pub(super) fn bind_placeholder_decoder(
         options.graph_limits,
     )?;
     let (embeddings, embedding_weights) = bind_component(
-        "audio_text_embeddings",
+        "placeholder_text_embeddings",
         embeddings,
         source,
         admission.clone(),
@@ -45,7 +45,7 @@ pub(super) fn bind_placeholder_decoder(
         options.graph_limits,
     )?;
     let (artifact, weights) = bind_component(
-        "audio_text_decoder",
+        "placeholder_text_decoder",
         ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),
         source,
         admission,

@@ -196,6 +196,7 @@ pub use vision::qianfan_stem::{
     ImportedQianfanOcrStem, import_qianfan_ocr_projected_vision_checkpoint,
     import_qianfan_ocr_stem_checkpoint, import_qianfan_ocr_vision_checkpoint,
 };
+pub use vision::qianfan_text::{ImportedQianfanOcrText, import_qianfan_ocr_text_checkpoint};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
 pub use vision::qwen4_vision::{
     ImportedQwen3_5Vision, ImportedQwen4Vision, import_qwen3_5_vision_checkpoint,
@@ -247,6 +248,7 @@ const SINGLE: &str = "model.safetensors";
 const INDEX: &str = "model.safetensors.index.json";
 const EMBEDDING: &str = "model.embed_tokens.weight";
 const HEAD: &str = "lm_head.weight";
+mod placeholder_decoder;
 
 /// Limits on the portable graph, independent of the original checkpoint geometry.
 #[derive(Clone, Copy, Debug)]

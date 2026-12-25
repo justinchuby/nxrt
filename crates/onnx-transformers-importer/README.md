@@ -745,6 +745,11 @@ Feed its class-free `image_features` directly to the projector; `last_hidden_sta
 also includes the class token. Tile selection and OCR generation are separate.
 `import_qianfan_ocr_projected_vision_checkpoint` runs the same stages plus the
 projector in one graph, returning `projected_features` at language width.
+`import_qianfan_ocr_text_checkpoint` imports the nested Qwen3 decoder and
+image-placeholder assembly. Pass those projected rows in placeholder order;
+the assembly returns `inputs_embeds` for the decoder's ordinary sequence
+positions and shared KV contract. The original shard headers supply unique
+weight locations when the released index's locations are stale.
 
 `import_step3p7_projector_checkpoint` imports the Step 3.7 Flash stride-2
 downsamplers and Linear from the original vision weight shards. Feed

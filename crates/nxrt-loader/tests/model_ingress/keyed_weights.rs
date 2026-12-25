@@ -72,6 +72,87 @@ fn safetensors(dir: &Path, file: &str, header: &str, payload: &[u8]) -> KeyedWei
     KeyedWeightFile::safetensors(path)
 }
 
+#[test]
+fn indexed_safetensors_header_ownership_corrects_stale_locations_without_guessing() {
+    use nxrt_loader::{AdmittedSafeTensors, SafeTensorsLayout};
+    use std::{collections::BTreeMap, sync::Arc};
+
+    let dir = directory("keyed_safetensors_header_ownership");
+    let a = "a.safetensors";
+    let b = "b.safetensors";
+    safetensors(
+        &dir,
+        a,
+        r#"{"only_a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+        &[2],
+    );
+    safetensors(
+        &dir,
+        b,
+        r#"{"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"only_b":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        &[3, 4],
+    );
+    let map = BTreeMap::from([
+        ("x".into(), a.into()),
+        ("only_a".into(), a.into()),
+        ("only_b".into(), b.into()),
+    ]);
+    let policy = Arc::new(TypedGraphMappingPolicy::default());
+    let open =
+        |layout: SafeTensorsLayout<'_>| AdmittedSafeTensors::open(&dir, layout, 2, policy.clone());
+    let err = open(SafeTensorsLayout::Indexed(&map)).err().unwrap();
+    assert!(err.to_string().contains("but the index declares"));
+    let source = open(SafeTensorsLayout::IndexedByHeader(&map)).unwrap();
+    assert_eq!(source.tensor_bytes("x"), Some(&[3][..]));
+    let (_, weights) = load_model_bytes_with_keyed_weights(
+        &model(vec![
+            initializer("x", 2, &[1], &[]),
+            initializer("only_a", 2, &[1], &[]),
+        ]),
+        &dir,
+        &source.keyed_files(),
+        &Default::default(),
+    )
+    .unwrap();
+    for (name, expected) in [("x", 3), ("only_a", 2)] {
+        let weight = weights.named_initializer(name).unwrap();
+        assert_eq!(mapped_bytes(&weights, weight.weight()), &[expected]);
+    }
+    drop((source, weights));
+
+    safetensors(
+        &dir,
+        a,
+        r#"{"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},"only_a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#,
+        &[1, 2],
+    );
+    let err = open(SafeTensorsLayout::IndexedByHeader(&map))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("duplicated"));
+    let mut missing = map.clone();
+    missing.insert("missing".into(), a.into());
+    safetensors(
+        &dir,
+        a,
+        r#"{"only_a":{"dtype":"U8","shape":[1],"data_offsets":[0,1]}}"#,
+        &[2],
+    );
+    let err = open(SafeTensorsLayout::IndexedByHeader(&missing))
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("\"missing\"") && err.to_string().contains("tensor is missing")
+    );
+
+    let mut undeclared = map;
+    undeclared.remove("x");
+    let err = open(SafeTensorsLayout::IndexedByHeader(&undeclared))
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("\"x\"") && err.to_string().contains("index declares None"));
+}
+
 fn gguf(dir: &Path, file: &str, packed_row: u64) -> (PathBuf, Vec<u8>) {
     gguf_fixture(dir, file, packed_row, 2)
 }
