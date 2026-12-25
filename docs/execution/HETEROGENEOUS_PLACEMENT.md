@@ -643,10 +643,12 @@ With mixed placement enabled, a pinned Host assignment can also use this path
 when every eligible provider can compile closed offers and no governed Host
 allocation or soft placement preference applies. A fully pinned graph queries
 only assigned providers. For a flat, statically sized source with non-governed
-compile-only owners, a finite ceiling on a region owner uses the same fixed
-assignment footprint check before compilation. This does not bypass a budget
-or governor on the shared Host allocation owner. Partial assignments with
-finite ceilings retain their existing placement path.
+compile-only owners, a finite ceiling on a region owner uses the same modeled
+footprint check. When the caller supplies a ceiling and owners compete, this
+check rejects over-budget complete covers before pricing or compilation so
+another cover can win without moving pinned work. The bounded search still
+gives unreached exact whole offers a trial if it exhausts its ordinary search.
+This does not bypass a budget or governor on the shared Host allocation owner.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph,
 the planner requires an independent closed offer for every hardware-eligible

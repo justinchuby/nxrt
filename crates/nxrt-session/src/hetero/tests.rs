@@ -4300,9 +4300,28 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
                 "{error}"
             );
         }
-        assert!(builder(order, budgeted).build().is_err());
+        assert!(builder(order.clone(), budgeted).build().is_err());
         assert_eq!(counts(), [0; 3]);
         assert_eq!(work_requests.load(Ordering::SeqCst), 0);
+
+        let order = order.then(linked_compile_only_cpu(&weights, limits));
+        let whole = PlacementControl::new().max_device_bytes(EpId(3), 32);
+        let mut selected = builder(order.clone(), whole.clone())
+            .build()
+            .expect("an exact-fit whole cover should run with mixed placement disabled");
+        let plan = selected.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover() && plan.transfers.is_empty());
+        assert!(plan.partitions.iter().all(|part| part.ep == EpId(3)));
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., -2., 0., -4.]
+        );
+        let error = builder(order, whole.max_device_bytes(EpId(3), 31))
+            .build()
+            .err()
+            .expect("the homogeneous alternative must also fit its ceiling");
+        assert!(error.to_string().contains("exceeds its budget of 31 bytes"));
         return;
     }
     let mut session =
@@ -4322,9 +4341,9 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         [0., -2., 0., -4.]
     );
 
-    let reversed = crate::ExecutionProviderOrder::new(alternate)
-        .then(preferred)
-        .then(tail);
+    let reversed = crate::ExecutionProviderOrder::new(alternate.clone())
+        .then(preferred.clone())
+        .then(tail.clone());
     let priced_requests = work_requests.load(Ordering::SeqCst);
     assert!(priced_requests > 0);
     for level in ["basic", "none"] {
@@ -4345,6 +4364,42 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         assert_eq!(work_requests.load(Ordering::SeqCst), priced_requests);
     }
     assert_eq!(counts(), [1, 2, 3]);
+
+    let idle_compiles = Arc::new(AtomicUsize::new(0));
+    let budget_order = crate::ExecutionProviderOrder::new(make_host("Identity", &idle_compiles))
+        .then(preferred)
+        .then(alternate)
+        .then(tail);
+    for (ceiling, head_owner, head_compiles) in [(32, EpId(1), [1, 0]), (31, EpId(2), [0, 1])] {
+        let before = counts();
+        let control = PlacementControl::new().max_device_bytes(EpId(1), ceiling);
+        let mut selected = builder(budget_order.clone(), control)
+            .build()
+            .expect("search whole offers for a cover that fits the ceiling");
+        let plan = selected.placement_plan().unwrap();
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        assert_eq!(
+            plan.heterogeneous
+                .partitions
+                .iter()
+                .map(|part| (part.ep, part.nodes.as_slice()))
+                .collect::<Vec<_>>(),
+            [(head_owner, &nodes[..2]), (EpId(3), &nodes[2..])]
+        );
+        assert_eq!(
+            counts(),
+            [
+                before[0] + head_compiles[0],
+                before[1] + head_compiles[1],
+                before[2] + 1
+            ]
+        );
+        assert_eq!(idle_compiles.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., -2., 0., -4.]
+        );
+    }
 
     for (control, compare) in [
         (pin.clone(), false),
@@ -4462,7 +4517,6 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     );
     for control in [
         PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
-        pin.clone().max_device_bytes(EpId(1), 1 << 20),
         full_pin.max_device_bytes(EpId(0), 1 << 20),
     ] {
         assert!(matches!(
@@ -4475,6 +4529,40 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         ));
     }
 
+    let before_budget_decline = counts();
+    assert_eq!(before_budget_decline, before);
+    let before_work = work_requests.load(Ordering::SeqCst);
+    let error = build(order.clone(), pin.clone().max_device_bytes(EpId(1), 31))
+        .err()
+        .expect("an over-budget partial pin cannot be moved to another owner");
+    let message = error.to_string();
+    assert!(message.contains("requires 32 bytes"), "{message}");
+    assert!(message.contains("EpId(1)"), "{message}");
+    assert!(
+        message.contains("exceeds its budget of 31 bytes"),
+        "{message}"
+    );
+    assert_eq!(counts(), before_budget_decline);
+    assert_eq!(work_requests.load(Ordering::SeqCst), before_work);
+
+    let admitted = builder(order.clone(), pin.clone().max_device_bytes(EpId(1), 32))
+        .build()
+        .expect("an exact-fit partial pin can use the fused offer as issued");
+    assert_eq!(
+        admitted.heterogeneous_plan().unwrap().node_placement[&nodes[1]],
+        EpId(1)
+    );
+    assert_eq!(
+        counts(),
+        [
+            before_budget_decline[0],
+            before_budget_decline[1] + 1,
+            before_budget_decline[2] + 1
+        ]
+    );
+    drop(admitted);
+
+    let before_legacy = counts();
     let mut legacy = AcceleratorEp::new(vec!["Relu", "Neg"]);
     legacy.device = DeviceId::cpu();
     legacy.host_model_paths = Some(ModelPathLog::default());
@@ -4504,7 +4592,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
             .iter()
             .all(|node| plan.heterogeneous.node_placement[node] == EpId(3))
     );
-    assert_eq!(counts(), before);
+    assert_eq!(counts(), before_legacy);
 }
 
 #[test]

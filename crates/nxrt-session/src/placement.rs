@@ -33,7 +33,7 @@ use nxrt_cost_model::{
 };
 use nxrt_ep_api::{EpId, ExecutionProvider, SharedWeightGroup, WeightId};
 use nxrt_executor::{legalize_for_placement, node_capability, uses_runtime_leaf_compatibility};
-use nxrt_ir::{DeviceId, Graph, NodeId, ValueId};
+use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
 use nxrt_memory_governor::MemoryGovernor;
@@ -753,6 +753,46 @@ struct NodeDecision {
     ranked_alternatives: Vec<(EpId, f64, Option<Cost>, RooflineRegime)>,
 }
 
+fn initializer_storage_bytes(weight: &WeightRef) -> u64 {
+    let elems = weight
+        .dims()
+        .iter()
+        .fold(1u64, |acc, &dim| acc.saturating_mul(dim as u64));
+    tensor_storage_bytes(weight.dtype(), elems)
+}
+
+#[derive(Default)]
+struct ModeledFootprint {
+    initializers: BTreeSet<ValueId>,
+    weight_bytes: u64,
+    peak_activation_bytes: u64,
+}
+
+impl ModeledFootprint {
+    fn include(
+        &mut self,
+        analysis: &NodeWorkloadAnalysis,
+        initializer_bytes: &HashMap<ValueId, u64>,
+    ) {
+        self.peak_activation_bytes = self
+            .peak_activation_bytes
+            .max(analysis.structure.activation_bytes);
+        for &value in &analysis.initializer_values {
+            if self.initializers.insert(value) {
+                self.weight_bytes = self
+                    .weight_bytes
+                    .saturating_add(initializer_bytes.get(&value).copied().unwrap_or(0));
+            }
+        }
+    }
+
+    fn total_bytes(&self, shared_weight_bytes: u64) -> u64 {
+        self.weight_bytes
+            .saturating_sub(shared_weight_bytes)
+            .saturating_add(self.peak_activation_bytes)
+    }
+}
+
 #[derive(Clone)]
 struct HardPlacementConstraints<'a> {
     exclusive: Option<EpId>,
@@ -1208,10 +1248,8 @@ impl PlacementPlanner {
         context: SessionRegionPlanning<'_>,
     ) -> Result<Option<PricedRegionCover>> {
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
-        if !self.has_supported_region_cover_preferences()
-            || (caller_byte_ceilings && hard.pins.is_empty())
-        {
-            tracing::trace!("keeping legacy placement for Host preferences or an unpinned ceiling");
+        if !self.has_supported_region_cover_preferences() {
+            tracing::trace!("keeping legacy placement for unsupported Host preferences");
             return Ok(None);
         }
         let mut source = graph.clone();
@@ -1260,30 +1298,8 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
-        // For a fixed assignment, the existing footprint pass can reject a
-        // whole cover without changing any owner or reserving live backing.
-        let budgeted_fixed_host = fully_pinned
-            && !unpinned
-            && !restricted_allocator
-            && (caller_byte_ceilings
-                || pinned_owners
-                    .iter()
-                    .any(|ep| effective_budgets[ep].is_some()))
-            && !self.has_executor_placement_fallback(&source)
-            && providers
-                .iter()
-                .filter(|slot| pinned_owners.contains(&slot.ep))
-                .all(|slot| {
-                    let provider = slot.provider.as_ref();
-                    compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
-                })
-            && crate::hetero::has_fixed_host_budget_geometry(&source);
-        if caller_byte_ceilings && !budgeted_fixed_host {
-            tracing::trace!("keeping legacy placement without a fixed budgeted Host assignment");
-            return Ok(None);
-        }
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
-        if !budgeted_fixed_host
+        if !caller_byte_ceilings
             && (can_compete || allow_homogeneous_comparison)
             && !source.nodes().is_empty()
         {
@@ -1695,6 +1711,19 @@ impl PlacementPlanner {
             && (plain_source || fixed_owner.is_some())
             && region_only_cohort
             && !self.has_executor_placement_fallback(&source);
+        let budgeted_host = (caller_byte_ceilings
+            || (fully_pinned && owners.iter().any(|ep| effective_budgets[ep].is_some())))
+            && !restricted_allocator
+            && region_only_admission
+            && owners.iter().all(|ep| {
+                let provider = candidates[ep].provider.as_ref();
+                compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
+            })
+            && crate::hetero::has_fixed_host_budget_geometry(&source);
+        if caller_byte_ceilings && !budgeted_host {
+            tracing::trace!("keeping legacy placement without an eligible budgeted Host cohort");
+            return Ok(None);
+        }
         // The private-edge shortcut avoids rebuilding a standalone baseline
         // for legacy candidates. It must not forbid closed split offers when
         // the compile-only cohort already checks its region boundaries.
@@ -1725,7 +1754,7 @@ impl PlacementPlanner {
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
-            if (!budgeted_fixed_host && restricted_resources(ep, candidate.provider.as_ref()))
+            if (!budgeted_host && restricted_resources(ep, candidate.provider.as_ref()))
                 || !implicit_host_compiler(candidate.provider.as_ref())
             {
                 return Ok(None);
@@ -1794,6 +1823,22 @@ impl PlacementPlanner {
                     hardware_rejection(&analyses[node], &candidates[&ep].hardware_profile, shapes)
                         .is_none()
                 })
+        };
+        // Fixed assignments have the same modeled footprint for every cover.
+        // Only competing owners need this check before the final budget pass.
+        let cover_budgets: Vec<_> = owners
+            .iter()
+            .filter(|_| budgeted_host && !ownership_pinned && fixed_owner.is_none())
+            .filter_map(|&ep| effective_budgets[&ep].map(|budget| (ep, budget)))
+            .collect();
+        let initializer_bytes: HashMap<_, _> = if cover_budgets.is_empty() {
+            HashMap::new()
+        } else {
+            source
+                .initializers()
+                .iter()
+                .map(|(&id, weight)| (id, initializer_storage_bytes(weight)))
+                .collect()
         };
         let result = HostRegionOffers::query_for_providers(
             Arc::new(source),
@@ -1864,12 +1909,14 @@ impl PlacementPlanner {
         }
         // Keep exact whole offers reachable if a homogeneous search spends
         // its trial budget on an earlier provider's incomplete alternatives.
-        let reserved_whole_owners = if compare_homogeneous || pinned_homogeneous_host {
-            &owners
-        } else {
-            &whole_program_owners
-        };
+        let reserved_whole_owners =
+            if compare_homogeneous || pinned_homogeneous_host || !cover_budgets.is_empty() {
+                &owners
+            } else {
+                &whole_program_owners
+            };
         let allow_split = can_compete && fixed_owner.is_none() && !compare_whole_programs;
+        let mut budget_decline = None;
         let selected = offers.search_with_recovery(
             self,
             &constraints,
@@ -1879,7 +1926,22 @@ impl PlacementPlanner {
                 priority_only,
             },
             (region_only_admission && !ownership_pinned).then_some(admits_members),
-            |_| Ok(true),
+            |plan| {
+                for &(ep, budget) in &cover_budgets {
+                    let mut footprint = ModeledFootprint::default();
+                    for part in plan.partitions.iter().filter(|part| part.ep == ep) {
+                        for node in &part.nodes {
+                            footprint.include(&analyses[node], &initializer_bytes);
+                        }
+                    }
+                    let required = footprint.total_bytes(0);
+                    if required > budget {
+                        budget_decline.get_or_insert((ep, required, budget));
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            },
         );
         match selected {
             Ok(selected) => {
@@ -1913,6 +1975,18 @@ impl PlacementPlanner {
             {
                 tracing::trace!(%error, "declining Host cover");
                 Ok(None)
+            }
+            Err(SessionError::HeterogeneousExecutionUnsupported {
+                mut placement_summary,
+            }) => {
+                if let Some((ep, required, budget)) = budget_decline {
+                    placement_summary = format!(
+                        "{placement_summary} A rejected cover requires {required} bytes on '{}' (EpId({})), which exceeds its budget of {budget} bytes; raise that ceiling or enable a compatible provider",
+                        candidates[&ep].provider.name(),
+                        ep.0,
+                    );
+                }
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
             }
             Err(error) => Err(error),
         }
@@ -2428,11 +2502,7 @@ impl PlacementPlanner {
         let mut init_weight_ids: HashMap<ValueId, WeightId> = HashMap::new();
         let mut init_byte_sizes: HashMap<ValueId, u64> = HashMap::new();
         for (&vid, wref) in planned_graph.initializers() {
-            let elems = wref
-                .dims()
-                .iter()
-                .fold(1u64, |acc, &d| acc.saturating_mul(d as u64));
-            init_byte_sizes.insert(vid, tensor_storage_bytes(wref.dtype(), elems));
+            init_byte_sizes.insert(vid, initializer_storage_bytes(wref));
             if self.control.shared_weight_group.is_some()
                 && let Some(store) = weights
                 && let Some(digest) = store.content_digest(wref)
@@ -2973,47 +3043,32 @@ impl PlacementPlanner {
                                     trial_add: Option<NodeId>|
          -> (u64, u64, u64) {
             let cand = self.candidates.iter().find(|c| c.ep == ep).unwrap();
-            let mut seen_inits: BTreeSet<ValueId> = BTreeSet::new();
-            let mut weight_bytes = 0u64;
-            let mut peak_activation_bytes = 0u64;
+            let mut footprint = ModeledFootprint::default();
             let mut shared_saved = 0u64;
-
-            let mut account_node = |nid: NodeId| {
-                let analysis = &analyses[&nid];
-                peak_activation_bytes =
-                    peak_activation_bytes.max(analysis.structure.activation_bytes);
-                for &iv in &analysis.initializer_values {
-                    if seen_inits.insert(iv) {
-                        weight_bytes = weight_bytes
-                            .saturating_add(init_byte_sizes.get(&iv).copied().unwrap_or(0));
-                    }
-                }
-            };
-
             for (&nid, dec) in decisions {
                 if dec.ep == ep {
-                    account_node(nid);
+                    footprint.include(&analyses[&nid], &init_byte_sizes);
                 }
             }
             if let Some(extra_nid) = trial_add
                 && decisions.get(&extra_nid).is_none_or(|d| d.ep != ep)
             {
-                account_node(extra_nid);
+                footprint.include(&analyses[&extra_nid], &init_byte_sizes);
             }
             if let Some(group) = &self.control.shared_weight_group {
                 let ns = cand.provider.shared_weight_namespace();
-                let wids: Vec<WeightId> = seen_inits
+                let wids: Vec<WeightId> = footprint
+                    .initializers
                     .iter()
                     .filter_map(|v| init_weight_ids.get(v).copied())
                     .collect();
                 shared_saved = group
                     .resident_weight_bytes_for_namespace(&ns, &wids)
-                    .min(weight_bytes);
+                    .min(footprint.weight_bytes);
             }
-            let net_weights = weight_bytes.saturating_sub(shared_saved);
             (
-                net_weights.saturating_add(peak_activation_bytes),
-                net_weights,
+                footprint.total_bytes(shared_saved),
+                footprint.weight_bytes.saturating_sub(shared_saved),
                 shared_saved,
             )
         };
