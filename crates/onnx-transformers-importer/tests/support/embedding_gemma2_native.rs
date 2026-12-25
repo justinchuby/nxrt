@@ -7,6 +7,92 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_audio_feed_forward_preserves_residual_and_stage_final_norm() {
+    use onnx_transformers_importer::{
+        EmbeddingGemma2AudioFeedForward as Stage,
+        import_embedding_gemma2_audio_feed_forward_checkpoint,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = Weights::new();
+    let mut add = |key: String, shape, values| {
+        weights.insert(key, SourceTensor { shape, values });
+    };
+    for (stage, gain) in [("feed_forward1", 1.), ("feed_forward2", -0.5)] {
+        add(format!("{stage}.pre_layer_norm.weight"), vec![1], vec![1.]);
+        add(
+            format!("{stage}.post_layer_norm.weight"),
+            vec![1],
+            vec![0.75],
+        );
+        add(
+            format!("{stage}.ffw_layer_1.linear.weight"),
+            vec![4, 1],
+            vec![gain, 0., 0., 0.],
+        );
+        add(
+            format!("{stage}.ffw_layer_2.linear.weight"),
+            vec![1, 4],
+            vec![1., 0., 0., 0.],
+        );
+    }
+    add("norm_out.weight".into(), vec![1], vec![2.]);
+    let prefix = "audio_tower.layers.0.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "audio_config": {"model_type": "gemma4_audio", "hidden_size": 1, "num_hidden_layers": 1,
+                "conv_kernel_size": 2, "rms_norm_eps": 0.4, "gradient_clipping": 0.2,
+                "residual_weight": 0.25, "use_clipped_linears": false}
+        }),
+        |key| Some(format!("{prefix}{key}")),
+        &[],
+    );
+    for (stage, gain, final_norm) in [
+        (Stage::BeforeAttention, 1., false),
+        (Stage::AfterConvolution, -0.5, true),
+    ] {
+        let m = import_embedding_gemma2_audio_feed_forward_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            0,
+            stage,
+        )
+        .unwrap();
+        assert_eq!(m.graph.opset_import(""), Some(29));
+        assert_eq!(
+            m.weights
+                .named_initializer(&format!("{prefix}norm_out.weight"))
+                .is_some(),
+            final_norm
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(m.graph, m.weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let input = [2., -0.1, 0.05];
+        let tensor = Tensor::from_f32(&[1, 3, 1], &input).unwrap();
+        let out = session.run(&[("audio_hidden_states", &tensor)]).unwrap();
+        let rms = |x: f32| x / (x * x + 1e-6).sqrt();
+        for (got, x) in out[0].to_vec_f32().iter().zip(input) {
+            let v = gain * rms(x.clamp(-0.2, 0.2));
+            let v = (v / (1. + (-v).exp())).clamp(-0.2, 0.2);
+            let y = x + rms(v) * 0.75 * 0.25;
+            let want = if final_norm {
+                2. * rms(y.clamp(-0.2, 0.2))
+            } else {
+                y
+            };
+            assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+        }
+    }
+}
+
+#[test]
 fn embedding_gemma2_causal_audio_conv_keeps_left_context_and_original_scalar_bounds() {
     use onnx_transformers_importer::import_embedding_gemma2_audio_conv_checkpoint;
 

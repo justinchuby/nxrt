@@ -46,6 +46,24 @@ fn invalid(message: &str) -> MobiusError {
     MobiusError::InvalidArgument(format!("causal GLU convolution: {message}"))
 }
 
+pub(crate) fn clip_audio(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    limit: f32,
+    dtype: DataType,
+) -> Result<Value> {
+    let bound = |op: &mut OpBuilder<'_>, v| {
+        op.onnx(
+            "Cast",
+            &[Input::F32(v)],
+            &[("to", Attribute::Int(dtype as i64))],
+        )
+    };
+    let lo = bound(op, -limit)?;
+    let hi = bound(op, limit)?;
+    op.onnx("Clip", &[x.into(), (&lo).into(), (&hi).into()], &[])
+}
+
 impl CausalGluConv {
     pub fn forward(&self, op: &mut OpBuilder<'_>, input: Value) -> Result<Value> {
         let width = self.input_projection.linear.input_width();
@@ -110,16 +128,7 @@ impl CausalGluConv {
             },
         )?;
         let x = op.transpose(&x, &[0, 2, 1])?;
-        let bound = |op: &mut OpBuilder<'_>, v| {
-            op.onnx(
-                "Cast",
-                &[Input::F32(v)],
-                &[("to", Attribute::Int(self.dtype as i64))],
-            )
-        };
-        let lo = bound(op, -self.conv_clip)?;
-        let hi = bound(op, self.conv_clip)?;
-        let x = op.onnx("Clip", &[(&x).into(), (&lo).into(), (&hi).into()], &[])?;
+        let x = clip_audio(op, &x, self.conv_clip, self.dtype)?;
         let x = op.cast(&x, DataType::Float32)?;
         let x = self.conv_norm.forward(op, x)?;
         let x = op.cast(&x, self.dtype)?;
