@@ -886,9 +886,12 @@ tower from standalone or parent SafeTensors using the tower's original dtype.
 Feed `input_features` as `[batch, mel_bins, mel_frames]` and Int64 binary prefix
 `input_features_mask` as `[batch, mel_frames]`, with at least one valid frame in
 every example. The graph masks attention keys and averages pairs before final
-normalization. `last_hidden_state` includes padded pooled rows; trim them by
-valid length before passing to the audio adapter. The adapter and text model
-are not part of the import.
+normalization. `last_hidden_state` includes padded pooled rows.
+`import_audioflamingo3_projector_checkpoint` imports the released two-layer
+adapter separately. Feed the pooled rows as `audio_features` in the
+projector's dtype and pass the same `input_features_mask`. It returns packed
+`projected_features` in batch order, dropping rows beyond each valid length.
+Neither import runs the text model.
 
 `import_moss_transcribe_diarize_audio_checkpoint` imports the exact-GELU
 `moss_transcribe_diarize_audio` tower, either standalone or from the nested

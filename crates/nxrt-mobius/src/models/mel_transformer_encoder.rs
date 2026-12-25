@@ -6,7 +6,12 @@ use crate::{
     functional::{self, ConvGeometry},
     nn::{self, Activation, LayerNorm},
 };
-use nxrt_ir::{Attribute, DataType, TensorData};
+use nxrt_ir::{Attribute, DataType};
+
+mod lengths;
+pub mod projector;
+
+use lengths::{encoder_lengths, prefix_mask};
 
 pub struct FeatureConvolution {
     pub weight: Parameter,
@@ -162,26 +167,8 @@ impl MelTransformerEncoder {
         let mut op = graph.ops();
         let keep = mask
             .map(|mask| -> Result<Value> {
-                let lengths = op.onnx(
-                    "ReduceSum",
-                    &[(&mask).into(), Input::Ints(&[1])],
-                    &[("keepdims", Attribute::Int(1))],
-                )?;
-                let lengths = op.onnx("Add", &[(&lengths).into(), Input::I64(1)], &[])?;
-                let lengths = op.onnx("Div", &[(&lengths).into(), Input::I64(2)], &[])?;
-                let bytes = positions
-                    .checked_mul(8)
-                    .ok_or_else(|| invalid("mask position table exceeds addressable bytes"))?;
-                op.check_inline_budget(bytes)?;
-                let values = (0..onnx_size(positions)?)
-                    .flat_map(i64::to_le_bytes)
-                    .collect();
-                let offsets = op.constant(&TensorData::from_raw(
-                    DataType::Int64,
-                    vec![positions],
-                    values,
-                ))?;
-                let keep = op.onnx("Less", &[(&offsets).into(), (&lengths).into()], &[])?;
+                let lengths = encoder_lengths(&mut op, &mask)?;
+                let keep = prefix_mask(&mut op, &lengths, positions)?;
                 op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
             })
             .transpose()?;

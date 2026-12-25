@@ -4,8 +4,8 @@ use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_audioflamingo3_encoder_checkpoint,
-    import_moss_transcribe_diarize_audio_checkpoint, import_whisper_checkpoint,
-    import_whisper_encoder_checkpoint,
+    import_audioflamingo3_projector_checkpoint, import_moss_transcribe_diarize_audio_checkpoint,
+    import_whisper_checkpoint, import_whisper_encoder_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, num::NonZeroUsize, path::Path, sync::Arc};
@@ -466,6 +466,143 @@ fn audioflamingo3_uses_prefix_key_lengths_and_pools_before_norm() {
     for (got, want) in out[0].to_vec_f32().iter().zip(expected) {
         assert!((got - want).abs() < 4e-4, "{got} vs {want}");
     }
+}
+
+#[test]
+fn audioflamingo3_projector_packs_valid_bf16_rows_in_batch_order() {
+    const PREFIX: &str = "multi_modal_projector.";
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "audioflamingo3", "dtype": "float32",
+        "architectures": ["AudioFlamingo3ForConditionalGeneration"],
+        "audio_config": {"model_type": "audioflamingo3_encoder", "hidden_size": 2, "max_source_positions": 4},
+        "text_config": {"hidden_size": 2}, "projector_bias": true, "projector_hidden_act": "gelu"
+    });
+    let tensors: [(&str, &[usize], &[f32]); 4] = [
+        ("linear_1.weight", &[2, 2], &[0.75, -0.5, 0.5, 0.25]),
+        ("linear_1.bias", &[2], &[0.25, -0.125]),
+        ("linear_2.weight", &[2, 2], &[0.5, 0.25, -0.5, 1.]),
+        ("linear_2.bias", &[2], &[-0.5, 0.125]),
+    ];
+    let encode = |values: &[f32]| -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&x| bf16::from_f32(x).to_le_bytes())
+            .collect()
+    };
+    let mut body = Vec::new();
+    let mut header = serde_json::Map::new();
+    let mut index = serde_json::Map::new();
+    for (role, shape, data) in tensors {
+        let key = format!("{PREFIX}{role}");
+        let start = body.len();
+        body.extend(encode(data));
+        header.insert(
+            key.clone(),
+            json!({"dtype":"BF16","shape":shape,"data_offsets":[start,body.len()]}),
+        );
+        index.insert(key, json!("projector.safetensors"));
+    }
+    index.insert(
+        "audio_tower.conv1.weight".into(),
+        json!("not-needed.safetensors"),
+    );
+    let mut header = serde_json::to_vec(&header).unwrap();
+    header.resize(header.len().next_multiple_of(8), b' ');
+    fs::write(
+        root.path().join("projector.safetensors"),
+        [(header.len() as u64).to_le_bytes().to_vec(), header, body].concat(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("model.safetensors.index.json"),
+        serde_json::to_vec(&json!({"weight_map":index})).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("config.json"),
+        serde_json::to_vec(&cfg).unwrap(),
+    )
+    .unwrap();
+    let imported = import_audioflamingo3_projector_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(imported.mel_frames, 8);
+    assert_eq!(imported.dtype, DataType::BFloat16);
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .iter()
+            .all(|(_, n)| n.is_default_domain())
+    );
+    assert!(
+        imported
+            .weights
+            .named_initializer("audio_tower.conv1.weight")
+            .is_none()
+    );
+    for (role, _, values) in tensors {
+        let bound = imported
+            .weights
+            .named_initializer(&format!("{PREFIX}{role}"))
+            .unwrap();
+        assert!(
+            imported
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+        assert_eq!(bound.weight().dtype(), DataType::BFloat16);
+        assert_eq!(
+            imported.weights.bytes(bound.weight()).unwrap(),
+            encode(values)
+        );
+    }
+    let rows = [1., 2., 9., 8., -9., -8., 8., 9., 2., -1., -2., 1.];
+    let features = Tensor::from_raw(DataType::BFloat16, vec![3, 2, 2], &encode(&rows)).unwrap();
+    let mask = |lengths: [usize; 3]| {
+        let bits: Vec<_> = lengths
+            .into_iter()
+            .flat_map(|n| (0..8).map(move |i| i64::from(i < n)))
+            .collect();
+        Tensor::from_i64(&[3, 8], &bits).unwrap()
+    };
+    let round = |x| bf16::from_f32(x).to_f32();
+    let expected: Vec<_> = [0, 4, 5]
+        .into_iter()
+        .flat_map(|i| {
+            let (x, y) = (rows[2 * i], rows[2 * i + 1]);
+            let a = round(gelu_exact(round(0.75 * x - 0.5 * y + 0.25)));
+            let b = round(gelu_exact(round(0.5 * x + 0.25 * y - 0.125)));
+            [round(0.5 * a + 0.25 * b - 0.5), round(-0.5 * a + b + 0.125)]
+        })
+        .collect();
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let run = |session: &mut InferenceSession, lengths| {
+        session
+            .run(&[
+                ("audio_features", &features),
+                ("input_features_mask", &mask(lengths)),
+            ])
+            .unwrap()
+    };
+    let out = run(&mut session, [3, 1, 8]);
+    assert_eq!(out[0].shape, [3, 2]);
+    for (bytes, want) in out[0].as_bytes().chunks_exact(2).zip(expected) {
+        let got = bf16::from_le_bytes(bytes.try_into().unwrap()).to_f32();
+        assert!((got - want).abs() < 0.005, "{got} vs {want}");
+    }
+    assert_eq!(run(&mut session, [1, 1, 1])[0].shape, [0, 2]);
 }
 
 #[test]
