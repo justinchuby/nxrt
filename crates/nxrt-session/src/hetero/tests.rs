@@ -4596,6 +4596,105 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
 }
 
 #[test]
+fn host_cover_search_respects_effective_capacity_without_caller_ceilings() {
+    let graph = build_chain(&["Neg"]);
+    let id = graph.topological_order().unwrap()[0];
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let offer = SourceRegionClaim {
+        node_ids: vec![id],
+        input_values: graph.inputs().into(),
+        output_values: graph.outputs().into(),
+        lowered_work: None,
+    };
+    let candidate = |ep, offers, capacity| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        provider.return_host_artifact = true;
+        if let Some(capacity) = capacity {
+            provider.hardware_profile =
+                Some(EpHardwareProfile::new("bounded Host").with_memory_capacity_bytes(capacity));
+        }
+        let provider = Arc::new(provider);
+        (
+            EpCandidate::from_provider(EpId(ep), provider.clone()),
+            provider,
+        )
+    };
+    let plan = |candidates| {
+        PlacementPlanner::new(candidates).plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                weights: &weights,
+                preparation: crate::PreparationOptions::DISABLED,
+                compare_unpinned_covers: false,
+            }),
+        )
+    };
+    for (capacity, remaining, effective, expected) in [
+        (32, None, 32, EpId(1)),
+        (31, Some(64), 31, EpId(2)),
+        (64, Some(31), 31, EpId(2)),
+    ] {
+        let (idle, allocator) = candidate(0, vec![], None);
+        let (mut preferred, capped) = candidate(1, vec![offer.clone()], Some(capacity));
+        if let Some(remaining) = remaining {
+            preferred = preferred.with_remaining_device_bytes(remaining);
+        }
+        let (fallback, alternate) = candidate(2, vec![offer.clone()], None);
+        let providers = [&idle, &preferred, &fallback].map(|candidate| ProviderPlacement {
+            ep: candidate.ep,
+            provider: candidate.provider.clone(),
+        });
+        let selected = plan(vec![idle, preferred, fallback])
+            .expect("a capacity should reject only covers that exceed it");
+        assert!(selected.heterogeneous.is_compiled_host_cover());
+        assert_eq!(selected.heterogeneous.node_placement[&id], expected);
+        assert_eq!(selected.ep_summaries[1].budget_bytes, Some(effective));
+        assert!(capped.compiled_host_claims.lock().unwrap().is_empty());
+        assert!(alternate.compiled_host_claims.lock().unwrap().is_empty());
+
+        let allocator: Arc<dyn ExecutionProvider> = allocator;
+        let mut compiled = SessionPlan::build(
+            selected.heterogeneous,
+            &graph,
+            &weights,
+            &providers,
+            &allocator,
+            None,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., -2., 3., -4.]
+        );
+        assert_eq!(
+            capped.compiled_host_claims.lock().unwrap().len(),
+            usize::from(expected == EpId(1))
+        );
+        assert_eq!(
+            alternate.compiled_host_claims.lock().unwrap().len(),
+            usize::from(expected == EpId(2))
+        );
+    }
+
+    let (bounded_allocator, _) = candidate(0, vec![], Some(1 << 20));
+    let (preferred, _) = candidate(1, vec![offer], None);
+    assert!(matches!(
+        plan(vec![bounded_allocator, preferred]),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
+}
+
+#[test]
 fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_costs() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();

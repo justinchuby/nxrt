@@ -1712,7 +1712,7 @@ impl PlacementPlanner {
             && region_only_cohort
             && !self.has_executor_placement_fallback(&source);
         let budgeted_host = (caller_byte_ceilings
-            || (fully_pinned && owners.iter().any(|ep| effective_budgets[ep].is_some())))
+            || owners.iter().any(|ep| effective_budgets[ep].is_some()))
             && !restricted_allocator
             && region_only_admission
             && owners.iter().all(|ep| {

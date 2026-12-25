@@ -454,8 +454,8 @@ change to compiled-cover pricing.
 When an explicit placement control applies to plain source and all eligible
 Host providers are compile-only, there is no standalone assignment to preserve.
 Complete closed covers can compete without independent singleton offers.
-With `NXRT_HETERO=0`, an unpinned, unbudgeted compile-only Host cohort can
-still select a complete cover, but every selected region must use the same
+With `NXRT_HETERO=0`, an eligible unpinned compile-only Host cohort can still
+select a complete cover, but every selected region must use the same
 provider. Effective pins to a single compile-only Host provider likewise
 restrict the entire cover to that slot, even if the pins name only part of
 the graph. If the bounded search hits its limit, an exact whole offer can
@@ -644,15 +644,17 @@ when every eligible provider can compile closed offers and no governed Host
 allocation or soft placement preference applies. A fully pinned graph queries
 only assigned providers. For a flat, statically sized source with non-governed
 compile-only owners, a finite ceiling on a region owner uses the same modeled
-footprint check. When the caller supplies a ceiling and owners compete, this
-check rejects over-budget complete covers before pricing or compilation so
-another cover can win without moving pinned work. The bounded search still
-gives unreached exact whole offers a trial if it exhausts its ordinary search.
+footprint check. When owners compete, the tightest of the caller ceiling,
+reported capacity, and sampled remaining bytes rejects over-budget complete
+covers before pricing or compilation so another cover can win without moving
+pinned work. The bounded search still gives unreached exact whole offers a
+trial if it exhausts its ordinary search.
 This does not bypass a budget or governor on the shared Host allocation owner.
 For unpinned work, every non-excluded candidate must meet the same eligibility
-requirements. When multiple providers compete for a partially pinned graph,
-the planner requires an independent closed offer for every hardware-eligible
-assignment of unpinned nodes. Pinned nodes can use a schedulable set of closed
+requirements. When multiple providers compete for a partially pinned graph
+that still has standalone alternatives, the planner requires an independent
+closed offer for every hardware-eligible assignment of unpinned nodes.
+Pinned nodes can use a schedulable set of closed
 offers containing only work pinned to each offering provider. Without that
 baseline, the existing planner remains in charge. A cover admitted this way
 instead of through independent pinned offers must also have a complete cost
