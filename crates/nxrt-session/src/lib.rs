@@ -2573,7 +2573,12 @@ fn changed_provider_decline(
                                 let cache = nxrt_ir::GraphViewCache::build(scope)?;
                                 let view = nxrt_ir::GraphView::new(scope, &cache);
                                 let ports = nxrt_ep_api::abi::OrtGraphView::new(&view);
-                                regions.retain(|region| ports.closed_source_ports(region));
+                                regions.retain(|region| {
+                                    let members = region.node_ids.as_slice();
+                                    ports.closed_source_ports(region)
+                                        && (members.len() == 1
+                                            || ports.source_regions_are_schedulable([members]))
+                                });
                             }
                             Ok(regions
                                 .into_iter()

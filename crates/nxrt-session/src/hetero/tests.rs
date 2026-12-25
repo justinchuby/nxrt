@@ -1472,6 +1472,47 @@ fn strict_opset_conversion_preserves_the_legacy_provider_decline() {
 }
 
 #[test]
+fn strict_opset_conversion_rejects_an_unschedulable_host_offer() {
+    let mut graph = build_chain(&["Relu", "Identity", "Relu"]);
+    graph.set_opset_import("", 11);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let [first, bridge, last]: [_; 3] = view.nodes().collect::<Vec<_>>().try_into().unwrap();
+    let nonconvex = SourceRegionClaim::from_membership(&view, &[first, last], |node| {
+        node == first || node == last
+    });
+    let middle = SourceRegionClaim::from_membership(&view, &[bridge], |node| node == bridge);
+    assert!(ports.closed_source_ports(&nonconvex));
+    assert!(!ports.source_regions_are_schedulable([nonconvex.node_ids.as_slice()]));
+
+    let mut provider = AcceleratorEp::new(vec!["Relu", "Identity"]);
+    provider.compiled_regions_only = true;
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(vec![nonconvex, middle]);
+    let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+    let result = crate::convert_strict(
+        &mut graph,
+        &weights(),
+        crate::OptimizationLevel::All,
+        crate::StrictAdmission::Legacy(crate::ConversionProviders {
+            order: &order,
+            cpu_fallback: None,
+            require_cuda: false,
+            whole_device_offers_only: false,
+            primary_cache_requested: false,
+            model_path: None,
+        }),
+    );
+    assert!(
+        matches!(&result, Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("Relu") && diagnostics.contains("requires a closed source region")),
+        "a boundary-complete region that creates a scheduling cycle is not conversion evidence: {result:?}"
+    );
+    assert_eq!(graph.opset_import(""), Some(11));
+}
+
+#[test]
 fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider() {
     for (omit_port, offers_region) in [(false, false), (true, false), (false, true)] {
         let mut graph = build_chain(&["Relu"]);

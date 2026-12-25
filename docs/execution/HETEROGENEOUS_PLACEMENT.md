@@ -865,6 +865,8 @@ region to retain the call instead of using portable expansion.
 The legacy strict-conversion comparison uses the same singleton adapter
 with the resolved old or new opset, including in nested scopes. A compile-only
 provider's converted operators still need graph-backed region evidence.
+For Host extraction, an offer must have both a complete source boundary and
+schedulable membership; ports alone cannot justify an opset upgrade.
 For legacy registrations, the compatibility adapter checks standalone
 capability and returns closed offers to placement. It keeps already selected
 regions intact and leaves later offers split if grouping them would create a
