@@ -350,7 +350,11 @@ The host validates source structure before placement. Versioned checks run
 after automatic conversion and before folding. An ordered raw candidate may
 decline BF16 TopK-23 while a later candidate can safely upgrade it. Ordinary
 placement checks explicit strict conversion against the configured order
-before placement. Opt-in compiled Host placement proves provider coverage
+before placement. When conversion can use only one provider and it requires
+closed Host regions, the offers for changed nodes within a scope must be
+disjoint and schedulable together. This check does not require offers for
+unchanged nodes.
+Opt-in compiled Host placement proves provider coverage
 by selecting a complete cover of the converted source instead of probing
 changed nodes individually.
 Export suppresses automatic upgrades even in mixed partitions. The host
