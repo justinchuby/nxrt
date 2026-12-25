@@ -23,6 +23,7 @@ use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 const TEXT_TYPE: &str = "embedding_gemma2_text";
+pub(crate) mod audio_conv;
 pub(crate) mod audio_readout;
 pub(crate) mod audio_stem;
 pub(crate) mod media;

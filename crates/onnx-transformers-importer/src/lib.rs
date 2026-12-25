@@ -92,6 +92,9 @@ pub use encodec::{
     import_encodec_decoder_checkpoint, import_encodec_encoder_checkpoint,
 };
 pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
+pub use encoder::embedding_gemma2::audio_conv::{
+    ImportedEmbeddingGemma2AudioConv, import_embedding_gemma2_audio_conv_checkpoint,
+};
 pub use encoder::embedding_gemma2::audio_readout::{
     ImportedEmbeddingGemma2AudioReadout, import_embedding_gemma2_audio_readout_checkpoint,
 };

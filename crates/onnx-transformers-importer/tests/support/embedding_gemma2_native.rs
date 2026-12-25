@@ -7,6 +7,106 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_causal_audio_conv_keeps_left_context_and_original_scalar_bounds() {
+    use onnx_transformers_importer::import_embedding_gemma2_audio_conv_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = Weights::new();
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        weights.insert(
+            name.to_owned(),
+            SourceTensor {
+                shape: shape.to_vec(),
+                values: data.to_vec(),
+            },
+        );
+    };
+    add("linear_start.linear.weight", &[2, 1], &[1., 0.5]);
+    add("linear_end.linear.weight", &[1, 1], &[2.]);
+    add("pre_layer_norm.weight", &[1], &[1.]);
+    add("conv_norm.weight", &[1], &[1.]);
+    add("depthwise_conv1d.weight", &[1, 1, 2], &[0.75, -0.5]);
+    for stem in ["linear_start", "linear_end"] {
+        for (role, value) in [
+            ("input_min", -0.7),
+            ("input_max", 0.7),
+            ("output_min", -0.9),
+            ("output_max", 0.9),
+        ] {
+            add(&format!("{stem}.{role}"), &[], &[value]);
+        }
+    }
+    let prefix = "audio_tower.layers.1.lconv1d.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "audio_config": {"model_type": "gemma4_audio", "hidden_size": 1, "num_hidden_layers": 2,
+                "conv_kernel_size": 2, "rms_norm_eps": 0.01, "gradient_clipping": 0.1, "use_clipped_linears": true}
+        }),
+        |key| Some(format!("{prefix}{key}")),
+        &[("audio_tower.layers.0.foreign", &[1], &[1.])],
+    );
+    let import = |layer| {
+        import_embedding_gemma2_audio_conv_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            layer,
+        )
+    };
+    assert!(
+        import(2)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("outside 0..2")
+    );
+    let m = import(1).unwrap();
+    assert_eq!(m.graph.opset_import(""), Some(29));
+    assert!(
+        m.graph
+            .nodes()
+            .values()
+            .all(|node| node.is_default_domain())
+    );
+    assert!(
+        m.weights
+            .named_initializer("audio_tower.layers.0.foreign")
+            .is_none()
+    );
+    let bound = m
+        .weights
+        .named_initializer(&format!("{prefix}linear_start.input_max"))
+        .unwrap();
+    assert!(bound.weight().dims().is_empty());
+    assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let input = [2., -1., 0.5];
+    let tensor = Tensor::from_f32(&[1, 3, 1], &input).unwrap();
+    let out = session.run(&[("audio_hidden_states", &tensor)]).unwrap();
+    assert_eq!(out[0].shape, [1, 3, 1]);
+    let rms = |x: f32| x / (x * x + 0.01).sqrt();
+    let sigmoid = |x: f32| (1. + (-x).exp()).recip();
+    let gated = input.map(|x| {
+        let n = rms(x).clamp(-0.7, 0.7);
+        n * sigmoid(0.5 * n)
+    });
+    for (i, got) in out[0].to_vec_f32().iter().enumerate() {
+        let prev = if i == 0 { 0. } else { gated[i - 1] };
+        let conv = rms((0.75 * prev - 0.5 * gated[i]).clamp(-0.1, 0.1));
+        let want = input[i] + (2. * (conv * sigmoid(conv)).clamp(-0.7, 0.7)).clamp(-0.9, 0.9);
+        assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+    }
+}
+
+#[test]
 fn embedding_gemma2_audio_readout_projects_and_packs_valid_rows_in_batch_order() {
     use nxrt_ir::DataType;
     use onnx_transformers_importer::import_embedding_gemma2_audio_readout_checkpoint;
