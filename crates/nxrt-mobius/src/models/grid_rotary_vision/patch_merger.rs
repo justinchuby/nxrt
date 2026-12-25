@@ -2,7 +2,7 @@
 use super::{AxialRmsNorm, F32, dim, invalid, linear_source, round_source};
 use crate::{
     Result,
-    builder::{GraphBuilder, Limits, Module},
+    builder::{GraphBuilder, Limits, Module, OpBuilder, Value},
     nn::{Activation, Linear},
 };
 use nxrt_ir::{DataType, Graph};
@@ -19,6 +19,19 @@ pub struct AxialPatchMerger {
 impl AxialPatchMerger {
     /// Each input group contains adjacent patches in the source merge order.
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let groups = graph.symbol("merged_patches")?;
+        let x = graph.input(
+            "patch_hidden_states",
+            self.dtype,
+            vec![groups, self.group.into(), self.hidden.into()],
+        )?;
+        let x = self.forward(&mut graph.ops(), x)?;
+        graph.output("pooler_output", &x)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
         let wide = self
             .hidden
             .checked_mul(self.group)
@@ -37,14 +50,6 @@ impl AxialPatchMerger {
                 "patch merger requires compatible norm and linear widths and Float32 or BFloat16 precision",
             ));
         }
-        let mut graph = GraphBuilder::new(limits);
-        let groups = graph.symbol("merged_patches")?;
-        let x = graph.input(
-            "patch_hidden_states",
-            self.dtype,
-            vec![groups, self.group.into(), self.hidden.into()],
-        )?;
-        let op = &mut graph.ops();
         let x = op.cast(&x, F32)?;
         let x = self.norm.forward_source(op, x, self.dtype)?;
         let x = op.reshape_to(&x, &[0, wide])?;
@@ -52,8 +57,6 @@ impl AxialPatchMerger {
         let x = Activation::GeluErf.forward(op, x)?;
         let x = round_source(op, x, self.dtype)?;
         let x = self.output.forward(op, x)?;
-        let x = op.cast(&x, self.dtype)?;
-        graph.output("pooler_output", &x)?;
-        graph.finish()
+        op.cast(&x, self.dtype)
     }
 }

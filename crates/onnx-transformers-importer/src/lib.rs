@@ -178,8 +178,9 @@ pub use vision::dinov3_convnext::{
     ImportedDinov3ConvNextBackbone, import_dinov3_convnext_backbone_checkpoint,
 };
 pub use vision::exaone45::{
-    ImportedExaone45Merger, ImportedExaone45PatchStem, import_exaone45_merger_checkpoint,
-    import_exaone45_patch_stem_checkpoint,
+    Exaone45VisionInputs, ImportedExaone45Merger, ImportedExaone45PatchStem,
+    ImportedExaone45Vision, import_exaone45_merger_checkpoint,
+    import_exaone45_patch_stem_checkpoint, import_exaone45_vision_checkpoint,
 };
 pub use vision::glm_axial_vision::{ImportedGlm5NextVision, import_glm5_next_vision_checkpoint};
 pub use vision::lfm3_vision::{ImportedLfm3Vision, import_lfm3_vision_checkpoint};

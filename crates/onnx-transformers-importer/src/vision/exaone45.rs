@@ -1,3 +1,7 @@
+mod tower;
+
+pub use tower::{Exaone45VisionInputs, ImportedExaone45Vision, import_exaone45_vision_checkpoint};
+
 use super::Size;
 use crate::{
     CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, ShardIndex, bind_component,
@@ -18,7 +22,7 @@ use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("exaone4_5")
-    .with_explicit_component("import_exaone45_merger_checkpoint");
+    .with_explicit_component("import_exaone45_vision_checkpoint");
 const PREFIX: &str = "model.visual.merger.";
 const PATCH_PREFIX: &str = "model.visual.patch_embed.proj.";
 const REQUIRED: [&str; 5] = [
@@ -49,6 +53,8 @@ struct Vision {
     temporal_patch_size: Option<Size>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
+    #[serde(flatten)]
+    tower: tower::TowerConfig,
 }
 
 impl Config {
@@ -127,6 +133,42 @@ pub fn import_exaone45_merger_checkpoint(
     let config = Config::read(directory)?;
     let dtype = config.dtype()?;
     let v = config.vision_config;
+    let source = open_vision_weights(directory, &merger_keys(), admission.clone())?;
+    let merger = bind_merger(&v, &source, dtype)?;
+    let graph = merger
+        .build(options.graph_limits)
+        .context("build the EXAONE 4.5 vision merger with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "exaone45_merger",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedExaone45Merger {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype: merger.dtype,
+        spatial_merge_size: v.spatial_merge_size,
+    })
+}
+
+fn merger_keys() -> [String; REQUIRED.len()] {
+    REQUIRED.map(|key| format!("{PREFIX}{key}"))
+}
+
+fn affine(roles: &mut Roles<'_>, stem: &str, out: usize, inp: usize) -> Result<Linear> {
+    Ok(Linear::new(
+        roles.take_parameter(&format!("{stem}.weight"), &[out, inp])?,
+        Some(roles.take_parameter(&format!("{stem}.bias"), &[out])?),
+        DataType::Float32,
+    )?)
+}
+
+fn bind_merger(
+    v: &Vision,
+    source: &AdmittedSafeTensors,
+    dtype: Option<DataType>,
+) -> Result<AxialPatchMerger> {
     let hidden = v.hidden_size.get();
     let output = v.out_hidden_size.get();
     let group =
@@ -141,12 +183,7 @@ pub fn import_exaone45_merger_checkpoint(
         i64::try_from(output).is_ok(),
         "EXAONE 4.5 vision out_hidden_size must fit Int64"
     );
-    let source = open_vision_weights(
-        directory,
-        &REQUIRED.map(|key| format!("{PREFIX}{key}")),
-        admission.clone(),
-    )?;
-    let mut roles = Roles::in_namespace(&source, PREFIX, "ln_q.weight", dtype)?;
+    let mut roles = Roles::in_namespace(source, PREFIX, "ln_q.weight", dtype)?;
     let dtype = roles.dtype;
     ensure!(
         matches!(dtype, DataType::Float32 | DataType::BFloat16),
@@ -156,41 +193,20 @@ pub fn import_exaone45_merger_checkpoint(
         weight: roles.take_parameter("ln_q.weight", &[hidden])?,
         epsilon: 1e-6,
     };
-    let mut linear = |stem, out, inp| -> Result<_> {
-        Ok(Linear::new(
-            roles.take_parameter(&format!("{stem}.weight"), &[out, inp])?,
-            Some(roles.take_parameter(&format!("{stem}.bias"), &[out])?),
-            DataType::Float32,
-        )?)
-    };
     let merger = AxialPatchMerger {
         hidden,
         group,
         dtype,
         norm,
-        input: linear("mlp.0", wide, wide)?,
-        output: linear("mlp.2", output, wide)?,
+        input: affine(&mut roles, "mlp.0", wide, wide)?,
+        output: affine(&mut roles, "mlp.2", output, wide)?,
     };
     ensure!(
         roles.source.is_empty(),
         "unexpected EXAONE 4.5 merger tensor {:?}; restore the original merger weights",
         roles.source.keys().next(),
     );
-    let graph = merger
-        .build(options.graph_limits)
-        .context("build the EXAONE 4.5 vision merger with standard ONNX opset 29")?;
-    let (artifact, weights) = bind_component(
-        "exaone45_merger",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedExaone45Merger {
-        graph: artifact.into_parts().0,
-        weights,
-        dtype,
-        spatial_merge_size: v.spatial_merge_size,
-    })
+    Ok(merger)
 }
 
 pub struct ImportedExaone45PatchStem {
@@ -215,36 +231,9 @@ pub fn import_exaone45_patch_stem_checkpoint(
     let config = Config::read(directory)?;
     let dtype = config.dtype()?;
     let v = config.vision_config;
-    let scalar = |value: Option<Size>, default, field| -> Result<usize> {
-        match value {
-            None => Ok(default),
-            Some(Size::Scalar(n)) if n > 0 => Ok(n),
-            _ => anyhow::bail!(
-                "EXAONE 4.5 {field} must be a positive scalar; use the original scalar patch config"
-            ),
-        }
-    };
-    let patch = scalar(v.patch_size, 14, "patch_size")?;
-    let time = scalar(v.temporal_patch_size, 2, "temporal_patch_size")?;
-    let channels = v.in_channels.map_or(3, NonZeroUsize::get);
-    let patch_shape = [channels, time, patch, patch];
-    let source = open_vision_weights(
-        directory,
-        &[format!("{PATCH_PREFIX}weight")],
-        admission.clone(),
-    )?;
-    let mut roles = Roles::in_namespace(&source, PATCH_PREFIX, "weight", dtype)?;
-    let weight = roles.take_parameter(
-        "weight",
-        &[v.hidden_size.get(), channels, time, patch, patch],
-    )?;
-    ensure!(
-        roles.source.is_empty(),
-        "unexpected EXAONE 4.5 patch projection tensor {:?}; restore the original biasless Conv3d",
-        roles.source.keys().next(),
-    );
-    let stem =
-        VideoPatchProjection::new(weight).context("configure the EXAONE 4.5 patch projection")?;
+    let patch_shape = patch_shape(&v)?;
+    let source = open_vision_weights(directory, &[patch_key()], admission.clone())?;
+    let stem = bind_stem(&v, patch_shape, &source, dtype)?;
     let graph = stem
         .build(options.graph_limits)
         .context("build the EXAONE 4.5 patch stem with standard ONNX opset 29")?;
@@ -260,4 +249,43 @@ pub fn import_exaone45_patch_stem_checkpoint(
         dtype: stem.dtype(),
         patch_shape,
     })
+}
+
+fn patch_key() -> String {
+    format!("{PATCH_PREFIX}weight")
+}
+
+fn patch_shape(v: &Vision) -> Result<[usize; 4]> {
+    let scalar = |value: Option<&Size>, default, field| -> Result<usize> {
+        match value {
+            None => Ok(default),
+            Some(Size::Scalar(n)) if *n > 0 => Ok(*n),
+            _ => anyhow::bail!(
+                "EXAONE 4.5 {field} must be a positive scalar; use the original scalar patch config"
+            ),
+        }
+    };
+    let patch = scalar(v.patch_size.as_ref(), 14, "patch_size")?;
+    let time = scalar(v.temporal_patch_size.as_ref(), 2, "temporal_patch_size")?;
+    let channels = v.in_channels.map_or(3, NonZeroUsize::get);
+    Ok([channels, time, patch, patch])
+}
+
+fn bind_stem(
+    v: &Vision,
+    [channels, time, height, width]: [usize; 4],
+    source: &AdmittedSafeTensors,
+    dtype: Option<DataType>,
+) -> Result<VideoPatchProjection> {
+    let mut roles = Roles::in_namespace(source, PATCH_PREFIX, "weight", dtype)?;
+    let weight = roles.take_parameter(
+        "weight",
+        &[v.hidden_size.get(), channels, time, height, width],
+    )?;
+    ensure!(
+        roles.source.is_empty(),
+        "unexpected EXAONE 4.5 patch projection tensor {:?}; restore the original biasless Conv3d",
+        roles.source.keys().next(),
+    );
+    VideoPatchProjection::new(weight).context("configure the EXAONE 4.5 patch projection")
 }

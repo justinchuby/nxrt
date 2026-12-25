@@ -3,6 +3,7 @@ pub mod downsample;
 pub mod hybrid;
 pub mod patch_merger;
 pub mod patch_projection;
+pub mod segmented;
 
 use super::{
     grid_rotary_positions::interpolate,

@@ -50,6 +50,10 @@ impl VideoPatchProjection {
         self.dtype
     }
 
+    pub(super) fn hidden_width(&self) -> usize {
+        self.projection.output_width()
+    }
+
     pub fn forward(&self, op: &mut OpBuilder<'_>, pixels: Value) -> Result<Value> {
         let x = round_source(op, pixels, self.dtype)?;
         let x = self.projection.forward(op, x)?;
