@@ -958,7 +958,7 @@ fn implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
     provider.host_region_compiler().is_some() && allows_implicit_host_compiler(provider)
 }
 
-fn allows_implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
+pub(super) fn allows_implicit_host_compiler(provider: &dyn ExecutionProvider) -> bool {
     provider.device_id().is_host_accessible()
         && provider
             .as_any()
@@ -1049,8 +1049,32 @@ fn certify_governed_cover_devices<'a>(
     Ok(true)
 }
 
-fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
+pub(super) fn has_governed_host_resources(provider: &dyn ExecutionProvider) -> bool {
     provider.resource_domain().is_some() || provider.host_payload_funding().is_some()
+}
+
+pub(super) fn validate_unrestricted_host_compiler(
+    ep: EpId,
+    registration: &Arc<dyn ExecutionProvider>,
+    compiler: &Arc<dyn ExecutionProvider>,
+) -> Result<()> {
+    let incompatible = if has_governed_host_resources(compiler.as_ref()) {
+        Some("the fork introduced governed Host resources")
+    } else if !implicit_host_compiler(compiler.as_ref()) {
+        Some("the fork cannot offer ordinary caller-bound Host regions")
+    } else if resident_device_plugin(compiler.as_ref()).is_some() {
+        Some("the fork introduced Device placement")
+    } else {
+        None
+    };
+    if let Some(reason) = incompatible {
+        return Err(SessionError::Internal(format!(
+            "provider '{}' (EpId({})) returned an incompatible Host compiler fork: {reason}; preserve the registered Host admission contract when forking",
+            registration.name(),
+            ep.0,
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -2184,29 +2208,12 @@ impl PlacementPlanner {
                 offer_candidates.push(candidate);
                 continue;
             }
-            let fork = crate::session_build::compiled_host_fallback(
-                &candidate.provider,
-                context.weights,
-                limits,
-            );
-            let compiler = match fork {
-                Err(
-                    error @ SessionError::Ep(
-                        nxrt_ep_api::EpError::KernelFailed(_)
-                        | nxrt_ep_api::EpError::NotInitialized
-                        | nxrt_ep_api::EpError::OutOfMemory { .. },
-                    ),
-                ) if optional_priced_fork && has_standalone_baseline(candidate.ep) => {
-                    tracing::warn!(
-                        provider = candidate.provider.name(),
-                        ep = candidate.ep.0,
-                        %error,
-                        "keeping standalone Host placement after optional compiler setup failed"
-                    );
-                    return Ok(None);
-                }
-                other => other?,
+            let fork = if optional_priced_fork && has_standalone_baseline(candidate.ep) {
+                crate::session_build::optional_host_compiler
+            } else {
+                crate::session_build::compiled_host_fallback
             };
+            let compiler = fork(&candidate.provider, context.weights, limits)?;
             let Some(compiler) = compiler else {
                 if optional_priced_fork && has_standalone_baseline(candidate.ep) {
                     tracing::trace!(
@@ -2237,22 +2244,7 @@ impl PlacementPlanner {
                 );
                 continue;
             };
-            let incompatible = if has_governed_host_resources(compiler.as_ref()) {
-                Some("the fork introduced governed Host resources")
-            } else if !implicit_host_compiler(compiler.as_ref()) {
-                Some("the fork cannot offer ordinary caller-bound Host regions")
-            } else if resident_device_plugin(compiler.as_ref()).is_some() {
-                Some("the fork introduced Device placement")
-            } else {
-                None
-            };
-            if let Some(reason) = incompatible {
-                return Err(SessionError::Internal(format!(
-                    "provider '{}' (EpId({})) returned an incompatible Host compiler fork: {reason}; preserve the registered Host admission contract when forking",
-                    candidate.provider.name(),
-                    candidate.ep.0,
-                )));
-            }
+            validate_unrestricted_host_compiler(candidate.ep, &candidate.provider, &compiler)?;
             forks.push(HostCompilerFork {
                 ep: candidate.ep,
                 registration: Arc::downgrade(&candidate.provider),

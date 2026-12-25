@@ -66,6 +66,12 @@ a configured fallback is never replaced with an independently funded CPU.
 Automatic and ordered Host discovery prepare that fork only to complete
 a partially covered graph. With no accepted region from the preceding
 providers, the runtime keeps the ordinary whole-provider policy.
+After whole attempts decline on eligible flat Host source, the ordered path
+can ask the first requested provider without a compiler for a fork to
+complete a prefix of closed offers. That trial selects only complete splits
+and does not query later providers or assign extracted leaf regions.
+A declined compiler or cover leaves the original ordered fallback path
+available; the new trial does not select a whole-provider replacement.
 For automatic CUDA fallback, a raw-source coverage decline in that case does
 not veto required CPU graph preparation. A viable mixed placement still
 cannot silently run whole CPU.

@@ -22,7 +22,7 @@ use crate::{Result, SessionError};
 
 #[path = "mixed_build.rs"]
 mod mixed;
-pub(crate) use mixed::compiled_host_fallback;
+pub(crate) use mixed::{compiled_host_fallback, optional_host_compiler};
 
 /// Ordered candidates may decline. An assigned slot must succeed or fail in place.
 #[derive(Clone, Copy)]
@@ -761,7 +761,7 @@ fn build_ordered_with_policy(
             })
             .collect::<Vec<_>>();
         let compiled_host_eligible = !preserve_single_opset && selected.shared_weights.is_none();
-        let try_host_cover = |slots| {
+        let try_host_cover = |slots, allow_requested_fork| {
             mixed::try_build_ordered_host_cover(
                 &graph,
                 &weights,
@@ -770,9 +770,10 @@ fn build_ordered_with_policy(
                 preparation,
                 log_growing_symbols,
                 &selected,
+                allow_requested_fork,
             )
         };
-        if compiled_host_eligible && let Some(exec) = try_host_cover(&slots)? {
+        if compiled_host_eligible && let Some(exec) = try_host_cover(&slots, true)? {
             return Ok(exec);
         }
         let try_device_cover = |audit_function_cuts| {
@@ -967,7 +968,7 @@ fn build_ordered_with_policy(
                 .filter(|slot| slot.provider.device_id().is_host_accessible())
                 .cloned()
                 .collect();
-            if let Some(exec) = try_host_cover(&hosts)? {
+            if let Some(exec) = try_host_cover(&hosts, false)? {
                 return Ok(exec);
             }
         }
