@@ -2649,6 +2649,134 @@ mod tests {
         Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
     };
 
+    #[test]
+    fn legacy_placement_does_not_probe_exclusive_qnn_for_leaf_support() {
+        use nxrt_ep_api::EpId;
+        use nxrt_session::{EpCandidate, OnnxLoadLimits, PlacementPlanner};
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let input = add_val(&mut graph, "x", DataType::Float32, &[2]);
+        let output = add_val(&mut graph, "y", DataType::Float32, &[2]);
+        graph.add_input(input);
+        graph.add_output(output);
+        let relu = add_op(&mut graph, "Relu", vec![Some(input)], vec![Some(output)]);
+        let mut cpu = nxrt_ep_cpu::CpuExecutionProvider::new().unwrap();
+        cpu.initialize(&Default::default()).unwrap();
+        let cpu: Arc<dyn ExecutionProvider> = Arc::new(cpu);
+        for fallback in [None, Some(cpu.clone())] {
+            let exclusive = fallback.is_none();
+            let (runtime, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let mut npu = QnnExecutionProvider::with_shared_context(
+                QnnSharedContext::new(runtime).unwrap(),
+                None,
+            );
+            if let Some(fallback) = fallback {
+                npu = npu.with_host_fallback(fallback).unwrap();
+            }
+            let plan = PlacementPlanner::new(vec![
+                EpCandidate::from_provider(EpId(0), Arc::new(npu)),
+                EpCandidate::from_provider(EpId(1), cpu.clone()),
+            ])
+            .plan(&graph, None, &OnnxLoadLimits::default())
+            .unwrap();
+            assert_eq!(
+                plan.summary().contains("requires a closed source region"),
+                exclusive
+            );
+            if exclusive {
+                assert_eq!(plan.heterogeneous.node_placement[&relu], EpId(1));
+            }
+        }
+    }
+
+    #[test]
+    fn qnn_source_offers_keep_retained_regions_indivisible() {
+        use nxrt_ep_api::SourceRegionClaim;
+
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let [x, bias, sum, clipped, y] = ["x", "bias", "sum", "clipped", "y"]
+            .map(|name| add_val(&mut graph, name, DataType::Float32, &[1, 4]));
+        graph.set_inputs(vec![x]);
+        graph.set_outputs(vec![y]);
+        set_inline_init(
+            &mut graph,
+            bias,
+            DataType::Float32,
+            vec![1, 4],
+            [1_f32, 2., 3., 4.].map(f32::to_le_bytes).concat(),
+        );
+        let add = add_op(
+            &mut graph,
+            "Add",
+            vec![Some(x), Some(bias)],
+            vec![Some(sum)],
+        );
+        let retained = [add_op(
+            &mut graph,
+            "Relu",
+            vec![Some(sum)],
+            vec![Some(clipped)],
+        )];
+        let mul = add_op(
+            &mut graph,
+            "Mul",
+            vec![Some(clipped), Some(bias)],
+            vec![Some(y)],
+        );
+        let (runtime, telemetry) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let provider = QnnExecutionProvider::with_shared_context(
+            QnnSharedContext::new(runtime).unwrap(),
+            None,
+        );
+        struct Inline;
+        impl nxrt_ir::graph_rewrite::InitializerResolver for Inline {
+            fn bytes<'a>(&'a self, weight: &'a WeightRef) -> Option<&'a [u8]> {
+                match weight {
+                    WeightRef::Inline(tensor) => Some(tensor.data.as_slice()),
+                    _ => None,
+                }
+            }
+        }
+        let resolver = Inline;
+        let whole = SourceRegionClaim::query(&provider, &graph, &resolver, None).unwrap();
+        let [whole] = whole.as_slice() else {
+            panic!("expected one whole offer, got {whole:?}");
+        };
+        assert_eq!(whole.node_ids, [add, retained[0], mul]);
+
+        for overridable in [false, true] {
+            if overridable {
+                graph.set_inputs(vec![bias, x]);
+            }
+            let offers = SourceRegionClaim::query_with_retained_regions(
+                &provider,
+                &graph,
+                &resolver,
+                None,
+                &[&retained],
+            )
+            .unwrap();
+            let [first, last] = offers.as_slice() else {
+                panic!("expected two offers separated by the retained region, got {offers:?}");
+            };
+            for (claim, node, input, output) in [(first, add, x, sum), (last, mul, clipped, y)] {
+                assert_eq!(claim.node_ids, [node]);
+                let expected_inputs = if overridable {
+                    vec![bias, input]
+                } else {
+                    vec![input]
+                };
+                assert_eq!(claim.input_values, expected_inputs);
+                assert_eq!(claim.output_values, [output]);
+            }
+        }
+        let observed = telemetry.lock().unwrap();
+        assert!(observed.ops_added.is_empty(), "discovery must not compile");
+        assert_eq!(observed.graphs_finalized, 0);
+    }
+
     fn add_val(g: &mut Graph, name: &str, dt: DataType, dims: &[usize]) -> ValueId {
         g.create_named_value(name, dt, static_shape(dims.iter().copied()))
     }

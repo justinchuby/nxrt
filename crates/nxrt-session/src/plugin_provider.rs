@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
@@ -8,7 +8,7 @@ use nxrt_ep_api::abi::plugin_shape_graph;
 use nxrt_ep_api::abi::{
     NativePluginSpec, PLUGIN_FUSED_DOMAIN, PLUGIN_FUSED_OP, PluginDeviceGeometry, PluginLibrary,
     PluginOutputDisposition, PluginPartitionArtifact, PreparedDeviceInvocation, StrictDeviceProbe,
-    StrictDeviceRegionDiscovery, is_plugin_fused_node as is_plugin_fused,
+    StrictDeviceRegionDiscovery, SubgraphClaim, is_plugin_fused_node as is_plugin_fused,
     shared_tensor::PluginSharedTensorAllocator,
 };
 use nxrt_ep_api::{
@@ -78,12 +78,19 @@ pub struct PluginExecutionProvider {
 pub struct StrictDeviceRegionOffer<'a> {
     provider: &'a PluginExecutionProvider,
     source: &'a Graph,
+    initializers: &'a dyn InitializerResolver,
+    admission: Arc<StrictDeviceAdmission>,
+}
+
+/// Evidence for one exact source claim, reusable only with its original
+/// source graph, provider registration and initializer store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StrictDeviceAdmission {
     whole_source: bool,
     claim: SourceRegionClaim,
     runtime_inputs: Vec<ValueId>,
     stream_aware: bool,
     verification: Vec<(NodeId, Option<std::num::NonZeroU8>)>,
-    initializers: &'a dyn InitializerResolver,
     model_path: Option<Arc<Path>>,
     geometry: PluginDeviceGeometry,
 }
@@ -93,7 +100,19 @@ pub(crate) enum DeviceOffers<'a> {
     Cuts {
         whole_decline: EpError,
         offers: Vec<StrictDeviceRegionOffer<'a>>,
+        retry: Option<DeviceRemainderRetry>,
     },
+}
+
+pub(crate) struct DeviceRemainderRetry {
+    remaining: usize,
+    declined: HashMap<NodeId, Vec<SubgraphClaim>>,
+}
+
+pub(crate) struct DeviceRemainderBudget<'a> {
+    pub remaining: &'a mut usize,
+    pub requires_device: &'a dyn Fn(NodeId) -> bool,
+    pub needs_confirmation: &'a dyn Fn(&SourceRegionClaim) -> bool,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -106,6 +125,25 @@ pub(crate) enum WholeDeviceAdmission<'a> {
 }
 
 pub(crate) const MAX_OPTIONAL_DEVICE_REGION_PROBES: usize = 64;
+const MAX_OPTIONAL_HOST_REGION_PROBES: usize = 64;
+
+pub(crate) fn validate_static_device_source_offer(
+    projection: &Graph,
+    claim: &SourceRegionClaim,
+) -> nxrt_ep_api::Result<()> {
+    StrictDeviceProbe::validate_static_ports(
+        projection,
+        claim
+            .input_values
+            .iter()
+            .chain(&claim.output_values)
+            .copied(),
+    )?;
+    if !projection.model_functions.is_empty() {
+        StrictDeviceProbe::validate_retained_functions(projection, claim.node_ids.iter().copied())?;
+    }
+    Ok(())
+}
 
 enum StrictDeviceRegions<'a> {
     Remaining {
@@ -115,6 +153,7 @@ enum StrictDeviceRegions<'a> {
     Exact {
         claims: Vec<SourceRegionClaim>,
         required: bool,
+        recovery_budget: Option<&'a mut usize>,
     },
     RawCandidates(Vec<SourceRegionClaim>),
 }
@@ -130,14 +169,34 @@ pub(crate) fn propose_remaining_device_regions(
         .collect())
 }
 
-impl StrictDeviceRegionOffer<'_> {
+impl<'a> StrictDeviceRegionOffer<'a> {
+    /// Rebind an admission after the selected plan has checked the original
+    /// source graph, provider, ordered claim and initializer-store identity.
+    pub(crate) fn from_selected_admission(
+        provider: &'a PluginExecutionProvider,
+        source: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        admission: Arc<StrictDeviceAdmission>,
+    ) -> Self {
+        Self {
+            provider,
+            source,
+            initializers,
+            admission,
+        }
+    }
+
+    pub(crate) fn admission(&self) -> &Arc<StrictDeviceAdmission> {
+        &self.admission
+    }
+
     pub fn claim(&self) -> &SourceRegionClaim {
-        &self.claim
+        &self.admission.claim
     }
 
     /// Ordered invocation inputs, without the provider-owned initializers.
     pub fn runtime_inputs(&self) -> &[ValueId] {
-        &self.runtime_inputs
+        &self.admission.runtime_inputs
     }
 
     pub(crate) fn batch_stream_support(offers: &[Self]) -> nxrt_ep_api::Result<bool> {
@@ -149,25 +208,25 @@ impl StrictDeviceRegionOffer<'_> {
         };
         if offers
             .iter()
-            .any(|offer| offer.stream_aware != first.stream_aware)
+            .any(|offer| offer.admission.stream_aware != first.admission.stream_aware)
         {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' reported conflicting stream capabilities for the same Device registration; use one stable factory configuration for all cuts",
                 first.provider.name(),
             )));
         }
-        Ok(first.stream_aware)
+        Ok(first.admission.stream_aware)
     }
 
     fn materialize(&self) -> nxrt_ep_api::Result<Cow<'_, Graph>> {
-        let mut region = if self.whole_source {
+        let mut region = if self.admission.whole_source {
             Cow::Borrowed(self.source)
         } else {
-            Cow::Owned(isolate_strict_device_region(self.source, &self.claim)?)
+            Cow::Owned(isolate_strict_device_region(self.source, self.claim())?)
         };
-        if !self.verification.is_empty() {
+        if !self.admission.verification.is_empty() {
             let region = region.to_mut();
-            for &(id, tag) in &self.verification {
+            for &(id, tag) in &self.admission.verification {
                 region
                     .node_mut(id)
                     .set_verified_function_specialization(tag);
@@ -189,13 +248,13 @@ impl StrictDeviceRegionOffer<'_> {
             self.initializers,
             &spec,
             &library,
-            self.model_path.as_deref(),
+            self.admission.model_path.as_deref(),
         )?;
         compilation.plan().kernel(0).ok_or_else(|| {
             EpError::KernelFailed(format!(
                 "provider '{}' did not compile the selected Device region {:?}; query a new offer after correcting the provider configuration",
                 provider.name(),
-                self.claim.node_ids,
+                self.claim().node_ids,
             ))
         })
     }
@@ -219,8 +278,8 @@ impl StrictDeviceRegionOffer<'_> {
             !std::ptr::eq(offer.provider, first.provider)
                 || !std::ptr::eq(offer.source, first.source)
                 || !std::ptr::eq(offer.initializers, first.initializers)
-                || offer.geometry != first.geometry
-                || offer.model_path != first.model_path
+                || offer.admission.geometry != first.admission.geometry
+                || offer.admission.model_path != first.admission.model_path
         }) {
             return Err(EpError::KernelFailed(
                 "selected Device regions must use the exact same source, initializer resolver, model path, and provider configuration; query them together before compiling".into(),
@@ -230,7 +289,7 @@ impl StrictDeviceRegionOffer<'_> {
         let view = nxrt_ir::GraphView::new(first.source, &cache);
         let members: Vec<_> = offers
             .iter()
-            .map(|offer| offer.claim.node_ids.as_slice())
+            .map(|offer| offer.claim().node_ids.as_slice())
             .collect();
         nxrt_ep_api::abi::OrtGraphView::new(&view)
             .partition_remaining_nodes(&members, |_| false)?;
@@ -250,8 +309,8 @@ impl StrictDeviceRegionOffer<'_> {
                 spec.registration(),
                 spec.device_label(),
                 provider.cpu.clone(),
-                first.geometry,
-                first.model_path.as_deref(),
+                first.admission.geometry,
+                first.admission.model_path.as_deref(),
                 stream_aware,
             )
         }
@@ -264,15 +323,82 @@ fn isolate_strict_device_region(
 ) -> Result<Graph, nxrt_ir::IrError> {
     let mut region =
         graph.isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)?;
+    region.set_inputs(strict_device_runtime_inputs(graph, &claim.input_values).collect());
+    Ok(region)
+}
+
+fn isolate_host_plugin_region(
+    graph: &Graph,
+    claim: &SourceRegionClaim,
+) -> nxrt_ep_api::Result<Graph> {
+    let mut region =
+        graph.isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)?;
     region.set_inputs(
         claim
             .input_values
             .iter()
             .copied()
-            .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
+            .filter(|&id| !graph.is_constant_initializer(id))
             .collect(),
     );
     Ok(region)
+}
+
+pub(crate) fn strict_device_runtime_inputs<'a>(
+    graph: &'a Graph,
+    inputs: &'a [ValueId],
+) -> impl Iterator<Item = ValueId> + 'a {
+    inputs
+        .iter()
+        .copied()
+        .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
+}
+
+// Call only after validating unique, live members and exact source ports.
+// Equal runtime ports alone are insufficient: isolation can prune initializers.
+fn repeats_device_invocation(graph: &Graph, source: &Graph, claim: &SourceRegionClaim) -> bool {
+    claim.node_ids.len() == source.num_nodes()
+        && strict_device_runtime_inputs(graph, &claim.input_values)
+            .eq(source.inputs().iter().copied())
+        && claim.output_values == source.outputs()
+        && claim
+            .input_values
+            .iter()
+            .filter(|&&id| source.is_initializer(id))
+            .count()
+            == source.initializers().len() + source.sparse_initializers().len()
+}
+
+fn previously_declined_device_cut(
+    graph: &Graph,
+    declined: &HashMap<NodeId, Vec<SubgraphClaim>>,
+    nodes: &[NodeId],
+    inputs: &[ValueId],
+    outputs: &[ValueId],
+) -> bool {
+    nodes
+        .iter()
+        .min()
+        .and_then(|id| declined.get(id))
+        .is_some_and(|prior| {
+            prior.iter().any(|claim| {
+                claim.node_ids.len() == nodes.len()
+                    && claim.output_values == outputs
+                    && strict_device_runtime_inputs(graph, &claim.input_values)
+                        .eq(strict_device_runtime_inputs(graph, inputs))
+                    && nodes
+                        .iter()
+                        .all(|id| claim.node_ids.binary_search(id).is_ok())
+            })
+        })
+}
+
+fn remember_declined_device_cut(
+    declined: &mut HashMap<NodeId, Vec<SubgraphClaim>>,
+    mut claim: SubgraphClaim,
+) {
+    claim.node_ids.sort_unstable();
+    declined.entry(claim.node_ids[0]).or_default().push(claim);
 }
 
 fn resolve_device_model_path(model_path: Option<&Path>) -> nxrt_ep_api::Result<Option<Arc<Path>>> {
@@ -535,7 +661,33 @@ impl PluginExecutionProvider {
             graph,
             initializers,
             model_path,
-            StrictDeviceRegions::Exact { claims, required },
+            StrictDeviceRegions::Exact {
+                claims,
+                required,
+                recovery_budget: None,
+            },
+        )
+    }
+
+    /// Pins specify owners, not fused boundaries. When a proposed cut cleanly
+    /// declines, ask this provider for a complete cover of just that cut.
+    pub(crate) fn pinned_device_cover_offers<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        claims: Vec<SourceRegionClaim>,
+        recovery_budget: &mut usize,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        self.discover_strict_device_regions(
+            graph,
+            initializers,
+            model_path,
+            StrictDeviceRegions::Exact {
+                claims,
+                required: true,
+                recovery_budget: Some(recovery_budget),
+            },
         )
     }
 
@@ -577,6 +729,174 @@ impl PluginExecutionProvider {
         .map(Into::into)
         .collect();
         Ok((projection, claims))
+    }
+
+    pub(crate) fn source_device_remainder_candidates(
+        &self,
+        graph: &Graph,
+        initializers: &dyn InitializerResolver,
+        model_path: Option<&Path>,
+        retained: &[&[NodeId]],
+        budget: DeviceRemainderBudget<'_>,
+    ) -> nxrt_ep_api::Result<Vec<SourceRegionClaim>> {
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let mut cuts = propose_remaining_device_regions(&boundary, retained)?;
+        let requires_device =
+            |claim: &SourceRegionClaim| claim.node_ids.iter().copied().any(budget.requires_device);
+        cuts.sort_by_key(|claim| !requires_device(claim));
+        let model_path = resolve_device_model_path(model_path)?;
+        let (spec, library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())?;
+        let mut probe =
+            StrictDeviceProbe::new(&library, spec.registration(), PluginDeviceGeometry::Static)?;
+        let mut claims = Vec::new();
+        let mut reserved = 0;
+        for cut in cuts {
+            // A projection query and at least one novel confirmation must
+            // fit without consuming slots already needed by required offers.
+            if budget.remaining.saturating_sub(reserved) <= 1 {
+                break;
+            }
+            *budget.remaining -= 1;
+            let source = isolate_strict_device_region(graph, &cut)?;
+            let projection = self.device_proposal_projection(&source);
+            for claim in probe
+                .propose(
+                    &projection,
+                    Some(initializers),
+                    model_path.as_deref(),
+                    self.cpu.resource_domain(),
+                )?
+                .into_iter()
+                .map(SourceRegionClaim::from)
+            {
+                if requires_device(&claim) && (budget.needs_confirmation)(&claim) {
+                    reserved += 1;
+                }
+                claims.push(claim);
+            }
+        }
+        Ok(claims)
+    }
+
+    fn offered_governed_device_cuts<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        retained: &[&[NodeId]],
+        confirmed: &[StrictDeviceRegionOffer<'_>],
+        retry: Option<DeviceRemainderRetry>,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        let cache = nxrt_ir::GraphViewCache::build(graph)?;
+        let view = nxrt_ir::GraphView::new(graph, &cache);
+        let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let model_path = resolve_device_model_path(model_path)?;
+        let (spec, library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())?;
+        let mut probe =
+            StrictDeviceProbe::new(&library, spec.registration(), PluginDeviceGeometry::Static)?;
+        let mut remaining = retry
+            .as_ref()
+            .map_or(MAX_OPTIONAL_DEVICE_REGION_PROBES, |retry| retry.remaining);
+        let mut bindable = Vec::new();
+        let mut discover = |source: &Graph, is_remainder: bool| {
+            if is_remainder {
+                // Unlike the one whole-source callback, a retained cover
+                // can produce arbitrarily many discovery projections.
+                remaining -= 1;
+            }
+            let projection = self.device_proposal_projection(source);
+            let proposals = probe.propose(
+                &projection,
+                Some(initializers),
+                model_path.as_deref(),
+                self.cpu.resource_domain(),
+            )?;
+            for claim in proposals.into_iter().map(SourceRegionClaim::from) {
+                if !boundary.exact_source_ports(&claim) {
+                    return Err(EpError::KernelFailed(format!(
+                        "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
+                        self.name(),
+                        claim.node_ids,
+                    )));
+                }
+                let already_probed = match &retry {
+                    Some(retry) => {
+                        claim.node_ids.len() < 2
+                            || previously_declined_device_cut(
+                                graph,
+                                &retry.declined,
+                                &claim.node_ids,
+                                &claim.input_values,
+                                &claim.output_values,
+                            )
+                    }
+                    None => repeats_device_invocation(graph, source, &claim),
+                };
+                if already_probed || remaining == 0 {
+                    continue;
+                }
+                if let Err(reason) = validate_static_device_source_offer(&projection, &claim) {
+                    tracing::trace!(provider = self.name(), nodes = ?claim.node_ids, %reason, "declining unbindable Device source offer");
+                    continue;
+                }
+                remaining -= 1;
+                bindable.push(claim);
+            }
+            Ok(remaining > 1)
+        };
+        if retained.is_empty() {
+            discover(graph, false)?;
+        } else {
+            let covered: HashSet<_> = confirmed
+                .iter()
+                .flat_map(|offer| offer.claim().node_ids.iter().copied())
+                .collect();
+            // This complement supplies provider discovery context only.
+            // It never authorizes a region that the provider did not offer.
+            for remainder in propose_remaining_device_regions(&boundary, retained)? {
+                if retry.is_some() && remainder.node_ids.len() < 2 {
+                    continue;
+                }
+                if remainder.node_ids.iter().any(|id| covered.contains(id)) {
+                    // Exact confirmation cannot accept part of a remainder.
+                    continue;
+                }
+                let source = isolate_strict_device_region(graph, &remainder)?;
+                if !discover(&source, true)? {
+                    break;
+                }
+            }
+        }
+        drop(probe);
+        self.confirm_raw_device_candidates(graph, initializers, model_path.as_deref(), bindable)
+    }
+
+    pub(crate) fn refine_automatic_device_remainders<'a>(
+        &'a self,
+        graph: &'a Graph,
+        initializers: &'a dyn InitializerResolver,
+        model_path: Option<&Path>,
+        confirmed: &[StrictDeviceRegionOffer<'a>],
+        retry: DeviceRemainderRetry,
+    ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
+        let retained: Vec<_> = confirmed
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect();
+        self.offered_governed_device_cuts(
+            graph,
+            initializers,
+            model_path,
+            &retained,
+            &[],
+            Some(retry),
+        )
     }
 
     pub(crate) fn device_proposal_projection<'g>(&self, graph: &'g Graph) -> Cow<'g, Graph> {
@@ -635,7 +955,7 @@ impl PluginExecutionProvider {
         whole: WholeDeviceAdmission<'_>,
     ) -> nxrt_ep_api::Result<DeviceOffers<'a>> {
         use crate::hetero::DeviceCoverPolicy;
-        use nxrt_ep_api::abi::{OrtGraphView, SubgraphClaim};
+        use nxrt_ep_api::abi::OrtGraphView;
         let model_path = resolve_device_model_path(model_path)?;
         let Some((_, geometry)) = self.spec().contract().resident_binding() else {
             return Err(EpError::KernelFailed(format!(
@@ -658,14 +978,16 @@ impl PluginExecutionProvider {
             StrictDeviceRegionOffer {
                 provider: self,
                 source: graph,
-                whole_source,
-                claim,
-                runtime_inputs,
-                stream_aware,
-                verification: changed_plugin_verification(graph, region),
                 initializers,
-                model_path: model_path.clone(),
-                geometry,
+                admission: Arc::new(StrictDeviceAdmission {
+                    whole_source,
+                    claim,
+                    runtime_inputs,
+                    stream_aware,
+                    verification: changed_plugin_verification(graph, region),
+                    model_path: model_path.clone(),
+                    geometry,
+                }),
             }
         };
 
@@ -719,6 +1041,7 @@ impl PluginExecutionProvider {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
+                retry: None,
             });
         }
 
@@ -747,6 +1070,13 @@ impl PluginExecutionProvider {
                     self.name(),
                     claim.node_ids,
                 )));
+            }
+            if repeats_device_invocation(&projection, &projection, &claim) {
+                tracing::trace!(
+                    provider = self.name(),
+                    "skipping an identical declined whole Device invocation"
+                );
+                return Ok(None);
             }
             if geometry == PluginDeviceGeometry::Static
                 && let Err(reason) = StrictDeviceProbe::validate_static_ports(
@@ -796,25 +1126,8 @@ impl PluginExecutionProvider {
         let mut claims = Vec::new();
         let mut offers = Vec::new();
         let mut members = std::collections::HashMap::new();
-        let mut declined_raw = std::collections::HashMap::new();
-        let repeated_raw_decline = |declined: &std::collections::HashMap<NodeId, SubgraphClaim>,
-                                    nodes: &[NodeId],
-                                    inputs: &[ValueId],
-                                    outputs: &[ValueId]| {
-            nodes
-                .iter()
-                .min()
-                .and_then(|id| declined.get(id))
-                .is_some_and(|claim| {
-                    claim.input_values == inputs
-                        && claim.output_values == outputs
-                        && claim.node_ids.len() == nodes.len()
-                        && nodes
-                            .iter()
-                            .all(|id| claim.node_ids.binary_search(id).is_ok())
-                })
-        };
-        for mut candidate in candidates {
+        let mut declined = HashMap::new();
+        for candidate in candidates {
             if remaining_probes == 0 {
                 break;
             }
@@ -826,8 +1139,7 @@ impl PluginExecutionProvider {
                 claims.push(candidate);
                 offers.push(Some(offer));
             } else {
-                candidate.node_ids.sort_unstable();
-                declined_raw.insert(candidate.node_ids[0], candidate);
+                remember_declined_device_cut(&mut declined, candidate);
             }
         }
         for index in view.nodes() {
@@ -842,8 +1154,9 @@ impl PluginExecutionProvider {
             // never claimed in source coordinates.
             let singleton =
                 SourceRegionClaim::from_membership(&view, &[index], |node| node == index);
-            if repeated_raw_decline(
-                &declined_raw,
+            if previously_declined_device_cut(
+                graph,
+                &declined,
                 &singleton.node_ids,
                 &singleton.input_values,
                 &singleton.output_values,
@@ -867,6 +1180,7 @@ impl PluginExecutionProvider {
             return Ok(DeviceOffers::Cuts {
                 whole_decline,
                 offers: Vec::new(),
+                retry: None,
             });
         }
         let coalesced = partition.coalesce_claims(&claims).ok_or_else(|| {
@@ -881,26 +1195,36 @@ impl PluginExecutionProvider {
             components.sort_unstable();
             components.dedup();
             if components.len() > 1
-                && !repeated_raw_decline(
-                    &declined_raw,
+                && !previously_declined_device_cut(
+                    graph,
+                    &declined,
                     &candidate.node_ids,
                     &candidate.input_values,
                     &candidate.output_values,
                 )
-                && let Some(offer) = confirm(&candidate, &mut remaining_probes)?
             {
-                result.push(offer);
-            } else {
-                result.extend(components.into_iter().map(|index| {
-                    offers[index]
-                        .take()
-                        .expect("coalescing does not split source claims")
-                }));
+                if let Some(offer) = confirm(&candidate, &mut remaining_probes)? {
+                    result.push(offer);
+                    continue;
+                }
+                remember_declined_device_cut(&mut declined, candidate);
             }
+            result.extend(components.into_iter().map(|index| {
+                offers[index]
+                    .take()
+                    .expect("coalescing does not split source claims")
+            }));
         }
+        let retry = (self.is_governed_static_device() && remaining_probes > 1).then_some(
+            DeviceRemainderRetry {
+                remaining: remaining_probes,
+                declined,
+            },
+        );
         Ok(DeviceOffers::Cuts {
             whole_decline,
             offers: result,
+            retry,
         })
     }
 
@@ -933,76 +1257,72 @@ impl PluginExecutionProvider {
         };
         let exact = matches!(&selection, StrictDeviceRegions::Exact { .. });
         let reuse_probe = matches!(&selection, StrictDeviceRegions::RawCandidates(_))
-            || (exact && self.is_governed_static_device());
+            || self.is_governed_static_device();
         let mut batch_probe = reuse_probe
             .then(|| StrictDeviceProbe::new(&library, spec.registration(), geometry))
             .transpose()?;
-        let mut discover = |candidate: &Graph,
-                            proposed: Option<(usize, &[NodeId])>|
-         -> nxrt_ep_api::Result<_> {
-            let result = match &mut batch_probe {
-                Some(probe) => probe.confirm(
-                    candidate,
-                    Some(initializers),
-                    model_path.as_deref(),
-                    self.cpu.resource_domain(),
-                )?,
-                None => PluginExecutionPlan::discover_strict_device_claim(
-                    candidate,
-                    Some(initializers),
-                    &library,
-                    spec.registration(),
-                    geometry,
-                    model_path.as_deref(),
-                    self.cpu.resource_domain(),
-                )?,
-            };
-            match result {
-                StrictDeviceRegionDiscovery::Complete {
-                    claim,
-                    lowered_work,
-                    stream_aware,
-                } => Ok(Some((claim, lowered_work, stream_aware))),
-                StrictDeviceRegionDiscovery::Declined(reason) => {
-                    if require_complete_cover {
-                        let label = if let Some((index, nodes)) = proposed {
-                            format!("proposed Device region #{index} with source nodes {nodes:?}")
-                        } else {
-                            format!(
-                                "required Device region of {} nodes starting at {:?}",
-                                candidate.num_nodes(),
-                                candidate.nodes().keys().next(),
-                            )
-                        };
-                        return Err(EpError::KernelFailed(format!(
-                            "provider '{}' declined {label}: {reason}; choose an admitted cut or move unsupported nodes to Host",
-                            self.name(),
-                        )));
-                    }
-                    tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
-                    Ok(None)
-                }
-            }
+        let mut discover = |candidate: &Graph| match &mut batch_probe {
+            Some(probe) => probe.confirm(
+                candidate,
+                Some(initializers),
+                model_path.as_deref(),
+                self.cpu.resource_domain(),
+            ),
+            None => PluginExecutionPlan::discover_strict_device_claim(
+                candidate,
+                Some(initializers),
+                &library,
+                spec.registration(),
+                geometry,
+                model_path.as_deref(),
+                self.cpu.resource_domain(),
+            ),
+        };
+        let required_decline = |label: std::fmt::Arguments<'_>, reason: &EpError| {
+            EpError::KernelFailed(format!(
+                "provider '{}' declined {label}: {reason}; choose an admitted cut or move unsupported nodes to Host",
+                self.name(),
+            ))
         };
         let offer = |region: &Graph, claim, runtime_inputs, whole_source, stream_aware| {
             StrictDeviceRegionOffer {
                 provider: self,
                 source: graph,
-                whole_source,
-                claim,
-                runtime_inputs,
-                stream_aware,
-                verification: changed_plugin_verification(graph, region),
                 initializers,
-                model_path: model_path.clone(),
-                geometry,
+                admission: Arc::new(StrictDeviceAdmission {
+                    whole_source,
+                    claim,
+                    runtime_inputs,
+                    stream_aware,
+                    verification: changed_plugin_verification(graph, region),
+                    model_path: model_path.clone(),
+                    geometry,
+                }),
             }
         };
         if matches!(&selection, StrictDeviceRegions::Remaining { retained, .. } if retained.is_empty())
         {
             let region = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
-            let Some((claim, lowered_work, stream_aware)) = discover(&region, None)? else {
-                return Ok(Vec::new());
+            let (claim, lowered_work, stream_aware) = match discover(&region)? {
+                StrictDeviceRegionDiscovery::Complete {
+                    claim,
+                    lowered_work,
+                    stream_aware,
+                } => (claim, lowered_work, stream_aware),
+                StrictDeviceRegionDiscovery::Declined(reason) => {
+                    if require_complete_cover {
+                        return Err(required_decline(
+                            format_args!(
+                                "required Device region of {} nodes starting at {:?}",
+                                region.num_nodes(),
+                                region.nodes().keys().next(),
+                            ),
+                            &reason,
+                        ));
+                    }
+                    tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
+                    return Ok(Vec::new());
+                }
             };
             let runtime_inputs = claim.input_values.clone();
             let mut claim = SourceRegionClaim::from(claim);
@@ -1023,31 +1343,120 @@ impl PluginExecutionProvider {
                 stream_aware,
             )]);
         }
-        let claims: Vec<SourceRegionClaim> = match selection {
-            StrictDeviceRegions::Remaining { retained, .. } => propose_remaining_device_regions(
-                &nxrt_ep_api::abi::OrtGraphView::new(&view),
-                retained,
-            )?,
-            StrictDeviceRegions::Exact { claims, .. } => claims,
-            StrictDeviceRegions::RawCandidates(claims) => claims,
+        let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let (claims, mut recovery_budget) = match selection {
+            StrictDeviceRegions::Remaining { retained, .. } => {
+                (propose_remaining_device_regions(&boundary, retained)?, None)
+            }
+            StrictDeviceRegions::Exact {
+                claims,
+                recovery_budget,
+                ..
+            } => (claims, recovery_budget),
+            StrictDeviceRegions::RawCandidates(claims) => (claims, None),
         };
         let mut offers = Vec::new();
+        // Isolating a flat cut preserves its source scope and function
+        // catalog. The image and catalog stay fixed for this confirmation batch.
+        let mut flat_proofs = (!graph.model_functions.is_empty() && graph.subgraphs().is_empty())
+            .then(|| PluginFunctionProofs::new(graph, matcher.as_ref()));
         for (index, mut claim) in claims.into_iter().enumerate() {
-            let region = isolate_strict_device_region(graph, &claim)?;
-            let region = verified_plugin_projection(Cow::Owned(region), matcher.as_ref());
-            if let Some((discovery, lowered_work, stream_aware)) =
-                discover(&region, exact.then_some((index, claim.node_ids.as_slice())))?
-            {
-                claim.lowered_work = lowered_work;
-                offers.push(offer(
-                    &region,
-                    claim,
-                    discovery.input_values,
-                    false,
+            let mut region = isolate_strict_device_region(graph, &claim)?;
+            if let Some(proofs) = &mut flat_proofs {
+                for (id, tag) in proofs.tag_changes(&region) {
+                    region
+                        .node_mut(id)
+                        .set_verified_function_specialization(tag);
+                }
+            } else {
+                region =
+                    verified_plugin_projection(Cow::Owned(region), matcher.as_ref()).into_owned();
+            }
+            match discover(&region)? {
+                StrictDeviceRegionDiscovery::Complete {
+                    claim: discovery,
+                    lowered_work,
                     stream_aware,
-                ));
-            } else if exact {
-                break;
+                } => {
+                    claim.lowered_work = lowered_work;
+                    offers.push(offer(
+                        &region,
+                        claim,
+                        discovery.input_values,
+                        false,
+                        stream_aware,
+                    ));
+                }
+                StrictDeviceRegionDiscovery::Declined(reason) if require_complete_cover => {
+                    if let Some(budget) = recovery_budget.as_deref_mut()
+                        && *budget > 1
+                        && validate_static_device_source_offer(&region, &claim).is_ok()
+                    {
+                        *budget -= 1;
+                        let (projection, candidates) = self.source_device_candidates(
+                            &region,
+                            initializers,
+                            model_path.as_deref(),
+                        )?;
+                        for candidate in &candidates {
+                            if !boundary.exact_source_ports(candidate) {
+                                return Err(EpError::KernelFailed(format!(
+                                    "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
+                                    self.name(),
+                                    candidate.node_ids,
+                                )));
+                            }
+                        }
+                        // The raw callback has already validated disjoint live
+                        // membership against this isolated cut.
+                        let covers_cut = candidates
+                            .iter()
+                            .map(|candidate| candidate.node_ids.len())
+                            .sum::<usize>()
+                            == region.num_nodes();
+                        let repeats_decline = matches!(candidates.as_slice(), [candidate]
+                            if repeats_device_invocation(graph, &region, candidate));
+                        if covers_cut
+                            && !repeats_decline
+                            && candidates.len() <= *budget
+                            && candidates.iter().all(|candidate| {
+                                validate_static_device_source_offer(&projection, candidate).is_ok()
+                            })
+                        {
+                            *budget -= candidates.len();
+                            let expected = candidates.len();
+                            let recovered = self.confirm_raw_device_candidates(
+                                graph,
+                                initializers,
+                                model_path.as_deref(),
+                                candidates,
+                            )?;
+                            if recovered.len() == expected {
+                                offers.extend(recovered);
+                                continue;
+                            }
+                        }
+                    }
+                    let label = if exact {
+                        format!(
+                            "proposed Device region #{index} with source nodes {:?}",
+                            claim.node_ids
+                        )
+                    } else {
+                        format!(
+                            "required Device region of {} nodes starting at {:?}",
+                            region.num_nodes(),
+                            region.nodes().keys().next(),
+                        )
+                    };
+                    return Err(required_decline(format_args!("{label}"), &reason));
+                }
+                StrictDeviceRegionDiscovery::Declined(reason) => {
+                    tracing::trace!(provider = self.name(), %reason, "declining strict Device offer");
+                    if exact {
+                        break;
+                    }
+                }
             }
         }
         Ok(offers)
@@ -1719,27 +2128,46 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
         let members: HashSet<_> = claim.node_ids.iter().copied().collect();
         let matcher = self.identity.function_matcher();
         let spec = self.spec();
-        let mut compilation = PluginExecutionPlan::compile_selected_host_claims(
-            graph,
-            Some(initializers),
-            self.library()?,
-            spec.registration(),
-            spec.device_label(),
-            self.cpu.clone(),
-            PluginClaimRequirement::AllowNoNodes,
-            context.model_path(),
-            &mut |offers, selected| {
-                if let Some(index) = offers.iter().position(|reported| {
-                    reported.node_ids.len() == members.len()
-                        && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
-                        && reported.input_values == claim.input_values
-                        && reported.output_values == claim.output_values
-                        && verified_host_source_members(graph, &reported.node_ids, matcher.as_ref())
-                }) {
-                    selected[index] = true;
-                }
-            },
-        )?;
+        let library = self.library()?;
+        let compile = |source| {
+            PluginExecutionPlan::compile_selected_host_claims(
+                source,
+                Some(initializers),
+                library,
+                spec.registration(),
+                spec.device_label(),
+                self.cpu.clone(),
+                PluginClaimRequirement::AllowNoNodes,
+                context.model_path(),
+                &mut |offers, selected| {
+                    if let Some(index) = offers.iter().position(|reported| {
+                        reported.node_ids.len() == members.len()
+                            && reported.node_ids.iter().copied().collect::<HashSet<_>>() == members
+                            && reported.input_values == claim.input_values
+                            && reported.output_values == claim.output_values
+                            && verified_host_source_members(
+                                source,
+                                &reported.node_ids,
+                                matcher.as_ref(),
+                            )
+                    }) {
+                        selected[index] = true;
+                    }
+                },
+            )
+        };
+        let mut compilation = compile(graph)?;
+        let isolated;
+        if compilation.claims().is_empty() && claim.node_ids.len() < graph.num_nodes() {
+            // No Compile ran on the full source. A retained-cut offer can
+            // only be reproduced on the exact boundary the provider saw.
+            let cache = nxrt_ir::GraphViewCache::build(graph)?;
+            let view = nxrt_ir::GraphView::new(graph, &cache);
+            if nxrt_ep_api::abi::OrtGraphView::new(&view).exact_source_ports(claim) {
+                isolated = isolate_host_plugin_region(graph, claim)?;
+                compilation = compile(&isolated)?;
+            }
+        }
         if compilation.claims().len() != 1 {
             return Err(EpError::KernelFailed(format!(
                 "provider '{}' did not reproduce the selected Host claim for nodes {:?} with its ordered ports; replan placement against the current plugin and graph",
@@ -1787,6 +2215,10 @@ impl ExecutionProvider for PluginExecutionProvider {
 
     fn host_region_compiler(&self) -> Option<&dyn nxrt_ep_api::HostRegionCompiler> {
         self.spec().contract().host_accessible().then_some(self)
+    }
+
+    fn requires_closed_source_regions(&self) -> bool {
+        !self.allows_cpu_fallback() || self.cpu.requires_closed_source_regions()
     }
 
     fn weight_delivery(&self, node: &Node, opset: u64) -> nxrt_ep_api::NodeWeightDelivery {
@@ -1922,12 +2354,64 @@ impl ExecutionProvider for PluginExecutionProvider {
         retained: &[&[NodeId]],
     ) -> nxrt_ep_api::Result<Vec<nxrt_ep_api::SourceRegionClaim>> {
         if self.spec().contract().resident_binding().is_some() {
-            return Ok(self
-                .strict_device_region_offers(graph, initializers, model_path, retained)?
+            let mut offers =
+                self.strict_device_region_offers(graph, initializers, model_path, retained)?;
+            let covered = retained.iter().map(|nodes| nodes.len()).sum::<usize>()
+                + offers
+                    .iter()
+                    .map(|offer| offer.claim().node_ids.len())
+                    .sum::<usize>();
+            if covered < graph.num_nodes()
+                && graph.subgraphs().is_empty()
+                && self.requests_governed_device_cover()
+                && matches!(self.device_placement()?, Some(DevicePlacement::Governed(_)))
+            {
+                let recovered = self.offered_governed_device_cuts(
+                    graph,
+                    initializers,
+                    model_path,
+                    retained,
+                    &offers,
+                    None,
+                )?;
+                offers.extend(recovered);
+            }
+            return Ok(offers
                 .into_iter()
-                .map(|offer| offer.claim)
+                .map(|offer| Arc::unwrap_or_clone(offer.admission).claim)
                 .collect());
         }
+        let library = self.library()?;
+        let host_compiler = self.host_region_compiler().is_some();
+        let matcher = host_compiler
+            .then(|| self.identity.function_matcher())
+            .flatten();
+        let mut probe = nxrt_ep_api::abi::PluginCapabilityProbe::new(
+            library,
+            self.identity.spec.registration(),
+        );
+        let mut query = |projection: &Graph| {
+            Ok::<_, EpError>(
+                probe
+                    .query(
+                        projection,
+                        Some(initializers),
+                        model_path,
+                        self.cpu.resource_domain(),
+                    )?
+                    .into_iter()
+                    .filter(|claim| {
+                        !host_compiler
+                            || verified_host_source_members(
+                                graph,
+                                &claim.node_ids,
+                                matcher.as_ref(),
+                            )
+                    })
+                    .map(Into::into)
+                    .collect::<Vec<SourceRegionClaim>>(),
+            )
+        };
         let cache = nxrt_ir::GraphViewCache::build(graph).map_err(|error| {
             EpError::KernelFailed(format!(
                 "cannot query '{}' plugin capabilities for this graph: {error}; provide a valid graph",
@@ -1935,21 +2419,80 @@ impl ExecutionProvider for PluginExecutionProvider {
             ))
         })?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
-        let partition = nxrt_ep_api::abi::OrtGraphView::new(&view);
-        let mut claims = partition.query_plugin_capabilities(
-            self.library()?,
-            self.identity.spec.registration(),
-            Some(initializers),
-            model_path,
-            self.cpu.resource_domain(),
-        )?;
-        if self.host_region_compiler().is_some() {
-            let matcher = self.identity.function_matcher();
-            claims.retain(|claim| {
-                verified_host_source_members(graph, &claim.node_ids, matcher.as_ref())
-            });
+        let source = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        if host_compiler && !retained.is_empty() {
+            source.validate_retained_source_regions(retained.iter().copied())?;
         }
-        Ok(claims.into_iter().map(Into::into).collect())
+        let mut offers = query(graph)?;
+        if !host_compiler || retained.is_empty() {
+            return Ok(offers);
+        }
+        let occupied: HashSet<_> = retained
+            .iter()
+            .flat_map(|ids| ids.iter().copied())
+            .collect();
+        let overlaps_retained =
+            |claim: &SourceRegionClaim| claim.node_ids.iter().any(|id| occupied.contains(id));
+        for claim in offers.iter().filter(|claim| overlaps_retained(claim)) {
+            if !source.closed_source_ports(claim) {
+                return Err(EpError::KernelFailed(format!(
+                    "provider '{}' proposed an invalid Host region for nodes {:?} overlapping retained work; return unique source members and a complete boundary",
+                    self.name(),
+                    claim.node_ids,
+                )));
+            }
+        }
+        offers.retain(|claim| !overlaps_retained(claim));
+
+        let offered: HashSet<_> = offers
+            .iter()
+            .filter(|claim| source.closed_source_ports(claim))
+            .flat_map(|claim| claim.node_ids.iter().copied())
+            .collect();
+        if occupied.len() + offered.len() == graph.num_nodes() {
+            return Ok(offers);
+        }
+        let mut query_cut = |cut: &SourceRegionClaim| {
+            let region = isolate_host_plugin_region(graph, cut)?;
+            query(&region)
+        };
+        let mut remaining = MAX_OPTIONAL_HOST_REGION_PROBES;
+        for cut in source
+            .partition_remaining_nodes(retained, |index| !offered.contains(&view.node_id(index)))?
+        {
+            if remaining == 0 {
+                break;
+            }
+            let cut = SourceRegionClaim::from(cut);
+            remaining -= 1;
+            for candidate in query_cut(&cut)? {
+                if !source.exact_source_ports(&candidate) {
+                    return Err(EpError::KernelFailed(format!(
+                        "provider '{}' proposed an inexact source boundary for Host nodes {:?}; correct the capability callback before selecting this cover",
+                        self.name(),
+                        candidate.node_ids,
+                    )));
+                }
+                if candidate.node_ids.len() == cut.node_ids.len()
+                    && candidate.input_values == cut.input_values
+                    && candidate.output_values == cut.output_values
+                {
+                    offers.push(candidate);
+                } else if remaining > 0 {
+                    remaining -= 1;
+                    if query_cut(&candidate)?.contains(&candidate) {
+                        offers.push(candidate);
+                    }
+                }
+            }
+        }
+        if remaining == 0 {
+            tracing::debug!(
+                provider = self.name(),
+                "retained Host refinement reached its capability probe limit"
+            );
+        }
+        Ok(offers)
     }
 
     fn claim_graph(&self, graph: &Graph) -> nxrt_ep_api::Result<Vec<NodeId>> {
@@ -2425,7 +2968,7 @@ fn verified_plugin_projection<'graph>(
     // Strict Device regions have no child graphs. Reuse the source when
     // its tags agree with the pinned image, including for large catalogs.
     if graph.subgraphs().is_empty() {
-        for (id, tag) in plugin_tag_changes(&graph, &graph, matcher) {
+        for (id, tag) in PluginFunctionProofs::new(&graph, matcher).tag_changes(&graph) {
             graph
                 .to_mut()
                 .node_mut(id)
@@ -2438,33 +2981,45 @@ fn verified_plugin_projection<'graph>(
     Cow::Owned(projection)
 }
 
-fn plugin_tag_changes(
-    graph: &Graph,
-    catalog: &Graph,
-    matcher: Option<&PluginFunctionMatcher>,
-) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
-    // A tag stamped at ingress is not the pinned plugin's authorization.
-    // A missing matcher clears any retained tags on the private projection.
-    let mut proofs = std::collections::HashMap::new();
-    graph
-        .nodes()
-        .iter()
-        .filter_map(|(id, node)| {
-            let tag = matcher
-                .filter(|_| node.attributes.is_empty())
-                .and_then(|matcher| {
-                    let key = nxrt_ir::ModelFunctionKey::from_node(node);
-                    let (key, function) = catalog.model_functions.get_key_value(&key)?;
-                    let opset = graph.effective_opset(node).unwrap_or(0);
-                    *proofs.entry((key, opset)).or_insert_with(|| {
-                        verify_function_definition(function, catalog, matcher, opset)
+struct PluginFunctionProofs<'a> {
+    catalog: &'a Graph,
+    matcher: Option<&'a PluginFunctionMatcher>,
+    verified: std::collections::HashMap<(&'a nxrt_ir::ModelFunctionKey, u64), Option<u8>>,
+}
+
+impl<'a> PluginFunctionProofs<'a> {
+    fn new(catalog: &'a Graph, matcher: Option<&'a PluginFunctionMatcher>) -> Self {
+        Self {
+            catalog,
+            matcher,
+            verified: Default::default(),
+        }
+    }
+
+    fn tag_changes(&mut self, graph: &Graph) -> Vec<(NodeId, Option<std::num::NonZeroU8>)> {
+        // A tag stamped at ingress is not the pinned plugin's authorization.
+        // A missing matcher clears any retained tags on the private projection.
+        graph
+            .nodes()
+            .iter()
+            .filter_map(|(id, node)| {
+                let tag = self
+                    .matcher
+                    .filter(|_| node.attributes.is_empty())
+                    .and_then(|matcher| {
+                        let key = nxrt_ir::ModelFunctionKey::from_node(node);
+                        let (key, function) = self.catalog.model_functions.get_key_value(&key)?;
+                        let opset = graph.effective_opset(node).unwrap_or(0);
+                        *self.verified.entry((key, opset)).or_insert_with(|| {
+                            verify_function_definition(function, self.catalog, matcher, opset)
+                        })
                     })
-                })
-                .filter(|&tag| tag > 1)
-                .and_then(std::num::NonZeroU8::new);
-            (tag != node.verified_function_specialization()).then_some((id, tag))
-        })
-        .collect()
+                    .filter(|&tag| tag > 1)
+                    .and_then(std::num::NonZeroU8::new);
+                (tag != node.verified_function_specialization()).then_some((id, tag))
+            })
+            .collect()
+    }
 }
 
 fn attach_model_function_specializations(
@@ -2474,7 +3029,7 @@ fn attach_model_function_specializations(
     matcher: Option<&PluginFunctionMatcher>,
 ) {
     let catalog = model_function_catalog(graph, inherited);
-    for (id, tag) in plugin_tag_changes(graph, catalog, matcher) {
+    for (id, tag) in PluginFunctionProofs::new(catalog, matcher).tag_changes(graph) {
         projection
             .node_mut(id)
             .set_verified_function_specialization(tag);
@@ -3127,13 +3682,17 @@ pub(crate) mod domain_tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub(crate) fn compile_device_fixture(label: &str, source: &str) -> (impl Drop, PathBuf) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+        let fixture = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        // Bazel exposes the checkout as read-only and grants a private test
-        // directory. Keep Cargo's existing build location for local fixtures.
+        // Separate images keep C statics private even when parallel tests share a label.
+        // Bazel's checkout is read-only, so use its writable test directory when supplied.
         let dir = std::env::var_os("TEST_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| manifest.join("target"))
-            .join(format!("device-{label}-{}", std::process::id()));
+            .join(format!("device-{label}-{}-{fixture}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         struct Cleanup(PathBuf);
         impl Drop for Cleanup {

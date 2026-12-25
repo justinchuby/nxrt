@@ -334,6 +334,53 @@ pub unsafe fn check(
             builder(provider.clone()).build().is_err(),
             "a strict registration alone must not permit Host fallback"
         );
+        let hetero_enabled = match std::env::var("NXRT_HETERO") {
+            Ok(value) => matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "on"
+            ),
+            Err(std::env::VarError::NotPresent) => true,
+            Err(std::env::VarError::NotUnicode(_)) => false,
+        };
+        if private_extent.is_none() && hetero_enabled {
+            let mut extended = source.clone();
+            let rows = extended.intern_symbol("unused_rows");
+            let unused =
+                extended.create_named_value("unused", DataType::Float32, vec![rows.into()]);
+            extended.add_input(unused);
+            let mut mixed = builder(certified.clone())
+                .model_graph(extended, weights.clone())
+                .build()?;
+            let plan = mixed
+                .heterogeneous_plan()
+                .expect("governed mixed placement");
+            assert_eq!(mixed.graph().inputs(), [x, unused]);
+            assert_eq!(plan.node_placement[&retained], nxrt_ep_api::EpId(0));
+            assert_eq!(plan.node_placement[&second[1]], nxrt_ep_api::EpId(1));
+            assert_eq!(plan.transfers.len(), 2);
+            assert!(plan.transfers.iter().any(|edge| edge.value == a));
+            assert!(plan.transfers.iter().any(|edge| edge.value == root));
+            assert!(
+                plan.partitions
+                    .iter()
+                    .all(|region| !region.inputs.contains(&unused))
+            );
+            let x = Tensor::from_f32(&[2], &[-1., 4.])?;
+            assert!(
+                mixed
+                    .run(&[("x", &x)])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("missing required graph input 'unused'")
+            );
+            for rows in [2, 3] {
+                let extra = Tensor::from_f32(&[rows], &vec![7.; rows])?;
+                let outputs = mixed.run(&[("x", &x), ("unused", &extra)])?;
+                assert_eq!(outputs[0].to_vec_f32(), [6., 16.]);
+                assert_eq!(outputs[1].to_vec_f32(), [-1., -4.]);
+                assert_eq!(outputs[2].to_vec_f32(), x.to_vec_f32());
+            }
+        }
         for preference in [Some(certified), None] {
             let needs_replacement_factory = preference.is_none();
             let ordinary = match preference {
@@ -346,7 +393,7 @@ pub unsafe fn check(
                     })
                     .build(),
             };
-            if std::env::var("NXRT_HETERO").as_deref() == Ok("0") {
+            if !hetero_enabled {
                 assert!(ordinary.is_err(), "opt-out must keep strict placement");
                 continue;
             }

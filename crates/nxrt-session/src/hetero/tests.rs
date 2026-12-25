@@ -66,8 +66,10 @@ struct AcceleratorEp {
     syncs: AtomicUsize,
     uploads: AtomicUsize,
     allowed: Vec<&'static str>,
+    compiled_regions_only: bool,
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
+    required_leaf_opset: Option<u64>,
     host_model_paths: Option<ModelPathLog>,
     host_source_addresses: Option<Mutex<Vec<usize>>>,
     handles_ep_context: bool,
@@ -120,8 +122,10 @@ impl AcceleratorEp {
             syncs: AtomicUsize::new(0),
             uploads: AtomicUsize::new(0),
             allowed,
+            compiled_regions_only: false,
             must_not_probe: Vec::new(),
             probes: None,
+            required_leaf_opset: None,
             host_model_paths: None,
             host_source_addresses: None,
             handles_ep_context: false,
@@ -180,6 +184,14 @@ impl AcceleratorEp {
 }
 
 impl ExecutionProvider for AcceleratorEp {
+    fn requires_closed_source_regions(&self) -> bool {
+        self.compiled_regions_only
+            || self
+                .resident_plugin
+                .as_ref()
+                .is_some_and(ExecutionProvider::requires_closed_source_regions)
+    }
+
     fn claim_graph(&self, graph: &Graph) -> EpResult<Vec<NodeId>> {
         Ok(graph
             .nodes()
@@ -368,6 +380,13 @@ impl ExecutionProvider for AcceleratorEp {
             "lower-priority provider was asked about already selected {}",
             op.op_type,
         );
+        if let Some(required) = self.required_leaf_opset
+            && opset != required
+        {
+            return KernelMatch::unsupported(format!(
+                "fixture requires opset {required}, got {opset}"
+            ));
+        }
         if self.claim_only.contains(&op.op_type.as_str())
             || self.device_sized.contains(&op.op_type.as_str())
         {
@@ -1238,6 +1257,317 @@ fn live_function_legalization_only_probes_function_calls() {
 }
 
 #[test]
+fn legacy_placement_expands_calls_without_a_compatible_leaf_owner() {
+    let source = kept_fused_add_relu_graph(false);
+    let mut compiler = AcceleratorEp::new(vec![]);
+    compiler.claim_only = vec!["FusedAddRelu"];
+    compiler.compiled_regions_only = true;
+    let probes = ProbeLog::default();
+    compiler.probes = Some(probes.clone());
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(compiler),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(AcceleratorEp::new(vec!["Add", "Relu"])),
+        },
+    ];
+    let cover = plan(&source, &providers, &OnnxLoadLimits::default()).unwrap();
+    assert_eq!(cover.node_placement.len(), 2);
+    assert!(cover.node_placement.values().all(|&owner| owner == EpId(1)));
+    assert!(probes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn controlled_leaf_placement_expands_calls_only_excluded_providers_can_retain() {
+    let source = kept_fused_add_relu_graph(false);
+    let call = source.nodes().keys().next().unwrap();
+    let probes = ProbeLog::default();
+    let mut native_call = AcceleratorEp::new(vec![]);
+    native_call.claim_only = vec!["FusedAddRelu"];
+    native_call.probes = Some(probes.clone());
+    let candidates = vec![
+        EpCandidate::from_provider(EpId(0), Arc::new(native_call)),
+        EpCandidate::from_provider(EpId(1), Arc::new(AcceleratorEp::new(vec!["Add", "Relu"]))),
+    ];
+    let limits = OnnxLoadLimits::default();
+    let planner = PlacementPlanner::new(candidates.clone());
+    let unrestricted = planner.plan(&source, None, &limits).unwrap();
+    assert_eq!(
+        unrestricted.heterogeneous.node_placement,
+        HashMap::from([(call, EpId(0))])
+    );
+    probes.lock().unwrap().clear();
+
+    for control in [
+        PlacementControl::new().exclude_ep(EpId(0)),
+        PlacementControl::new().require_exclusive(EpId(1)),
+    ] {
+        let selected = PlacementPlanner::new(candidates.clone())
+            .with_control(control)
+            .plan(&source, None, &limits)
+            .expect("a disallowed function owner must not block portable fallback");
+        assert_eq!(selected.heterogeneous.node_placement.len(), 2);
+        assert!(
+            selected
+                .heterogeneous
+                .node_placement
+                .values()
+                .all(|&owner| owner == EpId(1))
+        );
+    }
+    let result = PlacementPlanner::new(candidates)
+        .with_control(
+            PlacementControl::new()
+                .exclude_ep(EpId(0))
+                .exclude_ep(EpId(1)),
+        )
+        .plan(&source, None, &limits);
+    assert!(matches!(
+        result,
+        Err(SessionError::UnsupportedOp { reason, .. }) if reason.contains("excluded by PlacementControl")
+    ));
+    assert!(probes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn legacy_adapter_reserves_ordinary_source_for_closed_region_compilers() {
+    use nxrt_ep_api::abi::{NativeLeafDecline, NativeLeafSingleton};
+
+    let mut graph = build_chain(&["Relu", "RuntimeMarker", "EPContext", "EPContext", "Neg"]);
+    let [source, runtime, interchange, wrong_domain, artifact] =
+        graph.topological_order().unwrap().try_into().unwrap();
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(nxrt_ir::EP_CONTEXT_DOMAIN, 1);
+    graph.node_mut(runtime).set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    graph
+        .node_mut(interchange)
+        .set_domain(nxrt_ir::EP_CONTEXT_DOMAIN);
+    graph.node_mut(artifact).set_runtime_artifact(Arc::new(()));
+
+    let mut provider = AcceleratorEp::claim_only(vec!["Relu", "RuntimeMarker", "EPContext", "Neg"]);
+    provider.compiled_regions_only = true;
+    let probes = ProbeLog::default();
+    provider.probes = Some(probes.clone());
+    for node in [source, wrong_domain] {
+        assert!(matches!(
+            NativeLeafSingleton::new(&graph, node)
+                .unwrap()
+                .offer(&provider),
+            Err(NativeLeafDecline::ClosedSourceRequired)
+        ));
+    }
+    assert!(probes.lock().unwrap().is_empty());
+    for node in [runtime, interchange, artifact] {
+        assert!(
+            NativeLeafSingleton::new(&graph, node)
+                .unwrap()
+                .offer(&provider)
+                .is_ok(),
+            "runtime node #{node:?} must reach provider validation"
+        );
+    }
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let mut denied = Vec::new();
+    let offers = ports
+        .offer_native_leaf_regions(
+            &provider,
+            [],
+            |_| NativeLeafNodePolicy::ProbeProvider,
+            |node, reason| {
+                assert_eq!(reason, CLOSED_SOURCE_REGION_REQUIRED);
+                denied.push(node);
+            },
+        )
+        .unwrap();
+    let NativeLeafRegionOffers::Partial(offers) = offers else {
+        panic!("an ordinary source node cannot enter a compatibility offer");
+    };
+    assert_eq!(denied, [source, wrong_domain]);
+    assert_eq!(
+        offers
+            .into_iter()
+            .flat_map(|offer| offer.node_ids)
+            .collect::<Vec<_>>(),
+        [runtime, interchange, artifact]
+    );
+    assert_eq!(
+        probes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|&(_, node)| node)
+            .collect::<Vec<_>>(),
+        [
+            runtime,
+            interchange,
+            artifact,
+            runtime,
+            interchange,
+            artifact
+        ]
+    );
+}
+
+#[test]
+fn legacy_singleton_uses_the_explicit_opset_without_changing_its_source() {
+    let mut graph = build_chain(&["Relu"]);
+    graph.set_opset_import("", 11);
+    let node = graph.topological_order().unwrap()[0];
+    let mut provider = AcceleratorEp::claim_only(vec!["Relu"]);
+    provider.required_leaf_opset = Some(29);
+    let offer = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
+    assert!(matches!(
+        offer.offer(&provider),
+        Err(nxrt_ep_api::abi::NativeLeafDecline::Provider(reason))
+            if reason == "fixture requires opset 29, got 11"
+    ));
+    let accepted = offer.offer_at_opset(&provider, 29).unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let claim = accepted.into_claim(&view).unwrap();
+    assert_eq!(claim.node_ids, [node]);
+    assert_eq!(claim.input_values, graph.inputs());
+    assert_eq!(claim.output_values, graph.outputs());
+    assert_eq!(graph.effective_opset(graph.node(node)), Some(11));
+}
+
+#[test]
+fn strict_opset_conversion_preserves_the_legacy_provider_decline() {
+    for (required, accepts) in [(29, true), (11, false)] {
+        let mut graph = build_chain(&["Relu"]);
+        graph.set_opset_import("", 11);
+        let mut provider = AcceleratorEp::claim_only(vec!["Relu"]);
+        provider.required_leaf_opset = Some(required);
+        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        let result = crate::convert_strict(
+            &mut graph,
+            &weights(),
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                whole_device_offers_only: false,
+                primary_cache_requested: false,
+                model_path: None,
+            }),
+        );
+        if accepts {
+            result.unwrap();
+            assert_eq!(graph.opset_import(""), Some(29));
+        } else {
+            assert!(matches!(
+                result,
+                Err(SessionError::OpsetConversion { diagnostics })
+                    if diagnostics.contains("fixture requires opset 11, got 29")
+            ));
+            assert_eq!(graph.opset_import(""), Some(11));
+        }
+    }
+}
+
+#[test]
+fn strict_opset_conversion_rejects_an_unschedulable_host_offer() {
+    let mut graph = build_chain(&["Relu", "Identity", "Relu"]);
+    graph.set_opset_import("", 11);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let [first, bridge, last]: [_; 3] = view.nodes().collect::<Vec<_>>().try_into().unwrap();
+    let nonconvex = SourceRegionClaim::from_membership(&view, &[first, last], |node| {
+        node == first || node == last
+    });
+    let middle = SourceRegionClaim::from_membership(&view, &[bridge], |node| node == bridge);
+    assert!(ports.closed_source_ports(&nonconvex));
+    assert!(!ports.source_regions_are_schedulable([nonconvex.node_ids.as_slice()]));
+
+    let mut provider = AcceleratorEp::new(vec!["Relu", "Identity"]);
+    provider.compiled_regions_only = true;
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(vec![nonconvex, middle]);
+    let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+    let result = crate::convert_strict(
+        &mut graph,
+        &weights(),
+        crate::OptimizationLevel::All,
+        crate::StrictAdmission::Legacy(crate::ConversionProviders {
+            order: &order,
+            cpu_fallback: None,
+            require_cuda: false,
+            whole_device_offers_only: false,
+            primary_cache_requested: false,
+            model_path: None,
+        }),
+    );
+    assert!(
+        matches!(&result, Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("Relu") && diagnostics.contains("requires a closed source region")),
+        "a boundary-complete region that creates a scheduling cycle is not conversion evidence: {result:?}"
+    );
+    assert_eq!(graph.opset_import(""), Some(11));
+}
+
+#[test]
+fn strict_opset_conversion_requires_region_evidence_from_compile_only_provider() {
+    for (omit_port, offers_region) in [(false, false), (true, false), (false, true)] {
+        let mut graph = build_chain(&["Relu"]);
+        graph.set_opset_import("", 11);
+        let probes = ProbeLog::default();
+        let claims = ModelPathLog::default();
+        let mut provider = AcceleratorEp::new(vec!["Relu"]);
+        provider.compiled_regions_only = true;
+        provider.probes = Some(probes.clone());
+        provider.host_model_paths = Some(claims.clone());
+        if omit_port {
+            provider.host_offers = Some(vec![SourceRegionClaim {
+                node_ids: graph.nodes().keys().collect(),
+                input_values: graph.inputs().to_vec(),
+                output_values: Vec::new(),
+                lowered_work: None,
+            }]);
+        } else if !offers_region {
+            provider.host_offers = Some(Vec::new());
+        }
+        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        let result = crate::convert_strict(
+            &mut graph,
+            &weights(),
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                whole_device_offers_only: false,
+                primary_cache_requested: false,
+                model_path: None,
+            }),
+        );
+        if offers_region {
+            result.unwrap();
+            assert_eq!(graph.opset_import(""), Some(29));
+        } else {
+            assert!(
+                matches!(
+                    &result,
+                    Err(SessionError::OpsetConversion { diagnostics })
+                        if diagnostics.contains("unsupported after conversion")
+                            && diagnostics.contains("requires a closed source region")
+                ),
+                "{result:?}"
+            );
+            assert_eq!(graph.opset_import(""), Some(11));
+        }
+        assert_eq!(claims.lock().unwrap().len(), 1);
+        assert!(probes.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
 fn selected_device_rejects_symbolic_strings_introduced_by_function_expansion() {
     let name = "StringRoundTrip";
     let domain = "fixture.functions";
@@ -2053,11 +2383,14 @@ fn linked_compile_only_cpu_executes_a_privately_upgraded_source_region() {
 
 #[test]
 fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing_source() {
-    use nxrt_ep_api::{GraphKernelCompiler, GraphKernelRequest, TensorBodyRequest};
+    use nxrt_ep_api::{
+        GraphKernelCompiler, GraphKernelRequest, TensorBodyOutputStorage, TensorBodyRequest,
+    };
 
     struct CountedCompiler {
         native: nxrt_executor::NativeGraphCompiler,
         attempts: Arc<AtomicUsize>,
+        offers: Option<(SourceRegionClaim, Vec<SourceRegionClaim>)>,
     }
 
     impl GraphKernelCompiler for CountedCompiler {
@@ -2078,6 +2411,18 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             scope: nxrt_ep_api::GraphKernelScope,
             search: nxrt_ep_api::HostRegionSearch,
         ) -> EpResult<Vec<SourceRegionClaim>> {
+            if let Some((caller_bound, owned)) = &self.offers {
+                return Ok(match output_storage {
+                    TensorBodyOutputStorage::CallerProvided => {
+                        assert!(retained.is_empty());
+                        vec![caller_bound.clone()]
+                    }
+                    TensorBodyOutputStorage::KernelOwned => {
+                        assert_eq!(retained, &[caller_bound.node_ids.as_slice()]);
+                        owned.clone()
+                    }
+                });
+            }
             self.native
                 .claim_host_regions(graph, leaf, retained, output_storage, scope, search)
         }
@@ -2098,7 +2443,19 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
             leaf: Arc<dyn ExecutionProvider>,
             pass_context: &nxrt_ir::graph_rewrite::PassContext,
         ) -> EpResult<Box<dyn Kernel>> {
-            if self.attempts.fetch_add(1, Ordering::SeqCst) == 1 {
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+            if let Some((caller_bound, owned)) = &self.offers {
+                if attempt == 0 {
+                    assert_eq!(request.nodes, caller_bound.node_ids);
+                    assert_eq!(
+                        request.output_storage,
+                        TensorBodyOutputStorage::CallerProvided
+                    );
+                } else {
+                    assert_eq!(request.nodes, owned[attempt].node_ids);
+                    assert_eq!(request.output_storage, TensorBodyOutputStorage::KernelOwned);
+                }
+            } else if attempt == 1 {
                 return Err(nxrt_ep_api::EpError::KernelFailed(
                     "second CPU region failed to compile".into(),
                 ));
@@ -2114,6 +2471,7 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
         .with_host_region_compiler(Arc::new(CountedCompiler {
             native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), Default::default()),
             attempts: attempts.clone(),
+            offers: None,
         }));
     let preparation =
         nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(Arc::new(
@@ -2151,6 +2509,80 @@ fn compile_only_cpu_declines_incomplete_or_serializable_covers_without_replacing
         );
     }
     assert_eq!(attempts.load(Ordering::SeqCst), 0);
+
+    // Each two-node region is schedulable alone, but each reads the other
+    // region's unary result, so contracting both creates a cycle.
+    let mut source = Graph::new();
+    source.set_opset_import("", 29);
+    let [x, a, b, c, d] = ["x", "a", "b", "c", "d"]
+        .map(|name| source.create_named_value(name, DataType::Float32, static_shape([2])));
+    source.add_input(x);
+    source.add_output(c);
+    source.add_output(d);
+    let [a, b, c, d] = [
+        ("Abs", vec![Some(x)], a),
+        ("Neg", vec![Some(x)], b),
+        ("Add", vec![Some(a), Some(b)], c),
+        ("Sub", vec![Some(a), Some(b)], d),
+    ]
+    .map(|(op, inputs, output)| source.insert_node(Node::new(NodeId(0), op, inputs, vec![output])));
+    let cache = source_view_cache(&source).unwrap();
+    let view = nxrt_ir::GraphView::new(&source, &cache);
+    let offer = |nodes: &[NodeId]| {
+        let members: Vec<_> = nodes
+            .iter()
+            .map(|&node| view.node_index(node).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &members, |index| members.contains(&index))
+    };
+    let caller_bound = offer(&[a, c]);
+    let cyclic_with_caller = offer(&[b, d]);
+    for recover in [false, true] {
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let mut offers = vec![cyclic_with_caller.clone()];
+        if recover {
+            offers.extend([offer(&[b]), offer(&[d])]);
+        }
+        let cpu = CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(CountedCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    Default::default(),
+                ),
+                attempts: attempts.clone(),
+                offers: Some((caller_bound.clone(), offers)),
+            }));
+        let mut graph = source.clone();
+        let result = cpu.optimize_graph(&mut graph, &preparation, None, Default::default());
+        if recover {
+            result.expect("later acyclic offers must complete the retained caller-bound region");
+            assert_eq!(graph.num_nodes(), 3);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| node.has_runtime_artifact())
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("after rejecting cyclic CPU offers"),
+                "{error}"
+            );
+            assert_eq!(graph.num_nodes(), 4);
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .all(|node| !node.has_runtime_artifact())
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 0);
+        }
+    }
 
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -2403,6 +2835,135 @@ fn exclusive_host_placement_uses_declared_regions_without_leaf_admission() {
         .expect("declared regions must not bypass a finite placement ceiling");
     assert!(error.to_string().contains("exceeds its budget"), "{error}");
     assert!(queries.lock().unwrap().is_empty());
+}
+
+#[test]
+fn exclusive_host_budget_checks_closed_offers_before_compilation() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, first, second] = ["x", "bias", "first", "second"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![first, second]);
+    graph.set_initializer(bias, inline_f32(&[4], &[1., 2., 3., 4.]));
+    let offers = [first, second].map(|output| {
+        let id = graph.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(bias)],
+            vec![output],
+        ));
+        SourceRegionClaim {
+            node_ids: vec![id],
+            input_values: vec![x, bias],
+            output_values: vec![output],
+            lowered_work: None,
+        }
+    });
+    let mut chosen = AcceleratorEp::new(vec![]);
+    chosen.device = DeviceId::cpu();
+    chosen.compiled_regions_only = true;
+    chosen.host_model_paths = Some(ModelPathLog::default());
+    chosen.host_offers = Some(offers.to_vec());
+    chosen.return_host_artifact = true;
+    let chosen = Arc::new(chosen);
+    let ep = EpId(1);
+    let control = PlacementControl::new().require_exclusive(ep);
+    let order = crate::ExecutionProviderOrder::new(cpu_slot(0).provider).then(chosen.clone());
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights())
+            .execution_providers(order.clone())
+            .placement_control(control)
+            .build()
+    };
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let discovery = chosen.host_model_paths.as_ref().unwrap();
+    let before_discovery = discovery.lock().unwrap().len();
+    for control in [
+        control.clone().max_device_bytes(ep, 47),
+        control.clone().max_device_bytes(ep, 48).phase_override(
+            crate::PhaseKind::General,
+            crate::PhasePlacementOverride {
+                max_device_bytes: [(ep, 47)].into(),
+                ..Default::default()
+            },
+        ),
+    ] {
+        let error = build(control)
+            .err()
+            .expect("an over-budget closed cover must not compile");
+        let detail = error.to_string();
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Host assignment already exceeds")),
+            "{detail}"
+        );
+        assert!(detail.contains("requires 48 bytes"), "{detail}");
+        assert!(
+            detail.contains("exceeds its budget of 47 bytes"),
+            "{detail}"
+        );
+        assert!(chosen.compiled_host_claims.lock().unwrap().is_empty());
+    }
+
+    let weights = weights();
+    let fallback = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    for nodes in [vec![offers[0].node_ids[0]], graph.nodes().keys().collect()] {
+        if nodes.len() < graph.num_nodes()
+            && !crate::session_build::hetero_placement_env_enabled(true)
+        {
+            continue;
+        }
+        let error = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(fallback.clone()).then(chosen.clone()),
+            )
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(
+                        crate::RegionSelector::Nodes(nodes.into_iter().collect()),
+                        ep,
+                    )
+                    .max_device_bytes(ep, 47),
+            )
+            .build()
+            .err()
+            .expect("even the required subset exceeds the modeled ceiling");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Host assignment already exceeds")
+                    && placement_summary.contains("requires 48 bytes")
+                    && placement_summary.contains("exceeds its budget of 47 bytes")),
+            "{error}"
+        );
+    }
+    assert_eq!(
+        discovery.lock().unwrap().len(),
+        before_discovery,
+        "required ownership and phase ceilings must be checked before any Host offer"
+    );
+    assert!(chosen.compiled_host_claims.lock().unwrap().is_empty());
+
+    let mut session = build(control.max_device_bytes(ep, 48))
+        .expect("the exact budget covers one shared weight and the modeled peak activations");
+    let report = session.placement_plan().unwrap();
+    assert!(report.heterogeneous.is_compiled_host_cover());
+    assert!(report.heterogeneous.transfers.is_empty());
+    let usage = report
+        .ep_summaries
+        .iter()
+        .find(|usage| usage.ep == ep)
+        .unwrap();
+    assert_eq!(usage.assigned_weight_bytes, 16);
+    assert_eq!(usage.budget_bytes, Some(48));
+    assert_eq!(*chosen.compiled_host_claims.lock().unwrap(), offers);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for output in session.run(&[("x", &input)]).unwrap() {
+        assert_eq!(output.to_vec_f32(), [0., 4., 0., 8.]);
+    }
 }
 
 #[test]
@@ -3350,6 +3911,83 @@ fn fixed_host_placement_keeps_post_expansion_pins_when_competing_is_unavailable(
 }
 
 #[test]
+fn legacy_singleton_offer_preserves_ordered_source_ports() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, doubled, y] = ["x", "bias", "doubled", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[2], &[1., 2.]));
+    let first = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(x)],
+        vec![doubled],
+    ));
+    let second = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(bias), Some(doubled)],
+        vec![y],
+    ));
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let adapter = OrtGraphView::new(&view);
+    let mut provider = AcceleratorEp::new(vec!["Add"]);
+    provider.device = DeviceId::cpu();
+    let mut other = AcceleratorEp::new(vec!["Add"]);
+    other.device = DeviceId::cpu();
+    let unsupported = AcceleratorEp::new(vec![]);
+    for (node, inputs, output) in [
+        (first, &[x][..], doubled),
+        (second, &[bias, doubled][..], y),
+    ] {
+        let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
+        assert!(matches!(
+            singleton.offer(&unsupported),
+            Err(nxrt_ep_api::abi::NativeLeafDecline::Provider(reason))
+                if reason == "accelerator does not support this op"
+        ));
+        let offer = singleton
+            .offer(&provider)
+            .unwrap()
+            .into_claim(&view)
+            .unwrap();
+        assert_eq!(offer.node_ids, [node]);
+        assert_eq!(offer.input_values, inputs);
+        assert_eq!(offer.output_values, [output]);
+        assert!(adapter.exact_source_ports(&offer));
+        assert_eq!(
+            offer,
+            singleton.offer(&other).unwrap().into_claim(&view).unwrap()
+        );
+    }
+    let unrelated = graph.clone();
+    let unrelated_cache = source_view_cache(&unrelated).unwrap();
+    let unrelated_view = nxrt_ir::GraphView::new(&unrelated, &unrelated_cache);
+    let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, second).unwrap();
+    assert!(matches!(
+        singleton.offer(&provider).unwrap().into_claim(&unrelated_view),
+        Err(nxrt_ep_api::EpError::KernelFailed(reason)) if reason.contains("original source view")
+    ));
+
+    let planner = PlacementPlanner::new(vec![EpCandidate::from_provider(
+        EpId(0),
+        Arc::new(provider),
+    )]);
+    let plan = planner
+        .plan(&graph, None, &OnnxLoadLimits::default())
+        .unwrap();
+    let [region] = plan.heterogeneous.partitions.as_slice() else {
+        panic!("same-owner legacy singletons should coalesce");
+    };
+    assert_eq!(region.nodes, [first, second]);
+    assert_eq!(region.inputs, [x, bias]);
+    assert_eq!(region.outputs, [y]);
+}
+
+#[test]
 fn fixed_host_placement_does_not_retry_a_selected_compile_failure() {
     let mut provider = AcceleratorEp::new(vec!["Relu"]);
     provider.device = DeviceId::cpu();
@@ -3495,12 +4133,17 @@ fn default_explicit_placement_keeps_single_owner_closed_regions() {
                 limits,
             ))),
     );
-    assert!(matches!(
-        builder(governed)
-            .placement_control(PlacementControl::new())
-            .build(),
-        Err(SessionError::UnsupportedOp { .. })
-    ));
+    for control in [
+        PlacementControl::new(),
+        PlacementControl::new()
+            .require_exclusive(EpId(0))
+            .max_device_bytes(EpId(0), 1 << 20),
+    ] {
+        assert!(matches!(
+            builder(governed.clone()).placement_control(control).build(),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+    }
 }
 
 fn ml_scaler(input: ValueId, output: ValueId) -> Node {
@@ -4050,9 +4693,19 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
             .each_ref()
             .map(|count| count.load(Ordering::SeqCst))
     };
+    let pin = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
+    let full_pin = pin
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([nodes[2]].into()), EpId(2));
+    let budgeted = full_pin
+        .clone()
+        .max_device_bytes(EpId(1), 32)
+        .max_device_bytes(EpId(2), 32);
     let result = build(order.clone(), PlacementControl::new());
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        let unpriced = builder(order, PlacementControl::new()).build();
+        let unpriced = builder(order.clone(), PlacementControl::new()).build();
         for result in [result, unpriced] {
             let error = result.err().expect("a split-only cover must decline");
             assert!(
@@ -4061,8 +4714,28 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
                 "{error}"
             );
         }
+        assert!(builder(order.clone(), budgeted).build().is_err());
         assert_eq!(counts(), [0; 3]);
         assert_eq!(work_requests.load(Ordering::SeqCst), 0);
+
+        let order = order.then(linked_compile_only_cpu(&weights, limits));
+        let whole = PlacementControl::new().max_device_bytes(EpId(3), 32);
+        let mut selected = builder(order.clone(), whole.clone())
+            .build()
+            .expect("an exact-fit whole cover should run with mixed placement disabled");
+        let plan = selected.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover() && plan.transfers.is_empty());
+        assert!(plan.partitions.iter().all(|part| part.ep == EpId(3)));
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., -2., 0., -4.]
+        );
+        let error = builder(order, whole.max_device_bytes(EpId(3), 31))
+            .build()
+            .err()
+            .expect("the homogeneous alternative must also fit its ceiling");
+        assert!(error.to_string().contains("exceeds its budget of 31 bytes"));
         return;
     }
     let mut session =
@@ -4082,9 +4755,9 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         [0., -2., 0., -4.]
     );
 
-    let reversed = crate::ExecutionProviderOrder::new(alternate)
-        .then(preferred)
-        .then(tail);
+    let reversed = crate::ExecutionProviderOrder::new(alternate.clone())
+        .then(preferred.clone())
+        .then(tail.clone());
     let priced_requests = work_requests.load(Ordering::SeqCst);
     assert!(priced_requests > 0);
     for level in ["basic", "none"] {
@@ -4106,13 +4779,47 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     }
     assert_eq!(counts(), [1, 2, 3]);
 
-    let pin = PlacementControl::new()
-        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
-    let full_pin = pin
-        .clone()
-        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
-        .pin_region(crate::RegionSelector::Nodes([nodes[2]].into()), EpId(2));
-    for (control, compare) in [(pin.clone(), false), (full_pin, false), (pin.clone(), true)] {
+    let idle_compiles = Arc::new(AtomicUsize::new(0));
+    let budget_order = crate::ExecutionProviderOrder::new(make_host("Identity", &idle_compiles))
+        .then(preferred)
+        .then(alternate)
+        .then(tail);
+    for (ceiling, head_owner, head_compiles) in [(32, EpId(1), [1, 0]), (31, EpId(2), [0, 1])] {
+        let before = counts();
+        let control = PlacementControl::new().max_device_bytes(EpId(1), ceiling);
+        let mut selected = builder(budget_order.clone(), control)
+            .build()
+            .expect("search whole offers for a cover that fits the ceiling");
+        let plan = selected.placement_plan().unwrap();
+        assert!(plan.heterogeneous.is_compiled_host_cover());
+        assert_eq!(
+            plan.heterogeneous
+                .partitions
+                .iter()
+                .map(|part| (part.ep, part.nodes.as_slice()))
+                .collect::<Vec<_>>(),
+            [(head_owner, &nodes[..2]), (EpId(3), &nodes[2..])]
+        );
+        assert_eq!(
+            counts(),
+            [
+                before[0] + head_compiles[0],
+                before[1] + head_compiles[1],
+                before[2] + 1
+            ]
+        );
+        assert_eq!(idle_compiles.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., -2., 0., -4.]
+        );
+    }
+
+    for (control, compare) in [
+        (pin.clone(), false),
+        (full_pin.clone(), false),
+        (pin.clone(), true),
+    ] {
         let requests_before = work_requests.load(Ordering::SeqCst);
         let before = counts();
         let result = if compare {
@@ -4147,19 +4854,84 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     }
 
     let before = counts();
+    let leaf_probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for ep in [EpId(1), EpId(2)] {
+        let error = builder(order.clone(), budgeted.clone().max_device_bytes(ep, 31))
+            .build()
+            .err()
+            .expect("reject the over-budget pinned owner before either Compile");
+        let message = error.to_string();
+        assert!(message.contains(&format!("EpId({})", ep.0)), "{message}");
+        assert!(message.contains("requires 32 bytes"), "{message}");
+        assert!(
+            message.contains("exceeds its budget of 31 bytes"),
+            "{message}"
+        );
+        assert_eq!(counts(), before);
+    }
+    let mut budgeted = builder(order.clone(), budgeted)
+        .build()
+        .expect("each pinned owner fits its exact modeled ceiling");
+    let plan = budgeted.placement_plan().unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(
+        plan.heterogeneous
+            .partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [(EpId(1), &nodes[..2]), (EpId(2), &nodes[2..])]
+    );
+    assert_eq!(counts(), [before[0], before[1] + 1, before[2] + 1]);
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+        leaf_probes
+    );
+    assert_eq!(
+        budgeted.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
+    );
+    drop(budgeted);
+
+    let before_split = counts();
     let split_pin = pin
         .clone()
         .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0));
-    let error = build(order.clone(), split_pin).err().unwrap();
+    let mut split = build(order.clone(), split_pin).unwrap();
+    let plan = split.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (EpId(0), &nodes[..1]),
+            (EpId(1), &nodes[1..2]),
+            (EpId(2), &nodes[2..]),
+        ]
+    );
+    assert_eq!(counts(), before_split.map(|count| count + 1));
+    assert_eq!(
+        split.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
+    );
+    drop(split);
+
+    let before = counts();
+    let unsupported_pin = pin
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([nodes[2]].into()), EpId(0));
+    let error = build(order.clone(), unsupported_pin).err().unwrap();
     assert!(
         matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
             if placement_summary.contains("no compatible closed Host offer covers source node")
-                && placement_summary.contains("Relu")),
+                && placement_summary.contains("Neg")),
         "{error}"
     );
     for control in [
         PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
-        pin.clone().max_device_bytes(EpId(1), 1 << 20),
+        full_pin.max_device_bytes(EpId(0), 1 << 20),
     ] {
         assert!(matches!(
             build(order.clone(), control.clone()),
@@ -4171,6 +4943,40 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
         ));
     }
 
+    let before_budget_decline = counts();
+    assert_eq!(before_budget_decline, before);
+    let before_work = work_requests.load(Ordering::SeqCst);
+    let error = build(order.clone(), pin.clone().max_device_bytes(EpId(1), 31))
+        .err()
+        .expect("an over-budget partial pin cannot be moved to another owner");
+    let message = error.to_string();
+    assert!(message.contains("requires 32 bytes"), "{message}");
+    assert!(message.contains("EpId(1)"), "{message}");
+    assert!(
+        message.contains("exceeds its budget of 31 bytes"),
+        "{message}"
+    );
+    assert_eq!(counts(), before_budget_decline);
+    assert_eq!(work_requests.load(Ordering::SeqCst), before_work);
+
+    let admitted = builder(order.clone(), pin.clone().max_device_bytes(EpId(1), 32))
+        .build()
+        .expect("an exact-fit partial pin can use the fused offer as issued");
+    assert_eq!(
+        admitted.heterogeneous_plan().unwrap().node_placement[&nodes[1]],
+        EpId(1)
+    );
+    assert_eq!(
+        counts(),
+        [
+            before_budget_decline[0],
+            before_budget_decline[1] + 1,
+            before_budget_decline[2] + 1
+        ]
+    );
+    drop(admitted);
+
+    let before_legacy = counts();
     let mut legacy = AcceleratorEp::new(vec!["Relu", "Neg"]);
     legacy.device = DeviceId::cpu();
     legacy.host_model_paths = Some(ModelPathLog::default());
@@ -4200,7 +5006,191 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
             .iter()
             .all(|node| plan.heterogeneous.node_placement[node] == EpId(3))
     );
-    assert_eq!(counts(), before);
+    assert_eq!(counts(), before_legacy);
+}
+
+#[test]
+fn host_budget_search_recovers_a_fitting_cover_around_partial_pins() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, bias, added, y] = ["x", "bias", "added", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[4], &[1., 2., 3., 4.]));
+    let add = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(x), Some(bias)],
+        vec![added],
+    ));
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(added)], vec![y]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let order = crate::ExecutionProviderOrder::new(linked_compile_only_cpu(&weights, limits))
+        .then(linked_compile_only_cpu(&weights, limits));
+    let build = |budget| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([relu].into()), EpId(1))
+                    .max_device_bytes(EpId(1), budget),
+            )
+            .build()
+    };
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let error = build(32)
+            .err()
+            .expect("the pin fixes the whole Host cover when mixing is disabled");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Host assignment already exceeds")
+                    && placement_summary.contains("requires 48 bytes")
+                    && placement_summary.contains("exceeds its budget of 32 bytes")),
+            "{error}"
+        );
+        let mut session = build(48).expect("the required Host cover fits at the modeled ceiling");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(add, EpId(1)), (relu, EpId(1))])
+        );
+        assert!(plan.transfers.is_empty());
+        let report = session.placement_plan().unwrap();
+        assert_eq!(report.ep_summaries[1].budget_bytes, Some(48));
+        let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+        assert_eq!(
+            session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [0., 4., 0., 8.]
+        );
+        return;
+    }
+
+    let result = build(48).expect("the original fused cover fits the larger ceiling");
+    let plan = result.heterogeneous_plan().unwrap();
+    let [whole] = plan.partitions.as_slice() else {
+        panic!("the initial cover should retain one fused offer");
+    };
+    assert_eq!(
+        (whole.ep, whole.nodes.as_slice()),
+        (EpId(1), &[add, relu][..])
+    );
+    drop(result);
+
+    let mut result = build(32).expect("retry around the pin to find the fitting mixed cover");
+    let plan = result.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(add, EpId(0)), (relu, EpId(1))])
+    );
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        result.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., 4., 0., 8.]
+    );
+}
+
+#[test]
+fn host_cover_search_respects_effective_capacity_without_caller_ceilings() {
+    let graph = build_chain(&["Neg"]);
+    let id = graph.topological_order().unwrap()[0];
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let offer = SourceRegionClaim {
+        node_ids: vec![id],
+        input_values: graph.inputs().into(),
+        output_values: graph.outputs().into(),
+        lowered_work: None,
+    };
+    let candidate = |ep, offers, capacity| {
+        let mut provider = AcceleratorEp::new(vec![]);
+        provider.device = DeviceId::cpu();
+        provider.compiled_regions_only = true;
+        provider.host_model_paths = Some(ModelPathLog::default());
+        provider.host_offers = Some(offers);
+        provider.return_host_artifact = true;
+        if let Some(capacity) = capacity {
+            provider.hardware_profile =
+                Some(EpHardwareProfile::new("bounded Host").with_memory_capacity_bytes(capacity));
+        }
+        let provider = Arc::new(provider);
+        (
+            EpCandidate::from_provider(EpId(ep), provider.clone()),
+            provider,
+        )
+    };
+    let plan = |candidates| {
+        PlacementPlanner::new(candidates).plan_for_session(
+            &graph,
+            Some(&weights),
+            &limits,
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                weights: &weights,
+                preparation: crate::PreparationOptions::DISABLED,
+                compare_unpinned_covers: false,
+            }),
+        )
+    };
+    for (capacity, remaining, effective, expected) in [
+        (32, None, 32, EpId(1)),
+        (31, Some(64), 31, EpId(2)),
+        (64, Some(31), 31, EpId(2)),
+    ] {
+        let (idle, allocator) = candidate(0, vec![], None);
+        let (mut preferred, capped) = candidate(1, vec![offer.clone()], Some(capacity));
+        if let Some(remaining) = remaining {
+            preferred = preferred.with_remaining_device_bytes(remaining);
+        }
+        let (fallback, alternate) = candidate(2, vec![offer.clone()], None);
+        let providers = [&idle, &preferred, &fallback].map(|candidate| ProviderPlacement {
+            ep: candidate.ep,
+            provider: candidate.provider.clone(),
+        });
+        let selected = plan(vec![idle, preferred, fallback])
+            .expect("a capacity should reject only covers that exceed it");
+        assert!(selected.heterogeneous.is_compiled_host_cover());
+        assert_eq!(selected.heterogeneous.node_placement[&id], expected);
+        assert_eq!(selected.ep_summaries[1].budget_bytes, Some(effective));
+        assert!(capped.compiled_host_claims.lock().unwrap().is_empty());
+        assert!(alternate.compiled_host_claims.lock().unwrap().is_empty());
+
+        let allocator: Arc<dyn ExecutionProvider> = allocator;
+        let mut compiled = SessionPlan::build(
+            selected.heterogeneous,
+            &graph,
+            &weights,
+            &providers,
+            &allocator,
+            None,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            compiled.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+            [1., -2., 3., -4.]
+        );
+        assert_eq!(
+            capped.compiled_host_claims.lock().unwrap().len(),
+            usize::from(expected == EpId(1))
+        );
+        assert_eq!(
+            alternate.compiled_host_claims.lock().unwrap().len(),
+            usize::from(expected == EpId(2))
+        );
+    }
+
+    let (bounded_allocator, _) = candidate(0, vec![], Some(1 << 20));
+    let (preferred, _) = candidate(1, vec![offer], None);
+    assert!(matches!(
+        plan(vec![bounded_allocator, preferred]),
+        Err(SessionError::UnsupportedOp { .. })
+    ));
 }
 
 #[test]
@@ -6229,6 +7219,115 @@ fn fixed_private_if_graph() -> Graph {
         graph.set_subgraph(owner, name, body);
     }
     graph
+}
+
+#[test]
+fn closed_host_covers_keep_unused_symbolic_inputs_at_ingress() {
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let query = |graph: &Graph| {
+        HostRegionOffers::query(
+            graph,
+            weights.clone(),
+            None,
+            vec![EpCandidate::from_provider(EpId(0), cpu.clone())],
+            &limits,
+        )
+    };
+    let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    let condition = Tensor::from_raw(DataType::Bool, vec![], &[1]).unwrap();
+    for mut graph in [build_chain(&["Relu"]), fixed_private_if_graph()] {
+        let rows = graph.intern_symbol("unused_rows");
+        let unused = graph.create_named_value("unused", DataType::Float32, vec![rows.into()]);
+        graph.add_input(unused);
+        let snapshot = query(&graph).expect("unused symbolic inputs must not block Host offers");
+        let selected = snapshot
+            .search(PlacementCostModel::new(), PlacementControl::new(), |_| {
+                Ok(true)
+            })
+            .unwrap();
+        let [region] = selected.plan().partitions.as_slice() else {
+            panic!("expected one compiled Host region");
+        };
+        assert!(!region.inputs.contains(&unused));
+        let mut session = selected.into_session().unwrap();
+        let mut inputs = vec![("x", &input)];
+        if !graph.subgraphs().is_empty() {
+            inputs.push(("condition", &condition));
+        }
+        assert!(
+            session
+                .run(&inputs)
+                .unwrap_err()
+                .to_string()
+                .contains("missing required graph input 'unused'")
+        );
+        for rows in [2, 3] {
+            let extra = Tensor::from_f32(&[rows], &vec![7.; rows]).unwrap();
+            let mut invocation = inputs.clone();
+            invocation.push(("unused", &extra));
+            assert_eq!(
+                session.run(&invocation).unwrap()[0].to_vec_f32(),
+                [0., 2., 0., 4.]
+            );
+        }
+
+        if graph.subgraphs().is_empty() {
+            graph.add_output(unused);
+        } else {
+            let body = graph.subgraph_values_mut().next().unwrap();
+            let captured = body
+                .values()
+                .iter()
+                .find(|(_, value)| value.name.as_deref() == Some("captured"))
+                .map(|(id, _)| id)
+                .unwrap();
+            body.value_mut(captured).set_name(Some("unused".into()));
+            assert!(
+                graph
+                    .captured_inputs_by_node()
+                    .values()
+                    .any(|ids| ids.contains(&unused))
+            );
+        }
+        assert!(
+            matches!(
+                query(&graph),
+                Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                    if placement_summary.contains("unused")
+            ),
+            "lexical reads and forwarded outputs still require fixed ports"
+        );
+    }
+}
+
+#[test]
+fn host_ingress_cannot_skip_a_symbol_shared_with_a_region_result() {
+    let mut graph = build_chain(&["Relu", "Neg"]);
+    let first = graph.topological_order().unwrap()[0];
+    let internal = graph.node(first).output_values().next().unwrap();
+    let internal_rows = graph.intern_symbol("internal_rows");
+    let independent_rows = graph.intern_symbol("independent_rows");
+    graph
+        .value_mut(internal)
+        .set_shape(vec![internal_rows.into()]);
+    let unused =
+        graph.create_named_value("unused", DataType::Float32, vec![independent_rows.into()]);
+    graph.add_input(unused);
+    assert!(graph.consumers(unused).is_empty());
+    let providers = [cpu_slot(0)];
+    let limits = OnnxLoadLimits::default();
+    validate_source_for_host_regions(&graph, &providers, &limits).unwrap();
+
+    graph
+        .value_mut(unused)
+        .set_shape(vec![internal_rows.into()]);
+    assert!(matches!(
+        validate_source_for_host_regions(&graph, &providers, &limits),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("unused")
+    ));
 }
 
 #[test]
@@ -8276,6 +9375,7 @@ fn whole_host_search_skips_mixed_prefixes_before_spending_trials() {
             PlacementCostModel::new(),
             PlacementControl::default(),
             false,
+            false,
             |cover| {
                 assert_eq!(cover.partitions.len(), 1);
                 assert_eq!(cover.partitions[0].ep, EpId(2));
@@ -9130,6 +10230,92 @@ fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
         error.to_string().contains("select a nonempty cover"),
         "{error}"
     );
+}
+
+#[test]
+fn pinned_host_assignment_basis_skips_repeated_dead_end_offers() {
+    let graph = build_chain(&["Neg", "Relu", "Abs", "Neg"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let claim = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    // The first fused offer leaves a pinned node that can only be covered
+    // by the overlapping second offer. Repeats must not hide that alternative.
+    let mut claims = vec![claim(&nodes[..2]); 80];
+    claims.extend([claim(&nodes[..3]), claim(&nodes[3..])]);
+    let mut provider = AcceleratorEp::new(vec!["Neg", "Relu", "Abs"]);
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(claims);
+    let ep = EpId(0);
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        vec![EpCandidate::from_provider(ep, Arc::new(provider))],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let pinned = nodes[..3]
+        .iter()
+        .map(|&node| (view.node_id(node), (ep, String::new())))
+        .collect();
+    let basis = snapshot
+        .independent_node_offers(&pinned)
+        .unwrap()
+        .expect("repeated dead ends must not hide the fused pinned cover");
+    assert!(basis.uses_fused_pins);
+    assert_eq!(
+        basis.independent,
+        HashSet::from([(ep, view.node_id(nodes[3]))])
+    );
+}
+
+#[test]
+fn host_cover_search_counts_identical_offers_only_once() {
+    let graph = build_chain(&["Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members = view.nodes().collect::<Vec<_>>();
+    let claim = SourceRegionClaim::from_membership(&view, &members, |_| true);
+    let mut distinct = claim.clone();
+    distinct.lowered_work = Some(Arc::from([KernelStructure::from_bytes(24)]));
+    let provider = |offers| {
+        let mut ep = AcceleratorEp::new(vec!["Relu"]);
+        ep.host_model_paths = Some(ModelPathLog::default());
+        ep.host_offers = Some(offers);
+        Arc::new(ep)
+    };
+    let mut repeated = vec![claim.clone(); 70];
+    repeated.push(distinct);
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), provider(repeated)),
+            EpCandidate::from_provider(EpId(1), provider(vec![claim])),
+        ],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let mut visited = Vec::new();
+    let selected = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |plan| {
+                let [part] = plan.partitions.as_slice() else {
+                    panic!("the source is one whole region");
+                };
+                visited.push(part.ep);
+                Ok(part.ep == EpId(1))
+            },
+        )
+        .expect("repeated offers must not hide a later provider");
+    assert_eq!(visited, [EpId(0), EpId(0), EpId(1)]);
+    assert_eq!(selected.plan().partitions[0].ep, EpId(1));
 }
 
 #[test]
@@ -10588,6 +11774,20 @@ fn fixed_host_placement_keeps_symbolic_intermediates_inside_static_ports() {
         weights: &weights,
         compare_unpinned_covers: false,
     };
+    let budgeted = PlacementPlanner::new(
+        providers
+            .iter()
+            .map(|slot| EpCandidate::from_provider(slot.ep, slot.provider.clone()))
+            .collect(),
+    )
+    .with_control(
+        PlacementControl::new()
+            .require_exclusive(EpId(1))
+            .max_device_bytes(EpId(1), 1 << 20),
+    )
+    .plan_for_session(&graph, Some(&weights), &limits, Some(context()));
+    assert!(matches!(budgeted, Err(SessionError::UnsupportedOp { .. })));
+
     for control in [
         PlacementControl::new().require_exclusive(EpId(1)),
         PlacementControl::new().exclude_ep(EpId(0)),
@@ -13859,6 +15059,83 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
         );
         assert!(terminal.compiled_host_claims.lock().unwrap().is_empty());
     }
+}
+
+#[test]
+fn host_completion_recovers_when_the_greedy_cover_exposes_a_symbolic_edge() {
+    let mut graph = build_chain(&["Relu", "Neg"]);
+    let ids = graph.topological_order().unwrap();
+    let intermediate = graph.node(ids[0]).output_values().next().unwrap();
+    let rows = graph.intern_symbol("rows");
+    graph.value_mut(intermediate).set_shape(vec![rows.into()]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let nodes: Vec<_> = view.nodes().collect();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    let host = cpu_slot(0);
+    let claims = [offer(&nodes[..1]), offer(&nodes[1..]), offer(&nodes)];
+    let validate =
+        |candidate: &[&SourceRegionClaim]| validate_host_completion(&graph, &host, &[], candidate);
+    let selected = select_host_offers(
+        &ports,
+        &[],
+        &HashSet::new(),
+        claims.iter(),
+        Some((&graph, HostCompletion::ValidateGreedy(&validate))),
+    )
+    .unwrap();
+    assert_eq!(
+        selected,
+        [&claims[2]],
+        "a complete greedy cover is not valid when it exposes a symbolic edge"
+    );
+    validate(&selected).unwrap();
+
+    let selected = select_host_offers(
+        &ports,
+        &[],
+        &HashSet::new(),
+        claims[..2].iter(),
+        Some((&graph, HostCompletion::ValidateGreedy(&validate))),
+    )
+    .unwrap();
+    assert_eq!(selected, [&claims[0], &claims[1]]);
+    let error = validate(&selected).unwrap_err();
+    assert!(error.to_string().contains("symbolic shape"), "{error}");
+}
+
+#[test]
+fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
+    let graph = build_chain(&["Neg", "Relu", "Abs"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let ports = OrtGraphView::new(&view);
+    let nodes: Vec<_> = view.nodes().collect();
+    let claim = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    let mut offers = vec![claim(&nodes[..2]); 80];
+    offers.extend([claim(&nodes[..1]), claim(&nodes[1..])]);
+    let selected = select_host_offers(
+        &ports,
+        &[],
+        &HashSet::new(),
+        offers.iter(),
+        Some((&graph, HostCompletion::ValidateGreedy(&|_| Ok(())))),
+    )
+    .unwrap();
+    let ids = graph.topological_order().unwrap();
+    assert_eq!(
+        selected
+            .iter()
+            .map(|offer| offer.node_ids.as_slice())
+            .collect::<Vec<_>>(),
+        [&ids[..1], &ids[1..]],
+        "identical dead-end prefixes must not hide a complete cover",
+    );
 }
 
 #[test]
@@ -18672,6 +19949,31 @@ fn device_projection_checks_repeated_function_bodies_once_per_opset() {
         3,
         "check the declaration and body once for the repeated calls, and decline the other opset"
     );
+
+    let cache = GraphViewCache::build(&source).unwrap();
+    let view = nxrt_ir::GraphView::new(&source, &cache);
+    let candidates = view
+        .nodes()
+        .map(|index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
+        .collect();
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let before = unsafe { checks() };
+    let offers = provider
+        .confirm_raw_device_candidates(&source, &resolver, None, candidates)
+        .unwrap();
+    assert_eq!(
+        offers
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect::<Vec<_>>(),
+        [&[first][..], &[second][..]],
+    );
+    assert_eq!(
+        unsafe { checks() } - before,
+        3,
+        "exact callbacks for disjoint cuts reuse only the same catalog and opset proof"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -19975,6 +21277,86 @@ fn assigned_device_region_owns_slot_zero_and_cannot_advance() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn fixed_governed_device_assignment_checks_modeled_ceiling_before_compile() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "budgeted-fixed-device",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let weights = weights();
+    let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let node = graph.topological_order().unwrap()[0];
+    let ep = EpId(1);
+    let order = crate::ExecutionProviderOrder::new(host).then(device);
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(control)
+            .build()
+    };
+    let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for control in [
+        PlacementControl::new().require_exclusive(ep),
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([node].into()), ep),
+    ] {
+        let compiled_before = stats()[3];
+        let budgeted = control.max_device_bytes(ep, 8);
+        let error = build(budgeted.clone().phase_override(
+            crate::PhaseKind::General,
+            crate::PhasePlacementOverride {
+                max_device_bytes: [(ep, 7)].into(),
+                ..Default::default()
+            },
+        ))
+        .err()
+        .expect("the tighter phase ceiling must reject the fixed Device owner");
+        let detail = error.to_string();
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Device assignment already exceeds")),
+            "{detail}"
+        );
+        assert!(detail.contains("requires 8 bytes"), "{detail}");
+        assert!(detail.contains("exceeds its budget of 7 bytes"), "{detail}");
+        assert_eq!(stats()[3], compiled_before);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+        assert!(matches!(
+            build(budgeted.clone().max_device_bytes(EpId(0), 1 << 20)),
+            Err(SessionError::UnsupportedOp { .. })
+        ));
+        let mut session =
+            build(budgeted).expect("an exact-fit ceiling keeps the fixed Device owner");
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.node_placement.get(&node), Some(&ep));
+        assert!(plan.partitions.iter().all(Partition::is_compiled_device));
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            session.placement_plan().unwrap().ep_summaries[1].budget_bytes,
+            Some(8)
+        );
+        assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [3.]);
+        drop(session);
+        assert_eq!(stats()[3], compiled_before + 1);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn fixed_device_policy_defers_admission_to_assigned_regions() {
     use crate::PlacementRationale;
 
@@ -20378,6 +21760,14 @@ fn automatic_governed_cover_keeps_private_symbols_and_rejects_unproved_relations
     let nxrt_ir::Dim::Symbolic(count) = related.value(coords).shape()[1] else {
         panic!("the Host coordinates must have a private symbol");
     };
+    let mut shared_symbol = related.clone();
+    let unused = shared_symbol.create_named_value("unused", DataType::Float32, vec![count.into()]);
+    shared_symbol.add_input(unused);
+    assert!(matches!(
+        validate_device_source(&shared_symbol, &device),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("unused")
+    ));
     let unowned = related.intern_symbol("unowned");
     related.symbol_unifications.push((count, unowned));
     let error = build(related.clone())
@@ -20653,15 +22043,39 @@ fn exact_device_host_cover_keeps_private_symbolic_tensors_inside_their_region() 
 
     let mut unknown_rank = graph.clone();
     unknown_rank.value_mut(coords).clear_shape();
+    let before = stats();
     let cuts: &[&[NodeId]] = &[&[neg]];
     for requested in [Some(cuts), None] {
-        let error = build(&unknown_rank, host_offer.clone(), requested)
-            .err()
-            .expect("the mixed cover still requires known-rank private tensors");
+        let mut session = build(&unknown_rank, host_offer.clone(), requested)
+            .expect("the compiled Host region may own a typed tensor with private rank");
+        assert!(session.graph().value(coords).tensor_shape().is_none());
+        let plan = session.heterogeneous_plan().unwrap();
+        assert_eq!(plan.transfers.len(), 1);
+        assert_eq!(plan.transfers[0].value, negated);
+        let x = Tensor::from_f32(&[1], &[3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_i64(), [1, 1]);
+    }
+    assert_eq!(stats()[2], before[2] + 2);
+
+    let before = stats();
+    let cuts: &[&[NodeId]] = &[&[neg, nonzero]];
+    for requested in [Some(cuts), None] {
+        let error = build(
+            &unknown_rank,
+            SourceRegionClaim {
+                node_ids: vec![shape],
+                input_values: vec![coords],
+                output_values: vec![output],
+                lowered_work: None,
+            },
+            requested,
+        )
+        .err()
+        .expect("the mixed cover cannot expose a tensor of unknown rank");
         assert!(matches!(
             &error,
             SessionError::HeterogeneousExecutionUnsupported { placement_summary }
-                if placement_summary.contains("coords") && placement_summary.contains("must be a tensor with known rank")
+                if placement_summary.contains("coords") && placement_summary.contains("unknown rank")
         ));
     }
     assert_eq!(stats(), before);
@@ -20718,6 +22132,7 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
             result.is_err(),
             "opting out still forbids a mixed assignment"
         );
+        assert!(build(cpu.clone(), control.clone().max_device_bytes(EpId(1), 8)).is_err());
         assert_eq!(stats()[3], 0);
         return;
     }
@@ -20841,13 +22256,35 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
         build(other, control.clone()),
         Err(SessionError::UnsupportedOp { .. })
     ));
+    let error = build(cpu.clone(), control.clone().max_device_bytes(EpId(1), 7))
+        .err()
+        .expect("the modeled ceiling must reject the entire fixed Device/Host cover");
+    let detail = error.to_string();
+    assert!(detail.contains("requires 8 bytes"), "{detail}");
+    assert!(detail.contains("exceeds its budget of 7 bytes"), "{detail}");
+    assert_eq!(stats()[3], 2, "an over-budget assignment must not compile");
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    let mut budgeted = build(cpu.clone(), control.clone().max_device_bytes(EpId(1), 8))
+        .expect("an exact-fit Device ceiling keeps the fully pinned cover");
+    let plan = budgeted.heterogeneous_plan().unwrap();
+    assert_eq!(plan.node_placement, owners);
+    assert_eq!(plan.transfers.len(), 2);
+    assert_eq!(
+        budgeted.placement_plan().unwrap().ep_summaries[1].budget_bytes,
+        Some(8)
+    );
+    assert_eq!(budgeted.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [-3.]);
+    drop(budgeted);
+    assert_eq!(stats()[3], 4);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     assert!(
         build(
             cpu.clone(),
-            control.clone().max_device_bytes(EpId(1), 1 << 20)
+            control.clone().max_device_bytes(EpId(0), 1 << 20)
         )
         .is_err()
     );
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
     let incompatible = control
         .pin_region(crate::RegionSelector::Nodes([bridge].into()), EpId(1))
         .pin_region(crate::RegionSelector::Nodes([last].into()), EpId(0));
@@ -20859,8 +22296,480 @@ fn fully_pinned_device_host_placement_uses_closed_offers() {
             if reason.contains("fixture") && reason.contains("declined proposed Device region")),
         "{error}"
     );
-    assert_eq!(stats()[3], 2, "rejected assignments must not compile");
+    assert_eq!(stats()[3], 4, "rejected assignments must not compile");
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn host_add_plugin(path: &Path, cpu: Arc<dyn ExecutionProvider>) -> Arc<dyn ExecutionProvider> {
+    Arc::new(
+        crate::PluginExecutionProvider::new(
+            crate::plugin_interop::NativePluginSpec::host(
+                path.to_path_buf(),
+                Some("host-add".into()),
+                "fixture",
+                "cpu",
+                Default::default(),
+                crate::plugin_interop::PluginPlacement::AllowCpuFallback,
+            )
+            .unwrap(),
+            cpu,
+        )
+        .unwrap(),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn host_plugin_refines_a_clean_full_source_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "host-retained-after-full-decline",
+        "plugin_device_profile.c",
+    );
+    // SAFETY: the test owns this image and the counter hook fills three slots.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_require_single_host_node\0")
+            .unwrap()();
+    }
+    let read_stats =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let stats = || {
+        let mut counts = [0; 3];
+        unsafe { read_stats(counts.as_mut_ptr()) };
+        counts
+    };
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let plugin = host_add_plugin(&path, cpu.clone());
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, activated, bias, y] = ["x", "activated", "bias", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[2], &[4., -1.]));
+    let first = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(x)], vec![activated]));
+    let second = graph.insert_node(Node::new(
+        NodeId(0),
+        "Add",
+        vec![Some(activated), Some(bias)],
+        vec![y],
+    ));
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    assert!(
+        SourceRegionClaim::query(plugin.as_ref(), &graph, &resolver, None)
+            .unwrap()
+            .is_empty()
+    );
+    let mut retained = SourceRegionClaim::query_with_retained_regions(
+        cpu.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &[&[second]],
+    )
+    .unwrap();
+    let claim = retained.pop().expect("CPU offers the retained Relu");
+    assert!(retained.is_empty());
+    assert_eq!(claim.node_ids, [first]);
+    let providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: cpu.clone(),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: plugin,
+        },
+    ];
+    let plan = plan_with_selected_host_regions(
+        &graph,
+        &providers,
+        vec![(EpId(0), claim)],
+        &weights,
+        None,
+        &limits,
+    )
+    .expect("the clean full-source decline must not hide a valid residual offer");
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(first, EpId(0)), (second, EpId(1))])
+    );
+    let mut session =
+        SessionPlan::build(plan, &graph, &weights, &providers, &cpu, None, &limits).unwrap();
+    let x = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
+    assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4., 2.]);
+    drop(session);
+
+    let partial =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([second].into()), EpId(1));
+    let snapshot = HostRegionOffers::query_with_control(
+        &graph,
+        weights.clone(),
+        None,
+        providers
+            .iter()
+            .map(|entry| EpCandidate::from_provider(entry.ep, entry.provider.clone()))
+            .collect(),
+        &limits,
+        partial.clone(),
+    )
+    .unwrap();
+    let before = stats();
+    assert!(matches!(
+        snapshot.search(PlacementCostModel::new(), partial.clone(), |_| {
+            panic!("the snapshot has no complete cover for this pin")
+        }),
+        Err(SessionError::HeterogeneousExecutionUnsupported { .. })
+    ));
+    assert_eq!(stats(), before, "search must not refresh an offer snapshot");
+    let full = partial
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0));
+    let builder = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(providers[0].provider.clone())
+                    .then(providers[1].provider.clone()),
+            )
+            .placement_control(control)
+    };
+    for (mode, control) in [
+        ("fully pinned", full),
+        ("partially pinned", partial.clone()),
+    ] {
+        let mut controlled = builder(control)
+            .build()
+            .unwrap_or_else(|error| panic!("{mode} Host discovery must recover the cut: {error}"));
+        let plan = controlled.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(first, EpId(0)), (second, EpId(1))])
+        );
+        assert_eq!(
+            controlled.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [4., 2.]
+        );
+    }
+
+    let admissions = Arc::new(AtomicUsize::new(0));
+    let accepted = admissions.clone();
+    let mut resource_selected = builder(partial.clone())
+        .compiled_host_placement(move |plan| {
+            assert_eq!(
+                plan.node_placement,
+                HashMap::from([(first, EpId(0)), (second, EpId(1))])
+            );
+            accepted.fetch_add(1, Ordering::Relaxed);
+            Ok(true)
+        })
+        .build()
+        .expect("resource-admitted Host discovery must recover the compatible residual cover");
+    assert_eq!(admissions.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        resource_selected.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [4., 2.]
+    );
+
+    let error = builder(partial)
+        .compiled_host_placement(move |plan| {
+            assert_eq!(plan.node_placement.get(&second), Some(&EpId(1)));
+            Err(SessionError::HeterogeneousExecutionUnsupported {
+                placement_summary: "fixture rejected a recovered cover".into(),
+            })
+        })
+        .build()
+        .err()
+        .expect("resource admission must still run after recovery");
+    assert!(
+        error
+            .to_string()
+            .contains("fixture rejected a recovered cover")
+    );
+
+    let cpu_pin =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0));
+    for hard_error in [false, true] {
+        let before = stats();
+        let vetoes = Arc::new(AtomicUsize::new(0));
+        let rejected = vetoes.clone();
+        let error = builder(cpu_pin.clone())
+            .compiled_host_placement(move |_| -> Result<bool> {
+                rejected.fetch_add(1, Ordering::Relaxed);
+                if hard_error {
+                    return Err(SessionError::HeterogeneousExecutionUnsupported {
+                        placement_summary: "fixture admission error".into(),
+                    });
+                }
+                Ok(false)
+            })
+            .build()
+            .err()
+            .expect("resource admission must still be authoritative");
+        if hard_error {
+            assert!(error.to_string().contains("fixture admission error"));
+        }
+        assert_eq!(
+            vetoes.load(Ordering::Relaxed),
+            1,
+            "do not reconsider a rejected cover"
+        );
+        let after = stats();
+        assert_eq!(after[1] - before[1], 1, "do not retry capability discovery");
+        assert_eq!(after[2], before[2], "do not compile a rejected cover");
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_host_plugins_discover_and_compile_around_retained_work() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-host-retained-cuts",
+        "plugin_device_profile.c",
+    );
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    let host_add = || host_add_plugin(&path, cpu.clone());
+    let mut providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: host_add(),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: host_add(),
+        },
+        ProviderPlacement {
+            ep: EpId(2),
+            provider: host_add(),
+        },
+    ];
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, rhs, sum, bias, next, y] = ["x", "rhs", "sum", "bias", "next", "y"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([2])));
+    graph.set_inputs(vec![x, rhs]);
+    graph.set_outputs(vec![y]);
+    graph.set_initializer(bias, inline_f32(&[2], &[4., -1.]));
+    let [first, second, third] =
+        [([x, rhs], sum), ([sum, bias], next), ([next, bias], y)].map(|(inputs, output)| {
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Add",
+                inputs.into_iter().map(Some).collect(),
+                vec![output],
+            ))
+        });
+    let graph = Arc::new(graph);
+    // SAFETY: this test owns the image and the hook fills three counters.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let mut before = [0; 3];
+    unsafe { counters(before.as_mut_ptr()) };
+    let plan = plan_ordered_host_cover(
+        &graph,
+        &mut providers,
+        &weights,
+        &limits,
+        None,
+        crate::PreparationOptions::DISABLED,
+        None,
+    )
+    .expect("the second plugin can cover the Add outside the retained first offer")
+    .unwrap();
+    let mut after = [0; 3];
+    unsafe { counters(after.as_mut_ptr()) };
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [3, 6, 0],
+        "each Host provider uses one discovery factory for all its source and exact projection callbacks"
+    );
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([
+            (first, providers[0].ep),
+            (second, providers[1].ep),
+            (third, providers[2].ep),
+        ])
+    );
+    assert_eq!(plan.partitions[1].inputs, [sum, bias]);
+    assert_eq!(plan.partitions[1].outputs, [next]);
+    let mut session =
+        SessionPlan::build(plan, &graph, &weights, &providers, &cpu, None, &limits).unwrap();
+    let input = Tensor::from_f32(&[2], &[-1., 2.]).unwrap();
+    let outputs = session.run(&[("x", &input), ("rhs", &input)]).unwrap();
+    assert_eq!(outputs[0].to_vec_f32(), [6., 2.]);
+    drop(session);
+
+    // SAFETY: this test owns the fixture image and the hook changes its future claims.
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_duplicate_nodes\0")
+            .unwrap()();
+    }
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let error = SourceRegionClaim::query_with_retained_regions(
+        providers[1].provider.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &[&[first]],
+    )
+    .unwrap_err();
+    assert!(matches!(error, EpError::KernelFailed(reason)
+        if reason.contains("invalid Host region") && reason.contains("overlapping retained work")));
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn fully_pinned_device_cover_refines_a_declined_group_without_moving_nodes() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-provider-owned-device-cuts",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the image and the hooks match the fixture's ABI.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut stats = [0; 3];
+        unsafe { counters(stats.as_mut_ptr()) };
+        stats
+    };
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let provider = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Neg", "Relu", "Neg", "Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let [first, bridge, middle, last] = graph.topological_order().unwrap().try_into().unwrap();
+    let graph = Arc::new(graph);
+    let slots = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: cpu,
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider,
+        },
+    ];
+    let owners = HashMap::from([
+        (first, slots[1].ep),
+        (bridge, slots[0].ep),
+        (middle, slots[1].ep),
+        (last, slots[1].ep),
+    ]);
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    let discover = |remaining: &mut usize| {
+        let mut selected = None;
+        SessionPlan::visit_pinned_device_host_covers(
+            &graph,
+            &weights,
+            [&slots[0], &slots[1]],
+            PinnedDeviceHostAssignment::Required(&owners),
+            &build,
+            remaining,
+            |_, _| true,
+            |plan| {
+                selected = Some(plan);
+                Ok(false)
+            },
+        )?;
+        Ok::<_, SessionError>(selected.expect("all pinned members must be covered"))
+    };
+
+    let error = discover(&mut 2).unwrap_err();
+    assert!(
+        matches!(error, SessionError::Ep(EpError::KernelFailed(reason))
+        if reason.contains("declined proposed Device region #1"))
+    );
+    assert_eq!(stats()[3], 0);
+
+    let mut remaining = 3;
+    let plan = discover(&mut remaining).unwrap();
+    assert_eq!(remaining, 0, "one proposal and two exact confirmations");
+    assert_eq!(plan.node_placement, owners);
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .filter(|partition| partition.is_compiled_device())
+            .map(|partition| partition.nodes.as_slice())
+            .collect::<Vec<_>>(),
+        [&[first][..], &[middle][..], &[last][..]],
+    );
+    assert_eq!(stats()[3], 0, "discovery must not compile");
+    assert_eq!(
+        plan.transfers.len(),
+        2,
+        "only the Host bridge crosses devices"
+    );
+    let before = counts();
+    let mut selected =
+        SessionPlan::compile_pinned_device_host_cover(plan, &weights, &slots, &build).unwrap();
+    assert_eq!(stats()[3], 3, "compile each selected region exactly once");
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [1, 3, 3],
+        "one batch runtime revalidates the three selected claims during Compile, without a second discovery batch"
+    );
+    let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert_eq!(
+        selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [3.]
+    );
+    drop(selected);
+
+    let plan = discover(&mut 3).unwrap();
+    let before = counts();
+    // SAFETY: this updates stream negotiation for future factories on the same live image.
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_disable_device_streams\0")
+            .unwrap()();
+    }
+    let error = SessionPlan::compile_pinned_device_host_cover(plan, &weights, &slots, &build)
+        .err()
+        .expect("Compile must not replace the stream capability used to select the cover");
+    assert!(
+        matches!(error, SessionError::Ep(EpError::EpLoadFailed { reason, .. })
+        if reason.contains("changed stream capability"))
+    );
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [1, 0, 0],
+        "reject changed stream negotiation before GetCapability or Compile"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -21009,8 +22918,40 @@ fn partially_pinned_device_placement_does_not_require_a_host_pin() {
             }),
         );
         assert!(matches!(profiled, Err(SessionError::UnsupportedOp { .. })));
-        assert!(build(all_device, device_pin.max_device_bytes(EpId(0), 1 << 20)).is_err());
+        let error = build(
+            all_device.clone(),
+            device_pin.clone().max_device_bytes(EpId(0), 7),
+        )
+        .err()
+        .expect("the fixed Device assignment is larger than the modeled ceiling");
+        assert!(
+            error.to_string().contains("requires 8 bytes")
+                && error.to_string().contains("exceeds its budget of 7 bytes"),
+            "{error}"
+        );
         assert_eq!(stats()[3], before_compile);
+
+        let mut budgeted = build(all_device, device_pin.max_device_bytes(EpId(0), 8))
+            .expect("the partially pinned Device can cover the whole graph at its exact ceiling");
+        let plan = budgeted.heterogeneous_plan().unwrap();
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(first, EpId(0)), (second, EpId(0))])
+        );
+        assert!(plan.partitions.iter().all(Partition::is_compiled_device));
+        assert!(plan.transfers.is_empty());
+        let report = budgeted.placement_plan().unwrap();
+        assert_eq!(report.ep_summaries[0].budget_bytes, Some(8));
+        assert!(report.partitions.iter().any(|p| {
+            p.nodes == [second]
+                && p.rationale == crate::PlacementRationale::HomogeneousPinRequirement
+        }));
+        let outputs = budgeted.run(&[("x", &x)]).unwrap();
+        assert_eq!(outputs[0].to_vec_f32(), [3.]);
+        assert_eq!(outputs[1].to_vec_f32(), [3.]);
+        drop(budgeted);
+        assert_eq!(stats()[3] - before_compile, 2);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
         return;
     }
 
@@ -22024,7 +23965,7 @@ fn host_first_saves_the_last_probe_for_a_bindable_complement() {
         &build,
         &mut remaining,
         |_, _| true,
-        |_| panic!("an unbindable required complement is terminal"),
+        |_| -> Result<bool> { panic!("an unbindable required complement is terminal") },
     )
     .unwrap_err();
     assert!(
@@ -22401,6 +24342,381 @@ fn automatic_device_cuts_do_not_repeat_a_declined_singleton() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn governed_device_confirms_a_whole_hint_with_narrower_initializer_scope() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-narrower-initializers",
+        "plugin_ordered_regions.c",
+    );
+    let (provider, ledger, stats) = deferred_region_provider(path, "negating");
+    let provider = provider.with_mixed_device_placement(0).unwrap();
+    let mut graph = build_chain(&["Neg"]);
+    let orphan = graph.create_named_value("orphan", DataType::Float32, static_shape([1]));
+    graph.set_initializer(
+        orphan,
+        WeightRef::Unresolved {
+            dtype: DataType::Float32,
+            dims: vec![1],
+        },
+    );
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = provider
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+            crate::plugin_provider::WholeDeviceAdmission::Probe,
+        )
+        .unwrap()
+    else {
+        panic!("whole-program validation must reject the unresolved initializer");
+    };
+    let [offer] = offers.as_slice() else {
+        panic!("the isolated cut does not need the unreferenced initializer");
+    };
+    assert_eq!(offer.claim().node_ids, graph.topological_order().unwrap());
+    assert_eq!(offer.claim().input_values, graph.inputs());
+    assert_eq!(offer.claim().output_values, graph.outputs());
+    assert_eq!(
+        SourceRegionClaim::query(&provider, &graph, &resolver, None).unwrap(),
+        [offer.claim().clone()],
+    );
+    assert_eq!(stats()[3], 0);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn retained_device_pair_graph(path: &Path) -> Graph {
+    // SAFETY: the test owns this fixture image and the hook takes no arguments.
+    unsafe {
+        let image = libloading::Library::new(path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_retained_neg_identity\0")
+            .unwrap()();
+    }
+    let mut graph = build_chain(&["Neg", "Neg", "Identity", "Relu"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    for (node, name) in graph.topological_order().unwrap().into_iter().zip([
+        "seed",
+        "paired_neg",
+        "paired_identity",
+    ]) {
+        graph.node_mut(node).set_name(name);
+    }
+    graph
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn automatic_device_recovery_can_discover_a_fused_uncovered_remainder() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "automatic-device-provider-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let mut host = AcceleratorEp::new(vec!["Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.return_host_artifact = true;
+    host.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
+        .unwrap()
+        .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+            weights.clone(),
+            limits,
+        )));
+    let host: Arc<dyn ExecutionProvider> = Arc::new(host);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), host.clone()).unwrap(),
+    );
+    let graph = retained_device_pair_graph(&path);
+    let [seed, neg, identity, tail] = graph.topological_order().unwrap().try_into().unwrap();
+
+    // SAFETY: each fixture Compile returns the fixed unary ComputeInfo for
+    // either Neg or the equivalent Neg -> Identity region.
+    let mut session = unsafe {
+        crate::InferenceSession::try_from_device_regions(&graph, &weights, host, device, 0, &limits)
+    }
+    .unwrap()
+    .expect("the provider must see the fused remainder that no singleton or Host offer covers");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|part| (part.is_compiled_device(), part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (true, &[seed][..]),
+            (true, &[neg, identity][..]),
+            (false, &[tail][..])
+        ]
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert_eq!(stats()[3], 2);
+    let input = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(), [3.]);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_first_discovery_recovers_fused_regions_around_a_host_pin() {
+    check_device_first_recovery_around_host_pin(false);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_first_host_pin_recovery_reuses_confirmed_and_declined_raw_cuts() {
+    check_device_first_recovery_around_host_pin(true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_device_first_recovery_around_host_pin(with_prior_hints: bool) {
+    let label = if with_prior_hints {
+        "pinned-device-remainder-reuses-raw-cuts"
+    } else {
+        "pinned-device-provider-remainder"
+    };
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        label,
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    let mut graph = retained_device_pair_graph(&path);
+    let [seed, neg, identity, tail] = graph.topological_order().unwrap().try_into().unwrap();
+    // SAFETY: this test owns the image and the fixture hooks have the declared ABI.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let independent = if with_prior_hints {
+        unsafe {
+            image
+                .get::<unsafe extern "C" fn()>(b"fixture_offer_retained_neg_identity_with_hints\0")
+                .unwrap()();
+        }
+        graph.node_mut(tail).set_name("hinted_relu");
+        let output =
+            graph.create_named_value("independent_output", DataType::Float32, static_shape([1]));
+        let mut node = Node::new(
+            NodeId(0),
+            "Neg",
+            vec![Some(graph.inputs()[0])],
+            vec![output],
+        );
+        node.name = "independent".into();
+        graph.add_output(output);
+        Some(graph.insert_node(node))
+    } else {
+        None
+    };
+    let graph = Arc::new(graph);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let singleton = |id| {
+        let index = view.node_index(id).unwrap();
+        SourceRegionClaim::from_membership(&view, &[index], |node| node == index)
+    };
+    let mut host = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_retained_offers = Some(vec![singleton(seed), singleton(tail)]);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let limits = OnnxLoadLimits::default();
+    let mut remaining = if with_prior_hints { 6 } else { 3 };
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut counters_out = [0; 3];
+        unsafe { counters(counters_out.as_mut_ptr()) };
+        counters_out
+    };
+    let before = counts();
+    let mut selected = None;
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::from([(seed, host.ep)]),
+            order: DeviceHostTrialOrder::DeviceFirstOnly,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &limits,
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let plan = selected.expect("the provider must see the Device pair without the Host pin");
+    let mut expected = HashMap::from([
+        (seed, host.ep),
+        (neg, device.ep),
+        (identity, device.ep),
+        (tail, host.ep),
+    ]);
+    if let Some(independent) = independent {
+        expected.insert(independent, device.ep);
+    }
+    assert_eq!(plan.node_placement, expected);
+    assert!(
+        plan.partitions
+            .iter()
+            .any(|part| part.is_compiled_device() && part.nodes == [neg, identity])
+    );
+    assert_eq!(remaining, 0);
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        if with_prior_hints {
+            [4, 6, 0]
+        } else {
+            [3, 3, 0]
+        },
+        "only new cuts should be confirmed after the projected queries"
+    );
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_first_retry_reserves_probes_for_required_remainders() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "pinned-device-required-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the image and both hooks take no arguments.
+    unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        for hook in [
+            c"fixture_offer_retained_neg_identity",
+            c"fixture_offer_all_profile_nodes",
+        ] {
+            image
+                .get::<unsafe extern "C" fn()>(hook.to_bytes_with_nul())
+                .unwrap()();
+        }
+    }
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, background, stem, middle, bridge, second, y] =
+        ["x", "background", "stem", "middle", "bridge", "second", "y"]
+            .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([1])));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![background, y]);
+    let [optional, seed, neg, identity, next_neg, tail] = [
+        ("Neg", "optional", x, background),
+        ("Neg", "seed", x, stem),
+        ("Neg", "paired_neg", stem, middle),
+        ("Identity", "paired_identity", middle, bridge),
+        ("Neg", "remainder_neg", bridge, second),
+        ("Relu", "tail", second, y),
+    ]
+    .map(|(op, name, input, output)| {
+        let mut node = Node::new(NodeId(0), op, vec![Some(input)], vec![output]);
+        node.name = name.into();
+        graph.insert_node(node)
+    });
+    assert_eq!(graph.topological_order().unwrap()[0], optional);
+    let graph = Arc::new(graph);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let mut host = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_retained_offers = Some(
+        [optional, seed, tail]
+            .into_iter()
+            .map(|id| {
+                let index = view.node_index(id).unwrap();
+                SourceRegionClaim::from_membership(&view, &[index], |node| node == index)
+            })
+            .collect(),
+    );
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let limits = OnnxLoadLimits::default();
+    let mut remaining = 4;
+    let mut selected = None;
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::from([(seed, host.ep), (neg, device.ep), (next_neg, device.ep)]),
+            order: DeviceHostTrialOrder::DeviceFirstOnly,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &limits,
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            selected = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let plan = selected.expect("the optional remainder must not take the required Device probe");
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([
+            (optional, host.ep),
+            (seed, host.ep),
+            (neg, device.ep),
+            (identity, device.ep),
+            (next_neg, device.ep),
+            (tail, host.ep),
+        ])
+    );
+    assert_eq!(remaining, 0);
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn automatic_device_coalescing_does_not_repeat_a_declined_raw_pair() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "automatic-device-declined-pair",
@@ -22448,6 +24764,486 @@ fn automatic_device_coalescing_does_not_repeat_a_declined_raw_pair() {
         "coalescing must not repeat the same declined pair"
     );
     assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn mixed_device_provider_query_returns_confirmed_offers_after_whole_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-source-offers",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path.clone(), "negating");
+    let mut graph = build_chain(&["Neg", "Neg", "Relu"]);
+    let [neg, hidden, _] = graph.topological_order().unwrap().try_into().unwrap();
+    graph.node_mut(neg).set_name("raw_only");
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    assert!(
+        SourceRegionClaim::query(fixture.as_ref(), &graph, &resolver, None)
+            .unwrap()
+            .is_empty(),
+        "whole-only registration must not offer partial regions"
+    );
+    let provider = Arc::new(fixture.with_mixed_device_placement(0).unwrap());
+    assert!(
+        provider
+            .strict_device_region_offers(&graph, &resolver, None, &[])
+            .unwrap()
+            .is_empty(),
+        "explicit whole-program discovery retains its original contract"
+    );
+    let offers = SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None).unwrap();
+    let [offer] = offers.as_slice() else {
+        panic!("expected the provider's confirmed Neg region, got {offers:?}");
+    };
+    assert_eq!(offer.node_ids, [neg]);
+    assert_eq!(offer.input_values, graph.inputs());
+    assert_eq!(
+        offer.output_values,
+        graph.node(hidden).input_values().collect::<Vec<_>>()
+    );
+    let mut authored = build_chain(&["Neg", "Relu"]);
+    authored.set_opset_import("", 11);
+    authored.set_opset_import("fixture", 1);
+    let tail = authored.topological_order().unwrap()[1];
+    authored.node_mut(tail).set_domain("fixture");
+    let order = crate::ExecutionProviderOrder::new(provider.clone());
+    let convert = |whole_device_offers_only, graph: &mut Graph| {
+        crate::convert_strict(
+            graph,
+            &weights,
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                whole_device_offers_only,
+                primary_cache_requested: false,
+                model_path: None,
+            }),
+        )
+    };
+    let mut export = authored.clone();
+    assert!(matches!(
+        convert(true, &mut export),
+        Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("unsupported after conversion")
+    ));
+    assert_eq!(export.opset_import(""), Some(11));
+    let cache = path.parent().unwrap().join("epcontext-cache");
+    let result = crate::InferenceSession::builder()
+        .model_graph(authored.clone(), weights.clone())
+        .execution_provider(provider.clone())
+        .ep_context_cache_dir(&cache)
+        .option("opset_conversion", "strict")
+        .build();
+    assert!(matches!(
+        result,
+        Err(SessionError::OpsetConversion { diagnostics })
+            if diagnostics.contains("unsupported after conversion")
+    ));
+    assert!(
+        !cache.exists(),
+        "conversion must decline before cache creation"
+    );
+    convert(false, &mut authored).unwrap();
+    assert_eq!(authored.opset_import(""), Some(29));
+    // SAFETY: the test owns the matching image and the hook's argument has the fixture ABI.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
+            .unwrap()(0);
+    }
+    assert!(
+        SourceRegionClaim::query(provider.as_ref(), &graph, &resolver, None)
+            .unwrap()
+            .is_empty(),
+        "a declined raw hint does not authorize itself or the unproposed Neg"
+    );
+    let retained = [&[neg][..]];
+    assert!(
+        provider
+            .strict_device_region_offers(&graph, &resolver, None, &retained)
+            .unwrap()
+            .is_empty(),
+        "the retained-region complement cannot compile as a single cut"
+    );
+    let residual = SourceRegionClaim::query_with_retained_regions(
+        provider.as_ref(),
+        &graph,
+        &resolver,
+        None,
+        &retained,
+    )
+    .unwrap();
+    let [offer] = residual.as_slice() else {
+        panic!("expected the provider to offer the Neg in the remainder, got {residual:?}");
+    };
+    assert_eq!(offer.node_ids, [hidden]);
+    assert_eq!(
+        offer.input_values,
+        graph.node(hidden).input_values().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        offer.output_values,
+        graph.node(hidden).output_values().collect::<Vec<_>>()
+    );
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+    }
+    let budget = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
+    let many = build_chain(&["Neg"; crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES + 1]);
+    let order = many.topological_order().unwrap();
+    let bounded = SourceRegionClaim::query(provider.as_ref(), &many, &resolver, None).unwrap();
+    assert_eq!(
+        bounded
+            .iter()
+            .map(|offer| offer.node_ids[0])
+            .collect::<Vec<_>>(),
+        order[..budget],
+        "whole-source raw discovery preserves the full confirmation budget"
+    );
+    assert_eq!(stats()[3], 0);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn governed_device_query_confirms_a_whole_membership_with_distinct_ports() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-whole-membership-with-distinct-ports",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
+    let provider =
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu_slot(0).provider)
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap();
+    let mut graph = build_chain(&["Neg"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let input = graph.inputs()[0];
+    let extent = graph.intern_symbol("unused_extent");
+    let unused = graph.create_named_value("unused", DataType::Float32, vec![extent.into()]);
+    graph.set_inputs(vec![unused, input]);
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    assert!(
+        provider
+            .strict_device_region_offers(&graph, &resolver, None, &[])
+            .unwrap()
+            .is_empty(),
+        "the full declared Device boundary still requires a static unused input"
+    );
+
+    let offers = SourceRegionClaim::query(&provider, &graph, &resolver, None).unwrap();
+    let [offer] = offers.as_slice() else {
+        panic!("expected an offer limited to the referenced ports, got {offers:?}");
+    };
+    assert_eq!(offer.node_ids, graph.topological_order().unwrap());
+    assert_eq!(offer.input_values, [input]);
+    assert_eq!(offer.output_values, graph.outputs());
+    assert_eq!(stats()[3], 0);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+
+    let neg = offer.node_ids[0];
+    let intermediate = graph.outputs()[0];
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([1]));
+    let relu = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(intermediate)],
+        vec![output],
+    ));
+    graph.set_outputs(vec![output]);
+
+    let mut consumed = graph.clone();
+    consumed.set_node_inputs(neg, vec![Some(unused)]);
+    assert!(matches!(
+        validate_device_source(&consumed, &provider),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("unused")
+    ));
+    let built = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_provider(Arc::new(provider))
+        .build();
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        assert!(built.is_err(), "opting out still forbids Host completion");
+        assert_eq!(stats()[3], 0);
+        return;
+    }
+    let mut session = built.expect("an unused symbolic input must not block a fixed mixed cover");
+    let plan = session.heterogeneous_plan().unwrap();
+    let [device, host] = plan.partitions.as_slice() else {
+        panic!("expected Device Neg followed by Host Relu");
+    };
+    assert!(device.is_compiled_device());
+    assert_eq!(device.nodes, [neg]);
+    assert_eq!(device.inputs, [input]);
+    assert_eq!(host.nodes, [relu]);
+    assert!(session.inputs().iter().any(|port| port.name == "unused"));
+    let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+    assert!(
+        session
+            .run(&[("x", &x)])
+            .unwrap_err()
+            .to_string()
+            .contains("missing required graph input 'unused'")
+    );
+    let before = stats();
+    for (n, value, expected) in [(2, -3., 3.), (3, 5., 0.)] {
+        let unused = Tensor::from_f32(&[n], &vec![7.; n]).unwrap();
+        let x = Tensor::from_f32(&[1], &[value]).unwrap();
+        assert_eq!(
+            session.run(&[("unused", &unused), ("x", &x)]).unwrap()[0].to_vec_f32(),
+            [expected]
+        );
+    }
+    assert_eq!(stats()[1] - before[1], 2 * size_of::<f32>());
+    assert_eq!(stats()[3], 1);
+    drop(session);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn governed_device_query_batches_declined_remainders_beside_confirmed_cuts() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-partial-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, _) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the fixture and the synchronous hook writes three counters.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut stats = [0; 3];
+        unsafe { counters(stats.as_mut_ptr()) };
+        stats
+    };
+
+    let provider = fixture.with_mixed_device_placement(0).unwrap();
+    let graph = build_chain(&[
+        "Neg", "Identity", "Neg", "Relu", "Identity", "Neg", "Relu", "Identity", "Neg",
+    ]);
+    let [
+        first,
+        host,
+        recovered,
+        _,
+        middle_host,
+        later_recovered,
+        _,
+        last_host,
+        last,
+    ] = graph.topological_order().unwrap().try_into().unwrap();
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let retained = [&[host][..], &[middle_host][..], &[last_host][..]];
+    let before = counts();
+    let offers = SourceRegionClaim::query_with_retained_regions(
+        &provider, &graph, &resolver, None, &retained,
+    )
+    .unwrap();
+    let [intact, later, extra, later_extra] = offers.as_slice() else {
+        panic!("keep both accepted cuts and recover inside both declined cuts, got {offers:?}");
+    };
+    assert_eq!(intact.node_ids, [first]);
+    assert_eq!(later.node_ids, [last]);
+    for (offer, predecessor, member) in [
+        (extra, host, recovered),
+        (later_extra, middle_host, later_recovered),
+    ] {
+        assert_eq!(offer.node_ids, [member]);
+        assert_eq!(
+            offer.input_values,
+            graph.node(predecessor).output_values().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            offer.output_values,
+            graph.node(member).output_values().collect::<Vec<_>>()
+        );
+    }
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [3, 8, 0],
+        "one factory each for initial confirmation, declined-remainder proposals, and recovered confirmation"
+    );
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-reordered-source-weights",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, _) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: the test owns the live fixture and both hooks match its ABI.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_reordered_owned_remainder\0")
+            .unwrap()();
+    }
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut stats = [0; 3];
+        unsafe { counters(stats.as_mut_ptr()) };
+        stats
+    };
+    let provider = fixture.with_mixed_device_placement(0).unwrap();
+    let mut graph = build_chain(&["Identity", "Add", "Add"]);
+    let [host, first, last] = graph.topological_order().unwrap().try_into().unwrap();
+    for (node, name) in [(first, "w1"), (last, "w2")] {
+        let weight = graph.create_named_value(name, DataType::Float32, static_shape([4]));
+        graph.set_initializer(weight, inline_f32(&[4], &[1.; 4]));
+        let x = graph.node(node).inputs()[0];
+        graph.set_node_inputs(node, vec![Some(weight), x]);
+    }
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let before = counts();
+    let offers = SourceRegionClaim::query_with_retained_regions(
+        &provider,
+        &graph,
+        &resolver,
+        None,
+        &[&[host]],
+    )
+    .unwrap();
+    assert!(offers.is_empty());
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [2, 2, 0],
+        "an exact decline and a raw whole remainder hint with identical invocation ports"
+    );
+
+    let input = graph.inputs()[0];
+    let mut inputs = graph.node(first).inputs().to_vec();
+    inputs[1] = Some(input);
+    graph.set_node_inputs(first, inputs);
+    graph.remove_node(host);
+
+    let automatic_counts = |graph: &Graph| {
+        let before = counts();
+        let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = provider
+            .automatic_device_offers(
+                graph,
+                &resolver,
+                None,
+                DeviceCoverPolicy::SuppliedHostCompiler,
+                true,
+                crate::plugin_provider::WholeDeviceAdmission::Probe,
+            )
+            .unwrap()
+        else {
+            panic!("the fixture must decline the whole graph");
+        };
+        assert_eq!(
+            offers
+                .iter()
+                .map(|offer| offer.claim().node_ids.as_slice())
+                .collect::<Vec<_>>(),
+            [&[first][..], &[last][..]],
+        );
+        let after = counts();
+        std::array::from_fn(|i| after[i] - before[i])
+    };
+    assert_eq!(
+        automatic_counts(&graph),
+        [3, 4, 0],
+        "whole decline, raw query and two singleton confirmations, without re-probing the whole cut"
+    );
+
+    // With unrelated Host work, the raw pair is a different cut. Its exact
+    // decline cannot justify skipping either singleton or retrying coalescing.
+    let tail = graph.outputs()[0];
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    let tail_node = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(tail)], vec![output]));
+    graph.set_outputs(vec![output]);
+    assert_eq!(
+        automatic_counts(&graph),
+        [3, 6, 0],
+        "coalescing does not retry the pair when only the initializer order changes"
+    );
+
+    let mut host = AcceleratorEp::new(vec!["Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_offers = Some(vec![SourceRegionClaim {
+        node_ids: vec![tail_node],
+        input_values: vec![tail],
+        output_values: vec![output],
+        lowered_work: None,
+    }]);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let owners = HashMap::from([(tail_node, host.ep)]);
+    let limits = OnnxLoadLimits::default();
+    let build = DeviceBuild {
+        shared_weights: None,
+        limits: &limits,
+        model_path: None,
+        preparation: crate::PreparationOptions::DISABLED,
+        log_growing_symbols: false,
+        resources: None,
+    };
+    for (changes_runtime_order, expected_calls) in [(false, 2), (true, 3)] {
+        let mut source = graph.clone();
+        if changes_runtime_order {
+            // Reversing the reported member order now also reverses the order
+            // of the two runtime inputs to the cut.
+            let z = source.create_named_value("z", DataType::Float32, static_shape([4]));
+            source.add_input(z);
+            source.replace_input(last, 0, Some(z));
+        }
+        let before = counts();
+        let mut remaining = 3;
+        SessionPlan::visit_pinned_device_host_covers(
+            &Arc::new(source),
+            &weights,
+            [&host, &device],
+            PinnedDeviceHostAssignment::Trial {
+                owners: &owners,
+                order: DeviceHostTrialOrder::HostThenDevice,
+            },
+            &build,
+            &mut remaining,
+            |_, _| true,
+            |_| -> Result<bool> { panic!("the fixture never confirms the two-node Device cut") },
+        )
+        .unwrap();
+        assert_eq!(
+            counts()[1] - before[1],
+            expected_calls,
+            "pinned raw recovery should retry only for a new runtime port order"
+        );
+        assert_eq!(remaining, 3 - expected_calls);
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -23124,7 +25920,9 @@ fn device_first_proposals_distinguish_no_claim_from_a_malformed_empty_claim() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
-    struct HostOffers;
+    use std::sync::atomic::AtomicBool;
+
+    struct HostOffers(Arc<AtomicBool>);
 
     impl nxrt_ep_api::GraphKernelCompiler for HostOffers {
         fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
@@ -23147,7 +25945,13 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
                 SourceRegionClaim::from_membership(&view, range, |node| range.contains(&node))
             };
             Ok(match retained {
-                [[_]] => vec![members(&nodes[2..3]), members(&nodes[3..])],
+                [[_]] => {
+                    let mut offers = vec![members(&nodes[2..3]), members(&nodes[3..])];
+                    if self.0.load(Ordering::Relaxed) {
+                        offers.push(members(&nodes[2..]));
+                    }
+                    offers
+                }
                 [[_, _]] => vec![members(&nodes[2..])],
                 _ => panic!("expected the Device pin or the confirmed Device cut"),
             })
@@ -23180,10 +25984,11 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
         image.get::<unsafe extern "C" fn() -> usize>(b"fixture_neg_pair_confirmations\0")
     }
     .unwrap();
+    let extra_host_offer = Arc::new(AtomicBool::new(false));
     let cpu: Arc<dyn ExecutionProvider> = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())
             .unwrap()
-            .with_host_region_compiler(Arc::new(HostOffers)),
+            .with_host_region_compiler(Arc::new(HostOffers(extra_host_offer.clone()))),
     );
     let host = ProviderPlacement {
         ep: EpId(0),
@@ -23201,38 +26006,43 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
     let graph = Arc::new(build_chain(&["Neg", "Neg", "Relu", "Abs"]));
     let [a, b, c, d] = graph.topological_order().unwrap().try_into().unwrap();
     let owners = HashMap::from([(a, device.ep), (c, host.ep), (d, host.ep)]);
-    let mut covers = Vec::new();
     let limits = OnnxLoadLimits::default();
-    let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
-    SessionPlan::visit_pinned_device_host_covers(
-        &graph,
-        &weights(),
-        [&host, &device],
-        PinnedDeviceHostAssignment::Trial {
-            owners: &owners,
-            order: DeviceHostTrialOrder::HostThenDevice,
-        },
-        &DeviceBuild {
-            shared_weights: None,
-            limits: &limits,
-            model_path: None,
-            preparation: crate::PreparationOptions::DISABLED,
-            log_growing_symbols: false,
-            resources: None,
-        },
-        &mut remaining,
-        |_, _| true,
-        |plan| {
-            covers.push(
-                plan.partitions
-                    .into_iter()
-                    .map(|part| part.nodes)
-                    .collect::<Vec<_>>(),
-            );
-            Ok(true)
-        },
-    )
-    .unwrap();
+    let search = |remaining: &mut usize| {
+        let mut covers = Vec::new();
+        SessionPlan::visit_pinned_device_host_covers(
+            &graph,
+            &weights(),
+            [&host, &device],
+            PinnedDeviceHostAssignment::Trial {
+                owners: &owners,
+                order: DeviceHostTrialOrder::HostThenDevice,
+            },
+            &DeviceBuild {
+                shared_weights: None,
+                limits: &limits,
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                log_growing_symbols: false,
+                resources: None,
+            },
+            remaining,
+            |_, _| true,
+            |plan| {
+                covers.push(
+                    plan.partitions
+                        .into_iter()
+                        .map(|part| part.nodes)
+                        .collect::<Vec<_>>(),
+                );
+                Ok(true)
+            },
+        )
+        .unwrap();
+        covers
+    };
+    let budget = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
+    let mut remaining = budget;
+    let covers = search(&mut remaining);
     assert_eq!(
         covers,
         [
@@ -23241,7 +26051,291 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
         ]
     );
     assert_eq!(unsafe { confirmations() }, 1);
+    // Both Host-first alternatives leave the same Device complement.
+    // Both Host-first and raw recovery can reuse the same declined cut.
+    extra_host_offer.store(true, Ordering::Relaxed);
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_neg_pair_only_on_source\0")
+            .unwrap()();
+    }
+    let before = unsafe { confirmations() };
+    remaining = budget;
+    assert!(search(&mut remaining).is_empty());
+    assert_eq!(
+        unsafe { confirmations() } - before,
+        1,
+        "only one confirmation of the declined cut across Host-first and raw discovery"
+    );
+    assert_eq!(remaining, budget - 2);
     assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn rejected_host_first_cover_does_not_skip_device_first_discovery() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "unpinned-rejected-host-first-cover",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the image and changes only its proposal mode.
+    let _image = unsafe {
+        let image = libloading::Library::new(&path).unwrap();
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+        image
+    };
+    let graph = Arc::new(build_chain(&["Neg", "Relu", "Neg"]));
+    let cache = GraphViewCache::build(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let bridge = view.nodes().nth(1).unwrap();
+    let offer = SourceRegionClaim::from_membership(&view, &[bridge], |node| node == bridge);
+    let mut cpu = AcceleratorEp::new(vec!["Relu"]);
+    cpu.device = DeviceId::cpu();
+    cpu.host_model_paths = Some(ModelPathLog::default());
+    cpu.host_offers = Some(vec![offer.clone()]);
+    cpu.host_retained_offers = Some(vec![offer]);
+    let cpu: Arc<dyn ExecutionProvider> = Arc::new(cpu);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: cpu.clone(),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu)
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let before = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    let mut visits = 0;
+    let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::new(),
+            order: DeviceHostTrialOrder::HostThenDevice,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &OnnxLoadLimits::default(),
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |_| {
+            visits += 1;
+            Ok(DeviceCoverVisit::Decline)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        OPTIONAL_DEVICE_FIRST_PROBES.get() - before,
+        1,
+        "a modeled rejection is not an admitted Host-first cover"
+    );
+    assert_eq!(visits, 1, "do not revisit the identical rejected cover");
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
+    check_raw_recovery_after_a_host_first_decline(false);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn raw_recovery_keeps_confirmed_cuts_before_a_host_first_decline() {
+    check_raw_recovery_after_a_host_first_decline(true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_raw_recovery_after_a_host_first_decline(accepted_first: bool) {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "known-declined-device-cut",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, _, stats) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the fixture and these hooks match its C ABI.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_all_profile_nodes\0")
+            .unwrap()();
+        image
+            .get::<unsafe extern "C" fn(u8)>(b"fixture_decline_raw_only_node\0")
+            .unwrap()(0);
+    }
+    let counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let count = || {
+        let mut stats = [0; 3];
+        unsafe { counts(stats.as_mut_ptr()) };
+        stats
+    };
+
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [x, z, y, positive, result] = ["x", "z", "y", "positive", "result"]
+        .map(|name| graph.create_named_value(name, DataType::Float32, static_shape([4])));
+    graph.set_inputs(vec![x, z]);
+    graph.set_outputs(vec![y, result]);
+    let mut raw_only = Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]);
+    raw_only.name = "raw_only".into();
+    let supported = Node::new(NodeId(0), "Neg", vec![Some(z)], vec![positive]);
+    let (accepted, declined) = if accepted_first {
+        let accepted = graph.insert_node(supported);
+        (accepted, graph.insert_node(raw_only))
+    } else {
+        let declined = graph.insert_node(raw_only);
+        (graph.insert_node(supported), declined)
+    };
+    let tail = graph.insert_node(Node::new(
+        NodeId(0),
+        "Relu",
+        vec![Some(positive)],
+        vec![result],
+    ));
+    assert_eq!(
+        graph.topological_order().unwrap()[0],
+        if accepted_first { accepted } else { declined }
+    );
+    let cache = GraphViewCache::build(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let claim = |node| {
+        let index = view.node_index(node).unwrap();
+        SourceRegionClaim::from_membership(&view, &[index], |id| id == index)
+    };
+    let mut host = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    host.device = DeviceId::cpu();
+    host.host_model_paths = Some(ModelPathLog::default());
+    host.host_offers = Some(vec![claim(tail)]);
+    host.host_retained_offers = Some(vec![claim(tail), claim(declined)]);
+    let host = ProviderPlacement {
+        ep: EpId(0),
+        provider: Arc::new(host),
+    };
+    let device = ProviderPlacement {
+        ep: EpId(1),
+        provider: Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), host.provider.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        ),
+    };
+    let graph = Arc::new(graph);
+    let mut remaining = 3;
+    let mut cover = None;
+    let before = count();
+    SessionPlan::visit_pinned_device_host_covers(
+        &graph,
+        &weights(),
+        [&host, &device],
+        PinnedDeviceHostAssignment::Trial {
+            owners: &HashMap::from([(tail, host.ep)]),
+            order: DeviceHostTrialOrder::HostThenDevice,
+        },
+        &DeviceBuild {
+            shared_weights: None,
+            limits: &OnnxLoadLimits::default(),
+            model_path: None,
+            preparation: crate::PreparationOptions::DISABLED,
+            log_growing_symbols: false,
+            resources: None,
+        },
+        &mut remaining,
+        |_, _| true,
+        |plan| {
+            cover = Some(plan);
+            Ok(false)
+        },
+    )
+    .unwrap();
+    let cover = cover.expect("raw recovery must finish within three optional probes");
+    assert_eq!(cover.node_placement[&declined], host.ep);
+    assert_eq!(cover.node_placement[&tail], host.ep);
+    assert_eq!(cover.node_placement[&accepted], device.ep);
+    assert_eq!(remaining, 0);
+    let after = count();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        if accepted_first { [2, 3, 0] } else { [3, 3, 0] },
+        "reuse the accepted exact prefix, or refund and confirm the untried suffix"
+    );
+    assert_eq!(stats()[3], 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn governed_device_cover_compares_effective_capacity_without_a_caller_ceiling() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "cohort-effective-device-capacity",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "priced-relu");
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cpu = linked_compile_only_cpu(&weights, limits);
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let mut graph = build_chain(&["Relu"]);
+    for id in graph.values().keys().collect::<Vec<_>>() {
+        graph.value_mut(id).set_shape(static_shape([1]));
+    }
+    let (_, model) = relu_cover_calibration();
+    for (capacity, remaining, ceiling, expected) in [
+        (8, 16, 8, EpId(1)),
+        (7, 16, 7, EpId(0)),
+        (16, 7, 7, EpId(0)),
+    ] {
+        let candidates = vec![
+            EpCandidate::from_provider(EpId(0), cpu.clone()),
+            EpCandidate::new(
+                EpId(1),
+                device.clone(),
+                EpHardwareProfile::new("bounded Device").with_memory_capacity_bytes(capacity),
+            )
+            .with_remaining_device_bytes(remaining),
+        ];
+        let plan = PlacementPlanner::new(candidates)
+            .with_cost_model(model.clone())
+            .plan_for_session(
+                &graph,
+                Some(&weights),
+                &limits,
+                Some(crate::placement::SessionRegionPlanning {
+                    weights: &weights,
+                    model_path: None,
+                    preparation: crate::PreparationOptions::DISABLED,
+                    compare_unpinned_covers: true,
+                }),
+            )
+            .expect("choose a complete cover using the tighter effective Device ceiling");
+        let [region] = plan.heterogeneous.partitions.as_slice() else {
+            panic!("the source has one whole region");
+        };
+        assert_eq!(region.ep, expected);
+        assert_eq!(region.is_compiled_device(), expected == EpId(1));
+        assert_eq!(plan.selected_by_region_cost, expected == EpId(1));
+        assert_eq!(plan.ep_summaries[1].budget_bytes, Some(ceiling));
+        assert_eq!(stats()[3], 0);
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -23322,6 +26416,96 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
     }
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
 
+    for (ceiling, expected_owner) in [(8, EpId(0)), (7, EpId(1))] {
+        let compiled_before = relu_stats()[3];
+        let order = crate::ExecutionProviderOrder::new(relu.clone()).then(cpu.clone());
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(PlacementControl::new().max_device_bytes(EpId(0), ceiling))
+            .build()
+            .expect("search priority covers for an assignment that fits the Device ceiling");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [part] = plan.partitions.as_slice() else {
+            panic!("budget checks must preserve the eligible whole offer");
+        };
+        assert_eq!(part.ep, expected_owner);
+        assert_eq!(part.is_compiled_device(), expected_owner == EpId(0));
+        assert!(plan.transfers.is_empty());
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+        drop(session);
+        assert_eq!(
+            relu_stats()[3] - compiled_before,
+            usize::from(expected_owner == EpId(0))
+        );
+        assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+
+    for (ceiling, expected_owner) in [(8, EpId(1)), (7, EpId(0))] {
+        let compiled_before = relu_stats()[3];
+        let mut priced = crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(relu.clone()))
+            .option("optimization", "none")
+            .placement_cost_model(model.clone())
+            .placement_control(PlacementControl::new().max_device_bytes(EpId(1), ceiling))
+            .build()
+            .expect("price only covers within the modeled Device ceiling");
+        let report = priced.placement_plan().unwrap();
+        assert_eq!(report.selected_by_region_cost, expected_owner == EpId(1));
+        let [part] = report.heterogeneous.partitions.as_slice() else {
+            panic!("expected a whole cover");
+        };
+        assert_eq!(part.ep, expected_owner);
+        assert_eq!(part.is_compiled_device(), expected_owner == EpId(1));
+        let x = Tensor::from_f32(&[1], &[-3.]).unwrap();
+        assert_eq!(priced.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+        drop(priced);
+        assert_eq!(
+            relu_stats()[3] - compiled_before,
+            usize::from(expected_owner == EpId(1))
+        );
+        assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+
+    let no_cover_host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(
+                    weights.clone(),
+                    OnnxLoadLimits::default(),
+                ),
+                op: "Neg",
+                requires_retained: false,
+                compiled: Arc::new(Default::default()),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let device = Arc::new(
+        crate::PluginExecutionProvider::new(relu.spec().clone(), no_cover_host.clone())
+            .unwrap()
+            .with_mixed_device_placement(0)
+            .unwrap(),
+    );
+    let compiled_before = relu_stats()[3];
+    let no_fit = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(crate::ExecutionProviderOrder::new(device).then(no_cover_host))
+        .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 7))
+        .build();
+    assert!(matches!(
+        no_fit,
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("No confirmed Device/Host cover fits")
+                && placement_summary.contains("exceeds its budget of 7 bytes")
+    ));
+    assert_eq!(relu_stats()[3], compiled_before);
+    assert_eq!(relu_ledger.used(nxrt_memory_api::Tier::Device), 0);
+
     let (_uncertified_dir, path, uncertified, _, uncertified_stats) =
         make_device("cohort-uncertified", "priced-relu");
     // SAFETY: this test owns the image; this setter changes only its
@@ -23385,6 +26569,54 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         before_certification,
         "accepted priority covers must not consult later Device certification"
     );
+
+    if crate::session_build::hetero_placement_env_enabled(true) {
+        let mut source = build_chain(&["Relu", "Relu"]);
+        for id in source.values().keys().collect::<Vec<_>>() {
+            source.value_mut(id).set_shape(static_shape([1]));
+        }
+        let head = source.topological_order().unwrap()[0];
+        let declined = crate::InferenceSession::builder()
+            .model_graph(source, weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(uncertified.clone()).then(cpu.clone()),
+            )
+            .placement_control(
+                PlacementControl::new()
+                    .pin_region(crate::RegionSelector::Nodes([head].into()), EpId(0))
+                    .max_device_bytes(EpId(0), 7),
+            )
+            .build();
+        assert!(
+            matches!(declined, Err(SessionError::UnsupportedOp { .. })),
+            "a Device without independent Compile keeps its compatibility diagnostic"
+        );
+        assert_eq!(capability_calls(&image), 0);
+    }
+
+    let before_certification = unsafe { uncertified_queries() };
+    let compiled_before = uncertified_stats()[3];
+    let mut selected = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(uncertified.clone()).then(cpu.clone()),
+        )
+        .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 7))
+        .build()
+        .expect("an over-budget whole assignment cannot block the next priority offer");
+    let [region] = selected.heterogeneous_plan().unwrap().partitions.as_slice() else {
+        panic!("expected the whole Host offer");
+    };
+    assert_eq!(region.ep, EpId(1));
+    assert!(!region.is_compiled_device());
+    let input = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(
+        selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [3.]
+    );
+    assert_eq!(unsafe { uncertified_queries() }, before_certification);
+    assert_eq!(capability_calls(&image), 0);
+    assert_eq!(uncertified_stats()[3], compiled_before);
 
     let before_uncertified = |order| {
         crate::InferenceSession::builder()
@@ -24051,6 +27283,15 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
         },
         "plugin_ordered_regions.c",
     );
+    // SAFETY: the per-test image owns this synchronous three-slot counter.
+    let image = unsafe { libloading::Library::new(&path) }.unwrap();
+    let read_counts =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut result = [0; 3];
+        unsafe { read_counts(result.as_mut_ptr()) };
+        result
+    };
     let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -24094,6 +27335,7 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     let result = build(control.clone());
     if !crate::session_build::hetero_placement_env_enabled(true) {
         assert!(result.is_err());
+        assert!(build(control.clone().max_device_bytes(EpId(1), 8)).is_err());
         assert_eq!(stats()[3], 0);
         assert_eq!(host_compiles.load(Ordering::SeqCst), 0);
         return;
@@ -24122,12 +27364,58 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
     drop(session);
     assert_eq!(stats()[3], 2);
     assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    let before_rejection = counts();
+    let before_host_probes = HOST_FIRST_SPLIT_QUERIES.get();
+    let before_device_probes = OPTIONAL_DEVICE_FIRST_PROBES.get();
+    for control in [
+        control.clone(),
+        control
+            .clone()
+            .pin_region(crate::RegionSelector::Nodes([middle].into()), EpId(1))
+            .pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(0)),
+    ] {
+        let over_budget = build(control.max_device_bytes(EpId(1), 7));
+        assert!(matches!(
+            over_budget,
+            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+                if placement_summary.contains("required Device/Host assignment already exceeds")
+                    && placement_summary.contains("requires 8 bytes")
+                    && placement_summary.contains("exceeds its budget of 7 bytes")
+        ));
+    }
+    assert_eq!(
+        counts(),
+        before_rejection,
+        "required ownership is over budget before capability"
+    );
+    assert_eq!(HOST_FIRST_SPLIT_QUERIES.get(), before_host_probes);
+    assert_eq!(OPTIONAL_DEVICE_FIRST_PROBES.get(), before_device_probes);
+    assert_eq!(stats()[3], 2);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    let mut budgeted = build(control.clone().max_device_bytes(EpId(1), 8))
+        .expect("an exact-fit ceiling must keep both partial pins and complete the remainder");
+    let plan = budgeted.heterogeneous_plan().unwrap();
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([
+            (first, EpId(1)),
+            (bridge, EpId(0)),
+            (middle, EpId(1)),
+            (tail, EpId(0))
+        ])
+    );
+    assert_eq!(plan.transfers.len(), 3);
+    assert_eq!(budgeted.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [0.]);
+    drop(budgeted);
+    assert_eq!(stats()[3], 4);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 4);
     assert!(matches!(
         build(control.pin_region(crate::RegionSelector::Nodes([tail].into()), EpId(1))),
         Err(SessionError::UnsupportedOp { .. })
     ));
-    assert_eq!(stats()[3], 2, "cannot move pinned work to Host");
-    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(stats()[3], 4, "cannot move pinned work to Host");
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 4);
     let missing_host = PlacementControl::new()
         .pin_region(crate::RegionSelector::Nodes([middle].into()), EpId(1))
         .pin_region(
@@ -24143,8 +27431,8 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
                 && placement_summary.contains("no complete closed cover")),
         "{error}"
     );
-    assert_eq!(stats()[3], 2);
-    assert_eq!(host_compiles.load(Ordering::SeqCst), 2);
+    assert_eq!(stats()[3], 4);
+    assert_eq!(host_compiles.load(Ordering::SeqCst), 4);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
     let (pinned, owner) = if requires_retained {
         (first, EpId(1))
@@ -24218,7 +27506,7 @@ fn check_one_sided_split_recovery(requires_retained: bool) {
         assert_eq!(extra_stats()[3], 0);
         assert_eq!(extra_ledger.used(nxrt_memory_api::Tier::Device), 0);
     }
-    let expected = if requires_retained { 4 } else { 10 };
+    let expected = if requires_retained { 6 } else { 12 };
     assert_eq!(stats()[3], expected);
     assert_eq!(host_compiles.load(Ordering::SeqCst), expected);
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
@@ -24276,6 +27564,31 @@ fn split_remainder_host_selection_honors_pins_and_can_defer_optional_work() {
     )
     .unwrap();
     assert_eq!(attempts, [vec![optional, pinned], vec![pinned]]);
+
+    // Deduplicating only at the visitor still lets the repeated fused cut
+    // exhaust the trial allowance before reaching the pinned singleton.
+    let mut offers = vec![claim(&[optional, pinned]); 80];
+    offers.push(claim(&[pinned]));
+    attempts.clear();
+    visit_pinned_host_cuts(
+        &ports,
+        &host,
+        &HashSet::from([device]),
+        &[pinned],
+        &offers,
+        |regions| {
+            let nodes: Vec<_> = regions.into_iter().flat_map(|part| part.nodes).collect();
+            let keep_searching = nodes != [pinned];
+            attempts.push(nodes);
+            Ok(keep_searching)
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        attempts,
+        [vec![optional, pinned], vec![pinned]],
+        "repeated Host cuts must not hide a distinct Device complement"
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -24673,6 +27986,15 @@ fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports(
 
     let mut unknown_rank = graph.clone();
     unknown_rank.value_mut(private).clear_shape();
+    let mut session = build(unknown_rank).expect("a whole Device program owns private tensor rank");
+    assert!(session.graph().value(private).tensor_shape().is_none());
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [6., 2.]
+    );
+    drop(session);
+    assert_eq!(stats(&image), [2, 2, 2]);
+
     let mut container = graph.clone();
     container
         .value_mut(private)
@@ -24682,14 +28004,12 @@ fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports(
             )),
             ..Default::default()
         }));
-    for invalid in [unknown_rank, container] {
-        assert!(matches!(
-            validate_device_source(&invalid, &device),
-            Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
-                if placement_summary.contains("must be a tensor with known rank")
-        ));
-        assert!(build(invalid).is_err());
-    }
+    assert!(matches!(
+        validate_device_source(&container, &device),
+        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary })
+            if placement_summary.contains("must be a tensor")
+    ));
+    assert!(build(container).is_err());
     let mut unknown_weight = graph.clone();
     let weight = unknown_weight.create_named_value("weight", DataType::Float32, static_shape([2]));
     unknown_weight.set_initializer(weight, inline_f32(&[2], &[0., 0.]));
@@ -24702,7 +28022,7 @@ fn static_whole_device_accepts_private_symbolic_geometry_but_not_symbolic_ports(
     assert!(build(unknown_weight).is_err());
     assert_eq!(
         stats(&image),
-        [1, 1, 1],
+        [2, 2, 2],
         "invalid boundaries do not reach the factory"
     );
 

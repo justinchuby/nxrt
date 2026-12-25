@@ -3,10 +3,12 @@
 #include "../../../nxrt-ep-api/include/nxrt_ep_extensions.h"
 
 static bool allow_record;
+static bool disable_streams;
 static size_t declined_recordings, graph_replays;
 static bool independent_enabled = true;
 static size_t independent_queries;
 void fixture_allow_recording(uint8_t allowed) { allow_record = allowed != 0; }
+void fixture_disable_device_streams(void) { disable_streams = true; }
 void fixture_recording_stats(size_t *out) {
     out[0] = declined_recordings;
     out[1] = graph_replays;
@@ -148,7 +150,7 @@ static OrtStatus *governed(const void *memory, const char *name,
     CHECK(nxrt_ep_create_governed_factory_v1(
         memory, queues || dynamic_scratch || deferred_negates || deferred_relu || allow_record || fail_deferred_compile || synchronous_deferred || stream_change
             ? "ordered" : name, base, out));
-    if (stream_change && factory_calls == 2) (*out)->IsStreamAware = NULL;
+    if (disable_streams || (stream_change && factory_calls == 2)) (*out)->IsStreamAware = NULL;
     if (queues) (*out)->CreateSyncStreamForDevice = create_queue;
     if (synchronous_deferred) {
         (*out)->IsStreamAware = NULL;

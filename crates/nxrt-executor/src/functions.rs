@@ -1,16 +1,14 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use nxrt_ep_api::{EpId, ExecutionProvider, KernelMatch};
+use nxrt_ep_api::abi::NativeLeafSingleton;
+use nxrt_ep_api::{EpId, ExecutionProvider};
 use nxrt_ir::{Graph, ModelFunction, ModelFunctionKey, Node, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, function_inline::IrFunctionExpansionBudget};
 
-use crate::{PreparationError, Result, UnsupportedOperator};
+use crate::{PreparationError, Result};
 
-/// One caller-supplied provider participating in node coverage and legalization.
-///
-/// The order of a `&[ProviderPlacement]` is the priority order: the first entry
-/// that supports a node wins that node.
+/// One caller-supplied provider slot for placement and source legalization.
 #[derive(Clone)]
 pub struct ProviderPlacement {
     /// Runtime-local identity, used to key partitions and the execution map.
@@ -23,58 +21,6 @@ pub struct ProviderPlacement {
 pub use nxrt_ep_api::capability::{
     MANAGED_STRING_DEVICE_DECLINE, node_capability, node_capability_at_opset, uses_managed_strings,
 };
-
-/// Assign every node to the highest-priority provider that supports it.
-///
-/// Returns an error naming the first node no provider can run, so placement
-/// fails before any execution.
-pub fn assign_nodes(
-    graph: &Graph,
-    providers: &[ProviderPlacement],
-    executor_owns_node: fn(&Node) -> bool,
-) -> Result<HashMap<NodeId, EpId>> {
-    let mut placement = HashMap::new();
-    for (node_id, node) in graph.nodes().iter() {
-        if let [provider] = providers
-            && executor_owns_node(node)
-        {
-            placement.insert(node_id, provider.ep);
-            continue;
-        }
-        let mut declines = Vec::new();
-        let chosen = providers.iter().find(|slot| {
-            match node_capability(graph, node, slot.provider.as_ref()) {
-                KernelMatch::Supported { .. } => true,
-                KernelMatch::Unsupported { reason } => {
-                    declines.push((slot.provider.name(), reason));
-                    false
-                }
-            }
-        });
-        match chosen {
-            Some(slot) => {
-                placement.insert(node_id, slot.ep);
-            }
-            None => {
-                let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
-                let providers = declines
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let reason = declines
-                    .iter()
-                    .map(|(name, reason)| format!("{name}: {reason}"))
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                return Err(
-                    UnsupportedOperator::new(node, node_id, opset, providers, reason).into(),
-                );
-            }
-        }
-    }
-    Ok(placement)
-}
 
 fn model_function_key(node: &Node) -> ModelFunctionKey {
     ModelFunctionKey::from_node(node)
@@ -124,27 +70,40 @@ fn declined_function_calls(
     graph: &Graph,
     providers: &[&dyn ExecutionProvider],
     executor_owns_node: fn(&Node) -> bool,
-) -> Vec<NodeId> {
+    for_placement: bool,
+) -> Result<Vec<NodeId>> {
     if graph.model_functions.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    graph
-        .nodes()
-        .iter()
-        .filter_map(|(id, node)| {
-            if (providers.len() == 1 && executor_owns_node(node))
-                || !graph
-                    .model_functions
-                    .contains_key(&model_function_key(node))
-            {
-                return None;
-            }
-            (!providers
+    let mut declined = Vec::new();
+    for (id, node) in graph.nodes().iter() {
+        if (providers.len() == 1 && executor_owns_node(node))
+            || !graph
+                .model_functions
+                .contains_key(&model_function_key(node))
+        {
+            continue;
+        }
+        let supported = if for_placement {
+            let singleton = NativeLeafSingleton::new(graph, id).ok_or_else(|| {
+                PreparationError::Internal(format!(
+                    "function fallback lost the source singleton for node #{}; retry legalization from the original graph",
+                    id.0,
+                ))
+            })?;
+            providers
                 .iter()
-                .any(|&provider| node_capability(graph, node, provider).is_supported()))
-            .then_some(id)
-        })
-        .collect()
+                .any(|&provider| singleton.offer(provider).is_ok())
+        } else {
+            providers
+                .iter()
+                .any(|&provider| node_capability(graph, node, provider).is_supported())
+        };
+        if !supported {
+            declined.push(id);
+        }
+    }
+    Ok(declined)
 }
 
 fn value_by_name(graph: &Graph, name: &str) -> Option<ValueId> {
@@ -236,6 +195,7 @@ fn register_node_subgraphs(graph: &mut Graph, node_id: NodeId) {
 #[derive(Clone, Copy)]
 enum FunctionBodyScope<'a> {
     WithSubgraphs,
+    Placement,
     StraightLineHost(&'a str),
     BudgetOnly(&'a HashSet<NodeId>),
 }
@@ -465,7 +425,12 @@ fn legalize_function_fallbacks(
     let mut changed = false;
     let mut expansion_depths = HashMap::new();
     for iteration in 0..=max_iterations {
-        let mut declined = declined_function_calls(graph, providers, executor_owns_node);
+        let mut declined = declined_function_calls(
+            graph,
+            providers,
+            executor_owns_node,
+            matches!(scope, FunctionBodyScope::Placement),
+        )?;
         if depth == 0
             && let FunctionBodyScope::BudgetOnly(retained) = scope
         {
@@ -680,7 +645,7 @@ pub fn legalize_for_placement(
             &mut budget,
             0,
             executor_owns_node,
-            FunctionBodyScope::WithSubgraphs,
+            FunctionBodyScope::Placement,
         )?
     } else {
         false

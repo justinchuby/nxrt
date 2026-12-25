@@ -1272,6 +1272,8 @@ impl SessionBuilder {
     /// `admit_resources` checks memory and residency for complete alternatives
     /// before requesting missing lowered-work estimates or pricing. It must
     /// not compile, mutate providers, or reserve resources for a trial cover.
+    /// With partial pins, discovery may retry around the pinned nodes if no
+    /// complete cover reached `admit_resources`. A veto never starts a retry.
     /// Inspect the result with `heterogeneous_plan` and `lowered_cover_cost`.
     pub fn compiled_host_placement(
         mut self,
@@ -1690,6 +1692,9 @@ impl SessionBuilder {
                 order: &providers,
                 cpu_fallback: self.cpu_fallback_provider.as_deref(),
                 require_cuda: self.runtime_policy.require_cuda,
+                whole_device_offers_only: ep_context_config.enable,
+                primary_cache_requested: self.ep_context_cache_dir.is_some()
+                    && parameter_inputs.is_empty(),
                 model_path: model_path.as_deref(),
             }),
         )?;
@@ -2037,14 +2042,15 @@ impl SessionBuilder {
             model_path,
             candidates,
             &self.load_limits,
-            control.clone(),
+            hetero::HostOfferConstraints::Resolve(control.clone()),
             preparation,
+            hetero::HostPinReservations::FixedOwnership,
             |_, _| true,
         )
         .map_err(&with_resource_context)?;
         let allow_split = session_build::hetero_placement_env_enabled(true);
         let selected = offers
-            .search_with_policy(model, control, allow_split, admit_resources)
+            .search_with_policy(model, control, allow_split, true, admit_resources)
             .map_err(with_resource_context)?;
         match resources {
             Some(resources) => selected.into_session_with_resources(resources),
@@ -2312,6 +2318,8 @@ struct ConversionProviders<'a> {
     order: &'a ExecutionProviderOrder,
     cpu_fallback: Option<&'a dyn nxrt_ep_api::ExecutionProvider>,
     require_cuda: bool,
+    whole_device_offers_only: bool,
+    primary_cache_requested: bool,
     model_path: Option<&'a Path>,
 }
 
@@ -2433,6 +2441,8 @@ fn prepare_cpu_graph(
             order: &order,
             cpu_fallback: None,
             require_cuda: false,
+            whole_device_offers_only: false,
+            primary_cache_requested: false,
             model_path: None,
         }),
     )?;
@@ -2506,6 +2516,8 @@ fn changed_provider_decline(
     } else {
         None
     };
+    let whole_device_offers_only = providers.whole_device_offers_only;
+    let primary_cache_requested = providers.primary_cache_requested;
     let providers = std::iter::once(order.primary.as_ref())
         .chain(additional.iter().map(AsRef::as_ref))
         .chain(fallback)
@@ -2519,28 +2531,69 @@ fn changed_provider_decline(
                       node: &nxrt_ir::Node,
                       opset|
      -> std::result::Result<(), String> {
-        let leaf = nxrt_executor::node_capability_at_opset(scope, node, opset, provider);
-        if leaf.is_supported() {
-            return Ok(());
-        }
+        let singleton =
+            nxrt_ep_api::abi::NativeLeafSingleton::new(scope, node.id()).ok_or_else(|| {
+                format!(
+                    "node #{} has no live source singleton; retain the source opset",
+                    node.id().0
+                )
+            })?;
+        let leaf_decline = match singleton.offer_at_opset(provider, opset) {
+            Ok(_) => return Ok(()),
+            Err(decline) => decline.into_reason(),
+        };
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
-                nxrt_ep_api::SourceRegionClaim::query(provider, scope, &initializers, model_path)
-                    .map(|regions| {
-                        regions
-                            .into_iter()
-                            .flat_map(|region| region.node_ids)
-                            .collect::<std::collections::HashSet<_>>()
-                    })
-                    .map_err(|error| error.to_string())
+                let claimed: nxrt_ep_api::Result<std::collections::HashSet<_>> =
+                    if (whole_device_offers_only || (index == 0 && primary_cache_requested))
+                        && let Some(plugin) = plugin_provider::resident_device_plugin(provider)
+                    {
+                        // Explicit export and a disk cache miss cannot compile
+                        // partial Device cuts.
+                        plugin
+                            .strict_device_region_offers(scope, &initializers, model_path, &[])
+                            .map(|offers| {
+                                offers
+                                    .iter()
+                                    .flat_map(|offer| offer.claim().node_ids.iter().copied())
+                                    .collect()
+                            })
+                    } else {
+                        nxrt_ep_api::SourceRegionClaim::query(
+                            provider,
+                            scope,
+                            &initializers,
+                            model_path,
+                        )
+                        .and_then(|mut regions| {
+                            if !regions.is_empty() && provider.host_region_compiler().is_some() {
+                                // Host extraction uses the source boundary, not
+                                // the runtime ports of a privately lowered graph.
+                                let cache = nxrt_ir::GraphViewCache::build(scope)?;
+                                let view = nxrt_ir::GraphView::new(scope, &cache);
+                                let ports = nxrt_ep_api::abi::OrtGraphView::new(&view);
+                                regions.retain(|region| {
+                                    let members = region.node_ids.as_slice();
+                                    ports.closed_source_ports(region)
+                                        && (members.len() == 1
+                                            || ports.source_regions_are_schedulable([members]))
+                                });
+                            }
+                            Ok(regions
+                                .into_iter()
+                                .flat_map(|region| region.node_ids)
+                                .collect())
+                        })
+                    };
+                claimed.map_err(|error| error.to_string())
             });
         match claimed {
             Ok(nodes) if nodes.contains(&node.id()) => return Ok(()),
             Err(error) => return Err(format!("could not query source graph claims: {error}")),
             Ok(_) => {}
         }
-        Err(leaf.reason().unwrap_or("no actionable claim reason").into())
+        Err(leaf_decline.into_owned())
     };
     for changed in &report.changed_nodes {
         let Some((scope, node)) = changed

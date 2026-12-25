@@ -3541,6 +3541,14 @@ pub trait ExecutionProvider: Send + Sync {
         false
     }
 
+    /// Require closed region offers when placing ordinary source graph work.
+    /// The planner must not use standalone kernel capability as a substitute
+    /// for an offer. Direct dispatch and executor artifacts have separate
+    /// contracts. Legacy leaf providers leave this unset.
+    fn requires_closed_source_regions(&self) -> bool {
+        false
+    }
+
     /// Optional downcasting seam for session-level wrapper inspection (e.g.
     /// host-side EPContext cache key derivation).
     fn as_any(&self) -> Option<&dyn std::any::Any> {

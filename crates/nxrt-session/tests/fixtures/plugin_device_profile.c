@@ -34,6 +34,9 @@ void fixture_offer_neg_pair_only_on_source(void) {
 size_t fixture_neg_pair_confirmations(void) { return neg_pair_confirmations; }
 static bool offer_all_profile_nodes;
 void fixture_offer_all_profile_nodes(void) { offer_all_profile_nodes = true; }
+static bool offer_reordered_owned_remainder;
+static int device_proposals;
+void fixture_offer_reordered_owned_remainder(void) { offer_reordered_owned_remainder = true; }
 static bool decline_raw_only_node;
 static bool malformed_raw_only_node;
 void fixture_decline_raw_only_node(uint8_t malformed) {
@@ -47,6 +50,15 @@ static size_t priced_split_claims;
 void fixture_fail_priced_split(uint8_t fail) { fail_priced_split = fail != 0; }
 size_t fixture_priced_split_claims(void) { return priced_split_claims; }
 static bool duplicate_deferred_claim;
+void fixture_offer_duplicate_nodes(void) { duplicate_deferred_claim = true; }
+static bool host_requires_single_node;
+void fixture_require_single_host_node(void) { host_requires_single_node = true; }
+static bool offer_retained_neg_identity;
+void fixture_offer_retained_neg_identity(void) { offer_retained_neg_identity = true; }
+void fixture_offer_retained_neg_identity_with_hints(void) {
+    offer_retained_neg_identity = true;
+    offer_all_profile_nodes = true;
+}
 static size_t factory_calls, capability_calls, compile_calls;
 void fixture_build_stats(size_t *counts) {
     counts[0] = factory_calls;
@@ -191,6 +203,20 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
+    if (offer_reordered_owned_remainder) {
+        OrtNodeFusionOptions owns = {ORT_API_VERSION, true};
+        if (device_proposals && count >= 2) {
+            const OrtNode *reversed[] = {nodes[1], nodes[0]};
+            return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, reversed, 2, &owns);
+        }
+        if (count == 1) {
+            const char *op = NULL;
+            CHECK(api->Node_GetOperatorType(nodes[0], &op));
+            if (!strcmp(op, "Add"))
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, nodes, 1, &owns);
+        }
+        return NULL;
+    }
     if (decline_raw_only_node && count == 1) {
         const char *name = NULL;
         CHECK(api->Node_GetName(nodes[0], &name));
@@ -232,6 +258,31 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     if (duplicate_deferred_claim && count > 0) {
         const OrtNode *repeated[] = {nodes[0], nodes[0]};
         return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, repeated, 2, NULL);
+    }
+    if (mode == 17 && host_requires_single_node && count != 1)
+        return NULL;
+    if (mode == 20 && offer_retained_neg_identity) {
+        const OrtNode *pair[2] = {NULL, NULL};
+        const OrtNode *seed = NULL;
+        const OrtNode *remainder_neg = NULL;
+        for (size_t i = 0; i < count; ++i) {
+            const char *name = NULL;
+            CHECK(api->Node_GetName(nodes[i], &name));
+            if (!name) continue;
+            if (!strcmp(name, "seed")) seed = nodes[i];
+            if (!strcmp(name, "paired_neg")) pair[0] = nodes[i];
+            if (!strcmp(name, "paired_identity")) pair[1] = nodes[i];
+            if (!strcmp(name, "remainder_neg")) remainder_neg = nodes[i];
+            if (!strcmp(name, "independent") || (device_proposals && !strcmp(name, "hinted_relu")))
+                CHECK(api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &nodes[i], 1, NULL));
+        }
+        if (seed)
+            return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &seed, 1, NULL);
+        if (remainder_neg)
+            CHECK(api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, &remainder_neg, 1, NULL));
+        if (pair[0] && pair[1])
+            return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, pair, 2, NULL);
+        return NULL;
     }
     if (mode == 17 || mode == 19 || mode == 20) {
         for (size_t i = 0; i < count; ++i) {
@@ -842,7 +893,8 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
     OrtStatus *status = api->Graph_GetNumNodes(graphs[0], &nodes);
     if (status)
         return status;
-    if (nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19 || mode == 20) ? 1 : 2))
+    bool retained_pair = mode == 20 && offer_retained_neg_identity && nodes == 2;
+    if (!retained_pair && nodes != (mode == 10 ? 4 : (mode == 6 || mode == 17 || mode == 19 || mode == 20) ? 1 : 2))
         return api->CreateStatus(ORT_FAIL, "fixture compiled region had the wrong node count");
     if (mode == 13)
         CHECK(check_model_path(graphs[0], 0));
@@ -888,10 +940,16 @@ static OrtStatus *compile(OrtEp *ep, const OrtGraph **graphs, const OrtNode **fu
             return api->CreateStatus(ORT_FAIL, "explicit output changed");
     }
     if (mode == 20) {
-        const OrtNode *node;
+        const OrtNode *region_nodes[2];
         const char *op;
-        CHECK(api->Graph_GetNodes(graphs[0], &node, 1));
-        CHECK(api->Node_GetOperatorType(node, &op));
+        CHECK(api->Graph_GetNodes(graphs[0], region_nodes, nodes));
+        CHECK(api->Node_GetOperatorType(region_nodes[0], &op));
+        if (retained_pair) {
+            const char *tail;
+            CHECK(api->Node_GetOperatorType(region_nodes[1], &tail));
+            if (strcmp(op, "Neg") || strcmp(tail, "Identity"))
+                return api->CreateStatus(ORT_FAIL, "expected Neg followed by Identity");
+        }
         packed_projection = !strcmp(op, "MulMat");
     }
     if (mode == 3 || mode == 6 || mode == 7 || packed_projection) {
@@ -1021,6 +1079,8 @@ static OrtStatus *create_ep(OrtEpFactory *factory, const OrtHardwareDevice *cons
                             const OrtSessionOptions *options, const OrtLogger *logger, OrtEp **ep) {
     int staged = 0;
     CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.staged_device_partitions", &staged));
+    if (offer_reordered_owned_remainder || offer_retained_neg_identity)
+        CHECK(api->HasSessionConfigEntry(options, "nxrt.internal.device_region_proposals_only", &device_proposals));
     if (staged != (mode == 6 || mode == 22))
         return api->CreateStatus(ORT_FAIL, "staged profile marker disagreed with the fixture mode");
     if (mode != 17 && count == 1 && api->HardwareDevice_Type(devices[0]) == OrtHardwareDeviceType_CPU)

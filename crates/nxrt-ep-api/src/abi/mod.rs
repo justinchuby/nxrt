@@ -9,6 +9,7 @@
 /// Both import and export reject deeper structures before recursive traversal.
 pub const MAX_GRAPH_NESTING: usize = 128;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::path::Path;
@@ -466,6 +467,125 @@ pub enum NativeLeafRegionOffers {
     WholeGraph,
     /// Closed regions formed from the available, admitted nodes.
     Partial(Vec<crate::SourceRegionClaim>),
+}
+
+/// Caller policy before the legacy adapter checks provider capability.
+pub enum NativeLeafNodePolicy {
+    /// Ask the provider for standalone kernel support.
+    ProbeProvider,
+    /// The caller's executor owns this structural node, not the provider.
+    ExecutorOwned,
+    /// Leave the node uncovered with the caller's reason.
+    Excluded(Cow<'static, str>),
+}
+
+pub const CLOSED_SOURCE_REGION_REQUIRED: &str = "requires a closed source region; supply a compatible offer or select a provider with standalone kernels";
+
+/// Prepared artifacts and interchange markers need their provider's runtime
+/// diagnostics; they are not ordinary source work.
+pub fn uses_runtime_leaf_compatibility(node: &Node) -> bool {
+    node.has_runtime_artifact()
+        || node.domain() == nxrt_ir::RUNTIME_DOMAIN
+        || nxrt_ir::is_ep_context_op(&node.op_type, node.domain())
+}
+
+/// Distinguish a source-policy refusal from a provider's standalone decline.
+#[derive(Debug)]
+pub enum NativeLeafDecline {
+    ClosedSourceRequired,
+    Provider(Cow<'static, str>),
+}
+
+impl NativeLeafDecline {
+    pub fn into_reason(self) -> Cow<'static, str> {
+        match self {
+            Self::ClosedSourceRequired => CLOSED_SOURCE_REGION_REQUIRED.into(),
+            Self::Provider(reason) => reason,
+        }
+    }
+}
+
+/// One source singleton that legacy providers may offer for independent scoring.
+pub struct NativeLeafSingleton<'graph> {
+    graph: &'graph Graph,
+    node: &'graph Node,
+}
+
+/// A provider's accepted compatibility singleton. Membership and ordered
+/// ports are fixed by the borrowed source graph, without allocating a boundary
+/// for a caller that only needs admission.
+pub struct NativeLeafSingletonOffer<'graph> {
+    graph: &'graph Graph,
+    node: NodeId,
+}
+
+impl<'graph> NativeLeafSingleton<'graph> {
+    /// Bind one live source node for independent compatibility offers.
+    pub fn new(graph: &'graph Graph, node: NodeId) -> Option<Self> {
+        Some(Self {
+            graph,
+            node: graph.try_node(node)?,
+        })
+    }
+
+    /// Ask the provider for a standalone compatibility offer, not a compiled
+    /// region. A decline keeps the provider's original diagnostic.
+    pub fn offer(
+        &self,
+        provider: &dyn ExecutionProvider,
+    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, NativeLeafDecline> {
+        let opset = self.graph.effective_opset(self.node).unwrap_or(u64::MAX);
+        self.offer_at_opset(provider, opset)
+    }
+
+    /// Query a singleton at a resolved opset, including a revision inherited
+    /// by a lexical scope or supplied by an explicit conversion comparison.
+    pub fn offer_at_opset(
+        &self,
+        provider: &dyn ExecutionProvider,
+        opset: u64,
+    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, NativeLeafDecline> {
+        probe_native_leaf(self.graph, self.node, opset, provider)?;
+        Ok(NativeLeafSingletonOffer {
+            graph: self.graph,
+            node: self.node.id(),
+        })
+    }
+}
+
+impl NativeLeafSingletonOffer<'_> {
+    pub fn into_claim(self, view: &GraphView<'_>) -> Result<crate::SourceRegionClaim> {
+        let invalid_source = || {
+            EpError::KernelFailed(format!(
+                "legacy singleton offer for source node #{} requires its original source view; derive the claim from the graph used to query the offer",
+                self.node.0,
+            ))
+        };
+        if !std::ptr::eq(view.graph(), self.graph) {
+            return Err(invalid_source());
+        }
+        let index = view.node_index(self.node).ok_or_else(invalid_source)?;
+        Ok(crate::SourceRegionClaim::from_membership(
+            view,
+            &[index],
+            |node| node == index,
+        ))
+    }
+}
+
+fn probe_native_leaf(
+    graph: &Graph,
+    node: &Node,
+    opset: u64,
+    provider: &dyn ExecutionProvider,
+) -> std::result::Result<(), NativeLeafDecline> {
+    if provider.requires_closed_source_regions() && !uses_runtime_leaf_compatibility(node) {
+        return Err(NativeLeafDecline::ClosedSourceRequired);
+    }
+    match crate::capability::node_capability_at_opset(graph, node, opset, provider) {
+        KernelMatch::Supported { .. } => Ok(()),
+        KernelMatch::Unsupported { reason } => Err(NativeLeafDecline::Provider(reason)),
+    }
 }
 
 /// Result of asking an ORT plugin EP factory whether a cached `EPContext`
@@ -958,19 +1078,80 @@ pub enum StrictDeviceRegionDiscovery {
     Declined(EpError),
 }
 
+/// Capability-only queries on one registration. Host plugins can inspect
+/// several separate graph projections without reopening their factory.
+pub struct PluginCapabilityProbe<'registration> {
+    library: &'registration PluginLibrary,
+    registration_name: Option<&'registration CStr>,
+    runtime: Option<PluginRuntime>,
+    _thread_local: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl<'registration> PluginCapabilityProbe<'registration> {
+    /// Bind the registration. The first valid graph projection opens it.
+    pub fn new(
+        library: &'registration PluginLibrary,
+        registration_name: Option<&'registration CStr>,
+    ) -> Self {
+        Self {
+            library,
+            registration_name,
+            runtime: None,
+            _thread_local: std::marker::PhantomData,
+        }
+    }
+
+    /// Query one source projection with fresh graph and support-info handles.
+    /// Those handles expire when the capability callback returns. This does
+    /// not compile or publish artifacts. Use `StrictDeviceProbe` for batches
+    /// of separately confirmed Device regions.
+    pub fn query(
+        &mut self,
+        graph: &Graph,
+        initializer_resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        if self.runtime.is_some() && !self.library.contract.host_accessible() {
+            return Err(EpError::KernelFailed(
+                "reusing a capability probe requires a Host plugin registration; open a separate probe or use strict Device discovery".into(),
+            ));
+        }
+        let host = HostGraph::new_with_model_path(
+            graph,
+            resource_domain.cloned(),
+            initializer_resolver,
+            model_path,
+        )
+        .map_err(|reason| EpError::EpLoadFailed {
+            path: self.library.path.clone(),
+            reason,
+        })?;
+        let runtime = match &mut self.runtime {
+            Some(runtime) => runtime,
+            slot @ None => slot.insert(PluginRuntime::load_from_library(
+                self.library,
+                self.registration_name,
+            )?),
+        };
+        Ok(query_plugin_support(runtime, &host)?.into_claims(graph, EpId(0)))
+    }
+}
+
 /// Cold, capability-only probes on one strict Device registration. A raw
 /// proposal still needs complete-claim verification on its isolated source.
 pub struct StrictDeviceProbe<'registration> {
     library: &'registration PluginLibrary,
     registration_name: Option<&'registration CStr>,
     geometry: PluginDeviceGeometry,
-    runtime: Option<PluginRuntime>,
+    confirmation_runtime: Option<PluginRuntime>,
+    proposal_runtime: Option<PluginRuntime>,
     _thread_local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl<'registration> StrictDeviceProbe<'registration> {
-    /// Bind this probe to a registration without loading its runtime. The
-    /// first geometrically admissible region opens it for exact confirmation.
+    /// Bind the registration without opening either runtime. Exact
+    /// confirmation opens its own runtime after the geometry check.
     pub fn new(
         library: &'registration PluginLibrary,
         registration_name: Option<&'registration CStr>,
@@ -981,7 +1162,8 @@ impl<'registration> StrictDeviceProbe<'registration> {
             library,
             registration_name,
             geometry,
-            runtime: None,
+            confirmation_runtime: None,
+            proposal_runtime: None,
             _thread_local: std::marker::PhantomData,
         })
     }
@@ -1026,7 +1208,37 @@ impl<'registration> StrictDeviceProbe<'registration> {
     ) -> Result<Vec<SubgraphClaim>> {
         Self::validate_profile(library)?;
         let runtime = PluginRuntime::load_for_device_proposals(library, registration_name)?;
-        let claims = Self::support(&runtime, graph, resolver, model_path, resource_domain)?
+        Self::query_source_candidates(&runtime, graph, resolver, model_path, resource_domain)
+    }
+
+    /// Request source hints using one lazy proposal-only runtime. Each query
+    /// projects a fresh graph. Hints still require confirmation on their
+    /// exact cuts using the ordinary registration.
+    pub fn propose(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        let runtime = match &mut self.proposal_runtime {
+            Some(runtime) => runtime,
+            slot @ None => slot.insert(PluginRuntime::load_for_device_proposals(
+                self.library,
+                self.registration_name,
+            )?),
+        };
+        Self::query_source_candidates(runtime, graph, resolver, model_path, resource_domain)
+    }
+
+    fn query_source_candidates(
+        runtime: &PluginRuntime,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        let claims = Self::support(runtime, graph, resolver, model_path, resource_domain)?
             .into_claims(graph, EpId(0));
         // Membership validation already establishes the singleton case.
         if claims.iter().any(|claim| claim.node_ids.len() > 1) {
@@ -1082,7 +1294,7 @@ impl<'registration> StrictDeviceProbe<'registration> {
         if let Err(reason) = device::DeviceGeometry::for_geometry(graph, self.geometry) {
             return Ok(StrictDeviceRegionDiscovery::Declined(reason));
         }
-        let runtime = match &mut self.runtime {
+        let runtime = match &mut self.confirmation_runtime {
             Some(runtime) => runtime,
             slot @ None => slot.insert(PluginRuntime::load_from_library(
                 self.library,
@@ -2064,14 +2276,14 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
 
     /// Adapt native leaf support into closed source offers for the existing
     /// mixed executor. Keep previously selected regions indivisible and inspect
-    /// only uncovered nodes. The caller supplies the compatibility admission
-    /// rule; graph-backed claims are not included.
+    /// only uncovered nodes. The caller supplies ownership and exclusion
+    /// policy; this adapter handles standalone kernel admission.
     pub fn offer_native_leaf_regions<'regions>(
         &self,
         ep: &dyn ExecutionProvider,
         retained: impl IntoIterator<Item = &'regions [NodeId]>,
-        mut rejection: impl FnMut(&Node) -> Option<std::borrow::Cow<'static, str>>,
-        mut decline: impl FnMut(NodeId, std::borrow::Cow<'static, str>),
+        mut policy: impl FnMut(&Node) -> NativeLeafNodePolicy,
+        mut decline: impl FnMut(NodeId, Cow<'static, str>),
     ) -> Result<NativeLeafRegionOffers> {
         let total = self.view.nodes().len();
         let (covered, retained_dag) = self.retained_source_regions(retained)?;
@@ -2085,7 +2297,18 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             {
                 continue;
             }
-            if let Some(reason) = rejection(node) {
+            let rejection = match policy(node) {
+                NativeLeafNodePolicy::ProbeProvider => {
+                    let graph = self.view.graph();
+                    let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
+                    probe_native_leaf(graph, node, opset, ep)
+                        .err()
+                        .map(NativeLeafDecline::into_reason)
+                }
+                NativeLeafNodePolicy::ExecutorOwned => None,
+                NativeLeafNodePolicy::Excluded(reason) => Some(reason),
+            };
+            if let Some(reason) = rejection {
                 decline(node.id(), reason);
                 continue;
             }
@@ -2390,21 +2613,12 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
         model_path: Option<&Path>,
         resource_domain: Option<&crate::resources::ResourceDomain>,
     ) -> Result<Vec<SubgraphClaim>> {
-        let graph = self.view.graph();
-        let host = HostGraph::new_with_model_path(
-            graph,
-            resource_domain.cloned(),
+        PluginCapabilityProbe::new(library, registration_name).query(
+            self.view.graph(),
             initializer_resolver,
             model_path,
+            resource_domain,
         )
-        .map_err(|reason| EpError::EpLoadFailed {
-            path: library.path.clone(),
-            reason,
-        })?;
-        // Capability-only and compiled paths use the same configured factory,
-        // Host-device arrays and RAII teardown, including callback failures.
-        let runtime = PluginRuntime::load_from_library(library, registration_name)?;
-        Ok(query_plugin_support(&runtime, &host)?.into_claims(graph, EpId(0)))
     }
 }
 

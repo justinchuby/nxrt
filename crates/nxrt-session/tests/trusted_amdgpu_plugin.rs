@@ -438,6 +438,61 @@ fn check_governed_rocm_mixed_cover(
 
 #[test]
 #[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
+fn governed_rocm_runs_budgeted_fixed_device_cover() -> Result<(), Box<dyn std::error::Error>> {
+    use nxrt_ep_api::EpId;
+    use nxrt_memory_api::Tier;
+    use nxrt_session::{ExecutionProviderOrder, PlacementControl};
+
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let host = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())?
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                Default::default(),
+            ))),
+    );
+    let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
+    let order = ExecutionProviderOrder::new(host)
+        .then(Arc::new(device.with_mixed_device_placement(64 << 10)?));
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
+    let ep = EpId(1);
+    let build = |ceiling| {
+        InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order.clone())
+            .placement_control(
+                PlacementControl::new()
+                    .require_exclusive(ep)
+                    .max_device_bytes(ep, ceiling),
+            )
+            .build()
+    };
+    let Err(error) = build(15) else {
+        panic!("a budget below the modeled footprint must refuse the fixed Device cover");
+    };
+    assert!(
+        error.to_string().contains("exceeds its budget of 15 bytes"),
+        "{error}"
+    );
+    assert_eq!(ledger.used(Tier::Device), 0);
+
+    let mut session = build(16)?;
+    assert_whole_rocm(&session);
+    let x = Tensor::from_f32(&[2], &[-3., 2.])?;
+    assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [3., 2.]);
+    drop(session);
+    assert_eq!(ledger.used(Tier::Device), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires ROCm and the AMD GPU plugin cdylib built in the same Cargo profile"]
 fn governed_rocm_places_pinned_private_symbol_cover() -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
@@ -908,6 +963,7 @@ fn governed_rocm_splits_a_partially_pinned_remainder() -> Result<(), Box<dyn std
         &["Abs", "Neg", "Abs", "Neg"],
         &[&[0], &[1], &[2], &[3]],
         [-3., -2.],
+        Some(16),
     )
 }
 
@@ -919,6 +975,7 @@ fn governed_rocm_tries_another_host_cut_after_device_declines()
         &["Abs", "Neg", "Neg", "Abs"],
         &[&[0], &[1, 2], &[3]],
         [3., 2.],
+        None,
     )
 }
 
@@ -929,6 +986,7 @@ fn governed_rocm_tries_another_optional_host_cut() -> Result<(), Box<dyn std::er
         &["Abs", "Neg", "Abs", "Neg", "Neg", "Abs"],
         &[&[0], &[1], &[2], &[3, 4], &[5]],
         [3., 2.],
+        None,
     )
 }
 
@@ -936,6 +994,7 @@ fn check_rocm_partially_pinned_remainder(
     ops: &[&str],
     regions: &[&[usize]],
     expected: [f32; 2],
+    modeled_device_ceiling: Option<u64>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use nxrt_ep_api::EpId;
     use nxrt_session::{ExecutionProviderOrder, PlacementControl, RegionSelector};
@@ -979,12 +1038,26 @@ fn check_rocm_partially_pinned_remainder(
             .execution_providers(ExecutionProviderOrder::new(host.clone()).then(device.clone()))
             .placement_control(control)
     };
-    let mut session = builder(
-        PlacementControl::new()
-            .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
-            .pin_region(RegionSelector::Nodes([nodes[1]].into()), EpId(0)),
-    )
-    .build()?;
+    let control = PlacementControl::new()
+        .pin_region(RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(RegionSelector::Nodes([nodes[1]].into()), EpId(0));
+    let control = if let Some(ceiling) = modeled_device_ceiling {
+        let Err(error) = builder(control.clone().max_device_bytes(EpId(1), ceiling - 1)).build()
+        else {
+            panic!("a ceiling below the fixed Device work must reject the cover");
+        };
+        assert!(
+            matches!(&error, nxrt_session::SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("required Device/Host assignment already exceeds")
+                    && placement_summary.contains("exceeds its budget")),
+            "{error}"
+        );
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        control.max_device_bytes(EpId(1), ceiling)
+    } else {
+        control
+    };
+    let mut session = builder(control).build()?;
     let plan = session.heterogeneous_plan().unwrap();
     assert_eq!(plan.transfers.len(), regions.len() - 1);
     assert_eq!(plan.partitions.len(), regions.len());
@@ -1376,10 +1449,14 @@ fn check_rocm_unpinned_covers(
     model.set_transfer_profile(host_key.clone(), device_key.clone(), link.clone());
     let cheap = model.clone();
     let mut cases = vec![
-        (None, false),
-        (Some(incomplete), false),
-        (Some(model.clone()), true),
+        (None, false, None),
+        (Some(incomplete), false, None),
+        (Some(model.clone()), true, None),
     ];
+    if ordinals.len() == 1 && !with_host_tail {
+        cases.push((Some(model.clone()), true, Some(24)));
+        cases.push((Some(model.clone()), false, Some(15)));
+    }
     if with_host_tail {
         let mut expensive = model.clone();
         expensive.set_transfer_profile(
@@ -1390,14 +1467,14 @@ fn check_rocm_unpinned_covers(
                 ..link.clone()
             },
         );
-        cases.push((Some(expensive), false));
+        cases.push((Some(expensive), false, None));
     }
     if ordinals.len() > 1 {
         for key in other_keys {
             model.set_transfer_profile(host_key.clone(), key.clone(), link.clone());
             model.set_transfer_profile(key, host_key.clone(), link.clone());
         }
-        cases.push((Some(model), true));
+        cases.push((Some(model), true, None));
     }
 
     let mut source = Graph::new();
@@ -1426,13 +1503,16 @@ fn check_rocm_unpinned_covers(
         source.set_outputs(vec![negative]);
         source.insert_node(Node::new(NodeId(0), "Neg", vec![Some(y)], vec![negative]))
     });
-    for (calibration, on_device) in cases {
+    for (calibration, on_device, ceiling) in cases {
         let comparison_requested = calibration.is_some();
+        let control = ceiling.map_or_else(PlacementControl::new, |ceiling| {
+            PlacementControl::new().max_device_bytes(EpId(1), ceiling)
+        });
         let mut builder = InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(order.clone())
             .option("optimization", "none")
-            .placement_control(PlacementControl::new());
+            .placement_control(control);
         if let Some(model) = calibration {
             builder = builder.placement_cost_model(model);
         }
@@ -1654,7 +1734,12 @@ fn governed_rocm_offers_and_compiles_unsqueeze_with_owned_axes()
                 limits,
             ))),
     );
-    for (axis, expected_output) in [(0_i64, [1, 4]), (-1, [4, 1]), (2, [1, 4])] {
+    for (axis, expected_output, private_rank_known) in [
+        (0_i64, [1, 4], true),
+        (0, [1, 4], false),
+        (-1, [4, 1], true),
+        (2, [1, 4], true),
+    ] {
         let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
         let device = Arc::new(device);
         ledger.set_limit(Tier::Device, 0);
@@ -1675,6 +1760,9 @@ fn governed_rocm_offers_and_compiles_unsqueeze_with_owned_axes()
         let count = graph.intern_symbol("nonzeros");
         let coordinates =
             graph.create_value(DataType::Int64, vec![nxrt_ir::Dim::Static(2), count.into()]);
+        if !private_rank_known {
+            graph.value_mut(coordinates).clear_shape();
+        }
         let shape = graph.create_named_value("shape", DataType::Int64, static_shape([2]));
         graph.set_inputs(vec![x]);
         graph.set_outputs(vec![value, shape]);
@@ -1749,6 +1837,10 @@ fn governed_rocm_offers_and_compiles_unsqueeze_with_owned_axes()
             continue;
         }
         let mut session = compiled?;
+        assert_eq!(
+            session.graph().value(coordinates).tensor_shape().is_some(),
+            private_rank_known
+        );
         let plan = session.heterogeneous_plan().unwrap();
         let [device, host] = plan.partitions.as_slice() else {
             panic!("expected a ROCm region feeding one Native CPU region");
