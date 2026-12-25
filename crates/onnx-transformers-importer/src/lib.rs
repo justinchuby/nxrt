@@ -23,6 +23,7 @@ mod minimax_m3_projector;
 mod mistral_large4_projector;
 mod mpt;
 mod muse_spark_audio;
+mod muse_vision;
 mod muse_vision_projector;
 mod nemotron_rotary_audio;
 mod openai_gpt;
@@ -105,6 +106,9 @@ pub use mistral_large4_projector::{
     import_mistral_large4_projector_checkpoint,
 };
 pub use muse_spark_audio::{ImportedMuseSparkAudio, import_muse_spark_audio_checkpoint};
+pub use muse_vision::{
+    ImportedMuseVision, MuseVisionLayout, MuseVisionPlan, import_muse_vision_checkpoint,
+};
 pub use muse_vision_projector::{
     ImportedMuseVisionProjector, import_muse_vision_projector_checkpoint,
 };

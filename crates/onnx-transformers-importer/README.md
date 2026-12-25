@@ -743,6 +743,11 @@ or encoder embeddings, retain original weight storage, and return final
 features. They do not perform transcription, speaker assignment, or CTC
 timestamp decoding.
 
+`import_muse_vision_checkpoint` imports Muse Spark and Glimmer vision towers.
+Pass Float32 raster-order `pixel_values` and the layout tensors from
+`layout.plan`. The merged `last_hidden_state` in checkpoint dtype can feed
+the Muse projector; the vision graph does not load the text decoder.
+
 `import_muse_vision_projector_checkpoint` imports the Muse Spark and Muse
 Glimmer post-vision adapter from original parent SafeTensors. Feed encoded
 image or video rows as `image_features` in the returned dtype. The graph
