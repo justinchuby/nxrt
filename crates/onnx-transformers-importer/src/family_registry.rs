@@ -161,6 +161,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     hifi_gan::LEGACY,
     waveform::HUBERT,
     idefics3::REGISTRATION,
+    crate::vision::internvl_vision::REGISTRATION,
     crate::muse_spark_audio::REGISTRATION,
     crate::muse_spark_audio::PARENT,
     crate::muse_vision::GLIMMER,

@@ -690,6 +690,11 @@ attention maps over the CLS and patch rows. Text decoding is caller-side.
 
 ## Multimodal connectors
 
+`import_image_feature_checkpoint` accepts standalone Float32
+`InternVLVisionModel` checkpoints at their configured square image resolution.
+It returns the final CLS and patch rows as `hidden_states`, not the pooled
+summary or a multimodal language-model output.
+
 `import_mistral3_projector_checkpoint` and
 `import_mistral_large4_projector_checkpoint` import the visual patch merger
 and adapter from canonical SafeTensors or, for Large 4, the published
