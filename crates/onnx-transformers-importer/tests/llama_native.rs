@@ -2448,6 +2448,7 @@ fn exaone4_keeps_rotary_on_sliding_layers_and_nope_on_hybrid_global_layers() {
             config["sliding_window_pattern"] = Value::Null;
             config["layer_types"] = json!(["full_attention", "full_attention"]);
         }
+
         let tensors = hf_tensors(&fixture, false, "F32");
         let windows = write_checkpoint(root.path(), &config, &tensors, false);
         let admission = Arc::new(Admission::default());
@@ -2484,6 +2485,167 @@ fn exaone4_keeps_rotary_on_sliding_layers_and_nope_on_hybrid_global_layers() {
             reject(root.path(), "requires explicit layer_types");
         }
     }
+}
+
+#[test]
+fn exaone45_replaces_image_and_video_rows_and_replays_main_decoder_cache() {
+    use onnx_transformers_importer::import_exaone45_text_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let fixture = oracle::exaone4(true);
+    let width = fixture.hidden;
+    let mut text = config();
+    text["model_type"] = json!("exaone4");
+    text["architectures"] = json!(["Exaone4ForCausalLM"]);
+    text["max_position_embeddings"] = json!(1024);
+    text["num_attention_heads"] = json!(3);
+    text["head_dim"] = json!(HEAD);
+    text["rope_scaling"] = llama3_scaling();
+    text["sliding_window"] = json!(2);
+    text["sliding_window_pattern"] = json!("LG");
+    text["layer_types"] = json!(["sliding_attention", "full_attention"]);
+    text.as_object_mut().unwrap().remove("torch_dtype");
+    text["dtype"] = json!("bfloat16");
+    let mut tensors = hf_tensors(&fixture, false, "BF16");
+    write_checkpoint(standalone.path(), &text, &tensors, false);
+    let embedding = tensors
+        .iter()
+        .find(|x| x.name == "model.embed_tokens.weight")
+        .unwrap();
+    let features = |id: usize| {
+        Tensor::from_raw(
+            DataType::BFloat16,
+            vec![1, width],
+            &embedding.bytes[id * width * 2..(id + 1) * width * 2],
+        )
+        .unwrap()
+    };
+    let image = features(3);
+    let video = features(4);
+    let empty = Tensor::from_raw(DataType::BFloat16, vec![0, width], &[]).unwrap();
+    for tensor in &mut tensors {
+        if let Some(key) = tensor.name.strip_prefix("model.") {
+            tensor.name = format!("model.language_model.{key}");
+        }
+    }
+    tensors.push(SourceTensor {
+        name: "mtp.fc.weight".into(),
+        dtype: "BF16",
+        shape: vec![1],
+        bytes: vec![0; 2],
+    });
+    text["model_type"] = json!("exaone4_5_text");
+    text["_num_mtp_layers"] = json!(1);
+    text["num_nextn_predict_layers"] = json!(1);
+    text["mtp_share_layers"] = json!(true);
+    text["mtp_loss_scaling_factor"] = json!(0.05);
+    let parent = json!({
+        "model_type": "exaone4_5", "architectures": ["Exaone4_5_ForConditionalGeneration"],
+        "vision_config": {"model_type": "exaone4_5_vision", "hidden_size": 8, "out_hidden_size": width, "spatial_merge_size": 2},
+        "text_config": text, "image_token_id": 1, "video_token_id": 2,
+    });
+    write_checkpoint(root.path(), &parent, &tensors, true);
+    let imported = import_exaone45_text_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        DataType::BFloat16,
+    )
+    .unwrap_or_else(|err| panic!("{err:#}"));
+    assert_eq!([imported.image_token_id, imported.video_token_id], [1, 2]);
+    let decoder = imported.decoder;
+    assert_eq!(
+        decoder
+            .model
+            .decoder
+            .state_groups
+            .iter()
+            .map(|g| g.ports.len())
+            .sum::<usize>(),
+        2 * fixture.head_dims.len()
+    );
+    let head = decoder.weights.named_initializer(HEAD_KEY).unwrap();
+    assert_eq!(head.weight().dtype(), DataType::BFloat16);
+    assert!(
+        decoder
+            .weights
+            .external_mmap_provenance(head.weight())
+            .is_some()
+    );
+    assert!(decoder.weights.named_initializer("mtp.fc.weight").is_none());
+    let mut embed = session(imported.embeddings, imported.embedding_weights, "none");
+    let mut actual = session(decoder.model.graph, decoder.weights, "none");
+    let reference = import(standalone.path(), Arc::new(Admission::default()));
+    let mut reference = session(reference.model.graph, reference.weights, "none");
+    let mut cache: BTreeMap<_, _> = fixture
+        .head_dims
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, &dim)| {
+            ["key", "value"].map(|role| {
+                (
+                    format!("past_key_values.{layer}.{role}"),
+                    Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, dim]).unwrap(),
+                )
+            })
+        })
+        .collect();
+    for (ids, wanted, pos, image, video) in [
+        (
+            &[2, 0, 1][..],
+            &[4, 0, 3][..],
+            &[0, 1, 2][..],
+            &image,
+            &video,
+        ),
+        (&[4][..], &[4][..], &[3][..], &empty, &empty),
+    ] {
+        let ids = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+        let wanted = Tensor::from_i64(&[1, wanted.len()], wanted).unwrap();
+        let pos = Tensor::from_i64(&[1, pos.len()], pos).unwrap();
+        let rows = embed
+            .run(&[
+                ("input_ids", &ids),
+                ("image_features", image),
+                ("video_features", video),
+            ])
+            .unwrap()
+            .remove(0);
+        let cache_inputs = cache.iter().map(|(key, value)| (key.as_str(), value));
+        let actual_inputs: Vec<_> = [("inputs_embeds", &rows), ("position_ids", &pos)]
+            .into_iter()
+            .chain(cache_inputs.clone())
+            .collect();
+        let ref_inputs: Vec<_> = [("input_ids", &wanted), ("position_ids", &pos)]
+            .into_iter()
+            .chain(cache_inputs)
+            .collect();
+        let out = actual.run(&actual_inputs).unwrap();
+        let want = reference.run(&ref_inputs).unwrap();
+        assert_eq!(out.len(), want.len());
+        cache.clear();
+        for ((port, actual), want) in actual.outputs().iter().zip(out).zip(want) {
+            assert_eq!(actual.shape, want.shape, "{}", port.name);
+            near(&actual.to_vec_f32(), &want.to_vec_f32(), &port.name);
+            if port.name.starts_with("present.") {
+                cache.insert(
+                    port.name.replacen("present.", "past_key_values.", 1),
+                    actual,
+                );
+            }
+        }
+    }
+    let ids = Tensor::from_i64(&[1, 2], &[1, 2]).unwrap();
+    assert!(
+        embed
+            .run(&[
+                ("input_ids", &ids),
+                ("image_features", &image),
+                ("video_features", &empty)
+            ])
+            .is_err()
+    );
 }
 
 #[test]

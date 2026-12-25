@@ -55,31 +55,53 @@ pub fn build_placeholder_embeddings(
     feature_dtype: DataType,
     limits: Limits,
 ) -> Result<ComponentArtifact> {
+    build_named_placeholder_embeddings(
+        table,
+        &[(
+            "projected_features",
+            "feature_rows",
+            placeholder,
+            feature_dtype,
+        )],
+        limits,
+    )
+}
+
+/// Replace distinct placeholder tokens with independent named feature streams.
+pub fn build_named_placeholder_embeddings(
+    table: Parameter,
+    streams: &[(&str, &str, i64, DataType)],
+    limits: Limits,
+) -> Result<ComponentArtifact> {
     let lookup = TokenEmbedding::new(table.clone())?;
     let shape = &table.binding().logical_shape;
-    if usize::try_from(placeholder).map_or(true, |id| id >= shape[0])
-        || !matches!(
-            feature_dtype,
-            DataType::Float16 | DataType::BFloat16 | DataType::Float32
-        )
-    {
-        return Err(MobiusError::InvalidArgument(
-                "placeholder embedding requires a token inside the vocabulary and floating feature rows".into(),
-            ));
-    }
     let mut graph = GraphBuilder::new(limits);
     let batch = graph.symbol("batch")?;
     let tokens = graph.symbol("tokens")?;
-    let rows = graph.symbol("feature_rows")?;
     let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
-    let features = graph.input(
-        "projected_features",
-        feature_dtype,
-        vec![rows, shape[1].into()],
-    )?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut features = Vec::with_capacity(streams.len());
+    for &(name, row_dim, placeholder, dtype) in streams {
+        if !usize::try_from(placeholder).is_ok_and(|id| id < shape[0])
+            || !matches!(
+                dtype,
+                DataType::Float16 | DataType::BFloat16 | DataType::Float32
+            )
+            || !seen.insert(placeholder)
+        {
+            return Err(MobiusError::InvalidArgument(format!(
+                "placeholder input {name:?} requires a distinct token inside the vocabulary and floating feature rows"
+            )));
+        }
+        let rows = graph.symbol(row_dim)?;
+        let input = graph.input(name, dtype, vec![rows, shape[1].into()])?;
+        features.push((placeholder, input));
+    }
     let op = &mut graph.ops();
-    let embeddings = lookup.forward(op, ids.clone())?;
-    let result = replace_token_rows(op, &ids, embeddings, placeholder, &features)?;
+    let mut result = lookup.forward(op, ids.clone())?;
+    for (placeholder, features) in features {
+        result = replace_token_rows(op, &ids, result, placeholder, &features)?;
+    }
     graph.output("inputs_embeds", &result)?;
     graph.finish_component()
 }
