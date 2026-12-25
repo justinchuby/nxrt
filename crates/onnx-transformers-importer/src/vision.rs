@@ -26,6 +26,7 @@ pub(crate) mod resnet;
 pub(crate) mod siglip2_vision;
 pub(crate) mod siglip_vision;
 pub(crate) mod spatial_reduction;
+pub(crate) mod step3p7_embeddings;
 pub(crate) mod step3p7_projector;
 pub(crate) mod step3p7_stem;
 pub(crate) mod swiftformer;
