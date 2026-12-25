@@ -3188,6 +3188,7 @@ impl HostRegionOffers {
         let admission_nodes = whole_graph_nodes.as_deref().unwrap_or_default();
         let planner = PlacementPlanner::new(candidates.clone()).with_control(control);
         let constraints = planner.host_cover_constraints(&source)?;
+        let fully_pinned = constraints.pins_cover_source(source.num_nodes());
         let cache = source_view_cache(&source)?;
         let view = nxrt_ir::GraphView::new(&source, &cache);
         let ports = OrtGraphView::new(&view);
@@ -3239,13 +3240,57 @@ impl HostRegionOffers {
             }
             let retain_hints = !provider.provider.requires_exclusive_graph_claim()
                 && occupied.len() < source.num_nodes();
-            if retain_hints
+            let mut pinned_elsewhere: Vec<_> = if retain_hints && fully_pinned {
+                constraints
+                    .nodes_pinned_elsewhere(provider.ep)
+                    .filter(|id| !occupied.contains(id))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            pinned_elsewhere.sort_unstable();
+            let mut unavailable = Cow::Borrowed(&occupied);
+            if !pinned_elsewhere.is_empty() {
+                unavailable
+                    .to_mut()
+                    .extend(pinned_elsewhere.iter().copied());
+            }
+            let crosses_preferred = retain_hints
+                && !occupied.is_empty()
                 && claims.iter().any(|claim| {
                     claim.node_ids.iter().any(|id| occupied.contains(id))
                         && claim.node_ids.iter().any(|id| !occupied.contains(id))
-                })
-            {
-                let retained: Vec<_> = preferred.iter().map(|part| part.nodes.as_slice()).collect();
+                });
+            let uncovered_pins = !crosses_preferred
+                && retain_hints
+                && fully_pinned
+                && !unavailable.is_empty()
+                && unavailable.len() < source.num_nodes()
+                && {
+                    let mut covered = unavailable.as_ref().clone();
+                    for claim in &claims {
+                        if claim.node_ids.iter().all(|id| !unavailable.contains(id))
+                            && ports.closed_source_ports(claim)
+                            && admits_members(provider.ep, &claim.node_ids)
+                            && constraints
+                                .region_violation(provider.ep, &claim.node_ids)
+                                .is_none()
+                            && shape_cuts
+                                .get_or_init(|| HostShapeCuts::new(&source))
+                                .validate(claim)
+                                .is_ok()
+                        {
+                            covered.extend(claim.node_ids.iter().copied());
+                        }
+                    }
+                    covered.len() < source.num_nodes()
+                };
+            if crosses_preferred || uncovered_pins {
+                // Reserve pins as source singletons, not as executable offers
+                // or requirements that the other providers fuse them together.
+                let mut retained: Vec<_> =
+                    preferred.iter().map(|part| part.nodes.as_slice()).collect();
+                retained.extend(pinned_elsewhere.iter().map(std::slice::from_ref));
                 let mut residual = SourceRegionClaim::query_with_retained_regions(
                     provider.provider.as_ref(),
                     &source,
@@ -3264,7 +3309,7 @@ impl HostRegionOffers {
                 };
                 let mut issued: HashSet<_> = claims.iter().map(key).collect();
                 residual.retain(|claim| {
-                    claim.node_ids.iter().all(|id| !occupied.contains(id))
+                    claim.node_ids.iter().all(|id| !unavailable.contains(id))
                         && issued.insert(key(claim))
                 });
                 claims.extend(residual);

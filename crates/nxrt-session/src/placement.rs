@@ -943,6 +943,16 @@ pub(crate) struct HostCoverConstraints<'a> {
 }
 
 impl HostCoverConstraints<'_> {
+    pub(crate) fn pins_cover_source(&self, node_count: usize) -> bool {
+        self.pinned_nodes.len() == node_count
+    }
+
+    pub(crate) fn nodes_pinned_elsewhere(&self, ep: EpId) -> impl Iterator<Item = NodeId> + '_ {
+        self.pinned_nodes
+            .iter()
+            .filter_map(move |(&id, (owner, _))| (*owner != ep).then_some(id))
+    }
+
     pub(crate) fn violation(&self, cover: &HeterogeneousPlan) -> Option<String> {
         cover
             .partitions

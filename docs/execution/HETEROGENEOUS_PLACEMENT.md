@@ -82,6 +82,10 @@ ordered claim at Compile. Projected cuts keep immutable initializers in the
 source boundary without promoting them to graph inputs. One discovery
 runtime per Host registration serves those probes; each callback gets a
 fresh graph projection and support-info handle.
+When pins fix every Host node's owner, controlled discovery also reserves
+nodes pinned to a different provider before requesting residual offers.
+The reservation does not authorize execution or require those nodes to
+belong to one fused region.
 Host covers can use compiled fallback regions alongside legacy extracted
 regions. Legacy regions still require static geometry. Host cover planning,
 ordered legacy placement, and cost-based split assignments reject an

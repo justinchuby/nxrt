@@ -21148,6 +21148,30 @@ fn host_plugin_refines_a_clean_full_source_decline() {
         SessionPlan::build(plan, &graph, &weights, &providers, &cpu, None, &limits).unwrap();
     let x = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
     assert_eq!(session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(), [4., 2.]);
+    drop(session);
+
+    let control = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([first].into()), EpId(0))
+        .pin_region(crate::RegionSelector::Nodes([second].into()), EpId(1));
+    let mut controlled = crate::InferenceSession::builder()
+        .model_graph(graph, weights)
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(providers[0].provider.clone())
+                .then(providers[1].provider.clone()),
+        )
+        .placement_control(control)
+        .build()
+        .expect("pinned Host discovery must ask both providers about their assigned cuts");
+    let plan = controlled.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(first, EpId(0)), (second, EpId(1))])
+    );
+    assert_eq!(
+        controlled.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [4., 2.]
+    );
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
