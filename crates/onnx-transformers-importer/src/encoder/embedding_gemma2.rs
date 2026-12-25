@@ -24,6 +24,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 const TEXT_TYPE: &str = "embedding_gemma2_text";
 pub(crate) mod media;
+pub(crate) mod vision_encoder;
 pub(crate) mod vision_pool;
 pub(crate) mod vision_stem;
 const PARENT_TYPE: &str = "embedding_gemma2";

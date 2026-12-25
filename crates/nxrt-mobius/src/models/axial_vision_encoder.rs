@@ -1,0 +1,255 @@
+//! Bidirectional vision transformer with independent rotary coordinates per axis.
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
+    nn::{Activation, Linear, RmsNorm, unit_rms_norm},
+};
+use nxrt_ir::{Attribute, DataType, Graph, TensorData};
+use std::num::NonZeroUsize;
+
+pub struct AxialVisionBlock {
+    pub attention_norm: RmsNorm,
+    pub query: Linear,
+    pub key: Linear,
+    pub value: Linear,
+    pub query_norm: RmsNorm,
+    pub key_norm: RmsNorm,
+    pub attention_out: Linear,
+    pub post_attention_norm: RmsNorm,
+    pub feed_forward_norm: RmsNorm,
+    pub gate: Linear,
+    pub up: Linear,
+    pub down: Linear,
+    pub post_feed_forward_norm: RmsNorm,
+}
+
+pub struct AxialVisionEncoder {
+    pub hidden: NonZeroUsize,
+    pub heads: NonZeroUsize,
+    pub kv_heads: NonZeroUsize,
+    pub head_width: NonZeroUsize,
+    pub theta: f64,
+    pub epsilon: f32,
+    pub dtype: DataType,
+    pub activation: Activation,
+    pub blocks: Vec<AxialVisionBlock>,
+}
+
+fn invalid(message: &str) -> MobiusError {
+    MobiusError::InvalidArgument(format!("axial vision encoder: {message}"))
+}
+
+fn gather(op: &mut OpBuilder<'_>, x: &Value, axis: i64, index: i64) -> Result<Value> {
+    op.onnx(
+        "Gather",
+        &[x.into(), Input::I64(index)],
+        &[("axis", Attribute::Int(axis))],
+    )
+}
+
+fn unsqueeze(op: &mut OpBuilder<'_>, x: &Value, axes: &[i64]) -> Result<Value> {
+    op.onnx("Unsqueeze", &[x.into(), Input::Ints(axes)], &[])
+}
+
+fn rotate(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    cos: &Value,
+    sin: &Value,
+    quarter: i64,
+) -> Result<Value> {
+    let split = |op: &mut OpBuilder<'_>, start| {
+        op.onnx(
+            "Slice",
+            &[
+                x.into(),
+                Input::Ints(&[start]),
+                Input::Ints(&[start + quarter]),
+                Input::Ints(&[-1]),
+            ],
+            &[],
+        )
+    };
+    let mut values = Vec::with_capacity(4);
+    for axis in 0..2 {
+        let c = gather(op, cos, 2, axis)?;
+        let s = gather(op, sin, 2, axis)?;
+        let c = unsqueeze(op, &c, &[2])?;
+        let s = unsqueeze(op, &s, &[2])?;
+        let a = split(op, 2 * axis * quarter)?;
+        let b = split(op, (2 * axis + 1) * quarter)?;
+        let ac = op.mul(&a, &c)?;
+        let bs = op.mul(&b, &s)?;
+        let as_ = op.mul(&a, &s)?;
+        let bc = op.mul(&b, &c)?;
+        values.push(op.sub(&ac, &bs)?);
+        values.push(op.add(&as_, &bc)?);
+    }
+    op.onnx(
+        "Concat",
+        &values.iter().map(Input::Value).collect::<Vec<_>>(),
+        &[("axis", Attribute::Int(-1))],
+    )
+}
+
+impl AxialVisionEncoder {
+    fn norm(&self, op: &mut OpBuilder<'_>, x: &Value, norm: Option<&RmsNorm>) -> Result<Value> {
+        let x = op.cast(x, DataType::Float32)?;
+        let y = match norm {
+            Some(norm) => norm.forward(op, x)?,
+            None => unit_rms_norm(op, &x, self.epsilon)?,
+        };
+        op.cast(&y, self.dtype)
+    }
+
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let as_dim = |n: NonZeroUsize| {
+            i64::try_from(n.get()).map_err(|_| invalid("dimension exceeds Int64"))
+        };
+        let heads = as_dim(self.heads)?;
+        let kv_heads = as_dim(self.kv_heads)?;
+        let head = as_dim(self.head_width)?;
+        as_dim(self.hidden)?;
+        if heads % kv_heads != 0
+            || head % 4 != 0
+            || self.blocks.is_empty()
+            || !matches!(self.dtype, DataType::Float32 | DataType::BFloat16)
+            || !self.theta.is_finite()
+            || self.theta <= 0.
+            || !self.epsilon.is_finite()
+            || self.epsilon <= 0.
+        {
+            return Err(invalid(
+                "requires grouped attention, head width divisible by four, floating data, and positive finite RoPE and RMS parameters",
+            ));
+        }
+        let q_width = heads
+            .checked_mul(head)
+            .ok_or_else(|| invalid("query width exceeds Int64"))?;
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let patches = graph.symbol("patches")?;
+        let mut x = graph.input(
+            "patch_embeddings",
+            self.dtype,
+            vec![batch, patches, self.hidden.get().into()],
+        )?;
+        let xy = graph.input(
+            "pixel_position_ids",
+            DataType::Int64,
+            vec![batch, patches, 2.into()],
+        )?;
+        let op = &mut graph.ops();
+        let padding = op.onnx("Equal", &[(&xy).into(), Input::I64(-1)], &[])?;
+        let pad_x = gather(op, &padding, -1, 0)?;
+        let pad_y = gather(op, &padding, -1, 1)?;
+        let padding = op.onnx("And", &[(&pad_x).into(), (&pad_y).into()], &[])?;
+        let keep = op.unary("Not", &padding)?;
+        let keep = unsqueeze(op, &keep, &[1, 2])?;
+        let quarter = (head / 4) as usize;
+        op.check_inline_budget(
+            quarter
+                .checked_mul(4)
+                .ok_or_else(|| invalid("rotary table size overflows"))?,
+        )?;
+        let freq = (0..quarter)
+            .flat_map(|i| (self.theta.powf(-(i as f64) / quarter as f64) as f32).to_le_bytes())
+            .collect();
+        let freq = op.constant(&TensorData::from_raw(
+            DataType::Float32,
+            vec![quarter],
+            freq,
+        ))?;
+        let axes = op.cast(&xy, DataType::Float32)?;
+        let axes = unsqueeze(op, &axes, &[-1])?;
+        let angles = op.mul(&axes, &freq)?;
+        let cosine = op.unary("Cos", &angles)?;
+        let sine = op.unary("Sin", &angles)?;
+        let cos = op.cast(&cosine, self.dtype)?;
+        let sin = op.cast(&sine, self.dtype)?;
+        let repeat = if heads == kv_heads {
+            None
+        } else {
+            op.check_inline_budget(
+                self.heads
+                    .get()
+                    .checked_mul(8)
+                    .ok_or_else(|| invalid("group expansion size overflows"))?,
+            )?;
+            Some(
+                (0..heads)
+                    .map(|i| i / (heads / kv_heads))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        for (i, block) in self.blocks.iter().enumerate() {
+            x = op.with_scope(format!("blocks/{i}"), |op| {
+                let z = self.norm(op, &x, Some(&block.attention_norm))?;
+                let (q, k, v) = (
+                    block.query.forward(op, z.clone())?,
+                    block.key.forward(op, z.clone())?,
+                    block.value.forward(op, z)?,
+                );
+                let q = op.reshape_to(&q, &[0, 0, heads, head])?;
+                let k = op.reshape_to(&k, &[0, 0, kv_heads, head])?;
+                let v = op.reshape_to(&v, &[0, 0, kv_heads, head])?;
+                let q = self.norm(op, &q, Some(&block.query_norm))?;
+                let k = self.norm(op, &k, Some(&block.key_norm))?;
+                let v = self.norm(op, &v, None)?;
+                let q = rotate(op, &q, &cos, &sin, head / 4)?;
+                let k = rotate(op, &k, &cos, &sin, head / 4)?;
+                let q = op.transpose(&q, &[0, 2, 1, 3])?;
+                let k = op.transpose(&k, &[0, 2, 3, 1])?;
+                let v = op.transpose(&v, &[0, 2, 1, 3])?;
+                let grouped = |op: &mut OpBuilder<'_>, x: Value| {
+                    if let Some(indices) = &repeat {
+                        op.onnx(
+                            "Gather",
+                            &[(&x).into(), Input::Ints(indices)],
+                            &[("axis", Attribute::Int(1))],
+                        )
+                    } else {
+                        Ok(x)
+                    }
+                };
+                let k = grouped(op, k)?;
+                let v = grouped(op, v)?;
+                let scores = op.matmul(&q, &k)?;
+                let scores = op.cast(&scores, DataType::Float32)?;
+                let scores = op.onnx(
+                    "Where",
+                    &[
+                        (&keep).into(),
+                        (&scores).into(),
+                        Input::F32(f32::NEG_INFINITY),
+                    ],
+                    &[],
+                )?;
+                let probs = op.onnx(
+                    "Softmax",
+                    &[(&scores).into()],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                let probs = op.cast(&probs, self.dtype)?;
+                let z = op.matmul(&probs, &v)?;
+                let z = op.transpose(&z, &[0, 2, 1, 3])?;
+                let z = op.reshape_to(&z, &[0, 0, q_width])?;
+                let z = block.attention_out.forward(op, z)?;
+                let z = self.norm(op, &z, Some(&block.post_attention_norm))?;
+                let x = op.add(&x, &z)?;
+                let z = self.norm(op, &x, Some(&block.feed_forward_norm))?;
+                let g = block.gate.forward(op, z.clone())?;
+                let g = op.cast(&g, DataType::Float32)?;
+                let g = self.activation.forward(op, g)?;
+                let g = op.cast(&g, self.dtype)?;
+                let u = block.up.forward(op, z)?;
+                let z = op.mul(&g, &u)?;
+                let z = block.down.forward(op, z)?;
+                let z = self.norm(op, &z, Some(&block.post_feed_forward_norm))?;
+                op.add(&x, &z)
+            })?;
+        }
+        graph.output("patch_hidden_states", &x)?;
+        graph.finish()
+    }
+}

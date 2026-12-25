@@ -7,6 +7,122 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
+    use onnx_transformers_importer::import_embedding_gemma2_vision_encoder_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = Weights::new();
+    let mut add = |key: &str, shape: &[usize], values: Vec<f32>| {
+        weights.insert(
+            format!("layers.0.{key}"),
+            SourceTensor {
+                shape: shape.to_vec(),
+                values,
+            },
+        );
+    };
+    for norm in [
+        "input_layernorm",
+        "post_attention_layernorm",
+        "pre_feedforward_layernorm",
+        "post_feedforward_layernorm",
+        "self_attn.q_norm",
+        "self_attn.k_norm",
+    ] {
+        add(&format!("{norm}.weight"), &[4], vec![1.; 4]);
+    }
+    for role in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+        add(
+            &format!("self_attn.{role}.linear.weight"),
+            &[4, 4],
+            (0..16).map(|i| if i % 5 == 0 { 1. } else { 0. }).collect(),
+        );
+    }
+    for role in ["gate_proj", "up_proj", "down_proj"] {
+        add(&format!("mlp.{role}.linear.weight"), &[4, 4], vec![0.; 16]);
+    }
+    let prefix = "vision_tower.encoder.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "vision_config": {"model_type": "gemma4_vision", "hidden_size": 4, "intermediate_size": 4,
+                "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
+                "rope_parameters":{"rope_type":"axial","rope_theta":100.}, "rms_norm_eps": 0.001}
+        }),
+        |key| Some(format!("{prefix}{key}")),
+        &[("vision_tower.patch_embedder.foreign", &[1], &[1.])],
+    );
+    let m = import_embedding_gemma2_vision_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(m.graph.opset_import(""), Some(29));
+    let xy = [[0, 0], [1, 2], [-1, -1]];
+    assert!(m.validate_inputs([1, 3, 4], &xy, 8).is_err());
+    m.validate_inputs([1, 3, 4], &xy, 9).unwrap();
+    assert!(
+        m.weights
+            .named_initializer("vision_tower.patch_embedder.foreign")
+            .is_none()
+    );
+    let bound = m
+        .weights
+        .named_initializer("vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight")
+        .unwrap();
+    assert!(m.weights.external_mmap_provenance(bound.weight()).is_some());
+    let mut session = InferenceSession::builder()
+        .model_graph(m.graph, m.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let rows = [[1., 0., 1., 0.], [0., 1., 0., 1.], [9., 8., -7., 6.]];
+    let input = Tensor::from_f32(&[1, 3, 4], &rows.concat()).unwrap();
+    let ids: Vec<_> = xy.into_iter().flatten().collect();
+    let ids = Tensor::from_i64(&[1, 3, 2], &ids).unwrap();
+    let out = session
+        .run(&[("patch_embeddings", &input), ("pixel_position_ids", &ids)])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 3, 4]);
+    let norm = |x: [f32; 4]| {
+        let denom = (x.iter().map(|a| a * a).sum::<f32>() * 0.25 + 0.001).sqrt();
+        x.map(|a| a / denom)
+    };
+    let value = rows.map(|r| norm(norm(r)));
+    let rotary: Vec<_> = value
+        .iter()
+        .zip(xy)
+        .map(|(r, [x, y])| {
+            let (sx, cx) = (x as f32).sin_cos();
+            let (sy, cy) = (y as f32).sin_cos();
+            [
+                r[0] * cx - r[1] * sx,
+                r[0] * sx + r[1] * cx,
+                r[2] * cy - r[3] * sy,
+                r[2] * sy + r[3] * cy,
+            ]
+        })
+        .collect();
+    for (q, got) in out[0].to_vec_f32().chunks_exact(4).enumerate() {
+        let [a, b] = std::array::from_fn(|k| {
+            rotary[q]
+                .iter()
+                .zip(rotary[k])
+                .map(|(a, b)| a * b)
+                .sum::<f32>()
+                .exp()
+        });
+        let mixed = std::array::from_fn(|i| (a * value[0][i] + b * value[1][i]) / (a + b));
+        for (i, z) in norm(mixed).into_iter().enumerate() {
+            assert!((got[i] - rows[q][i] - z).abs() < 5e-5);
+        }
+    }
+}
+
+#[test]
 fn embedding_gemma2_patch_stem_combines_original_xy_tables_and_masks_pad_positions() {
     use onnx_transformers_importer::import_embedding_gemma2_vision_stem_checkpoint;
 
