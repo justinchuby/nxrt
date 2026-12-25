@@ -47,6 +47,50 @@ impl Module for TokenEmbedding {
         nn::read_parameter_rows(op, &self.table, &ids, DataType::Float32)
     }
 }
+
+/// Replace placeholder token rows with packed features in batch/sequence order.
+pub fn build_placeholder_embeddings(
+    table: Parameter,
+    placeholder: i64,
+    feature_dtype: DataType,
+    limits: Limits,
+) -> Result<ComponentArtifact> {
+    let lookup = TokenEmbedding::new(table.clone())?;
+    let shape = &table.binding().logical_shape;
+    if usize::try_from(placeholder).map_or(true, |id| id >= shape[0])
+        || !matches!(
+            feature_dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+        )
+    {
+        return Err(MobiusError::InvalidArgument(
+                "placeholder embedding requires a token inside the vocabulary and floating feature rows".into(),
+            ));
+    }
+    let mut graph = GraphBuilder::new(limits);
+    let batch = graph.symbol("batch")?;
+    let tokens = graph.symbol("tokens")?;
+    let rows = graph.symbol("feature_rows")?;
+    let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
+    let features = graph.input(
+        "projected_features",
+        feature_dtype,
+        vec![rows, shape[1].into()],
+    )?;
+    let op = &mut graph.ops();
+    let mask = op.onnx("Equal", &[(&ids).into(), Input::I64(placeholder)], &[])?;
+    let indices = op.onnx("NonZero", &[(&mask).into()], &[])?;
+    let indices = op.transpose(&indices, &[1, 0])?;
+    let embeddings = lookup.forward(op, ids)?;
+    let features = op.cast(&features, DataType::Float32)?;
+    let result = op.onnx(
+        "ScatterND",
+        &[(&embeddings).into(), (&indices).into(), (&features).into()],
+        &[],
+    )?;
+    graph.output("inputs_embeds", &result)?;
+    graph.finish_component()
+}
 pub struct FeatureSpan {
     pub features: Value,
     pub insert_at: Value,

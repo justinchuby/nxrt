@@ -1617,6 +1617,136 @@ fn qwen2_preserves_separate_query_key_value_biases() {
 }
 
 #[test]
+fn audioflamingo3_replaces_placeholders_and_replays_nested_qwen2_cache() {
+    use onnx_transformers_importer::import_audioflamingo3_text_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let standalone = tempfile::tempdir().unwrap();
+    let fixture = oracle::qwen(false, false);
+    let mut text = qwen_config(false, false);
+    text["dtype"] = json!("bfloat16");
+    text.as_object_mut().unwrap().remove("torch_dtype");
+    let mut tensors = hf_tensors(&fixture, false, "BF16");
+    write_checkpoint(standalone.path(), &text, &tensors, false);
+    let embedding = tensors
+        .iter()
+        .find(|x| x.name == "model.embed_tokens.weight")
+        .unwrap();
+    let width = fixture.hidden;
+    let audio = embedding.bytes[3 * width * 2..4 * width * 2].to_vec();
+    for tensor in &mut tensors {
+        tensor.name = format!("language_model.{}", tensor.name);
+    }
+    text.as_object_mut().unwrap().remove("dtype");
+    text["model_max_length"] = json!(CONTEXT);
+    let cfg = json!({
+        "model_type": "audioflamingo3", "dtype": "float32",
+        "architectures": ["AudioFlamingo3ForConditionalGeneration"],
+        "audio_config": {"model_type": "audioflamingo3_encoder"},
+        "text_config": text, "audio_token_id": 2,
+    });
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let imported = import_audioflamingo3_text_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        DataType::BFloat16,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(imported.audio_token_id, 2);
+    assert_eq!(
+        imported
+            .decoder
+            .model
+            .decoder
+            .state_groups
+            .iter()
+            .map(|group| group.ports.len())
+            .sum::<usize>(),
+        2 * fixture.head_dims.len()
+    );
+    let bound = imported
+        .embedding_weights
+        .named_initializer("language_model.model.embed_tokens.weight")
+        .unwrap();
+    assert_eq!(bound.weight().dtype(), DataType::BFloat16);
+    assert!(
+        imported
+            .embedding_weights
+            .external_mmap_provenance(bound.weight())
+            .is_some()
+    );
+    let mut embed = session(imported.embeddings, imported.embedding_weights, "none");
+    let mut decoder = session(
+        imported.decoder.model.graph,
+        imported.decoder.weights,
+        "none",
+    );
+    let expected = import_checkpoint(
+        standalone.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let mut expected = session(expected.model.graph, expected.weights, "none");
+    let mut cache: BTreeMap<_, _> = fixture
+        .head_dims
+        .iter()
+        .enumerate()
+        .flat_map(|(layer, &dim)| {
+            ["key", "value"].map(|role| {
+                (
+                    format!("past_key_values.{layer}.{role}"),
+                    Tensor::zeros(DataType::Float32, vec![1, fixture.kv_heads, 0, dim]).unwrap(),
+                )
+            })
+        })
+        .collect();
+    let source = Tensor::from_raw(DataType::BFloat16, vec![1, width], &audio).unwrap();
+    let empty = Tensor::from_raw(DataType::BFloat16, vec![0, width], &[]).unwrap();
+    for (ids, reference, pos, audio) in [
+        (&[1, 2][..], &[1, 3][..], &[0, 1][..], &source),
+        (&[4][..], &[4][..], &[2][..], &empty),
+    ] {
+        let ids = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+        let reference = Tensor::from_i64(&[1, reference.len()], reference).unwrap();
+        let positions = Tensor::from_i64(&[1, pos.len()], pos).unwrap();
+        let embeddings = embed
+            .run(&[("input_ids", &ids), ("projected_features", audio)])
+            .unwrap()
+            .remove(0);
+        let actual_inputs: Vec<_> = [("inputs_embeds", &embeddings), ("position_ids", &positions)]
+            .into_iter()
+            .chain(cache.iter().map(|(key, value)| (key.as_str(), value)))
+            .collect();
+        let wanted_inputs: Vec<_> = [("input_ids", &reference), ("position_ids", &positions)]
+            .into_iter()
+            .chain(cache.iter().map(|(key, value)| (key.as_str(), value)))
+            .collect();
+        let out = decoder.run(&actual_inputs).unwrap();
+        let wanted = expected.run(&wanted_inputs).unwrap();
+        assert_eq!(out.len(), wanted.len());
+        cache.clear();
+        for ((port, actual), want) in decoder.outputs().iter().zip(out).zip(wanted) {
+            assert_eq!(actual.shape, want.shape, "{}", port.name);
+            near(&actual.to_vec_f32(), &want.to_vec_f32(), &port.name);
+            if port.name.starts_with("present.") {
+                cache.insert(
+                    port.name.replacen("present.", "past_key_values.", 1),
+                    actual,
+                );
+            }
+        }
+    }
+    let placeholder = Tensor::from_i64(&[1, 1], &[2]).unwrap();
+    assert!(
+        embed
+            .run(&[("input_ids", &placeholder), ("projected_features", &empty)])
+            .is_err()
+    );
+}
+
+#[test]
 fn qwen3_normalizes_each_head_before_rotary_with_explicit_bias_policy() {
     check_qwen(true, false);
     check_qwen(true, true);

@@ -358,6 +358,7 @@ impl Config {
             source: source.tensors().collect(),
             bindings: Default::default(),
             dtype: FLOAT,
+            namespace: "",
         };
         let mean = roles.take_parameter(&role("mean"), &[self.model_in_dim])?;
         let scale = roles.take_parameter(&role("scale"), &[self.model_in_dim])?;

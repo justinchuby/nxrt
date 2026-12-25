@@ -891,7 +891,13 @@ normalization. `last_hidden_state` includes padded pooled rows.
 adapter separately. Feed the pooled rows as `audio_features` in the
 projector's dtype and pass the same `input_features_mask`. It returns packed
 `projected_features` in batch order, dropping rows beyond each valid length.
-Neither import runs the text model.
+`import_audioflamingo3_text_checkpoint` imports a separate embedding graph
+and the nested Qwen2 decoder. Pass the adapter dtype at import, then feed
+`input_ids` and exactly one packed feature row per `audio_token_id`
+placeholder to the embedding graph. Pass its Float32 `inputs_embeds` and
+explicit `position_ids` to the decoder and feed back its declared KV state.
+Ordinary decode passes an empty feature tensor. Tokenization, audio
+preprocessing, and token selection remain caller-owned.
 
 `import_moss_transcribe_diarize_audio_checkpoint` imports the exact-GELU
 `moss_transcribe_diarize_audio` tower, either standalone or from the nested
@@ -899,8 +905,13 @@ audio weights of a `moss_transcribe_diarize` checkpoint. It preserves the
 original SafeTensors dtype and accepts the published parent config without
 loading any Python code. Supply unmasked `input_features` shaped
 `[batch, mel_bins, 2 * max_source_positions]` in the tower dtype.
-`last_hidden_state` is the output before frame merging and projection. This
-route does not run preprocessing, the text model, transcription, or diarization.
+`last_hidden_state` is the output before frame merging and projection.
+`import_moss_transcribe_diarize_projector_checkpoint` takes those untrimmed
+rows as `audio_features` and the original Int64 `input_features_mask`, one
+row per chunk. Pass chunks in source sample/chunk order. The projector
+rounds each valid prefix up to a group, retains the corresponding encoded
+tail rows, and returns packed `projected_features`. These routes do not run
+preprocessing, the text model, transcription, or diarization.
 
 ## Encoder-decoder generation
 
