@@ -2,8 +2,9 @@ use super::{AUDIO, Envelope, PARENT_TYPE, open_component};
 use crate::{
     CONFIG, ImportOptions, ImportedCheckpoint,
     config::{self, declared_dtype},
-    definition_in_namespace, read_checkpoint_metadata, registry,
-    whisper::text::bind_placeholder_decoder,
+    definition_in_namespace,
+    placeholder_decoder::bind_placeholder_decoder,
+    read_checkpoint_metadata, registry,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};

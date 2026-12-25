@@ -1,5 +1,5 @@
 use super::Parent;
-use crate::whisper::text::bind_placeholder_decoder;
+use crate::placeholder_decoder::bind_placeholder_decoder;
 use crate::{
     CONFIG, EMBEDDING, INDEX, ImportOptions, ImportedCheckpoint, ShardIndex, config,
     definition_in_namespace, open_checkpoint_weights, read_checkpoint_metadata, registry, resolver,

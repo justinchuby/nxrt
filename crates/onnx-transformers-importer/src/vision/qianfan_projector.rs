@@ -91,7 +91,7 @@ pub(super) fn open_visual_shard(
             "Qianfan OCR index must locate {key:?} in the same original visual shard {member:?}; restore the released layout"
         );
     }
-    // The release includes unrelated duplicate text keys in the visual shard.
+    // The release has stale index locations for unrelated text tensors in this shard.
     AdmittedSafeTensors::open(directory, SafeTensorsLayout::Single(member), 1, admission)
         .context("admit the original Qianfan OCR visual shard")
 }
