@@ -1600,7 +1600,6 @@ impl SessionBuilder {
             && !ep_context_config.enable
             && !self.runtime_policy.require_cuda
             && !self.runtime_policy.log_growing_symbols
-            && self.cpu_fallback_provider.is_none()
             && self.sibling_storage.is_none()
             && self.weight_sharing_group.is_none()
             && sources.is_none_or(|sources| sources.is_empty());
@@ -1787,6 +1786,7 @@ impl SessionBuilder {
                 planner = planner.with_cost_model(cost_model);
             }
             let region_planning = (prefer_compiled_host_root
+                && self.cpu_fallback_provider.is_none()
                 && self.execution_resources.is_none()
                 && self.varying_boundary_extents.is_empty()
                 && self.ep_context_cache_dir.is_none())
@@ -3007,7 +3007,7 @@ impl InferenceSession {
             EpContextDumpConfig::default(),
             ModelMetadata::default(),
             SessionExecutionConfig {
-                try_host_root: fallback.is_none(),
+                try_host_root: true,
                 preparation: PreparationOptions::default(),
                 load_limits: nxrt_loader::OnnxLoadLimits::default(),
                 runtime_policy: SessionRuntimePolicy::default(),

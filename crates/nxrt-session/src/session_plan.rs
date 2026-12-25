@@ -16,6 +16,7 @@ use std::sync::Arc;
 pub(crate) struct SessionPlan {
     routes: Option<Box<RegionRouting>>,
     native: smallvec::SmallVec<[Executor; 1]>,
+    direct_memory_owner: Option<Arc<dyn ExecutionProvider>>,
 }
 
 impl SessionPlan {
@@ -23,6 +24,17 @@ impl SessionPlan {
         Self {
             native: smallvec::smallvec![exec],
             routes: None,
+            direct_memory_owner: None,
+        }
+    }
+
+    pub(crate) fn direct_with_memory_owner(
+        exec: Executor,
+        owner: Arc<dyn ExecutionProvider>,
+    ) -> Self {
+        Self {
+            direct_memory_owner: (!Arc::ptr_eq(exec.provider(), &owner)).then_some(owner),
+            ..Self::direct(exec)
         }
     }
 
@@ -30,6 +42,7 @@ impl SessionPlan {
         Self {
             native,
             routes: Some(Box::new(routes)),
+            direct_memory_owner: None,
         }
     }
 
@@ -55,12 +68,14 @@ impl SessionPlan {
             .map_or_else(|| self.native[0].weights(), |r| r.weights())
     }
 
-    // Session grants belong to the original allocation domain. A routed
-    // region may use a provider fork with its own allocation pool.
+    // Session grants belong to the selected owner even when a region or
+    // whole Host program executes through the provider's private leaf.
     pub(crate) fn allocation_provider(&self) -> &Arc<dyn ExecutionProvider> {
-        self.routes
-            .as_ref()
-            .map_or_else(|| self.native[0].provider(), |r| &r.memory_owner)
+        self.direct_memory_owner.as_ref().unwrap_or_else(|| {
+            self.routes
+                .as_ref()
+                .map_or_else(|| self.native[0].provider(), |r| &r.memory_owner)
+        })
     }
 
     pub(crate) fn memory_owner(&self) -> &dyn ExecutionProvider {
@@ -152,7 +167,7 @@ impl SessionPlan {
         mut self,
         error: impl FnOnce() -> SessionError,
     ) -> Result<Executor> {
-        if self.routes.is_some() {
+        if self.routes.is_some() || self.direct_memory_owner.is_some() {
             return Err(error());
         }
         self.native.pop().ok_or_else(error)
