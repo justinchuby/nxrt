@@ -24491,6 +24491,17 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
+    check_raw_recovery_after_a_host_first_decline(false);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn raw_recovery_keeps_confirmed_cuts_before_a_host_first_decline() {
+    check_raw_recovery_after_a_host_first_decline(true);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_raw_recovery_after_a_host_first_decline(accepted_first: bool) {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "known-declined-device-cut",
         "plugin_ordered_regions.c",
@@ -24522,14 +24533,24 @@ fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
     graph.set_outputs(vec![y, result]);
     let mut raw_only = Node::new(NodeId(0), "Neg", vec![Some(x)], vec![y]);
     raw_only.name = "raw_only".into();
-    let declined = graph.insert_node(raw_only);
-    let accepted = graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(z)], vec![positive]));
+    let supported = Node::new(NodeId(0), "Neg", vec![Some(z)], vec![positive]);
+    let (accepted, declined) = if accepted_first {
+        let accepted = graph.insert_node(supported);
+        (accepted, graph.insert_node(raw_only))
+    } else {
+        let declined = graph.insert_node(raw_only);
+        (graph.insert_node(supported), declined)
+    };
     let tail = graph.insert_node(Node::new(
         NodeId(0),
         "Relu",
         vec![Some(positive)],
         vec![result],
     ));
+    assert_eq!(
+        graph.topological_order().unwrap()[0],
+        if accepted_first { accepted } else { declined }
+    );
     let cache = GraphViewCache::build(&graph).unwrap();
     let view = nxrt_ir::GraphView::new(&graph, &cache);
     let claim = |node| {
@@ -24582,15 +24603,16 @@ fn raw_recovery_probes_untried_cuts_after_a_host_first_decline() {
         },
     )
     .unwrap();
-    let cover = cover.expect("the untried exact cut must return its slot for raw confirmation");
+    let cover = cover.expect("raw recovery must finish within three optional probes");
     assert_eq!(cover.node_placement[&declined], host.ep);
     assert_eq!(cover.node_placement[&tail], host.ep);
     assert_eq!(cover.node_placement[&accepted], device.ep);
     assert_eq!(remaining, 0);
+    let after = count();
     assert_eq!(
-        count()[1] - before[1],
-        3,
-        "one exact decline, one raw callback, and one untried confirmation"
+        std::array::from_fn(|i| after[i] - before[i]),
+        if accepted_first { [2, 3, 0] } else { [3, 3, 0] },
+        "reuse the accepted exact prefix, or refund and confirm the untried suffix"
     );
     assert_eq!(stats()[3], 0);
 }

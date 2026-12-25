@@ -346,6 +346,10 @@ reused for later complements and identical raw cuts. Only the cut that
 actually declined is skipped; untried cuts can still confirm. A decline
 matches ordered invocation ports, not the position of an owned initializer
 in the source claim.
+Exact confirmations before that decline stay available to later compatible
+covers, including raw recovery. Reuse requires the same source members and
+ordered source ports, including owned initializer positions. It does not
+spend another confirmation slot.
 When pins fix every owner, a clean Device decline can trigger a bounded query
 for smaller offers inside that cut. The provider must offer and confirm a
 complete cover of those same pinned members. Other confirmed cuts stay
