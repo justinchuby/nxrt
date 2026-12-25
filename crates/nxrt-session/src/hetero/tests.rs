@@ -11669,6 +11669,62 @@ fn costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cov
 }
 
 #[test]
+fn controlled_host_priority_search_ignores_estimate_only_variants() {
+    let graph = build_chain(&["Neg", "Relu", "Abs"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let claim = |members: &[_]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    let prefix = claim(&nodes[..2]);
+    let head = SourceRegionClaim {
+        lowered_work: Some(Arc::from([KernelStructure::from_bytes(24)])),
+        ..claim(&nodes[..1])
+    };
+    let tail = claim(&nodes[1..]);
+    let offers = (1..=80)
+        .map(|bytes| SourceRegionClaim {
+            lowered_work: Some(Arc::from([KernelStructure::from_bytes(bytes)])),
+            ..prefix.clone()
+        })
+        .chain([head.clone(), tail.clone()])
+        .collect();
+    let mut provider = AcceleratorEp::new(Vec::new());
+    provider.device = DeviceId::cpu();
+    provider.compiled_regions_only = true;
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(offers);
+    let provider = Arc::new(provider);
+    let weights = weights();
+    let plan = PlacementPlanner::new(vec![EpCandidate::from_provider(EpId(0), provider.clone())])
+        .plan_for_session(
+            &graph,
+            Some(weights.as_ref()),
+            &OnnxLoadLimits::default(),
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                weights: &weights,
+                compare_unpinned_covers: false,
+                preparation: Default::default(),
+            }),
+        )
+        .expect("repeated dead-end invocations must not hide a later closed split");
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    let [first, second] = plan.heterogeneous.partitions.as_slice() else {
+        panic!("expected a closed split with two regions");
+    };
+    for (part, expected) in [(first, head), (second, tail)] {
+        let PartitionExecution::CompiledHost(offer) = &part.execution else {
+            panic!("the selected regions must retain their compiled Host offers");
+        };
+        assert_eq!(part.ep, EpId(0));
+        assert_eq!(*offer.claim, expected);
+    }
+    assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
 fn homogeneous_host_search_reserves_a_later_whole_offer() {
     struct PrefixOffers(Option<nxrt_executor::NativeGraphCompiler>);
     impl nxrt_ep_api::GraphKernelCompiler for PrefixOffers {
