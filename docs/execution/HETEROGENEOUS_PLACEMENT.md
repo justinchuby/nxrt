@@ -759,6 +759,10 @@ invocations do not spend extra trials in that proof. Without that
 baseline, the existing planner remains in charge. A cover admitted this way
 instead of through independent pinned offers must also have a complete cost
 estimate to replace legacy placement.
+On eligible flat, unprepared source, a hard pin to a compile-only Host
+provider leaves no standalone assignment to preserve. A valid offer may
+keep unpinned work with the pinned node, and a complete unpriced cover can
+win by priority. Memory and resource restrictions still apply.
 Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
