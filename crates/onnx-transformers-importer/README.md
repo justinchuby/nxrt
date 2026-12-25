@@ -735,7 +735,11 @@ and multimodal generation are separate.
 multimodal MLP from the original Qianfan OCR projector shard. Feed
 `image_features` as `[batch, input_grid², vision_width]` in the returned dtype,
 without the class token. The output `projected_features` contains one row
-per merged patch window at language width. Vision encoding, tile selection,
+per merged patch window at language width.
+`import_qianfan_ocr_stem_checkpoint` imports the released patch convolution,
+class token and learned positions. Feed normalized Float32 NCHW tiles at the
+original image size. `patch_embeddings` contains the class token followed by
+raster patch rows in checkpoint dtype. The vision transformer, tile selection,
 and OCR generation are separate.
 
 `import_step3p7_projector_checkpoint` imports the Step 3.7 Flash stride-2

@@ -2,12 +2,18 @@ use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm};
 use half::bf16;
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_qianfan_ocr_projector_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_qianfan_ocr_projector_checkpoint, import_qianfan_ocr_stem_checkpoint,
+};
 use serde_json::json;
 use std::{fs, sync::Arc};
 
 const MEMBER: &str = "model-00002-of-00002.safetensors";
 const EXTRA: &str = "language_model.model.layers.23.self_attn.q_proj.weight";
+const PATCH_W: &str = "vision_model.embeddings.patch_embedding.weight";
+const PATCH_B: &str = "vision_model.embeddings.patch_embedding.bias";
+const CLS: &str = "vision_model.embeddings.class_embedding";
+const POS: &str = "vision_model.embeddings.position_embedding";
 
 fn narrow(x: f32) -> f32 {
     bf16::from_f32(x).to_f32()
@@ -26,7 +32,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     let mut config = json!({
         "model_type": "qianfan_ocr",
         "architectures": ["QianfanOCRForConditionalGeneration"],
-        "vision_config": {"hidden_size": 2, "image_size": 8, "patch_size": 2},
+        "vision_config": {"model_type": "qianfan_ocr_vision", "hidden_size": 2, "image_size": 8, "patch_size": 2},
         "text_config": {"hidden_size": 3}, "downsample_ratio": 0.5,
         "ps_version": "v2", "torch_dtype": "bfloat16",
     });
@@ -38,6 +44,10 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
         ("mlp1.3.weight", vec![3, 3]),
         ("mlp1.3.bias", vec![3]),
         (EXTRA, vec![1]),
+        (PATCH_W, vec![2, 3, 2, 2]),
+        (PATCH_B, vec![2]),
+        (CLS, vec![1, 1, 2]),
+        (POS, vec![1, 17, 2]),
     ]
     .into_iter()
     .enumerate()
@@ -105,7 +115,7 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
             .all(|(_, n)| n.is_default_domain())
     );
     assert!(output.weights.named_initializer(EXTRA).is_none());
-    for (key, tensor) in weights.iter().filter(|(key, _)| key.as_str() != EXTRA) {
+    for (key, tensor) in weights.iter().filter(|(key, _)| key.starts_with("mlp1.")) {
         let bound = output.weights.named_initializer(key).unwrap();
         let (_, _, len) = output
             .weights
@@ -166,4 +176,78 @@ fn qianfan_bfloat16_projector_preserves_patch_order_and_ignores_unrelated_duplic
     fs::write(&cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
     let err = import().err().expect("v1 uses a different raster order");
     assert!(format!("{err:#}").contains("v2 patch shuffle"));
+
+    let import_stem = || {
+        import_qianfan_ocr_stem_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+    };
+    let stem = import_stem().unwrap();
+    assert_eq!(stem.image_size.get(), 8);
+    assert_eq!(stem.dtype, DataType::BFloat16);
+    assert_eq!(stem.graph.opset_import(""), Some(29));
+    for key in [PATCH_W, PATCH_B, CLS, POS] {
+        let bound = stem.weights.named_initializer(key).unwrap();
+        assert!(
+            stem.weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+        assert_eq!(
+            stem.weights.bytes(bound.weight()).unwrap(),
+            encode(&weights[key].values)
+        );
+    }
+    for key in [EXTRA, "mlp1.0.weight"] {
+        assert!(stem.weights.named_initializer(key).is_none());
+    }
+    let pixels: Vec<_> = (0..384)
+        .map(|i| ((i * 7 + i / 13) % 67) as f32 / 31. - 1.)
+        .collect();
+    let mut expected = Vec::new();
+    for tile in pixels.chunks_exact(192) {
+        let pos = &weights[POS].values;
+        expected.extend(
+            weights[CLS]
+                .values
+                .iter()
+                .zip(pos)
+                .map(|(a, b)| narrow(a + b)),
+        );
+        for y in (0..8).step_by(2) {
+            for x in (0..8).step_by(2) {
+                let mut patch = Vec::new();
+                for channel in 0..3 {
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            patch.push(narrow(tile[channel * 64 + (y + dy) * 8 + x + dx]));
+                        }
+                    }
+                }
+                let row = 1 + y / 2 * 4 + x / 2;
+                for (i, kernel) in weights[PATCH_W].values.chunks_exact(12).enumerate() {
+                    let dot: f32 = patch.iter().zip(kernel).map(|(a, b)| a * b).sum();
+                    expected.push(narrow(
+                        narrow(dot + weights[PATCH_B].values[i]) + pos[row * 2 + i],
+                    ));
+                }
+            }
+        }
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(stem.graph, stem.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let pixels = Tensor::from_f32(&[2, 3, 8, 8], &pixels).unwrap();
+    let result = session.run(&[("pixel_values", &pixels)]).unwrap();
+    assert_eq!(result[0].shape, [2, 17, 2]);
+    assert_eq!(result[0].dtype, DataType::BFloat16);
+    assert_eq!(result[0].as_bytes(), encode(&expected));
+    config["vision_config"]["use_absolute_position_embeddings"] = json!(false);
+    fs::write(cfg_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    assert!(format!("{:#}", import_stem().err().unwrap()).contains("learned positions"));
 }
