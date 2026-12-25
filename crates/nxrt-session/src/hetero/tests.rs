@@ -19533,6 +19533,76 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     assert_eq!(forks.load(Ordering::SeqCst), 1);
     assert_eq!(fork_head_compiles.load(Ordering::SeqCst), 1);
 
+    let no_cover_compiles = Arc::new(AtomicUsize::new(0));
+    let no_cover_order = crate::ExecutionProviderOrder::new(provider("Abs", &no_cover_compiles))
+        .then(provider("Abs", &no_cover_compiles));
+    let no_cover = |source: &Graph, limits| {
+        crate::session_build::build_ordered_with_mode(
+            source.clone(),
+            weights.clone(),
+            no_cover_order.clone(),
+            false,
+            true,
+            None,
+            None,
+            limits,
+        )
+    };
+    let legacy = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let device_attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
+    assert!(matches!(
+        no_cover(&graph, &limits),
+        Err(SessionError::OrderedProviderDeclined { .. })
+    ));
+    assert_eq!(
+        ORDERED_LEGACY_DISCOVERY_CALLS.get(),
+        legacy,
+        "the implicit CPU cannot win alone after the audited Host cover declines",
+    );
+    assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), device_attempts);
+    assert!(matches!(
+        no_cover(&graph, &limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            maximum: 8,
+            ..
+        }))
+    ));
+    let with_body_op = |change: fn(&mut Graph, NodeId)| {
+        let mut source = graph.clone();
+        let mut body = add_relu_body("InnerFusedAddRelu", None);
+        let last = body.body.topological_order().unwrap()[1];
+        change(&mut body.body, last);
+        source.model_functions.insert(
+            ModelFunctionKey::new("custom.domain", "InnerFusedAddRelu", ""),
+            body,
+        );
+        source
+    };
+    let malformed = with_body_op(|body, last| body.node_mut(last).set_op_type("Cast"));
+    let error = no_cover(&malformed, &limits)
+        .err()
+        .expect("function legalization still validates inferred shapes");
+    assert!(error.to_string().contains("Cast"), "{error}");
+    assert!(!matches!(
+        error,
+        SessionError::OrderedProviderDeclined { .. }
+    ));
+    let compatibility = with_body_op(|body, last| {
+        body.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        body.node_mut(last).set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    });
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let error = no_cover(&compatibility, &limits)
+        .err()
+        .expect("the implicit CPU still cannot take the whole graph");
+    assert!(
+        matches!(&error, SessionError::OrderedProviderDeclined { .. }),
+        "{error}"
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(no_cover_compiles.load(Ordering::SeqCst), 0);
+
     let primary = provider("OuterFusedAddRelu", &compiles[0]);
     let fallback: Arc<dyn ExecutionProvider> = provider("Neg", &compiles[1]);
     let build = |primary, limits: &OnnxLoadLimits| {

@@ -93,6 +93,7 @@ pub(super) fn try_build_ordered_host_cover(
     log_growing_symbols: bool,
     selected: &BuildEnvironment,
     allow_requested_fork: bool,
+    portable_audit: &std::cell::OnceCell<bool>,
 ) -> Result<Option<SessionPlan>> {
     let limits = &selected.load_limits;
     let model_path = selected.model_path.as_deref();
@@ -121,7 +122,9 @@ pub(super) fn try_build_ordered_host_cover(
             .iter()
             .all(|slot| resident_device_plugin(slot.provider.as_ref()).is_none());
     if (!ordinary_discovery && !allow_requested_fork)
-        || (live_functions && ordinary_discovery && !audit_portable_host_source(graph, limits))
+        || (live_functions
+            && ordinary_discovery
+            && !*portable_audit.get_or_init(|| audit_portable_host_source(graph, limits)))
     {
         return Ok(None);
     }
@@ -153,6 +156,7 @@ pub(super) fn try_build_ordered_host_cover(
             preparation,
             selected,
             live_functions,
+            portable_audit,
         )?
     {
         return build_host_candidate(
@@ -208,6 +212,7 @@ fn plan_ordered_with_host_compiler_forks(
     preparation: crate::PreparationOptions,
     selected: &BuildEnvironment,
     live_functions: bool,
+    portable_audit: &std::cell::OnceCell<bool>,
 ) -> Result<Option<HeterogeneousPlan>> {
     let (terminal, requested) = providers
         .split_last()
@@ -239,7 +244,9 @@ fn plan_ordered_with_host_compiler_forks(
         .iter()
         .any(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
         || !crate::hetero::is_unprepared_region_source(graph)
-        || (live_functions && !audit_portable_host_source(graph, &selected.load_limits))
+        || (live_functions
+            && !*portable_audit
+                .get_or_init(|| audit_portable_host_source(graph, &selected.load_limits)))
     {
         return Ok(None);
     }
@@ -832,6 +839,7 @@ fn build_explicit_host_pair(
                 mode.log_growing_symbols,
                 &selected,
                 false,
+                &std::cell::OnceCell::new(),
             )?
             .ok_or(decline)
         }
