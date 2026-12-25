@@ -3169,6 +3169,13 @@ struct HostCoverSearchProgress {
 }
 
 type HostWorkCache = HashMap<(EpId, *const SourceRegionClaim), Option<Arc<[KernelStructure]>>>;
+type HostSearchOfferKey<'a> = (
+    EpId,
+    &'a [NodeId],
+    &'a [ValueId],
+    &'a [ValueId],
+    Option<&'a [KernelStructure]>,
+);
 
 struct RankedHostCover {
     plan: HeterogeneousPlan,
@@ -3892,12 +3899,24 @@ impl HostRegionOffers {
         let ports = OrtGraphView::new(&view);
         let nodes = self.source.topological_order()?;
         let mut by_node = HashMap::<_, Vec<_>>::new();
+        let mut seen = HashSet::<HostSearchOfferKey<'_>>::new();
         for offer in &self.offers {
             if constraints
                 .region_violation(offer.ep(), &offer.claim.node_ids)
                 .is_some()
                 || !offer.closed
             {
+                continue;
+            }
+            // Identical offers should not consume search trials. Preserve
+            // provider identity, ordered ports and distinct work estimates.
+            if !seen.insert((
+                offer.ep(),
+                &offer.claim.node_ids,
+                &offer.claim.input_values,
+                &offer.claim.output_values,
+                offer.claim.lowered_work.as_deref(),
+            )) {
                 continue;
             }
             for &node in &offer.claim.node_ids {

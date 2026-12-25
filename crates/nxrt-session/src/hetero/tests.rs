@@ -10090,6 +10090,52 @@ fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
 }
 
 #[test]
+fn host_cover_search_counts_identical_offers_only_once() {
+    let graph = build_chain(&["Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let members = view.nodes().collect::<Vec<_>>();
+    let claim = SourceRegionClaim::from_membership(&view, &members, |_| true);
+    let mut distinct = claim.clone();
+    distinct.lowered_work = Some(Arc::from([KernelStructure::from_bytes(24)]));
+    let provider = |offers| {
+        let mut ep = AcceleratorEp::new(vec!["Relu"]);
+        ep.host_model_paths = Some(ModelPathLog::default());
+        ep.host_offers = Some(offers);
+        Arc::new(ep)
+    };
+    let mut repeated = vec![claim.clone(); 70];
+    repeated.push(distinct);
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        vec![
+            EpCandidate::from_provider(EpId(0), provider(repeated)),
+            EpCandidate::from_provider(EpId(1), provider(vec![claim])),
+        ],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let mut visited = Vec::new();
+    let selected = snapshot
+        .search(
+            PlacementCostModel::new(),
+            PlacementControl::default(),
+            |plan| {
+                let [part] = plan.partitions.as_slice() else {
+                    panic!("the source is one whole region");
+                };
+                visited.push(part.ep);
+                Ok(part.ep == EpId(1))
+            },
+        )
+        .expect("repeated offers must not hide a later provider");
+    assert_eq!(visited, [EpId(0), EpId(0), EpId(1)]);
+    assert_eq!(selected.plan().partitions[0].ep, EpId(1));
+}
+
+#[test]
 fn host_cover_search_limits_resource_admission_trials() {
     let graph = primitive_add_relu_graph();
     let mut host = AcceleratorEp::new(vec!["Add", "Relu"]);

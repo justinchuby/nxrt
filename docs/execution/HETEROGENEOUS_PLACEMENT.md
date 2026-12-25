@@ -678,6 +678,9 @@ footprint before requesting offers. If no cover fits the modeled ceiling,
 search may retry discovery once around partial pins. A caller resource veto or error does not start
 another discovery pass. The bounded search still gives unreached exact whole
 offers a trial if it exhausts its ordinary search.
+Automatic cover search counts identical offers from the same provider only
+once. Different ordered members, ports, or lowered-work estimates remain
+alternatives.
 This does not bypass a budget or governor on the shared Host allocation owner.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph
