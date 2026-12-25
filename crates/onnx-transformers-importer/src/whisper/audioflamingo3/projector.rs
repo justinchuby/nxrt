@@ -8,7 +8,7 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
-    models::mel_transformer_encoder::projector::PooledAudioProjector,
+    models::mel_transformer_encoder::projector::{MaskedAudioProjector, ReadoutFrames},
     nn::{Activation, Linear},
 };
 use serde::Deserialize;
@@ -136,12 +136,14 @@ pub fn import_audioflamingo3_projector_checkpoint(
             dtype,
         )?)
     };
-    let graph = PooledAudioProjector {
+    let graph = MaskedAudioProjector {
         mel_frames,
+        frames: ReadoutFrames::PooledPairs,
         dtype,
         up: bind("linear_1", audio_width)?,
         down: bind("linear_2", text_width)?,
         activation: Activation::GeluErf,
+        norm: None,
     }
     .build(options.graph_limits)
     .context(

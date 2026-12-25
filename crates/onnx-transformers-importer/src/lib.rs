@@ -175,6 +175,9 @@ pub use whisper::audioflamingo3::text::{
 pub use whisper::audioflamingo3::{
     ImportedAudioFlamingo3Encoder, import_audioflamingo3_encoder_checkpoint,
 };
+pub use whisper::moss::projector::{
+    ImportedMossAudioProjector, import_moss_transcribe_diarize_projector_checkpoint,
+};
 pub use whisper::moss::{ImportedMossAudio, import_moss_transcribe_diarize_audio_checkpoint};
 pub use whisper::{
     ImportedWhisperCheckpoint, ImportedWhisperEncoder, import_whisper_checkpoint,

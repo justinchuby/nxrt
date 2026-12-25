@@ -1,14 +1,16 @@
 use super::{EncoderGeometry, INPUT, OUTPUT};
 use crate::{
-    CONFIG, ImportOptions, bind_component, config::declared_dtype,
+    CONFIG, INDEX, ImportOptions, ShardIndex, bind_component, config::declared_dtype,
     family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
 };
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use serde::Deserialize;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+pub(crate) mod projector;
 
 const AUDIO: &str = "moss_transcribe_diarize_audio";
 const PARENT_TYPE: &str = "moss_transcribe_diarize";
@@ -144,6 +146,51 @@ pub struct ImportedMossAudio {
     pub dtype: DataType,
 }
 
+fn open_component<'a>(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    candidates: &'a [(&'a str, &'a str)],
+) -> Result<(AdmittedSafeTensors, &'a str)> {
+    let select = |has: &dyn Fn(&str) -> bool| -> Result<&'a str> {
+        let mut present = candidates
+            .iter()
+            .filter(|(prefix, anchor)| has(&format!("{prefix}{anchor}")));
+        match (present.next(), present.next()) {
+            (Some((prefix, _)), None) => Ok(prefix),
+            _ => bail!(
+                "MOSS requires exactly one original tensor namespace from {candidates:?}; restore the checkpoint's canonical or published keys"
+            ),
+        }
+    };
+    if directory
+        .join(INDEX)
+        .try_exists()
+        .context("inspect MOSS SafeTensors shard index")?
+    {
+        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
+            directory,
+            INDEX,
+            64 * 1024 * 1024,
+        )?)
+        .context("read the original MOSS SafeTensors index")?;
+        let prefix = select(&|key| index.weight_map.contains_key(key))?;
+        let names: Vec<_> = index
+            .weight_map
+            .keys()
+            .filter(|key| key.starts_with(prefix))
+            .cloned()
+            .collect();
+        let source = index
+            .open_selected(directory, names.iter().map(String::as_str), admission)
+            .context("admit the original MOSS component shard files")?;
+        Ok((source, prefix))
+    } else {
+        let source = open_checkpoint_weights(directory, admission)?;
+        let prefix = select(&|key| source.tensors().any(|(name, _)| name == key))?;
+        Ok((source, prefix))
+    }
+}
+
 /// Import an unmasked MOSS log-mel tower from standalone or parent weights.
 /// Input is `[batch, mel_bins, mel_frames]` in the original tower dtype.
 /// `last_hidden_state` is the tower output before frame merge and projection.
@@ -186,18 +233,12 @@ pub fn import_moss_transcribe_diarize_audio_checkpoint(
         positions: config.max_source_positions,
     };
     geometry.validate("MOSS")?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let tensors: BTreeMap<_, _> = source.tensors().collect();
-    let present: Vec<_> = prefixes
+    let candidates: Vec<_> = prefixes
         .iter()
-        .copied()
-        .filter(|p| tensors.contains_key(format!("{p}conv1.weight").as_str()))
+        .map(|&prefix| (prefix, "conv1.weight"))
         .collect();
-    let [prefix] = present.as_slice() else {
-        bail!(
-            "MOSS expected exactly one audio tower namespace in {prefixes:?}, found {present:?}; restore the original audio tensor names"
-        );
-    };
+    let (source, prefix) = open_component(directory, admission.clone(), &candidates)?;
+    let tensors: BTreeMap<_, _> = source.tensors().collect();
     let encoder = geometry.bind(tensors, prefix, declared, "MOSS")?;
     let artifact = encoder
         .build(INPUT, OUTPUT, options.graph_limits)

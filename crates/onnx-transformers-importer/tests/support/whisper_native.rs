@@ -5,7 +5,8 @@ use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
     ImportOptions, import_audioflamingo3_encoder_checkpoint,
     import_audioflamingo3_projector_checkpoint, import_moss_transcribe_diarize_audio_checkpoint,
-    import_whisper_checkpoint, import_whisper_encoder_checkpoint,
+    import_moss_transcribe_diarize_projector_checkpoint, import_whisper_checkpoint,
+    import_whisper_encoder_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, num::NonZeroUsize, path::Path, sync::Arc};
@@ -995,6 +996,117 @@ fn moss_release_audio_tower_retains_bfloat16_weights_and_matches_log_mel_referen
     fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
     let error = import().err().expect("reject a custom Python mapping");
     assert!(format!("{error:#}").contains("auto_map differs"));
+}
+
+#[test]
+fn moss_projector_rounds_each_chunk_to_a_group_without_erasing_encoded_tail() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "moss_transcribe_diarize", "dtype": "float32",
+        "architectures": ["MossTranscribeDiarizeForConditionalGeneration"],
+        "audio_config": {"model_type": "moss_transcribe_diarize_audio", "hidden_size": 2, "max_source_positions": 4},
+        "text_config": {"hidden_size": 3, "rms_norm_eps": 0.002},
+        "audio_merge_size": 2, "projector_bias": true, "projector_hidden_act": "silu",
+    });
+    let params = [
+        (
+            "linear_1.weight",
+            vec![3, 4],
+            vec![0.5, -0.5, 1., 0.25, 1., 0.5, 0., 0.75, 0., 0.5, -0.5, 1.],
+        ),
+        ("linear_1.bias", vec![3], vec![0.125, -0.25, 0.375]),
+        (
+            "linear_2.weight",
+            vec![3, 3],
+            vec![1., 0.5, 0., -0.25, 0.5, 1., 0., -0.25, 1.],
+        ),
+        ("linear_2.bias", vec![3], vec![0.25, 0.125, -0.25]),
+        ("norm.weight", vec![3], vec![1., 0.5, 1.25]),
+        ("norm.bias", vec![3], vec![0.25, 0.5, -0.125]),
+    ];
+    let weights: Weights = params
+        .into_iter()
+        .map(|(key, shape, values)| (key.into(), SourceTensor { shape, values }))
+        .collect();
+    let input_rows = [
+        1., 2., 3., 4., 99., 98., 97., 96., 5., 7., 11., 13., 17., 19., 23., 29.,
+    ];
+    let mut expected = Vec::new();
+    for i in [0, 2, 3] {
+        let row = &input_rows[i * 4..i * 4 + 4];
+        let up: Vec<_> = project(&weights, "linear_1", row)
+            .into_iter()
+            .map(|x| x / (1. + (-x).exp()))
+            .collect();
+        expected.extend(norm(
+            &weights,
+            "norm",
+            &project(&weights, "linear_2", &up),
+            0.002,
+        ));
+    }
+    for legacy in [false, true] {
+        let prefix = if legacy {
+            "model.vq_adaptor.layers."
+        } else {
+            "model.multi_modal_projector."
+        };
+        write_mapped_checkpoint(
+            root.path(),
+            &weights,
+            &cfg,
+            |key| {
+                let role = if legacy {
+                    key.replace("linear_1", "0")
+                        .replace("linear_2", "2")
+                        .replace("norm", "3")
+                } else {
+                    key.to_owned()
+                };
+                Some(format!("{prefix}{role}"))
+            },
+            &[("model.language_model.embed_tokens.weight", &[1], &[1.])],
+        );
+        let model = import_moss_transcribe_diarize_projector_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+        .unwrap();
+        let original = format!("{prefix}{}.weight", if legacy { "0" } else { "linear_1" });
+        let weight = model.weights.named_initializer(&original).unwrap();
+        assert!(
+            model
+                .weights
+                .external_mmap_provenance(weight.weight())
+                .is_some()
+        );
+        assert!(
+            model
+                .weights
+                .named_initializer("model.language_model.embed_tokens.weight")
+                .is_none()
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(model.graph, model.weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let features = Tensor::from_f32(&[2, 4, 2], &input_rows).unwrap();
+        let mask =
+            Tensor::from_i64(&[2, 8], &[1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 0, 0, 0]).unwrap();
+        let out = session
+            .run(&[
+                ("audio_features", &features),
+                ("input_features_mask", &mask),
+            ])
+            .unwrap();
+        assert_eq!(out[0].shape, [3, 3]);
+        for (got, want) in out[0].to_vec_f32().iter().zip(&expected) {
+            assert!((got - want).abs() < 5e-5, "{got} vs {want}");
+        }
+    }
 }
 
 #[test]
