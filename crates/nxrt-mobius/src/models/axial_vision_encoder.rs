@@ -93,6 +93,43 @@ fn rotate(
 }
 
 impl AxialVisionEncoder {
+    /// Build the patch-to-packed-features graph without changing checkpoint precision.
+    pub fn build_tower(
+        &self,
+        stem: &super::axial_patch_stem::AxialPatchStem,
+        pool: &super::position_pool::PositionPool,
+        limits: Limits,
+    ) -> Result<Graph> {
+        if stem.dtype != self.dtype
+            || pool.dtype != self.dtype
+            || stem.projection.output_width() != self.hidden.get()
+            || pool.hidden != self.hidden
+        {
+            return Err(invalid(
+                "stem, encoder and pool must share hidden width and dtype",
+            ));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let patches = graph.symbol("patches")?;
+        let pixels = graph.input(
+            "pixel_values",
+            DataType::Float32,
+            vec![batch, patches, stem.projection.input_width().into()],
+        )?;
+        let xy = graph.input(
+            "pixel_position_ids",
+            DataType::Int64,
+            vec![batch, patches, 2.into()],
+        )?;
+        let op = &mut graph.ops();
+        let x = op.with_scope("stem", |op| stem.forward(op, pixels, &xy))?;
+        let x = op.with_scope("encoder", |op| self.forward(op, x, &xy))?;
+        let x = op.with_scope("pool", |op| pool.forward(op, &x, &xy))?;
+        graph.output("last_hidden_state", &x)?;
+        graph.finish()
+    }
+
     fn norm(&self, op: &mut OpBuilder<'_>, x: &Value, norm: Option<&RmsNorm>) -> Result<Value> {
         let x = op.cast(x, DataType::Float32)?;
         let y = match norm {
@@ -103,6 +140,30 @@ impl AxialVisionEncoder {
     }
 
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let patches = graph.symbol("patches")?;
+        let x = graph.input(
+            "patch_embeddings",
+            self.dtype,
+            vec![batch, patches, self.hidden.get().into()],
+        )?;
+        let xy = graph.input(
+            "pixel_position_ids",
+            DataType::Int64,
+            vec![batch, patches, 2.into()],
+        )?;
+        let x = self.forward(&mut graph.ops(), x, &xy)?;
+        graph.output("patch_hidden_states", &x)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        mut x: Value,
+        xy: &Value,
+    ) -> Result<Value> {
         let as_dim = |n: NonZeroUsize| {
             i64::try_from(n.get()).map_err(|_| invalid("dimension exceeds Int64"))
         };
@@ -126,21 +187,7 @@ impl AxialVisionEncoder {
         let q_width = heads
             .checked_mul(head)
             .ok_or_else(|| invalid("query width exceeds Int64"))?;
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let patches = graph.symbol("patches")?;
-        let mut x = graph.input(
-            "patch_embeddings",
-            self.dtype,
-            vec![batch, patches, self.hidden.get().into()],
-        )?;
-        let xy = graph.input(
-            "pixel_position_ids",
-            DataType::Int64,
-            vec![batch, patches, 2.into()],
-        )?;
-        let op = &mut graph.ops();
-        let padding = op.onnx("Equal", &[(&xy).into(), Input::I64(-1)], &[])?;
+        let padding = op.onnx("Equal", &[xy.into(), Input::I64(-1)], &[])?;
         let pad_x = gather(op, &padding, -1, 0)?;
         let pad_y = gather(op, &padding, -1, 1)?;
         let padding = op.onnx("And", &[(&pad_x).into(), (&pad_y).into()], &[])?;
@@ -160,7 +207,7 @@ impl AxialVisionEncoder {
             vec![quarter],
             freq,
         ))?;
-        let axes = op.cast(&xy, DataType::Float32)?;
+        let axes = op.cast(xy, DataType::Float32)?;
         let axes = unsqueeze(op, &axes, &[-1])?;
         let angles = op.mul(&axes, &freq)?;
         let cosine = op.unary("Cos", &angles)?;
@@ -249,7 +296,6 @@ impl AxialVisionEncoder {
                 op.add(&x, &z)
             })?;
         }
-        graph.output("patch_hidden_states", &x)?;
-        graph.finish()
+        Ok(x)
     }
 }

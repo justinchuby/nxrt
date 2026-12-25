@@ -105,11 +105,35 @@ pub fn import_embedding_gemma2_vision_encoder_checkpoint(
         "EmbeddingGemma 2 vision encoder does not take a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (encoder, _) = bind_encoder(&bytes, &source)?;
+    let graph = encoder
+        .build(options.graph_limits)
+        .context("build the EmbeddingGemma 2 axial vision encoder with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "embedding_gemma2_vision_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedEmbeddingGemma2VisionEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype: encoder.dtype,
+        hidden_size: encoder.hidden,
+        heads: encoder.heads,
+    })
+}
+
+pub(super) fn bind_encoder(
+    bytes: &[u8],
+    source: &crate::AdmittedSafeTensors,
+) -> Result<(AxialVisionEncoder, &'static str)> {
     ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == PARENT_TYPE,
+        resolver::checkpoint_identity(bytes)?.model_type == PARENT_TYPE,
         "EmbeddingGemma 2 vision encoder requires the original parent config"
     );
-    let parent: Parent = serde_json::from_slice(&bytes)
+    let parent: Parent = serde_json::from_slice(bytes)
         .context("read the original EmbeddingGemma 2 vision encoder config")?;
     let v = parent.vision_config;
     let heads = v.num_attention_heads.get();
@@ -162,7 +186,6 @@ pub fn import_embedding_gemma2_vision_encoder_checkpoint(
     let declared = declared_dtype(v.dtype.as_deref(), v.torch_dtype.as_deref())?.or(
         declared_dtype(parent.dtype.as_deref(), parent.torch_dtype.as_deref())?,
     );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let first = "layers.0.input_layernorm.weight";
     let mut found = ["vision_tower.encoder.", "model.vision_tower.encoder."]
         .into_iter()
@@ -174,7 +197,7 @@ pub fn import_embedding_gemma2_vision_encoder_checkpoint(
     let (Some(prefix), None) = (found.next(), found.next()) else {
         bail!("EmbeddingGemma 2 needs one original vision encoder namespace");
     };
-    let mut r = Roles::in_namespace(&source, prefix, first, declared)?;
+    let mut r = Roles::in_namespace(source, prefix, first, declared)?;
     let dtype = r.dtype;
     let mut blocks = Vec::with_capacity(count);
     for i in 0..count {
@@ -213,30 +236,18 @@ pub fn import_embedding_gemma2_vision_encoder_checkpoint(
         "unexpected EmbeddingGemma 2 tensor under {prefix}: {:?}",
         r.source.keys().next()
     );
-    let graph = AxialVisionEncoder {
-        hidden: v.hidden_size,
-        heads: v.num_attention_heads,
-        kv_heads: v.num_key_value_heads,
-        head_width: v.head_dim,
-        theta: v.rope_parameters.rope_theta,
-        epsilon,
-        dtype,
-        activation,
-        blocks,
-    }
-    .build(options.graph_limits)
-    .context("build the EmbeddingGemma 2 axial vision encoder with standard ONNX opset 29")?;
-    let (artifact, weights) = bind_component(
-        "embedding_gemma2_vision_encoder",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedEmbeddingGemma2VisionEncoder {
-        graph: artifact.into_parts().0,
-        weights,
-        dtype,
-        hidden_size: v.hidden_size,
-        heads: v.num_attention_heads,
-    })
+    Ok((
+        AxialVisionEncoder {
+            hidden: v.hidden_size,
+            heads: v.num_attention_heads,
+            kv_heads: v.num_key_value_heads,
+            head_width: v.head_dim,
+            theta: v.rope_parameters.rope_theta,
+            epsilon,
+            dtype,
+            activation,
+            blocks,
+        },
+        prefix,
+    ))
 }

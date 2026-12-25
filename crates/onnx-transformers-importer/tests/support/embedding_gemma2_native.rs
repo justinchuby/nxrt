@@ -634,7 +634,12 @@ fn embedding_gemma2_audio_stem_masks_before_striding_and_preserves_odd_length() 
 
 #[test]
 fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
-    use onnx_transformers_importer::import_embedding_gemma2_vision_encoder_checkpoint;
+    use onnx_transformers_importer::{
+        import_embedding_gemma2_vision_encoder_checkpoint,
+        import_embedding_gemma2_vision_pool_checkpoint,
+        import_embedding_gemma2_vision_stem_checkpoint,
+        import_embedding_gemma2_vision_tower_checkpoint,
+    };
     let root = tempfile::tempdir().unwrap();
     let mut weights = Weights::new();
     let mut add = |key: &str, shape: &[usize], values: Vec<f32>| {
@@ -666,7 +671,6 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     for role in ["gate_proj", "up_proj", "down_proj"] {
         add(&format!("mlp.{role}.linear.weight"), &[4, 4], vec![0.; 16]);
     }
-    let prefix = "vision_tower.encoder.";
     write_mapped_checkpoint(
         root.path(),
         &weights,
@@ -674,10 +678,23 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
             "model_type": "embedding_gemma2", "dtype": "float32",
             "vision_config": {"model_type": "gemma4_vision", "hidden_size": 4, "intermediate_size": 4,
                 "num_hidden_layers": 1, "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 4,
-                "rope_parameters":{"rope_type":"axial","rope_theta":100.}, "rms_norm_eps": 0.001}
+                "rope_parameters":{"rope_type":"axial","rope_theta":100.}, "rms_norm_eps": 0.001,
+                "patch_size": 1, "position_embedding_size": 4, "pooling_kernel_size": 2}
         }),
-        |key| Some(format!("{prefix}{key}")),
-        &[("vision_tower.patch_embedder.foreign", &[1], &[1.])],
+        |key| Some(format!("vision_tower.encoder.{key}")),
+        &[
+            (
+                "vision_tower.patch_embedder.input_proj.weight",
+                &[4, 3],
+                &[1., 0., 0., 0., 1., 0., 0., 0., 1., 0.5, 0., 0.5],
+            ),
+            (
+                "vision_tower.patch_embedder.position_embedding_table",
+                &[2, 4, 4],
+                &[0.125; 32],
+            ),
+            ("vision_tower.extra", &[1], &[1.]),
+        ],
     );
     let m = import_embedding_gemma2_vision_encoder_checkpoint(
         root.path(),
@@ -691,7 +708,7 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
     m.validate_inputs([1, 3, 4], &xy, 9).unwrap();
     assert!(
         m.weights
-            .named_initializer("vision_tower.patch_embedder.foreign")
+            .named_initializer("vision_tower.patch_embedder.input_proj.weight")
             .is_none()
     );
     let bound = m
@@ -745,6 +762,72 @@ fn embedding_gemma2_vision_encoder_matches_axial_attention_with_padded_keys() {
         for (i, z) in norm(mixed).into_iter().enumerate() {
             assert!((got[i] - rows[q][i] - z).abs() < 5e-5);
         }
+    }
+
+    let options = ImportOptions::default();
+    let admission = Arc::new(Admission);
+    let tower =
+        import_embedding_gemma2_vision_tower_checkpoint(root.path(), admission.clone(), options)
+            .unwrap();
+    let stem =
+        import_embedding_gemma2_vision_stem_checkpoint(root.path(), admission, options).unwrap();
+    let pool = import_embedding_gemma2_vision_pool_checkpoint(root.path(), options).unwrap();
+    let xy = [[0, 0], [1, 0], [0, 1], [-1, -1]];
+    assert!(tower.validate_inputs([1, 4, 3], &xy, 15, 4).is_err());
+    assert!(tower.validate_inputs([1, 4, 3], &xy, 16, 3).is_err());
+    assert!(tower.validate_inputs([1, 4, 4], &xy, 16, 4).is_err());
+    tower.validate_inputs([1, 4, 3], &xy, 16, 4).unwrap();
+    for key in [
+        "vision_tower.patch_embedder.input_proj.weight",
+        "vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight",
+    ] {
+        let bound = tower.weights.named_initializer(key).unwrap();
+        assert!(
+            tower
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+    }
+    assert!(
+        tower
+            .weights
+            .named_initializer("vision_tower.extra")
+            .is_none()
+    );
+    let pixels = Tensor::from_f32(
+        &[1, 4, 3],
+        &[1., 0., 0.5, 0., 0.25, 1., 0.75, 0.5, 0., 1., 1., 1.],
+    )
+    .unwrap();
+    let ids = Tensor::from_i64(&[1, 4, 2], &xy.concat()).unwrap();
+    let run = |graph, weights, input_name, input: &Tensor| {
+        InferenceSession::builder()
+            .model_graph(graph, weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap()
+            .run(&[(input_name, input), ("pixel_position_ids", &ids)])
+            .unwrap()
+    };
+    let patches = run(stem.graph, stem.weights, "pixel_values", &pixels);
+    let encoded = session
+        .run(&[
+            ("patch_embeddings", &patches[0]),
+            ("pixel_position_ids", &ids),
+        ])
+        .unwrap();
+    let expected = run(
+        pool.graph,
+        Arc::new(nxrt_loader::WeightStore::default()),
+        "patch_hidden_states",
+        &encoded[0],
+    );
+    let actual = run(tower.graph, tower.weights, "pixel_values", &pixels);
+    assert_eq!(actual[0].shape, [1, 4]);
+    for (actual, expected) in actual[0].to_vec_f32().iter().zip(expected[0].to_vec_f32()) {
+        assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
     }
 }
 
