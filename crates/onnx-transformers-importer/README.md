@@ -750,6 +750,15 @@ or encoder embeddings, retain original weight storage, and return final
 features. They do not perform transcription, speaker assignment, or CTC
 timestamp decoding.
 
+`import_nemotron_speaker_fusion_checkpoint` imports the normalization and
+speaker-fusion stage of Nemotron 3.5 Transcribe from standalone audio or
+parent weights with the original nested `audio_config`. Supply `asr_states` as `[batch, encoded_frames,
+hidden]` and `diarization_logits` as `[batch, encoded_frames *
+frames_per_feature, speakers]`, both in the returned Float32 or BFloat16
+dtype. The graph averages speaker probabilities before thresholding,
+returns fused `last_hidden_state`, and forwards the original inputs.
+It does not assemble ASR chunks or produce the diarization logits.
+
 `import_muse_vision_checkpoint` imports Muse Spark and Glimmer vision towers.
 Pass Float32 raster-order `pixel_values` and the layout tensors from
 `layout.plan`. The merged `last_hidden_state` in checkpoint dtype can feed
