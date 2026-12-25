@@ -2168,11 +2168,13 @@ impl PlacementPlanner {
         };
         let mut requires_priced_cover =
             !region_only_comparison && (unpinned || excluded_exclusive) && fixed_owner.is_none();
+        let has_standalone_baseline =
+            |ep| !unprepared_source || !candidates[&ep].provider.requires_closed_source_regions();
         // A whole-only owner cannot donate partial work. If it has no exact
-        // offer, only a cohort with a standalone baseline needs another path.
+        // offer, preserve its standalone path only if it could use one.
         if !whole_program_owners.is_empty() {
-            let all_whole_offered = offers.retain_exact_whole_offers(&whole_program_owners)?;
-            if !all_whole_offered && !region_only_comparison {
+            let missing = offers.retain_exact_whole_offers(&whole_program_owners)?;
+            if !region_only_comparison && missing.into_iter().any(has_standalone_baseline) {
                 tracing::trace!("keeping legacy placement for incomplete whole Host offers");
                 return Ok(None);
             }
@@ -2196,8 +2198,7 @@ impl PlacementPlanner {
                 }
                 if owners.iter().any(|&ep| {
                     !whole_program_owners.contains(&ep)
-                        && !(unprepared_source
-                            && candidates[&ep].provider.requires_closed_source_regions())
+                        && has_standalone_baseline(ep)
                         && constraints.region_violation(ep, &[node]).is_none()
                         && hardware_rejection(
                             analysis,
