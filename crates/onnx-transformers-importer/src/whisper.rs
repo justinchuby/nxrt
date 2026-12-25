@@ -27,6 +27,7 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
+pub(crate) mod audioflamingo3;
 pub(crate) mod moss;
 
 const INPUT: &str = "input_features";
