@@ -33,7 +33,8 @@ leaves the graph as received after ingress. External plugins need no ABI change.
 - `opset_conversion=none` pins authored versions. For example, use it with
   `optimization=basic` to keep bounded folding on CPU without upgrading.
   Explicit placement controls can select closed covers from eligible
-  compile-only Host providers on that authored source. A provider's
+  compile-only Host providers on that authored source, including a fixed
+  owner when other Host providers are excluded. A provider's
   required private lowering does not change the source imports.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
   conversion against the configured providers before placement and fails
@@ -366,7 +367,8 @@ After strict conversion, explicit placement controls can select a closed
 cover from an eligible compile-only Host cohort on the converted source.
 Those compilers must preserve the converted opset imports. On unprepared
 standard source, when exclusivity or effective exclusions leave one eligible
-compile-only Host owner, the conversion evidence comes from that owner alone.
+compile-only Host owner in a Host-only order, the conversion evidence comes
+from that owner alone, even if excluded registrations support standalone kernels.
 Other cases still use the configured provider order before region placement.
 Opt-in compiled Host placement proves provider coverage
 by selecting a complete cover of the converted source instead of probing

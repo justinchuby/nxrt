@@ -1687,16 +1687,18 @@ impl SessionBuilder {
 
         // Provider probes and explicit placement must agree on source IDs.
         // Only caller-mandated conversion and ingress legalization precede them.
-        let fixed_conversion_owner = if can_plan_controlled_regions
-            && opset_conversion == OpsetConversionPolicy::Strict
-            && level == OptimizationLevel::All
+        let fixed_host_owner = if can_plan_controlled_regions
+            && (opset_conversion == OpsetConversionPolicy::None
+                || (opset_conversion == OpsetConversionPolicy::Strict
+                    && level == OptimizationLevel::All))
             && let Some(control) = &self.placement_control
             && hetero::is_plain_region_tree(&graph)
         {
-            PlacementPlanner::fixed_host_conversion_owner(&providers, control)?
+            PlacementPlanner::fixed_compile_only_host_owner(&providers, control)?
         } else {
             None
         };
+        let has_fixed_host_owner = fixed_host_owner.is_some();
         let conversion_providers = ConversionProviders {
             order: &providers,
             cpu_fallback: self.cpu_fallback_provider.as_deref(),
@@ -1706,9 +1708,11 @@ impl SessionBuilder {
                 && parameter_inputs.is_empty(),
             model_path: model_path.as_deref(),
         };
-        let admission = match fixed_conversion_owner {
-            Some(owner) => StrictAdmission::FixedHost(conversion_providers, owner.as_ref()),
-            None => StrictAdmission::Legacy(conversion_providers),
+        let admission = match (opset_conversion, fixed_host_owner) {
+            (OpsetConversionPolicy::Strict, Some(owner)) => {
+                StrictAdmission::FixedHost(conversion_providers, owner.as_ref())
+            }
+            _ => StrictAdmission::Legacy(conversion_providers),
         };
         prepare_ingress(
             &mut graph,
@@ -1802,6 +1806,7 @@ impl SessionBuilder {
             let candidates = placement_candidates(&providers);
             let can_plan_closed_regions = can_plan_controlled_regions
                 && (opset_conversion == OpsetConversionPolicy::Auto
+                    || has_fixed_host_owner
                     || candidates.iter().all(|candidate| {
                         placement::compile_only_host_compiler(candidate.provider.as_ref())
                     }));
