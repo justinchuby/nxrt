@@ -17478,6 +17478,136 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
 }
 
 #[test]
+fn explicit_cpu_completion_preserves_the_prepared_host_scope() {
+    use nxrt_ep_api::resources::ExecutionResources;
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+
+    let manager = ProcessMemoryManager::new().unwrap();
+    let memory = || {
+        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        CpuMemoryResources::default()
+            .with_buffer_memory(CpuBufferMemory::governed(&manager, governor).unwrap())
+            .unwrap()
+    };
+    let shared = memory();
+    let graph = build_chain(&["Neg", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let linked = |memory| {
+        CpuExecutionProvider::initialized_with_resources(memory)
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            )))
+    };
+    let mut primary = AcceleratorEp::new(vec!["Neg"]);
+    primary.inner = linked(shared.clone());
+    primary.device = DeviceId::cpu();
+    primary.compiled_regions_only = true;
+    primary.host_model_paths = Some(ModelPathLog::default());
+    primary.return_host_artifact = true;
+    primary.legacy_optimizer_decline = Some("fixture declined the whole resource-scoped graph");
+    let primary = Arc::new(primary);
+    let resources = Arc::new(
+        ExecutionResources::new(primary.resource_domain().unwrap().clone(), Vec::new()).unwrap(),
+    );
+    let build = |requested, fallback| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(requested),
+            false,
+            true,
+            Some(fallback),
+            Some(resources.clone()),
+            &limits,
+        )
+    };
+    let unlinked = |memory| -> Arc<dyn ExecutionProvider> {
+        Arc::new(CpuExecutionProvider::initialized_with_resources(memory).unwrap())
+    };
+    let Err(error) = build(primary.clone(), unlinked(memory())) else {
+        panic!("an incompatible allocation owner cannot execute the mixed Host cover");
+    };
+    assert!(
+        error.to_string().contains("different model domains"),
+        "{error}"
+    );
+    assert!(primary.compiled_host_claims.lock().unwrap().is_empty());
+
+    let fallback = unlinked(shared.clone());
+    let mut session = build(primary.clone(), fallback.clone())
+        .expect("both Host owners share the prepared domain");
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let routing = session.routing().unwrap();
+    let plan = &routing.program.plan;
+    let compiler = &routing.program.providers[&EpId(1)];
+    assert!(compiler.host_region_compiler().is_some());
+    assert!(!Arc::ptr_eq(compiler, &fallback));
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.partitions
+            .iter()
+            .map(|region| region.ep)
+            .collect::<Vec<_>>(),
+        [EpId(0), EpId(1)],
+    );
+    assert_eq!(session.native_regions().count(), 2);
+    for region in session.native_regions() {
+        assert!(Arc::ptr_eq(
+            region.execution_resources().unwrap(),
+            &resources
+        ));
+    }
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+
+    let mut primary_only = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    primary_only.inner = linked(shared);
+    primary_only.device = DeviceId::cpu();
+    primary_only.compiled_regions_only = true;
+    primary_only.host_model_paths = Some(ModelPathLog::default());
+    primary_only.return_host_artifact = true;
+    primary_only.legacy_optimizer_decline = Some("fixture needs a compiled whole region");
+    let requested: Arc<dyn ExecutionProvider> = Arc::new(primary_only);
+    let forks = Arc::new(AtomicUsize::new(0));
+    let mut foreign = AcceleratorEp::new(Vec::new());
+    foreign.inner = CpuExecutionProvider::initialized_with_resources(memory()).unwrap();
+    foreign.device = DeviceId::cpu();
+    foreign.host_compiler_forks = Some(forks.clone());
+    foreign.host_compiler_fork_failure = Some("an unused CPU must not be forked");
+    let mut session = build(requested.clone(), Arc::new(foreign))
+        .expect("an unused fallback need not join the prepared scope");
+    assert_eq!(forks.load(Ordering::Relaxed), 0);
+    assert!(Arc::ptr_eq(session.allocation_provider(), &requested));
+    assert_eq!(session.native_regions().count(), 1);
+    assert!(Arc::ptr_eq(
+        session
+            .native_regions()
+            .next()
+            .unwrap()
+            .execution_resources()
+            .unwrap(),
+        &resources,
+    ));
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn explicit_cpu_completion_keeps_symbolic_geometry_private_to_its_region() {
     let (graph, [neg, nonzero, shape]) = private_symbolic_host_graph_with_negation();
     let edge = graph.node(neg).outputs()[0].unwrap();
