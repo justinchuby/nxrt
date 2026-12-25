@@ -76,6 +76,7 @@ struct AcceleratorEp {
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_self_fallback: Option<Weak<Self>>,
+    host_search_events: Option<Mutex<Vec<&'static str>>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_output_arities: Mutex<Vec<Vec<usize>>>,
@@ -132,6 +133,7 @@ impl AcceleratorEp {
             host_buffer_fallback: None,
             automatic_host_fallback: None,
             automatic_self_fallback: None,
+            host_search_events: None,
             host_root_probes: None,
             host_root_rewrite_limits: Mutex::default(),
             host_root_output_arities: Mutex::default(),
@@ -289,6 +291,9 @@ impl ExecutionProvider for AcceleratorEp {
         let Some(paths) = &self.host_model_paths else {
             return Ok(Vec::new());
         };
+        if let Some(events) = &self.host_search_events {
+            events.lock().unwrap().push("offers");
+        }
         if let Some(addresses) = &self.host_source_addresses {
             addresses
                 .lock()
@@ -343,6 +348,9 @@ impl ExecutionProvider for AcceleratorEp {
         if let Some(reason) = self.legacy_optimizer_decline
             && !graph.nodes().values().any(Node::has_runtime_artifact)
         {
+            if let Some(events) = &self.host_search_events {
+                events.lock().unwrap().push("whole decline");
+            }
             return Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
                 provider: self.name().into(),
                 reason: reason.into(),
@@ -528,6 +536,9 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
     }
 
     fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
+        if let Some(events) = &self.host_search_events {
+            events.lock().unwrap().push("automatic fallback");
+        }
         self.automatic_host_fallback.clone().or_else(|| {
             self.automatic_self_fallback
                 .as_ref()
@@ -16478,17 +16489,22 @@ fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
         .nodes()
         .map(|index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
         .collect();
-    for (heterogeneous, complete, automatic) in [
-        (false, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (heterogeneous, complete, automatic, exclusive) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, true, true, true),
+        (true, true, true, true),
+        (true, false, false, true),
     ] {
         let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
         provider.device = DeviceId::cpu();
         provider.compiled_regions_only = true;
+        provider.exclusive_host = exclusive;
+        provider.host_search_events = exclusive.then(Mutex::default);
         provider.host_model_paths = Some(ModelPathLog::default());
         provider.legacy_optimizer_decline = Some("fixture declines ordinary whole preparation");
         provider.return_host_artifact = true;
@@ -16510,6 +16526,9 @@ fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
             provider.compiled_host_claims.lock().unwrap().len(),
             if complete { 2 } else { 0 },
         );
+        if let Some(events) = &provider.host_search_events {
+            assert_eq!(*events.lock().unwrap(), ["whole decline", "offers"]);
+        }
         assert_eq!(
             provider
                 .host_model_paths

@@ -554,14 +554,32 @@ pub(super) fn build_with_placement(
     mut environment: SessionBuildEnvironment,
 ) -> Result<SessionPlan> {
     prepare_for_placement(&mut graph, environment.selected.fallback_ep.as_ref())?;
-    if ep.requires_exclusive_graph_claim()
-        || matches!(environment.placement_mode.selection, Selection::Assigned(_))
+    let exclusive = ep.requires_exclusive_graph_claim();
+    let can_recover_sole_host =
+        |graph: &Graph, mode: BuildPlacement, selected: &BuildEnvironment| {
+            matches!(mode.selection, Selection::Automatic)
+                && allows_host_region_selection(mode, selected)
+                && selected.fallback_ep.is_none()
+                && crate::placement::compile_only_host_compiler(ep.as_ref())
+                && if graph.subgraphs().is_empty() {
+                    crate::hetero::is_flat_host_region_source(graph)
+                } else {
+                    // Private bodies require an exact whole offer. Live
+                    // function calls still require an independent audit.
+                    crate::hetero::is_plain_region_tree(graph)
+                }
+        };
+    let exclusive_host_recovery = exclusive
+        && can_recover_sole_host(&graph, environment.placement_mode, &environment.selected);
+    if matches!(environment.placement_mode.selection, Selection::Assigned(_))
+        || (exclusive && !exclusive_host_recovery)
     {
         return build_whole_candidate(graph, weights, ep, environment, None);
     }
     let graph = Arc::new(graph);
     let mut homogeneous_host_discovery_attempted = false;
-    if !environment.placement_mode.hetero_enabled
+    if !exclusive
+        && !environment.placement_mode.hetero_enabled
         && let Some(exec) = try_build_homogeneous_host_cover(
             &graph,
             &weights,
@@ -576,13 +594,15 @@ pub(super) fn build_with_placement(
     {
         return Ok(exec);
     }
-    let host_fallback = if environment.placement_mode.require_cuda {
+    let host_fallback = if exclusive || environment.placement_mode.require_cuda {
         None
     } else {
         automatic_host_fallback(&graph, &ep, &environment)
     };
     let may_retry_host_cover = !homogeneous_host_discovery_attempted && host_fallback.is_none();
-    if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, host_fallback)? {
+    if !exclusive
+        && let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, host_fallback)?
+    {
         if let Some(scope) = &environment.selected.node_state_scope {
             scope.mark_mixed_placement()?;
         }
@@ -592,18 +612,8 @@ pub(super) fn build_with_placement(
         placement_mode,
         selected,
     } = environment;
-    if matches!(placement_mode.selection, Selection::Automatic)
-        && allows_host_region_selection(placement_mode, &selected)
-        && selected.fallback_ep.is_none()
-        && crate::placement::compile_only_host_compiler(ep.as_ref())
-        && may_retry_host_cover
-        && if graph.subgraphs().is_empty() {
-            crate::hetero::is_flat_host_region_source(&graph)
-        } else {
-            // With private bodies, this path accepts only an exact whole
-            // offer. Live function calls still require an independent audit.
-            crate::hetero::is_plain_region_tree(&graph)
-        }
+    if may_retry_host_cover
+        && (exclusive_host_recovery || can_recover_sole_host(&graph, placement_mode, &selected))
     {
         return match probe_ordinary_host_candidate(
             &graph,
