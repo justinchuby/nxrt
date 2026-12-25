@@ -305,9 +305,11 @@ With mixed placement disabled, the ordered retry can still select multiple
 closed offers from one compile-only Host provider. The same cumulative
 expansion proof is reused across provider trials on that source, but offers
 from different providers never combine.
-A sole compile-only Host provider with no configured fallback can also retry
-its original flat source with live calls after a clean whole-provider decline.
-A successful ordinary program still wins; a failed accepted compile does not retry.
+A sole non-exclusive compile-only Host provider with no configured fallback
+can also retry its original flat source after a clean whole-provider decline, including
+graphs with audited live calls. This works with or without mixed placement
+when no earlier Host cover search ran. A successful ordinary program still
+wins; a failed accepted compile does not retry.
 For a fixed strict Device owner, the plugin can verify live function calls and
 offer the original whole source without going through legacy leaf admission.
 Unverified calls and structural pins keep the compatibility path.
