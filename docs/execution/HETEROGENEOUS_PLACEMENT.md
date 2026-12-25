@@ -388,7 +388,8 @@ singleton cuts.
 An unused symbolic input can remain in a governed mixed session's signature
 without being bound or transferred to any Device cut. Calls still supply
 and validate that input; used inputs and exported outputs keep their
-fixed-port checks.
+fixed-port checks. `governed_rocm_discovers_mixed_device_cover` exercises
+this boundary on ROCm with two input extents and unchanged transfer edges.
 Explicit whole-program discovery and EPContext export continue to require
 a complete Device offer, including for the primary provider when using a
 disk cache.
