@@ -47,6 +47,8 @@ mod electra;
 mod embedding_gemma2;
 #[path = "support/encodec_native.rs"]
 mod encodec;
+#[path = "support/exaone45_merger_native.rs"]
+mod exaone45_merger;
 #[path = "support/fnet_native.rs"]
 mod fnet;
 #[path = "support/glm5_next_vision_native.rs"]
