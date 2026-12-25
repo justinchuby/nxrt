@@ -76,6 +76,7 @@ struct AcceleratorEp {
     host_buffer_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_host_fallback: Option<Arc<dyn ExecutionProvider>>,
     automatic_self_fallback: Option<Weak<Self>>,
+    host_search_events: Option<Mutex<Vec<&'static str>>>,
     host_root_probes: Option<Arc<AtomicUsize>>,
     host_root_rewrite_limits: Mutex<Vec<(bool, bool)>>,
     host_root_output_arities: Mutex<Vec<Vec<usize>>>,
@@ -132,6 +133,7 @@ impl AcceleratorEp {
             host_buffer_fallback: None,
             automatic_host_fallback: None,
             automatic_self_fallback: None,
+            host_search_events: None,
             host_root_probes: None,
             host_root_rewrite_limits: Mutex::default(),
             host_root_output_arities: Mutex::default(),
@@ -289,6 +291,9 @@ impl ExecutionProvider for AcceleratorEp {
         let Some(paths) = &self.host_model_paths else {
             return Ok(Vec::new());
         };
+        if let Some(events) = &self.host_search_events {
+            events.lock().unwrap().push("offers");
+        }
         if let Some(addresses) = &self.host_source_addresses {
             addresses
                 .lock()
@@ -343,6 +348,9 @@ impl ExecutionProvider for AcceleratorEp {
         if let Some(reason) = self.legacy_optimizer_decline
             && !graph.nodes().values().any(Node::has_runtime_artifact)
         {
+            if let Some(events) = &self.host_search_events {
+                events.lock().unwrap().push("whole decline");
+            }
             return Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
                 provider: self.name().into(),
                 reason: reason.into(),
@@ -528,6 +536,9 @@ impl nxrt_ep_api::HostRegionCompiler for AcceleratorEp {
     }
 
     fn automatic_host_fallback(&self) -> Option<Arc<dyn ExecutionProvider>> {
+        if let Some(events) = &self.host_search_events {
+            events.lock().unwrap().push("automatic fallback");
+        }
         self.automatic_host_fallback.clone().or_else(|| {
             self.automatic_self_fallback
                 .as_ref()
@@ -7549,6 +7560,18 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             ))),
     );
     let input = Tensor::from_f32(&[4], &[1., -2., 3., -4.]).unwrap();
+    let check_branches = |session: &mut SessionPlan| {
+        for (then, expected) in [(1, [1., 0., 3., 0.]), (0, [-1., 0., -3., 0.])] {
+            let condition = Tensor::from_raw(DataType::Bool, vec![], &[then]).unwrap();
+            assert_eq!(
+                session
+                    .run(&[("x", &input), ("condition", &condition)])
+                    .unwrap()[0]
+                    .to_vec_f32(),
+                expected
+            );
+        }
+    };
 
     for (hetero_enabled, fallback, fail_compile, partial_only) in [
         (false, None, false, false),
@@ -7629,16 +7652,96 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             assert_eq!(source.opset_import(""), Some(11));
             assert_eq!(source.subgraphs().len(), 2);
         }
-        for (then, expected) in [(1, [1., 0., 3., 0.]), (0, [-1., 0., -3., 0.])] {
-            let condition = Tensor::from_raw(DataType::Bool, vec![], &[then]).unwrap();
-            assert_eq!(
-                session
-                    .run(&[("x", &input), ("condition", &condition)])
-                    .unwrap()[0]
-                    .to_vec_f32(),
-                expected
-            );
-        }
+        check_branches(&mut session);
+    }
+
+    for heterogeneous in [false, true] {
+        let build = |source: &Graph, provider| {
+            crate::session_build::build_ordered_with_mode(
+                source.clone(),
+                weights.clone(),
+                crate::ExecutionProviderOrder::new(provider),
+                false,
+                heterogeneous,
+                None,
+                None,
+                &limits,
+            )
+        };
+        let mut session =
+            build(&graph, cpu.clone()).expect("a sole compiler can offer the whole graph");
+        let plan = &session.routing().unwrap().program.plan;
+        let [region] = plan.partitions.as_slice() else {
+            panic!("private bodies must stay in one Host region");
+        };
+        assert_eq!((region.ep, &region.nodes), (EpId(0), &nodes));
+        assert!(matches!(
+            region.execution,
+            PartitionExecution::CompiledHost(_)
+        ));
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            plan.legalized_graph.as_deref().unwrap().subgraphs().len(),
+            2
+        );
+        check_branches(&mut session);
+
+        let decline = |offers| {
+            let mut provider = AcceleratorEp::new(Vec::new());
+            provider.compiled_regions_only = true;
+            provider.host_model_paths = Some(ModelPathLog::default());
+            provider.host_offers = Some(offers);
+            provider.legacy_optimizer_decline = Some("fixture could not prepare private bodies");
+            Arc::new(provider)
+        };
+        let tail = SourceRegionClaim::from_membership(&view, &members[1..], |n| n != members[0]);
+        let partial_only = decline(vec![partial.clone(), tail]);
+        let Err(error) = build(&graph, partial_only.clone()) else {
+            panic!("a partial offer must not separate the private bodies");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("fixture could not prepare private bodies")
+        );
+        assert_eq!(
+            partial_only
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(partial_only.compiled_host_claims.lock().unwrap().is_empty());
+
+        let mut nonstandard = graph.clone();
+        let body = nonstandard
+            .subgraph_mut(nodes[1], &"else_branch".into())
+            .unwrap();
+        body.set_opset_import("fixture.body", 1);
+        let member = body.topological_order().unwrap()[0];
+        body.node_mut(member).set_domain("fixture.body");
+        let incompatible = decline(vec![whole.clone()]);
+        let Err(error) = build(&nonstandard, incompatible.clone()) else {
+            panic!("this recovery does not admit a nonstandard nested source");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("fixture could not prepare private bodies")
+        );
+        assert!(
+            incompatible
+                .host_model_paths
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(incompatible.compiled_host_claims.lock().unwrap().is_empty());
     }
 }
 
@@ -16386,17 +16489,22 @@ fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
         .nodes()
         .map(|index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
         .collect();
-    for (heterogeneous, complete, automatic) in [
-        (false, false, false),
-        (false, true, false),
-        (false, false, true),
-        (true, false, false),
-        (true, true, false),
-        (true, false, true),
+    for (heterogeneous, complete, automatic, exclusive) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (false, false, true, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (false, true, true, true),
+        (true, true, true, true),
+        (true, false, false, true),
     ] {
         let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
         provider.device = DeviceId::cpu();
         provider.compiled_regions_only = true;
+        provider.exclusive_host = exclusive;
+        provider.host_search_events = exclusive.then(Mutex::default);
         provider.host_model_paths = Some(ModelPathLog::default());
         provider.legacy_optimizer_decline = Some("fixture declines ordinary whole preparation");
         provider.return_host_artifact = true;
@@ -16418,6 +16526,9 @@ fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
             provider.compiled_host_claims.lock().unwrap().len(),
             if complete { 2 } else { 0 },
         );
+        if let Some(events) = &provider.host_search_events {
+            assert_eq!(*events.lock().unwrap(), ["whole decline", "offers"]);
+        }
         assert_eq!(
             provider
                 .host_model_paths
