@@ -18506,7 +18506,14 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     };
     assert!(matches!(
         crate::session_build::build_ordered_with_mode(
-            graph, weights, order, false, true, None, None, &limited,
+            graph.clone(),
+            weights.clone(),
+            order,
+            false,
+            true,
+            None,
+            None,
+            &limited,
         ),
         Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
             limit: "expanded_nodes",
@@ -18518,6 +18525,95 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
         compiles
             .iter()
             .all(|count| count.load(Ordering::SeqCst) == 1)
+    );
+
+    let primary = provider("OuterFusedAddRelu", &compiles[0]);
+    let fallback: Arc<dyn ExecutionProvider> = provider("Neg", &compiles[1]);
+    let build = |primary, limits: &OnnxLoadLimits| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(primary),
+            false,
+            true,
+            Some(fallback.clone()),
+            None,
+            limits,
+        )
+    };
+    let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+    assert!(build(primary.clone(), &limited).is_err());
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+    assert!(
+        compiles
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == 1)
+    );
+    let mut session = build(primary, &limits)
+        .expect("the configured CPU can complete a cover with a privately lowered function");
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
+    assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(call, EpId(0)), (neg, EpId(1))])
+    );
+    assert_eq!(
+        plan.legalized_graph.as_deref().unwrap().node(call).op_type,
+        "OuterFusedAddRelu"
+    );
+    assert!(
+        compiles
+            .iter()
+            .all(|count| count.load(Ordering::SeqCst) == 2)
+    );
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+
+    // Report a non-CPU Host provider without changing the backing device
+    // expected by the linked CPU fixture's kernel.
+    let mut accelerator = AcceleratorEp::new(vec!["OuterFusedAddRelu"]);
+    accelerator.inner = Arc::try_unwrap(provider("OuterFusedAddRelu", &compiles[0]))
+        .ok()
+        .unwrap();
+    accelerator.device = DeviceId::cpu();
+    accelerator.reported_device_type = Some(DeviceType::Mlx);
+    accelerator.compiled_regions_only = true;
+    accelerator.return_host_artifact = true;
+    accelerator.host_model_paths = Some(ModelPathLog::default());
+    accelerator.legacy_optimizer_decline = Some("fixture needs a compiled function region");
+    let accelerator = Arc::new(accelerator);
+    // The sole accelerator previously entered legacy legalization, so its
+    // load error must still win before either ordinary or closed preparation.
+    assert!(matches!(
+        build(accelerator.clone(), &limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            ..
+        }))
+    ));
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
+    assert!(
+        accelerator
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    let mut session = build(accelerator, &limits).unwrap();
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 3);
+    assert_eq!(
+        session.routing().unwrap().program.plan.node_placement,
+        HashMap::from([(call, EpId(0)), (neg, EpId(1))]),
+    );
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
     );
 }
 
