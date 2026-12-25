@@ -1,7 +1,7 @@
 use super::*;
 use crate::hetero::{
     AutomaticHostCover, DeviceBuild, DeviceCoverPolicy, HeterogeneousPlan, HostCompilerFork,
-    Partition, PlacementDecision, PrepareHostFallback, ProviderPlacement,
+    OrderedHostTerminal, Partition, PlacementDecision, PrepareHostFallback, ProviderPlacement,
     bind_discovered_host_cover,
 };
 use crate::plugin_provider::WholeDeviceAdmission;
@@ -204,13 +204,18 @@ fn plan_ordered_with_host_compiler_forks(
     let (terminal, requested) = providers
         .split_last()
         .expect("ordered Host cover includes a completion slot");
-    let include_terminal = selected
+    let terminal_kind = (selected
         .fallback_ep
         .as_ref()
-        .is_some_and(|fallback| Arc::ptr_eq(fallback, &terminal.provider))
+        .is_none_or(|fallback| Arc::ptr_eq(fallback, &terminal.provider))
         && crate::placement::allows_implicit_host_compiler(terminal.provider.as_ref())
         && !crate::placement::has_governed_host_resources(terminal.provider.as_ref())
-        && resident_device_plugin(terminal.provider.as_ref()).is_none();
+        && resident_device_plugin(terminal.provider.as_ref()).is_none())
+    .then_some(if selected.fallback_ep.is_some() {
+        OrderedHostTerminal::Configured
+    } else {
+        OrderedHostTerminal::Implicit
+    });
     let Some(index) = requested
         .iter()
         .position(|slot| slot.provider.host_region_compiler().is_none())
@@ -229,7 +234,7 @@ fn plan_ordered_with_host_compiler_forks(
     {
         return Ok(None);
     }
-    let providers = if include_terminal {
+    let providers = if terminal_kind.is_some() {
         providers
     } else {
         requested
@@ -265,7 +270,7 @@ fn plan_ordered_with_host_compiler_forks(
         &selected.load_limits,
         selected.model_path.as_deref(),
         index,
-        include_terminal,
+        terminal_kind,
         &prepare,
     ) {
         Ok(Some(regions)) => regions,
