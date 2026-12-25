@@ -157,7 +157,7 @@ impl VocoderUpsample {
         let x = leaky_relu(op, x, slope)?;
         let upsampled = self
             .convolution
-            .transpose(op, &x, self.stride, difference / 2)?;
+            .transpose(op, &x, self.stride, difference / 2, 0)?;
         let (first, rest) = self
             .branches
             .split_first()
