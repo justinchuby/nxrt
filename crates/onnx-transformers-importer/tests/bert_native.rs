@@ -55,6 +55,8 @@ mod glm_image_vq;
 mod hifi_gan;
 #[path = "support/idefics3_connector_native.rs"]
 mod idefics3_connector_native;
+#[path = "support/internvl_vision_native.rs"]
+mod internvl_vision;
 #[path = "support/layoutlm_native.rs"]
 mod layoutlm;
 #[path = "support/levit_native.rs"]
