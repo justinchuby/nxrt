@@ -2150,12 +2150,12 @@ impl PlacementPlanner {
                 }
             }
         }
-        // Keep exact whole offers reachable if a homogeneous search spends
-        // its trial budget on an earlier provider's incomplete alternatives.
+        // Keep exact whole offers reachable if partial alternatives spend the
+        // trial budget, including when ownership is already fixed.
         let budget_competition =
             fixed_owner.is_none() && !ownership_pinned && !cover_budgets.owners.is_empty();
         let reserved_whole_owners =
-            if compare_homogeneous || pinned_homogeneous_host || budget_competition {
+            if fixed_owner.is_some() || compare_homogeneous || budget_competition {
                 &owners
             } else {
                 &whole_program_owners

@@ -11670,10 +11670,6 @@ fn costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cov
 
 #[test]
 fn homogeneous_host_search_reserves_a_later_whole_offer() {
-    if crate::session_build::hetero_placement_env_enabled(true) {
-        return;
-    }
-
     struct PrefixOffers(Option<nxrt_executor::NativeGraphCompiler>);
     impl nxrt_ep_api::GraphKernelCompiler for PrefixOffers {
         fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
@@ -11702,6 +11698,12 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
             };
             let mut offers = vec![offer; 80];
             if let Some(native) = &self.0 {
+                // Distinct work estimates cannot be deduplicated by the
+                // priced search. No prefix can coexist with the whole offer.
+                for (index, offer) in offers.iter_mut().enumerate() {
+                    offer.lowered_work =
+                        Some(Arc::from([KernelStructure::from_bytes(index as u64)]));
+                }
                 offers.extend(
                     native
                         .claim_host_regions(graph, leaf, retained, storage, scope, search)?
@@ -11747,7 +11749,11 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
         )
     };
     let input = Tensor::from_f32(&[1], &[-3.]).unwrap();
-    for pinned in [false, true] {
+    let mixing = crate::session_build::hetero_placement_env_enabled(true);
+    for (pinned, excluded) in [(false, false), (true, false), (true, true)] {
+        if mixing && !excluded {
+            continue;
+        }
         let first = host(None);
         let (second, control) = if pinned {
             (
@@ -11763,6 +11769,11 @@ fn homogeneous_host_search_reserves_a_later_whole_offer() {
                 linked_compile_only_cpu(&weights, limits),
                 PlacementControl::new(),
             )
+        };
+        let control = if excluded {
+            control.exclude_ep(EpId(0))
+        } else {
+            control
         };
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
@@ -15787,6 +15798,9 @@ fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
         SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
     };
     let mut offers = vec![claim(&nodes[..2]); 80];
+    for (index, offer) in offers.iter_mut().enumerate().skip(1) {
+        offer.lowered_work = Some(Arc::from([KernelStructure::from_bytes(index as u64)]));
+    }
     offers.extend([claim(&nodes[..1]), claim(&nodes[1..])]);
     let selected = select_host_offers(
         &ports,
@@ -15803,7 +15817,7 @@ fn host_completion_does_not_spend_trials_on_repeated_prefixes() {
             .map(|offer| offer.node_ids.as_slice())
             .collect::<Vec<_>>(),
         [&ids[..1], &ids[1..]],
-        "identical dead-end prefixes must not hide a complete cover",
+        "identical dead-end invocations must not hide a complete cover",
     );
 }
 
