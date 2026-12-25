@@ -110,6 +110,7 @@ struct AcceleratorEp {
     resident_plugin: Option<crate::PluginExecutionProvider>,
     legacy_default_domain: Option<&'static str>,
     legacy_optimizer_decline: Option<&'static str>,
+    prepared_host_decline: Option<&'static str>,
     host_rollback_failure: bool,
 }
 
@@ -170,6 +171,7 @@ impl AcceleratorEp {
             resident_plugin: None,
             legacy_default_domain: None,
             legacy_optimizer_decline: None,
+            prepared_host_decline: None,
             host_rollback_failure: false,
         }
     }
@@ -352,6 +354,14 @@ impl ExecutionProvider for AcceleratorEp {
         _: Option<&Arc<nxrt_ep_api::resources::ExecutionResources>>,
         _: nxrt_ep_api::GraphPreparationScope,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
+        if let Some(reason) = self.prepared_host_decline
+            && graph.nodes().values().any(Node::has_runtime_artifact)
+        {
+            return Err(nxrt_ir::graph_rewrite::OptimizerError::ProviderDeclined {
+                provider: self.name().into(),
+                reason: reason.into(),
+            });
+        }
         if let Some(reason) = self.legacy_optimizer_decline
             && !graph.nodes().values().any(Node::has_runtime_artifact)
         {
@@ -30121,6 +30131,122 @@ fn ordered_custom_device_cover_can_win_without_a_terminal_fallback() {
         before + 3,
         "a declared container must keep legacy discovery before its Device retry"
     );
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn ordered_symbolic_terminal_cover_recovers_after_device_decline() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "ordered-symbolic-terminal-cover",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
+    for fail_after_device_compile in [false, true] {
+        let (mut graph, nodes) = private_symbolic_host_graph_with_negation();
+        if fail_after_device_compile {
+            graph.set_opset_import("fixture", 1);
+            graph.node_mut(nodes[0]).set_op_type("Deferred");
+            graph.node_mut(nodes[0]).set_domain("fixture");
+        }
+        let cache = source_view_cache(&graph).unwrap();
+        let view = nxrt_ir::GraphView::new(&graph, &cache);
+        let members: Vec<_> = view.nodes().collect();
+        let claim = SourceRegionClaim::from_membership(&view, &members, |_| true);
+        let tail_members: Vec<_> = members
+            .iter()
+            .copied()
+            .filter(|&index| view.node_id(index) != nodes[0])
+            .collect();
+        let tail = SourceRegionClaim::from_membership(&view, &tail_members, |index| {
+            tail_members.contains(&index)
+        });
+        let weights = weights();
+        let limits = OnnxLoadLimits::default();
+        let mut fallback = AcceleratorEp::new(Vec::new());
+        fallback.inner = CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(nxrt_executor::NativeGraphCompiler::new(
+                weights.clone(),
+                limits,
+            )));
+        fallback.device = DeviceId::cpu();
+        fallback.compiled_regions_only = true;
+        fallback.return_host_artifact = true;
+        fallback.legacy_optimizer_decline = Some("terminal fixture needs its source region");
+        fallback.host_model_paths = Some(ModelPathLog::default());
+        fallback.host_offers = Some(vec![claim.clone()]);
+        fallback.host_retained_offers = Some(vec![tail.clone()]);
+        fallback.prepared_host_decline = fail_after_device_compile
+            .then_some("selected Host region declined after Device Compile");
+        fallback.host_search_events = Some(Mutex::default());
+        let fallback = Arc::new(fallback);
+        let owner: Arc<dyn ExecutionProvider> = fallback.clone();
+        let device = Arc::new(
+            crate::PluginExecutionProvider::new(fixture.spec().clone(), owner.clone())
+                .unwrap()
+                .with_mixed_device_placement(0)
+                .unwrap(),
+        );
+        let mut first = AcceleratorEp::new(Vec::new());
+        first.compiled_regions_only = true;
+        first.host_model_paths = Some(ModelPathLog::default());
+        first.legacy_optimizer_decline = Some("first fixture cannot prepare this source");
+        let attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
+        let discovery = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let result = crate::session_build::build_ordered_with_mode(
+            graph,
+            weights,
+            crate::ExecutionProviderOrder::new(Arc::new(first)).then(device),
+            false,
+            true,
+            Some(owner.clone()),
+            None,
+            &limits,
+        );
+        assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), attempts + 1);
+        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), discovery);
+        assert_eq!(stats()[3], usize::from(fail_after_device_compile));
+        assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+        assert_eq!(
+            *fallback
+                .host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap(),
+            ["whole decline", "offers"]
+        );
+        if fail_after_device_compile {
+            let Err(error) = result else {
+                panic!("an accepted Device/Host build failure must be terminal")
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("selected Host region declined after Device Compile"),
+                "{error}"
+            );
+            assert_eq!(*fallback.compiled_host_claims.lock().unwrap(), [tail]);
+            continue;
+        }
+        let mut session = result.expect("a Device miss must not hide an exact terminal Host offer");
+        assert!(Arc::ptr_eq(session.allocation_provider(), &owner));
+        let plan = &session.routing().unwrap().program.plan;
+        assert!(plan.is_compiled_host_cover());
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            plan.node_placement,
+            nodes.into_iter().map(|id| (id, EpId(2))).collect()
+        );
+        assert_eq!(*fallback.compiled_host_claims.lock().unwrap(), [claim]);
+        for (value, count) in [(0., 0), (3., 1)] {
+            let input = Tensor::from_f32(&[1], &[value]).unwrap();
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_i64(),
+                [1, count]
+            );
+        }
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
