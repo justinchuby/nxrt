@@ -78,18 +78,28 @@ pub fn build_placeholder_embeddings(
         vec![rows, shape[1].into()],
     )?;
     let op = &mut graph.ops();
-    let mask = op.onnx("Equal", &[(&ids).into(), Input::I64(placeholder)], &[])?;
+    let embeddings = lookup.forward(op, ids.clone())?;
+    let result = replace_token_rows(op, &ids, embeddings, placeholder, &features)?;
+    graph.output("inputs_embeds", &result)?;
+    graph.finish_component()
+}
+
+pub(crate) fn replace_token_rows(
+    op: &mut OpBuilder<'_>,
+    ids: &Value,
+    embeddings: Value,
+    placeholder: i64,
+    features: &Value,
+) -> Result<Value> {
+    let mask = op.onnx("Equal", &[ids.into(), Input::I64(placeholder)], &[])?;
     let indices = op.onnx("NonZero", &[(&mask).into()], &[])?;
     let indices = op.transpose(&indices, &[1, 0])?;
-    let embeddings = lookup.forward(op, ids)?;
-    let features = op.cast(&features, DataType::Float32)?;
-    let result = op.onnx(
+    let features = op.cast(features, DataType::Float32)?;
+    op.onnx(
         "ScatterND",
         &[(&embeddings).into(), (&indices).into(), (&features).into()],
         &[],
-    )?;
-    graph.output("inputs_embeds", &result)?;
-    graph.finish_component()
+    )
 }
 pub struct FeatureSpan {
     pub features: Value,
