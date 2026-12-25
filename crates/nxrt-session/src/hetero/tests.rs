@@ -8230,7 +8230,7 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
 
     let mut strict = crate::InferenceSession::builder()
         .model_graph(graph.clone(), weights.clone())
-        .execution_provider(cpu)
+        .execution_provider(cpu.clone())
         .option("opset_conversion", "strict")
         .build()
         .expect("the root offer, not separate branch offers, proves private conversion");
@@ -8243,6 +8243,65 @@ fn ordered_host_cover_can_keep_private_control_flow_after_whole_probes_decline()
             .any(|node| node.op_type == "Unsqueeze" && node.inputs().len() == 2)
     }));
     check_branches(&mut strict.exec);
+
+    let first = |exclusive| {
+        let mut fixture = AcceleratorEp::new(Vec::new());
+        fixture.compiled_regions_only = true;
+        fixture.exclusive_host = exclusive;
+        let queries = ModelPathLog::default();
+        fixture.host_model_paths = Some(queries.clone());
+        (
+            crate::ExecutionProviderOrder::new(Arc::new(fixture)).then(cpu.clone()),
+            queries,
+        )
+    };
+    let build_strict = |order, control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(order)
+            .placement_control(control)
+            .option("opset_conversion", "strict")
+            .build()
+    };
+    let phase_exclusion = |phase| {
+        PlacementControl::new().phase_override(
+            phase,
+            crate::PhasePlacementOverride {
+                excluded_eps: [EpId(0)].into(),
+                ..Default::default()
+            },
+        )
+    };
+    for (exclusive, control) in [
+        (true, PlacementControl::new().require_exclusive(EpId(1))),
+        (false, phase_exclusion(crate::PhaseKind::General)),
+    ] {
+        let (order, queries) = first(exclusive);
+        let mut session = build_strict(order, control)
+            .expect("only the fixed Host owner must prove conversion of private bodies");
+        let plan = session.heterogeneous_plan().unwrap();
+        let [region] = plan.partitions.as_slice() else {
+            panic!("the fixed owner must retain both private bodies in one offer");
+        };
+        assert_eq!((region.ep, &region.nodes), (EpId(1), &nodes));
+        assert!(plan.is_compiled_host_cover());
+        assert!(plan.transfers.is_empty());
+        assert_eq!(session.graph().opset_import(""), Some(29));
+        check_branches(&mut session.exec);
+        assert!(queries.lock().unwrap().is_empty());
+    }
+    let (order, queries) = first(false);
+    assert!(matches!(
+        build_strict(order.clone(), PlacementControl::new().require_exclusive(EpId(2))),
+        Err(SessionError::Internal(reason))
+            if reason.contains("EpId(2)") && reason.contains("does not match any registered candidate")
+    ));
+    assert!(queries.lock().unwrap().is_empty());
+    assert!(matches!(
+        build_strict(order, phase_exclusion(crate::PhaseKind::Decode),),
+        Err(SessionError::OpsetConversion { .. })
+    ));
+    assert!(!queries.lock().unwrap().is_empty());
 
     let mut declining = AcceleratorEp::new(Vec::new());
     declining.compiled_regions_only = true;

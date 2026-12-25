@@ -1604,6 +1604,11 @@ impl SessionBuilder {
             && sources.is_none_or(|sources| sources.is_empty());
         let prefer_compiled_host_root =
             allows_compiled_placement && opset_conversion == OpsetConversionPolicy::Auto;
+        let can_plan_controlled_regions = allows_compiled_placement
+            && self.cpu_fallback_provider.is_none()
+            && self.execution_resources.is_none()
+            && self.varying_boundary_extents.is_empty()
+            && self.ep_context_cache_dir.is_none();
 
         let target_is_gpu = match &self.execution_policy {
             ExecutionPolicy::Auto(device) => device_preference_is_gpu(device),
@@ -1682,21 +1687,36 @@ impl SessionBuilder {
 
         // Provider probes and explicit placement must agree on source IDs.
         // Only caller-mandated conversion and ingress legalization precede them.
+        let fixed_conversion_owner = if can_plan_controlled_regions
+            && opset_conversion == OpsetConversionPolicy::Strict
+            && level == OptimizationLevel::All
+            && let Some(control) = &self.placement_control
+            && hetero::is_plain_region_tree(&graph)
+        {
+            PlacementPlanner::fixed_host_conversion_owner(&providers, control)?
+        } else {
+            None
+        };
+        let conversion_providers = ConversionProviders {
+            order: &providers,
+            cpu_fallback: self.cpu_fallback_provider.as_deref(),
+            require_cuda: self.runtime_policy.require_cuda,
+            whole_device_offers_only: ep_context_config.enable,
+            primary_cache_requested: self.ep_context_cache_dir.is_some()
+                && parameter_inputs.is_empty(),
+            model_path: model_path.as_deref(),
+        };
+        let admission = match fixed_conversion_owner {
+            Some(owner) => StrictAdmission::FixedHost(conversion_providers, owner.as_ref()),
+            None => StrictAdmission::Legacy(conversion_providers),
+        };
         prepare_ingress(
             &mut graph,
             &weights,
             level,
             !ep_context_config.enable,
             opset_conversion,
-            StrictAdmission::Legacy(ConversionProviders {
-                order: &providers,
-                cpu_fallback: self.cpu_fallback_provider.as_deref(),
-                require_cuda: self.runtime_policy.require_cuda,
-                whole_device_offers_only: ep_context_config.enable,
-                primary_cache_requested: self.ep_context_cache_dir.is_some()
-                    && parameter_inputs.is_empty(),
-                model_path: model_path.as_deref(),
-            }),
+            admission,
         )?;
 
         let mut providers = providers;
@@ -1780,7 +1800,7 @@ impl SessionBuilder {
                 control.shared_weight_group = Some(group.clone());
             }
             let candidates = placement_candidates(&providers);
-            let can_plan_closed_regions = allows_compiled_placement
+            let can_plan_closed_regions = can_plan_controlled_regions
                 && (opset_conversion == OpsetConversionPolicy::Auto
                     || candidates.iter().all(|candidate| {
                         placement::compile_only_host_compiler(candidate.provider.as_ref())
@@ -1791,20 +1811,16 @@ impl SessionBuilder {
             if let Some(cost_model) = cost_model {
                 planner = planner.with_cost_model(cost_model);
             }
-            let region_planning = (can_plan_closed_regions
-                && self.cpu_fallback_provider.is_none()
-                && self.execution_resources.is_none()
-                && self.varying_boundary_extents.is_empty()
-                && self.ep_context_cache_dir.is_none())
-            .then_some(placement::SessionRegionPlanning {
-                model_path: model_path.as_deref(),
-                weights: &weights,
-                compare_unpinned_covers,
-                preparation: PreparationOptions {
-                    level,
-                    conversion: opset_conversion,
-                },
-            });
+            let region_planning =
+                can_plan_closed_regions.then_some(placement::SessionRegionPlanning {
+                    model_path: model_path.as_deref(),
+                    weights: &weights,
+                    compare_unpinned_covers,
+                    preparation: PreparationOptions {
+                        level,
+                        conversion: opset_conversion,
+                    },
+                });
             Some(planner.plan_for_session(
                 &graph,
                 Some(weights.as_ref()),
@@ -2331,6 +2347,10 @@ struct ConversionProviders<'a> {
 
 enum StrictAdmission<'a> {
     Legacy(ConversionProviders<'a>),
+    FixedHost(
+        ConversionProviders<'a>,
+        &'a dyn nxrt_ep_api::ExecutionProvider,
+    ),
     // The converted graph must receive a complete compiled Host cover.
     // No earlier leaf probe may authorize it or veto that cover.
     CompiledHostCover,
@@ -2486,9 +2506,14 @@ fn convert_strict(
             });
         }
         if let Some(candidate) = candidate {
-            if let StrictAdmission::Legacy(providers) = &admission
+            let evidence = match &admission {
+                StrictAdmission::Legacy(providers) => Some((providers, None)),
+                StrictAdmission::FixedHost(providers, owner) => Some((providers, Some(*owner))),
+                StrictAdmission::CompiledHostCover => None,
+            };
+            if let Some((providers, owner)) = evidence
                 && let Some(diagnostics) =
-                    changed_provider_decline(&candidate, graph, weights, &report, providers)
+                    changed_provider_decline(&candidate, graph, weights, &report, providers, owner)
             {
                 return Err(SessionError::OpsetConversion { diagnostics });
             }
@@ -2507,6 +2532,7 @@ fn changed_provider_decline(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     report: &onnx_std::ConvertReport,
     providers: &ConversionProviders<'_>,
+    fixed_host_owner: Option<&dyn nxrt_ep_api::ExecutionProvider>,
 ) -> Option<String> {
     let order = providers.order;
     let model_path = providers.model_path;
@@ -2524,13 +2550,22 @@ fn changed_provider_decline(
     };
     let whole_device_offers_only = providers.whole_device_offers_only;
     let primary_cache_requested = providers.primary_cache_requested;
-    let providers = std::iter::once(order.primary.as_ref())
-        .chain(additional.iter().map(AsRef::as_ref))
-        .chain(fallback)
-        .collect::<Vec<_>>();
+    let providers = if let Some(owner) = fixed_host_owner {
+        vec![owner]
+    } else {
+        std::iter::once(order.primary.as_ref())
+            .chain(additional.iter().map(AsRef::as_ref))
+            .chain(fallback)
+            .collect::<Vec<_>>()
+    };
+    let structural_evidence_required = if fixed_host_owner.is_some() {
+        !order.additional.is_empty()
+    } else {
+        !additional.is_empty()
+    };
     let requires_evidence = |node: &nxrt_ir::Node| {
         (node.is_default_domain() || onnx_std::OpsetDomain::Ml.matches(node.domain()))
-            && !(additional.is_empty() && executor::executor_owns_node(node))
+            && (structural_evidence_required || !executor::executor_owns_node(node))
     };
     let mut changed_host_nodes = HashMap::<_, Vec<_>>::new();
     let mut private_host_scopes = std::collections::HashSet::new();
