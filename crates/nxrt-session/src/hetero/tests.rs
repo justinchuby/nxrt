@@ -22838,7 +22838,7 @@ fn governed_device_query_recovers_declined_remainder_beside_confirmed_cut() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn retained_device_remainder_does_not_repeat_a_decline_when_only_weight_order_changes() {
+fn device_recovery_does_not_repeat_a_decline_when_only_weight_order_changes() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "governed-reordered-source-weights",
         "plugin_ordered_regions.c",
@@ -22884,6 +22884,47 @@ fn retained_device_remainder_does_not_repeat_a_decline_when_only_weight_order_ch
         std::array::from_fn(|i| after[i] - before[i]),
         [2, 2, 0],
         "an exact decline and a raw whole remainder hint with identical invocation ports"
+    );
+
+    // Let automatic discovery see the two weighted nodes first. Their
+    // singleton confirmations succeed, but regrouping would give Compile
+    // the same invocation ports as the already declined raw pair.
+    let tail = graph.outputs()[0];
+    let output = graph.create_named_value("y", DataType::Float32, static_shape([4]));
+    graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(tail)], vec![output]));
+    graph.set_outputs(vec![output]);
+    let input = graph.inputs()[0];
+    let mut inputs = graph.node(first).inputs().to_vec();
+    inputs[1] = Some(input);
+    graph.set_node_inputs(first, inputs);
+    graph.remove_node(host);
+
+    let before = counts();
+    let crate::plugin_provider::DeviceOffers::Cuts { offers, .. } = provider
+        .automatic_device_offers(
+            &graph,
+            &resolver,
+            None,
+            DeviceCoverPolicy::SuppliedHostCompiler,
+            true,
+            crate::plugin_provider::WholeDeviceAdmission::Probe,
+        )
+        .unwrap()
+    else {
+        panic!("the fixture must decline the whole graph");
+    };
+    assert_eq!(
+        offers
+            .iter()
+            .map(|offer| offer.claim().node_ids.as_slice())
+            .collect::<Vec<_>>(),
+        [&[first][..], &[last][..]],
+    );
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [3, 6, 0],
+        "coalescing does not retry the pair when only the initializer order changes"
     );
 }
 

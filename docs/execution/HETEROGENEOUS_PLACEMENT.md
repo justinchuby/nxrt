@@ -328,7 +328,8 @@ reprobed here. Several disjoint offers may cover the entire source and spend
 one confirmation probe per offer even if all confirm and leave no Host remainder.
 Automatic Device discovery retains the legacy singleton probe for unadvertised
 regions. Neither singleton recovery nor coalescing retries a declined raw
-offer with identical membership and ordered ports. For
+offer with identical membership and ordered invocation ports. Reordering
+provider-owned initializers alone does not change those ports. For
 static Device registrations, a boundary without a nonempty, addressable
 static Device tensor representation does not spend an exact confirmation
 probe. Private symbolic interiors can still be part of a fixed cut.

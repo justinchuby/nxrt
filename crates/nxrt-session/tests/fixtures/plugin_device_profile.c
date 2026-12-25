@@ -194,12 +194,19 @@ static OrtStatus *capability(OrtEp *ep, const OrtGraph *graph, OrtEpGraphSupport
     status = api->Graph_GetNodes(graph, nodes, count);
     if (status)
         return status;
-    if (offer_reordered_owned_remainder && count == 2) {
-        if (!device_proposals)
-            return NULL;
-        const OrtNode *reversed[] = {nodes[1], nodes[0]};
+    if (offer_reordered_owned_remainder) {
         OrtNodeFusionOptions owns = {ORT_API_VERSION, true};
-        return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, reversed, 2, &owns);
+        if (device_proposals && count >= 2) {
+            const OrtNode *reversed[] = {nodes[1], nodes[0]};
+            return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, reversed, 2, &owns);
+        }
+        if (count == 1) {
+            const char *op = NULL;
+            CHECK(api->Node_GetOperatorType(nodes[0], &op));
+            if (!strcmp(op, "Add"))
+                return api->GetEpApi()->EpGraphSupportInfo_AddNodesToFuse(support, nodes, 1, &owns);
+        }
+        return NULL;
     }
     if (decline_raw_only_node && count == 1) {
         const char *name = NULL;

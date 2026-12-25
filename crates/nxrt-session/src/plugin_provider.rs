@@ -282,16 +282,15 @@ fn isolate_strict_device_region(
 ) -> Result<Graph, nxrt_ir::IrError> {
     let mut region =
         graph.isolate_region(&claim.node_ids, &claim.input_values, &claim.output_values)?;
-    region.set_inputs(strict_device_runtime_inputs(graph, claim).collect());
+    region.set_inputs(strict_device_runtime_inputs(graph, &claim.input_values).collect());
     Ok(region)
 }
 
 fn strict_device_runtime_inputs<'a>(
     graph: &'a Graph,
-    claim: &'a SourceRegionClaim,
+    inputs: &'a [ValueId],
 ) -> impl Iterator<Item = ValueId> + 'a {
-    claim
-        .input_values
+    inputs
         .iter()
         .copied()
         .filter(|id| !graph.is_initializer(*id) || graph.inputs().contains(id))
@@ -632,7 +631,7 @@ impl PluginExecutionProvider {
                 }
                 let repeats_decline = claim.node_ids.len() == source.num_nodes()
                     && (!is_remainder
-                        || (strict_device_runtime_inputs(graph, &claim)
+                        || (strict_device_runtime_inputs(graph, &claim.input_values)
                             .eq(source.inputs().iter().copied())
                             && claim.output_values == source.outputs()));
                 if repeats_decline || remaining == 0 {
@@ -897,7 +896,8 @@ impl PluginExecutionProvider {
                 .min()
                 .and_then(|id| declined.get(id))
                 .is_some_and(|claim| {
-                    claim.input_values == inputs
+                    strict_device_runtime_inputs(graph, &claim.input_values)
+                        .eq(strict_device_runtime_inputs(graph, inputs))
                         && claim.output_values == outputs
                         && claim.node_ids.len() == nodes.len()
                         && nodes
