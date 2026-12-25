@@ -1632,6 +1632,89 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn step3p7_rounds_offset_rms_before_original_vocabulary_projection() {
+    use onnx_transformers_importer::import_step3p7_readout_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type": "step3p7", "image_token_id": 3, "text_config": {
+            "model_type": "step3p5", "hidden_size": 2, "vocab_size": 4, "torch_dtype": "bfloat16",
+        },
+    });
+    let encode = |values: &[f32]| {
+        values
+            .iter()
+            .flat_map(|&x| half::bf16::from_f32(x).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let narrow = |x| half::bf16::from_f32(x).to_f32();
+    let scale = [-0.375, 0.75];
+    let weight = [1., 0., 0., 1., 0.625, -0.75, -1., 0.25];
+    let source = [
+        SourceTensor {
+            name: "model.norm.weight".into(),
+            shape: vec![2],
+            dtype: "BF16",
+            bytes: encode(&scale),
+        },
+        SourceTensor {
+            name: HEAD_KEY.into(),
+            shape: vec![4, 2],
+            dtype: "BF16",
+            bytes: encode(&weight),
+        },
+    ];
+    write_checkpoint(root.path(), &cfg, &source, true);
+    let import = || {
+        import_step3p7_readout_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+    };
+    let imported = import().unwrap();
+    assert_eq!(imported.dtype, DataType::BFloat16);
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    for tensor in source {
+        let bound = imported.weights.named_initializer(&tensor.name).unwrap();
+        assert!(
+            imported
+                .weights
+                .external_mmap_provenance(bound.weight())
+                .is_some()
+        );
+        assert_eq!(
+            imported.weights.bytes(bound.weight()).unwrap(),
+            tensor.bytes
+        );
+    }
+    let rows = [[1.25f32, -0.75], [0., 0.], [-1., 3.]];
+    let expected = rows
+        .iter()
+        .flat_map(|x| {
+            let rms = ((x[0] * x[0] + x[1] * x[1]) * 0.5 + 1e-5).sqrt();
+            let z = [
+                narrow(x[0] / rms * (1. + scale[0])),
+                narrow(x[1] / rms * (1. + scale[1])),
+            ];
+            weight
+                .chunks_exact(2)
+                .map(move |w| narrow(w[0] * z[0] + w[1] * z[1]))
+        })
+        .collect::<Vec<_>>();
+    let mut session = session(imported.graph, imported.weights, "none");
+    let input =
+        Tensor::from_raw(DataType::BFloat16, vec![1, 3, 2], &encode(&rows.concat())).unwrap();
+    let output = session.run(&[("hidden_states", &input)]).unwrap();
+    assert_eq!(output[0].shape, [1, 3, 4]);
+    assert_eq!(output[0].dtype, DataType::BFloat16);
+    assert_eq!(output[0].as_bytes(), encode(&expected));
+    cfg["text_config"]["rms_norm_eps"] = json!(0);
+    write_config(root.path(), &cfg);
+    assert!(format!("{:#}", import().err().unwrap()).contains("rms_norm_eps"));
+}
+
+#[test]
 fn step3p7_assembles_projected_image_rows_in_placeholder_order() {
     use onnx_transformers_importer::import_step3p7_embeddings_checkpoint;
 
