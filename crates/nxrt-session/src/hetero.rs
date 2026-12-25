@@ -2032,21 +2032,17 @@ impl SessionPlan {
                     claims,
                 )?));
             }
-            let offers = plugin.assigned_device_offers(
+            Ok(Some(plugin.assigned_device_offers(
                 graph,
                 &resolver,
                 build.model_path,
                 claims,
                 require_complete_cover,
-            )?;
-            if offers.len() != expected {
-                return Ok(None);
-            }
-            Ok(Some(offers))
+            )?))
         };
         let reuse_device_offers =
             matches!(trial_order, DeviceHostTrialOrder::HostThenDevice) && !placement.is_empty();
-        let mut confirmed_cuts = HashMap::new();
+        let mut exact_cuts = HashMap::new();
         let mut confirm = |claims: Vec<SourceRegionClaim>,
                            host_regions: Option<Vec<Partition>>,
                            budget: Option<&mut usize>,
@@ -2072,10 +2068,23 @@ impl SessionPlan {
             } else {
                 false
             };
+            let expected = claims.len();
             let fresh;
             let offers = if reuse_device_offers {
-                match confirmed_cuts.entry(device_cut_key(&claims)) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                match exact_cuts.entry(device_cut_key(&claims)) {
+                    std::collections::hash_map::Entry::Occupied(entry) => match entry.into_mut() {
+                        Some(offers) => offers,
+                        None if raw_candidates => {
+                            // An exact batch can decline as a whole even
+                            // when some raw offers confirm independently.
+                            let Some(offers) = discover(claims, budget, true)? else {
+                                return Ok(None);
+                            };
+                            fresh = offers;
+                            &fresh
+                        }
+                        None => return Ok(None),
+                    },
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let Some(offers) = discover(claims, budget, raw_candidates)? else {
                             return Ok(None);
@@ -2085,7 +2094,11 @@ impl SessionPlan {
                             fresh = offers;
                             &fresh
                         } else {
-                            entry.insert(offers)
+                            let confirmed = (offers.len() == expected).then_some(offers);
+                            let Some(offers) = entry.insert(confirmed) else {
+                                return Ok(None);
+                            };
+                            offers
                         }
                     }
                 }
@@ -2093,6 +2106,9 @@ impl SessionPlan {
                 let Some(offers) = discover(claims, budget, raw_candidates)? else {
                     return Ok(None);
                 };
+                if !raw_candidates && offers.len() != expected {
+                    return Ok(None);
+                }
                 fresh = offers;
                 &fresh
             };

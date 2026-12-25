@@ -23602,7 +23602,9 @@ fn device_first_proposals_distinguish_no_claim_from_a_malformed_empty_claim() {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
-    struct HostOffers;
+    use std::sync::atomic::AtomicBool;
+
+    struct HostOffers(Arc<AtomicBool>);
 
     impl nxrt_ep_api::GraphKernelCompiler for HostOffers {
         fn claim_graph(&self, _: &Graph, _: &dyn ExecutionProvider) -> EpResult<Vec<NodeId>> {
@@ -23625,7 +23627,13 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
                 SourceRegionClaim::from_membership(&view, range, |node| range.contains(&node))
             };
             Ok(match retained {
-                [[_]] => vec![members(&nodes[2..3]), members(&nodes[3..])],
+                [[_]] => {
+                    let mut offers = vec![members(&nodes[2..3]), members(&nodes[3..])];
+                    if self.0.load(Ordering::Relaxed) {
+                        offers.push(members(&nodes[2..]));
+                    }
+                    offers
+                }
                 [[_, _]] => vec![members(&nodes[2..])],
                 _ => panic!("expected the Device pin or the confirmed Device cut"),
             })
@@ -23658,10 +23666,11 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
         image.get::<unsafe extern "C" fn() -> usize>(b"fixture_neg_pair_confirmations\0")
     }
     .unwrap();
+    let extra_host_offer = Arc::new(AtomicBool::new(false));
     let cpu: Arc<dyn ExecutionProvider> = Arc::new(
         CpuExecutionProvider::initialized_with_resources(Default::default())
             .unwrap()
-            .with_host_region_compiler(Arc::new(HostOffers)),
+            .with_host_region_compiler(Arc::new(HostOffers(extra_host_offer.clone()))),
     );
     let host = ProviderPlacement {
         ep: EpId(0),
@@ -23679,38 +23688,43 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
     let graph = Arc::new(build_chain(&["Neg", "Neg", "Relu", "Abs"]));
     let [a, b, c, d] = graph.topological_order().unwrap().try_into().unwrap();
     let owners = HashMap::from([(a, device.ep), (c, host.ep), (d, host.ep)]);
-    let mut covers = Vec::new();
     let limits = OnnxLoadLimits::default();
-    let mut remaining = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
-    SessionPlan::visit_pinned_device_host_covers(
-        &graph,
-        &weights(),
-        [&host, &device],
-        PinnedDeviceHostAssignment::Trial {
-            owners: &owners,
-            order: DeviceHostTrialOrder::HostThenDevice,
-        },
-        &DeviceBuild {
-            shared_weights: None,
-            limits: &limits,
-            model_path: None,
-            preparation: crate::PreparationOptions::DISABLED,
-            log_growing_symbols: false,
-            resources: None,
-        },
-        &mut remaining,
-        |_, _| true,
-        |plan| {
-            covers.push(
-                plan.partitions
-                    .into_iter()
-                    .map(|part| part.nodes)
-                    .collect::<Vec<_>>(),
-            );
-            Ok(true)
-        },
-    )
-    .unwrap();
+    let search = |remaining: &mut usize| {
+        let mut covers = Vec::new();
+        SessionPlan::visit_pinned_device_host_covers(
+            &graph,
+            &weights(),
+            [&host, &device],
+            PinnedDeviceHostAssignment::Trial {
+                owners: &owners,
+                order: DeviceHostTrialOrder::HostThenDevice,
+            },
+            &DeviceBuild {
+                shared_weights: None,
+                limits: &limits,
+                model_path: None,
+                preparation: crate::PreparationOptions::DISABLED,
+                log_growing_symbols: false,
+                resources: None,
+            },
+            remaining,
+            |_, _| true,
+            |plan| {
+                covers.push(
+                    plan.partitions
+                        .into_iter()
+                        .map(|part| part.nodes)
+                        .collect::<Vec<_>>(),
+                );
+                Ok(true)
+            },
+        )
+        .unwrap();
+        covers
+    };
+    let budget = crate::plugin_provider::MAX_OPTIONAL_DEVICE_REGION_PROBES;
+    let mut remaining = budget;
+    let covers = search(&mut remaining);
     assert_eq!(
         covers,
         [
@@ -23719,6 +23733,23 @@ fn pinned_trial_reuses_device_confirmation_without_losing_a_host_completion() {
         ]
     );
     assert_eq!(unsafe { confirmations() }, 1);
+    // Both Host-first alternatives leave the same Device complement.
+    // The failed exact batch is reused, but the raw recovery is independent.
+    extra_host_offer.store(true, Ordering::Relaxed);
+    unsafe {
+        image
+            .get::<unsafe extern "C" fn()>(b"fixture_offer_neg_pair_only_on_source\0")
+            .unwrap()();
+    }
+    let before = unsafe { confirmations() };
+    remaining = budget;
+    assert!(search(&mut remaining).is_empty());
+    assert_eq!(
+        unsafe { confirmations() } - before,
+        2,
+        "one exact decline for both Host completions, plus one raw confirmation"
+    );
+    assert_eq!(remaining, budget - 3);
     assert_eq!(stats()[3], 0);
 }
 

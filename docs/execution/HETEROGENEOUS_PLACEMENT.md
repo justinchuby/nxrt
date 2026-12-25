@@ -319,6 +319,9 @@ admission rules.
 An optional Host-first trial skips a cut before reserving Device confirmations
 if its ports or private shape relations are invalid, or if a live call cannot
 be retained on Device. Another Host cut can still be tried.
+Within a partially pinned Host-then-Device search, a clean exact decline is
+reused for later Host completions with the same Device complement. It does
+not rule out partial confirmation of raw Device offers.
 A clean exact decline can likewise leave that raw offer to Host while
 confirming the rest, provided the batch fits the remaining probe budget and
 the resulting cover still honors every pin. When there are more raw offers
