@@ -493,6 +493,9 @@ effective Device ceiling (caller limit, reported capacity, or sampled
 remaining bytes) lets the planner skip over-budget covers before pricing and
 try the next offer without moving pinned work. Where Device-first
 recovery is enabled, a rejected Host-first cover does not suppress it.
+For unpinned priority search, a whole-Device assignment that already exceeds
+the modeled ceiling does not query the plugin. Mixed alternatives for that
+Device remain eligible.
 A raw proposal and its exact-cut confirmation consume separate probes.
 Recovery does not query the Device when only one probe remains.
 The `governed_rocm_recovers_unpinned_custom_source_after_host_first_declines`

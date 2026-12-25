@@ -814,7 +814,7 @@ impl ModeledBudgetDecline {
             ceiling,
         } = self;
         format!(
-            "A rejected cover requires {required} bytes on '{provider}' (EpId({})), which exceeds its budget of {ceiling} bytes; choose a provider with sufficient capacity or adjust the placement ceiling",
+            "A rejected assignment requires {required} bytes on '{provider}' (EpId({})), which exceeds its budget of {ceiling} bytes; choose a provider with sufficient capacity or adjust the placement ceiling",
             ep.0,
         )
     }
@@ -850,18 +850,34 @@ impl ModeledCoverBudgets {
         analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
     ) -> Option<ModeledBudgetDecline> {
         self.owners.iter().find_map(|&(ep, ceiling)| {
-            let mut footprint = ModeledFootprint::default();
-            for part in plan.partitions.iter().filter(|part| part.ep == ep) {
-                for node in &part.nodes {
-                    footprint.include(&analyses[node], &self.initializer_bytes);
-                }
-            }
-            let required = footprint.total_bytes(0);
-            (required > ceiling).then_some(ModeledBudgetDecline {
+            self.decline_owner(
                 ep,
-                required,
                 ceiling,
-            })
+                plan.partitions
+                    .iter()
+                    .filter(|part| part.ep == ep)
+                    .flat_map(|part| part.nodes.iter().copied()),
+                analyses,
+            )
+        })
+    }
+
+    fn decline_owner(
+        &self,
+        ep: EpId,
+        ceiling: u64,
+        nodes: impl IntoIterator<Item = NodeId>,
+        analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
+    ) -> Option<ModeledBudgetDecline> {
+        let mut footprint = ModeledFootprint::default();
+        for node in nodes {
+            footprint.include(&analyses[&node], &self.initializer_bytes);
+        }
+        let required = footprint.total_bytes(0);
+        (required > ceiling).then_some(ModeledBudgetDecline {
+            ep,
+            required,
+            ceiling,
         })
     }
 }
@@ -1616,6 +1632,26 @@ impl PlacementPlanner {
                             .iter()
                             .all(|(&node, &ep)| admits_hardware(node, ep))
                     {
+                        continue;
+                    }
+                    // Every offer completing this assignment has the same
+                    // modeled footprint. A smaller split can still compete.
+                    if defer_device_certification
+                        && remainder == Some(device.ep)
+                        && let Some(&(_, ceiling)) = cover_budgets
+                            .owners
+                            .iter()
+                            .find(|&&(ep, _)| ep == device.ep)
+                        && let Some(rejection) = cover_budgets.decline_owner(
+                            device.ep,
+                            ceiling,
+                            assignment
+                                .iter()
+                                .filter_map(|(&node, &ep)| (ep == device.ep).then_some(node)),
+                            source_analyses,
+                        )
+                    {
+                        budget_decline.get_or_insert(rejection);
                         continue;
                     }
                     // Priority search needs proof only for Device proposals

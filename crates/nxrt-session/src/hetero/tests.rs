@@ -26157,6 +26157,29 @@ fn unpinned_governed_devices_keep_whole_cover_priority() {
         "accepted priority covers must not consult later Device certification"
     );
 
+    let compiled_before = uncertified_stats()[3];
+    let mut selected = crate::InferenceSession::builder()
+        .model_graph(graph.clone(), weights.clone())
+        .execution_providers(
+            crate::ExecutionProviderOrder::new(uncertified.clone()).then(cpu.clone()),
+        )
+        .placement_control(PlacementControl::new().max_device_bytes(EpId(0), 7))
+        .build()
+        .expect("an over-budget whole assignment cannot block the next priority offer");
+    let [region] = selected.heterogeneous_plan().unwrap().partitions.as_slice() else {
+        panic!("expected the whole Host offer");
+    };
+    assert_eq!(region.ep, EpId(1));
+    assert!(!region.is_compiled_device());
+    let input = Tensor::from_f32(&[1], &[3.]).unwrap();
+    assert_eq!(
+        selected.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [3.]
+    );
+    assert_eq!(unsafe { uncertified_queries() }, before_certification);
+    assert_eq!(capability_calls(&image), 0);
+    assert_eq!(uncertified_stats()[3], compiled_before);
+
     let before_uncertified = |order| {
         crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
