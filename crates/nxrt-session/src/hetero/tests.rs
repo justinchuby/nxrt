@@ -6157,12 +6157,13 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
 
 #[test]
 fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() {
-    let provider = |offers, exclusive| {
+    let provider = |offers, exclusive, compile_only| {
         let mut provider = AcceleratorEp::new(vec![]);
         provider.device = DeviceId::cpu();
         provider.host_model_paths = Some(ModelPathLog::default());
         provider.host_offers = Some(offers);
         provider.exclusive_host = exclusive;
+        provider.compiled_regions_only = compile_only;
         Arc::new(provider)
     };
     let mut profile = DeviceProfile::new("calibrated Host memory");
@@ -6181,11 +6182,13 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
     );
     let weights = weights();
     let limits = OnnxLoadLimits::default();
-    for (len, whole_bytes, expected) in [
-        (2, Some(10), Some(([EpId(2), EpId(2)], 10))),
-        (2, Some(300), Some(([EpId(0), EpId(1)], 79))),
-        (2, None, None),
-        (12, Some(10), Some(([EpId(2), EpId(2)], 10))),
+    for (len, whole_bytes, compile_only, expected) in [
+        (2, Some(10), false, Some(([EpId(2), EpId(2)], 10))),
+        (2, Some(10), true, Some(([EpId(2), EpId(2)], 10))),
+        (2, Some(300), false, Some(([EpId(0), EpId(1)], 79))),
+        (2, None, false, None),
+        (2, None, true, Some(([EpId(0), EpId(1)], 79))),
+        (12, Some(10), false, Some(([EpId(2), EpId(2)], 10))),
     ] {
         let mut ops = vec!["Relu"; len];
         ops[0] = "Neg";
@@ -6214,8 +6217,8 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
                 })
                 .collect()
         };
-        let first = provider(independent(30, 200), false);
-        let second = provider(independent(200, 30), false);
+        let first = provider(independent(30, 200), false, false);
+        let second = provider(independent(200, 30), false, false);
         let mut extra_output = offer(&members, 2);
         extra_output
             .output_values
@@ -6224,7 +6227,7 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
         if let Some(bytes) = whole_bytes {
             exclusive_offers.push(offer(&members, bytes));
         }
-        let exclusive = provider(exclusive_offers, true);
+        let exclusive = provider(exclusive_offers, true, compile_only);
         let candidates = [first, second, exclusive]
             .into_iter()
             .enumerate()
@@ -6246,8 +6249,7 @@ fn exclusive_host_program_competes_with_mixed_covers_without_donating_regions() 
         if let Some((owners, micros)) =
             expected.filter(|_| crate::session_build::hetero_placement_env_enabled(true))
         {
-            let plan =
-                plan.expect("the complete exclusive program can compete without leaf probes");
+            let plan = plan.expect("select the cheapest compatible complete cover");
             assert!(plan.heterogeneous.is_compiled_host_cover());
             assert_eq!(
                 nodes

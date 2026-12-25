@@ -781,10 +781,11 @@ leaves legacy placement in charge on that path. Compile-only cohorts can still
 select an unpriced split cover by priority.
 With mixed placement enabled, providers requiring exclusive ownership can
 also compete on an unpinned graph with exact whole offers. Their partial offers
-never enter a mixed cover. In a compile-only cohort, an exclusive provider
-without an exact offer declines without blocking other covers. Otherwise a
-missing exact offer keeps legacy placement, and
-the other providers still require independent coverage. If mixed search
+never enter a mixed cover. On unprepared source, a compile-only exclusive
+provider without an exact offer declines without blocking other covers, even
+when another provider has a standalone path. A missing exact offer from a
+provider with a standalone path keeps legacy placement. Other providers with
+standalone paths still require independent coverage. If mixed search
 reaches its trial limit, it gives each unreached whole-program provider one
 trial. Only a strictly better comparable estimate displaces the best cover
 already reached.

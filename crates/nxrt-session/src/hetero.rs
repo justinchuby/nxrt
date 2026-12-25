@@ -3666,7 +3666,11 @@ impl HostRegionOffers {
         &self.offers
     }
 
-    pub(crate) fn retain_exact_whole_offers(&mut self, owners: &BTreeSet<EpId>) -> Result<bool> {
+    /// Drop partial offers from whole-program owners and return owners without a valid offer.
+    pub(crate) fn retain_exact_whole_offers(
+        &mut self,
+        owners: &BTreeSet<EpId>,
+    ) -> Result<BTreeSet<EpId>> {
         let cache = source_view_cache(&self.source)?;
         let view = nxrt_ir::GraphView::new(&self.source, &cache);
         let ports = OrtGraphView::new(&view);
@@ -3685,7 +3689,7 @@ impl HostRegionOffers {
             }
             admitted
         });
-        Ok(missing.is_empty())
+        Ok(missing)
     }
 
     /// Keep a schedulable baseline for pinned nodes while allowing every
