@@ -3914,9 +3914,14 @@ impl HostRegionOffers {
             {
                 continue;
             }
-            // Identical offers should not consume search trials. Preserve
-            // provider identity, ordered ports and distinct work estimates.
-            if !seen.insert((offer.ep(), host_search_offer_key(&offer.claim))) {
+            // Priority does not compare work estimates. Priced search can
+            // still distinguish reports for the same ordered invocation.
+            let key = if priority_only {
+                (host_invocation_key(&offer.claim), None)
+            } else {
+                host_search_offer_key(&offer.claim)
+            };
+            if !seen.insert((offer.ep(), key)) {
                 continue;
             }
             for &node in &offer.claim.node_ids {
@@ -4857,9 +4862,15 @@ fn recover_priority_host_cover(
         .filter(|(slot, claim)| seen.insert((slot.ep, host_search_offer_key(claim))))
         .collect();
     let mut by_node = HashMap::<_, Vec<_>>::new();
+    let mut choice_counts = HashMap::<_, usize>::new();
+    let mut invocations = HashSet::new();
     for offer in &offers {
+        let first_invocation = invocations.insert((offer.0.ep, host_invocation_key(offer.1)));
         for &id in &offer.1.node_ids {
-            by_node.entry(id).or_default().push(offer);
+            *choice_counts.entry(id).or_default() += 1;
+            if first_invocation {
+                by_node.entry(id).or_default().push(offer);
+            }
         }
     }
     if by_node.len() != graph.num_nodes() {
@@ -4867,9 +4878,9 @@ fn recover_priority_host_cover(
     }
 
     let mut nodes = graph.topological_order()?;
-    // Solve the constrained gaps before spending trials on flexible cuts.
-    // Equal choice counts keep source order; the final DAG sets execution order.
-    nodes.sort_by_key(|node| by_node[node].len());
+    // Keep the existing pivot order when dropping metadata-only alternatives:
+    // reordering can move a previously reachable cover beyond the trial limit.
+    nodes.sort_by_key(|node| choice_counts[node]);
     let mut recovered = None;
     let limit_reached = visit_disjoint_covers(
         &nodes,

@@ -11669,6 +11669,62 @@ fn costed_host_placement_keeps_private_shapes_in_a_multi_region_single_owner_cov
 }
 
 #[test]
+fn controlled_host_priority_search_ignores_estimate_only_variants() {
+    let graph = build_chain(&["Neg", "Relu", "Abs"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let claim = |members: &[_]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    let prefix = claim(&nodes[..2]);
+    let head = SourceRegionClaim {
+        lowered_work: Some(Arc::from([KernelStructure::from_bytes(24)])),
+        ..claim(&nodes[..1])
+    };
+    let tail = claim(&nodes[1..]);
+    let offers = (1..=80)
+        .map(|bytes| SourceRegionClaim {
+            lowered_work: Some(Arc::from([KernelStructure::from_bytes(bytes)])),
+            ..prefix.clone()
+        })
+        .chain([head.clone(), tail.clone()])
+        .collect();
+    let mut provider = AcceleratorEp::new(Vec::new());
+    provider.device = DeviceId::cpu();
+    provider.compiled_regions_only = true;
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(offers);
+    let provider = Arc::new(provider);
+    let weights = weights();
+    let plan = PlacementPlanner::new(vec![EpCandidate::from_provider(EpId(0), provider.clone())])
+        .plan_for_session(
+            &graph,
+            Some(weights.as_ref()),
+            &OnnxLoadLimits::default(),
+            Some(crate::placement::SessionRegionPlanning {
+                model_path: None,
+                weights: &weights,
+                compare_unpinned_covers: false,
+                preparation: Default::default(),
+            }),
+        )
+        .expect("repeated dead-end invocations must not hide a later closed split");
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    let [first, second] = plan.heterogeneous.partitions.as_slice() else {
+        panic!("expected a closed split with two regions");
+    };
+    for (part, expected) in [(first, head), (second, tail)] {
+        let PartitionExecution::CompiledHost(offer) = &part.execution else {
+            panic!("the selected regions must retain their compiled Host offers");
+        };
+        assert_eq!(part.ep, EpId(0));
+        assert_eq!(*offer.claim, expected);
+    }
+    assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
+}
+
+#[test]
 fn homogeneous_host_search_reserves_a_later_whole_offer() {
     struct PrefixOffers(Option<nxrt_executor::NativeGraphCompiler>);
     impl nxrt_ep_api::GraphKernelCompiler for PrefixOffers {
@@ -15655,6 +15711,12 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
         let primary_queries = ModelPathLog::default();
         primary.host_model_paths = Some(primary_queries.clone());
         let mut first = vec![offer(&order[..2])];
+        if alternate == Some(0) && !exclusive && independent_tail {
+            first.extend((1..80).map(|bytes| SourceRegionClaim {
+                lowered_work: Some(Arc::from([KernelStructure::from_bytes(bytes)])),
+                ..offer(&order[..2])
+            }));
+        }
         if let Some(alternate) = alternate {
             first.push(offer(&order[alternate..=alternate]));
         }
@@ -15874,6 +15936,89 @@ fn priority_host_recovery_tries_the_gap_before_optional_cuts() {
     assert_eq!(head.nodes, nodes[..1]);
     assert_eq!(tail.ep, EpId(1));
     assert_eq!(tail.nodes, nodes[1..]);
+}
+
+#[test]
+fn priority_host_recovery_keeps_pivot_order_when_deduplicating_invocations() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let input = graph.create_named_value("x", DataType::Float32, static_shape([4]));
+    graph.add_input(input);
+    let nodes: Vec<_> = (0..9)
+        .map(|index| {
+            let output =
+                graph.create_named_value(format!("y{index}"), DataType::Float32, static_shape([4]));
+            graph.add_output(output);
+            graph.insert_node(Node::new(
+                NodeId(0),
+                "Relu",
+                vec![Some(input)],
+                vec![output],
+            ))
+        })
+        .collect();
+    let graph = Arc::new(graph);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let offer = |members: &[NodeId]| {
+        let indices: Vec<_> = members
+            .iter()
+            .map(|&id| view.node_index(id).unwrap())
+            .collect();
+        SourceRegionClaim::from_membership(&view, &indices, |index| indices.contains(&index))
+    };
+    let greedy = offer(&[nodes[0], nodes[8]]);
+    let repeat = SourceRegionClaim {
+        lowered_work: Some(Arc::from([KernelStructure::from_bytes(16)])),
+        ..greedy.clone()
+    };
+    let flexible = nodes[1..7].iter().map(|&id| offer(&[id]));
+    let mut primary = AcceleratorEp::new(Vec::new());
+    primary.host_model_paths = Some(ModelPathLog::default());
+    primary.host_offers = Some(
+        [greedy, repeat, offer(&nodes[..1])]
+            .into_iter()
+            .chain(flexible.clone())
+            .collect(),
+    );
+    let gap = offer(&nodes[7..]);
+    let mut other_order = gap.clone();
+    other_order.output_values.reverse();
+    let mut terminal = AcceleratorEp::new(Vec::new());
+    terminal.host_model_paths = Some(ModelPathLog::default());
+    terminal.host_retained_offers = Some(Vec::new());
+    terminal.host_offers = Some([gap, other_order].into_iter().chain(flexible).collect());
+    let mut providers = [
+        ProviderPlacement {
+            ep: EpId(0),
+            provider: Arc::new(primary),
+        },
+        ProviderPlacement {
+            ep: EpId(1),
+            provider: Arc::new(terminal),
+        },
+    ];
+    // Moving node 0 ahead of the mandatory gap after deduplication would
+    // spend the trial budget on all the flexible choices below its dead end.
+    let plan = plan_ordered_host_cover(
+        &graph,
+        &mut providers,
+        &weights(),
+        &OnnxLoadLimits::default(),
+        None,
+        Default::default(),
+        None,
+    )
+    .unwrap()
+    .expect("dropping estimate variants must not make the valid cover unreachable");
+    assert_eq!(
+        plan.node_placement,
+        nodes
+            .iter()
+            .enumerate()
+            .map(|(index, &id)| (id, EpId(u32::from(index >= 7))))
+            .collect()
+    );
 }
 
 #[test]
