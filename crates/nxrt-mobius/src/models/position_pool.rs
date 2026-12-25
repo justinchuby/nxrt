@@ -1,7 +1,7 @@
 //! Packed spatial pooling for vision patches with explicit XY coordinates.
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Value},
+    builder::{GraphBuilder, Input, Limits, OpBuilder, Value},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
@@ -14,6 +14,30 @@ pub struct PositionPool {
 
 impl PositionPool {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let patches = graph.symbol("patches")?;
+        let states = graph.input(
+            "patch_hidden_states",
+            self.dtype,
+            vec![batch, patches, self.hidden.get().into()],
+        )?;
+        let xy = graph.input(
+            "pixel_position_ids",
+            DataType::Int64,
+            vec![batch, patches, 2.into()],
+        )?;
+        let packed = self.forward(&mut graph.ops(), &states, &xy)?;
+        graph.output("last_hidden_state", &packed)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        states: &Value,
+        xy: &Value,
+    ) -> Result<Value> {
         if !matches!(
             self.dtype,
             DataType::Float32 | DataType::BFloat16 | DataType::Float16
@@ -36,20 +60,6 @@ impl PositionPool {
                 )
             })?;
         let kernel = self.kernel.get() as i64;
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let patches = graph.symbol("patches")?;
-        let states = graph.input(
-            "patch_hidden_states",
-            self.dtype,
-            vec![batch, patches, self.hidden.get().into()],
-        )?;
-        let xy = graph.input(
-            "pixel_position_ids",
-            DataType::Int64,
-            vec![batch, patches, 2.into()],
-        )?;
-        let op = &mut graph.ops();
         let gather = |op: &mut crate::builder::OpBuilder<'_>, x: &Value, axis, index| {
             op.onnx(
                 "Gather",
@@ -57,13 +67,13 @@ impl PositionPool {
                 &[("axis", Attribute::Int(axis))],
             )
         };
-        let x = gather(op, &xy, -1, 0)?;
-        let y = gather(op, &xy, -1, 1)?;
+        let x = gather(op, xy, -1, 0)?;
+        let y = gather(op, xy, -1, 1)?;
         let x_negative = op.onnx("Equal", &[(&x).into(), Input::I64(-1)], &[])?;
         let y_negative = op.onnx("Equal", &[(&y).into(), Input::I64(-1)], &[])?;
         let padding = op.onnx("And", &[(&x_negative).into(), (&y_negative).into()], &[])?;
         let padding = op.onnx("Unsqueeze", &[(&padding).into(), Input::Ints(&[-1])], &[])?;
-        let states = op.cast(&states, DataType::Float32)?;
+        let states = op.cast(states, DataType::Float32)?;
         let states = op.onnx(
             "Where",
             &[(&padding).into(), Input::F32(0.), (&states).into()],
@@ -113,12 +123,10 @@ impl PositionPool {
         )?;
         let occupied = op.cast(&occupied, DataType::Bool)?;
         let occupied = op.reshape_to(&occupied, &[-1])?;
-        let packed = op.onnx(
+        op.onnx(
             "Compress",
             &[(&rows).into(), (&occupied).into()],
             &[("axis", Attribute::Int(0))],
-        )?;
-        graph.output("last_hidden_state", &packed)?;
-        graph.finish()
+        )
     }
 }

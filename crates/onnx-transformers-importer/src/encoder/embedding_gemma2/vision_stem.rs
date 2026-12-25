@@ -50,11 +50,35 @@ pub fn import_embedding_gemma2_vision_stem_checkpoint(
         "EmbeddingGemma 2 vision does not take a text context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let (stem, patch_size, position_embedding_size, _) = bind_stem(&bytes, &source)?;
+    let graph = stem
+        .build(options.graph_limits)
+        .context("build the EmbeddingGemma 2 patch stem with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "embedding_gemma2_vision_stem",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedEmbeddingGemma2VisionStem {
+        graph: artifact.into_parts().0,
+        weights,
+        dtype: stem.dtype,
+        patch_size,
+        position_embedding_size,
+    })
+}
+
+pub(super) fn bind_stem(
+    bytes: &[u8],
+    source: &crate::AdmittedSafeTensors,
+) -> Result<(AxialPatchStem, NonZeroUsize, NonZeroUsize, &'static str)> {
     ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == PARENT_TYPE,
+        resolver::checkpoint_identity(bytes)?.model_type == PARENT_TYPE,
         "EmbeddingGemma 2 vision patch stem requires the original parent config"
     );
-    let parent: Parent = serde_json::from_slice(&bytes)
+    let parent: Parent = serde_json::from_slice(bytes)
         .context("read the original EmbeddingGemma 2 patch embedding config")?;
     let v = parent.vision_config;
     ensure!(
@@ -81,7 +105,6 @@ pub fn import_embedding_gemma2_vision_stem_checkpoint(
     let declared = declared_dtype(v.dtype.as_deref(), v.torch_dtype.as_deref())?.or(
         declared_dtype(parent.dtype.as_deref(), parent.torch_dtype.as_deref())?,
     );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
     let mut found = [
         "vision_tower.patch_embedder.",
         "model.vision_tower.patch_embedder.",
@@ -97,7 +120,7 @@ pub fn import_embedding_gemma2_vision_stem_checkpoint(
             "EmbeddingGemma 2 needs one original vision patch embedder namespace; restore input_proj.weight"
         );
     };
-    let mut roles = Roles::in_namespace(&source, prefix, "input_proj.weight", declared)?;
+    let mut roles = Roles::in_namespace(source, prefix, "input_proj.weight", declared)?;
     let dtype = roles.dtype;
     let projection = Linear::new(
         roles.take_parameter("input_proj.weight", &[width, pixels])?,
@@ -110,24 +133,14 @@ pub fn import_embedding_gemma2_vision_stem_checkpoint(
         "unexpected EmbeddingGemma 2 tensor under {prefix}: {:?}",
         roles.source.keys().next()
     );
-    let graph = AxialPatchStem {
-        projection,
-        positions,
-        dtype,
-    }
-    .build(options.graph_limits)
-    .context("build the EmbeddingGemma 2 patch stem with standard ONNX opset 29")?;
-    let (artifact, weights) = bind_component(
-        "embedding_gemma2_vision_stem",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedEmbeddingGemma2VisionStem {
-        graph: artifact.into_parts().0,
-        weights,
-        dtype,
-        patch_size: v.patch_size,
-        position_embedding_size: v.position_embedding_size,
-    })
+    Ok((
+        AxialPatchStem {
+            projection,
+            positions,
+            dtype,
+        },
+        v.patch_size,
+        v.position_embedding_size,
+        prefix,
+    ))
 }
