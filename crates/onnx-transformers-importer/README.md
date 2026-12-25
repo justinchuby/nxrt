@@ -754,8 +754,14 @@ preserves row order and checkpoint precision.
 the original parent checkpoint. Feed `patch_hidden_states` in checkpoint dtype
 as `[blocks, spatial_merge_size², vision_width]`, with row-major patches within
 each block. `pooler_output` keeps the supplied block order and has
-`vision_config.out_hidden_size` columns. Window attention, restoring processor
-order, and language generation are separate.
+`vision_config.out_hidden_size` columns.
+`import_exaone45_vision_checkpoint` composes both components with the
+original grouped-QKV transformer. Use `prepare_inputs` with processor
+`grid_thw`, the patch tensor shape and a dense attention element budget.
+Pass finite, original-order Float32 `pixel_values` and the five returned
+Int64 metadata tensors. The graph returns `last_hidden_state` in window order
+and `pooler_output` in original merge-block order. The processor and language
+model remain separate.
 
 `import_qwen3_5_vision_checkpoint` imports standalone and parent packed vision
 towers for Qwen3.5 and Qwen3.5-MoE with scalar patch sizes, using the same input
