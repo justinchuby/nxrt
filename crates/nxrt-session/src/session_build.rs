@@ -644,6 +644,7 @@ fn build_ordered_with_policy(
     }
     prepare_execution(&mut graph)?;
     let mut primary_decline = None;
+    let terminal_slot = EpId((1 + additional.len()) as u32);
     let whole_device_declines: Vec<_> = std::iter::repeat_with(std::cell::OnceCell::new)
         .take(1 + additional.len())
         .collect();
@@ -700,22 +701,24 @@ fn build_ordered_with_policy(
         );
     }
     let graph = Arc::new(graph);
-    // The configured terminal fallback runs whole, without reopening placement.
+    // The terminal fallback owns the full graph without reopening mixed placement.
     let build_terminal_fallback =
         |graph: Arc<Graph>, weights, mut selected: BuildEnvironment, primary_decline| {
             let cpu = selected.fallback_ep.take().ok_or(primary_decline)?;
             if let Some(exec) = probe_host_root(&graph, &weights, cpu.as_ref(), &selected)? {
                 return Ok(SessionPlan::direct_with_memory_owner(exec, cpu));
             }
-            mixed::build_whole_candidate(
-                Arc::unwrap_or_clone(graph),
+            mixed::build_terminal_candidate(
+                graph,
                 weights,
-                cpu,
+                ProviderPlacement {
+                    ep: terminal_slot,
+                    provider: cpu,
+                },
                 SessionBuildEnvironment {
                     placement_mode: whole(Selection::Automatic),
                     selected,
                 },
-                None,
             )
         };
     let primary_has_legacy_whole_fallback = primary.device_type() == DeviceType::Cuda;

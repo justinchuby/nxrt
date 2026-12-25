@@ -233,6 +233,9 @@ provider can compile a closed Host root before trying ordinary execution.
 The configured fallback remains the session's allocation provider. Only a
 clean decline permits ordinary execution; a compile failure surfaces without
 reopening placement.
+If ordinary preparation also declines, a compile-only fallback may supply a
+complete cover of its own regions. It does not reopen mixed placement or
+change the allocation owner.
 When both the requested providers and the configured fallback are compile-only,
 an eligible governed Device can retry with its exact Host context before
 whole fallback without running legacy per-node discovery. This applies to
