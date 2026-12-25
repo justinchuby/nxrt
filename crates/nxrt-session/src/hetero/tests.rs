@@ -23449,7 +23449,7 @@ fn governed_device_query_confirms_a_whole_membership_with_distinct_ports() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-fn governed_device_query_recovers_declined_remainder_beside_confirmed_cut() {
+fn governed_device_query_batches_declined_remainders_beside_confirmed_cuts() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "governed-partial-remainder",
         "plugin_ordered_regions.c",
@@ -23466,36 +23466,52 @@ fn governed_device_query_recovers_declined_remainder_beside_confirmed_cut() {
     };
 
     let provider = fixture.with_mixed_device_placement(0).unwrap();
-    let graph = build_chain(&["Neg", "Identity", "Neg", "Relu", "Identity", "Neg"]);
-    let [first, host, recovered, _, later_host, last] =
-        graph.topological_order().unwrap().try_into().unwrap();
+    let graph = build_chain(&[
+        "Neg", "Identity", "Neg", "Relu", "Identity", "Neg", "Relu", "Identity", "Neg",
+    ]);
+    let [
+        first,
+        host,
+        recovered,
+        _,
+        middle_host,
+        later_recovered,
+        _,
+        last_host,
+        last,
+    ] = graph.topological_order().unwrap().try_into().unwrap();
     let weights = weights();
     let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
-    let retained = [&[host][..], &[later_host][..]];
+    let retained = [&[host][..], &[middle_host][..], &[last_host][..]];
     let before = counts();
     let offers = SourceRegionClaim::query_with_retained_regions(
         &provider, &graph, &resolver, None, &retained,
     )
     .unwrap();
-    let [intact, later, extra] = offers.as_slice() else {
-        panic!("keep both accepted cuts and recover inside the declined cut, got {offers:?}");
+    let [intact, later, extra, later_extra] = offers.as_slice() else {
+        panic!("keep both accepted cuts and recover inside both declined cuts, got {offers:?}");
     };
     assert_eq!(intact.node_ids, [first]);
     assert_eq!(later.node_ids, [last]);
-    assert_eq!(extra.node_ids, [recovered]);
-    assert_eq!(
-        extra.input_values,
-        graph.node(host).output_values().collect::<Vec<_>>()
-    );
-    assert_eq!(
-        extra.output_values,
-        graph.node(recovered).output_values().collect::<Vec<_>>()
-    );
+    for (offer, predecessor, member) in [
+        (extra, host, recovered),
+        (later_extra, middle_host, later_recovered),
+    ] {
+        assert_eq!(offer.node_ids, [member]);
+        assert_eq!(
+            offer.input_values,
+            graph.node(predecessor).output_values().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            offer.output_values,
+            graph.node(member).output_values().collect::<Vec<_>>()
+        );
+    }
     let after = counts();
     assert_eq!(
         std::array::from_fn(|i| after[i] - before[i]),
-        [3, 5, 0],
-        "one factory for three initial exact cuts, one for the declined cut's raw callback, and one for the recovered confirmation"
+        [3, 8, 0],
+        "one factory each for initial confirmation, declined-remainder proposals, and recovered confirmation"
     );
     assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
 }

@@ -1035,13 +1035,14 @@ pub struct StrictDeviceProbe<'registration> {
     library: &'registration PluginLibrary,
     registration_name: Option<&'registration CStr>,
     geometry: PluginDeviceGeometry,
-    runtime: Option<PluginRuntime>,
+    confirmation_runtime: Option<PluginRuntime>,
+    proposal_runtime: Option<PluginRuntime>,
     _thread_local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl<'registration> StrictDeviceProbe<'registration> {
-    /// Bind this probe to a registration without loading its runtime. The
-    /// first geometrically admissible region opens it for exact confirmation.
+    /// Bind the registration without opening either runtime. Exact
+    /// confirmation opens its own runtime after the geometry check.
     pub fn new(
         library: &'registration PluginLibrary,
         registration_name: Option<&'registration CStr>,
@@ -1052,7 +1053,8 @@ impl<'registration> StrictDeviceProbe<'registration> {
             library,
             registration_name,
             geometry,
-            runtime: None,
+            confirmation_runtime: None,
+            proposal_runtime: None,
             _thread_local: std::marker::PhantomData,
         })
     }
@@ -1097,7 +1099,37 @@ impl<'registration> StrictDeviceProbe<'registration> {
     ) -> Result<Vec<SubgraphClaim>> {
         Self::validate_profile(library)?;
         let runtime = PluginRuntime::load_for_device_proposals(library, registration_name)?;
-        let claims = Self::support(&runtime, graph, resolver, model_path, resource_domain)?
+        Self::query_source_candidates(&runtime, graph, resolver, model_path, resource_domain)
+    }
+
+    /// Request source hints using one lazy proposal-only runtime. Each query
+    /// projects a fresh graph. Hints still require confirmation on their
+    /// exact cuts using the ordinary registration.
+    pub fn propose(
+        &mut self,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        let runtime = match &mut self.proposal_runtime {
+            Some(runtime) => runtime,
+            slot @ None => slot.insert(PluginRuntime::load_for_device_proposals(
+                self.library,
+                self.registration_name,
+            )?),
+        };
+        Self::query_source_candidates(runtime, graph, resolver, model_path, resource_domain)
+    }
+
+    fn query_source_candidates(
+        runtime: &PluginRuntime,
+        graph: &Graph,
+        resolver: Option<&dyn nxrt_ir::graph_rewrite::InitializerResolver>,
+        model_path: Option<&Path>,
+        resource_domain: Option<&crate::resources::ResourceDomain>,
+    ) -> Result<Vec<SubgraphClaim>> {
+        let claims = Self::support(runtime, graph, resolver, model_path, resource_domain)?
             .into_claims(graph, EpId(0));
         // Membership validation already establishes the singleton case.
         if claims.iter().any(|claim| claim.node_ids.len() > 1) {
@@ -1153,7 +1185,7 @@ impl<'registration> StrictDeviceProbe<'registration> {
         if let Err(reason) = device::DeviceGeometry::for_geometry(graph, self.geometry) {
             return Ok(StrictDeviceRegionDiscovery::Declined(reason));
         }
-        let runtime = match &mut self.runtime {
+        let runtime = match &mut self.confirmation_runtime {
             Some(runtime) => runtime,
             slot @ None => slot.insert(PluginRuntime::load_from_library(
                 self.library,

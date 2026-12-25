@@ -698,6 +698,12 @@ impl PluginExecutionProvider {
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
         let boundary = nxrt_ep_api::abi::OrtGraphView::new(&view);
+        let model_path = resolve_device_model_path(model_path)?;
+        let (spec, library) = self
+            .identity
+            .effective_configuration(self.ep_context_override.as_ref())?;
+        let mut probe =
+            StrictDeviceProbe::new(&library, spec.registration(), PluginDeviceGeometry::Static)?;
         let mut remaining = MAX_OPTIONAL_DEVICE_REGION_PROBES;
         let mut bindable = Vec::new();
         let mut discover = |source: &Graph, is_remainder: bool| {
@@ -706,9 +712,14 @@ impl PluginExecutionProvider {
                 // can produce arbitrarily many discovery projections.
                 remaining -= 1;
             }
-            let (projection, claims) =
-                self.source_device_candidates(source, initializers, model_path)?;
-            for claim in claims {
+            let projection = self.device_proposal_projection(source);
+            let proposals = probe.propose(
+                &projection,
+                Some(initializers),
+                model_path.as_deref(),
+                self.cpu.resource_domain(),
+            )?;
+            for claim in proposals.into_iter().map(SourceRegionClaim::from) {
                 if !boundary.exact_source_ports(&claim) {
                     return Err(EpError::KernelFailed(format!(
                         "provider '{}' proposed an inexact source boundary for Device nodes {:?}; correct the capability callback before selecting this cover",
@@ -748,7 +759,8 @@ impl PluginExecutionProvider {
                 }
             }
         }
-        self.confirm_raw_device_candidates(graph, initializers, model_path, bindable)
+        drop(probe);
+        self.confirm_raw_device_candidates(graph, initializers, model_path.as_deref(), bindable)
     }
 
     pub(crate) fn device_proposal_projection<'g>(&self, graph: &'g Graph) -> Cow<'g, Graph> {

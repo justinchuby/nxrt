@@ -387,7 +387,9 @@ The generic source-region query can also return the independently confirmed
 offers of a mixed-capable governed static provider after a whole-graph
 or retained-remainder decline. A confirmed remainder stays intact even if
 another remainder declines. Raw discovery sees only the declined remainder;
-each new offer confirms on its exact source boundary. Even an offer for all
+raw queries across several declined remainders share a proposal-only
+runtime. Each new offer confirms on its exact source boundary using a
+separate ordinary runtime. Even an offer for all
 the same nodes can confirm when its invocation ports differ, such as when it
 does not bind an unused declared input. This recovery does not synthesize
 singleton cuts.
