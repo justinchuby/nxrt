@@ -110,11 +110,18 @@ pub(super) fn try_build_ordered_host_cover(
     {
         return Ok(None);
     }
-    if nxrt_executor::contains_model_function_calls(graph)
-        && (!requested
+    let live_functions = nxrt_executor::contains_model_function_calls(graph);
+    let ordinary_discovery = !live_functions
+        || requested
             .iter()
-            .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
-            || !audit_portable_host_source(graph, limits))
+            .all(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()));
+    let allow_requested_fork = allow_requested_fork
+        && selected.execution_resources.is_none()
+        && requested
+            .iter()
+            .all(|slot| resident_device_plugin(slot.provider.as_ref()).is_none());
+    if (!ordinary_discovery && !allow_requested_fork)
+        || (live_functions && ordinary_discovery && !audit_portable_host_source(graph, limits))
     {
         return Ok(None);
     }
@@ -139,16 +146,13 @@ pub(super) fn try_build_ordered_host_cover(
     }
     providers.push(completion.clone());
     if allow_requested_fork
-        && selected.execution_resources.is_none()
-        && requested
-            .iter()
-            .all(|slot| resident_device_plugin(slot.provider.as_ref()).is_none())
         && let Some(plan) = plan_ordered_with_host_compiler_forks(
             graph,
             weights,
             &providers,
             preparation,
             selected,
+            live_functions,
         )?
     {
         return build_host_candidate(
@@ -161,6 +165,9 @@ pub(super) fn try_build_ordered_host_cover(
             preparation,
             selected,
         );
+    }
+    if !ordinary_discovery {
+        return Ok(None);
     }
     let compile_fallback = || compiled_host_fallback(cpu, weights, limits);
     let plan = match crate::hetero::plan_ordered_host_cover(
@@ -200,6 +207,7 @@ fn plan_ordered_with_host_compiler_forks(
     providers: &[ProviderPlacement],
     preparation: crate::PreparationOptions,
     selected: &BuildEnvironment,
+    live_functions: bool,
 ) -> Result<Option<HeterogeneousPlan>> {
     let (terminal, requested) = providers
         .split_last()
@@ -230,7 +238,8 @@ fn plan_ordered_with_host_compiler_forks(
     if !compiler_peers
         .iter()
         .any(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
-        || !crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
+        || !crate::hetero::is_unprepared_region_source(graph)
+        || (live_functions && !audit_portable_host_source(graph, &selected.load_limits))
     {
         return Ok(None);
     }
