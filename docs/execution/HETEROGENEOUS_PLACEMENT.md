@@ -639,10 +639,14 @@ Host cover does not require mixed placement or a calibrated estimate.
 A fixed-shape provider can keep symbolic intermediates inside a declared
 Host region with static, addressable ports. A symbolic value that crosses
 a region boundary still requires specialization before placement.
-With mixed placement enabled, a pinned Host assignment can also use
-this path when every eligible provider can compile closed offers and
-there is no finite placement budget, governed Host allocation, or soft
-placement preference. A fully pinned graph queries only assigned providers.
+With mixed placement enabled, a pinned Host assignment can also use this path
+when every eligible provider can compile closed offers and no governed Host
+allocation or soft placement preference applies. A fully pinned graph queries
+only assigned providers. For a flat, statically sized source with non-governed
+compile-only owners, a finite ceiling on a region owner uses the same fixed
+assignment footprint check before compilation. This does not bypass a budget
+or governor on the shared Host allocation owner. Partial assignments with
+finite ceilings retain their existing placement path.
 For unpinned work, every non-excluded candidate must meet the same eligibility
 requirements. When multiple providers compete for a partially pinned graph,
 the planner requires an independent closed offer for every hardware-eligible

@@ -3119,6 +3119,11 @@ pub(crate) enum HostPinReservations {
     IncludePartial,
 }
 
+pub(crate) enum HostOfferConstraints<'a> {
+    Resolve(PlacementControl),
+    Resolved(&'a crate::placement::HostCoverConstraints<'a>),
+}
+
 pub(crate) struct HostCoverSearchPolicy<'a> {
     pub allow_split: bool,
     pub reserved_whole_owners: &'a BTreeSet<EpId>,
@@ -3301,7 +3306,7 @@ impl HostRegionOffers {
             model_path,
             candidates,
             limits,
-            control,
+            HostOfferConstraints::Resolve(control),
             preparation,
             HostPinReservations::FixedOwnership,
             |_, _| true,
@@ -3320,7 +3325,7 @@ impl HostRegionOffers {
         model_path: Option<&Path>,
         mut candidates: Vec<EpCandidate>,
         limits: &OnnxLoadLimits,
-        control: PlacementControl,
+        constraints: HostOfferConstraints<'_>,
         preparation: crate::PreparationOptions,
         pin_reservations: HostPinReservations,
         admits_members: impl Fn(EpId, &[NodeId]) -> bool,
@@ -3341,8 +3346,16 @@ impl HostRegionOffers {
             Some(source.nodes().keys().collect::<Vec<_>>())
         };
         let admission_nodes = whole_graph_nodes.as_deref().unwrap_or_default();
-        let planner = PlacementPlanner::new(candidates.clone()).with_control(control);
-        let constraints = planner.host_cover_constraints(&source)?;
+        let planner;
+        let resolved;
+        let constraints = match constraints {
+            HostOfferConstraints::Resolve(control) => {
+                planner = PlacementPlanner::new(candidates.clone()).with_control(control);
+                resolved = planner.host_cover_constraints(&source)?;
+                &resolved
+            }
+            HostOfferConstraints::Resolved(constraints) => constraints,
+        };
         let reserve_pins = constraints.pins_cover_source(source.num_nodes())
             || matches!(pin_reservations, HostPinReservations::IncludePartial);
         let cache = source_view_cache(&source)?;
@@ -3524,7 +3537,7 @@ impl HostRegionOffers {
             self.model_path.as_deref(),
             self.candidates.clone(),
             &self.limits,
-            control,
+            HostOfferConstraints::Resolve(control),
             self.preparation,
             HostPinReservations::IncludePartial,
             admits_members,

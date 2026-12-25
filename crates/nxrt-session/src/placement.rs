@@ -42,7 +42,8 @@ use crate::error::{Result, SessionError};
 use crate::executor::executor_owns_node;
 use crate::hetero::{
     DeviceBuild, DeviceHostTrialOrder, HeterogeneousPlan, HostCoverSearchPolicy,
-    HostPinReservations, HostRegionOffers, MixedHostWorkCache, ProviderPlacement, plan_assigned,
+    HostOfferConstraints, HostPinReservations, HostRegionOffers, MixedHostWorkCache,
+    ProviderPlacement, plan_assigned,
 };
 use crate::plugin_provider::{MAX_OPTIONAL_DEVICE_REGION_PROBES, resident_device_plugin};
 use crate::session_plan::SessionPlan;
@@ -1149,20 +1150,29 @@ impl PlacementPlanner {
         })
     }
 
+    fn has_caller_byte_ceilings(&self) -> bool {
+        !self.control.max_device_bytes.is_empty()
+            || self
+                .control
+                .phase_overrides
+                .get(&self.control.phase.kind())
+                .is_some_and(|ov| !ov.max_device_bytes.is_empty())
+    }
+
+    fn has_supported_region_cover_preferences(&self) -> bool {
+        self.control.shared_weight_group.is_none()
+            && self.control.latency_vs_memory_bias
+                == PlacementControl::default().latency_vs_memory_bias
+            && self.control.kv_placement == KvPlacementPreference::Auto
+            && self
+                .control
+                .phase_overrides
+                .get(&self.control.phase.kind())
+                .is_none_or(|ov| ov.latency_vs_memory_bias.is_none() && ov.kv_placement.is_none())
+    }
+
     fn validate_region_cover_control(&self) -> Result<()> {
-        let phase = self.control.phase;
-        let phase_ov = self.control.phase_overrides.get(&phase.kind());
-        if !self.control.max_device_bytes.is_empty()
-            || self.control.shared_weight_group.is_some()
-            || self.control.latency_vs_memory_bias
-                != PlacementControl::default().latency_vs_memory_bias
-            || self.control.kv_placement != KvPlacementPreference::Auto
-            || phase_ov.is_some_and(|ov| {
-                !ov.max_device_bytes.is_empty()
-                    || ov.latency_vs_memory_bias.is_some()
-                    || ov.kv_placement.is_some()
-            })
-        {
+        if self.has_caller_byte_ceilings() || !self.has_supported_region_cover_preferences() {
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: "region cover planning accepts pins, exclusions, and exclusivity, not memory ceilings or soft preferences; admit memory separately and use only hard placement controls here".into(),
             });
@@ -1197,8 +1207,11 @@ impl PlacementPlanner {
         providers: &[ProviderPlacement],
         context: SessionRegionPlanning<'_>,
     ) -> Result<Option<PricedRegionCover>> {
-        if let Err(error) = self.validate_region_cover_control() {
-            tracing::trace!(%error, "keeping legacy placement for unsupported Host cover controls");
+        let caller_byte_ceilings = self.has_caller_byte_ceilings();
+        if !self.has_supported_region_cover_preferences()
+            || (caller_byte_ceilings && hard.pins.is_empty())
+        {
+            tracing::trace!("keeping legacy placement for Host preferences or an unpinned ceiling");
             return Ok(None);
         }
         let mut source = graph.clone();
@@ -1215,10 +1228,16 @@ impl PlacementPlanner {
         };
         let restricted_allocator = crate::session_build::explicit_mixed_cpu_owner(providers)
             .is_some_and(|owner| restricted_resources(owner.ep, owner.provider.as_ref()));
+        if caller_byte_ceilings && (!plain_source || restricted_allocator) {
+            tracing::trace!(
+                "keeping legacy placement for a non-plain source or restricted Host allocator"
+            );
+            return Ok(None);
+        }
         let hetero_enabled = crate::session_build::hetero_placement_env_enabled(true);
         let can_compete = hetero_enabled && !restricted_allocator;
         if let Err(error) = hard.validate_source(&source) {
-            if can_compete {
+            if can_compete && !caller_byte_ceilings {
                 return Err(error);
             }
             // Legacy function expansion can introduce the referenced ID.
@@ -1241,8 +1260,33 @@ impl PlacementPlanner {
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
         let fully_pinned = pinned.len() == source.num_nodes();
+        // For a fixed assignment, the existing footprint pass can reject a
+        // whole cover without changing any owner or reserving live backing.
+        let budgeted_fixed_host = fully_pinned
+            && !unpinned
+            && !restricted_allocator
+            && (caller_byte_ceilings
+                || pinned_owners
+                    .iter()
+                    .any(|ep| effective_budgets[ep].is_some()))
+            && !self.has_executor_placement_fallback(&source)
+            && providers
+                .iter()
+                .filter(|slot| pinned_owners.contains(&slot.ep))
+                .all(|slot| {
+                    let provider = slot.provider.as_ref();
+                    compile_only_host_compiler(provider) && !has_governed_host_resources(provider)
+                })
+            && crate::hetero::has_fixed_host_budget_geometry(&source);
+        if caller_byte_ceilings && !budgeted_fixed_host {
+            tracing::trace!("keeping legacy placement without a fixed budgeted Host assignment");
+            return Ok(None);
+        }
         let fits_pins = |host, device| pinned_owners.iter().all(|&ep| ep == host || ep == device);
-        if (can_compete || allow_homogeneous_comparison) && !source.nodes().is_empty() {
+        if !budgeted_fixed_host
+            && (can_compete || allow_homogeneous_comparison)
+            && !source.nodes().is_empty()
+        {
             // Unpinned work may choose an owner only if none of the
             // remaining providers has a standalone placement alternative.
             let assigned: Vec<_> = providers
@@ -1681,7 +1725,7 @@ impl PlacementPlanner {
         let mut whole_program_owners = BTreeSet::new();
         for &ep in &owners {
             let candidate = candidates[&ep];
-            if restricted_resources(ep, candidate.provider.as_ref())
+            if (!budgeted_fixed_host && restricted_resources(ep, candidate.provider.as_ref()))
                 || !implicit_host_compiler(candidate.provider.as_ref())
             {
                 return Ok(None);
@@ -1757,7 +1801,7 @@ impl PlacementPlanner {
             context.model_path,
             self.candidates.clone(),
             limits,
-            self.control.clone(),
+            HostOfferConstraints::Resolved(&constraints),
             context.preparation,
             HostPinReservations::FixedOwnership,
             admits_members,

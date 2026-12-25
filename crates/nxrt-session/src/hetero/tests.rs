@@ -4279,9 +4279,19 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
             .each_ref()
             .map(|count| count.load(Ordering::SeqCst))
     };
+    let pin = PlacementControl::new()
+        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
+    let full_pin = pin
+        .clone()
+        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
+        .pin_region(crate::RegionSelector::Nodes([nodes[2]].into()), EpId(2));
+    let budgeted = full_pin
+        .clone()
+        .max_device_bytes(EpId(1), 32)
+        .max_device_bytes(EpId(2), 32);
     let result = build(order.clone(), PlacementControl::new());
     if !crate::session_build::hetero_placement_env_enabled(true) {
-        let unpriced = builder(order, PlacementControl::new()).build();
+        let unpriced = builder(order.clone(), PlacementControl::new()).build();
         for result in [result, unpriced] {
             let error = result.err().expect("a split-only cover must decline");
             assert!(
@@ -4290,6 +4300,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
                 "{error}"
             );
         }
+        assert!(builder(order, budgeted).build().is_err());
         assert_eq!(counts(), [0; 3]);
         assert_eq!(work_requests.load(Ordering::SeqCst), 0);
         return;
@@ -4335,13 +4346,11 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     }
     assert_eq!(counts(), [1, 2, 3]);
 
-    let pin = PlacementControl::new()
-        .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1));
-    let full_pin = pin
-        .clone()
-        .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(1))
-        .pin_region(crate::RegionSelector::Nodes([nodes[2]].into()), EpId(2));
-    for (control, compare) in [(pin.clone(), false), (full_pin, false), (pin.clone(), true)] {
+    for (control, compare) in [
+        (pin.clone(), false),
+        (full_pin.clone(), false),
+        (pin.clone(), true),
+    ] {
         let requests_before = work_requests.load(Ordering::SeqCst);
         let before = counts();
         let result = if compare {
@@ -4374,6 +4383,46 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
             [0., -2., 0., -4.]
         );
     }
+
+    let before = counts();
+    let leaf_probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    for ep in [EpId(1), EpId(2)] {
+        let error = builder(order.clone(), budgeted.clone().max_device_bytes(ep, 31))
+            .build()
+            .err()
+            .expect("reject the over-budget pinned owner before either Compile");
+        let message = error.to_string();
+        assert!(message.contains(&format!("EpId({})", ep.0)), "{message}");
+        assert!(message.contains("requires 32 bytes"), "{message}");
+        assert!(
+            message.contains("exceeds its budget of 31 bytes"),
+            "{message}"
+        );
+        assert_eq!(counts(), before);
+    }
+    let mut budgeted = builder(order.clone(), budgeted)
+        .build()
+        .expect("each pinned owner fits its exact modeled ceiling");
+    let plan = budgeted.placement_plan().unwrap();
+    assert!(plan.heterogeneous.is_compiled_host_cover());
+    assert_eq!(
+        plan.heterogeneous
+            .partitions
+            .iter()
+            .map(|part| (part.ep, part.nodes.as_slice()))
+            .collect::<Vec<_>>(),
+        [(EpId(1), &nodes[..2]), (EpId(2), &nodes[2..])]
+    );
+    assert_eq!(counts(), [before[0], before[1] + 1, before[2] + 1]);
+    assert_eq!(
+        crate::placement::SCORED_SOURCE_LEAF_PROBES.get(),
+        leaf_probes
+    );
+    assert_eq!(
+        budgeted.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., -2., 0., -4.]
+    );
+    drop(budgeted);
 
     let before_split = counts();
     let split_pin = pin
@@ -4414,6 +4463,7 @@ fn costed_compile_only_hosts_select_unpriced_fused_offers_by_priority() {
     for control in [
         PlacementControl::new().max_device_bytes(EpId(0), 1 << 20),
         pin.clone().max_device_bytes(EpId(1), 1 << 20),
+        full_pin.max_device_bytes(EpId(0), 1 << 20),
     ] {
         assert!(matches!(
             build(order.clone(), control.clone()),

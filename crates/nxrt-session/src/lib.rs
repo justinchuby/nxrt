@@ -2042,7 +2042,7 @@ impl SessionBuilder {
             model_path,
             candidates,
             &self.load_limits,
-            control.clone(),
+            hetero::HostOfferConstraints::Resolve(control.clone()),
             preparation,
             hetero::HostPinReservations::FixedOwnership,
             |_, _| true,
