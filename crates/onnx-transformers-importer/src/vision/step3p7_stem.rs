@@ -1,4 +1,7 @@
-use super::{Size, square_patch_grid, step3p7_projector::validate_auto_map};
+use super::{
+    Size, square_patch_grid,
+    step3p7_projector::{ProjectorGeometry, validate_auto_map},
+};
 use crate::{
     CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, ShardIndex, bind_component,
     config::declared_dtype, open_checkpoint_weights, read_checkpoint_metadata,
@@ -73,6 +76,13 @@ pub struct ImportedStep3p7Stem {
     pub dtype: DataType,
 }
 
+#[derive(Clone, Copy)]
+enum Output {
+    Stem,
+    Encoded,
+    Projected,
+}
+
 /// Import Step 3.7 Flash's native-resolution patch stem, absolute position
 /// table and pre-LayerNorm. Pass normalized Float32 NCHW `pixel_values`.
 /// `patch_embeddings` contains only raster patch rows in checkpoint dtype.
@@ -81,7 +91,7 @@ pub fn import_step3p7_stem_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedStep3p7Stem> {
-    import_visual(directory, admission, options, false)
+    import_visual(directory, admission, options, Output::Stem)
 }
 
 /// Import the original native-resolution Step 3.7 Flash image transformer.
@@ -92,22 +102,32 @@ pub fn import_step3p7_vision_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedStep3p7Stem> {
-    import_visual(directory, admission, options, true)
+    import_visual(directory, admission, options, Output::Encoded)
+}
+
+/// Import Step 3.7 Flash's native-resolution vision encoder and downsampling
+/// projector as one graph, from normalized NCHW `pixel_values` to `projected_features`.
+pub fn import_step3p7_projected_vision_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedStep3p7Stem> {
+    import_visual(directory, admission, options, Output::Projected)
 }
 
 fn import_visual(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-    encode: bool,
+    output: Output,
 ) -> Result<ImportedStep3p7Stem> {
     ensure!(
         options.context_limit.is_none(),
         "Step3.7 patch stem does not take a language context_limit; provide a native tile"
     );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let cfg: Config =
-        serde_json::from_slice(&read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?)
-            .context("read the original Step3.7 vision stem config")?;
+        serde_json::from_slice(&bytes).context("read the original Step3.7 vision stem config")?;
     let v = cfg.vision_config;
     let channels = v.num_channels.map_or(3, NonZeroUsize::get);
     ensure!(
@@ -141,8 +161,11 @@ fn import_visual(
         cfg.dtype.as_deref(),
         cfg.torch_dtype.as_deref(),
     )?);
-    let geometry = encode
+    let geometry = (!matches!(output, Output::Stem))
         .then(|| EncoderGeometry::resolve(&v, h, rows))
+        .transpose()?;
+    let projector = matches!(output, Output::Projected)
+        .then(|| ProjectorGeometry::read(&bytes))
         .transpose()?;
     let mut keys = REQUIRED.map(|key| format!("{PREFIX}{key}")).to_vec();
     if let Some(g) = &geometry {
@@ -150,7 +173,7 @@ fn import_visual(
             (0..g.depth).flat_map(|i| BLOCK_ROLES.map(|role| format!("{BLOCKS}{i}.{role}"))),
         );
     }
-    let source = if directory
+    let (source, names) = if directory
         .join(INDEX)
         .try_exists()
         .context("inspect Step3.7 SafeTensors index")?
@@ -161,10 +184,23 @@ fn import_visual(
             64 * 1024 * 1024,
         )?)
         .context("read the original Step3.7 SafeTensors index")?;
-        index.open_selected(directory, keys.iter().map(String::as_str), admission.clone())
-            .context("open original Step3.7 patch stem weights; restore the original visual shard named by the index")?
+        let names = projector
+            .as_ref()
+            .map(|p| p.layout(|key| index.weight_map.contains_key(key)))
+            .transpose()?;
+        if let (Some(p), Some(names)) = (&projector, names) {
+            keys.extend(p.keys(names));
+        }
+        let source = index.open_selected(directory, keys.iter().map(String::as_str), admission.clone())
+            .context("open original Step3.7 vision weights; restore the original visual shards named by the index")?;
+        (source, names)
     } else {
-        open_checkpoint_weights(directory, admission.clone())?
+        let source = open_checkpoint_weights(directory, admission.clone())?;
+        let names = projector
+            .as_ref()
+            .map(|p| p.layout(|key| source.tensors().any(|(name, _)| name == key)))
+            .transpose()?;
+        (source, names)
     };
     let mut roles = Roles::in_namespace(&source, PREFIX, REQUIRED[0], dtype)?;
     let dtype = roles.dtype;
@@ -198,12 +234,22 @@ fn import_visual(
             "Step3.7 released vision expects no terminal LayerNorm; restore the original visual config"
         );
         let encoder = g.bind(&source, h, epsilon, dtype)?;
-        (
+        if let Some((projector, names)) = projector.zip(names) {
+            let projector = projector.bind(&source, names)?;
+            (
+                "step3p7_projected_vision",
+                encoder
+                    .build_conv_projected_raster(&stem, &projector, options.graph_limits)
+                    .context("build the combined Step3.7 vision encoder and projector")?,
+            )
+        } else {
+            (
             "step3p7_vision",
             encoder.build_raster(&stem, options.graph_limits).context(
                 "build Step3.7 interleaved axial vision transformer with standard ONNX opset 29",
             )?,
         )
+        }
     } else {
         (
             "step3p7_stem",

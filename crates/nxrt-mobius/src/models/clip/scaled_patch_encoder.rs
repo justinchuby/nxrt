@@ -6,7 +6,10 @@ use super::{
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
-    models::grid_rotary_vision::{GridRotaryActivation, round_source},
+    models::{
+        grid_rotary_vision::{GridRotaryActivation, round_source},
+        spatial_conv::RasterConvProjector,
+    },
     nn::{LayerNorm, Linear, read_parameter, split_last},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
@@ -39,6 +42,27 @@ pub enum ScaledPatchAttention {
     AxialSdpa { theta: f32 },
 }
 
+enum RasterReadout<'a> {
+    Merge(&'a RasterMlpProjector),
+    Conv(&'a RasterConvProjector),
+}
+
+impl RasterReadout<'_> {
+    fn geometry(&self) -> ([usize; 2], usize, DataType) {
+        match self {
+            Self::Merge(p) => ([p.grid.get(); 2], p.channels.get(), p.dtype),
+            Self::Conv(p) => (p.grid, p.channels, p.dtype),
+        }
+    }
+
+    fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        match self {
+            Self::Merge(p) => p.forward(op, x),
+            Self::Conv(p) => p.forward(op, x),
+        }
+    }
+}
+
 impl ScaledPatchEncoder {
     pub fn build_raster(&self, stem: &RasterPatchStem, limits: Limits) -> Result<Graph> {
         self.build_raster_graph(stem, None, limits)
@@ -50,13 +74,22 @@ impl ScaledPatchEncoder {
         projector: &RasterMlpProjector,
         limits: Limits,
     ) -> Result<Graph> {
-        self.build_raster_graph(stem, Some(projector), limits)
+        self.build_raster_graph(stem, Some(RasterReadout::Merge(projector)), limits)
+    }
+
+    pub fn build_conv_projected_raster(
+        &self,
+        stem: &RasterPatchStem,
+        projector: &RasterConvProjector,
+        limits: Limits,
+    ) -> Result<Graph> {
+        self.build_raster_graph(stem, Some(RasterReadout::Conv(projector)), limits)
     }
 
     fn build_raster_graph(
         &self,
         stem: &RasterPatchStem,
-        projector: Option<&RasterMlpProjector>,
+        projector: Option<RasterReadout<'_>>,
         limits: Limits,
     ) -> Result<Graph> {
         if stem.hidden != self.hidden.get() || stem.dtype != self.dtype {
@@ -91,10 +124,8 @@ impl ScaledPatchEncoder {
             x.clone()
         };
         if let Some(p) = projector {
-            if p.channels != self.hidden
-                || p.dtype != self.dtype
-                || stem.image_size.get() / stem.patch_size.get() != p.grid.get()
-            {
+            let (projector_grid, channels, dtype) = p.geometry();
+            if channels != self.hidden.get() || dtype != self.dtype || projector_grid != [grid; 2] {
                 return Err(MobiusError::InvalidArgument(
                     "raster encoder and projector must agree on grid, hidden width and dtype"
                         .into(),

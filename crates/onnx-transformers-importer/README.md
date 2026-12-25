@@ -766,6 +766,8 @@ class token in checkpoint precision. `import_step3p7_vision_checkpoint`
 includes the packed-QKV transformer with column-first interleaved axial
 rotary attention. Feed its class-free `image_features` to the projector.
 Both routes use the original fixed training grid.
+`import_step3p7_projected_vision_checkpoint` also runs both stride-2 stages
+and the final projection, returning `projected_features` at language width.
 
 `import_exaone45_patch_stem_checkpoint` imports EXAONE 4.5's biasless vision
 patch projection from the original parent. Pass Float32 `pixel_values` as

@@ -3,8 +3,8 @@ use half::bf16;
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_step3p7_projector_checkpoint, import_step3p7_stem_checkpoint,
-    import_step3p7_vision_checkpoint,
+    ImportOptions, import_step3p7_projected_vision_checkpoint, import_step3p7_projector_checkpoint,
+    import_step3p7_stem_checkpoint, import_step3p7_vision_checkpoint,
 };
 use serde_json::json;
 use std::{collections::BTreeMap, fs, sync::Arc};
@@ -75,8 +75,19 @@ fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
     for scale in ["ls_1.gamma", "ls_2.gamma"] {
         add(format!("{block}.{scale}"), &[4], vec![0.25, 0.5, 0.75, 1.]);
     }
+    for (key, shape) in [
+        ("vit_downsampler1.weight", vec![8, 4, 3, 3]),
+        ("vit_downsampler1.bias", vec![8]),
+        ("vit_downsampler2.weight", vec![16, 8, 3, 3]),
+        ("vit_downsampler2.bias", vec![16]),
+    ] {
+        let values = (0..shape.iter().product())
+            .map(|i| ((i * 7 + i / 5) % 17) as f32 / 32. - 0.25)
+            .collect();
+        add(key.into(), &shape, values);
+    }
     let mut config = json!({
-        "model_type": "step3p7", "dtype": "float32",
+        "model_type": "step3p7", "dtype": "float32", "text_config": {"hidden_size": 3},
         "vision_config": {"model_type": "perception_encoder", "image_size": 2, "patch_size": 1,
             "width": 4, "heads": 1, "layers": 1, "mlp_ratio": 1.}
     });
@@ -85,7 +96,7 @@ fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
         &weights,
         &config,
         |key| Some(format!("vision_model.{key}")),
-        &[("vision_model.vit_downsampler1.weight", &[1], &[1.])],
+        &[(PROJECTOR, &[3, 16], &[0.125; 48])],
     );
     let import = || {
         import_step3p7_vision_checkpoint(root.path(), Arc::new(Admission), ImportOptions::default())
@@ -171,6 +182,54 @@ fn step3p7_axial_vision_matches_column_first_interleaved_sdpa() {
     assert_eq!(out[1].shape, [1, 4, 4]);
     for (a, b) in out[1].to_vec_f32().iter().zip(expected) {
         assert!((a - b).abs() < 3e-5, "{a} vs {b}");
+    }
+    let projector = import_step3p7_projector_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let combined = import_step3p7_projected_vision_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    for key in [
+        PATCH_W,
+        "vision_model.transformer.resblocks.0.attn.in_proj_weight",
+        PROJECTOR,
+    ] {
+        let weight = combined.weights.named_initializer(key).unwrap();
+        assert!(
+            combined
+                .weights
+                .external_mmap_provenance(weight.weight())
+                .is_some()
+        );
+    }
+    let session = |graph, weights| {
+        InferenceSession::builder()
+            .model_graph(graph, weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap()
+    };
+    let separate = session(projector.graph, projector.weights)
+        .run(&[("image_features", &out[1])])
+        .unwrap();
+    let composed = session(combined.graph, combined.weights)
+        .run(&[("pixel_values", &input)])
+        .unwrap();
+    assert_eq!(composed.len(), 1);
+    assert_eq!(composed[0].shape, [1, 1, 3]);
+    for (a, b) in composed[0]
+        .to_vec_f32()
+        .iter()
+        .zip(separate[0].to_vec_f32())
+    {
+        assert!((a - b).abs() < 1e-6, "{a} vs {b}");
     }
     config["vision_config"]["use_rope2d"] = json!(false);
     fs::write(
