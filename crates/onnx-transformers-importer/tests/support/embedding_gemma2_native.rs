@@ -7,6 +7,79 @@ use serde_json::json;
 use std::{fs, sync::Arc};
 
 #[test]
+fn embedding_gemma2_patch_stem_combines_original_xy_tables_and_masks_pad_positions() {
+    use onnx_transformers_importer::import_embedding_gemma2_vision_stem_checkpoint;
+
+    let root = tempfile::tempdir().unwrap();
+    let weights = Weights::from([
+        (
+            "input_proj.weight".into(),
+            SourceTensor {
+                shape: vec![2, 3],
+                values: vec![1., -1., 0.5, 0., 1., 1.],
+            },
+        ),
+        (
+            "position_embedding_table".into(),
+            SourceTensor {
+                shape: vec![2, 2, 2],
+                values: vec![1., 2., 3., 4., 10., 20., 30., 40.],
+            },
+        ),
+    ]);
+    let prefix = "vision_tower.patch_embedder.";
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &json!({
+            "model_type": "embedding_gemma2", "dtype": "float32",
+            "vision_config": {"model_type": "gemma4_vision", "hidden_size": 2,
+                "position_embedding_size": 2, "patch_size": 1}
+        }),
+        |key| Some(format!("{prefix}{key}")),
+        &[("vision_tower.encoder.foreign", &[1], &[1.])],
+    );
+    let imported = import_embedding_gemma2_vision_stem_checkpoint(
+        root.path(),
+        Arc::new(Admission),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .weights
+            .named_initializer("vision_tower.encoder.foreign")
+            .is_none()
+    );
+    for key in weights.keys() {
+        let original = imported
+            .weights
+            .named_initializer(&format!("{prefix}{key}"))
+            .unwrap();
+        assert!(
+            imported
+                .weights
+                .external_mmap_provenance(original.weight())
+                .is_some()
+        );
+    }
+    let mut session = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap();
+    let pixels = Tensor::from_f32(&[1, 3, 3], &[1., 0., 0.5, 0.5, 1., 0., 1., 0., 0.75]).unwrap();
+    let xy = Tensor::from_i64(&[1, 3, 2], &[1, 0, 0, 1, -1, -1]).unwrap();
+    let out = session
+        .run(&[("pixel_values", &pixels), ("pixel_position_ids", &xy)])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 3, 2]);
+    assert_eq!(out[0].to_vec_f32(), [15., 23., 29.5, 42., 2.25, -0.5]);
+}
+
+#[test]
 fn embedding_gemma2_position_pool_packs_xy_groups_without_padded_values() {
     use onnx_transformers_importer::import_embedding_gemma2_vision_pool_checkpoint;
     let root = tempfile::tempdir().unwrap();

@@ -99,6 +99,9 @@ pub use encoder::embedding_gemma2::media::{
 pub use encoder::embedding_gemma2::vision_pool::{
     ImportedEmbeddingGemma2VisionPool, import_embedding_gemma2_vision_pool_checkpoint,
 };
+pub use encoder::embedding_gemma2::vision_stem::{
+    ImportedEmbeddingGemma2VisionStem, import_embedding_gemma2_vision_stem_checkpoint,
+};
 pub use encoder::embedding_gemma2::{
     import_embedding_gemma2_media_sentence_checkpoint, import_embedding_gemma2_sentence_checkpoint,
 };
