@@ -3674,6 +3674,7 @@ impl HostRegionOffers {
         }
 
         let mut by_node = HashMap::<_, Vec<_>>::new();
+        let mut seen = HashSet::new();
         for offer in &self.offers {
             let claim = offer.claim.as_ref();
             if offer.closed
@@ -3682,6 +3683,7 @@ impl HostRegionOffers {
                     .iter()
                     .all(|id| pinned.get(id).is_some_and(|(ep, _)| *ep == offer.ep()))
                 && shape_cuts.validate(claim).is_ok()
+                && seen.insert((offer.ep(), host_invocation_key(claim)))
             {
                 for &node in &claim.node_ids {
                     by_node.entry(node).or_default().push(claim);

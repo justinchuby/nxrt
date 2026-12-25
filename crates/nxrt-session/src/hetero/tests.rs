@@ -10090,6 +10090,46 @@ fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
 }
 
 #[test]
+fn pinned_host_assignment_basis_skips_repeated_dead_end_offers() {
+    let graph = build_chain(&["Neg", "Relu", "Abs", "Neg"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes: Vec<_> = view.nodes().collect();
+    let claim = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |index| members.contains(&index))
+    };
+    // The first fused offer leaves a pinned node that can only be covered
+    // by the overlapping second offer. Repeats must not hide that alternative.
+    let mut claims = vec![claim(&nodes[..2]); 80];
+    claims.extend([claim(&nodes[..3]), claim(&nodes[3..])]);
+    let mut provider = AcceleratorEp::new(vec!["Neg", "Relu", "Abs"]);
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.host_offers = Some(claims);
+    let ep = EpId(0);
+    let snapshot = HostRegionOffers::query(
+        &graph,
+        weights(),
+        None,
+        vec![EpCandidate::from_provider(ep, Arc::new(provider))],
+        &OnnxLoadLimits::default(),
+    )
+    .unwrap();
+    let pinned = nodes[..3]
+        .iter()
+        .map(|&node| (view.node_id(node), (ep, String::new())))
+        .collect();
+    let basis = snapshot
+        .independent_node_offers(&pinned)
+        .unwrap()
+        .expect("repeated dead ends must not hide the fused pinned cover");
+    assert!(basis.uses_fused_pins);
+    assert_eq!(
+        basis.independent,
+        HashSet::from([(ep, view.node_id(nodes[3]))])
+    );
+}
+
+#[test]
 fn host_cover_search_counts_identical_offers_only_once() {
     let graph = build_chain(&["Relu"]);
     let cache = source_view_cache(&graph).unwrap();

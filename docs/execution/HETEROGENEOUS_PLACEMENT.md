@@ -690,7 +690,8 @@ requirements. When multiple providers compete for a partially pinned graph
 that still has standalone alternatives, the planner requires an independent
 closed offer for every hardware-eligible assignment of unpinned nodes.
 Pinned nodes can use a schedulable set of closed
-offers containing only work pinned to each offering provider. Without that
+offers containing only work pinned to each offering provider. Repeated
+invocations do not spend extra trials in that proof. Without that
 baseline, the existing planner remains in charge. A cover admitted this way
 instead of through independent pinned offers must also have a complete cost
 estimate to replace legacy placement.
