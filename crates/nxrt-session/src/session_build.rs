@@ -793,11 +793,11 @@ fn build_ordered_with_policy(
             && let Some((requested, plain_source)) =
                 ordered_closed_region_candidates(&graph, &slots, no_terminal_whole_fallback)
         {
-            let has_resident_device = || {
+            let has_resident_device = std::cell::LazyCell::new(|| {
                 requested.iter().any(|slot| {
                     crate::plugin_provider::resident_device_plugin(slot.provider.as_ref()).is_some()
                 })
-            };
+            });
             let known_rank_tensors = || {
                 graph
                     .values()
@@ -813,15 +813,27 @@ fn build_ordered_with_policy(
                 // The implicit CPU cannot run the graph alone.
                 return try_device_cover(false)?.ok_or(primary_decline);
             }
-            if no_terminal_whole_fallback && compiled_host_eligible && has_resident_device() {
+            if no_terminal_whole_fallback
+                && compiled_host_eligible
+                && (*has_resident_device
+                    || crate::hetero::can_skip_closed_provider_leaf_discovery(&graph))
+            {
                 match crate::hetero::ordered_legacy_shape_refusal(&graph) {
-                    Ok(shape_refusal) if shape_refusal.is_none() || known_rank_tensors() => {
+                    Ok(shape_refusal)
+                        if shape_refusal.is_none()
+                            || (*has_resident_device && known_rank_tensors()) =>
+                    {
                         // Only legacy-eligible geometry used to reach
                         // legalization. Device admission still checks the
                         // source budget before discovery for all geometry.
                         if shape_refusal.is_none() {
                             nxrt_loader::function_inline::IrFunctionExpansionBudget::new(limits)
                                 .graph(&graph, 0)?;
+                        }
+                        if !*has_resident_device {
+                            // The implicit CPU cannot win alone, and none of
+                            // these requested providers can offer a leaf cut.
+                            return Err(primary_decline);
                         }
                         if let Some(exec) =
                             try_device_cover(nxrt_executor::contains_model_function_calls(&graph))?
@@ -855,7 +867,7 @@ fn build_ordered_with_policy(
                             }
                         }
                         Ok(Some(_))
-                            if has_resident_device()
+                            if *has_resident_device
                                 && known_rank_tensors()
                                 && crate::placement::compile_only_host_compiler(cpu.as_ref()) =>
                         {
