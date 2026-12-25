@@ -10,7 +10,9 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::dac::{
         DacDecoder, DacUpsample,
-        projected_rvq::{ProjectedCodebook, decode_projected_rvq},
+        projected_rvq::{
+            ProjectedCodebook, ResidualCodebookEncoder, decode_projected_rvq, encode_projected_rvq,
+        },
     },
     nn::Linear,
 };
@@ -48,6 +50,92 @@ struct Semantic {
     hidden_size: NonZeroUsize,
 }
 
+struct Geometry {
+    hop: usize,
+    joined: usize,
+    count: usize,
+}
+
+impl Config {
+    fn read(directory: &Path) -> Result<Self> {
+        let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+        ensure!(
+            resolver::checkpoint_identity(&bytes)?.model_type == MODEL,
+            "Higgs Audio V2 requires the original tokenizer config"
+        );
+        let cfg: Self = serde_json::from_slice(&bytes)
+            .context("read original Higgs Audio V2 tokenizer and DAC geometry")?;
+        ensure!(
+            cfg.architectures
+                .as_deref()
+                .is_none_or(|a| a == ["HiggsAudioV2TokenizerModel"])
+                && cfg.acoustic_model_config.model_type == "dac",
+            "Higgs Audio V2 requires the original tokenizer architecture and DAC topology"
+        );
+        ensure!(
+            declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?
+                == Some(DataType::Float32),
+            "Higgs Audio V2 requires the original explicitly declared Float32 checkpoint"
+        );
+        Ok(cfg)
+    }
+
+    fn geometry(&self, codebooks: Option<NonZeroUsize>) -> Result<Geometry> {
+        let hop = self
+            .acoustic_model_config
+            .downsampling_ratios
+            .iter()
+            .try_fold(1usize, |a, &b| a.checked_mul(b))
+            .filter(|&x| x > 0 && i64::try_from(x).is_ok())
+            .context("Higgs Audio V2 acoustic hop must be positive and fit Int64")?;
+        let joined = self
+            .acoustic_model_config
+            .hidden_size
+            .get()
+            .checked_add(self.semantic_model_config.hidden_size.get())
+            .filter(|&n| i64::try_from(n).is_ok())
+            .context("Higgs Audio V2 latent width exceeds Int64")?;
+        let vocab = self.codebook_size.get();
+        ensure!(
+            vocab >= 2 && vocab.is_power_of_two() && i64::try_from(vocab).is_ok(),
+            "Higgs Audio V2 codebook_size must be a power of two fitting Int64, got {vocab}"
+        );
+        let bandwidth = *self
+            .target_bandwidths
+            .last()
+            .context("Higgs Audio V2 requires original target_bandwidths")?;
+        let available = (1000. * bandwidth
+            / (self.sample_rate.get().div_ceil(hop) as f64 * f64::from(vocab.ilog2())))
+        .floor() as usize;
+        let count = codebooks.map_or(available, NonZeroUsize::get);
+        ensure!(
+            bandwidth.is_finite()
+                && bandwidth > 0.
+                && (1..=512).contains(&available)
+                && count <= available,
+            "Higgs Audio V2 codebook prefix {count} does not fit the original bandwidth-derived count {available}"
+        );
+        Ok(Geometry { hop, joined, count })
+    }
+
+    fn bind_book(
+        &self,
+        roles: &mut Roles<'_>,
+        joined: usize,
+        i: usize,
+    ) -> Result<ProjectedCodebook> {
+        let prefix = format!("quantizer.quantizers.{i}");
+        let dim = self.codebook_dim.get();
+        Ok(ProjectedCodebook {
+            table: roles.take_parameter(
+                &format!("{prefix}.codebook.embed"),
+                &[self.codebook_size.get(), dim],
+            )?,
+            output: linear(roles, &format!("{prefix}.project_out"), joined, dim)?,
+        })
+    }
+}
+
 pub struct ImportedHiggsAudioV2Decoder {
     pub graph: Graph,
     pub weights: Arc<WeightStore>,
@@ -69,32 +157,12 @@ pub fn import_higgs_audio_v2_decoder_checkpoint(
         options.context_limit.is_none(),
         "Higgs Audio V2 decoder does not take a text context_limit"
     );
-    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == MODEL,
-        "Higgs Audio V2 decoder requires the original tokenizer config"
-    );
-    let cfg: Config = serde_json::from_slice(&bytes)
-        .context("read original Higgs Audio V2 tokenizer and DAC geometry")?;
-    ensure!(
-        cfg.architectures
-            .as_deref()
-            .is_none_or(|a| a == ["HiggsAudioV2TokenizerModel"])
-            && cfg.acoustic_model_config.model_type == "dac",
-        "Higgs Audio V2 requires the original tokenizer architecture and DAC synthesis topology"
-    );
-    let dtype = declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?;
-    ensure!(
-        dtype == Some(DataType::Float32),
-        "Higgs Audio V2 decoder requires the original explicitly declared Float32 checkpoint"
-    );
-    let acoustic = cfg.acoustic_model_config;
+    let cfg = Config::read(directory)?;
+    let Geometry { hop, joined, count } = cfg.geometry(codebooks)?;
+    let acoustic = &cfg.acoustic_model_config;
     let stages = acoustic.upsampling_ratios.len();
     let decoder_width = acoustic.decoder_hidden_size.get();
     let product = |strides: &[usize]| strides.iter().try_fold(1usize, |a, &b| a.checked_mul(b));
-    let hop = product(&acoustic.downsampling_ratios)
-        .filter(|&x| x > 0 && i64::try_from(x).is_ok())
-        .context("Higgs Audio V2 acoustic hop must be positive and fit Int64")?;
     ensure!(
         (1..=16).contains(&stages)
             && decoder_width.is_multiple_of(1 << stages)
@@ -106,47 +174,16 @@ pub fn import_higgs_audio_v2_decoder_checkpoint(
         "Higgs Audio V2 upsamples by the source hop using kernel twice the stride and halves channels at each stage"
     );
     let hidden = acoustic.hidden_size.get();
-    let joined = hidden
-        .checked_add(cfg.semantic_model_config.hidden_size.get())
-        .filter(|&n| i64::try_from(n).is_ok())
-        .context("Higgs Audio V2 latent width exceeds Int64")?;
     let sample_rate = cfg.sample_rate.get();
-    let vocab = cfg.codebook_size.get();
-    ensure!(
-        vocab >= 2 && vocab.is_power_of_two() && i64::try_from(vocab).is_ok(),
-        "Higgs Audio V2 codebook_size must be a power of two fitting Int64, got {vocab}"
-    );
-    let bandwidth = *cfg
-        .target_bandwidths
-        .last()
-        .context("Higgs Audio V2 requires original target_bandwidths")?;
-    let available = (1000. * bandwidth
-        / (sample_rate.div_ceil(hop) as f64 * f64::from(vocab.ilog2())))
-    .floor() as usize;
-    let count = codebooks.map_or(available, NonZeroUsize::get);
-    ensure!(
-        bandwidth.is_finite()
-            && bandwidth > 0.
-            && (1..=512).contains(&available)
-            && count <= available,
-        "Higgs Audio V2 codebook prefix {count} does not fit the original bandwidth-derived count {available}"
-    );
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let mut roles = Roles::new(&source, "quantizer.quantizers.0.codebook.embed", dtype)?;
-    let code_dim = cfg.codebook_dim.get();
-    let mut books = Vec::with_capacity(count);
-    for i in 0..count {
-        let prefix = format!("quantizer.quantizers.{i}");
-        books.push(ProjectedCodebook {
-            table: roles.take_parameter(&format!("{prefix}.codebook.embed"), &[vocab, code_dim])?,
-            output: linear(
-                &mut roles,
-                &format!("{prefix}.project_out"),
-                joined,
-                code_dim,
-            )?,
-        });
-    }
+    let mut roles = Roles::new(
+        &source,
+        "quantizer.quantizers.0.codebook.embed",
+        Some(DataType::Float32),
+    )?;
+    let books = (0..count)
+        .map(|i| cfg.bind_book(&mut roles, joined, i))
+        .collect::<Result<Vec<_>>>()?;
     let projection = linear(&mut roles, "fc2", hidden, joined)?;
     let input = dac::convolution(
         &mut roles,
@@ -156,7 +193,7 @@ pub fn import_higgs_audio_v2_decoder_checkpoint(
     )?;
     let mut channels = decoder_width;
     let mut upsample = Vec::with_capacity(stages);
-    for (i, stride) in acoustic.upsampling_ratios.into_iter().enumerate() {
+    for (i, &stride) in acoustic.upsampling_ratios.iter().enumerate() {
         let prefix = format!("acoustic_decoder.block.{i}");
         let out = channels / 2;
         upsample.push(DacUpsample {
@@ -191,6 +228,64 @@ pub fn import_higgs_audio_v2_decoder_checkpoint(
         weights,
         sample_rate,
         hop_length: hop,
+        codebooks: count,
+    })
+}
+
+pub struct ImportedHiggsAudioV2Quantizer {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub codebooks: usize,
+}
+
+/// Import the latent fusion and residual quantizer; waveform encoders are separate.
+/// Feed aligned Float32 `[batch, channels, frames]` acoustic and semantic latents.
+pub fn import_higgs_audio_v2_quantizer_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    codebooks: Option<NonZeroUsize>,
+) -> Result<ImportedHiggsAudioV2Quantizer> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Higgs Audio V2 quantizer does not take a text context_limit"
+    );
+    let cfg = Config::read(directory)?;
+    let Geometry { joined, count, .. } = cfg.geometry(codebooks)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let mut roles = Roles::new(&source, "fc.weight", Some(DataType::Float32))?;
+    let fusion = linear(&mut roles, "fc", joined, joined)?;
+    let books = (0..count)
+        .map(|i| {
+            let prefix = format!("quantizer.quantizers.{i}");
+            Ok(ResidualCodebookEncoder {
+                input: linear(
+                    &mut roles,
+                    &format!("{prefix}.project_in"),
+                    cfg.codebook_dim.get(),
+                    joined,
+                )?,
+                codebook: cfg.bind_book(&mut roles, joined, i)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let graph = encode_projected_rvq(
+        &fusion,
+        cfg.acoustic_model_config.hidden_size.get(),
+        cfg.semantic_model_config.hidden_size.get(),
+        &books,
+        options.graph_limits,
+    )
+    .context("build the Higgs Audio V2 residual quantizer with standard ONNX opset 29")?;
+    let (artifact, weights) = bind_component(
+        "higgs_audio_v2_quantizer",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedHiggsAudioV2Quantizer {
+        graph: artifact.into_parts().0,
+        weights,
         codebooks: count,
     })
 }

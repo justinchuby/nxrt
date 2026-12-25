@@ -1,8 +1,99 @@
 use super::{Admission, SourceTensor, Weights, write_mapped_checkpoint};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_higgs_audio_v2_decoder_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_higgs_audio_v2_decoder_checkpoint,
+    import_higgs_audio_v2_quantizer_checkpoint,
+};
 use serde_json::json;
 use std::{num::NonZeroUsize, sync::Arc};
+
+#[test]
+fn higgs_quantizer_uses_residuals_and_original_euclidean_tie_order() {
+    let root = tempfile::tempdir().unwrap();
+    let mut weights = Weights::new();
+    let mut add = |key: &str, shape: &[usize], values: &[f32]| {
+        weights.insert(
+            key.into(),
+            SourceTensor {
+                shape: shape.to_vec(),
+                values: values.to_vec(),
+            },
+        );
+    };
+    add("fc.weight", &[2, 2], &[1., 0., 0., 1.]);
+    add("fc.bias", &[2], &[0., 0.]);
+    for (i, values) in [[1., 2.], [3., 4.]].into_iter().enumerate() {
+        let p = format!("quantizer.quantizers.{i}");
+        add(&format!("{p}.codebook.embed"), &[2, 1], &values);
+        add(&format!("{p}.project_in.weight"), &[1, 2], &[1., i as f32]);
+        add(&format!("{p}.project_in.bias"), &[1], &[0.]);
+        add(&format!("{p}.project_out.weight"), &[2, 1], &[1., 0.]);
+        add(&format!("{p}.project_out.bias"), &[2], &[0., 0.]);
+    }
+    let config = json!({
+        "model_type": "higgs_audio_v2_tokenizer", "dtype": "float32",
+        "codebook_dim": 1, "codebook_size": 2, "sample_rate": 3000, "target_bandwidths": [1., 2.],
+        "acoustic_model_config": {"model_type": "dac", "hidden_size": 1, "decoder_hidden_size": 2,
+            "downsampling_ratios": [3], "upsampling_ratios": [3]},
+        "semantic_model_config": {"hidden_size": 1}
+    });
+    write_mapped_checkpoint(
+        root.path(),
+        &weights,
+        &config,
+        |key| Some(key.to_owned()),
+        &[],
+    );
+    for count in [1, 2] {
+        let m = import_higgs_audio_v2_quantizer_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+            NonZeroUsize::new(count),
+        )
+        .unwrap();
+        assert_eq!(m.codebooks, count);
+        assert_eq!(m.graph.opset_import(""), Some(29));
+        assert!(m.graph.nodes().iter().all(|(_, n)| n.is_default_domain()));
+        let owned = m
+            .weights
+            .named_initializer("quantizer.quantizers.0.codebook.embed")
+            .unwrap();
+        assert!(m.weights.external_mmap_provenance(owned.weight()).is_some());
+        assert_eq!(
+            m.weights
+                .named_initializer("quantizer.quantizers.0.project_out.weight")
+                .is_some(),
+            count == 2
+        );
+        assert!(
+            m.weights
+                .named_initializer("quantizer.quantizers.1.project_out.weight")
+                .is_none()
+        );
+        let mut session = InferenceSession::builder()
+            .model_graph(m.graph, m.weights)
+            .device(DevicePreference::Cpu)
+            .option("optimization", "none")
+            .build()
+            .unwrap();
+        let acoustic = Tensor::from_f32(&[1, 1, 3], &[1.5, 6., 6.]).unwrap();
+        let semantic = Tensor::from_f32(&[1, 1, 3], &[0., 0., -2.]).unwrap();
+        let out = session
+            .run(&[
+                ("acoustic_latents", &acoustic),
+                ("semantic_latents", &semantic),
+            ])
+            .unwrap();
+        assert_eq!(out[0].shape, [1, count, 3]);
+        let codes: Vec<_> = out[0]
+            .as_bytes()
+            .chunks_exact(8)
+            .map(|bytes| i64::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(codes, [0, 1, 1, 0, 1, 0][..3 * count]);
+    }
+}
 
 #[test]
 fn higgs_decoder_sums_projected_books_and_preserves_odd_stride_length() {
