@@ -1,7 +1,7 @@
 //! Source binding for the Mistral Large 4 patch merger and visual adapter.
 
 use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, Roles, ShardIndex, bind_component,
+    CONFIG, ComponentArtifact, INDEX, ImportOptions, Roles, SINGLE, ShardIndex, bind_component,
     config::declared_dtype, family_registry::FamilyRegistration, open_checkpoint_weights,
     read_checkpoint_metadata, resolver,
 };
@@ -26,6 +26,15 @@ const RELEASED: [&str; 4] = [
 ];
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new(MODEL)
     .with_explicit_component("import_mistral_large4_projector_checkpoint");
+pub(crate) const MISTRAL3: FamilyRegistration = FamilyRegistration::new("mistral3")
+    .with_explicit_component("import_mistral3_projector_checkpoint");
+
+const CANONICAL: [&str; 4] = [
+    "norm.weight",
+    "patch_merger.merging_layer.weight",
+    "linear_1",
+    "linear_2",
+];
 
 #[derive(Deserialize)]
 struct Config {
@@ -148,35 +157,63 @@ pub struct ImportedMistralLarge4Projector {
     pub vision_feature_layer: i64,
 }
 
-fn open_released(
+fn canonical_names(mut contains: impl FnMut(&str) -> bool) -> Result<[String; 4]> {
+    let mut prefixes = ["multi_modal_projector.", "model.multi_modal_projector."]
+        .into_iter()
+        .filter(|p| contains(&format!("{p}norm.weight")));
+    let (Some(prefix), None) = (prefixes.next(), prefixes.next()) else {
+        anyhow::bail!(
+            "Mistral requires exactly one original multi_modal_projector.norm.weight namespace"
+        );
+    };
+    Ok(CANONICAL.map(|role| format!("{prefix}{role}")))
+}
+
+fn open_indexed(
     directory: &Path,
+    index_name: &str,
     bias: bool,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<AdmittedSafeTensors> {
-    let bytes = read_checkpoint_metadata(directory, CONSOLIDATED, 64 * 1024 * 1024)?;
+) -> Result<(AdmittedSafeTensors, [String; 4])> {
+    let bytes = read_checkpoint_metadata(directory, index_name, 64 * 1024 * 1024)?;
     let mut index: ShardIndex = serde_json::from_slice(&bytes)
-        .context("read the released Mistral consolidated SafeTensors index")?;
-    let mut required: Vec<_> = RELEASED[..2]
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-    for stem in &RELEASED[2..] {
-        required.push(format!("{stem}.weight"));
-        if bias {
-            required.push(format!("{stem}.bias"));
-        }
+        .with_context(|| format!("read the original Mistral {index_name} SafeTensors index"))?;
+    let names = if index_name == CONSOLIDATED {
+        RELEASED.map(str::to_owned)
+    } else {
+        canonical_names(|key| index.weight_map.contains_key(key))?
+    };
+    let [scale, merge, first, second] = &names;
+    let mut required = vec![
+        scale.clone(),
+        merge.clone(),
+        format!("{first}.weight"),
+        format!("{second}.weight"),
+    ];
+    if bias {
+        required.extend([format!("{first}.bias"), format!("{second}.bias")]);
     }
     let members = required.iter().map(|key| {
         index.weight_map.get(key).cloned().with_context(|| format!(
-            "Mistral consolidated checkpoint index lacks original projector tensor {key:?}; restore the released index"
+            "Mistral {index_name} lacks original projector tensor {key:?}; restore the original index"
         ))
     }).collect::<Result<BTreeSet<_>>>()?;
     // Keep the complete declaration for each admitted shard, not just projector keys.
     index
         .weight_map
         .retain(|_, member| members.contains(member));
-    AdmittedSafeTensors::open(directory, SafeTensorsLayout::Indexed(&index.weight_map), 1024, admission)
-        .context("admit the original Mistral projector shards; restore the files named by the consolidated index")
+    let source = AdmittedSafeTensors::open(
+        directory,
+        SafeTensorsLayout::Indexed(&index.weight_map),
+        1024,
+        admission,
+    )
+    .with_context(|| {
+        format!(
+            "admit the original Mistral projector shards; restore the files named by {index_name}"
+        )
+    })?;
+    Ok((source, names))
 }
 
 /// Import only the visual projector, preserving the checkpoint's weights and dtype.
@@ -187,94 +224,134 @@ pub fn import_mistral_large4_projector_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedMistralLarge4Projector> {
+    import_projector(directory, admission, options, MODEL, "MistralLarge4")
+}
+
+pub struct ImportedMistral3Projector {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub layout: MistralLarge4ProjectorLayout,
+    pub dtype: DataType,
+    pub vision_feature_layer: i64,
+}
+
+/// Import only the visual projector from an original Mistral3 checkpoint.
+/// Pass packed raster `image_features` for the selected layer together with
+/// the Int64 `patch_indices` produced by [`MistralLarge4ProjectorLayout`].
+pub fn import_mistral3_projector_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedMistral3Projector> {
+    let ImportedMistralLarge4Projector {
+        graph,
+        weights,
+        layout,
+        dtype,
+        vision_feature_layer,
+    } = import_projector(directory, admission, options, "mistral3", "Mistral3")?;
+    Ok(ImportedMistral3Projector {
+        graph,
+        weights,
+        layout,
+        dtype,
+        vision_feature_layer,
+    })
+}
+
+fn import_projector(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    model: &str,
+    class: &str,
+) -> Result<ImportedMistralLarge4Projector> {
     ensure!(
         options.context_limit.is_none(),
-        "Mistral Large 4 projector has no text context_limit; omit it"
+        "{class} projector has no text context_limit; omit it"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == MODEL,
-        "Mistral Large 4 projector requires model_type=mistral_large4; supply the original parent config"
+        resolver::checkpoint_identity(&bytes)?.model_type == model,
+        "{class} projector requires model_type={model}; supply the original parent config"
     );
-    let config: Config =
-        serde_json::from_slice(&bytes).context("read Mistral Large 4 projector configuration")?;
-    ensure!(config.architectures.as_deref().is_none_or(|a| matches!(a, [name] if name == "MistralLarge4Model" || name == "MistralLarge4ForConditionalGeneration")),
-        "unexpected Mistral Large 4 projector architectures {:?}; use the original parent config", config.architectures);
+    let config: Config = serde_json::from_slice(&bytes)
+        .with_context(|| format!("read {class} projector configuration"))?;
+    ensure!(config.architectures.as_deref().is_none_or(|a| matches!(a, [name] if name == &format!("{class}Model") || name == &format!("{class}ForConditionalGeneration"))),
+        "unexpected {class} projector architectures {:?}; use the original parent config", config.architectures);
     let vision_feature_layer = match config.vision_feature_layer {
         None => -1,
         Some(Layers::One(i)) => i,
         Some(Layers::Many(layers)) => {
             let [layer] = layers.as_slice() else {
                 anyhow::bail!(
-                    "Mistral Large 4 patch merger requires one vision feature layer; restore the original selection"
+                    "{class} patch merger requires one vision feature layer; restore the original selection"
                 );
             };
             *layer
         }
     };
     let patch = NonZeroUsize::new(config.vision_config.patch_size)
-        .context("Mistral Large 4 patch_size must be positive")?;
+        .context("Mistral patch_size must be positive")?;
     let merge = NonZeroUsize::new(config.spatial_merge_size.unwrap_or(2))
-        .context("Mistral Large 4 spatial_merge_size must be positive")?;
+        .context("Mistral spatial_merge_size must be positive")?;
     let area = merge
         .get()
         .checked_pow(2)
         .and_then(NonZeroUsize::new)
-        .context("Mistral Large 4 merge window area overflows Int64")?;
+        .context("Mistral merge window area overflows Int64")?;
     let layout = MistralLarge4ProjectorLayout { patch, merge, area };
     let vision = config.vision_config.hidden_size;
     let text = config.text_config.hidden_size;
-    let merged = vision.checked_mul(area.get()).filter(|&n| i64::try_from(n).is_ok())
-        .context("Mistral Large 4 merged feature width exceeds ONNX Int64; restore the original geometry")?;
+    let merged = vision
+        .checked_mul(area.get())
+        .filter(|&n| i64::try_from(n).is_ok())
+        .context(
+            "Mistral merged feature width exceeds ONNX Int64; restore the original geometry",
+        )?;
     ensure!(
         vision > 0 && text > 0 && i64::try_from(text).is_ok(),
-        "Mistral Large 4 vision and text widths must be positive Int64 extents"
+        "Mistral vision and text widths must be positive Int64 extents"
     );
     let epsilon = config.text_config.rms_norm_eps.unwrap_or(1e-5);
     ensure!(
         epsilon.is_finite() && epsilon > 0.,
-        "Mistral Large 4 text RMS epsilon must be finite and positive, got {epsilon}"
+        "Mistral text RMS epsilon must be finite and positive, got {epsilon}"
     );
     let activation = match config.projector_hidden_act.as_deref().unwrap_or("gelu") {
         "gelu" => Activation::GeluErf,
         "gelu_new" | "gelu_pytorch_tanh" => Activation::GeluTanh,
         "silu" | "swish" => Activation::Silu,
         other => anyhow::bail!(
-            "unsupported Mistral Large 4 projector activation {other:?}; restore the source activation"
+            "unsupported Mistral projector activation {other:?}; restore the source activation"
         ),
     };
     let bias = config.multimodal_projector_bias.unwrap_or(false);
     let (source, names) = match config.transformers_weights.as_deref() {
-        Some(CONSOLIDATED) => (
-            open_released(directory, bias, admission.clone())?,
-            RELEASED.map(str::to_owned),
-        ),
+        Some(CONSOLIDATED) if model == MODEL => {
+            open_indexed(directory, CONSOLIDATED, bias, admission.clone())?
+        }
         Some(path) => anyhow::bail!(
-            "unsupported Mistral Large 4 transformers_weights {path:?}; supply {CONSOLIDATED} or a canonical checkpoint without an override"
+            "unsupported {class} transformers_weights {path:?}; supply the original config and recognized SafeTensors index"
         ),
+        None if directory
+            .join(INDEX)
+            .try_exists()
+            .context("inspect the Mistral SafeTensors index")? =>
+        {
+            ensure!(
+                !directory
+                    .join(SINGLE)
+                    .try_exists()
+                    .context("inspect the Mistral single-file SafeTensors layout")?,
+                "Mistral checkpoint has both {INDEX} and {SINGLE}; supply one unambiguous original layout"
+            );
+            open_indexed(directory, INDEX, bias, admission.clone())?
+        }
         None => {
             let source = open_checkpoint_weights(directory, admission.clone())?;
-            let mut prefixes = ["multi_modal_projector.", "model.multi_modal_projector."]
-                .into_iter()
-                .filter(|p| {
-                    let key = format!("{p}norm.weight");
-                    source.tensors().any(|(name, _)| name == key)
-                });
-            let (Some(prefix), None) = (prefixes.next(), prefixes.next()) else {
-                anyhow::bail!(
-                    "Mistral Large 4 requires exactly one original multi_modal_projector.norm.weight namespace"
-                );
-            };
-            (
-                source,
-                [
-                    "norm.weight",
-                    "patch_merger.merging_layer.weight",
-                    "linear_1",
-                    "linear_2",
-                ]
-                .map(|role| format!("{prefix}{role}")),
-            )
+            let names = canonical_names(|key| source.tensors().any(|(name, _)| name == key))?;
+            (source, names)
         }
     };
     let [scale, merge, first, second] = names;
@@ -283,7 +360,7 @@ pub fn import_mistral_large4_projector_checkpoint(
     let dtype = roles.dtype;
     ensure!(
         matches!(dtype, DataType::Float32 | DataType::BFloat16),
-        "Mistral Large 4 projector needs original Float32 or BFloat16 weights, got {dtype:?}; do not retype checkpoint tensors"
+        "Mistral projector needs original Float32 or BFloat16 weights, got {dtype:?}; do not retype checkpoint tensors"
     );
     let scale = roles.take_parameter(&scale, &[vision])?;
     let merge = Linear::new(
@@ -307,11 +384,11 @@ pub fn import_mistral_large4_projector_checkpoint(
         activation,
         dtype,
     };
-    let graph = projector.build(options.graph_limits).context(
-        "build the Mistral Large 4 visual projector; verify the original patch-merger geometry",
-    )?;
+    let graph = projector
+        .build(options.graph_limits)
+        .context("build the Mistral visual projector; verify the original patch-merger geometry")?;
     let (artifact, weights) = bind_component(
-        "mistral_large4_projector",
+        &format!("{model}_projector"),
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
