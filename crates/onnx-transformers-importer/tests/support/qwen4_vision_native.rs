@@ -2,7 +2,9 @@ use super::{Admission, SourceTensor, Weights, gelu_exact, linear, norm, write_ma
 use half::bf16;
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
-use onnx_transformers_importer::{ImportOptions, import_qwen4_vision_checkpoint};
+use onnx_transformers_importer::{
+    ImportOptions, import_qwen3_5_vision_checkpoint, import_qwen4_vision_checkpoint,
+};
 use serde_json::{Value, json};
 use std::{fs, path::Path, sync::Arc};
 
@@ -93,13 +95,13 @@ fn fixture(dtype: DataType) -> Weights {
     weights
 }
 
-fn checkpoint(path: &Path, config: &Value, weights: &Weights, parent: bool) {
-    if !parent {
+fn checkpoint(path: &Path, config: &Value, weights: &Weights, parent: Option<(&str, &str)>) {
+    let Some((model_type, class)) = parent else {
         write_mapped_checkpoint(path, weights, config, |n| Some(n.into()), &[]);
         return;
-    }
+    };
     let config = json!({
-        "model_type":"qwen4_moe", "architectures":["Qwen4MoeForConditionalGeneration"],
+        "model_type":model_type, "architectures":[class],
         "vision_config":config, "text_config":{"dtype":"bfloat16"}
     });
     fs::write(
@@ -229,7 +231,7 @@ fn close(t: &Tensor, expected: &[f32], dtype: DataType) {
 }
 
 #[test]
-fn qwen4_vision_preserves_position_interpolation_frame_isolation_and_merger() {
+fn qwen_positioned_vision_preserves_interpolation_frame_isolation_and_merger() {
     let grid = [[2, 2, 4], [1, 4, 2], [1, 2, 2]];
     let patch_count = 28;
     let input: Vec<_> = (0..patch_count * PATCH)
@@ -238,71 +240,108 @@ fn qwen4_vision_preserves_position_interpolation_frame_isolation_and_merger() {
     let pixels = Tensor::from_f32(&[patch_count, PATCH], &input).unwrap();
     let geometry = Tensor::from_i64(&[3, 3], &grid.concat()).unwrap();
     for (class, model, dtype, parent) in [
-        ("Qwen4VisionModel", "qwen4_vision", DataType::Float32, false),
         (
-            "Qwen4ExpVisionModel",
-            "qwen4_exp_vision",
+            Some("Qwen4VisionModel"),
+            "qwen4_vision",
             DataType::Float32,
-            false,
+            None,
         ),
         (
-            "Qwen4MoeVisionModel",
+            Some("Qwen4ExpVisionModel"),
+            "qwen4_exp_vision",
+            DataType::Float32,
+            None,
+        ),
+        (
+            Some("Qwen4MoeVisionModel"),
             "qwen4_moe_vision",
             DataType::BFloat16,
-            true,
+            Some(("qwen4_moe", "Qwen4MoeForConditionalGeneration")),
+        ),
+        (
+            None,
+            "qwen3_5",
+            DataType::BFloat16,
+            Some(("qwen3_5", "Qwen3_5ForConditionalGeneration")),
+        ),
+        (
+            None,
+            "qwen3_5_moe",
+            DataType::BFloat16,
+            Some(("qwen3_5_moe", "Qwen3_5MoeForConditionalGeneration")),
+        ),
+        (
+            Some("Qwen3_5VisionModel"),
+            "qwen3_5_vision",
+            DataType::Float32,
+            None,
+        ),
+        (
+            Some("Qwen3_5MoeVisionModel"),
+            "qwen3_5_moe_vision",
+            DataType::Float32,
+            None,
         ),
     ] {
         let root = tempfile::tempdir().unwrap();
         let weights = fixture(dtype);
         let config = json!({
-            "model_type":model, "architectures":[class],
-            "dtype":if parent { json!(null) } else { json!("float32") },
+            "model_type":model, "architectures":class.map(|class| [class]),
+            "dtype":if parent.is_some() { json!(null) } else { json!("float32") },
             "hidden_size":H, "intermediate_size":5, "num_heads":1, "depth":1,
             "in_channels":1, "patch_size":1, "temporal_patch_size":PATCH, "spatial_merge_size":MERGE,
             "num_position_embeddings":SIDE * SIDE, "out_hidden_size":OUT,
         });
         checkpoint(root.path(), &config, &weights, parent);
-        let m = import_qwen4_vision_checkpoint(
-            root.path(),
-            Arc::new(Admission),
-            ImportOptions::default(),
-        )
-        .unwrap_or_else(|e| panic!("{model}: {e:#}"));
+        let (graph, mapped, layout, output_dtype) = if model.starts_with("qwen3_5") {
+            let m = import_qwen3_5_vision_checkpoint(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{model}: {e:#}"));
+            (m.graph, m.weights, m.layout, m.output_dtype)
+        } else {
+            let m = import_qwen4_vision_checkpoint(
+                root.path(),
+                Arc::new(Admission),
+                ImportOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{model}: {e:#}"));
+            (m.graph, m.weights, m.layout, m.output_dtype)
+        };
         assert_eq!(
-            m.layout
+            layout
                 .validate_inputs([patch_count, PATCH], &grid, 256)
                 .unwrap(),
             7
         );
         assert!(
-            m.layout
+            layout
                 .validate_inputs([patch_count, PATCH], &grid, 255)
                 .is_err()
         );
-        assert_eq!(m.output_dtype, dtype);
-        assert_eq!(m.graph.opset_import(""), Some(29));
-        assert!(m.graph.nodes().values().all(|n| n.is_default_domain()));
+        assert_eq!(output_dtype, dtype);
+        assert_eq!(graph.opset_import(""), Some(29));
+        assert!(graph.nodes().values().all(|n| n.is_default_domain()));
         assert!(
-            m.weights
+            mapped
                 .named_initializer("model.language_model.norm.weight")
                 .is_none()
         );
-        let name = if parent {
+        let name = if parent.is_some() {
             format!("{PREFIX}{PATCH_WEIGHT}")
         } else {
             PATCH_WEIGHT.into()
         };
-        let initial = m.weights.named_initializer(&name).unwrap();
+        let initial = mapped.named_initializer(&name).unwrap();
         assert_eq!(initial.weight().dims(), [H, 1, PATCH, 1, 1]);
-        let (_, _, size) = m
-            .weights
-            .external_mmap_provenance(initial.weight())
-            .unwrap();
-        assert_eq!(size, H * PATCH * if parent { 2 } else { 4 });
+        let (_, _, size) = mapped.external_mmap_provenance(initial.weight()).unwrap();
+        assert_eq!(size, H * PATCH * if parent.is_some() { 2 } else { 4 });
         let (hidden, merged) = reference(&weights, &grid, &input, dtype);
         for optimization in ["none", "all"] {
             let mut session = InferenceSession::builder()
-                .model_graph(m.graph.clone(), m.weights.clone())
+                .model_graph(graph.clone(), mapped.clone())
                 .device(DevicePreference::Cpu)
                 .option("optimization", optimization)
                 .build()

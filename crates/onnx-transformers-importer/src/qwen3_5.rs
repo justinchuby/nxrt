@@ -26,8 +26,9 @@ use nxrt_mobius::{
 use serde::{Deserialize, de::IgnoredAny};
 use std::num::NonZeroUsize;
 
-pub(crate) const REGISTRATION: FamilyRegistration =
-    FamilyRegistration::new("qwen3_5").with_component_decoder(prepare);
+pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("qwen3_5")
+    .with_component_decoder(prepare)
+    .with_explicit_component(crate::vision::qwen4_vision::ENTRY_35);
 // The pinned Qwen3_5TextConfig serializes this identity.
 pub(crate) const TEXT_REGISTRATION: FamilyRegistration =
     FamilyRegistration::new("qwen3_5_text").with_component_decoder(prepare);

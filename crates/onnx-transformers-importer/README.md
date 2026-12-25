@@ -711,6 +711,10 @@ Int64 `grid_thw`; check the input and attention budget with `layout.validate_inp
 The downsampled and merged outputs retain checkpoint dtype. The text decoder
 and multimodal generation are separate.
 
+`import_qwen3_5_vision_checkpoint` imports standalone and parent packed vision
+towers for Qwen3.5 and Qwen3.5-MoE with scalar patch sizes, using the same input
+layout and outputs described below. It does not compose the text and vision graphs.
+
 `import_qwen4_vision_checkpoint` imports the packed vision tower from Qwen4,
 Qwen4-MoE, or Qwen4-Exp standalone or parent checkpoints with scalar patch
 sizes. Pass Float32 CTHW patch rows in merge-block order and Int64 `grid_thw`,
