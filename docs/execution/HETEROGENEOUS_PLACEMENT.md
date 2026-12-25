@@ -342,9 +342,10 @@ static assignments reuse that runtime without reusing claims or invoking
 Compile.
 The generic source-region query can also return the independently confirmed
 offers of a mixed-capable governed static provider after a whole-graph
-or retained-remainder decline. For a retained remainder, raw discovery sees
-only the uncovered source nodes; each returned offer still confirms on its
-exact source boundary. This recovery does not synthesize singleton cuts.
+or retained-remainder decline. A confirmed remainder stays intact even if
+another remainder declines. Raw discovery sees only the declined remainder;
+each new offer confirms on its exact source boundary. This recovery does
+not synthesize singleton cuts.
 Explicit whole-program discovery and EPContext export continue to require
 a complete Device offer, including for the primary provider when using a
 disk cache.

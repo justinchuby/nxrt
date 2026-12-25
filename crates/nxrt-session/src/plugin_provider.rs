@@ -607,6 +607,7 @@ impl PluginExecutionProvider {
         initializers: &'a dyn InitializerResolver,
         model_path: Option<&Path>,
         retained: &[&[NodeId]],
+        confirmed: &[StrictDeviceRegionOffer<'_>],
     ) -> nxrt_ep_api::Result<Vec<StrictDeviceRegionOffer<'a>>> {
         let cache = nxrt_ir::GraphViewCache::build(graph)?;
         let view = nxrt_ir::GraphView::new(graph, &cache);
@@ -649,9 +650,17 @@ impl PluginExecutionProvider {
         if retained.is_empty() {
             discover(graph, false)?;
         } else {
+            let covered: HashSet<_> = confirmed
+                .iter()
+                .flat_map(|offer| offer.claim().node_ids.iter().copied())
+                .collect();
             // This complement supplies provider discovery context only.
             // It never authorizes a region that the provider did not offer.
             for remainder in propose_remaining_device_regions(&boundary, retained)? {
+                if remainder.node_ids.iter().any(|id| covered.contains(id)) {
+                    // Exact confirmation cannot accept part of a remainder.
+                    continue;
+                }
                 let source = isolate_strict_device_region(graph, &remainder)?;
                 if !discover(&source, true)? {
                     break;
@@ -2023,13 +2032,24 @@ impl ExecutionProvider for PluginExecutionProvider {
         if self.spec().contract().resident_binding().is_some() {
             let mut offers =
                 self.strict_device_region_offers(graph, initializers, model_path, retained)?;
-            if offers.is_empty()
+            let covered = retained.iter().map(|nodes| nodes.len()).sum::<usize>()
+                + offers
+                    .iter()
+                    .map(|offer| offer.claim().node_ids.len())
+                    .sum::<usize>();
+            if covered < graph.num_nodes()
                 && graph.subgraphs().is_empty()
                 && self.requests_governed_device_cover()
                 && matches!(self.device_placement()?, Some(DevicePlacement::Governed(_)))
             {
-                offers =
-                    self.offered_governed_device_cuts(graph, initializers, model_path, retained)?;
+                let recovered = self.offered_governed_device_cuts(
+                    graph,
+                    initializers,
+                    model_path,
+                    retained,
+                    &offers,
+                )?;
+                offers.extend(recovered);
             }
             return Ok(offers.into_iter().map(|offer| offer.claim).collect());
         }

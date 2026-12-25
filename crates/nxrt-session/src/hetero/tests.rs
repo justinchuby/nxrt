@@ -22787,6 +22787,57 @@ fn mixed_device_provider_query_returns_confirmed_offers_after_whole_decline() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
+fn governed_device_query_recovers_declined_remainder_beside_confirmed_cut() {
+    let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
+        "governed-partial-remainder",
+        "plugin_ordered_regions.c",
+    );
+    let (fixture, ledger, _) = deferred_region_provider(path.clone(), "negating");
+    // SAFETY: this test owns the fixture and the synchronous hook writes three counters.
+    let image = unsafe { libloading::Library::new(&path).unwrap() };
+    let counters =
+        unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
+    let counts = || {
+        let mut stats = [0; 3];
+        unsafe { counters(stats.as_mut_ptr()) };
+        stats
+    };
+
+    let provider = fixture.with_mixed_device_placement(0).unwrap();
+    let graph = build_chain(&["Neg", "Identity", "Neg", "Relu"]);
+    let [first, host, recovered, _] = graph.topological_order().unwrap().try_into().unwrap();
+    let weights = weights();
+    let resolver = nxrt_executor::WeightStoreInitializerResolver(weights.as_ref());
+    let retained = [&[host][..]];
+    let before = counts();
+    let offers = SourceRegionClaim::query_with_retained_regions(
+        &provider, &graph, &resolver, None, &retained,
+    )
+    .unwrap();
+    let [intact, extra] = offers.as_slice() else {
+        panic!("keep the accepted cut and recover inside the declined cut, got {offers:?}");
+    };
+    assert_eq!(intact.node_ids, [first]);
+    assert_eq!(extra.node_ids, [recovered]);
+    assert_eq!(
+        extra.input_values,
+        graph.node(host).output_values().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        extra.output_values,
+        graph.node(recovered).output_values().collect::<Vec<_>>()
+    );
+    let after = counts();
+    assert_eq!(
+        std::array::from_fn(|i| after[i] - before[i]),
+        [4, 4, 0],
+        "two initial exact cuts, one raw callback for the declined cut, and one confirmation"
+    );
+    assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
 fn retained_device_remainder_does_not_repeat_a_decline_when_only_weight_order_changes() {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "governed-reordered-source-weights",
