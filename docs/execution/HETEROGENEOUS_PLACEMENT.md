@@ -317,6 +317,9 @@ including graphs with audited live calls. This works with or without mixed
 placement when no earlier Host cover search ran. An exclusive provider may
 use a complete cover of its own regions, but never enters mixed discovery.
 A successful ordinary program still wins; a failed accepted compile does not retry.
+For eligible standard graphs, a sole compile-only Host accelerator without
+a configured or provider-selected fallback skips standalone discovery on the
+implicit CPU. That CPU cannot form a split on its own.
 For a standard source with private control-flow bodies, the same retry
 requires one exact whole offer. Partial offers cannot split the bodies.
 For a fixed strict Device owner, the plugin can verify live function calls and

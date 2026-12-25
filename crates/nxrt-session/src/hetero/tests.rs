@@ -17063,6 +17063,68 @@ fn ordered_host_cover_leaves_an_unclaimed_graph_to_the_terminal_fallback() {
 }
 
 #[test]
+fn sole_compile_only_accelerator_skips_implicit_cpu_leaf_discovery() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
+    provider.compiled_regions_only = true;
+    provider.host_model_paths = Some(ModelPathLog::default());
+    provider.legacy_optimizer_decline = Some("fixture needs closed Host offers");
+    provider.return_host_artifact = true;
+    provider.host_offers = Some(
+        view.nodes()
+            .map(|index| SourceRegionClaim::from_membership(&view, &[index], |node| node == index))
+            .collect(),
+    );
+    let provider = Arc::new(provider);
+    let build = |limits| {
+        crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights(),
+            crate::ExecutionProviderOrder::new(provider.clone()),
+            false,
+            true,
+            None,
+            None,
+            limits,
+        )
+    };
+    let before = SOURCE_LEAF_DISCOVERY_CALLS.get();
+    let limited = OnnxLoadLimits {
+        expanded_nodes: std::num::NonZeroUsize::new(1).unwrap(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        build(&limited),
+        Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+            limit: "expanded_nodes",
+            ..
+        }))
+    ));
+    assert!(
+        provider
+            .host_model_paths
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    let mut session = build(&OnnxLoadLimits::default()).unwrap();
+    assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), before);
+    assert_eq!(provider.compiled_host_claims.lock().unwrap().len(), 2);
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(plan.is_compiled_host_cover());
+    assert!(plan.transfers.is_empty());
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
+}
+
+#[test]
 fn sole_compile_only_host_recovers_flat_source_after_whole_decline() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
