@@ -743,6 +743,12 @@ or encoder embeddings, retain original weight storage, and return final
 features. They do not perform transcription, speaker assignment, or CTC
 timestamp decoding.
 
+`import_muse_vision_projector_checkpoint` imports the Muse Spark and Muse
+Glimmer post-vision adapter from original parent SafeTensors. Feed encoded
+image or video rows as `image_features` in the returned dtype. The graph
+returns normalized language-width `projected_features` without running
+the vision tower or text decoder.
+
 `import_muse_spark_audio_checkpoint` imports the Muse Spark waveform tower
 from standalone or parent SafeTensors. Pass preprocessed mono `input_values`
 as `[batch, samples]` in the returned Float32 or BFloat16 dtype. Every chunk
