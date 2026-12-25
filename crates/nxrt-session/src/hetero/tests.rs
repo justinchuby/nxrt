@@ -4279,7 +4279,7 @@ fn partially_pinned_host_placement_keeps_unpinned_work_open_to_compatible_offers
                         .lock()
                         .unwrap()
                         .len(),
-                    usize::from(enabled && exclude_legacy && unclosed)
+                    usize::from(enabled && (!exclude_legacy || unclosed))
                 );
                 assert!(provider.compiled_host_claims.lock().unwrap().is_empty());
             }
@@ -6347,7 +6347,7 @@ fn unpinned_host_placement_uses_closed_covers_only_for_comparable_requested_cost
 }
 
 #[test]
-fn cost_aware_unpinned_host_placement_can_use_an_ordinary_native_cpu() {
+fn cost_aware_host_placement_can_use_an_ordinary_native_cpu_fork() {
     let mut profile = DeviceProfile::new("calibrated Host arithmetic");
     profile.memory_bandwidth = MemoryBandwidth::from_samples([(1, 1.0e6)]);
     profile.compute_throughput.set(DataType::Float32, 1.0e6);
@@ -6358,7 +6358,14 @@ fn cost_aware_unpinned_host_placement_can_use_an_ordinary_native_cpu() {
         EpHardwareProfile::from_device_profile(profile)
             .with_dispatch_overhead(Duration::from_micros(3)),
     );
-    for (connected, calibrated) in [(false, true), (true, true), (false, false)] {
+    for (connected, calibrated, pinned) in [
+        (false, true, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, true),
+        (true, true, true),
+        (false, false, true),
+    ] {
         let mut graph = Graph::new();
         graph.set_opset_import("", 29);
         let [x, a, y] = ["x", "a", "y"]
@@ -6388,12 +6395,18 @@ fn cost_aware_unpinned_host_placement_can_use_an_ordinary_native_cpu() {
         }]);
         fast.return_host_artifact = true;
         let fast = Arc::new(fast);
+        let control = PlacementControl::new();
+        let control = if pinned {
+            control.pin_region(crate::RegionSelector::Nodes([neg].into()), EpId(0))
+        } else {
+            control
+        };
         let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph, weights())
             .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(fast.clone()))
             .option("optimization", "none")
-            .placement_control(PlacementControl::new())
+            .placement_control(control)
             .placement_cost_model(if calibrated {
                 model.clone()
             } else {
@@ -6420,6 +6433,12 @@ fn cost_aware_unpinned_host_placement_can_use_an_ordinary_native_cpu() {
             assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
             assert_eq!(report.total_estimated_time, Some(Duration::from_micros(39)));
             assert!(std::ptr::eq(session.exec.memory_owner(), cpu.as_ref()));
+            if pinned {
+                assert!(matches!(
+                    report.partitions[0].rationale,
+                    crate::PlacementRationale::PinnedByCaller { .. }
+                ));
+            }
         }
         let input = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
         let outputs = session.run(&[("x", &input)]).unwrap();
@@ -6436,22 +6455,35 @@ fn cost_aware_unpinned_host_placement_can_use_an_ordinary_native_cpu() {
 }
 
 #[test]
-fn unpinned_host_placement_keeps_standalone_when_optional_fork_is_unavailable() {
+fn host_placement_preserves_standalone_when_a_compiler_fork_is_unavailable_or_unneeded() {
     let graph = build_chain(&["Neg", "Relu"]);
-    for failure in [None, Some("the optional compiler context is unavailable")] {
+    let nodes = graph.topological_order().unwrap();
+    for (fully_pinned, failure) in [
+        (false, None),
+        (false, Some("the optional compiler context is unavailable")),
+        (true, None),
+    ] {
         let probes = Arc::new(AtomicUsize::new(0));
         let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
         provider.device = DeviceId::cpu();
-        provider.host_compiler_forks = failure.map(|_| probes.clone());
+        provider.host_compiler_forks = (fully_pinned || failure.is_some()).then(|| probes.clone());
         provider.host_compiler_fork_failure = failure;
         let provider = Arc::new(provider);
+        let control = PlacementControl::new();
+        let control = if fully_pinned {
+            control
+                .pin_region(crate::RegionSelector::Nodes([nodes[0]].into()), EpId(0))
+                .pin_region(crate::RegionSelector::Nodes([nodes[1]].into()), EpId(1))
+        } else {
+            control
+        };
         let mut session = crate::InferenceSession::builder()
             .model_graph(graph.clone(), weights())
             .execution_providers(
                 crate::ExecutionProviderOrder::new(provider.clone()).then(provider),
             )
             .option("optimization", "none")
-            .placement_control(PlacementControl::new())
+            .placement_control(control)
             .placement_cost_model(PlacementCostModel::new())
             .build()
             .expect("unavailable optional compilers must leave standalone placement available");
@@ -6462,6 +6494,13 @@ fn unpinned_host_placement_keeps_standalone_when_optional_fork_is_unavailable() 
                 .heterogeneous
                 .is_compiled_host_cover()
         );
+        if fully_pinned {
+            let report = session.placement_plan().unwrap();
+            assert_eq!(
+                report.heterogeneous.node_placement,
+                HashMap::from([(nodes[0], EpId(0)), (nodes[1], EpId(1))])
+            );
+        }
         assert_eq!(
             probes.load(Ordering::SeqCst),
             usize::from(

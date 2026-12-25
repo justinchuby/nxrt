@@ -799,11 +799,11 @@ priority cover does not trigger work queries for lower-priority alternatives.
 Unpinned Host graphs can also use this comparison when explicit placement
 supplies a cost model and requests `optimization=none`. On flat standard
 source eligible for split comparison, registrations such as Native CPU can
-supply a private compiler fork. If a standalone registration cannot set up
-that optional compiler, standalone placement remains available. If the
-search must replace a standalone baseline, the complete cover must have a calibrated
-estimate, not just a lower bound; otherwise the existing planner remains in
-charge. A graph with private control-flow bodies uses exact whole offers
+supply a private compiler fork, including when only part of the graph is
+pinned. That comparison needs both the independent-offer baseline and a
+complete calibrated estimate, not just a lower bound. If the optional
+compiler or either proof is unavailable, standalone placement remains
+available. A graph with private control-flow bodies uses exact whole offers
 without cuts or transfers, even when mixed placement is disabled. A missing
 whole offer only keeps the existing planner in charge when there is a
 standalone baseline to preserve.
