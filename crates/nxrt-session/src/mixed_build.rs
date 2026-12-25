@@ -1418,9 +1418,17 @@ fn automatic_host_fallback(
         return (!has_live_functions).then_some(AutomaticHostFallback::Declared(fallback));
     }
     let fallback = configured?;
+    let closed_host_pair = crate::placement::compile_only_host_compiler(ep.as_ref())
+        || (!has_live_functions
+            // Keep the CPU-primary fast path that moves the graph into
+            // the executor without cloning it for a speculative retry.
+            && ep.device_type() != DeviceType::Cpu
+            && crate::placement::allows_implicit_host_compiler(ep.as_ref())
+            && resident_device_plugin(ep.as_ref()).is_none()
+            && crate::placement::compile_only_host_compiler(fallback.as_ref()));
     (matches!(environment.placement_mode.selection, Selection::Automatic)
         && ep.device_type() != DeviceType::Cuda
-        && crate::placement::compile_only_host_compiler(ep.as_ref())
+        && closed_host_pair
         && !Arc::ptr_eq(ep, fallback)
         && graph.subgraphs().is_empty()
         && crate::hetero::is_unprepared_region_source(graph)

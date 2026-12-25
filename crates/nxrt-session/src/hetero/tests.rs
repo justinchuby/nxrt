@@ -17804,15 +17804,18 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
     let weights = weights();
     let limits = OnnxLoadLimits::default();
     let cpu: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
-    for (mixed, declines, issues_offer, rollback_fails) in [
-        (true, true, true, false),
-        (true, true, false, false),
-        (true, false, true, false),
-        (false, true, true, false),
-        (true, true, true, true),
+    for (mixed, declines, issues_offer, rollback_fails, compile_only) in [
+        (true, true, true, false, true),
+        (true, true, false, false, true),
+        (true, false, true, false, true),
+        (false, true, true, false, true),
+        (true, true, true, true, true),
+        (true, true, true, false, false),
+        (true, true, false, false, false),
+        (true, false, true, false, false),
     ] {
         let mut provider = AcceleratorEp::new(vec!["Neg", "Relu"]);
-        provider.compiled_regions_only = true;
+        provider.compiled_regions_only = compile_only;
         provider.host_model_paths = Some(ModelPathLog::default());
         provider.host_offers = Some(issues_offer.then(|| claim.clone()).into_iter().collect());
         provider.return_host_artifact = true;
@@ -17844,6 +17847,7 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
                 }))
             ));
         }
+        let probes = SOURCE_LEAF_DISCOVERY_CALLS.get();
         let result = build(&limits);
         let expects_cover = mixed && declines && issues_offer && !rollback_fails;
         assert_eq!(
@@ -17882,6 +17886,7 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
         }
         let mut session = result.unwrap();
         if expects_cover {
+            assert_eq!(SOURCE_LEAF_DISCOVERY_CALLS.get(), probes);
             let plan = &session.routing().unwrap().program.plan;
             assert!(plan.is_compiled_host_cover());
             assert_eq!(
@@ -17908,6 +17913,40 @@ fn explicit_cpu_completes_closed_host_offers_without_a_declared_fallback() {
             [1., 0., 3., 0.]
         );
     }
+}
+
+#[test]
+fn standalone_cpu_fallback_keeps_a_legacy_split_when_the_primary_has_a_compiler() {
+    let graph = build_chain(&["Neg", "Relu"]);
+    let ids = graph.topological_order().unwrap();
+    let mut primary = AcceleratorEp::new(vec!["Neg"]);
+    let offer_queries = ModelPathLog::default();
+    primary.host_model_paths = Some(offer_queries.clone());
+    let cpu = cpu_slot(1).provider;
+    let mut session = crate::session_build::build_ordered_with_mode(
+        graph,
+        weights(),
+        crate::ExecutionProviderOrder::new(Arc::new(primary)),
+        false,
+        true,
+        Some(cpu.clone()),
+        None,
+        &OnnxLoadLimits::default(),
+    )
+    .expect("the standalone CPU can complete the primary's legacy partition");
+    let plan = &session.routing().unwrap().program.plan;
+    assert!(!plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(ids[0], EpId(0)), (ids[1], EpId(1))])
+    );
+    assert!(offer_queries.lock().unwrap().is_empty());
+    assert!(Arc::ptr_eq(session.allocation_provider(), &cpu));
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    assert_eq!(
+        session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+        [1., 0., 3., 0.]
+    );
 }
 
 #[test]
