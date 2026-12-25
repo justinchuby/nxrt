@@ -842,6 +842,9 @@ When placement legalizes model-local calls, the same compatibility offer can
 retain a legacy call. The adapter does not authorize ordinary model-local
 calls for compile-only providers; those providers must offer a graph-backed
 region to retain the call instead of using portable expansion.
+The legacy strict-conversion comparison uses the same singleton adapter
+with the resolved old or new opset, including in nested scopes. A compile-only
+provider's converted operators still need graph-backed region evidence.
 For legacy registrations, the compatibility adapter checks standalone
 capability and returns closed offers to placement. It keeps already selected
 regions intact and leaves later offers split if grouping them would create a

@@ -508,7 +508,18 @@ impl<'graph> NativeLeafSingleton<'graph> {
         &self,
         provider: &dyn ExecutionProvider,
     ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, Cow<'static, str>> {
-        probe_native_leaf(self.graph, self.node, provider)?;
+        let opset = self.graph.effective_opset(self.node).unwrap_or(u64::MAX);
+        self.offer_at_opset(provider, opset)
+    }
+
+    /// Query a singleton at a resolved opset, including a revision inherited
+    /// by a lexical scope or supplied by an explicit conversion comparison.
+    pub fn offer_at_opset(
+        &self,
+        provider: &dyn ExecutionProvider,
+        opset: u64,
+    ) -> std::result::Result<NativeLeafSingletonOffer<'graph>, Cow<'static, str>> {
+        probe_native_leaf(self.graph, self.node, opset, provider)?;
         Ok(NativeLeafSingletonOffer {
             graph: self.graph,
             node: self.node.id(),
@@ -539,9 +550,10 @@ impl NativeLeafSingletonOffer<'_> {
 fn probe_native_leaf(
     graph: &Graph,
     node: &Node,
+    opset: u64,
     provider: &dyn ExecutionProvider,
 ) -> std::result::Result<(), Cow<'static, str>> {
-    match crate::capability::node_capability(graph, node, provider) {
+    match crate::capability::node_capability_at_opset(graph, node, opset, provider) {
         KernelMatch::Supported { .. } => Ok(()),
         KernelMatch::Unsupported { reason } => Err(reason),
     }
@@ -2258,7 +2270,9 @@ impl<'view, 'graph> OrtGraphView<'view, 'graph> {
             }
             let rejection = match policy(node) {
                 NativeLeafNodePolicy::ProbeProvider => {
-                    probe_native_leaf(self.view.graph(), node, ep).err()
+                    let graph = self.view.graph();
+                    let opset = graph.effective_opset(node).unwrap_or(u64::MAX);
+                    probe_native_leaf(graph, node, opset, ep).err()
                 }
                 NativeLeafNodePolicy::ExecutorOwned => None,
                 NativeLeafNodePolicy::Excluded(reason) => Some(reason),

@@ -2531,12 +2531,23 @@ fn changed_provider_decline(
                       node: &nxrt_ir::Node,
                       opset|
      -> std::result::Result<(), String> {
-        let leaf = (!provider.requires_closed_source_regions()
-            || nxrt_executor::uses_runtime_leaf_compatibility(node))
-        .then(|| nxrt_executor::node_capability_at_opset(scope, node, opset, provider));
-        if leaf.as_ref().is_some_and(|claim| claim.is_supported()) {
-            return Ok(());
-        }
+        let leaf_decline = if !provider.requires_closed_source_regions()
+            || nxrt_executor::uses_runtime_leaf_compatibility(node)
+        {
+            let singleton = nxrt_ep_api::abi::NativeLeafSingleton::new(scope, node.id())
+                .ok_or_else(|| {
+                    format!(
+                        "node #{} has no live source singleton; retain the source opset",
+                        node.id().0,
+                    )
+                })?;
+            match singleton.offer_at_opset(provider, opset) {
+                Ok(_) => return Ok(()),
+                Err(reason) => reason,
+            }
+        } else {
+            hetero::CLOSED_SOURCE_REGION_REQUIRED.into()
+        };
         let claimed = source_claims
             .entry((index, std::ptr::from_ref(scope)))
             .or_insert_with(|| {
@@ -2583,12 +2594,7 @@ fn changed_provider_decline(
             Err(error) => return Err(format!("could not query source graph claims: {error}")),
             Ok(_) => {}
         }
-        Err(leaf
-            .as_ref()
-            .map_or(hetero::CLOSED_SOURCE_REGION_REQUIRED, |claim| {
-                claim.reason().unwrap_or("no actionable claim reason")
-            })
-            .into())
+        Err(leaf_decline.into_owned())
     };
     for changed in &report.changed_nodes {
         let Some((scope, node)) = changed

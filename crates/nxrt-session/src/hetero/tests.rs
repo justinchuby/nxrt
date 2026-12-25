@@ -69,6 +69,7 @@ struct AcceleratorEp {
     compiled_regions_only: bool,
     must_not_probe: Vec<&'static str>,
     probes: Option<ProbeLog>,
+    required_leaf_opset: Option<u64>,
     host_model_paths: Option<ModelPathLog>,
     host_source_addresses: Option<Mutex<Vec<usize>>>,
     handles_ep_context: bool,
@@ -124,6 +125,7 @@ impl AcceleratorEp {
             compiled_regions_only: false,
             must_not_probe: Vec::new(),
             probes: None,
+            required_leaf_opset: None,
             host_model_paths: None,
             host_source_addresses: None,
             handles_ep_context: false,
@@ -378,6 +380,13 @@ impl ExecutionProvider for AcceleratorEp {
             "lower-priority provider was asked about already selected {}",
             op.op_type,
         );
+        if let Some(required) = self.required_leaf_opset
+            && opset != required
+        {
+            return KernelMatch::unsupported(format!(
+                "fixture requires opset {required}, got {opset}"
+            ));
+        }
         if self.claim_only.contains(&op.op_type.as_str())
             || self.device_sized.contains(&op.op_type.as_str())
         {
@@ -1321,6 +1330,63 @@ fn controlled_leaf_placement_expands_calls_only_excluded_providers_can_retain() 
         Err(SessionError::UnsupportedOp { reason, .. }) if reason.contains("excluded by PlacementControl")
     ));
     assert!(probes.lock().unwrap().is_empty());
+}
+
+#[test]
+fn legacy_singleton_uses_the_explicit_opset_without_changing_its_source() {
+    let mut graph = build_chain(&["Relu"]);
+    graph.set_opset_import("", 11);
+    let node = graph.topological_order().unwrap()[0];
+    let mut provider = AcceleratorEp::claim_only(vec!["Relu"]);
+    provider.required_leaf_opset = Some(29);
+    let offer = nxrt_ep_api::abi::NativeLeafSingleton::new(&graph, node).unwrap();
+    assert!(matches!(
+        offer.offer(&provider),
+        Err(reason) if reason == "fixture requires opset 29, got 11"
+    ));
+    let accepted = offer.offer_at_opset(&provider, 29).unwrap();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let claim = accepted.into_claim(&view).unwrap();
+    assert_eq!(claim.node_ids, [node]);
+    assert_eq!(claim.input_values, graph.inputs());
+    assert_eq!(claim.output_values, graph.outputs());
+    assert_eq!(graph.effective_opset(graph.node(node)), Some(11));
+}
+
+#[test]
+fn strict_opset_conversion_preserves_the_legacy_provider_decline() {
+    for (required, accepts) in [(29, true), (11, false)] {
+        let mut graph = build_chain(&["Relu"]);
+        graph.set_opset_import("", 11);
+        let mut provider = AcceleratorEp::claim_only(vec!["Relu"]);
+        provider.required_leaf_opset = Some(required);
+        let order = crate::ExecutionProviderOrder::new(Arc::new(provider));
+        let result = crate::convert_strict(
+            &mut graph,
+            &weights(),
+            crate::OptimizationLevel::All,
+            crate::StrictAdmission::Legacy(crate::ConversionProviders {
+                order: &order,
+                cpu_fallback: None,
+                require_cuda: false,
+                whole_device_offers_only: false,
+                primary_cache_requested: false,
+                model_path: None,
+            }),
+        );
+        if accepts {
+            result.unwrap();
+            assert_eq!(graph.opset_import(""), Some(29));
+        } else {
+            assert!(matches!(
+                result,
+                Err(SessionError::OpsetConversion { diagnostics })
+                    if diagnostics.contains("fixture requires opset 11, got 29")
+            ));
+            assert_eq!(graph.opset_import(""), Some(11));
+        }
+    }
 }
 
 #[test]
