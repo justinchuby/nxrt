@@ -731,6 +731,14 @@ Int64 `grid_thw`; check the input and attention budget with `layout.validate_inp
 The downsampled and merged outputs retain checkpoint dtype. The text decoder
 and multimodal generation are separate.
 
+`import_step3p7_projector_checkpoint` imports the Step 3.7 Flash stride-2
+downsamplers and Linear from the original vision weight shards. Feed
+`image_features` as `[batch, input_grid², vision_width]` in the returned dtype,
+using pre-downsample raster rows from the vision transformer.
+`projected_features` returns the downsampled raster at language width.
+This route does not run the vision transformer, combine local crops, or
+load the language model.
+
 `import_qwen3_5_vision_checkpoint` imports standalone and parent packed vision
 towers for Qwen3.5 and Qwen3.5-MoE with scalar patch sizes, using the same input
 layout and outputs described below. It does not compose the text and vision graphs.

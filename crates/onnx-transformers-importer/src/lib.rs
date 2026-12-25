@@ -68,7 +68,12 @@ use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, Visitor},
 };
-use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+    path::Path,
+    sync::Arc,
+};
 
 pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
 pub use ast::{AstTask, ImportedAst, import_ast_checkpoint};
@@ -140,6 +145,9 @@ pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_check
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
     import_siglip2_image_classification_checkpoint, import_siglip2_vision_checkpoint,
+};
+pub use vision::step3p7_projector::{
+    ImportedStep3p7Projector, import_step3p7_projector_checkpoint,
 };
 pub use vision::{
     ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
@@ -389,6 +397,32 @@ struct ShardIndex {
     _metadata: Option<IgnoredAny>,
     #[serde(deserialize_with = "unique_weight_map")]
     weight_map: BTreeMap<String, String>,
+}
+
+impl ShardIndex {
+    fn open_selected<'a>(
+        mut self,
+        directory: &Path,
+        required: impl IntoIterator<Item = &'a str>,
+        admission: Arc<dyn ExternalMappingAdmission>,
+    ) -> Result<AdmittedSafeTensors> {
+        let members = required
+            .into_iter()
+            .map(|key| {
+                self.weight_map.get(key).cloned().with_context(|| {
+                    format!("SafeTensors index lacks required tensor {key:?}; restore the original index")
+                })
+            })
+            .collect::<Result<BTreeSet<_>>>()?;
+        // Preserve all declarations in each selected shard for complete header validation.
+        self.weight_map.retain(|_, member| members.contains(member));
+        Ok(AdmittedSafeTensors::open(
+            directory,
+            SafeTensorsLayout::Indexed(&self.weight_map),
+            1024,
+            admission,
+        )?)
+    }
 }
 
 fn unique_weight_map<'de, D: Deserializer<'de>>(
