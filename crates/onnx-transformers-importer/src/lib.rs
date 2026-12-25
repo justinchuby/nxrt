@@ -136,6 +136,9 @@ pub use vision::dinov3_convnext::{
 pub use vision::glm_axial_vision::{ImportedGlm5NextVision, import_glm5_next_vision_checkpoint};
 pub use vision::lfm3_vision::{ImportedLfm3Vision, import_lfm3_vision_checkpoint};
 pub use vision::mgp_str::{ImportedMgpStr, import_mgp_str_checkpoint};
+pub use vision::qianfan_projector::{
+    ImportedQianfanOcrProjector, import_qianfan_ocr_projector_checkpoint,
+};
 pub use vision::qwen2_vl_tower::{ImportedQwen2VlTower, import_qwen2_vl_tower_checkpoint};
 pub use vision::qwen4_vision::{
     ImportedQwen3_5Vision, ImportedQwen4Vision, import_qwen3_5_vision_checkpoint,

@@ -9,6 +9,7 @@ pub mod contrastive;
 pub mod packed_patches;
 pub mod pooled;
 pub mod probe;
+pub mod raster_mlp_projector;
 
 use crate::{
     MobiusError, Result,
