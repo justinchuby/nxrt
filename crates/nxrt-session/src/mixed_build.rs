@@ -240,9 +240,13 @@ fn plan_ordered_with_host_compiler_forks(
     } else {
         &requested[..index]
     };
-    if !compiler_peers
+    let has_compile_only_peer = compiler_peers
         .iter()
-        .any(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()))
+        .any(|slot| crate::placement::compile_only_host_compiler(slot.provider.as_ref()));
+    // On flat source without live calls, the ordinary ordered pass already
+    // uses installed compilers for the prefix. A later fork can complete it
+    // without requiring those providers to disable their standalone path.
+    if ((index == 0 || live_functions) && !has_compile_only_peer)
         || !crate::hetero::is_unprepared_region_source(graph)
         || (live_functions
             && !*portable_audit
@@ -250,7 +254,13 @@ fn plan_ordered_with_host_compiler_forks(
     {
         return Ok(None);
     }
-    let providers = if terminal_kind.is_some() {
+    let terminal_kind = terminal_kind.filter(|_| has_compile_only_peer);
+    let providers = if !has_compile_only_peer {
+        // A legacy-capable prefix only authorizes converting the next slot
+        // to a complete compiled tail. Otherwise resume ordinary discovery
+        // before a later provider can bypass that slot's standalone kernels.
+        &requested[..=index]
+    } else if terminal_kind.is_some() {
         providers
     } else {
         requested
