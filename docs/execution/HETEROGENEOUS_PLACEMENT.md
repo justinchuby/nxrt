@@ -710,9 +710,16 @@ a region boundary still requires specialization before placement.
 With mixed placement enabled, a pinned Host assignment can also use this path
 when every eligible provider can compile closed offers and no governed Host
 allocation or soft placement preference applies. A fully pinned graph queries
-only assigned providers. For a flat, statically sized source with non-governed
-compile-only owners, a finite ceiling on a region owner uses the same modeled
-footprint check. When owners compete, the tightest of the caller ceiling,
+only assigned providers. For flat source without live model-local calls or
+prepared runtime artifacts, a compile-only Host cohort can retry a failed
+search around partial pins, including for custom-domain operators. If the
+offers still cannot cover the graph, the planner reports the cover failure
+instead of retrying standalone kernels. Flat graphs with audited model-local
+calls can also retry around exact source-node pins; if no cover is found,
+legacy function legalization still owns their fallback diagnostics.
+For a flat, statically sized source
+with non-governed compile-only owners, a finite ceiling on a region owner uses
+the same modeled footprint check. When owners compete, the tightest of the caller ceiling,
 reported capacity, and sampled remaining bytes rejects over-budget complete
 covers before pricing or compilation so another cover can win without moving
 pinned work. Controlled Host placement checks the required owners' minimum

@@ -3975,11 +3975,19 @@ impl HostRegionOffers {
             }
         }
         if let Some(node) = nodes.iter().find(|node| !by_node.contains_key(node)) {
+            let op = self.source.node(*node);
+            let domain = if op.is_default_domain() {
+                "ai.onnx"
+            } else {
+                op.domain()
+            };
+            let pin = constraints
+                .pinned_owner(*node)
+                .map_or_else(String::new, |ep| format!(" pinned to EpId({})", ep.0));
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "no compatible closed Host offer covers source node #{} ({}); supply a provider offer with its complete boundary or relax placement constraints",
-                    node.0,
-                    self.source.node(*node).op_type,
+                    "no compatible closed Host offer covers source node #{} ({domain}::{}){pin}; supply a provider offer with its complete boundary or relax placement constraints",
+                    node.0, op.op_type,
                 ),
             });
         }

@@ -1088,6 +1088,10 @@ pub(crate) struct HostCoverConstraints<'a> {
 }
 
 impl HostCoverConstraints<'_> {
+    pub(crate) fn pinned_owner(&self, node: NodeId) -> Option<EpId> {
+        self.pinned_nodes.get(&node).map(|&(ep, _)| ep)
+    }
+
     pub(crate) fn pins_cover_source(&self, node_count: usize) -> bool {
         self.pinned_nodes.len() == node_count
     }
@@ -1982,11 +1986,11 @@ impl PlacementPlanner {
         // single-provider covers in an otherwise unpinned compile-only cohort.
         let compare_homogeneous = allow_homogeneous_comparison && region_only_comparison;
         let search_host_regions = can_compete || compare_homogeneous;
-        // A fixed compile-only owner cannot repair an unprepared source's
-        // rejected cover through leaf discovery. Keep compatibility when
-        // comparing custom-source owners or when live calls can still expand.
+        // No compile-only candidate can repair rejected flat source offers
+        // through leaf discovery. Preserve compatibility for competing
+        // custom control-flow programs and sources with expandable calls.
         let region_only_admission = unprepared_source
-            && (plain_source || fixed_owner.is_some())
+            && (!whole_only || plain_source || fixed_owner.is_some())
             && region_only_cohort
             && !self.has_executor_placement_fallback(&source);
         let budgeted_host = (caller_byte_ceilings
@@ -2127,7 +2131,7 @@ impl PlacementPlanner {
         let required_assignment = || {
             source.nodes().keys().filter_map(|node| {
                 fixed_owner
-                    .or_else(|| constraints.pinned_nodes.get(&node).map(|&(ep, _)| ep))
+                    .or_else(|| constraints.pinned_owner(node))
                     .map(|ep| (node, ep))
             })
         };
@@ -2219,6 +2223,10 @@ impl PlacementPlanner {
                 &whole_program_owners
             };
         let allow_split = can_compete && fixed_owner.is_none() && !compare_whole_programs;
+        // Audited function calls can also be reserved as source nodes. A
+        // failed search still leaves their legacy legalization available.
+        let retry_partial_pins =
+            region_only_admission || (host_function_source && region_only_cohort);
         let mut budget_decline = None;
         let selected = offers.search_with_recovery(
             self,
@@ -2228,7 +2236,7 @@ impl PlacementPlanner {
                 reserved_whole_owners,
                 priority_only,
             },
-            (region_only_admission && !ownership_pinned).then_some(admits_members),
+            (retry_partial_pins && !ownership_pinned).then_some(admits_members),
             |plan| {
                 if budget_competition
                     && let Some(rejection) = cover_budgets.decline(plan, &analyses)
