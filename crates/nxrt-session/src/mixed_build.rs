@@ -581,7 +581,7 @@ pub(super) fn build_with_placement(
     } else {
         automatic_host_fallback(&graph, &ep, &environment)
     };
-    let may_retry_flat_host = !homogeneous_host_discovery_attempted && host_fallback.is_none();
+    let may_retry_host_cover = !homogeneous_host_discovery_attempted && host_fallback.is_none();
     if let Some(exec) = try_build(&graph, &weights, &ep, &mut environment, host_fallback)? {
         if let Some(scope) = &environment.selected.node_state_scope {
             scope.mark_mixed_placement()?;
@@ -596,8 +596,14 @@ pub(super) fn build_with_placement(
         && allows_host_region_selection(placement_mode, &selected)
         && selected.fallback_ep.is_none()
         && crate::placement::compile_only_host_compiler(ep.as_ref())
-        && may_retry_flat_host
-        && crate::hetero::is_flat_host_region_source(&graph)
+        && may_retry_host_cover
+        && if graph.subgraphs().is_empty() {
+            crate::hetero::is_flat_host_region_source(&graph)
+        } else {
+            // With private bodies, this path accepts only an exact whole
+            // offer. Live function calls still require an independent audit.
+            crate::hetero::is_plain_region_tree(&graph)
+        }
     {
         return match probe_ordinary_host_candidate(
             &graph,

@@ -4710,12 +4710,23 @@ fn standard_region_domain(node: &Node) -> bool {
     node.is_default_domain() || node.domain() == "ai.onnx.ml"
 }
 
-pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
+fn is_unprepared_standard_scope(graph: &Graph) -> bool {
     graph
         .nodes()
         .values()
         .all(|node| standard_region_domain(node) && !node.has_runtime_artifact())
-        && !nxrt_executor::contains_model_function_calls(graph)
+}
+
+pub(crate) fn is_plain_region_source(graph: &Graph) -> bool {
+    is_unprepared_standard_scope(graph) && !nxrt_executor::contains_model_function_calls(graph)
+}
+
+pub(super) fn is_plain_region_tree(graph: &Graph) -> bool {
+    fn has_only_standard_scopes(graph: &Graph) -> bool {
+        is_unprepared_standard_scope(graph)
+            && graph.subgraphs().values().all(has_only_standard_scopes)
+    }
+    has_only_standard_scopes(graph) && !nxrt_executor::contains_model_function_calls(graph)
 }
 
 pub(crate) fn has_fixed_source_budget_geometry(graph: &Graph) -> bool {

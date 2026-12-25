@@ -310,6 +310,8 @@ can also retry its original flat source after a clean whole-provider decline, in
 graphs with audited live calls. This works with or without mixed placement
 when no earlier Host cover search ran. A successful ordinary program still
 wins; a failed accepted compile does not retry.
+For a standard source with private control-flow bodies, the same retry
+requires one exact whole offer. Partial offers cannot split the bodies.
 For a fixed strict Device owner, the plugin can verify live function calls and
 offer the original whole source without going through legacy leaf admission.
 Unverified calls and structural pins keep the compatibility path.
