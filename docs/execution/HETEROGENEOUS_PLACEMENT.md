@@ -765,6 +765,10 @@ keep unpinned work with the pinned node, and a complete unpriced cover can
 win by priority. For statically sized source, modeled ceilings on compile-only
 owners also work alongside unbounded, non-governed Host compilers with a
 standalone path. The allocator and governor restrictions are unchanged.
+An eligible Host registration without an installed compiler can supply a
+private compiler fork for these mandatory covers. The planner prices and
+compiles the same offers using that fork, while the original registration
+keeps its provider slot and allocation ownership.
 Under `optimization=none`, the controlled search requests missing lowered
 work only after a complete, schedulable cover clears admission. An unpriced
 priority cover does not trigger work queries for lower-priority alternatives.
