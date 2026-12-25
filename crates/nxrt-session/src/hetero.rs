@@ -4340,7 +4340,7 @@ fn validate_source_for_whole_host_region(
     validate_host_region_ports(graph, source_ports_requiring_fixed_geometry(graph))
 }
 
-fn is_exact_whole_host_offer(
+pub(super) fn is_exact_whole_host_offer(
     ports: &OrtGraphView<'_, '_>,
     source_nodes: usize,
     offer: &SourceRegionClaim,
