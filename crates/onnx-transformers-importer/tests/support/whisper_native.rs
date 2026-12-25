@@ -1,9 +1,10 @@
 use super::{Admission, SourceTensor, Weights, gelu_exact, norm, write_mapped_checkpoint};
-use half::f16;
+use half::{bf16, f16};
 use nxrt_ir::DataType;
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use onnx_transformers_importer::{
-    ImportOptions, import_whisper_checkpoint, import_whisper_encoder_checkpoint,
+    ImportOptions, import_moss_transcribe_diarize_audio_checkpoint, import_whisper_checkpoint,
+    import_whisper_encoder_checkpoint,
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, num::NonZeroUsize, path::Path, sync::Arc};
@@ -599,6 +600,145 @@ fn whisper_log_mel_graph_matches_multibatch_scalar_reference_and_original_ranges
         let short = Tensor::from_f32(&[1, MEL, FRAMES - 1], &[0.; MEL * (FRAMES - 1)]).unwrap();
         assert!(session.run(&[("input_features", &short)]).is_err());
     }
+}
+
+#[test]
+fn moss_release_audio_tower_retains_bfloat16_weights_and_matches_log_mel_reference() {
+    const PREFIX: &str = "model.whisper_encoder.";
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type": "moss_transcribe_diarize",
+        "architectures": ["MossTranscribeDiarizeForConditionalGeneration"],
+        "dtype": "bfloat16",
+        "audio_config": {
+            "model_type": "moss_transcribe_diarize_audio",
+            "hidden_size": HIDDEN, "num_mel_bins": MEL, "max_source_positions": POSITIONS,
+            "num_attention_heads": HEADS, "intermediate_size": FF, "num_hidden_layers": LAYERS,
+        },
+        "auto_map": {
+            "AutoConfig": "configuration_moss_transcribe_diarize.MossTranscribeDiarizeConfig",
+            "AutoModel": "modeling_moss_transcribe_diarize.MossTranscribeDiarizeModel",
+            "AutoModelForCausalLM": "modeling_moss_transcribe_diarize.MossTranscribeDiarizeForConditionalGeneration",
+            "AutoProcessor": "processing_moss_transcribe_diarize.MossTranscribeDiarizeProcessor",
+        },
+    });
+    let weights = fixture();
+    let mut header = serde_json::Map::new();
+    let mut data = Vec::new();
+    for (role, tensor) in &weights {
+        let start = data.len();
+        data.extend(
+            tensor
+                .values
+                .iter()
+                .flat_map(|&x| bf16::from_f32(x).to_le_bytes()),
+        );
+        header.insert(
+            format!("{PREFIX}{role}"),
+            json!({
+                "dtype": "BF16", "shape": tensor.shape, "data_offsets": [start, data.len()]
+            }),
+        );
+    }
+    let unrelated = "model.language_model.embed_tokens.weight";
+    header.insert(
+        unrelated.into(),
+        json!({
+            "dtype": "BF16", "shape": [1], "data_offsets": [data.len(), data.len() + 2]
+        }),
+    );
+    data.extend(bf16::ONE.to_le_bytes());
+    let mut file_header = serde_json::to_vec(&header).unwrap();
+    file_header.resize(file_header.len().next_multiple_of(8), b' ');
+    let offset = 8 + file_header.len();
+    let file = [
+        (file_header.len() as u64).to_le_bytes().to_vec(),
+        file_header,
+        data,
+    ]
+    .concat();
+    fs::write(root.path().join("model.safetensors"), &file).unwrap();
+    let config_path = root.path().join("config.json");
+    fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let import = || {
+        import_moss_transcribe_diarize_audio_checkpoint(
+            root.path(),
+            Arc::new(Admission),
+            ImportOptions::default(),
+        )
+    };
+    let imported = import().unwrap();
+    assert_eq!(
+        (imported.dtype, imported.mel_bins, imported.mel_frames),
+        (DataType::BFloat16, MEL, FRAMES)
+    );
+    assert_eq!(imported.graph.opset_import(""), Some(29));
+    assert!(
+        imported
+            .graph
+            .nodes()
+            .iter()
+            .all(|(_, n)| n.is_default_domain())
+    );
+    assert!(imported.weights.named_initializer(unrelated).is_none());
+    for (key, metadata) in header.iter().filter(|(key, _)| key.starts_with(PREFIX)) {
+        let weight = imported.weights.named_initializer(key).unwrap();
+        let (_, start, len) = imported
+            .weights
+            .external_mmap_provenance(weight.weight())
+            .unwrap();
+        let offsets = &metadata["data_offsets"];
+        assert_eq!(
+            (start, start + len),
+            (
+                offset + offsets[0].as_u64().unwrap() as usize,
+                offset + offsets[1].as_u64().unwrap() as usize
+            )
+        );
+        assert_eq!(weight.weight().dtype(), DataType::BFloat16);
+        assert_eq!(
+            imported.weights.bytes(weight.weight()).unwrap(),
+            &file[start..start + len]
+        );
+    }
+
+    let features: Vec<_> = (0..MEL * FRAMES).map(|i| (i as f32 - 12.) / 8.).collect();
+    let input = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![1, MEL, FRAMES],
+        &features
+            .iter()
+            .flat_map(|&x| bf16::from_f32(x).to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let output = InferenceSession::builder()
+        .model_graph(imported.graph, imported.weights)
+        .device(DevicePreference::Cpu)
+        .option("optimization", "none")
+        .build()
+        .unwrap()
+        .run(&[("input_features", &input)])
+        .unwrap();
+    assert_eq!(output[0].shape, [1, POSITIONS, HIDDEN]);
+    assert_eq!(output[0].dtype, DataType::BFloat16);
+    for (i, (actual, expected)) in output[0]
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|bytes| bf16::from_le_bytes(bytes.try_into().unwrap()).to_f32())
+        .zip(reference(&weights, &features))
+        .enumerate()
+    {
+        assert!(
+            (actual - expected).abs() < 0.04,
+            "row element {i}: {actual} vs {expected}"
+        );
+    }
+
+    cfg["auto_map"]["AutoModel"] = json!("custom.Unsupported");
+    fs::write(&config_path, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let error = import().err().expect("reject a custom Python mapping");
+    assert!(format!("{error:#}").contains("auto_map differs"));
 }
 
 #[test]
