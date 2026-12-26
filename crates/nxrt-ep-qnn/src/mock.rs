@@ -6907,6 +6907,29 @@ mod tests {
     }
 
     #[test]
+    fn preserve_float32_vetoes_weight_precomputation_with_an_opted_in_fallback() {
+        use crate::config::HtpPrecision;
+
+        // CPU already declines precomputation, which would mask a missing HTP veto.
+        let fallback = Arc::new(QnnExecutionProvider::new(QnnConfig::gpu()));
+        assert!(fallback.allows_weight_subgraph_precomputation());
+        for (precision, allowed) in [
+            (HtpPrecision::Default, true),
+            (HtpPrecision::PreserveFloat32, false),
+        ] {
+            let config = QnnConfig::htp().with_htp(|htp| htp.precision = precision);
+            let htp = QnnExecutionProvider::new(config)
+                .with_host_fallback(fallback.clone())
+                .unwrap();
+            assert_eq!(
+                htp.allows_weight_subgraph_precomputation(),
+                allowed,
+                "{precision:?}"
+            );
+        }
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "drives full InferenceSession with CPU thread pool")]
     fn preserve_float32_keeps_the_cpu_weight_program() {
         use crate::config::HtpPrecision;
@@ -6948,21 +6971,36 @@ mod tests {
         graph.set_outputs(vec![output]);
         let x = nxrt_session::Tensor::from_f32(&[4], &[2.0; 4]).unwrap();
 
-        for (precision, gpu_first) in [
-            (HtpPrecision::Default, false),
-            (HtpPrecision::PreserveFloat32, false),
-            (HtpPrecision::PreserveFloat32, true),
+        #[derive(Clone, Copy, Debug)]
+        enum Placement {
+            Htp,
+            HtpCpu,
+            GpuHtpCpu,
+        }
+
+        // Folding requires both optimization and consent from the entire chain.
+        use HtpPrecision::{Default, PreserveFloat32};
+        use Placement::{GpuHtpCpu, Htp, HtpCpu};
+        for (precision, placement, optimization, expected_kept) in [
+            (Default, Htp, "basic", 0),
+            (Default, HtpCpu, "basic", 4),
+            (Default, HtpCpu, "none", 4),
+            (PreserveFloat32, HtpCpu, "basic", 4),
+            (PreserveFloat32, GpuHtpCpu, "basic", 4),
+            (PreserveFloat32, HtpCpu, "none", 4),
+            (PreserveFloat32, GpuHtpCpu, "none", 4),
         ] {
             let config = QnnConfig::htp().with_htp(|htp| htp.precision = precision);
             let (runtime, htp_telemetry) = mock_runtime(config, false, false, false);
-            let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
-            let htp = QnnExecutionProvider::with_shared_context(
+            let mut htp = QnnExecutionProvider::with_shared_context(
                 QnnSharedContext::new(runtime).unwrap(),
                 None,
-            )
-            .with_host_fallback(cpu)
-            .unwrap();
-            let provider = if gpu_first {
+            );
+            if !matches!(placement, Htp) {
+                let cpu = Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new().unwrap());
+                htp = htp.with_host_fallback(cpu).unwrap();
+            }
+            let provider = if matches!(placement, GpuHtpCpu) {
                 let (runtime, _) = mock_runtime(QnnConfig::gpu(), false, false, false);
                 QnnExecutionProvider::with_shared_context(
                     QnnSharedContext::new(runtime).unwrap(),
@@ -6976,7 +7014,7 @@ mod tests {
             let mut session = nxrt_session::SessionBuilder::new()
                 .execution_provider(Arc::new(provider))
                 .model_graph(graph.clone(), Arc::new(nxrt_loader::WeightStore::default()))
-                .option("optimization", "none")
+                .option("optimization", optimization)
                 .build()
                 .unwrap();
             let kept = session
@@ -6986,7 +7024,10 @@ mod tests {
                 .filter(|node| node.op_type == "Reciprocal")
                 .count();
             let preserve = precision == HtpPrecision::PreserveFloat32;
-            assert_eq!(kept, if preserve { 4 } else { 0 });
+            assert_eq!(
+                kept, expected_kept,
+                "{precision:?}, {placement:?}, {optimization}"
+            );
             assert_eq!(
                 session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
                 [6.0, 0.0, 12.0, -12.0]
