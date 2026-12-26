@@ -728,6 +728,23 @@ mask, the interleave order for DeepStack rows, and the first continuation
 coordinate. Supply a separate grid for each timestamp-separated video
 frame. Tokenization and prompt formatting remain caller responsibilities.
 
+For Compass generation from prepared patches:
+
+1. Run the vision graph for each modality. Feed `pooler_output` rows to
+   the corresponding `image_features` or `video_features` prompt input
+   in that modality's placeholder order. Use an empty `[0, hidden]`
+   tensor in checkpoint precision for an absent modality.
+2. For each `deepstack_features.N`, combine the two modalities in the
+   planner's `visual_rows` order and convert the result to Float32.
+   Feed these rows, the Boolean `visual_pos_mask`, the planner's
+   `[3, 1, tokens]` Int64 positions, and `inputs_embeds` to the
+   DeepStack decoder along with its empty initial KV state.
+3. For the first sampled token, use `next_position` on all three axes,
+   not the number of prompt tokens. Run prompt assembly with empty
+   media inputs, then feed the decoder its previous KV state, an
+   all-false visual mask, and empty Float32 DeepStack inputs. Advance
+   the coordinate by one for each subsequent text token.
+
 `import_cohere_compass_patch_stem_checkpoint` imports the biased Compass
 Conv3d stem from a North Micro Vision parent or standalone vision
 checkpoint with scalar patch geometry. Feed Float32 flattened complete
