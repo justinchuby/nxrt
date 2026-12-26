@@ -17304,14 +17304,22 @@ fn priority_host_cover_recovers_from_an_incomplete_greedy_prefix() {
             assert_eq!(tail.nodes, order[1..]);
             assert!(plan.is_compiled_host_cover());
             assert!(Arc::ptr_eq(plan.legalized_graph.as_ref().unwrap(), &graph));
+        } else if ordered && exclusive {
+            assert!(
+                matches!(result, Err(SessionError::UnsupportedOp { reason, .. })
+                    if reason.contains("requires exclusive graph ownership")
+                        && reason.contains("cannot complete another provider's retained regions"))
+            );
         } else {
             assert!(matches!(result, Err(SessionError::UnsupportedOp { .. })));
         }
-        assert_eq!(calls.get(), 1);
+        let queried_terminal = !ordered || !exclusive;
+        assert_eq!(calls.get(), usize::from(queried_terminal));
         assert_eq!(primary_queries.lock().unwrap().len(), 1);
         assert_eq!(
             terminal_queries.lock().unwrap().len(),
-            1 + usize::from(matches!(alternate, Some(0 | 1)) && !exclusive),
+            usize::from(queried_terminal)
+                + usize::from(matches!(alternate, Some(0 | 1)) && !exclusive),
         );
         assert!(terminal.compiled_host_claims.lock().unwrap().is_empty());
     }
@@ -20036,18 +20044,25 @@ fn ordered_host_cover_keeps_exclusive_offers_only_as_a_complete_cover() {
         Arc::new(fixture)
     };
     let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
-    for complete in [false, true] {
-        let mut exclusive_offers = vec![offer(&nodes[..2])];
+    for (seeded, complete) in [(false, false), (false, true), (true, false)] {
+        let mut exclusive_offers = vec![offer(if seeded { &nodes[1..2] } else { &nodes[..2] })];
         if complete {
             // The initial greedy prefix overlaps the valid complete cover.
             exclusive_offers.extend([offer(&nodes[..1]), offer(&nodes[1..])]);
         }
-        let later = provider(vec![offer(&nodes)], false);
+        let prefix = provider(
+            seeded.then(|| offer(&nodes[..1])).into_iter().collect(),
+            false,
+        );
+        let later = provider(
+            vec![offer(if seeded { &nodes[1..] } else { &nodes })],
+            false,
+        );
         let exclusive = provider(exclusive_offers, true);
         let mut session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights.clone(),
-            crate::ExecutionProviderOrder::new(provider(Vec::new(), false))
+            crate::ExecutionProviderOrder::new(prefix)
                 .then(exclusive.clone())
                 .then(later.clone()),
             false,
@@ -20056,13 +20071,20 @@ fn ordered_host_cover_keeps_exclusive_offers_only_as_a_complete_cover() {
             None,
             &limits,
         )
-        .expect("an incomplete exclusive claim must not block later whole Host offers");
+        .expect("an incomplete exclusive claim must not block a later valid Host cover");
         let plan = &session.routing().unwrap().program.plan;
         assert!(plan.is_compiled_host_cover());
         let owner = if complete { EpId(1) } else { EpId(2) };
-        assert!(plan.partitions.iter().all(|part| part.ep == owner));
-        assert_eq!(plan.partitions.len(), if complete { 2 } else { 1 });
-        assert!(plan.transfers.is_empty());
+        if seeded {
+            let [head, tail] = plan.partitions.as_slice() else {
+                panic!("the original prefix and later tail must both be retained");
+            };
+            assert_eq!((head.ep, tail.ep), (EpId(0), EpId(2)));
+        } else {
+            assert!(plan.partitions.iter().all(|part| part.ep == owner));
+            assert_eq!(plan.partitions.len(), if complete { 2 } else { 1 });
+        }
+        assert_eq!(plan.transfers.len(), usize::from(seeded));
         assert_eq!(
             later
                 .host_search_events
@@ -20075,9 +20097,23 @@ fn ordered_host_cover_keeps_exclusive_offers_only_as_a_complete_cover() {
                 .count(),
             usize::from(!complete)
         );
-        let allocator: Arc<dyn ExecutionProvider> =
-            if complete { exclusive.clone() } else { later };
-        assert!(Arc::ptr_eq(session.allocation_provider(), &allocator));
+        if !seeded {
+            let allocator: Arc<dyn ExecutionProvider> =
+                if complete { exclusive.clone() } else { later };
+            assert!(Arc::ptr_eq(session.allocation_provider(), &allocator));
+        }
+        assert_eq!(
+            exclusive
+                .host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&event| event == "offers")
+                .count(),
+            usize::from(!seeded)
+        );
         assert_eq!(
             session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
             [1., 2., 3., 4.]
