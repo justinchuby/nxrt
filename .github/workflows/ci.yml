@@ -719,6 +719,8 @@ jobs:
 
       - name: CPU EP and plugin all-feature validation
         run: |
+          # Check the API in isolation before consumer features can enable the bridge.
+          cargo clippy --locked -p nxrt-ep-api --no-default-features --lib --no-deps -- -D warnings
           cargo check --locked -p nxrt-ep-cpu --no-default-features --lib
           cargo check --locked -p nxrt-ep-cpu --no-default-features --features ops-cnn --lib
           cargo test --locked -p nxrt-ep-cpu --all-features

@@ -5,6 +5,7 @@ use std::{fmt, ops::Deref, sync::Arc};
 #[derive(Clone)]
 enum Storage {
     Bytes(Vec<u8>),
+    #[cfg(feature = "ort-bridge")]
     Provider(Arc<HostAllocation>),
     Retained(Arc<dyn AsRef<[u8]> + Send + Sync>),
 }
@@ -27,11 +28,13 @@ impl<T> AsRef<[u8]> for RetainedBytes<T> {
     }
 }
 
+#[cfg(feature = "ort-bridge")]
 pub(crate) struct HostAllocation {
     ep: Arc<dyn crate::ExecutionProvider>,
     buffer: Option<crate::DeviceBuffer>,
 }
 
+#[cfg(feature = "ort-bridge")]
 impl HostAllocation {
     pub(crate) fn new(ep: &Arc<dyn crate::ExecutionProvider>, len: usize) -> crate::Result<Self> {
         let alignment = nxrt_ir::TensorLayout::contiguous().alignment;
@@ -71,6 +74,7 @@ impl HostAllocation {
     }
 }
 
+#[cfg(feature = "ort-bridge")]
 impl AsRef<[u8]> for HostAllocation {
     fn as_ref(&self) -> &[u8] {
         let buf = self.buffer();
@@ -79,6 +83,7 @@ impl AsRef<[u8]> for HostAllocation {
     }
 }
 
+#[cfg(feature = "ort-bridge")]
 impl Drop for HostAllocation {
     fn drop(&mut self) {
         if let Some(buffer) = self.buffer.take() {
@@ -90,6 +95,7 @@ impl Drop for HostAllocation {
 /// Immutable host output with a stable owner.
 #[derive(Clone)]
 pub struct HostOutputBytes(Storage);
+#[cfg(feature = "ort-bridge")]
 impl HostOutputBytes {
     pub(crate) fn from_allocation(owner: HostAllocation) -> Self {
         Self(Storage::Provider(Arc::new(owner)))
@@ -112,7 +118,9 @@ impl HostOutputBytes {
         self.0 = Storage::Bytes(Vec::new());
         buffer
     }
+}
 
+impl HostOutputBytes {
     pub fn retain(owner: impl AsRef<[u8]> + Send + Sync + 'static) -> Self {
         let mut snapshot = Arc::new(RetainedBytes {
             owner,
@@ -133,7 +141,7 @@ impl HostOutputBytes {
     pub fn try_into_vec(self) -> Result<Vec<u8>, Self> {
         match self.0 {
             Storage::Bytes(bytes) => Ok(bytes),
-            Storage::Retained(_) | Storage::Provider(_) => Err(self),
+            _ => Err(self),
         }
     }
 }
@@ -151,6 +159,7 @@ impl AsRef<[u8]> for HostOutputBytes {
     fn as_ref(&self) -> &[u8] {
         match &self.0 {
             Storage::Bytes(bytes) => bytes,
+            #[cfg(feature = "ort-bridge")]
             Storage::Provider(owner) => owner.as_ref().as_ref(),
             Storage::Retained(bytes) => bytes.as_ref().as_ref(),
         }
