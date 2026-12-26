@@ -629,6 +629,11 @@ positions to `tokens` and returns `last_hidden_state` plus the projected
 `pooler_output` from the first greatest-token-ID position. It does not
 apply the image model's separate prompt projection.
 
+For the detector's text features, use `import_sam3_lite_text_prompt_checkpoint`
+on `Sam3LiteTextModel`. It returns the same `last_hidden_state`, but
+`pooler_output` follows `get_text_features` and has shape
+`[batch, tokens, detr_encoder_hidden_size]` rather than one pooled row.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

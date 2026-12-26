@@ -8,7 +8,10 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::text_repmixer::{TextMixerBatchNorm, TextMixerEdges, TextRepMixer};
+use nxrt_mobius::models::{
+    absolute_seq2seq::TextReadout,
+    text_repmixer::{TextMixerBatchNorm, TextMixerEdges, TextRepMixer},
+};
 use nxrt_mobius::{
     models::absolute_seq2seq::{
         AbsolutePositions, AbsoluteSequence, EncoderStack, StackNormalization, TokenInput,
@@ -63,6 +66,12 @@ struct CheckpointConfig {
     #[serde(flatten)]
     header: Header,
     text_config: Option<TextConfig>,
+    detr_encoder_config: Option<DetrEncoderConfig>,
+}
+
+#[derive(Deserialize)]
+struct DetrEncoderConfig {
+    hidden_size: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +127,25 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3LiteTextEncoder> {
+    import_text(directory, admission, options, false)
+}
+
+/// Import `Sam3LiteTextModel.get_text_features` with tokenwise detector
+/// projections in `pooler_output` and source text features in `last_hidden_state`.
+pub fn import_sam3_lite_text_prompt_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3LiteTextEncoder> {
+    import_text(directory, admission, options, true)
+}
+
+fn import_text(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    prompt: bool,
+) -> Result<ImportedSam3LiteTextEncoder> {
     ensure!(
         options.context_limit.is_none(),
         "SAM3 LiteText interpolates positions to the input length; omit context_limit for this stateless encoder"
@@ -125,6 +153,19 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let root: CheckpointConfig =
         serde_json::from_slice(&bytes).context("read SAM3 LiteText checkpoint config")?;
+    let prompt_width = if prompt {
+        ensure!(
+            root.header.model_type.as_deref() == Some("sam3_lite_text"),
+            "SAM3 LiteText prompt projection requires the full Sam3LiteTextModel checkpoint, not the standalone text encoder"
+        );
+        Some(
+            root.detr_encoder_config
+                .and_then(|config| config.hidden_size)
+                .unwrap_or(256),
+        )
+    } else {
+        None
+    };
     let (config, prefix): (TextConfig, _) = match root.header.model_type.as_deref() {
         Some(TEXT_TYPE) => {
             root.header.check(TEXT_TYPE, "Sam3LiteTextTextModel")?;
@@ -155,7 +196,7 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
     let hidden = config.hidden_size;
     let heads = config.num_attention_heads;
     let rows = config.max_position_embeddings;
-    let projection_width = config.projection_dim;
+    let projection_width = prompt_width.unwrap_or(config.projection_dim);
     let vocab = config.vocab_size;
     ensure!(
         heads > 0
@@ -166,6 +207,7 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
                 hidden,
                 rows,
                 projection_width,
+                config.projection_dim,
                 vocab,
                 config.intermediate_size
             ]
@@ -233,7 +275,11 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
         hidden,
         config.intermediate_size,
     )?;
-    let projection = roles.linear(&name("projection"), projection_width, hidden, false)?;
+    let pooled_projection =
+        roles.linear(&name("projection"), config.projection_dim, hidden, false)?;
+    let prompt_projection = prompt_width
+        .map(|width| roles.linear("text_projection", width, hidden, true))
+        .transpose()?;
     if let Some(key) = roles.source.keys().find(|key| key.starts_with(prefix)) {
         anyhow::bail!(
             "unexpected SAM3 LiteText text tensor {key:?}; restore the weights matching the original text config"
@@ -246,17 +292,24 @@ pub fn import_sam3_lite_text_encoder_checkpoint(
         activation,
         tensors: roles.bindings,
     };
+    let readout = prompt_projection.as_ref().map_or(
+        TextReadout::Pooled(TokenPool::GreatestTokenId, &pooled_projection),
+        TextReadout::PerToken,
+    );
     let graph = sequence
-        .build_bidirectional_pooled_text(
+        .build_bidirectional_text(
             &EncoderStack { input, layers },
             mixers.as_ref(),
-            TokenPool::GreatestTokenId,
-            &projection,
+            readout,
             options.graph_limits,
         )
         .context("build the SAM3 LiteText interpolated text graph")?;
     let (artifact, weights) = bind_component(
-        "sam3_lite_text_encoder",
+        if prompt {
+            "sam3_lite_text_prompt"
+        } else {
+            "sam3_lite_text_encoder"
+        },
         ComponentArtifact::from_graph(graph),
         &source,
         admission,

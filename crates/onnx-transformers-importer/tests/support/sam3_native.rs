@@ -1,5 +1,7 @@
 use super::*;
-use onnx_transformers_importer::import_sam3_lite_text_encoder_checkpoint;
+use onnx_transformers_importer::{
+    import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
+};
 use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
     import_sam3_vit_patch_stem_checkpoint,
@@ -244,6 +246,78 @@ fn sam3_lite_text_interpolates_positions_and_pools_first_maximum_token() {
             "LiteText first greatest-token pool",
         );
     }
+    let error = import_sam3_lite_text_prompt_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .err()
+    .expect("standalone text weights have no detector prompt projection");
+    assert!(
+        error
+            .to_string()
+            .contains("requires the full Sam3LiteTextModel"),
+        "{error:#}"
+    );
+    let parent = tempfile::tempdir().unwrap();
+    for tensor in &mut tensors {
+        tensor.name = format!("text_encoder.{}", tensor.name);
+    }
+    for (name, shape, data) in [
+        (
+            "text_projection.weight",
+            vec![3, 2],
+            vec![2.0f32, 0., 0., 3., 1., 1.],
+        ),
+        ("text_projection.bias", vec![3], vec![0.5, -1., 2.]),
+    ] {
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape,
+            dtype: "F32",
+            bytes: data.into_iter().flat_map(f32::to_le_bytes).collect(),
+        });
+    }
+    let parent_config = json!({"model_type":"sam3_lite_text","detr_encoder_config":{"hidden_size":3},
+        "text_config":config});
+    write_checkpoint(parent.path(), &parent_config, &tensors, true);
+    let encoder = import_sam3_lite_text_prompt_checkpoint(
+        parent.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(encoder.projection_width, 3);
+    assert!(
+        encoder
+            .weights
+            .named_initializer("text_projection.weight")
+            .is_some()
+    );
+    assert!(
+        encoder
+            .weights
+            .named_initializer("text_encoder.projection.weight")
+            .is_none()
+    );
+    let tokens = Tensor::from_i64(&[1, 2], &[1, 2]).unwrap();
+    let mask = Tensor::from_i64(&[1, 2], &[1, 1]).unwrap();
+    let out = session(encoder.graph, encoder.weights, "none")
+        .run(&[("input_ids", &tokens), ("attention_mask", &mask)])
+        .unwrap();
+    let expected = (0..2)
+        .flat_map(|i| {
+            let x = [1.5, 7.][i];
+            let h = norm(x + (norm(1.5) + norm(7.)) * 0.5);
+            [2. * h + 0.5, -3. * h - 1., 2.]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(out[1].shape, [1, 2, 3]);
+    near(
+        &out[1].to_vec_f32(),
+        &expected,
+        "LiteText detector token projections and biases",
+    );
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

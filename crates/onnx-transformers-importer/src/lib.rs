@@ -178,6 +178,7 @@ pub use encoder::embedding_gemma2::{
 pub use encoder::layoutlm::{ImportedLayoutLmCheckpoint, import_layoutlm_checkpoint};
 pub use encoder::sam3_lite_text::{
     ImportedSam3LiteTextEncoder, import_sam3_lite_text_encoder_checkpoint,
+    import_sam3_lite_text_prompt_checkpoint,
 };
 pub use encoder::siglip_text::{ImportedSiglipText, import_siglip_text_checkpoint};
 pub use encoder::xlm::{XlmFeaturePorts, import_xlm_feature_checkpoint};
