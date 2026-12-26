@@ -33,6 +33,14 @@ crate.annotation(
     },
     crate = "pyo3",
 )
+
+# On Windows AArch64, ring forces GNU-style clang, which rejects the MSVC
+# toolchain's cl-style CFLAGS. The patch uses clang-cl in place of cl.exe.
+crate.annotation(
+    crate = "ring",
+    patch_args = ["-p1"],
+    patches = ["//bazel:ring_windows_aarch64_clang_cl.patch"],
+)
 crate.from_cargo(
     name = "crates",
     cargo_lockfile = "//:Cargo.lock",
