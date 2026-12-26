@@ -4536,9 +4536,9 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
             })),
     );
     let cpu = cpu_slot(0).provider;
-    let build = |control| {
+    let build = |source: &Graph, control| {
         crate::InferenceSession::builder()
-            .model_graph(graph.clone(), weights.clone())
+            .model_graph(source.clone(), weights.clone())
             .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(head.clone()))
             .option("opset_conversion", "none")
             .placement_control(control)
@@ -4556,7 +4556,7 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
                 ..Default::default()
             },
         );
-    let mut shadowed = build(shadowed).expect("the effective pin is to the ordinary CPU");
+    let mut shadowed = build(&graph, shadowed).expect("the effective pin is to the ordinary CPU");
     assert!(
         !shadowed
             .placement_plan()
@@ -4570,20 +4570,26 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
         shadowed.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
         [0., 3.]
     );
-    let workload = PlacementControl::new().pin_region(
-        crate::RegionSelector::Workload(nxrt_cost_model::WorkloadClass::ElementwiseOrNorm),
+    let unmatched = PlacementControl::new().pin_region(
+        crate::RegionSelector::Workload(nxrt_cost_model::WorkloadClass::General),
         EpId(1),
     );
-    let error = build(workload)
-        .err()
-        .expect("authored workload pins keep legacy placement");
+    let mut unmatched =
+        build(&graph, unmatched).expect("an unmatched workload pin keeps ordinary placement");
     assert!(
-        error
-            .to_string()
-            .contains("cannot satisfy PlacementControl::pin_region(Workload")
+        !unmatched
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .is_compiled_host_cover()
+    );
+    assert_eq!(
+        unmatched.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., 3.]
     );
     assert_eq!(compiled.load(Ordering::SeqCst), 0);
     for (index, selector) in [
+        crate::RegionSelector::Workload(nxrt_cost_model::WorkloadClass::ElementwiseOrNorm),
         crate::RegionSelector::TopologicalSlice { start: 0, end: 1 },
         crate::RegionSelector::ValueRegion(x),
         crate::RegionSelector::Nodes([expand].into()),
@@ -4591,16 +4597,25 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
     .into_iter()
     .enumerate()
     {
+        let workload = matches!(selector, crate::RegionSelector::Workload(_));
+        let mut source = graph.clone();
+        // Only Unsqueeze is elementwise here. Relu would match the same pin.
+        if workload {
+            source.node_mut(relu).set_op_type("Identity");
+        }
         let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
-        let result = build(PlacementControl::new().pin_region(selector, EpId(1)));
+        let result = build(
+            &source,
+            PlacementControl::new().pin_region(selector, EpId(1)),
+        );
         if !crate::session_build::hetero_placement_env_enabled(true) {
             let error = result
                 .err()
-                .expect("the pinned Host cannot cover Relu alone");
+                .expect("the pinned Host cannot cover the second operator");
             assert!(
                 matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
                 if placement_summary.contains("no compatible closed Host offer")
-                    && placement_summary.contains("ai.onnx::Relu")),
+                    && placement_summary.contains(if workload { "ai.onnx::Identity" } else { "ai.onnx::Relu" })),
                 "{error}"
             );
             assert_eq!(compiled.load(Ordering::SeqCst), 0);
@@ -4624,7 +4639,10 @@ fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
         assert_eq!(compiled.load(Ordering::SeqCst), index + 1);
         let outputs = session.run(&[("x", &input)]).unwrap();
         assert_eq!(outputs[0].shape, [1, 2]);
-        assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
+        assert_eq!(
+            outputs[0].to_vec_f32(),
+            [if workload { -2. } else { 0. }, 3.]
+        );
     }
 }
 
