@@ -715,6 +715,10 @@ Macaron encoder layers with their final RMS norm. Feed the same mel inputs
 and a right-padding mask with at least one valid frame per row. The outputs
 are checkpoint-dtype `hidden_states` and the Int32 `output_attention_mask`.
 Waveform preprocessing, text decoding, and alignment are separate.
+`import_cohere_asr_v2_projected_encoder_checkpoint` also returns
+`encoder_memory` `[batch, encoded_frames, decoder_width]`, projected by the
+original biasless cross-attention bridge. Its raw states and Int32 mask are
+unchanged.
 
 `import_image_feature_checkpoint` accepts standalone Float32
 `InternVLVisionModel` checkpoints at their configured square image resolution.

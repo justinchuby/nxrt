@@ -19,12 +19,45 @@ struct MacaronFields {
     feed_forward_residual_scale: Option<f32>,
 }
 
+#[derive(Deserialize)]
+struct BridgeConfig {
+    decoder_config: BridgeFields,
+}
+
+#[derive(Deserialize)]
+struct BridgeFields {
+    model_type: String,
+    hidden_size: NonZeroUsize,
+    encoder_hidden_size: Option<NonZeroUsize>,
+    dtype: Option<String>,
+    torch_dtype: Option<String>,
+}
+
 /// Import the original mel-to-encoder-state graph. Feed checkpoint-dtype
 /// mel rows and a Boolean right-padding mask with at least one valid frame.
 pub fn import_cohere_asr_v2_encoder_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    import_encoder(directory, admission, options, false)
+}
+
+/// Import the mel encoder plus the original biasless cross-attention bridge.
+/// Returns raw encoder states, their mask and the projected `encoder_memory`.
+pub fn import_cohere_asr_v2_projected_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    import_encoder(directory, admission, options, true)
+}
+
+fn import_encoder(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    project: bool,
 ) -> Result<(Graph, Arc<WeightStore>)> {
     ensure!(
         options.context_limit.is_none(),
@@ -50,6 +83,22 @@ pub fn import_cohere_asr_v2_encoder_checkpoint(
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let stem = bind_subsampler(&cfg, &source)?;
     let h = enc.hidden_size.get();
+    let bridge = project.then(|| -> Result<Linear> {
+        let dec = serde_json::from_slice::<BridgeConfig>(&bytes)
+            .context("read original Cohere ASR v2 encoder bridge geometry")?.decoder_config;
+        ensure!(dec.model_type == "cohere_asr_v2_decoder"
+            && dec.encoder_hidden_size.is_none_or(|width| width.get() == h),
+            "Cohere ASR v2 encoder bridge requires the original decoder configured for encoder width {h}");
+        let declared = declared_dtype(dec.dtype.as_deref(), dec.torch_dtype.as_deref())?;
+        ensure!(declared.is_none_or(|dtype| dtype == stem.dtype),
+            "Cohere ASR v2 decoder dtype {declared:?} disagrees with encoder {:?}; restore matching original configs", stem.dtype);
+        let mut role = Roles::in_namespace(
+            &source, "transf_decoder._decoder.encoder_bridge.", "weight", Some(stem.dtype),
+        )?;
+        ensure!(!role.source.contains_key("bias"),
+            "Cohere ASR v2 encoder bridge is biasless; supply the original projection matrix");
+        Ok(Linear::new(role.take_parameter("weight", &[dec.hidden_size.get(), h])?, None, DataType::Float32)?)
+    }).transpose()?;
     let inner = ffn.intermediate_size.get();
     let mut layers = Vec::with_capacity(depth);
     for i in 0..depth {
@@ -113,11 +162,16 @@ pub fn import_cohere_asr_v2_encoder_checkpoint(
         &final_norm,
         attn.rms_norm_eps.unwrap_or(2.441_406_2e-10),
         ffn.feed_forward_residual_scale.unwrap_or(0.5),
+        bridge.as_ref(),
         options.graph_limits,
     )
     .context("compose the Cohere ASR v2 mel subsampler and Macaron encoder")?;
     let (artifact, weights) = bind_component(
-        "cohere_asr_v2_encoder",
+        if project {
+            "cohere_asr_v2_projected_encoder"
+        } else {
+            "cohere_asr_v2_encoder"
+        },
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
