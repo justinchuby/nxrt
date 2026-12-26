@@ -4052,6 +4052,10 @@ impl HostRegionOffers {
         let nodes = self.source.topological_order()?;
         let compare_work =
             !priority_only && self.preparation.level == crate::OptimizationLevel::None;
+        let shape_cuts = std::cell::LazyCell::new(|| HostShapeCuts::new(&self.source));
+        let mut geometry = HashMap::new();
+        let mut rejected_geometry = HashMap::new();
+        let mut first_geometry_decline = None;
         let mut by_node = HashMap::<_, Vec<_>>::new();
         let mut seen = HashSet::new();
         for offer in &self.offers {
@@ -4062,13 +4066,37 @@ impl HostRegionOffers {
             {
                 continue;
             }
+            let invocation = host_invocation_key(&offer.claim);
+            // Geometry belongs to the source cut, not its provider or work estimate.
+            let compatible = *match geometry.entry(invocation) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(match shape_cuts.validate(&offer.claim) {
+                        Ok(()) => true,
+                        Err(SessionError::HeterogeneousExecutionUnsupported { placement_summary }) => {
+                            tracing::trace!(%placement_summary, "declining Host cut before cover search");
+                            let detail = Arc::<str>::from(placement_summary);
+                            first_geometry_decline.get_or_insert_with(|| Arc::clone(&detail));
+                            for &node in &offer.claim.node_ids {
+                                rejected_geometry.entry(node).or_insert_with(|| Arc::clone(&detail));
+                            }
+                            false
+                        }
+                        Err(error) => return Err(error),
+                    })
+                }
+            };
+            if !compatible {
+                continue;
+            }
             // Only comparable work distinguishes reports for the same
             // ordered invocation. Keep the original claim either way.
-            let key = if compare_work {
-                host_search_offer_key(&offer.claim)
-            } else {
-                (host_invocation_key(&offer.claim), None)
-            };
+            let key = (
+                invocation,
+                compare_work
+                    .then_some(offer.claim.lowered_work.as_deref())
+                    .flatten(),
+            );
             if !seen.insert((offer.ep(), key)) {
                 continue;
             }
@@ -4086,9 +4114,14 @@ impl HostRegionOffers {
             let pin = constraints
                 .pinned_owner(*node)
                 .map_or_else(String::new, |ep| format!(" pinned to EpId({})", ep.0));
+            let detail = rejected_geometry
+                .get(node)
+                .map_or_else(String::new, |reason| {
+                    format!(" Rejected boundary: {reason}")
+                });
             return Err(SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
-                    "no compatible closed Host offer covers source node #{} ({domain}::{}){pin}; supply a provider offer with its complete boundary or relax placement constraints",
+                    "no compatible closed Host offer covers source node #{} ({domain}::{}){pin}; supply a provider offer with its complete boundary or relax placement constraints.{detail}",
                     node.0, op.op_type,
                 ),
             });
@@ -4103,6 +4136,7 @@ impl HostRegionOffers {
             .collect();
         let mut exclusive_decline = None;
         let mut blocked_split = false;
+        let mut resource_decline = false;
         let mut work_cache = HostWorkCache::new();
         let mut evaluate = |selected: &[&HostRegionOffer]| {
             if !ports.source_regions_are_schedulable(
@@ -4134,6 +4168,8 @@ impl HostRegionOffers {
                     self.collect_admitted_work(&mut candidate, &mut work_cache)?;
                 }
                 self.consider_cover(planner, &mut best, candidate)?;
+            } else {
+                resource_decline = true;
             }
             // Priority-only results and unpriced or lower-bound winners
             // cannot be displaced.
@@ -4203,6 +4239,8 @@ impl HostRegionOffers {
             let reason = if limit_reached { "within its trial limit" } else { "from the available offers" };
             let detail = first_decline.or(exclusive_decline)
                 .or_else(|| blocked_split.then(|| "NXRT_HETERO=0 forbids mixed covers; allow heterogeneous placement or select a whole Host cover".into()))
+                .or_else(|| resource_decline.then(|| "a complete Host cover did not meet the resource constraints; adjust memory ceilings or resource admission".into()))
+                .or_else(|| first_geometry_decline.map(|reason| reason.to_string()))
                 .map_or_else(String::new, |reason| format!(" Incompatible offers: {reason}."));
             SessionError::HeterogeneousExecutionUnsupported {
                 placement_summary: format!(
