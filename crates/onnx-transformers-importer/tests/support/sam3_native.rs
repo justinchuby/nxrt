@@ -34,6 +34,10 @@ use onnx_transformers_importer::{
     import_sam3_tracker_two_way_checkpoint,
 };
 use onnx_transformers_importer::{
+    import_sam3_tracker_pointer_packing_checkpoint,
+    import_sam3_tracker_pointer_projection_checkpoint,
+};
+use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
     import_sam3_vit_patch_stem_checkpoint,
 };
@@ -2075,6 +2079,129 @@ fn sam3_tracker_video_memory_attention_rotates_repeated_spatial_keys_but_not_poi
             &actual[0].to_vec_f32(),
             &expected,
             "tracker video spatial/pointer attention",
+        );
+    }
+}
+
+#[test]
+fn sam3_tracker_video_projects_and_packs_object_pointers() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type":"sam3_tracker_video",
+        "vision_config":{"fpn_hidden_size":8},
+        "memory_encoder_output_channels":2
+    });
+    let mut tensors = Vec::new();
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("tracker_model.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    for (role, scale) in [("proj_in", 1.), ("layers.0", -1.), ("proj_out", 2.)] {
+        let mut matrix = [0.; 64];
+        for i in 0..8 {
+            matrix[i * 9] = scale;
+        }
+        add(
+            &format!("object_pointer_proj.{role}.weight"),
+            &[8, 8],
+            &matrix,
+        );
+        add(&format!("object_pointer_proj.{role}.bias"), &[8], &[1.; 8]);
+    }
+    let no_object = [1., 2., 3., 4., 5., 6., 7., 8.];
+    add("no_object_pointer", &[1, 8], &no_object);
+    let mut projection = [0.; 16];
+    projection[0] = 1.;
+    projection[2] = 2.;
+    projection[12] = -0.5;
+    projection[14] = 1.;
+    add(
+        "temporal_positional_encoding_projection_layer.weight",
+        &[2, 8],
+        &projection,
+    );
+    add(
+        "temporal_positional_encoding_projection_layer.bias",
+        &[2],
+        &[0.25, -0.125],
+    );
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    let model =
+        import_sam3_tracker_pointer_projection_checkpoint(root.path(), admission.clone(), options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let tokens = [-1.5_f32, -0.75, -0.5, -0.25, 0., 0.5, 1., 2.];
+    let token_input = Tensor::from_f32(&[3, 8], &tokens.repeat(3)).unwrap();
+    let scores = Tensor::from_f32(&[3, 1], &[1., 0., -1.]).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[
+            ("mask_token", &token_input),
+            ("object_score_logits", &scores),
+        ])
+        .unwrap();
+    let expected = tokens.map(|x| 1. + 2. * (1. - (x + 1.).max(0.)).max(0.));
+    assert_eq!(out[0].shape, [3, 8]);
+    let frame0 = [expected, no_object, no_object].concat();
+    near(
+        &out[0].to_vec_f32(),
+        &frame0,
+        "tracker projected and absent pointers",
+    );
+    let frame1 = (0..24).map(|i| i as f32 * 0.25 - 1.).collect::<Vec<_>>();
+    let frames = [frame0, frame1].concat();
+    let frame_pointers = Tensor::from_f32(&[2, 3, 8], &frames).unwrap();
+    let offsets = [-0.5_f32, 1.25];
+    let offsets_input = Tensor::from_f32(&[2], &offsets).unwrap();
+    for temporal in [true, false] {
+        cfg["enable_temporal_pos_encoding_for_object_pointers"] = json!(temporal);
+        fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();
+        let model =
+            import_sam3_tracker_pointer_packing_checkpoint(root.path(), admission.clone(), options)
+                .unwrap_or_else(|e| panic!("{e:#}"));
+        let mut inputs = vec![("frame_pointers", &frame_pointers)];
+        if temporal {
+            inputs.push(("normalized_temporal_offsets", &offsets_input));
+        }
+        let out = session(model.graph, model.weights, "none")
+            .run(&inputs)
+            .unwrap();
+        assert_eq!(out[0].shape, [8, 3, 2]);
+        assert_eq!(out[1].shape, [8, 3, 2]);
+        let mut expected = Vec::new();
+        let mut positions = Vec::new();
+        for (frame, offset) in offsets.into_iter().enumerate() {
+            let t = offset / 100.;
+            let xy = if temporal {
+                [
+                    0.25 + offset.sin() + 2. * t.sin(),
+                    -0.125 - 0.5 * offset.cos() + t.cos(),
+                ]
+            } else {
+                [0.; 2]
+            };
+            for split in 0..4 {
+                for batch in 0..3 {
+                    let start = 24 * frame + 8 * batch + 2 * split;
+                    expected.extend_from_slice(&frames[start..start + 2]);
+                    positions.extend(xy);
+                }
+            }
+        }
+        near(
+            &out[0].to_vec_f32(),
+            &expected,
+            "tracker frame-major pointer lanes",
+        );
+        near(
+            &out[1].to_vec_f32(),
+            &positions,
+            "tracker repeated pointer positions",
         );
     }
 }

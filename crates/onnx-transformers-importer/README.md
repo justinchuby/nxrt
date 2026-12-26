@@ -738,6 +738,12 @@ frame memories, including their temporal position offsets, and optional
 object-pointer rows. It repeats the current raster's axial rotary grid
 for every memory frame and leaves pointer keys unrotated. It returns NCHW
 conditioned frame features without storing or selecting frames.
+`import_sam3_tracker_pointer_projection_checkpoint` maps a selected mask
+token to a frame pointer, using the learned absent pointer for nonpositive
+object scores. `import_sam3_tracker_pointer_packing_checkpoint` packs
+selected frame pointers and temporal positions into the memory attention
+inputs. Temporal offsets, when enabled, must be normalized by the caller
+using the selected pointer window size minus one.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
