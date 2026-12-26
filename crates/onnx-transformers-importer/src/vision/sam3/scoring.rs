@@ -45,7 +45,7 @@ pub fn import_sam3_query_scoring_checkpoint(
 ) -> Result<ImportedSam3QueryScoring> {
     let bytes = vision_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = bind(&bytes, &source)?;
+    let component = bind(&bytes, &source, "")?;
     let width = component.width.get();
     let graph = component
         .build(options.graph_limits)
@@ -63,7 +63,11 @@ pub fn import_sam3_query_scoring_checkpoint(
     })
 }
 
-pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<PromptQueryScoring> {
+pub(super) fn bind(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+) -> Result<PromptQueryScoring> {
     let (architecture, decoder_type) = match checkpoint_identity(bytes)?.model_type.as_str() {
         "sam3" => ("Sam3Model", "sam3_detr_decoder"),
         "sam3_lite_text" => ("Sam3LiteTextModel", "sam3_lite_text_detr_decoder"),
@@ -99,9 +103,10 @@ pub(super) fn bind(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<PromptQ
         [hidden, inner].iter().all(|&n| i64::try_from(n).is_ok()),
         "SAM3 query scoring hidden_size={hidden} and intermediate_size={inner} must fit ONNX Int64"
     );
+    let namespace = format!("{prefix}dot_product_scoring.");
     let mut roles = Roles::in_namespace(
         source,
-        "dot_product_scoring.",
+        &namespace,
         "query_proj.weight",
         Some(DataType::Float32),
     )?;

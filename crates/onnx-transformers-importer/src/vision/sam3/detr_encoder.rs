@@ -53,7 +53,7 @@ pub fn import_sam3_detr_encoder_checkpoint(
 ) -> Result<ImportedSam3DetrEncoder> {
     let bytes = vision_config(directory, options)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let encoder = bind(&bytes, &source)?;
+    let encoder = bind(&bytes, &source, "")?;
     let width = encoder.width.get();
     let graph = encoder
         .build(options.graph_limits)
@@ -74,6 +74,7 @@ pub fn import_sam3_detr_encoder_checkpoint(
 pub(super) fn bind(
     bytes: &[u8],
     source: &AdmittedSafeTensors,
+    prefix: &str,
 ) -> Result<PromptConditionedVisionEncoder> {
     let family = ImageFamily::read(bytes)?;
     let encoder_type = match family {
@@ -112,9 +113,10 @@ pub(super) fn bind(
     let depth = encoder.num_layers.unwrap_or(6);
     let width_type = validate_layers(width, inner, heads, depth)?;
     let activation = activation(encoder.hidden_act.as_deref())?;
+    let namespace = format!("{prefix}detr_encoder.");
     let mut roles = Roles::in_namespace(
         source,
-        "detr_encoder.",
+        &namespace,
         "layers.0.layer_norm1.weight",
         Some(DataType::Float32),
     )?;

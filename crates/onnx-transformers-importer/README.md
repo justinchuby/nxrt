@@ -800,7 +800,10 @@ normalized NCHW `pixel_values`. It keeps the first three pyramid levels
 and returns raw skip maps, the coarse NCHW map, and its raster-major
 feature and position rows. On a parent checkpoint it uses the detector's
 shared backbone and the separate tracker neck, not the detector neck.
-It does not run detection, decode video files, or process prompts.
+It does not run detection, decode video files, or process prompts. For
+parent detection over prepared prompts and detector feature maps, use
+`import_sam3_image_head_checkpoint` on the same checkpoint. That route
+binds the original `detector_model.*` head weights, not tracker weights.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

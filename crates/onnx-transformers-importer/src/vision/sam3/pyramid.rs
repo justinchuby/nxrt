@@ -300,7 +300,7 @@ fn nested(config: &Value, name: &str) -> Value {
         .unwrap_or_else(|| serde_json::json!({}))
 }
 
-fn check_config(config: &Value, model_type: &str, architecture: &str) -> Result<()> {
+pub(super) fn check_config(config: &Value, model_type: &str, architecture: &str) -> Result<()> {
     ensure!(
         config.is_object()
             && config["auto_map"].is_null()
