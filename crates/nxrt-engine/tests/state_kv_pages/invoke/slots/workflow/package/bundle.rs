@@ -262,6 +262,8 @@ pipeline:
     assert!(program.start(&[]).is_err());
     let initial = program.initial_fields("carry", seed()?)?;
     let mut state = program.start(&[("carry", initial.clone())])?;
+    assert_eq!(state.export_bytes("carry")?, 32);
+    assert!(state.export_bytes("missing").is_err());
     let feeds = |x| -> anyhow::Result<nxrt_engine::PipelineTensors> {
         Ok([("x".into(), Value::from_slice_f32(&[x], &[1])?)]
             .into_iter()
@@ -346,6 +348,7 @@ fn dynamic_philox_replays_across_sessions_and_shape_changes() -> anyhow::Result<
         (one.state("next")?, 2),
         (five.state("next")?, 2),
     ] {
+        assert_eq!(state.export_bytes()?, 6 * 4);
         let fields = state.export_fields()?;
         assert_eq!(fields[0].0, RngState::FIELD);
         assert_eq!(

@@ -104,14 +104,21 @@ impl Projection {
         selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
         let mut exported = HashMap::new();
-        for (&id, state) in states {
-            if state.dense().is_none() {
-                exported.insert(id, state.export()?);
+        // Two inputs can pin one immutable parent and still produce
+        // independent successors. Only share read-only feeds for this call.
+        for state in states.values() {
+            if state.dense().is_none()
+                && let std::collections::hash_map::Entry::Vacant(entry) =
+                    exported.entry(state.snapshot_key())
+            {
+                entry.insert(state.export()?);
             }
         }
         let mut args = tensors.to_vec();
         for (&id, state) in states {
-            let fields = state.dense().unwrap_or_else(|| &exported[&id]);
+            let fields = state
+                .dense()
+                .unwrap_or_else(|| &exported[&state.snapshot_key()]);
             for (name, t) in self.feeds[&id].iter().zip(fields) {
                 args.push((name, t));
             }

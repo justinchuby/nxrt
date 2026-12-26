@@ -351,8 +351,12 @@ fn required_initial_history_is_checked_before_the_first_turn() -> anyhow::Result
     assert!(program.initial_kv("left", invalid).is_err());
     let value = program.initial_kv("left", pair()?)?;
     let mut state = program.start(&[("left", value)])?;
+    assert_eq!(state.export_bytes("left")?, 16);
+    assert_eq!(state.export_bytes("right")?, 0);
     assert_eq!(state.export_kv("left")?[1].to_vec_f32(), [3., 4.]);
     program.run_tensors(&mut state, inputs(1.)?)?;
+    assert_eq!(state.export_bytes("left")?, 48);
+    assert_eq!(state.export_bytes("right")?, 32);
     assert_eq!(
         state.export_kv("left")?[1].to_vec_f32(),
         [3., 4., 5., 7., 6.5, 9.]

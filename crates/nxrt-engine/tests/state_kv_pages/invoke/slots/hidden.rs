@@ -95,8 +95,10 @@ fn step(cell: RecurrentCell, x: f32, h: f32, c: f32) -> [f32; 2] {
 }
 
 fn check(value: &StateValue, expected: &[[f32; 2]], lstm: bool) -> anyhow::Result<()> {
+    let count = if lstm { 2 } else { 1 };
+    assert_eq!(value.export_bytes()?, count * expected.len() * 4);
     let fields = value.export_fields()?;
-    assert_eq!(fields.len(), if lstm { 2 } else { 1 });
+    assert_eq!(fields.len(), count);
     for (i, (name, field)) in fields.iter().enumerate() {
         assert_eq!(name, ["h", "c"][i]);
         let actual = field.to_vec_f32();

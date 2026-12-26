@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub(super) struct StoreCounts {
     imports: AtomicUsize,
     exports: AtomicUsize,
+    exported_bytes: AtomicUsize,
     appends: AtomicUsize,
     reads: AtomicUsize,
 }
@@ -18,6 +19,9 @@ impl StoreCounts {
         })
     }
 
+    pub(super) fn exported_bytes(&self) -> usize {
+        self.exported_bytes.load(Ordering::Relaxed)
+    }
     pub(super) fn reads(&self) -> usize {
         self.reads.load(Ordering::Relaxed)
     }
@@ -58,7 +62,13 @@ impl StoredKv for CountOperations<Box<dyn StoredKv>> {
     }
     fn export(&self) -> StoreResult<[Tensor; 2]> {
         self.counts.exports.fetch_add(1, Ordering::Relaxed);
-        self.inner.export()
+        let pair = self.inner.export()?;
+        for field in &pair {
+            self.counts
+                .exported_bytes
+                .fetch_add(field.try_as_host_bytes()?.len(), Ordering::Relaxed);
+        }
+        Ok(pair)
     }
 
     fn append(&self, request: RowAppend<'_>) -> StoreResult<Box<dyn StoredKv>> {

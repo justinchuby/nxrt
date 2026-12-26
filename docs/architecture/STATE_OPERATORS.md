@@ -289,6 +289,22 @@ returns ordinary outputs without a dummy successor. `StateValue` pins
 the backing after its producer is gone. `export` returns independent
 Host tensors. No version is published by `invoke`.
 
+Call `value.export_bytes()?` or `workflow_state.export_bytes(slot)?` to
+size one explicit Host export before materializing it. The query sums
+the actual field extents for a bundle. A KV export contains
+`B × Hkv × length × (Dk + Dv) × 4` bytes, independent of page capacity.
+The count excludes padding, field names, allocator overhead and provider
+scratch. It says nothing about device traffic or peak resident memory.
+
+Cloning a value pins its immutable contents. A tensor projection borrows
+dense fields and exports each distinct stored snapshot once per call.
+Two inputs bound to clones can therefore share a read-only projection
+and still produce distinct successors. A later call exports again.
+[The storage test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/multiple.rs)
+counts a single 16-byte payload for two inputs sharing a one-row parent,
+then two 48-byte payloads for their three-row children. Each explicit
+caller export still returns an independent writable copy.
+
 The [external weight examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/weights.rs)
 load only an ONNX file and its relative weight file. One graph uses
 ordinary tensor inference. Another compares independent calls with

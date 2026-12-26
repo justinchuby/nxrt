@@ -159,6 +159,8 @@ fn compare(
         close(trace, &expected);
     }
     let current = out.state.get();
+    assert_eq!(current.get("filter")?.export_bytes()?, lanes.len() * 2 * 4);
+    assert_eq!(current.get("attention")?.export_bytes()?, lanes.len() * 4);
     let raw = current.get("filter")?.export_fields()?;
     let matrix = current.get("attention")?.export_fields()?;
     assert_eq!(
