@@ -45,7 +45,7 @@ pub struct TwoWaySpatialAttention {
 /// Optional Float32 inputs for target-guided two-way attention.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TwoWayGuidance {
-    /// Additive bias broadcastable to `[prompt_batch, heads, tokens, pixels]`.
+    /// Additive bias `[batch_or_1, heads_or_1, tokens_or_1, pixels]`.
     pub attention_similarity: bool,
     /// Target embedding broadcastable to `[prompt_batch, tokens, width]`.
     pub target_embedding: bool,
@@ -61,13 +61,17 @@ impl TwoWayGuidance {
     pub(super) fn inputs(
         self,
         graph: &mut GraphBuilder,
-        pixels: Dim,
+        pixels: Option<Dim>,
         width: Dim,
     ) -> Result<GuidanceInputs> {
         let similarity = if self.attention_similarity {
             let batch = graph.symbol("similarity_batch")?;
             let heads = graph.symbol("similarity_heads")?;
             let tokens = graph.symbol("similarity_tokens")?;
+            let pixels = match pixels {
+                Some(pixels) => pixels,
+                None => graph.symbol("similarity_pixels")?,
+            };
             Some(graph.input(
                 "attention_similarity",
                 DataType::Float32,
@@ -111,7 +115,7 @@ impl TwoWaySpatialAttention {
         let image_shape = vec![batch, pixels, width];
         let image = graph.input("image_embeddings", DataType::Float32, image_shape.clone())?;
         let positions = graph.input("image_positions", DataType::Float32, image_shape)?;
-        let guidance = guidance.inputs(&mut graph, pixels, width)?;
+        let guidance = guidance.inputs(&mut graph, Some(pixels), width)?;
         let [tokens, image] =
             self.forward(&mut graph.ops(), &token, &image, &positions, &guidance)?;
         graph.output("point_embeddings_out", &tokens)?;

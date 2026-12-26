@@ -659,6 +659,11 @@ Use `import_sam3_tracker_guided_two_way_checkpoint` with `TwoWayGuidance`
 to add either or both Float32 inputs: rank-four `attention_similarity`
 (additive bias for per-layer token-to-image attention) and rank-three
 `target_embedding` (added to the tokens at each layer).
+`import_sam3_tracker_guided_masks_checkpoint` accepts the same guidance when
+decoding selected masks from prepared embeddings. Flatten image and prompt
+set axes in image-major order, include the learned output tokens before the
+sparse prompt rows on any non-singleton guidance token axis, and order
+similarity keys by raster position.
 Use Float32 `[prompt_batch, rows, width]` inputs `point_embeddings`,
 `image_embeddings`, and `image_positions`; repeat image rows and positions
 per prompt set. Include the learned output tokens and dense prompt addition

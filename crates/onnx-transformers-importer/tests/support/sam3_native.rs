@@ -4,6 +4,7 @@ use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_guided_masks_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
@@ -1749,6 +1750,13 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
         t.bytes[idx * 4..idx * 4 + 4].copy_from_slice(&value.to_le_bytes());
     };
     for t in &mut tensors {
+        if matches!(
+            t.name.as_str(),
+            "mask_decoder.transformer.layers.0.cross_attn_token_to_image.v_proj.weight"
+                | "mask_decoder.transformer.layers.0.cross_attn_token_to_image.o_proj.weight"
+        ) {
+            weight(t, 0, 1.);
+        }
         if t.name
             .starts_with("mask_decoder.transformer.layers.0.self_attn.")
             && t.name.ends_with(".weight")
@@ -1867,6 +1875,7 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             "selection leaves object scores unchanged",
         );
     }
+    check_sam3_guided_masks(root.path(), &feeds);
     let mut cfg = cfg;
     cfg["prompt_encoder_config"] = json!({"hidden_size":8,"image_size":4,"patch_size":2});
     for (name, shape, value) in [
@@ -2039,6 +2048,69 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
     assert!(
         error.to_string().contains("tracker declares feature sizes"),
         "{error:#}"
+    );
+}
+
+fn check_sam3_guided_masks(path: &Path, feeds: &[(&str, &Tensor); 6]) {
+    let admission = Arc::new(Admission::default());
+    let opts = ImportOptions::default();
+    let guidance = TwoWayGuidance {
+        target_embedding: true,
+        attention_similarity: true,
+    };
+    let bias_rows = [12., 0., 0., 12., 12., 0., 0., 12., 12., 0., 0., 12.];
+    let bias = Tensor::from_f32(&[6, 1, 1, 2], &bias_rows).unwrap();
+    let target_row = [0., 0., 0., 0., 1., -1., 0., 0.];
+    let target = Tensor::from_f32(&[1, 1, 8], &target_row).unwrap();
+    let mut image = [0.; 32];
+    image[..2].copy_from_slice(&[4., -4.]);
+    image[16..18].copy_from_slice(&[6., -6.]);
+    let image = Tensor::from_f32(&[2, 8, 1, 2], &image).unwrap();
+    let mut guided_feeds = feeds.to_vec();
+    guided_feeds[0] = ("image_embeddings", &image);
+    guided_feeds.extend([
+        ("attention_similarity", &bias),
+        ("target_embedding", &target),
+    ]);
+    let selected =
+        import_sam3_tracker_guided_masks_checkpoint(path, admission.clone(), false, guidance, opts)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    let selected = session(selected.graph, selected.weights, "none")
+        .run(&guided_feeds)
+        .unwrap();
+    let staged = import_sam3_tracker_guided_two_way_checkpoint(path, admission, guidance, opts)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut tokens = [0.; 40];
+    tokens[18..20].copy_from_slice(&[2., -2.]);
+    tokens[24..26].copy_from_slice(&[2., -2.]);
+    let tokens = Tensor::from_f32(&[6, 5, 8], &tokens.repeat(6)).unwrap();
+    let mut raster = [0.; 96];
+    for (set, a) in [4., 4., 4., 6., 6., 6.].into_iter().enumerate() {
+        raster[16 * set] = a;
+        raster[16 * set + 8] = -a;
+    }
+    let raster = Tensor::from_f32(&[6, 2, 8], &raster).unwrap();
+    let pos = Tensor::from_f32(&[6, 2, 8], &[0.; 96]).unwrap();
+    let staged = session(staged.graph, staged.weights, "none")
+        .run(&[
+            ("point_embeddings", &tokens),
+            ("image_embeddings", &raster),
+            ("image_positions", &pos),
+            ("attention_similarity", &bias),
+            ("target_embedding", &target),
+        ])
+        .unwrap();
+    let staged = staged[0].to_vec_f32();
+    let expected = (0..6)
+        .flat_map(|set| &staged[40 * set + 16..40 * set + 24])
+        .copied()
+        .collect::<Vec<_>>();
+    assert!((expected[0] - expected[8]).abs() > 1.);
+    assert_eq!(selected[2].shape, [2, 3, 1, 8]);
+    near(
+        &selected[2].to_vec_f32(),
+        &expected,
+        "guided primary mask tokens",
     );
 }
 

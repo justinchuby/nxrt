@@ -72,7 +72,13 @@ pub fn import_sam3_tracker_mask_decoder_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
-    import_masks(directory, admission, options, None)
+    import_masks(
+        directory,
+        admission,
+        options,
+        None,
+        TwoWayGuidance::default(),
+    )
 }
 
 /// Import selected tracker masks using the checkpoint's single-mask
@@ -84,7 +90,33 @@ pub fn import_sam3_tracker_selected_masks_checkpoint(
     multimask_output: bool,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
-    import_masks(directory, admission, options, Some(multimask_output))
+    import_sam3_tracker_guided_masks_checkpoint(
+        directory,
+        admission,
+        multimask_output,
+        TwoWayGuidance::default(),
+        options,
+    )
+}
+
+/// Decode selected masks from prepared embeddings with optional target guidance.
+/// Guidance uses flattened `batch * prompt_sets` in image-major order, and
+/// token axes include learned output tokens before the sparse prompt rows.
+/// Similarity uses raster `height * width` image rows on its last axis.
+pub fn import_sam3_tracker_guided_masks_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    multimask_output: bool,
+    guidance: TwoWayGuidance,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_masks(
+        directory,
+        admission,
+        options,
+        Some(multimask_output),
+        guidance,
+    )
 }
 
 fn import_masks(
@@ -92,13 +124,14 @@ fn import_masks(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     multimask_output: Option<bool>,
+    guidance: TwoWayGuidance,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
     let bytes = vision_config(directory, options)?;
     let config = read_config(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let (component, selection, mask_candidates) = config.bind_masks(&source, multimask_output)?;
     let graph = component
-        .build_with_selection(selection, options.graph_limits)
+        .build_with_guidance(selection, guidance, options.graph_limits)
         .context("build the SAM3 tracker mask candidate decoder")?;
     let (artifact, weights) = bind_component(
         "sam3_tracker_mask_decoder",
