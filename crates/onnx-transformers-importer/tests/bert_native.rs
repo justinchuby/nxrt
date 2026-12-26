@@ -123,6 +123,8 @@ mod rembert;
 mod resnet;
 #[path = "support/roformer_native.rs"]
 mod roformer;
+#[path = "support/rwkv4_step_native.rs"]
+mod rwkv4_step;
 #[path = "support/segformer_native.rs"]
 mod segformer;
 #[path = "support/segformer_segmentation.rs"]
