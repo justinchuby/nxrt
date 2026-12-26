@@ -64,7 +64,10 @@ Provider order and whole-graph priority still apply.
 Without a configured or provider-declared fallback, the implicit CPU cannot
 form a split on its own. The sole compile-only Host path preserves legalization
 diagnostics but skips standalone classification when the legalized source
-needs no compatibility leaves.
+needs no compatibility leaves. When ordered compile-only Host providers
+decline an audited cover, the configured CPU can likewise begin whole-graph
+preparation without a standalone classification if legalization leaves no
+compatibility operators.
 
 All levels retain structural validation, required partition handling and
 provider-specific compilation. Ahead-of-time folding remains compatible with

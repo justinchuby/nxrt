@@ -21356,6 +21356,62 @@ fn ordered_compile_only_hosts_keep_live_functions_in_a_closed_split() {
     assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
     assert_eq!(no_cover_compiles.load(Ordering::SeqCst), 0);
 
+    let with_fallback = |source: &Graph, cpu: Arc<dyn ExecutionProvider>, limits| {
+        crate::session_build::build_ordered_with_mode(
+            source.clone(),
+            weights.clone(),
+            no_cover_order.clone(),
+            false,
+            true,
+            Some(cpu),
+            None,
+            limits,
+        )
+    };
+    let compiling: Arc<dyn ExecutionProvider> = linked_compile_only_cpu(&weights, limits);
+    for (fallback, expected_to_compile) in
+        [(cpu_slot(2).provider, false), (compiling.clone(), true)]
+    {
+        assert!(matches!(
+            with_fallback(&graph, fallback.clone(), &limited),
+            Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
+                limit: "expanded_nodes",
+                maximum: 8,
+                ..
+            }))
+        ));
+        let error = with_fallback(&malformed, fallback.clone(), &limits)
+            .err()
+            .expect("malformed legalization must fail before terminal preparation");
+        assert!(error.to_string().contains("Cast"), "{error}");
+        let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+        let device_attempts = ORDERED_DEVICE_COVER_ATTEMPTS.get();
+        let result = with_fallback(&graph, fallback.clone(), &limits);
+        if expected_to_compile {
+            let mut session = result.unwrap();
+            assert!(session.single().is_some());
+            assert!(Arc::ptr_eq(session.allocation_provider(), &fallback));
+            assert_eq!(
+                session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+                [-0., -1., -5., -80.]
+            );
+        } else {
+            assert!(
+                matches!(result, Err(SessionError::UnsupportedOp { op_type, .. }) if op_type == "OuterFusedAddRelu")
+            );
+        }
+        assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before);
+        assert_eq!(ORDERED_DEVICE_COVER_ATTEMPTS.get(), device_attempts);
+    }
+    let before = ORDERED_LEGACY_DISCOVERY_CALLS.get();
+    let mut session = with_fallback(&compatibility, compiling, &limits).unwrap();
+    assert_eq!(
+        session.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [-0., -1., -5., -80.]
+    );
+    assert_eq!(ORDERED_LEGACY_DISCOVERY_CALLS.get(), before + 1);
+    assert_eq!(no_cover_compiles.load(Ordering::SeqCst), 0);
+
     let primary = provider("OuterFusedAddRelu", &compiles[0]);
     let fallback: Arc<dyn ExecutionProvider> = provider("Neg", &compiles[1]);
     let build = |primary, limits: &OnnxLoadLimits| {
