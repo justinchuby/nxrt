@@ -4506,6 +4506,110 @@ fn compile_only_host_pin_can_use_an_ordinary_native_cpu_registration() {
 }
 
 #[test]
+fn authored_compile_only_host_pin_can_use_an_ordinary_native_cpu() {
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 11);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2]));
+    let expanded = graph.create_named_value("expanded", DataType::Float32, static_shape([1, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([1, 2]));
+    graph.set_inputs(vec![x]);
+    graph.set_outputs(vec![y]);
+    let mut expand = Node::new(NodeId(0), "Unsqueeze", vec![Some(x)], vec![expanded]);
+    expand
+        .attributes
+        .insert("axes".into(), Attribute::Ints(vec![0]));
+    let expand = graph.insert_node(expand);
+    let relu = graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(expanded)], vec![y]));
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let compiled = Arc::new(AtomicUsize::new(0));
+    let head = Arc::new(
+        CpuExecutionProvider::initialized_with_resources(Default::default())
+            .unwrap()
+            .with_host_region_compiler(Arc::new(SubsetCompiler {
+                native: nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+                op: "Unsqueeze",
+                requires_retained: false,
+                compiled: compiled.clone(),
+                fail_compile: Arc::new(Default::default()),
+                work_requests: None,
+            })),
+    );
+    let cpu = cpu_slot(0).provider;
+    let build = |control| {
+        crate::InferenceSession::builder()
+            .model_graph(graph.clone(), weights.clone())
+            .execution_providers(crate::ExecutionProviderOrder::new(cpu.clone()).then(head.clone()))
+            .option("opset_conversion", "none")
+            .placement_control(control)
+            .build()
+    };
+    let pin = crate::RegionSelector::Nodes([expand].into());
+    let control = PlacementControl::new().pin_region(pin.clone(), EpId(1));
+    let shadowed = control.clone().phase_override(
+        crate::PhaseKind::General,
+        crate::PhasePlacementOverride {
+            pinned_regions: vec![(pin, EpId(0))],
+            ..Default::default()
+        },
+    );
+    let planner = PlacementPlanner::new(vec![
+        EpCandidate::from_provider(EpId(0), cpu.clone()),
+        EpCandidate::from_provider(EpId(1), head.clone()),
+    ])
+    .with_control(shadowed.clone());
+    assert!(!planner.authored_host_pin_requires_cover(&graph).unwrap());
+    let mut shadowed = build(shadowed).expect("the effective pin is to the ordinary CPU");
+    assert!(
+        !shadowed
+            .placement_plan()
+            .unwrap()
+            .heterogeneous
+            .is_compiled_host_cover()
+    );
+    assert_eq!(compiled.load(Ordering::SeqCst), 0);
+    let input = Tensor::from_f32(&[2], &[-2., 3.]).unwrap();
+    assert_eq!(
+        shadowed.run(&[("x", &input)]).unwrap()[0].to_vec_f32(),
+        [0., 3.]
+    );
+    let before = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+    let result = build(control);
+    if !crate::session_build::hetero_placement_env_enabled(true) {
+        let error = result
+            .err()
+            .expect("the pinned Host cannot cover Relu alone");
+        assert!(
+            matches!(&error, SessionError::HeterogeneousExecutionUnsupported { placement_summary }
+                if placement_summary.contains("no compatible closed Host offer")
+                    && placement_summary.contains("ai.onnx::Relu")),
+            "{error}"
+        );
+        assert_eq!(compiled.load(Ordering::SeqCst), 0);
+        return;
+    }
+    let mut session = result.expect("the requested Host pin requires a compiled split");
+    let plan = session.heterogeneous_plan().unwrap();
+    assert!(plan.is_compiled_host_cover());
+    assert_eq!(
+        plan.node_placement,
+        HashMap::from([(expand, EpId(1)), (relu, EpId(0))])
+    );
+    assert_eq!(plan.transfers.len(), 1);
+    assert!(Arc::ptr_eq(session.exec.allocation_provider(), &cpu));
+    assert_eq!(session.graph().opset_import(""), Some(11));
+    assert!(
+        matches!(session.graph().node(expand).attr("axes"), Some(Attribute::Ints(axes)) if axes == &[0])
+    );
+    assert_eq!(session.graph().node(expand).inputs(), &[Some(x)]);
+    assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), before);
+    assert_eq!(compiled.load(Ordering::SeqCst), 1);
+    let outputs = session.run(&[("x", &input)]).unwrap();
+    assert_eq!(outputs[0].shape, [1, 2]);
+    assert_eq!(outputs[0].to_vec_f32(), [0., 3.]);
+}
+
+#[test]
 fn fixed_host_placement_applies_pins_and_exclusions_to_whole_offers() {
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
@@ -21085,6 +21189,7 @@ fn compile_only_host_covers_opt_out_child() {
     compile_only_host_placement_keeps_private_symbols_inside_selected_regions();
     compile_only_host_search_reserves_a_later_whole_offer();
     controlled_host_cover_ignores_an_excluded_standalone_registration();
+    authored_compile_only_host_pin_can_use_an_ordinary_native_cpu();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
