@@ -731,7 +731,7 @@ pub(crate) struct SessionRegionPlanning<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SessionRegionScope {
     General,
-    AuthoredHostPins,
+    AuthoredRestricted,
 }
 
 struct PricedRegionCover {
@@ -1513,7 +1513,7 @@ impl PlacementPlanner {
         let plain_source = crate::hetero::is_plain_region_source(&source);
         let unprepared_source =
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
-        let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
+        let authored_host_pins = scope == SessionRegionScope::AuthoredRestricted;
         // Structural selectors can match nodes introduced by expansion.
         let function_source_with_exact_pins = !unprepared_source && hard.pins_use_source_node_ids();
         let can_audit_host_function_source = function_source_with_exact_pins
@@ -2712,7 +2712,7 @@ impl PlacementPlanner {
             Some(context.weights),
             limits,
             Some(context),
-            SessionRegionScope::AuthoredHostPins,
+            SessionRegionScope::AuthoredRestricted,
         )
     }
 
@@ -2767,7 +2767,7 @@ impl PlacementPlanner {
             })
             .collect();
 
-        let scope = if scope == SessionRegionScope::AuthoredHostPins
+        let scope = if scope == SessionRegionScope::AuthoredRestricted
             && supports_closed_cover_priority(&provider_slots)
         {
             // With no standalone alternative, authored opsets do not change
@@ -2777,26 +2777,18 @@ impl PlacementPlanner {
             scope
         };
         let region_planning = region_planning.filter(|_| {
-            (scope == SessionRegionScope::General
-                || (hard.exclusive.is_none()
-                    && !graph.nodes().is_empty()
-                    && graph.subgraphs().is_empty()
-                    && provider_slots.iter().all(|slot| {
-                        slot.provider.device_id().is_host_accessible()
-                            && resident_device_plugin(slot.provider.as_ref()).is_none()
-                    })
-                    && hard.pins.iter().any(|(_, ep)| {
-                        provider_slots.iter().any(|slot| {
-                            slot.ep == *ep && compile_only_host_compiler(slot.provider.as_ref())
-                        })
-                    })))
-                && self.control.shared_weight_group.is_none()
+            self.control.shared_weight_group.is_none()
                 && nxrt_loader::ep_context_nodes(graph).next().is_none()
                 && !graph
                     .nodes()
                     .values()
                     .any(|node| node.has_runtime_artifact())
         });
+        let general_scope = scope == SessionRegionScope::General;
+        let fixed_device_candidate = |slot: &ProviderPlacement| {
+            (general_scope || slot.provider.requires_closed_source_regions())
+                && resident_device_plugin(slot.provider.as_ref()).is_some()
+        };
         let live_functions = nxrt_executor::contains_model_function_calls(graph);
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
         let budgetable_fixed_source = std::cell::LazyCell::new(|| {
@@ -2805,9 +2797,8 @@ impl PlacementPlanner {
         });
         let mut source_pin_analysis = None;
         let fixed_slot = if region_planning.is_some()
-            && provider_slots
-                .iter()
-                .any(|slot| resident_device_plugin(slot.provider.as_ref()).is_some())
+            && provider_slots.iter().any(fixed_device_candidate)
+            && (general_scope || crate::hetero::is_unprepared_region_source(graph))
             && self.has_supported_region_cover_preferences()
             && (!caller_byte_ceilings || *budgetable_fixed_source)
             && !graph.nodes().is_empty()
@@ -2820,8 +2811,7 @@ impl PlacementPlanner {
             if available.next().is_none() {
                 first.map(|slot| (slot, false))
             } else if provider_slots.iter().any(|slot| {
-                hard.pins.iter().any(|(_, ep)| *ep == slot.ep)
-                    && resident_device_plugin(slot.provider.as_ref()).is_some()
+                hard.pins.iter().any(|(_, ep)| *ep == slot.ep) && fixed_device_candidate(slot)
             }) {
                 match hard.validate_source(graph) {
                     Ok(()) => {
@@ -2867,6 +2857,7 @@ impl PlacementPlanner {
         let unbudgeted_device = |ep| !caller_byte_ceilings && effective_budgets[&ep].is_none();
         let mut fixed_device_analyses = None;
         let assigned_device = if let Some((slot, _)) = fixed_slot
+            && (general_scope || slot.provider.requires_closed_source_regions())
             && let Some(plugin) = resident_device_plugin(slot.provider.as_ref())
             && plugin.host_context().device_id().is_host_accessible()
             && (unbudgeted_device(slot.ep)
@@ -2950,6 +2941,21 @@ impl PlacementPlanner {
         } else {
             None
         };
+        let region_planning = region_planning.filter(|_| {
+            general_scope
+                || (hard.exclusive.is_none()
+                    && !graph.nodes().is_empty()
+                    && graph.subgraphs().is_empty()
+                    && provider_slots.iter().all(|slot| {
+                        slot.provider.device_id().is_host_accessible()
+                            && resident_device_plugin(slot.provider.as_ref()).is_none()
+                    })
+                    && hard.pins.iter().any(|(_, ep)| {
+                        provider_slots.iter().any(|slot| {
+                            slot.ep == *ep && compile_only_host_compiler(slot.provider.as_ref())
+                        })
+                    }))
+        });
         let mut exclusive_host_analyses = None;
         let (declared_cover, priced_analysis) = if assigned_device.is_none()
             && let Some(context) = region_planning
@@ -3144,7 +3150,11 @@ impl PlacementPlanner {
         // and content WeightIds (when WeightStore + SharedWeightGroup are supplied).
         let (selected_cost, analyses, mut resolved_pins, cover_selection) = match priced_analysis {
             Some((cost, analyses, selection)) => (Some(cost), analyses, None, selection),
-            None => match source_pin_analysis.filter(|_| !legalized && declared_cover.is_none()) {
+            None => match source_pin_analysis.filter(|_| {
+                !legalized
+                    && declared_cover.is_none()
+                    && (general_scope || assigned_device.is_some())
+            }) {
                 Some((analyses, pinned)) => (
                     None,
                     analyses,
