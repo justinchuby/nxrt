@@ -1,6 +1,7 @@
 use super::*;
 use onnx_transformers_importer::{
     import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
+    import_ovis25_vision_block_checkpoint,
 };
 
 #[test]
@@ -110,6 +111,116 @@ fn ovis25_patch_stem_preserves_original_affine_kernel_and_bias_rounding() {
         })
         .collect::<Vec<_>>();
     assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&reference));
+}
+
+#[test]
+fn ovis25_vision_block_preserves_separate_qkv_and_float32_attention() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "ovis2_5", "torch_dtype": "bfloat16",
+        "vit_config": {"model_type": "siglip2_navit", "hidden_size": 4, "num_channels": 3,
+            "patch_size": 2, "num_patches": -1, "num_hidden_layers": 2, "num_attention_heads": 1,
+            "intermediate_size": 1, "layer_norm_eps": 0.25, "hidden_act": "gelu_pytorch_tanh", "use_rope": true}
+    });
+    let diag = |gain| {
+        (0..16)
+            .map(|i| if i % 5 == 0 { gain } else { 0. })
+            .collect::<Vec<_>>()
+    };
+    let prefix = "visual_tokenizer.vit.vision_model.encoder.layers";
+    let mut tensors = Vec::new();
+    for (role, shape, value) in [
+        ("layer_norm1.weight", vec![4], vec![1.; 4]),
+        ("layer_norm1.bias", vec![4], vec![0.; 4]),
+        ("layer_norm2.weight", vec![4], vec![1.; 4]),
+        ("layer_norm2.bias", vec![4], vec![0.; 4]),
+        ("self_attn.q_proj.weight", vec![4, 4], diag(1.)),
+        ("self_attn.q_proj.bias", vec![4], vec![0.; 4]),
+        ("self_attn.k_proj.weight", vec![4, 4], diag(-0.5)),
+        ("self_attn.k_proj.bias", vec![4], vec![0.; 4]),
+        ("self_attn.v_proj.weight", vec![4, 4], diag(2.)),
+        ("self_attn.v_proj.bias", vec![4], vec![0.; 4]),
+        ("self_attn.out_proj.weight", vec![4, 4], diag(1.)),
+        ("self_attn.out_proj.bias", vec![4], vec![0.; 4]),
+        ("mlp.fc1.weight", vec![1, 4], vec![0.5, 0., 0., 0.]),
+        ("mlp.fc1.bias", vec![1], vec![0.25]),
+        ("mlp.fc2.weight", vec![4, 1], vec![0.5, -1., 0., 0.25]),
+        ("mlp.fc2.bias", vec![4], vec![0., 0.125, 0., 0.]),
+    ] {
+        tensors.push(SourceTensor {
+            name: format!("{prefix}.1.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(&value),
+        });
+        tensors.push(SourceTensor {
+            name: format!("{prefix}.0.{role}"),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        });
+    }
+    let windows = write_checkpoint(root.path(), &config, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let (graph, weights) = import_ovis25_vision_block_checkpoint(
+        root.path(),
+        1,
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    for tensor in tensors.iter().step_by(2) {
+        let initializer = weights.named_initializer(&tensor.name).unwrap();
+        let weight = initializer.weight();
+        let WeightRef::External {
+            path, offset, dims, ..
+        } = weight
+        else {
+            panic!("expected original external role {}", tensor.name);
+        };
+        assert_eq!(
+            (path, *offset),
+            (&windows[&tensor.name].0, windows[&tensor.name].1)
+        );
+        assert_eq!(dims, &tensor.shape);
+        assert_eq!(weights.bytes(weight).unwrap(), tensor.bytes);
+    }
+    let states = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![3, 4],
+        &voxtral_bf16_bytes(&[3., 1., 0., -1., 0., 2., 3., 1., -2., 1., 0., 4.]),
+    )
+    .unwrap();
+    let cos = Tensor::from_f32(&[3, 2], &[1., 0., 0., 1., 1., 1.]).unwrap();
+    let sin = Tensor::from_f32(&[3, 2], &[0., 1., 1., 0., 0., 0.]).unwrap();
+    let ids = Tensor::from_i64(&[3], &[10, 10, 22]).unwrap();
+    let out = session(graph, weights, "none")
+        .run(&[
+            ("hidden_states", &states),
+            ("rotary_cos", &cos),
+            ("rotary_sin", &sin),
+            ("frame_ids", &ids),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [3, 4]);
+    // Scalar segmented SDPA and tanh GELU oracle. BF16 probabilities would change lanes 1, 2 and 7.
+    let expected = [
+        2.09375,
+        1.3984375,
+        1.59375,
+        -2.0625,
+        1.546875,
+        2.4375,
+        2.9375,
+        -0.824_218_75,
+        -4.53125,
+        1.484375,
+        -0.675_781_25,
+        6.90625,
+    ];
+    assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
 }
 
 #[test]

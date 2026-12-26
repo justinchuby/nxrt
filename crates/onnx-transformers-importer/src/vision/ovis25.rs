@@ -19,7 +19,9 @@ const KEYS: [&str; 2] = [
     "visual_tokenizer.vit.vision_model.embeddings.patch_embedding.bias",
 ];
 
+mod block;
 mod positions;
+pub use block::import_ovis25_vision_block_checkpoint;
 pub use positions::{
     ImportedOvis25Positions, Ovis25PositionInputs, import_ovis25_positions_checkpoint,
 };
@@ -57,6 +59,12 @@ struct Vision {
     image_size: Option<NonZeroUsize>,
     hidden_stride: Option<NonZeroUsize>,
     preserve_original_pe: Option<bool>,
+    num_hidden_layers: Option<NonZeroUsize>,
+    num_attention_heads: Option<NonZeroUsize>,
+    intermediate_size: Option<NonZeroUsize>,
+    layer_norm_eps: Option<f32>,
+    hidden_act: Option<String>,
+    use_rope: Option<bool>,
 }
 
 pub struct ImportedOvis25PatchStem {

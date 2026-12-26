@@ -708,6 +708,10 @@ table to projected patch rows for one image or video grid per invocation.
 Build `grid_hw` and `position_order` with `prepare_inputs`; it checks the
 grid, projected row count and element budget. The graph uses half-pixel
 bicubic resize, then repeats and groups the positions in processor order.
+`import_ovis25_vision_block_checkpoint` imports a selected zero-based
+vision block, preserving separate Q, K and V tensors. Pass positioned
+`hidden_states`, Float32 half-head `rotary_cos` and `rotary_sin`, and
+Int64 `frame_ids` identifying attention segments for that layer.
 
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
 vision tower from its Transformers parent. Feed Float32 flattened
