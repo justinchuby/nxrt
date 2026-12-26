@@ -619,6 +619,14 @@ stored tensors. It returns
 in the configured scale order. It does not run prompt or mask heads or
 advance tracking memory.
 
+`import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
+from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel` with
+`use_repmixer_blocks=false`. Feed Int64 `input_ids` and a binary Int64
+`attention_mask` of shape `[batch, tokens]`. The graph interpolates learned
+positions to `tokens` and returns `last_hidden_state` plus the projected
+`pooler_output` from the first greatest-token-ID position. It does not
+apply the image model's separate prompt projection.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,

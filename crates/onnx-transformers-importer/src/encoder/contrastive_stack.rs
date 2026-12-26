@@ -77,9 +77,25 @@ pub(crate) fn bind_pre_norm_layers(
     hidden: usize,
     intermediate: usize,
 ) -> Result<Vec<Seq2SeqLayer>> {
+    bind_pre_norm_layers_at(
+        roles,
+        &format!("{prefix}encoder.layers"),
+        count,
+        hidden,
+        intermediate,
+    )
+}
+
+pub(super) fn bind_pre_norm_layers_at(
+    roles: &mut Roles<'_>,
+    layers: &str,
+    count: usize,
+    hidden: usize,
+    intermediate: usize,
+) -> Result<Vec<Seq2SeqLayer>> {
     (0..count)
         .map(|i| {
-            let key = |role| format!("{prefix}encoder.layers.{i}.{role}");
+            let key = |role| format!("{layers}.{i}.{role}");
             Ok(Seq2SeqLayer {
                 self_attention: AttentionWeights {
                     query: roles.linear(&key("self_attn.q_proj"), hidden, hidden, true)?,

@@ -1,8 +1,129 @@
 use super::*;
+use onnx_transformers_importer::import_sam3_lite_text_encoder_checkpoint;
 use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
     import_sam3_vit_patch_stem_checkpoint,
 };
+
+#[test]
+fn sam3_lite_text_rejects_repmixer_in_transformer_only_route() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({"model_type":"sam3_lite_text","text_config":{"use_repmixer_blocks":true}});
+    fs::write(root.path().join("config.json"), config.to_string()).unwrap();
+    let error = import_sam3_lite_text_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .err()
+    .expect("RepMixer must not be interpreted as a transformer");
+    assert!(error.to_string().contains("RepMixer blocks"), "{error:#}");
+}
+
+#[test]
+fn sam3_lite_text_interpolates_positions_and_pools_first_maximum_token() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({"model_type":"sam3_lite_text_text_model","architectures":["Sam3LiteTextTextModel"],
+        "vocab_size":3,"hidden_size":2,"intermediate_size":2,"projection_dim":1,
+        "num_hidden_layers":1,"num_attention_heads":1,"max_position_embeddings":3,
+        "layer_norm_eps":0.25,"use_repmixer_blocks":false});
+    let mut tensors = Vec::new();
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    add(
+        "embeddings.token_embedding.weight",
+        &[3, 2],
+        &[0., 0., 1., -1., 2., -2.],
+    );
+    add(
+        "embeddings.position_embedding.position_embedding",
+        &[1, 1, 3, 2],
+        &[0., 0., 2., -2., 6., -6.],
+    );
+    for norm in [
+        "layers.0.layer_norm1",
+        "layers.0.layer_norm2",
+        "final_layer_norm",
+    ] {
+        add(&format!("{norm}.weight"), &[2], &[1.; 2]);
+        add(&format!("{norm}.bias"), &[2], &[0.; 2]);
+    }
+    for role in [
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.out_proj",
+        "mlp.fc1",
+        "mlp.fc2",
+    ] {
+        let weight = if matches!(role, "self_attn.v_proj" | "self_attn.out_proj") {
+            [1., 0., 0., 1.]
+        } else {
+            [0.; 4]
+        };
+        add(&format!("layers.0.{role}.weight"), &[2, 2], &weight);
+        add(&format!("layers.0.{role}.bias"), &[2], &[0.; 2]);
+    }
+    add("projection.weight", &[1, 2], &[2., 0.]);
+    write_checkpoint(root.path(), &config, &tensors, true);
+    let m = import_sam3_lite_text_encoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mut native = session(m.graph, m.weights, "none");
+    let norm = |x: f32| x / (x * x + 0.25).sqrt();
+    for (ids, positions, mask) in [
+        (&[1, 2][..], &[0.5, 5.][..], &[1, 1][..]),
+        (&[2, 1, 2, 0], &[0., 1.25, 3.5, 6.], &[0, 1, 1, 0]),
+    ] {
+        let hidden = ids
+            .iter()
+            .zip(positions)
+            .map(|(&id, &pos)| id as f32 + pos)
+            .collect::<Vec<_>>();
+        let mean = hidden
+            .iter()
+            .zip(mask)
+            .filter(|(_, keep)| **keep != 0)
+            .map(|(&x, _)| norm(x))
+            .sum::<f32>()
+            / mask.iter().sum::<i64>() as f32;
+        let expected = hidden
+            .into_iter()
+            .map(|x| norm(x + mean))
+            .collect::<Vec<_>>();
+        let pos = ids
+            .iter()
+            .position(|id| Some(id) == ids.iter().max())
+            .unwrap();
+        let tokens = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
+        let mask = Tensor::from_i64(&[1, ids.len()], mask).unwrap();
+        let out = native
+            .run(&[("input_ids", &tokens), ("attention_mask", &mask)])
+            .unwrap();
+        assert_eq!(out[0].shape, [1, ids.len(), 2]);
+        near(
+            &out[0].to_vec_f32(),
+            &expected.iter().flat_map(|&x| [x, -x]).collect::<Vec<_>>(),
+            "LiteText masked bidirectional features",
+        );
+        assert_eq!(out[1].shape, [1, 1]);
+        near(
+            &out[1].to_vec_f32(),
+            &[2. * expected[pos]],
+            "LiteText first greatest-token pool",
+        );
+    }
+}
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {
     let cfg = json!({"model_type":"sam3_vit_model","image_size":3,"patch_size":1,

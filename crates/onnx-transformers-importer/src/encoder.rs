@@ -20,6 +20,7 @@ pub(crate) mod mpnet;
 pub(crate) mod postnorm_rotary;
 pub(crate) mod roberta;
 pub(crate) mod roformer;
+pub(crate) mod sam3_lite_text;
 pub(crate) mod siglip_text;
 pub(crate) mod squeezebert;
 pub(crate) mod xlm;

@@ -37,6 +37,10 @@ pub enum AbsolutePositions {
         weight: String,
         offset: usize,
     },
+    /// Resize a learned `[1, 1, rows, hidden]` table only along its position axis.
+    Interpolated {
+        weight: String,
+    },
     /// Fairseq-style frequencies in sin-then-cos order. Padded token rows
     /// are zero; the other positions start at `pad_id + 1`.
     CountedSinusoidal {
@@ -243,10 +247,44 @@ impl AbsoluteSequence {
     ) -> Result<(Value, Value)> {
         let (ids, hidden) = self.encode_tokens(graph, encoder, true)?;
         let mut op = graph.ops();
+        let pooled = Self::pool_text(&mut op, &ids, &hidden, pool, projection)?;
+        Ok((hidden, pooled))
+    }
+
+    /// Build bidirectional masked text features and a projected token readout.
+    pub fn build_bidirectional_pooled_text(
+        &self,
+        encoder: &EncoderStack,
+        pool: TokenPool,
+        projection: &LinearWeights,
+        limits: Limits,
+    ) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("bidirectional_pooled_text");
+        let (ids, hidden) = self.encode_tokens(&mut graph, encoder, false)?;
+        let pooled = Self::pool_text(
+            &mut graph.ops(),
+            &ids,
+            &hidden,
+            pool,
+            Some(&self.linear(projection)?),
+        )?;
+        graph.output("last_hidden_state", &hidden)?;
+        graph.output("pooler_output", &pooled)?;
+        graph.finish()
+    }
+
+    fn pool_text(
+        op: &mut OpBuilder<'_>,
+        ids: &Value,
+        hidden: &Value,
+        pool: TokenPool,
+        projection: Option<&Linear>,
+    ) -> Result<Value> {
         let candidates = match pool {
-            TokenPool::GreatestTokenId => ids,
+            TokenPool::GreatestTokenId => ids.clone(),
             TokenPool::FirstMatch { token_id } => {
-                let matched = op.onnx("Equal", &[(&ids).into(), Input::I64(token_id)], &[])?;
+                let matched = op.onnx("Equal", &[ids.into(), Input::I64(token_id)], &[])?;
                 op.cast(&matched, DataType::Int64)?
             }
         };
@@ -261,15 +299,14 @@ impl AbsoluteSequence {
         )?;
         let pooled = op.onnx(
             "GatherND",
-            &[(&hidden).into(), (&index).into()],
+            &[hidden.into(), (&index).into()],
             &[("batch_dims", Attribute::Int(1))],
         )?;
-        let pooled = if let Some(projection) = projection {
-            projection.forward(&mut op, pooled)?
+        if let Some(projection) = projection {
+            projection.forward(op, pooled)
         } else {
-            pooled
-        };
-        Ok((hidden, pooled))
+            Ok(pooled)
+        }
     }
 
     fn encode_tokens(
@@ -538,6 +575,14 @@ impl AbsoluteSequence {
                 let indices = op.onnx("Add", &[(&positions).into(), Input::I64(offset)], &[])?;
                 read_parameter_rows(op, &self.parameter(weight)?, &indices, FLOAT)?
             }
+            AbsolutePositions::Interpolated { weight } => {
+                if cached.is_some() {
+                    return Err(invalid(
+                        "interpolated positions depend on the full input; use a stateless text graph",
+                    ));
+                }
+                self.interpolate_positions(op, ids, weight)?
+            }
             AbsolutePositions::CountedSinusoidal { pad_id } => {
                 self.counted_sinusoidal(op, ids, *pad_id, cached)?
             }
@@ -552,6 +597,64 @@ impl AbsoluteSequence {
         } else {
             Ok(x)
         }
+    }
+
+    fn interpolate_positions(
+        &self,
+        op: &mut OpBuilder<'_>,
+        ids: &Value,
+        weight: &str,
+    ) -> Result<Value> {
+        let parameter = self.parameter(weight)?;
+        let [1, 1, rows, width] = *parameter.binding().logical_shape.as_slice() else {
+            return Err(invalid(
+                "interpolated positions require a [1, 1, rows, hidden] table",
+            ));
+        };
+        let rows = i64::try_from(rows).map_err(|_| invalid("position rows must fit ONNX Int64"))?;
+        let width =
+            i64::try_from(width).map_err(|_| invalid("position width must fit ONNX Int64"))?;
+        if rows == 0 || width as usize != self.hidden {
+            return Err(invalid(
+                "use a nonempty position table with the embedding's hidden width",
+            ));
+        }
+        let table = read_parameter(op, &parameter, FLOAT)?;
+        let table = op.reshape_to(&table, &[rows, width])?;
+        let length = dimension(op, ids, 1)?;
+        let index = op.onnx(
+            "Range",
+            &[Input::I64(0), (&length).into(), Input::I64(1)],
+            &[],
+        )?;
+        let length = op.cast(&length, FLOAT)?;
+        let index = op.cast(&index, FLOAT)?;
+        // Keep half-pixel coordinates in the source's Float32 arithmetic.
+        let scale = op.onnx("Div", &[Input::F32(rows as f32), (&length).into()], &[])?;
+        let shifted = op.onnx("Add", &[(&index).into(), Input::F32(0.5)], &[])?;
+        let shifted = op.mul(&shifted, &scale)?;
+        let shifted = op.onnx("Sub", &[(&shifted).into(), Input::F32(0.5)], &[])?;
+        let shifted = op.onnx(
+            "Clip",
+            &[
+                (&shifted).into(),
+                Input::F32(0.),
+                Input::F32((rows - 1) as f32),
+            ],
+            &[],
+        )?;
+        let floor = op.unary("Floor", &shifted)?;
+        let frac = op.sub(&shifted, &floor)?;
+        let frac = unsqueeze(op, &frac, &[1])?;
+        let rest = op.onnx("Sub", &[Input::F32(1.), (&frac).into()], &[])?;
+        let low = op.cast(&floor, DataType::Int64)?;
+        let high = op.onnx("Add", &[(&low).into(), Input::I64(1)], &[])?;
+        let high = op.onnx("Min", &[(&high).into(), Input::I64(rows - 1)], &[])?;
+        let a = op.onnx("Gather", &[(&table).into(), (&low).into()], &[])?;
+        let b = op.onnx("Gather", &[(&table).into(), (&high).into()], &[])?;
+        let a = op.mul(&a, &rest)?;
+        let b = op.mul(&b, &frac)?;
+        op.add(&a, &b)
     }
 
     fn sequential_sinusoidal(&self, op: &mut OpBuilder<'_>, positions: &Value) -> Result<Value> {
