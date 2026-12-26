@@ -558,6 +558,7 @@ pub fn sdpa_decode_row_accessor<'a>(
         None,
         exp,
         head_sink,
+        None,
         output,
         &mut [],
         &mut Vec::new(),
@@ -586,6 +587,7 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
     bias: Option<ScoreBias<'_>>,
     exp: SoftmaxExp,
     head_sink: Option<f32>,
+    log_normalizer: Option<&mut f32>,
     output: &mut [f32],
     scratch: &mut [f32],
     scores: &mut Vec<f32>,
@@ -611,12 +613,27 @@ pub fn try_sdpa_decode_row_accessor<'a, E>(
         max = max.max(sink);
     }
     let mut sum = 0.0f32;
+    // Reuse the exponentials. Keep the original FP32 accumulation for
+    // context and a wider sum for long reductions only when requested.
+    let mut total = 0.0f64;
     for score in scores.iter_mut() {
         *score = exp.exp(*score - max);
         sum += *score;
+        if log_normalizer.is_some() {
+            total += f64::from(*score);
+        }
     }
     if let Some(sink) = head_sink {
-        sum += exp.exp(sink - max);
+        let term = exp.exp(sink - max);
+        sum += term;
+        total += f64::from(term);
+    }
+    if let Some(out) = log_normalizer {
+        *out = if max.is_finite() {
+            (f64::from(max) + total.ln()) as f32
+        } else {
+            max
+        };
     }
     if sum > 0.0 {
         for score in scores.iter_mut() {

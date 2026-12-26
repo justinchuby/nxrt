@@ -50,12 +50,19 @@ enum Visibility {
 
 impl Visibility {
     fn resolve(region: &KvRowRegion) -> Result<(Self, KvAttentionOptions)> {
-        let (mut options, _) = region
+        let mut options = region
             .reader_options()
             .next()
-            .context("paged replica requires a reader, use a direct append for write-only state")?;
+            .context("paged replica requires a reader, use a direct append for write-only state")?
+            .attention;
         let mut compact = true;
-        for (reader, score) in region.reader_options() {
+        for rule in region.reader_options() {
+            let reader = rule.attention;
+            let score = rule.score;
+            ensure!(
+                !rule.log_normalizer,
+                "the compiled replica cannot return log normalizers, use InvocationSession"
+            );
             ensure!(
                 matches!(score, None | Some(KvScoreKind::SharedVisibility)),
                 "the compiled replica supports only head-shared Boolean masks, use InvocationSession for other score operands"

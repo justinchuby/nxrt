@@ -34,7 +34,17 @@ enum History {
 struct Reader {
     query: String,
     score: ScoreSource,
+    log_normalizer: bool,
     options: KvAttentionOptions,
+}
+
+/// Requirements of one reader, including observable reductions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KvReaderOptions {
+    pub attention: KvAttentionOptions,
+    pub score: Option<KvScoreKind>,
+    /// Emit [1,Hq,U,1] logsumexp over masked scores after this context.
+    pub log_normalizer: bool,
 }
 
 /// One reader of the observed version. Several readers may share a mask.
@@ -43,6 +53,7 @@ pub struct KvQueryRow<'a> {
     pub values: &'a [f32],
     pub options: KvAttentionOptions,
     pub score: KvScore<'a>,
+    pub log_normalizer: bool,
 }
 
 /// A proven whole region. Inputs are FP32 rows and optional score operands, with the
@@ -99,7 +110,18 @@ impl KvRowRegion {
     }
 
     fn closed(g: &Graph, plan: Arc<KvPlan>) -> Option<Self> {
-        if !g.initializers().is_empty() {
+        // Auxiliary score reductions require the invocation partition's proof.
+        if !g.initializers().is_empty()
+            || plan.operations().iter().any(|op| {
+                matches!(
+                    op,
+                    KvOp::Attention {
+                        scores: Some(_),
+                        ..
+                    }
+                )
+            })
+        {
             return None;
         }
         Self::prove(
@@ -211,15 +233,17 @@ impl KvRowRegion {
         let mut heads = None;
         let mut query_ports = HashSet::new();
         for &output in &outputs[..readers] {
-            let (query, mask, options) = reads.iter().find_map(|op| match op {
+            let (query, mask, options, log_normalizer) = reads.iter().find_map(|op| match op {
                 KvOp::Attention {
                     state,
                     query,
                     mask,
                     options,
-                    scores: None,
+                    scores,
                     output: y,
-                } if state == observed && *y == output => Some((*query, *mask, *options)),
+                } if state == observed && *y == output => {
+                    Some((*query, *mask, *options, scores.is_some()))
+                }
                 _ => None,
             })?;
             if !inputs.contains(&query)
@@ -236,6 +260,7 @@ impl KvRowRegion {
             }
             queries.push(Reader {
                 query: name(query)?,
+                log_normalizer,
                 options,
                 score,
             });
@@ -248,7 +273,11 @@ impl KvRowRegion {
             Some(KvSource::Tensors(_)) => 2,
         };
         let extents = reader_extents(g, &outputs[..readers]);
-        if nodes.len() != append_nodes + readers + extents.len() + bias_nodes
+        let reductions = queries
+            .iter()
+            .filter(|reader| reader.log_normalizer)
+            .count();
+        if nodes.len() != append_nodes + readers + extents.len() + bias_nodes + reductions
             || inputs.len()
                 != past.len() + step.map_or(0, |s| s.len()) + query_ports.len() + mask_ports.len()
         {
@@ -319,12 +348,14 @@ impl KvRowRegion {
         self.queries.len()
     }
 
-    /// One requirement per context output, in output order. Providers must
-    /// implement each pair. A linear bias has no public mask input.
-    pub fn reader_options(
-        &self,
-    ) -> impl Iterator<Item = (KvAttentionOptions, Option<KvScoreKind>)> + '_ {
-        self.queries.iter().map(|q| (q.options, q.score.kind()))
+    /// One requirement per context output. A provider must implement the
+    /// complete set, including any reduced score outputs.
+    pub fn reader_options(&self) -> impl Iterator<Item = KvReaderOptions> + '_ {
+        self.queries.iter().map(|q| KvReaderOptions {
+            attention: q.options,
+            score: q.score.kind(),
+            log_normalizer: q.log_normalizer,
+        })
     }
 
     /// Distinguish an FP32 score operand from a query or append row.
@@ -372,6 +403,11 @@ impl KvRowRegion {
         value_width: usize,
         inputs: KvRowInputs<'a>,
     ) -> Result<BoundKvRows<'a>, String> {
+        if self.queries.iter().any(|q| q.log_normalizer) {
+            return Err(error(
+                "standalone KV steps return contexts only, use InvocationSession for log normalizers",
+            ));
+        }
         self.bind_chunk(
             KvHistory {
                 batch: 1,
@@ -530,6 +566,7 @@ impl KvRowRegion {
                     Ok(KvQueryRow {
                         values: row(&reader.query)?,
                         options: reader.options,
+                        log_normalizer: reader.log_normalizer,
                         score,
                     })
                 })
@@ -575,6 +612,16 @@ impl<'a> BoundKvRows<'a> {
     pub fn context_len(&self) -> usize {
         self.context_len
     }
+    /// FP32 result order shared by the kernel, completion validator and
+    /// tensor wiring. The checked context extent bounds both products.
+    pub fn output_shapes(&self) -> impl Iterator<Item = [usize; 4]> + '_ {
+        let heads = self.region.query_heads();
+        self.queries.iter().flat_map(move |reader| {
+            std::iter::once([1, heads, self.count, self.value_width])
+                .chain(reader.log_normalizer.then_some([1, heads, self.count, 1]))
+        })
+    }
+
     /// Physical row count of the observed version, before masking.
     pub fn read_len(&self) -> usize {
         self.read_len

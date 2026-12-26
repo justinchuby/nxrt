@@ -402,3 +402,36 @@ fn widening_proves_only_immutable_matching_operands() {
     assert_eq!(prove(DataType::Float32, 4, 8, false), None);
     assert_eq!(prove(DataType::Float32, 4, 4, true), None);
 }
+
+/// Return the original score operand for a reduction of exactly the last
+/// axis. Geometry proofs and row fusion share this check. Only the latter
+/// requires exclusive ownership of the score matrix.
+pub(super) fn reduced_scores(g: &Graph, result: ValueId) -> Option<ValueId> {
+    let n = node(g, result, "ReduceLogSumExp")?;
+    let [Some(scores), Some(axis)] = n.inputs() else {
+        return None;
+    };
+    if !n
+        .attributes
+        .iter()
+        .all(|(k, v)| k == "keepdims" && v.as_int() == Some(1))
+    {
+        return None;
+    }
+    let WeightRef::Inline(w) = immutable(g, *axis)? else {
+        return None;
+    };
+    if w.dtype != DataType::Int64
+        || w.dims != [1]
+        || !matches!(
+            i64::from_le_bytes(w.data.as_slice().try_into().ok()?),
+            -1 | 3
+        )
+    {
+        return None;
+    }
+    let [b, h, u, _] = g.value(*scores).tensor_shape()?[..] else {
+        return None;
+    };
+    (g.value(result).tensor_shape()?.as_slice() == [b, h, u, Dim::Static(1)]).then_some(*scores)
+}

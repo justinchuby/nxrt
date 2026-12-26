@@ -86,7 +86,8 @@ impl<'g> KvTensorStage<'g> {
             // Export a shared residual at its first computation only.
             for value in node.output_values() {
                 if !requested.contains(&value)
-                    && g.consumers(value).iter().any(|id| !owned.contains(id))
+                    && (g.value(value).is_graph_output()
+                        || g.consumers(value).iter().any(|id| !owned.contains(id)))
                 {
                     exports.push(value);
                 }

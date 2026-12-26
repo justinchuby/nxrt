@@ -15,6 +15,7 @@ pub(super) struct Rows {
     waves: Vec<Wave>,
     consumers: Option<TensorStage>,
     chunks: bool,
+    direct: bool,
 }
 
 struct Wave {
@@ -29,7 +30,7 @@ struct Group {
     successor_port: Option<usize>,
     // A context consumed by a replacement must stay available until all
     // tuple checks finish. Otherwise write directly into the named result.
-    context_ports: Vec<Option<usize>>,
+    result_ports: Vec<Option<usize>>,
 }
 
 struct Operands<'a> {
@@ -171,6 +172,17 @@ impl Rows {
             .enumerate()
             .map(|(index, port)| (port.id, index))
             .collect::<HashMap<_, _>>();
+        // A public tensor produced before the reader must survive until
+        // all outputs are collected, even for a single wave.
+        let direct = partition.replacements.is_empty()
+            && partition.consumers.is_none()
+            && partition.waves.len() == 1
+            && partition.waves[0].projections.as_ref().is_none_or(|stage| {
+                !stage
+                    .outputs()
+                    .iter()
+                    .any(|id| output_index.contains_key(id))
+            });
         let groups = offer
             .compile_all(regions)?
             .into_iter()
@@ -178,8 +190,8 @@ impl Rows {
             .map(|(program, wiring)| Group {
                 program,
                 successor_port: wiring.successor.map(|id| output_index[&id]),
-                context_ports: wiring
-                    .contexts
+                result_ports: wiring
+                    .outputs
                     .iter()
                     .map(|id| output_index.get(id).copied())
                     .collect(),
@@ -206,6 +218,7 @@ impl Rows {
             waves,
             consumers,
             chunks,
+            direct,
         }))
     }
 
@@ -238,8 +251,7 @@ impl Rows {
     ) -> Result<InvocationOutputs> {
         let mut computed = HashMap::new();
         let mut result = InvocationOutputs::default();
-        let direct =
-            self.replacements.is_empty() && self.consumers.is_none() && self.waves.len() == 1;
+        let direct = self.direct;
         for wave in &mut self.waves {
             if let Some(stage) = &mut wave.projections {
                 let rows = stage.run(|op| operand(op, feeds, states, &computed))?;
@@ -267,17 +279,12 @@ impl Rows {
                     let index = group.successor_port.expect("proven append output");
                     result.states.insert(outputs[index].name.clone(), next);
                 }
-                let shape = [
-                    1,
-                    bound.region().query_heads(),
-                    count.get(),
-                    bound.value_width(),
-                ];
-                for ((&id, port), data) in wiring
-                    .contexts
+                for (((&id, port), data), shape) in wiring
+                    .outputs
                     .iter()
-                    .zip(&group.context_ports)
+                    .zip(&group.result_ports)
                     .zip(contexts)
+                    .zip(bound.output_shapes())
                 {
                     let tensor = Tensor::from_f32(&shape, &data)?;
                     if !direct {

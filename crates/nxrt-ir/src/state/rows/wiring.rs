@@ -7,8 +7,8 @@ pub struct KvRowWiring {
     pub history: ValueId,
     /// Absent for a borrow of an incoming version.
     pub successor: Option<ValueId>,
-    /// In kernel result order, including rows only consumed by a replacement.
-    pub contexts: Vec<ValueId>,
+    /// Each context followed by its optional log normalizer, in kernel order.
+    pub outputs: Vec<ValueId>,
     /// Bind only the operands consumed by this reader group.
     pub feeds: Vec<String>,
     pub projections: Vec<(String, ValueId)>,
@@ -56,7 +56,7 @@ impl NativeStateGraph {
 impl<'g> KvRowPartition<'g> {
     pub(in crate::state) fn prepare(g: &'g Graph, plan: &NativeStatePlan) -> Option<Self> {
         let kv = plan.kv.clone()?;
-        let groups = group::RowGroup::split(&kv)?;
+        let groups = group::RowGroup::split(g, &kv)?;
         let mut names = g
             .inputs()
             .iter()
@@ -81,7 +81,7 @@ impl<'g> KvRowPartition<'g> {
                 }
                 results.insert(id);
             }
-            for &id in &group.contexts {
+            for &id in &group.outputs {
                 results.insert(id);
             }
         }
@@ -151,6 +151,11 @@ impl<'g> KvRowPartition<'g> {
             } else {
                 let stage = KvTensorStage::extract(g, &sources, &needed, &mut claimed)?;
                 for &id in stage.outputs() {
+                    // A public intermediate may already be produced by
+                    // a projection wave. Never extract it a second time.
+                    if public.contains(&id) {
+                        results.insert(id);
+                    }
                     sources.insert(id, KvRowOperand::Computed(id));
                 }
                 Some(stage)
@@ -158,7 +163,7 @@ impl<'g> KvRowPartition<'g> {
             let start = regions.len();
             for group in batch {
                 let (region, wiring) = group.prove(g, &kv, &mut claimed, &sources)?;
-                for &id in &wiring.contexts {
+                for &id in &wiring.outputs {
                     sources.insert(id, KvRowOperand::Computed(id));
                 }
                 regions.push((region, wiring));

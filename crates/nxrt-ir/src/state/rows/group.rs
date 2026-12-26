@@ -4,7 +4,7 @@ use super::*;
 pub(super) struct RowGroup {
     pub history: KvSource,
     pub successor: Option<KvSource>,
-    pub contexts: Vec<ValueId>,
+    pub outputs: Vec<ValueId>,
     pub inputs: Vec<ValueId>,
     ops: Vec<KvOp<KvSource>>,
     biases: Vec<ValueId>,
@@ -15,7 +15,7 @@ impl RowGroup {
     /// Group readers by the exact version they observe. A borrowed input
     /// and its private append may both be read, in either dependency order.
     /// Only direct appends to caller-owned inputs can be staged here.
-    pub(super) fn split(plan: &KvPlan) -> Option<Vec<Self>> {
+    pub(super) fn split(g: &Graph, plan: &KvPlan) -> Option<Vec<Self>> {
         let mut roots = HashMap::new();
         let mut by_version = HashMap::new();
         let mut groups = Vec::<Self>::new();
@@ -34,19 +34,14 @@ impl RowGroup {
                     groups.push(Self {
                         history: past,
                         successor: Some(next),
-                        contexts: Vec::new(),
+                        outputs: Vec::new(),
                         biases: Vec::new(),
                         views: Vec::new(),
                         inputs: step.to_vec(),
                         ops: vec![*roots.get(&past)?, op],
                     });
                 }
-                KvOp::Attention {
-                    state,
-                    scores: None,
-                    ..
-                }
-                | KvOp::Read { state, .. } => {
+                KvOp::Attention { state, .. } | KvOp::Read { state, .. } => {
                     let index = if let Some(&index) = by_version.get(&state) {
                         index
                     } else {
@@ -54,7 +49,7 @@ impl RowGroup {
                         groups.push(Self {
                             history: state,
                             successor: None,
-                            contexts: Vec::new(),
+                            outputs: Vec::new(),
                             biases: Vec::new(),
                             views: Vec::new(),
                             inputs: Vec::new(),
@@ -69,6 +64,7 @@ impl RowGroup {
                         KvOp::Attention {
                             query,
                             mask,
+                            scores,
                             output,
                             ..
                         } => {
@@ -80,7 +76,14 @@ impl RowGroup {
                                     group.inputs.push(id);
                                 }
                             }
-                            group.contexts.push(output);
+                            group.outputs.push(output);
+                            if let Some((id, mode)) = scores {
+                                if mode != KvScoreMode::Masked {
+                                    return None;
+                                }
+                                group.views.push(id);
+                                group.outputs.push(log_normalizer(g, id)?);
+                            }
                         }
                         _ => unreachable!(),
                     }
@@ -127,7 +130,15 @@ impl RowGroup {
         }
         // Fused Attention produces the context and both successor lanes.
         // Count its producer once, but never share a node across groups.
-        let mut nodes = super::reader_extents(g, &self.contexts);
+        let mut contexts = self
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                KvOp::Attention { output, .. } => Some(*output),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let mut nodes = super::reader_extents(g, &contexts);
         // Only a proven per-key recipe can own a KVRead. The graph-wide
         // coverage check rejects unused reads. A second stage or public
         // output needing any intermediate would claim the same nodes twice.
@@ -139,7 +150,7 @@ impl RowGroup {
             return None;
         }
         let exports = self.successor.as_ref().map_or(&[][..], KvSource::ports);
-        for &id in exports.iter().chain(&self.contexts) {
+        for &id in exports.iter().chain(&self.outputs) {
             let node = g.value(id).producer()?;
             if claimed.insert(node) {
                 nodes.push(node);
@@ -156,7 +167,7 @@ impl RowGroup {
             self.ops,
             self.inputs
                 .iter()
-                .chain(&self.contexts)
+                .chain(&contexts)
                 .chain(&self.biases)
                 .chain(&self.views)
                 .copied()
@@ -168,21 +179,36 @@ impl RowGroup {
                 ),
         )?;
         let mut inputs = self.inputs;
-        let mut outputs = self.contexts;
-        let contexts = outputs.len();
+
         inputs.extend_from_slice(self.history.ports());
-        outputs.extend_from_slice(exports);
-        let region = KvRowRegion::prove(g, local, &inputs, &outputs, nodes, fields, bias_count)?;
-        outputs.truncate(contexts);
+        contexts.extend_from_slice(exports);
+        let region = KvRowRegion::prove(g, local, &inputs, &contexts, nodes, fields, bias_count)?;
         Some((
             region,
             KvRowWiring {
                 history: self.history.anchor(),
                 successor: self.successor.map(KvSource::anchor),
-                contexts: outputs,
+                outputs: self.outputs,
                 feeds,
                 projections,
             },
         ))
     }
+}
+
+/// The softmax denominator describes the masked scores only. Its log
+/// reduction can replace the whole score matrix exactly when the key axis
+/// is the sole reduction and nobody observes the unreduced scores.
+fn log_normalizer(g: &Graph, scores: ValueId) -> Option<ValueId> {
+    if g.value(scores).is_graph_output() {
+        return None;
+    }
+    let [(id, 0)] = g.uses(scores)[..] else {
+        return None;
+    };
+    let n = g.node(id);
+    let [Some(output)] = n.outputs() else {
+        return None;
+    };
+    (projection::reduced_scores(g, *output)? == scores).then_some(*output)
 }

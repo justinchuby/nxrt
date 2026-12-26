@@ -1722,10 +1722,30 @@ attention so eligible graphs can run directly against pages.
 Mode 0 (default) returns scaled QKᵀ, 1 returns capped scores, 2 includes
 the mask and additive bias, and 3 returns softmax probabilities. A mode
 attribute requires a score output. The context is identical at all stages.
-For a learned zero-value sink, multiply the ordinary context by
-`sigmoid(logsumexp(masked_scores, -1) - sink_logit)` per head. The current
-fallback materializes `4 × B × Hq × U × L` score bytes when requested.
-Ordinary readers omit this output and keep the direct paged path when eligible.
+A learned zero-value sink changes the denominator of the softmax.
+The model can express it with ordinary tensor operations.
+
+```text
+KVAttention ─── context ─────────────────────────────────────┐
+    └─ masked scores → ReduceLogSumExp(axis=-1, keepdims=1)  │
+                             └─ Sub(sink) → Sigmoid ──────→ Mul → next layer
+```
+
+The CPU row kernel reuses the maximum and shifted exponentials to return
+`max + log(sum)` alongside the context. A fully hidden row gives a zero
+context and negative infinity for the reduction. The gate stays in the
+tensor stage. Other consumers can use the same reduction, including a
+public output. A projected intermediate that also feeds the next layer
+remains live through output collection.
+
+The reduction must be the sole consumer of private mode-2 scores, preserve
+rank and use the constant key axis (3 or −1). Otherwise tensor execution
+preserves the requested outputs. A full FP32 score tensor occupies
+`4 × B × Hq × U × L` bytes. For a single lane, two heads, three queries
+and 8192 keys that is 196,608 bytes. The
+[direct read](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
+returns six FP32 normalizers (24 bytes) and retains one row of score
+scratch. It visits the same keys and values once per query row.
 
 Batch, head counts, widths and query length must be positive. Use a public
 mask input or a [proven key bias](#scores-and-padding). Indexed banks and quantized caches use standard tensor
@@ -2732,7 +2752,11 @@ reads. It excludes COW, storage traffic and explicit export.
 At dispatch the caller supplies a compatible sequence, FP32 page store and
 named contiguous rows. Batch, step and query length must be one.
 Probe `region.reader_options()` in context output order. Each item
-pairs visibility, scale and softcap with an optional `KvScoreKind`.
+pairs visibility, scale and softcap with an optional `KvScoreKind` and
+a `log_normalizer` requirement. The invocation partition binds reductions
+via `bind_chunk`. Standalone steps accept contexts only. Each context
+[1,Hq,U,Dv] is immediately followed by its requested normalizer [1,Hq,U,1].
+`BoundKvRows::output_shapes()` defines the order for completion validation.
 Decline the region if any reader requires an unsupported combination.
 `mask_inputs()` only counts distinct explicit inputs. A linear term
 can apply even when this count is zero.
