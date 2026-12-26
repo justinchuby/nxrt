@@ -1,6 +1,7 @@
 use super::*;
 use onnx_transformers_importer::{
-    import_llava_onevision15_merger_checkpoint, import_llava_onevision15_patch_stem_checkpoint,
+    import_llava_onevision15_frame_prelude_checkpoint, import_llava_onevision15_merger_checkpoint,
+    import_llava_onevision15_patch_stem_checkpoint,
 };
 
 #[test]
@@ -74,6 +75,110 @@ fn llava_onevision15_patch_stem_keeps_original_spatial_kernel_and_row_order() {
         })
         .collect::<Vec<_>>();
     assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
+}
+
+#[test]
+fn llava_onevision15_frame_prelude_packs_class_rows_and_learned_angles() {
+    let root = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model_type": "llava_onevision1_5", "torch_dtype": "bfloat16",
+        "vision_config": {"model_type": "rice_vit", "hidden_size": 4, "num_heads": 1,
+            "in_channels": 3, "patch_size": 2, "layer_norm_eps": 0.25}
+    });
+    let class = [2., -1., 4., 1.];
+    let angles = [0.5_f32, -1.25];
+    let scale = [0.5, 2., 1., 0.25];
+    let bias = [0., 0.25, -0.125, 1.];
+    let mut tensors = Vec::new();
+    for (i, (role, shape, data)) in [
+        ("class_embedding", vec![4], class.as_slice()),
+        ("class_pos_emb", vec![1, 2], angles.as_slice()),
+        ("pre_layernorm.weight", vec![4], scale.as_slice()),
+        ("pre_layernorm.bias", vec![4], bias.as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        tensors.push(SourceTensor {
+            name: format!("visual.{role}"),
+            shape,
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(data),
+        });
+        tensors.push(SourceTensor {
+            name: format!("visual.unrelated.{i}"),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        });
+    }
+    let windows = write_checkpoint(root.path(), &config, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let (graph, weights) = import_llava_onevision15_frame_prelude_checkpoint(
+        root.path(),
+        admission.clone(),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 1);
+    for tensor in tensors.iter().step_by(2) {
+        let initializer = weights.named_initializer(&tensor.name).unwrap();
+        let weight = initializer.weight();
+        let WeightRef::External {
+            path, offset, dims, ..
+        } = weight
+        else {
+            panic!("expected original prelude tensor {}", tensor.name);
+        };
+        assert_eq!(
+            (path, *offset),
+            (&windows[&tensor.name].0, windows[&tensor.name].1)
+        );
+        assert_eq!(dims, &tensor.shape);
+        assert_eq!(weights.bytes(weight).unwrap(), tensor.bytes);
+    }
+    let rows = [[1., 3., 2., 0.], [0., 2., 2., 0.], [-1., 0., 1., 2.]];
+    let hidden = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![3, 4],
+        &voxtral_bf16_bytes(rows.as_flattened()),
+    )
+    .unwrap();
+    let cos_rows = [[1., 1.], [0.75, 0.5], [0.25, 0.125]];
+    let sin_rows = [[0., 0.], [0.25, -0.5], [-0.75, 0.5]];
+    let cos = Tensor::from_f32(&[3, 2], cos_rows.as_flattened()).unwrap();
+    let sin = Tensor::from_f32(&[3, 2], sin_rows.as_flattened()).unwrap();
+    let map = [0i64, 1, 2, 0, 3].map(i64::to_le_bytes);
+    let map = Tensor::from_raw(DataType::Int64, vec![5], map.as_flattened()).unwrap();
+    let out = session(graph, weights, "none")
+        .run(&[
+            ("patch_hidden_states", &hidden),
+            ("patch_rotary_cos", &cos),
+            ("patch_rotary_sin", &sin),
+            ("frame_pack", &map),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [5, 4]);
+    let want = [class, rows[0], rows[1], class, rows[2]].map(|x| {
+        let mean = x.iter().sum::<f32>() / 4.;
+        let var = x.iter().map(|a| (a - mean).powi(2)).sum::<f32>() / 4.;
+        std::array::from_fn::<_, 4, _>(|j| (x[j] - mean) / (var + 0.25).sqrt() * scale[j] + bias[j])
+    });
+    assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(want.as_flattened()));
+    for (i, (class, rows)) in [
+        (angles.map(f32::cos), cos_rows),
+        (angles.map(f32::sin), sin_rows),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(out[i + 1].shape, [5, 2]);
+        let expected = [class, rows[0], rows[1], class, rows[2]];
+        for (got, want) in out[i + 1].to_vec_f32().iter().zip(expected.as_flattened()) {
+            assert!((got - want).abs() < 1e-7);
+        }
+    }
 }
 
 #[test]

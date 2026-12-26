@@ -701,6 +701,12 @@ Rice-ViT patch projection from a LLaVA OneVision 1.5 Transformers parent.
 Pass Float32 `pixel_values` rows flattened in channel/height/width order
 and arranged in processor order. `patch_embeddings` retains row order
 and checkpoint precision. CLS insertion and rotary attention are separate.
+`import_llava_onevision15_frame_prelude_checkpoint` inserts learned CLS
+rows and applies pre-LayerNorm. Pass checkpoint-dtype `patch_hidden_states`,
+Float32 `patch_rotary_cos` and `patch_rotary_sin` with half-head width, and
+an Int64 `frame_pack` map. For each frame, list zero for its class token
+followed by one-based indices into the input patch rows. It returns packed
+`hidden_states`, `rotary_cos`, and `rotary_sin` for the attention blocks.
 `import_llava_onevision15_merger_checkpoint` takes post-encoder
 `patch_hidden_states` of shape `[groups, spatial_merge_size², hidden_size]`
 in checkpoint precision and processor merge order, without CLS rows. It
