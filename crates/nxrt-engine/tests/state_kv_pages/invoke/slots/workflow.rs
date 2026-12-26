@@ -263,3 +263,6 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
     assert!(format!("{err:#}").contains("missing"), "{err:#}");
     Ok(())
 }
+
+#[path = "workflow/branch.rs"]
+mod branch;
