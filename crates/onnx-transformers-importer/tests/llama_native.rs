@@ -1724,6 +1724,10 @@ fn step3p7_attention_context_replays_typed_kv_with_local_causality() {
 #[test]
 fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
     use onnx_transformers_importer::{
+        import_step3p7_attention_checkpoint, import_step3p7_attention_context_checkpoint,
+        import_step3p7_attention_readout_checkpoint,
+    };
+    use onnx_transformers_importer::{
         import_step3p7_qkv_checkpoint, import_step3p7_rotary_qkv_checkpoint,
     };
     let root = tempfile::tempdir().unwrap();
@@ -1732,6 +1736,7 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             "model_type":"step3p5", "hidden_size":2, "vocab_size":4, "dtype":"bfloat16",
             "num_hidden_layers":1, "head_dim":2, "layer_types":["sliding_attention"],
             "num_attention_heads":2, "num_attention_groups":1,
+            "max_position_embeddings":8, "sliding_window":2, "use_head_wise_attn_gate":true,
             "rope_theta":[10000], "partial_rotary_factors":[1.],
             "rope_scaling":{"rope_type":"llama3","original_max_position_embeddings":2,"low_freq_factor":1.,"high_freq_factor":4.,"factor":2.},
             "yarn_only_types":["full_attention"],
@@ -1754,6 +1759,8 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         ("v_proj", vec![2, 2], vec![0., 1., 1., 0.]),
         ("q_norm", vec![2], vec![0.75, -0.375]),
         ("k_norm", vec![2], vec![-0.5, 0.25]),
+        ("g_proj", vec![2, 2], vec![1., 0., 0., 1.]),
+        ("o_proj", vec![2, 4], vec![1., 0., 1., 0., 0., 1., 0., -1.]),
     ];
     let tensors: Vec<_> = source
         .iter()
@@ -1772,7 +1779,7 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
         0,
     )
     .unwrap();
-    for t in tensors {
+    for t in &tensors[..5] {
         let w = m.weights.named_initializer(&t.name).unwrap();
         assert!(m.weights.external_mmap_provenance(w.weight()).is_some());
         assert_eq!(m.weights.bytes(w.weight()).unwrap(), t.bytes);
@@ -1834,6 +1841,72 @@ fn step3p7_qkv_normalizes_each_head_after_projection_rounding() {
             assert_eq!(actual.as_bytes(), enc(&expected));
         }
         assert_eq!(rotated[2].as_bytes(), out[2].as_bytes());
+        let opts = ImportOptions::default();
+        let admission = Arc::new(Admission::default());
+        let readout =
+            import_step3p7_attention_readout_checkpoint(root.path(), admission.clone(), opts, 0)
+                .unwrap();
+        let (context, _) = import_step3p7_attention_context_checkpoint(root.path(), opts, 0)
+            .unwrap()
+            .into_parts();
+        let (combined, weights) =
+            import_step3p7_attention_checkpoint(root.path(), admission, opts, 0).unwrap();
+        let (graph, groups) = combined.into_parts();
+        assert_eq!(groups[0].ports.len(), 2);
+        let mut combined = session(graph, weights, "none");
+        let mut context = session(context, Arc::new(WeightStore::new()), "none");
+        let mut readout = session(readout.graph, readout.weights, "none");
+        let rotated_2 = import_step3p7_rotary_qkv_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            opts,
+            0,
+        )
+        .unwrap();
+        let mut rotate = session(rotated_2.graph, rotated_2.weights, "none");
+        let mut key = Tensor::zeros(DataType::Float32, vec![1, 1, 0, 2]).unwrap();
+        let mut value = key.clone();
+        for step in 0..3 {
+            let pos = Tensor::from_i64(&[1, 1], &[step]).unwrap();
+            let input = Tensor::from_raw(
+                DataType::BFloat16,
+                vec![1, 1, 2],
+                &enc(&[1.125 - step as f32, -2.25]),
+            )
+            .unwrap();
+            let kv = [
+                ("past_key_values.0.key", &key),
+                ("past_key_values.0.value", &value),
+            ];
+            let p = rotate
+                .run(&[("hidden_states", &input), ("position_ids", &pos)])
+                .unwrap();
+            let ctx = context
+                .run(&[
+                    ("query", &p[0]),
+                    ("key", &p[1]),
+                    ("value", &p[2]),
+                    kv[0],
+                    kv[1],
+                ])
+                .unwrap();
+            let expected = readout
+                .run(&[("hidden_states", &input), ("attention_context", &ctx[0])])
+                .unwrap();
+            let actual = combined
+                .run(&[
+                    ("hidden_states", &input),
+                    ("position_ids", &pos),
+                    kv[0],
+                    kv[1],
+                ])
+                .unwrap();
+            assert_eq!(actual[0].as_bytes(), expected[0].as_bytes());
+            assert_eq!(actual[1].as_bytes(), ctx[1].as_bytes());
+            assert_eq!(actual[2].as_bytes(), ctx[2].as_bytes());
+            key = actual[1].clone();
+            value = actual[2].clone();
+        }
     }
 }
 

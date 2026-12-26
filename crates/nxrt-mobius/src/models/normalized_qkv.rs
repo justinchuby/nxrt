@@ -23,6 +23,10 @@ pub struct SplitRotary {
 }
 
 impl SplitRotary {
+    pub(super) fn fits(&self, head_width: usize) -> bool {
+        usize::try_from(self.width).is_ok_and(|width| width <= head_width)
+    }
+
     pub fn new(width: NonZeroUsize, theta: f64, ramp: Option<WavelengthRamp>) -> Result<Self> {
         let w = width.get();
         let rotary = if let Some(ramp) = ramp {
@@ -96,6 +100,25 @@ impl SplitRotary {
 }
 
 impl NormalizedQkv {
+    pub(super) fn input_width(&self) -> usize {
+        self.projection.input_width()
+    }
+
+    pub(super) fn check_attention_geometry(
+        &self,
+        heads: usize,
+        kv_heads: usize,
+        width: usize,
+        dtype: DataType,
+    ) -> bool {
+        i64::try_from(width).ok() == Some(self.head_width)
+            && self.dtype == dtype
+            && heads
+                .checked_mul(width)
+                .zip(kv_heads.checked_mul(width))
+                .is_some_and(|(q, kv)| self.projection.output_widths() == [q, kv, kv])
+    }
+
     pub fn new(
         weights: [Parameter; 3],
         scales: [Parameter; 2],
