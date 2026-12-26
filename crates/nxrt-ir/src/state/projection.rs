@@ -226,6 +226,28 @@ fn linear(
     if n == 0 {
         return None;
     }
+    // Signed and zero source scales can introduce a unary negation or
+    // a scalar product before the head split. Neither changes any axis.
+    let z = if let Some(neg) = node(g, z, "Neg") {
+        let [Some(input)] = neg.inputs() else {
+            return None;
+        };
+        if !neg.attributes.is_empty() {
+            return None;
+        }
+        *input
+    } else if let Some(mul) = node(g, z, "Mul") {
+        let [Some(input), Some(factor)] = mul.inputs() else {
+            return None;
+        };
+        let w = immutable(g, *factor)?;
+        if !mul.attributes.is_empty() || w.dtype() != DataType::Float32 || !w.dims().is_empty() {
+            return None;
+        }
+        *input
+    } else {
+        z
+    };
     let z = rotary::input(g, z, shape, rotary::Layout::Packed)?;
     let linear = if let Some(add) = node(g, z, "Add") {
         let [Some(y), Some(bias)] = add.inputs() else {

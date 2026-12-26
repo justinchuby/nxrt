@@ -315,7 +315,10 @@ pub use vision::sam3::{ImportedSam3GeometryEncoder, import_sam3_geometry_encoder
 pub use vision::sam3::{ImportedSam3ImageHead, import_sam3_image_head_checkpoint};
 pub use vision::sam3::{ImportedSam3MaskDecoder, import_sam3_mask_decoder_checkpoint};
 pub use vision::sam3::{ImportedSam3QueryScoring, import_sam3_query_scoring_checkpoint};
-pub use vision::sam3::{ImportedSam3TextPromptedImage, import_sam3_text_prompted_image_checkpoint};
+pub use vision::sam3::{
+    ImportedSam3TextPromptedImage, import_sam3_text_and_box_prompted_image_checkpoint,
+    import_sam3_text_prompted_image_checkpoint,
+};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,
@@ -498,10 +501,9 @@ pub struct ImportedDenseHistory {
     pub max_sequence_length: usize,
 }
 
-/// Import a full-history decoder with opaque past.i and present.i ports.
-/// Supply the full causal Bool attention_mask as documented by
-/// [dense::CausalLMTask::build_with_history]. Other attention policies
-/// require the explicit tensor contract in [import_checkpoint].
+/// Import an unpadded append-order decoder with opaque past.i and present.i.
+/// The graph carries per-layer causal and window bounds. For other attention
+/// policies use the explicit tensor contract in [import_checkpoint].
 pub fn import_dense_with_history_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,

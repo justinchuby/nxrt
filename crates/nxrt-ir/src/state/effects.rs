@@ -49,11 +49,13 @@ impl<S> KvOp<S> {
                 state,
                 query,
                 mask,
+                options,
                 output,
             } => KvOp::Attention {
                 state: edge(state, Access::Read)?,
                 query,
                 mask,
+                options,
                 output,
             },
         })
@@ -117,6 +119,7 @@ mod tests {
             state,
             query: ValueId(13),
             mask: None,
+            options: Default::default(),
             output: ValueId(output),
         };
         vec![

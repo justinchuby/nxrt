@@ -36,12 +36,11 @@ Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
 The [two-layer example](tests/support/dense_history.rs) checks both branches
 against full-prefix evaluation.
 
-This entry point needs full append-order attention with the standard scale.
-For a chunk of T tokens following P rows, supply a Boolean `attention_mask`
-of shape `[batch, 1, T, P+T]`. On query row i, allow keys through P+i and
-exclude padding. The caller controls visibility independently of position
-IDs. A two-dimensional padding mask alone does not enforce causality here.
-Use `import_checkpoint` for windowed or score-modified attention and for
+Supply contiguous, unpadded chunks. The graph derives causal visibility
+from the history length independently of rotary position IDs. Each local
+layer additionally bounds the keys it reads. Both kinds of layer preserve
+the full history. There is no `attention_mask` feed. Per-layer scale and softcap
+travel with the read. Use `import_checkpoint` for other score policies or
 component-specific decoders.
 
 OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,
@@ -707,6 +706,13 @@ complete `Sam3Model` image graph from prepared NCHW `pixel_values`, Int64
 `input_ids`, and binary Int64 `attention_mask`. It returns the same five
 raw image-head outputs. Image preprocessing, tokenization, box prompts,
 and mask postprocessing are not part of this graph.
+
+For combined prompts, `import_sam3_text_and_box_prompted_image_checkpoint`
+also takes Float32 `input_boxes` of shape `[batch, boxes, 4]` in normalized
+center-size order and Int64 `input_boxes_labels` of shape `[batch, boxes]`.
+Use `1` for positive boxes, `0` for negative boxes, and `-10` for right
+padding. Supply at least one box slot; use the text-only graph when no
+box prompts are supplied. The outputs are unchanged.
 
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed

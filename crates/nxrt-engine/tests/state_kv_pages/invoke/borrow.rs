@@ -167,7 +167,7 @@ fn immutable_bank_survives_a_private_append_and_rollback() -> anyhow::Result<()>
     let k = Tensor::zeros(DataType::Float32, vec![1, 1, 1, 2])?;
     let v = Tensor::from_f32(&k.shape, &[6., 10.])?;
     let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 1, 3], &[1, 0, 1])?;
-    let hidden = Tensor::zeros(DataType::Bool, mask.shape.clone())?;
+    let malformed = Tensor::from_raw(DataType::Bool, mask.shape.clone(), &[0, 2, 1])?;
     for session in [native, paired] {
         assert!(session.row_provider().is_some());
         let mut bound = session.bind_slots(&[
@@ -192,7 +192,7 @@ fn immutable_bank_survives_a_private_append_and_rollback() -> anyhow::Result<()>
         };
         let (i, e, a) = counts.calls();
         let reads = counts.reads();
-        assert!(run(&hidden).is_err());
+        assert!(run(&malformed).is_err());
         assert_eq!(counts.calls(), (i, e, a));
         assert_eq!(counts.reads(), reads);
         let pending = run(&mask)?;
@@ -270,5 +270,172 @@ fn sibling_appends_share_only_the_immutable_prefix() -> anyhow::Result<()> {
     assert_eq!(parent.export()?[1].to_vec_f32(), [2., 2.]);
     drop(result);
     assert_eq!(store.live_page_counts()?, (1, 0));
+    Ok(())
+}
+
+// Equal logits make each answer the exact mean of the allowed V rows.
+// Read the incoming bank and the successor in the same invocation.
+#[test]
+fn implicit_windows_align_to_each_version_without_a_mask_port() -> anyhow::Result<()> {
+    use nxrt_ir::state::KvVisibility;
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 5,
+        max_inline_bytes: 0,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let mut input = |name| {
+        g.input(
+            name,
+            DataType::Float32,
+            vec![1.into(), 1.into(), 3.into(), 2.into()],
+        )
+    };
+    let q = input("q")?;
+    let k = input("k")?;
+    let v = input("v")?;
+    let next = past.append(&mut g.ops(), &k, &v)?;
+    let causal = KvVisibility {
+        causal: true,
+        ..Default::default()
+    };
+    for (name, state, rule) in [
+        ("parent", &past, causal),
+        ("full", &next, causal),
+        (
+            "recent",
+            &next,
+            KvVisibility {
+                left: Some(1),
+                ..causal
+            },
+        ),
+        (
+            "ahead",
+            &next,
+            KvVisibility {
+                causal: false,
+                left: Some(0),
+                right: Some(1),
+            },
+        ),
+    ] {
+        let y = state.attention_with_options(
+            &mut g.ops(),
+            &q,
+            nxrt_ir::state::KvAttentionOptions {
+                visibility: rule,
+                ..Default::default()
+            },
+            None,
+        )?;
+        g.output(name, &y)?;
+    }
+    g.kv_state_output("next", &next)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    assert_eq!(graph.inputs().len(), 4);
+    let counts = StoreCounts::chunks();
+    let capacity = 8.try_into()?;
+    for (paged, owner) in [
+        (
+            true,
+            KvOwner::with_store(capacity, counts.observe(pool(5)?)),
+        ),
+        (false, KvOwner::dense(capacity)),
+    ] {
+        let mut s = session(graph.clone(), cpu()?, &owner)?;
+        let prior = s.initial(
+            "kv_tensor_0",
+            [
+                Tensor::zeros(DataType::Float32, vec![1, 1, 2, 2])?,
+                Tensor::from_f32(&[1, 1, 2, 2], &[2., 2., 4., 4.])?,
+            ],
+        )?;
+        let zero = Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?;
+        let v = Tensor::from_f32(&[1, 1, 3, 2], &[6., 6., 8., 8., 10., 10.])?;
+        let result = s.invoke(
+            &[("q", &zero), ("k", &zero), ("v", &v)],
+            &[("kv_tensor_0", &prior)],
+        )?;
+        assert_eq!(s.has_tensor_projection(), !paged);
+        for (name, expected) in [
+            ("parent", [0., 2., 3.]),
+            ("full", [4., 5., 6.]),
+            ("recent", [5., 7., 9.]),
+            ("ahead", [7., 9., 10.]),
+        ] {
+            let values = result.tensor(name)?.to_vec_f32();
+            for (pair, want) in values.chunks_exact(2).zip(expected) {
+                assert!(
+                    pair.iter().all(|x| (x - want).abs() < 1e-5),
+                    "{name} paged={paged}: {values:?}"
+                );
+            }
+        }
+        assert_eq!(result.state("next")?.history()?.length, 5);
+    }
+    assert_eq!(counts.exported_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn explicit_mask_can_narrow_but_never_expand_the_window() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 1,
+        max_inline_bytes: 0,
+    });
+    let state = g.kv_state_input("kv_tensor_0")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 3.into(), 2.into()],
+    )?;
+    let mask = g.input(
+        "mask",
+        DataType::Bool,
+        vec![1.into(), 1.into(), 3.into(), 3.into()],
+    )?;
+    let rule = nxrt_ir::state::KvVisibility {
+        causal: true,
+        left: Some(1),
+        right: None,
+    };
+    let y = state.attention_with_options(
+        &mut g.ops(),
+        &q,
+        nxrt_ir::state::KvAttentionOptions {
+            visibility: rule,
+            ..Default::default()
+        },
+        Some(&mask),
+    )?;
+    g.output("y", &y)?;
+    let graph = g.finish()?;
+    let counts = StoreCounts::chunks();
+    let capacity = 8.try_into()?;
+    for owner in [
+        KvOwner::with_store(capacity, counts.observe(pool(3)?)),
+        KvOwner::dense(capacity),
+    ] {
+        let mut s = session(graph.clone(), cpu()?, &owner)?;
+        let q = Tensor::zeros(DataType::Float32, vec![1, 1, 3, 2])?;
+        let history = s.initial(
+            "kv_tensor_0",
+            [
+                q.clone(),
+                Tensor::from_f32(&[1, 1, 3, 2], &[2., 2., 4., 4., 6., 6.])?,
+            ],
+        )?;
+        // Future only, first only, then all keys (the first has aged out).
+        for (mask, expected) in [
+            ([0, 1, 1, 1, 0, 0, 1, 1, 1], [0., 0., 2., 2., 5., 5.]),
+            ([0; 9], [0.; 6]),
+        ] {
+            let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, 3, 3], &mask)?;
+            let out = s.invoke(&[("q", &q), ("mask", &mask)], &[("kv_tensor_0", &history)])?;
+            assert_eq!(out.tensor("y")?.to_vec_f32(), expected);
+        }
+    }
+    assert_eq!(counts.exported_bytes(), 0);
     Ok(())
 }

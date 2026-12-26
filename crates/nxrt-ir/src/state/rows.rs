@@ -31,14 +31,17 @@ enum History {
 struct Reader {
     query: String,
     mask: Option<String>,
+    options: KvAttentionOptions,
 }
 
 /// A reader's visibility applies to every query head. Readers may share
-/// a declared mask input. An absent mask means all positions are visible.
+/// a declared mask input. Intersect it with the rule on this version.
 #[derive(Clone, Copy)]
 pub struct KvQueryRow<'a> {
     pub values: &'a [f32],
-    pub visibility: Option<&'a [u8]>,
+    pub options: KvAttentionOptions,
+    /// One Boolean row shared by all tokens or one per query, in logical key order.
+    pub mask: Option<&'a [u8]>,
 }
 
 /// A proven whole region. Inputs are FP32 rows and optional Bool masks, with the
@@ -142,6 +145,11 @@ impl KvRowRegion {
             if dims.len() != 4 || dims[0].as_static().is_some_and(|n| n != 1) {
                 return None;
             }
+            // A key-padding row can be shared by an arbitrary number of
+            // queries. Only Q/K/V operands constrain the dispatch width.
+            if g.value(input).tensor_dtype() == Some(DataType::Bool) {
+                continue;
+            }
             if !past.contains(&input)
                 && let Some(n) = dims[2].as_static()
             {
@@ -151,11 +159,6 @@ impl KvRowRegion {
                 }
             }
             dynamic |= !dims[0].is_static() || (!past.contains(&input) && !dims[2].is_static());
-            // Boolean inputs are proven mask ports below. Their final
-            // extent is the post-append history length, never a head width.
-            if g.value(input).tensor_dtype() == Some(DataType::Bool) {
-                continue;
-            }
             // Queries and keys share a contraction width. The value lane
             // determines each context row independently.
             let lane =
@@ -171,13 +174,14 @@ impl KvRowRegion {
         let mut query_ports = HashSet::new();
         let mut mask_ports = HashSet::new();
         for &output in &outputs[..reads.len()] {
-            let (query, mask) = reads.iter().find_map(|op| match op {
+            let (query, mask, options) = reads.iter().find_map(|op| match op {
                 KvOp::Attention {
                     state,
                     query,
                     mask,
+                    options,
                     output: y,
-                } if state == observed && *y == output => Some((*query, *mask)),
+                } if state == observed && *y == output => Some((*query, *mask, *options)),
                 _ => None,
             })?;
             if !inputs.contains(&query)
@@ -188,7 +192,12 @@ impl KvRowRegion {
             }
             query_ports.insert(query);
             let mask = if let Some(id) = mask {
-                if !inputs.contains(&id) {
+                // Head-specific masks and float bias retain the tensor path.
+                let operand = g.value(id);
+                if !inputs.contains(&id)
+                    || operand.tensor_dtype() != Some(DataType::Bool)
+                    || operand.tensor_shape()?[1].as_static() != Some(1)
+                {
                     return None;
                 }
                 mask_ports.insert(id);
@@ -202,6 +211,7 @@ impl KvRowRegion {
             }
             queries.push(Reader {
                 query: name(query)?,
+                options,
                 mask,
             });
         }
@@ -283,8 +293,11 @@ impl KvRowRegion {
         self.queries.len()
     }
 
-    /// A provider that only implements unrestricted attention must decline
-    /// before compilation whenever this count is nonzero.
+    /// Providers must support each reader's rule in addition to explicit masks.
+    pub fn attention_options(&self) -> impl Iterator<Item = KvAttentionOptions> + '_ {
+        self.queries.iter().map(|q| q.options)
+    }
+
     pub fn mask_inputs(&self) -> usize {
         self.mask_inputs
     }
@@ -336,7 +349,7 @@ impl KvRowRegion {
     }
 
     /// Bind one batch lane. The whole append precedes every read, including
-    /// the first query. Visibility comes only from the graph's mask rows.
+    /// the first query. Visibility follows each graph reader's rules and optional mask.
     pub fn bind_chunk<'a>(
         &'a self,
         history: KvHistory,
@@ -381,23 +394,28 @@ impl KvRowRegion {
             .checked_add(if self.appends() { count } else { 0 })
             .ok_or_else(|| error("KV row length overflow, reduce prefix"))?;
         let mask_shape = [1, 1, count, read_len];
+        let shared_mask_shape = [1, 1, 1, read_len];
         let get = |name: &str| {
             inputs
                 .rows
                 .iter()
                 .find_map(|&(n, data)| (n == name).then_some(data))
         };
-        let visibility = |name: &str| {
+        let mask_data = |name: &str| {
             inputs
                 .masks
                 .iter()
                 .find_map(|&(n, data)| (n == name).then_some(data))
         };
         let tensor = |name: &str| {
-            if let Some(mask) = visibility(name) {
+            if let Some(mask) = mask_data(name) {
                 return Some(Binding {
                     dtype: DataType::Bool,
-                    shape: &mask_shape,
+                    shape: if mask.len() == read_len {
+                        &shared_mask_shape
+                    } else {
+                        &mask_shape
+                    },
                     data: Some(mask),
                 });
             }
@@ -467,13 +485,14 @@ impl KvRowRegion {
                         .mask
                         .as_deref()
                         .map(|name| {
-                            visibility(name)
+                            mask_data(name)
                                 .ok_or_else(|| error(format!("missing Boolean mask {name:?}")))
                         })
                         .transpose()?;
                     Ok(KvQueryRow {
                         values: row(&reader.query)?,
-                        visibility: mask,
+                        options: reader.options,
+                        mask,
                     })
                 })
                 .collect::<Result<_, String>>()?,

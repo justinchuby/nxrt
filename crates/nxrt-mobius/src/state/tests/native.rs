@@ -120,7 +120,7 @@ fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
     };
     let bound = region.bind(2, 1, 2, 3, inputs).unwrap();
     assert_eq!(bound.read_len(), 2);
-    assert_eq!(bound.queries()[0].visibility, Some(&[0, 1][..]));
+    assert_eq!(bound.queries()[0].mask, Some(&[0, 1][..]));
     assert!(bound.step().is_none());
     assert!(region.bind(1, 1, 2, 3, inputs).is_err());
     let mut reversed = binding;
@@ -142,7 +142,10 @@ fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
         guarded.run(&feeds_for(&mask)).unwrap()[0].to_vec_f32(),
         out[0].to_vec_f32()
     );
-    assert!(guarded.run(&feeds_for(&denied)).is_err());
+    assert_eq!(
+        guarded.run(&feeds_for(&denied)).unwrap()[0].to_vec_f32(),
+        [0.; 3]
+    );
     assert_eq!(
         guarded.run(&feeds_for(&other)).unwrap()[0].to_vec_f32(),
         [4., 5., 6.]
@@ -172,7 +175,8 @@ fn rejected_edges_do_not_spend_the_build_budget() -> Result<()> {
         .unwrap_err();
     assert!(err.to_string().contains("typed state edges"), "{err}");
     assert!(foreign.append(&mut g.ops(), &k, &v).is_err());
-    assert!(history.attention(&mut g.ops(), &k, Some(&v)).is_err());
+    let mask = g.input("mask", DataType::Int64, vec![1.into(); 4])?;
+    assert!(history.attention(&mut g.ops(), &k, Some(&mask)).is_err());
     assert!(g.kv_state_output("passthrough", &history).is_err());
     let next = history.append(&mut g.ops(), &k, &v)?;
     assert!(next.attention(&mut g.ops(), &k, None).is_err());
@@ -238,6 +242,53 @@ fn both_finish_paths_reject_inconsistent_successors() -> Result<()> {
             err.to_string().contains("incompatible KVCache geometry"),
             "{err}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn kv_visibility_rejects_unknown_and_malformed_rules() -> Result<()> {
+    use nxrt_ir::{Attribute, state::KvVisibility};
+    let mut g = builder();
+    let past = g.kv_state_input("past")?;
+    let q = row(&mut g, "q", 2)?;
+    let invalid = KvVisibility {
+        causal: true,
+        left: Some(-2),
+        right: None,
+    };
+    assert!(
+        past.attention_with_options(
+            &mut g.ops(),
+            &q,
+            nxrt_ir::state::KvAttentionOptions {
+                visibility: invalid,
+                ..Default::default()
+            },
+            None
+        )
+        .is_err()
+    );
+    let read = past.attention(&mut g.ops(), &q, None)?;
+    g.output("out", &read)?;
+    let graph = g.finish()?;
+    let id = graph.value(graph.outputs()[0]).producer().unwrap();
+    for (field, value) in [
+        ("is_causal", Attribute::Int(2)),
+        ("left_window_size", Attribute::Int(-2)),
+        ("right_window_size", Attribute::Float(0.)),
+        ("scale", Attribute::Float(f32::NAN)),
+        ("scale", Attribute::Float(0.)),
+        ("softcap", Attribute::Float(-1.)),
+        ("softcap", Attribute::Float(f32::INFINITY)),
+        ("unrecognized", Attribute::Int(1)),
+    ] {
+        let mut bad = graph.clone();
+        bad.node_mut(id)
+            .attributes_mut()
+            .insert(field.into(), value);
+        let err = nxrt_ir::state::validate_native_schema(&bad).err().unwrap();
+        assert!(err.contains(field), "{err}");
     }
     Ok(())
 }

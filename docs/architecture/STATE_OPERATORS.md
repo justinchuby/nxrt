@@ -371,8 +371,8 @@ Rows arrive in head-major order. The page store reuses at most one
 token of staging space for reordering. It retires the private sequence
 on failure, including a page allocation failure partway through the block.
 No internal history export is needed. The CPU EP shares score scratch
-across queries and heads. An unmasked query can see the entire block.
-For causal evaluation, supply visibility explicitly for each query.
+across queries and heads. An unrestricted query can see the entire block.
+Use [implicit visibility](#implicit-visibility) to restrict reads without a mask feed.
 A read failure cannot publish a partial update or trigger tensor replay.
 
 The [handoff and pressure tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke.rs)
@@ -1652,7 +1652,7 @@ a provider permission to mutate or publish any of these results.
   maps each fixed version to its ordered fields. `lower_kv` is KV-only.
   Bind by this map. Names are generated to avoid collisions. The result
   carries the native plan because ordinary Concat cannot enforce a logical
-  capacity or guarantee nonempty visibility. Keep the guards on invocation.
+  capacity or validate a mask. Keep the guards on invocation.
   The mapping is local to this rewrite. Resolve names before serialization.
 
 ## Wire contract
@@ -1665,7 +1665,7 @@ its opset import and uses in nested graphs or local functions.
 For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
 stores no pages, owners, capacities or initializers for these ports. Both
-operators have one result and no attributes. Reject v1, unknown state
+operators have one result. Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
 operators, local functions, extra domains and state overloads. The only
 supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
 Concrete shapes must agree with all declared symbols.
@@ -1674,7 +1674,7 @@ Concrete shapes must agree with all declared symbols.
 |---|---|---|
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L] with at least one visible key per row. Y [B,Hq,U,Dv].|Attention on complete K,V, default scaling and precision, is_causal=0|
+|`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv].|Attention on complete K,V with matching visibility, scale and softcap|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 Batch, head counts, widths and query length must be positive. Masks
@@ -1734,6 +1734,72 @@ after appending T rows to P cached rows, the mask ends in P+T. For causal
 self-attention supply true at key j when j ≤ P+i for query i. The
 [executable example](../../crates/nxrt-mobius/src/state/tests/projection.rs)
 uses two batches, multiple query heads and different K/V widths.
+
+#### Implicit visibility
+
+For contiguous unpadded chunks use the observed version's length L and the
+query count U. Row i aligns to position p = L − U + i. This is independent
+of RoPE IDs, allocated capacity, physical pages and other reads in the call.
+A read of a shorter parent can have a negative initial p.
+
+```text
+parent L=2       [0 1]         query positions -1 0 1
+     │ append three rows
+     ▼
+next   L=5       [0 1 2 3 4]   query positions  2 3 4
+     ├── causal                [0..2] [0..3] [0..4]   inclusive
+     └── causal, left=1        [1..2] [2..3] [3..4]
+```
+
+```rust
+let visibility = nxrt_ir::state::KvVisibility {
+    causal: true,
+    left: Some(4095), // window of 4096 including this position
+    right: None,
+};
+let options = nxrt_ir::state::KvAttentionOptions {
+    visibility,
+    scale: Some(0.25),
+    softcap: Some(50.0),
+};
+let y = next.attention_with_options(&mut g.ops(), &q, options, None)?;
+```
+
+`is_causal` (0 or 1, default 0) limits keys to j ≤ p. The optional
+`left_window_size` and `right_window_size` are inclusive distances
+from p (absent or −1 means unbounded). Intersect these bounds with
+[0,L) and any Boolean mask. A window never authorizes eviction.
+The default dense history builder emits each layer's rule without
+a mask input. Use the composable builder for extra restrictions.
+
+An EP claiming a row region must handle **every** reader's rule and
+explicit mask or decline. The CPU row path iterates the clipped range.
+Tensor export shares a `Shape` / `Expand` length vector [B] per observed
+version for bounded or causal reads. This supplies ONNX Attention's
+`nonpad_kv_seqlen` so a projected full cache has the correct query offset.
+Neither path requires a generated [B,1,U,L] mask. A replica reader with
+a fixed tensor mask ABI still fills that binding at its boundary.
+
+#### Scores and padding
+
+`scale` and `softcap` belong to a reader. Neither changes a stored key.
+The default scale is 1/√D. Apply a positive finite scale, then optional
+`cap * tanh(score / cap)`, then any FP32 bias. On the wire a zero cap
+disables capping. A signed or zero source coefficient can be expressed
+by transforming Q before the read. An explicit native scale must be positive.
+
+Use a rank-four graph input broadcastable to [B,Hq,U,L] with exact L.
+A regular padded chunk can share a Boolean [B,1,1,L] across heads and
+queries. The CPU page reader clips a contiguous visible run once per
+reader and keeps holes when necessary. A Boolean [B,1,U,L] can vary by
+query. Head-specific masks and FP32 biases can use the tensor projection.
+For example a [1,Hq,1,L] bias is added directly by standard Attention.
+All positions remain relative to the physical input sequence including
+padding. Use explicit visibility for other alignments.
+
+The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs)
+compare two readers with different numerical rules against scalar evaluation.
+They check which path exported the history and how many bytes moved.
 
 #### Embedded index inputs
 

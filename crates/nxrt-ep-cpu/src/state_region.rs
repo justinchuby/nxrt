@@ -6,6 +6,7 @@ use crate::{
 };
 use nxrt_ep_api::{
     EpError, Result,
+    attention_window::AttentionWindow,
     state_region::{
         ConvDispatch, KvRowDispatch, KvRowReader, StateCompiler, StateKernel, StateSupport,
     },
@@ -32,8 +33,8 @@ impl StateKernel<ConvRegion> for ChunkConvolution {
 
 impl StateCompiler<KvRowRegion> for CpuExecutionProvider {
     fn probe(&self, _: &KvRowRegion) -> StateSupport {
-        // The profile itself proves Boolean visibility, batch one,
-        // compatible Q/K dimensions, graph coverage and the exact tensor export order.
+        // Every admitted rule is implemented by clipping the logical key
+        // interval before applying the optional Boolean input.
         StateSupport::Whole
     }
 
@@ -61,7 +62,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
         let key_width = rows.key_width();
         let value_width = rows.value_width();
         let group = self.heads / rows.kv_heads();
-        let scale = 1.0 / (key_width as f32).sqrt();
+        let default_scale = 1.0 / (key_width as f32).sqrt();
         let end = rows.read_len();
         let history = call.acquire()?;
         // Reuse score storage across heads and readers. Sparse masks only
@@ -69,6 +70,15 @@ impl StateKernel<KvRowRegion> for RowAttention {
         let mut scores = Vec::new();
         let mut outputs = Vec::with_capacity(self.readers);
         for reader in rows.queries() {
+            let scale = reader.options.scale.unwrap_or(default_scale);
+            // Decode contiguous padding once per reader. A mask with
+            // holes still filters the bounded interval in logical order.
+            let span = reader
+                .mask
+                .filter(|mask| mask.len() == end)
+                .and_then(crate::kernels::attention::boolean_span);
+            let (first, last) = span.unwrap_or((0, end));
+            let mask = reader.mask.filter(|_| span.is_none());
             let mut output = vec![0.; rows.context_len()];
             for (index, (q, out)) in reader
                 .values
@@ -79,21 +89,28 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 // The flattened row order is [query head, token]. All heads
                 // use the same mask for a token, including noncausal reads.
                 let kv_head = index / rows.row_count() / group;
-                let visibility = reader.visibility.map(|mask| {
-                    let start = (index % rows.row_count()) * end;
+                let token = index % rows.row_count();
+                let (lo, hi) = AttentionWindow::kv_range(
+                    reader.options.visibility,
+                    end,
+                    rows.row_count() - token,
+                );
+                let (lo, hi) = (lo.max(first), hi.min(last));
+                let visibility = mask.map(|mask| {
+                    let start = if mask.len() == end { 0 } else { token * end };
                     &mask[start..start + end]
                 });
+                let read = RowRead {
+                    history,
+                    kv_head,
+                    q,
+                    out,
+                    scale,
+                    softcap: reader.options.softcap,
+                };
                 match visibility {
-                    Some(mask) => attend(
-                        history,
-                        kv_head,
-                        q,
-                        out,
-                        scale,
-                        (0..end).filter(|&i| mask[i] == 1),
-                        &mut scores,
-                    )?,
-                    None => attend(history, kv_head, q, out, scale, 0..end, &mut scores)?,
+                    Some(mask) => read.attend((lo..hi).filter(|&i| mask[i] == 1), &mut scores)?,
+                    None => read.attend(lo..hi, &mut scores)?,
                 }
             }
             outputs.push(output);
@@ -102,47 +119,62 @@ impl StateKernel<KvRowRegion> for RowAttention {
     }
 }
 
-fn attend(
-    history: &dyn KvRowReader,
+struct RowRead<'a> {
+    history: &'a dyn KvRowReader,
     kv_head: usize,
-    q: &[f32],
-    out: &mut [f32],
+    q: &'a [f32],
+    out: &'a mut [f32],
     scale: f32,
-    positions: impl Iterator<Item = usize> + Clone,
-    scores: &mut Vec<f32>,
-) -> Result<()> {
-    let checked = |row: &[f32], width: usize| {
-        if row.len() != width {
-            Err(EpError::InvalidTensorView {
-                reason: format!(
-                    "KV row width {} differs from bound {width}, discard the candidate and check store geometry",
-                    row.len()
-                ),
-            })
-        } else {
-            Ok(())
-        }
-    };
-    let value_width = out.len();
-    try_sdpa_decode_row_accessor(
-        q,
-        |position, _| {
-            let row = history.key(kv_head, position)?;
-            checked(row, q.len())?;
-            Ok(Some(row))
-        },
-        |position, _| {
-            let row = history.value(kv_head, position)?;
-            checked(row, value_width)?;
-            Ok(Some(row))
-        },
-        positions,
-        scale,
-        None,
-        SoftmaxExp::F64Intermediate,
-        None,
-        out,
-        &mut [],
-        scores,
-    )
+    softcap: Option<f32>,
+}
+
+impl RowRead<'_> {
+    fn attend(
+        self,
+        positions: impl Iterator<Item = usize> + Clone,
+        scores: &mut Vec<f32>,
+    ) -> Result<()> {
+        let Self {
+            history,
+            kv_head,
+            q,
+            out,
+            scale,
+            softcap,
+        } = self;
+        let checked = |row: &[f32], width: usize| {
+            if row.len() != width {
+                Err(EpError::InvalidTensorView {
+                    reason: format!(
+                        "KV row width {} differs from bound {width}, discard the candidate and check store geometry",
+                        row.len()
+                    ),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        let value_width = out.len();
+        try_sdpa_decode_row_accessor(
+            q,
+            |position, _| {
+                let row = history.key(kv_head, position)?;
+                checked(row, q.len())?;
+                Ok(Some(row))
+            },
+            |position, _| {
+                let row = history.value(kv_head, position)?;
+                checked(row, value_width)?;
+                Ok(Some(row))
+            },
+            positions,
+            scale,
+            softcap,
+            SoftmaxExp::F64Intermediate,
+            None,
+            out,
+            &mut [],
+            scores,
+        )
+    }
 }

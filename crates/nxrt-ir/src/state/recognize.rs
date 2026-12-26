@@ -81,6 +81,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
                 state: KvSource::Tensors(next),
                 query: *query,
                 mask: *mask,
+                options: KvAttentionOptions::default(),
                 output: *output,
             });
             continue;
@@ -107,6 +108,7 @@ pub fn recognize_kv(g: &Graph, bindings: &[KvBinding]) -> Option<KvPlan> {
             state: KvSource::Tensors(state),
             query: *query,
             mask: tail.first().copied().flatten(),
+            options: KvAttentionOptions::default(),
             output: *output,
         });
     }
