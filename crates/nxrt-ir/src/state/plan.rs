@@ -270,7 +270,15 @@ impl KvPlan {
                 } => {
                     add(query, DataType::Float32, Role::Row)?;
                     if let Some(mask) = mask {
-                        add(mask, DataType::Bool, Role::Input)?;
+                        let dtype = match g.value(mask).tensor_dtype() {
+                            Some(t @ (DataType::Bool | DataType::Float32)) => t,
+                            _ => {
+                                return Err(error(format!(
+                                    "KVAttention mask {mask:?} requires Boolean visibility or FP32 additive bias"
+                                )));
+                            }
+                        };
+                        add(mask, dtype, Role::Input)?;
                     }
                     add(output, DataType::Float32, Role::Output)?;
                 }
@@ -459,6 +467,7 @@ impl KvPlan {
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
         let mut masks = HashMap::new();
+        let mut checked_masks = HashSet::new();
         // An invocation supplies retained histories instead of tensor feeds.
         // Bind both original declarations before resolving dependent symbols.
         let paired = matches!(boundary, Boundary::Invocation) && self.has_tensor_history();
@@ -717,9 +726,19 @@ impl KvPlan {
                         &mut symbols,
                     )?;
                     if let Some(id) = mask {
-                        let expected = [q[0], Some(1), q[2], k[2]];
+                        // A singleton batch, head or query axis broadcasts. Keep
+                        // the key axis exact because short masks pad missing keys.
+                        let supplied = facts[&id];
+                        let bias =
+                            matches!(self.ports[&id].source, Source::Feed(_, DataType::Float32));
+                        let mut expected = [q[0], q[1], q[2], k[2]];
+                        for (i, axis) in expected.iter_mut().enumerate() {
+                            if i != 3 && supplied[i] == Some(1) {
+                                *axis = Some(1);
+                            }
+                        }
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
-                        if bound {
+                        if bound && !bias && checked_masks.insert(id) {
                             let (name, mask) = masks[&id];
                             let Some(width) = k[2] else {
                                 return Err(error("unresolved mask extent"));
@@ -732,7 +751,7 @@ impl KvPlan {
                                 || mask.iter().any(|&x| x > 1)
                             {
                                 return Err(error(format!(
-                                    "KVAttention mask {name:?} ({id:?}) requires Boolean [B,1,U,L] with L={width}, got {} bytes. Supply only 0 or 1",
+                                    "KVAttention mask {name:?} ({id:?}) requires Boolean [B or 1,Hq or 1,U or 1,L] with L={width}, got {} bytes. Supply only 0 or 1",
                                     mask.len()
                                 )));
                             }

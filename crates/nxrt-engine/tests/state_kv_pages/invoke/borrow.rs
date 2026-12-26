@@ -319,7 +319,15 @@ fn implicit_windows_align_to_each_version_without_a_mask_port() -> anyhow::Resul
             },
         ),
     ] {
-        let y = state.attention_with_visibility(&mut g.ops(), &q, rule, None)?;
+        let y = state.attention_with_options(
+            &mut g.ops(),
+            &q,
+            nxrt_ir::state::KvAttentionOptions {
+                visibility: rule,
+                ..Default::default()
+            },
+            None,
+        )?;
         g.output(name, &y)?;
     }
     g.kv_state_output("next", &next)?;
@@ -392,7 +400,15 @@ fn explicit_mask_can_narrow_but_never_expand_the_window() -> anyhow::Result<()> 
         left: Some(1),
         right: None,
     };
-    let y = state.attention_with_visibility(&mut g.ops(), &q, rule, Some(&mask))?;
+    let y = state.attention_with_options(
+        &mut g.ops(),
+        &q,
+        nxrt_ir::state::KvAttentionOptions {
+            visibility: rule,
+            ..Default::default()
+        },
+        Some(&mask),
+    )?;
     g.output("y", &y)?;
     let graph = g.finish()?;
     let counts = StoreCounts::chunks();

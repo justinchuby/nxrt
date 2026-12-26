@@ -650,6 +650,9 @@ mod projected;
 #[path = "invoke/multiple.rs"]
 mod multiple;
 
+#[path = "invoke/scores.rs"]
+mod scores;
+
 #[path = "invoke/borrow.rs"]
 mod borrow;
 

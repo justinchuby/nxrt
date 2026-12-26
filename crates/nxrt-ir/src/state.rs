@@ -9,7 +9,7 @@ pub use tensor_loop::validate_tensor_loop_body;
 mod conv;
 mod effects;
 mod visibility;
-pub use visibility::KvVisibility;
+pub use visibility::{KvAttentionOptions, KvVisibility};
 mod fixed_prefix;
 mod lower;
 pub use lower::{KvTensorGraph, NativeStateGraph, StateTensorGraph, lower_kv};
@@ -113,7 +113,7 @@ impl KvWrite {
 
 /// KV edges use the source representation during proof and plan-local
 /// StateValueId after resolution. Ordinary operands always reference the graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum KvOp<S> {
     Import {
         state: S,
@@ -129,7 +129,7 @@ pub enum KvOp<S> {
         state: S,
         query: ValueId,
         mask: Option<ValueId>,
-        visibility: KvVisibility,
+        options: KvAttentionOptions,
         output: ValueId,
     },
 }
