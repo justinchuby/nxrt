@@ -1494,6 +1494,10 @@ the copy path. Caller inputs and initializers retain their original owners.
   A result used only inside the sequence requires no readback.
   A later Host reader uses the planned Device-to-Host copy after the
   fence, including on internal edges. This same copy can serve publication.
+  `built_in_cuda_replays_a_mixed_cover_with_a_host_consumer` checks the default
+  CUDA path: CPU `Cast` and `Sqrt` consume a captured `Relu` result, which is
+  also published without a second readback. Replay uses a different input
+  backing, and outputs from the capture run remain valid after teardown.
   The lane refills inputs in place, owns private Device storage, and releases
   captures on drop. Ineligible sequences
   keep their ordinary placement. Explicit capture can warm and attempt

@@ -2308,6 +2308,113 @@ fn built_in_cuda_scoped_rebind_and_recapture_keep_primary_replaying()
 }
 
 #[test]
+#[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_EP_LIB"]
+#[cfg(feature = "cuda")]
+fn built_in_cuda_replays_a_mixed_cover_with_a_host_consumer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut graph = mixed_cuda_batch_graph(true);
+    let x = graph.inputs()[0];
+    let wide = graph.inputs()[1];
+    let relu = graph.outputs()[1];
+    let relu_node = graph.value(relu).producer().expect("Relu producer");
+    let host = graph
+        .value(graph.outputs()[3])
+        .producer()
+        .expect("Sqrt producer");
+    graph.set_inputs(vec![x]);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(relu)], vec![wide]);
+    cast.attributes.insert(
+        "to".into(),
+        nxrt_ir::Attribute::Int(DataType::Float64 as i64),
+    );
+    let cast = graph.insert_node(cast);
+
+    let mut cover = InferenceSession::builder()
+        .model_graph(graph.clone(), Default::default())
+        .device(explicit_cuda_preference())
+        .build()?;
+    let mut cpu = InferenceSession::builder()
+        .model_graph(graph, Default::default())
+        .device(nxrt_session::DevicePreference::Explicit {
+            device_type: DeviceType::Cpu,
+            index: 0,
+        })
+        .build()?;
+    let plan = cover
+        .heterogeneous_plan()
+        .expect("default mixed CUDA cover");
+    let [transfer] = plan.transfers.as_slice() else {
+        panic!(
+            "expected exactly one cross-provider edge, got {:?}",
+            plan.transfers
+        );
+    };
+    assert_eq!(
+        (transfer.value, transfer.from_ep, transfer.to_ep),
+        (
+            relu,
+            plan.node_placement[&relu_node],
+            plan.node_placement[&host]
+        )
+    );
+    assert_eq!(plan.node_placement[&cast], transfer.to_ep);
+    assert_eq!(transfer.from.device_type, DeviceType::Cuda);
+    assert_eq!(transfer.to, nxrt_ir::DeviceId::cpu());
+
+    let mut lane = cover.execution_lane();
+    let (trace, events) = nxrt_tracer::TraceContext::in_memory();
+    trace.set_enabled(true);
+    let bindings = [
+        ([-1., 4.], [0., 2.]),
+        ([9., -2.], [3., 0.]),
+        ([16., 25.], [4., 5.]),
+    ]
+    .map(|(values, root)| Tensor::from_f32(&[2], &values).map(|tensor| (values, root, tensor)));
+    let [warmup, record, replay] = bindings;
+    let (warmup, record, replay) = (warmup?, record?, replay?);
+    assert_ne!(record.2.as_bytes().as_ptr(), replay.2.as_bytes().as_ptr());
+    let mut retained = None;
+    for (run, (values, root, input)) in [&warmup, &record, &replay].into_iter().enumerate() {
+        let expected = cpu.run(&[("x", input)])?;
+        let before = events.events().len();
+        let span = trace.span("test.built_in_cuda_host_consumer", "test");
+        let outputs = lane.run_scoped_host_inputs(&[("x", input.borrow_host()?)])?;
+        drop(span);
+        assert_mixed_cuda_batch_outputs(&outputs, *values, *values, *root);
+        assert_eq!(outputs[3].as_bytes(), expected[3].as_bytes());
+        assert_eq!(lane.captured_device_sequence_count(), usize::from(run > 0));
+        assert_eq!(
+            events.events()[before..]
+                .iter()
+                .filter(|event| event.name == "session.captured_device_readback")
+                .count(),
+            if run == 0 { 0 } else { 3 },
+            "public Relu must reuse its Host consumer's readback on run {run}"
+        );
+        if run == 1 {
+            retained = Some(outputs);
+        }
+    }
+    let spans = events.events();
+    assert!(spans.iter().any(|event| {
+        event.name == "session.fixed_device_sequence_prepare"
+            && event.args.as_ref().unwrap()["captured"].as_bool() == Some(true)
+            && event.args.as_ref().unwrap()["calls"].as_u64() == Some(3)
+    }));
+    assert_eq!(
+        spans
+            .iter()
+            .filter(|event| event.name == "session.device_sequence_replay")
+            .count(),
+        1
+    );
+    drop(lane);
+    drop(cover);
+    assert_mixed_cuda_batch_outputs(&retained.unwrap(), record.0, record.0, record.1);
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires an NVIDIA GPU and a separately built CUDA cdylib; set NXRT_CUDA_PLUGIN_PATH"]
 fn selected_whole_cuda_region_replays_on_the_shared_lane() -> Result<(), Box<dyn std::error::Error>>
 {
