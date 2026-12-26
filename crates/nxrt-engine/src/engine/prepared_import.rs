@@ -1624,15 +1624,29 @@ impl PreparedImport {
         let logits_indices = (sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
             && module.supports_logits_indices())
         .then_some("logits_indices");
-        let attention_mask = (sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
-            && module.supports_attention_mask())
-        .then_some("attention_mask");
+        // Host steps would bind [1, total_tokens] filled entirely with
+        // ones. Omit that input at construction, without changing history
+        // retention. Device replay, ragged lanes and explicit plugin port
+        // specializations still need their declared validity binding.
+        use nxrt_mobius::models::decoder::AppendHistory;
+        const KEY_MASK: &str = "attention_mask";
+        let bound_mask = matches!(&device, crate::NativeDecodeDevice::Plugin { dimension_overrides, .. }
+            if dimension_overrides.iter().any(|(name, _, _)| name == KEY_MASK));
+        let history = if sequence_source == nxrt_metadata::SequenceInputKind::TokenIds
+            && module.supports_attention_mask()
+        {
+            AppendHistory::Full {
+                mask_input: (!device.uses_host_step_inputs() || bound_mask).then_some(KEY_MASK),
+            }
+        } else {
+            AppendHistory::AllowLocal
+        };
         ensure!(
             explicit_cuda.is_none()
                 || (!module.is_non_causal_encoder()
                     && module.decision_config().is_none()
                     && logits_indices.is_some()
-                    && attention_mask.is_some()),
+                    && history.mask_input().is_some()),
             "explicit Native CUDA bare GGUF requires a causal indexed token decoder with its generated attention mask; select Native CPU for this source"
         );
         ensure!(
@@ -1640,7 +1654,7 @@ impl PreparedImport {
                 || (module.is_dense_causal_decoder()
                     && module.decision_config().is_none()
                     && logits_indices.is_some()
-                    && attention_mask.is_some()),
+                    && history.mask_input().is_some()),
             "retained AMD bare GGUF requires a Dense causal indexed token decoder with a generated attention mask and no routed experts; select Native CPU for this source"
         );
         if let Some(decision_cfg) = module.decision_config().cloned() {
@@ -1817,7 +1831,7 @@ impl PreparedImport {
             .context_limit
             .map_or(source_context, |limit| source_context.min(limit.get()));
         let fixed_sparse_qsa = fixed_qsa && (1..=1_048_576).contains(&profile_context);
-        let valid_tokens = (device.admits_host_valid_tokens()
+        let valid_tokens = (device.uses_host_step_inputs()
             && logits_indices.is_some()
             && module.supports_valid_tokens_for_qsa(fixed_qsa, fixed_sparse_qsa))
         .then_some("valid_tokens");
@@ -1882,11 +1896,11 @@ impl PreparedImport {
             module.build_fixed_attention_with_residuals(limits, logits_indices)
         } else {
             module
-                .build_with_attention_mask_and_hybrid_extras(
+                .build_with_history_and_hybrid_extras(
                     sequence_source,
                     limits,
                     logits_indices,
-                    attention_mask,
+                    history,
                     valid_tokens,
                     fixed_qsa,
                     fixed_sparse_qsa,

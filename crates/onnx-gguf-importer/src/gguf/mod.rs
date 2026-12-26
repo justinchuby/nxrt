@@ -50,7 +50,7 @@ mod qwen2moe;
 mod qwen35;
 pub mod qwen4exp_facts;
 mod rwkv;
-use crate::models::decoder::BuiltModel;
+use crate::models::decoder::{AppendHistory, BuiltModel};
 mod olmo;
 mod olmo2;
 mod olmoe;
@@ -796,11 +796,11 @@ impl ResolvedDecoder {
         prefer_fixed_sparse_qsa: bool,
         extras: HybridExportExtras<'_>,
     ) -> Result<BuiltModel> {
-        self.build_with_attention_mask_and_hybrid_extras(
+        self.build_with_history_and_hybrid_extras(
             sequence_source,
             limits,
             logits_indices_input,
-            None,
+            AppendHistory::AllowLocal,
             valid_tokens_input,
             prefer_fixed_qsa,
             prefer_fixed_sparse_qsa,
@@ -808,21 +808,21 @@ impl ResolvedDecoder {
         )
     }
 
-    /// Like [`Self::build_with_hybrid_extras`], also accepting an optional
-    /// standard ONNX `attention_mask` (`Int64 [batch, total_tokens]`) input on
-    /// models where [`Self::supports_attention_mask`] is true.
+    /// Choose the append retention contract separately from the optional
+    /// key mask. Indexed and recurrent state keep their own contracts.
     #[allow(clippy::too_many_arguments)]
-    pub fn build_with_attention_mask_and_hybrid_extras(
+    pub fn build_with_history_and_hybrid_extras(
         &self,
         sequence_source: nxrt_metadata::SequenceInputKind,
         limits: crate::builder::Limits,
         logits_indices_input: Option<&str>,
-        attention_mask_input: Option<&str>,
+        history: AppendHistory<'_>,
         valid_tokens_input: Option<&str>,
         prefer_fixed_qsa: bool,
         prefer_fixed_sparse_qsa: bool,
         extras: HybridExportExtras<'_>,
     ) -> Result<BuiltModel> {
+        let attention_mask_input = history.mask_input();
         if logits_indices_input.is_some() && !self.supports_logits_indices() {
             return Err(MobiusError::InvalidArgument(
                 "this decoder task does not declare a logits-indices input; build its full-sequence logits graph".into(),
@@ -856,7 +856,7 @@ impl ResolvedDecoder {
                 )
                 .map(|(model, _)| model),
             ResolvedKind::Gemma4(module) => {
-                module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)
+                module.build_with_inputs(task, limits, logits_indices_input, history)
             }
             ResolvedKind::Sequential(module) => {
                 module.build_with_inputs(task, limits, logits_indices_input, attention_mask_input)

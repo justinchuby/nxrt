@@ -510,6 +510,22 @@ and distance bias. It indexes keys in storage order, including past rows.
 Hiding a row leaves its coordinate and its place in the history unchanged.
 See [the compact coordinate reader](STATE_OPERATORS.md#explicit-position-history).
 
+When building a GGUF decoder with `build_with_history_and_hybrid_extras`,
+choose `AppendHistory` according to what the next call can observe.
+
+* `Full { mask_input: None }` keeps every append row. Engine uses this for
+  unpadded Host token steps that would otherwise pass all ones. At 32,768
+  keys and batch one this removes a 256 KiB INT64 input and its Boolean
+  conversion from the graph. The input buffer could previously be reused.
+* `Full { mask_input: Some(name) }` keeps the same rows and binds explicit
+  key validity, for example for device replay or a specialized plugin port.
+* `AllowLocal` permits an unpadded task to return a shorter suffix only
+  when all readers can use it. For example, a Gemma 4 layer with a local
+  window must keep the entire bank if a later global layer shares its KV.
+
+Each reader still applies its own visibility rule. Indexed banks and
+recurrent steps have separate validity and update contracts.
+
 For causal chunks, use `CausalMaskPolicy::Chunked { chunk_size }` on
 the participating layers. A chunk is aligned to chronological key zero.
 For example, with chunks of four, query 4 sees key 4 alone. A width-four

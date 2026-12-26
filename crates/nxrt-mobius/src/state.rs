@@ -1,5 +1,6 @@
 //! Graph-local state authoring. Execution and publication of state are caller-owned.
 pub use crate::builder::{BundleField, BundleSpec, KvState, StateBundle};
+mod attention;
 mod hidden;
 mod rng;
 pub(crate) mod rwkv;
@@ -31,14 +32,14 @@ use crate::{
     component::ComponentArtifact,
     nn::SlidingWindowMask,
 };
-use nxrt_ir::state::IndexedMode;
+use nxrt_ir::state::{IndexedMode, KvAttentionOptions};
 use nxrt_ir::{Attribute, DataType, Dim, Shape, ValueId};
 use nxrt_metadata::{
     BatchLayout, DecoderStateGroup, DecoderStateInitializer, DecoderStateInitializerOrigin,
     DecoderStatePort, LiteralValue, ScalarValue, ShapeRecurrence, StateAliasing, StateKind,
     StatePortRole, StateRecovery, StateReuse, StateUpdate, TensorContract, TensorDimension,
 };
-use nxrt_shape_inference::TypeInfo;
+use nxrt_shape_inference::{DimExpr, TypeInfo};
 
 pub(crate) mod prediction;
 use std::num::NonZeroUsize;
@@ -425,9 +426,11 @@ pub enum IndexedKvRead<'a> {
     /// the last valid key when applying a causal or windowed rule.
     Prefix {
         valid_lengths: &'a Value,
-        options: nxrt_ir::state::KvAttentionOptions,
+        options: KvAttentionOptions,
     },
+    /// Apply visibility in chronological order, keeping K/V in physical slots.
     Circular {
+        options: KvAttentionOptions,
         oldest: &'a Value,
         valid_lengths: &'a Value,
     },
@@ -840,22 +843,9 @@ impl GraphBuilder {
         let state = state.declared()?;
         self.check_edge(&state.edge)?;
         let key = &state.edge.values[0];
-        let op = self.ops();
-        op.validate_kv_query(query, key)?;
-        let q = rank4(&op, query, "KV query")?;
-        let k = rank4(&op, key, "KV key")?;
-        self.inferred_input(
-            name,
-            TypeInfo::new(
-                DataType::Bool,
-                vec![
-                    q.shape[0].clone(),
-                    nxrt_shape_inference::DimExpr::constant(1),
-                    q.shape[2].clone(),
-                    k.shape[2].clone(),
-                ],
-            ),
-        )
+        let mut shape = self.ops().kv_score_shape(query, key)?;
+        shape[1] = DimExpr::constant(1);
+        self.inferred_input(name, TypeInfo::new(DataType::Bool, shape.into()))
     }
 
     pub fn kv_output(&mut self, input: &KvCache, next: &KvCache) -> Result<()> {
@@ -1125,12 +1115,23 @@ impl OpBuilder<'_> {
         Ok(past.successor([k, v]))
     }
 
-    /// Read a specific version with standard Attention. The caller supplies any
-    /// causal/window mask and guarantees visibility of a key per query row.
+    /// Read an append version with unrestricted attention and an optional
+    /// broadcast Boolean keep mask or FP32 score bias.
     pub fn kv_attention(
         &mut self,
         query: &Value,
         state: &KvCache,
+        mask: Option<&Value>,
+    ) -> Result<Value> {
+        self.kv_attention_with_options(query, state, KvAttentionOptions::default(), mask)
+    }
+
+    /// Align the final query with the final key of the selected version.
+    pub fn kv_attention_with_options(
+        &mut self,
+        query: &Value,
+        state: &KvCache,
+        options: KvAttentionOptions,
         mask: Option<&Value>,
     ) -> Result<Value> {
         if !matches!(
@@ -1144,11 +1145,12 @@ impl OpBuilder<'_> {
         let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
         let [key, value] = &state.edge.values;
-        self.kv_read(query, key, value, mask)
+        self.kv_read(query, key, value, options, mask, attention::Extent::Full)
     }
 
-    /// Read a valid prefix or a circular window. The optional Bool
-    /// `[B,1,U,C]` mask uses chronological order (column zero is oldest).
+    /// Read a valid prefix or a circular window. Boolean keep masks and FP32
+    /// additive biases broadcast to `[B,Hq,U,C]` in chronological order.
+    /// Column zero is oldest. The key axis must equal capacity.
     /// Fully masked queries return zero context. This reads one version:
     /// split a chunk if a later write would evict a key needed by an earlier query.
     pub fn kv_indexed_attention(
@@ -1160,15 +1162,23 @@ impl OpBuilder<'_> {
     ) -> Result<Value> {
         let state = state.declared()?;
         self.builder.check_edge(&state.edge)?;
-        let valid_lengths = match (state.update, read) {
+        let [key, value] = &state.edge.values;
+        let (lengths, options, origin) = match (state.update, read) {
             (
                 KvUpdate::Indexed(IndexedMode::Linear),
-                IndexedKvRead::Prefix { valid_lengths, .. },
-            )
-            | (
+                IndexedKvRead::Prefix {
+                    valid_lengths,
+                    options,
+                },
+            ) => (valid_lengths, options, None),
+            (
                 KvUpdate::Indexed(IndexedMode::Circular),
-                IndexedKvRead::Circular { valid_lengths, .. },
-            ) => valid_lengths,
+                IndexedKvRead::Circular {
+                    valid_lengths,
+                    oldest,
+                    options,
+                },
+            ) => (valid_lengths, options, Some(oldest)),
             (KvUpdate::Indexed(IndexedMode::Circular), _) => {
                 return Err(invalid(
                     "circular KV requires the oldest position per row; use IndexedKvRead::Circular",
@@ -1185,67 +1195,19 @@ impl OpBuilder<'_> {
                 ));
             }
         };
-        let [key, value] = &state.edge.values;
-        self.validate_kv_query(query, key)?;
         let batch = rank4(self, key, "indexed KV storage")?.shape[0].clone();
-        self.kv_control(valid_lengths, &batch, "valid lengths")?;
-        if let Some(mask) = mask {
-            self.check_kv_mask(query, key, mask)?;
-        }
-        let origin = match read {
-            IndexedKvRead::Prefix { options, .. } => {
-                let attrs = options.attributes().map_err(invalid)?;
-                let attrs = attrs
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect::<Vec<_>>();
-                return self.onnx(
-                    "Attention",
-                    &[
-                        query.into(),
-                        key.into(),
-                        value.into(),
-                        mask.map_or(Input::Missing, Input::Value),
-                        Input::Missing,
-                        Input::Missing,
-                        valid_lengths.into(),
-                    ],
-                    &attrs,
-                );
+        self.kv_control(lengths, &batch, "valid lengths")?;
+        let control = if let Some(oldest) = origin {
+            self.kv_control(oldest, &batch, "oldest positions")?;
+            attention::Extent::Circular {
+                lengths,
+                oldest,
+                capacity: state.capacity.get() as i64,
             }
-            IndexedKvRead::Circular { oldest, .. } => oldest,
-        };
-        self.kv_control(origin, &batch, "oldest positions")?;
-        let capacity = state.capacity.get() as i64;
-        let slots = self.onnx(
-            "Range",
-            &[Input::I64(0), Input::I64(capacity), Input::I64(1)],
-            &[],
-        )?;
-        // Keep both caches in physical order. Rotate just the visibility
-        // information. Subtraction is safe even for an INT64_MAX origin.
-        let origin = self.onnx("Unsqueeze", &[origin.into(), Input::Ints(&[1, 2, 3])], &[])?;
-        let distance = self.sub(&slots, &origin)?;
-        let positions = self.onnx("Mod", &[(&distance).into(), Input::I64(capacity)], &[])?;
-        let lengths = self.onnx(
-            "Unsqueeze",
-            &[valid_lengths.into(), Input::Ints(&[1, 2, 3])],
-            &[],
-        )?;
-        let visible = self.onnx("Less", &[(&positions).into(), (&lengths).into()], &[])?;
-        let visible = if let Some(mask) = mask {
-            let shape = self.shape(mask)?;
-            let indices = self.onnx("Expand", &[(&positions).into(), (&shape).into()], &[])?;
-            let physical = self.onnx(
-                "GatherElements",
-                &[mask.into(), (&indices).into()],
-                &[("axis", Attribute::Int(3))],
-            )?;
-            self.onnx("And", &[(&visible).into(), (&physical).into()], &[])?
         } else {
-            visible
+            attention::Extent::Prefix(lengths)
         };
-        read_components(self, query, key, value, Some(&visible))
+        self.kv_read(query, key, value, options, mask, control)
     }
 
     fn kv_control(
@@ -1285,50 +1247,29 @@ impl OpBuilder<'_> {
         bank: &KvBank,
         mask: Option<&Value>,
     ) -> Result<Value> {
-        self.kv_read(query, &bank.key, &bank.value, mask)
+        self.kv_cross_attention_with_options(query, bank, KvAttentionOptions::default(), mask)
     }
 
-    pub(crate) fn kv_cross_attention_scaled(
+    /// Score an immutable bank using the same per-reader options and
+    /// broadcast operands as an append history. This creates no update.
+    pub fn kv_cross_attention_with_options(
         &mut self,
         query: &Value,
         bank: &KvBank,
-        scale: f32,
-        key_mask: Option<&Value>,
-    ) -> Result<Value> {
-        self.validate_kv_query(query, &bank.key)?;
-        if let Some(mask) = key_mask {
-            let key = rank4(self, &bank.key, "encoder key")?;
-            if !self.type_info(mask)?.is_some_and(|t| {
-                t.dtype == DataType::Bool
-                    && t.rank() == 4
-                    && t.shape[0] == key.shape[0]
-                    && t.shape[1].as_const() == Some(1)
-                    && t.shape[2].as_const() == Some(1)
-                    && t.shape[3] == key.shape[2]
-            }) {
-                return Err(invalid(
-                    "cross-attention key mask must be Bool [batch, 1, 1, encoder_sequence]",
-                ));
-            }
-        }
-        read_components_scaled(self, query, &bank.key, &bank.value, key_mask, Some(scale))
-    }
-
-    fn kv_read(
-        &mut self,
-        query: &Value,
-        key: &Value,
-        value: &Value,
+        options: KvAttentionOptions,
         mask: Option<&Value>,
     ) -> Result<Value> {
-        self.validate_kv_query(query, key)?;
-        if let Some(mask) = mask {
-            self.check_kv_mask(query, key, mask)?;
-        }
-        read_components(self, query, key, value, mask)
+        self.kv_read(
+            query,
+            &bank.key,
+            &bank.value,
+            options,
+            mask,
+            attention::Extent::Full,
+        )
     }
 
-    fn validate_kv_query(&self, query: &Value, key: &Value) -> Result<()> {
+    fn kv_score_shape(&self, query: &Value, key: &Value) -> Result<[DimExpr; 4]> {
         let q = rank4(self, query, "KV query")?;
         let k = rank4(self, key, "KV key")?;
         let heads = (q.shape[1].as_const(), k.shape[1].as_const());
@@ -1342,25 +1283,12 @@ impl OpBuilder<'_> {
                 "KV attention query must match the state's batch and key width, have a positive multiple of KV heads, and read a nonempty sequence",
             ));
         }
-        Ok(())
-    }
-
-    fn check_kv_mask(&self, query: &Value, key: &Value, mask: &Value) -> Result<()> {
-        let q = rank4(self, query, "KV query")?;
-        let k = rank4(self, key, "KV key")?;
-        if !self.type_info(mask)?.is_some_and(|t| {
-            t.dtype == DataType::Bool
-                && t.rank() == 4
-                && t.shape[0] == q.shape[0]
-                && t.shape[1].as_const() == Some(1)
-                && t.shape[2] == q.shape[2]
-                && t.shape[3] == k.shape[2]
-        }) {
-            return Err(invalid(
-                "KV attention mask must be Bool [batch, 1, query_tokens, full_kv_tokens]",
-            ));
-        }
-        Ok(())
+        Ok([
+            q.shape[0].clone(),
+            q.shape[1].clone(),
+            q.shape[2].clone(),
+            k.shape[2].clone(),
+        ])
     }
 }
 
@@ -1387,39 +1315,5 @@ fn indexed_component(
             ("axis", Attribute::Int(2)),
             ("mode", Attribute::String(mode.as_bytes().to_vec())),
         ],
-    )
-}
-
-fn read_components(
-    op: &mut OpBuilder<'_>,
-    query: &Value,
-    key: &Value,
-    value: &Value,
-    mask: Option<&Value>,
-) -> Result<Value> {
-    read_components_scaled(op, query, key, value, mask, None)
-}
-
-fn read_components_scaled(
-    op: &mut OpBuilder<'_>,
-    query: &Value,
-    key: &Value,
-    value: &Value,
-    mask: Option<&Value>,
-    scale: Option<f32>,
-) -> Result<Value> {
-    let mut attrs = vec![("is_causal", Attribute::Int(0))];
-    if let Some(scale) = scale {
-        attrs.push(("scale", Attribute::Float(scale)));
-    }
-    op.onnx(
-        "Attention",
-        &[
-            query.into(),
-            key.into(),
-            value.into(),
-            mask.map_or(Input::Missing, Input::Value),
-        ],
-        &attrs,
     )
 }

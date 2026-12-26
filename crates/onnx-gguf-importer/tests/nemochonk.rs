@@ -440,14 +440,14 @@ fn nemo_wide_residual_gdp_sparse_mqa_and_latent_moe_execute_and_carry() {
             .all(|n| n.op_type != ai_ggml::LIGHTNING_INDEXER)
     );
     let built = resolved
-        .build_with_attention_mask_and_hybrid_extras(
+        .build_with_history_and_hybrid_extras(
             SequenceInputKind::TokenIds,
             Limits {
                 max_nodes: 16384,
                 max_inline_bytes: 1024 * 1024,
             },
             None,
-            None,
+            nxrt_mobius::models::decoder::AppendHistory::AllowLocal,
             None,
             false,
             false,
