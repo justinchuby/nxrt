@@ -3,6 +3,7 @@ use nxrt_session::{
     ExecutionProviderOrder,
     state::{BundleOwner, InvocationSession},
 };
+use onnx_transformers_importer::import_sam3_tracker_video_override_pointer_gate_checkpoint;
 
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
@@ -61,11 +62,9 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         values
     };
     let mut affine = |name: &str, shape: &[usize], diagonal: f32| {
-        add(
-            &format!("{name}.weight"),
-            shape,
-            &matrix(shape[0], shape[1], diagonal),
-        );
+        let mut weight = matrix(shape[0], shape[1], diagonal);
+        weight.resize(shape.iter().product(), 0.);
+        add(&format!("{name}.weight"), shape, &weight);
         add(&format!("{name}.bias"), &[shape[0]], &vec![0.; shape[0]]);
     };
     for name in ["proj_in", "layers.0", "proj_out"] {
@@ -104,6 +103,19 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     }
     for layer in ["linear1", "linear2"] {
         affine(&format!("memory_attention.layers.0.{layer}"), &[8, 8], 0.);
+    }
+    affine("mask_downsample", &[1, 1, 4, 4], 1.);
+    for (layer, shape) in [
+        ("conv1", &[4, 1, 2, 2][..]),
+        ("conv2", &[16, 4, 2, 2]),
+        ("conv3", &[8, 16, 1, 1]),
+    ] {
+        affine(&format!("prompt_encoder.mask_embed.{layer}"), shape, 0.);
+    }
+    for (layer, width) in [("layer_norm1", 4), ("layer_norm2", 16)] {
+        let name = format!("prompt_encoder.mask_embed.{layer}");
+        add(&format!("{name}.weight"), &[width], &vec![1.; width]);
+        add(&format!("{name}.bias"), &[width], &vec![0.; width]);
     }
     for name in [
         "memory_attention.layers.0.layer_norm1",
@@ -151,9 +163,23 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .unwrap();
     let readout =
         import_sam3_tracker_frame_readout_checkpoint(&path, admission.clone(), options).unwrap();
-    let first_entry =
-        import_sam3_tracker_memory_entry_checkpoint(&path, admission.clone(), true, options)
+    let external =
+        import_sam3_tracker_video_mask_override_checkpoint(&path, admission.clone(), options)
             .unwrap();
+    let external_masks = import_sam3_tracker_video_mask_feedback_checkpoint(
+        &path,
+        admission.clone(),
+        None,
+        true,
+        options,
+    )
+    .unwrap();
+    let gate = import_sam3_tracker_video_override_pointer_gate_checkpoint(
+        &path,
+        admission.clone(),
+        options,
+    )
+    .unwrap();
     let entry =
         import_sam3_tracker_memory_entry_checkpoint(&path, admission.clone(), false, options)
             .unwrap();
@@ -204,7 +230,9 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let mut vision_session = session(vision.graph, vision.weights, "none");
     let mut masks = session(masks.graph, masks.weights, "none");
     let mut readout = session(readout.graph, readout.weights, "none");
-    let mut first_entry = session(first_entry.graph, first_entry.weights, "none");
+    let mut external = session(external.graph, external.weights, "none");
+    let mut external_masks = session(external_masks.graph, external_masks.weights, "none");
+    let mut gate = session(gate.graph, gate.weights, "none");
     let mut entry = session(entry.graph, entry.weights, "none");
     let mut attention = session(attention.graph, attention.weights, "none");
     let mut packing = session(packing.graph, packing.weights, "none");
@@ -291,7 +319,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             );
             decoded
         };
-        let selected = readout
+        let mut selected = readout
             .run(&[
                 ("mask_logits", &decoded[0]),
                 ("iou_scores", &decoded[1]),
@@ -301,12 +329,41 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             .unwrap();
         assert_eq!(selected[0].shape, [1, 1, 8, 8]);
         assert!(selected[0].to_vec_f32().iter().any(|&x| x > 0.));
-        let encoder = if frame == 0 {
-            &mut first_entry
-        } else {
-            &mut entry
-        };
-        let encoded = encoder
+        if frame == 0 {
+            let external_mask = Tensor::from_f32(&[1, 1, 4, 4], &[1.; 16]).unwrap();
+            let supplied = external.run(&[("input_masks", &external_mask)]).unwrap();
+            let mut feeds = decoder_feeds(coarse, fine, middle).to_vec();
+            feeds.push(("input_masks", &supplied[4]));
+            let candidate = external_masks.run(&feeds).unwrap();
+            let pointer = readout
+                .run(&[
+                    ("mask_logits", &candidate[0]),
+                    ("iou_scores", &candidate[1]),
+                    ("mask_tokens", &candidate[2]),
+                    ("object_score_logits", &candidate[3]),
+                ])
+                .unwrap();
+            let gated = gate
+                .run(&[
+                    ("decoded_object_pointer", &pointer[2]),
+                    ("object_score_logits", &supplied[3]),
+                ])
+                .unwrap();
+            assert_eq!(gated[0].as_bytes(), pointer[2].as_bytes());
+            assert!(pointer[2].to_vec_f32().iter().any(|&x| x != 0.));
+            let empty_mask = Tensor::zeros(DataType::Float32, vec![1, 1, 4, 4]).unwrap();
+            let empty_override = external.run(&[("input_masks", &empty_mask)]).unwrap();
+            let absent = gate
+                .run(&[
+                    ("decoded_object_pointer", &pointer[2]),
+                    ("object_score_logits", &empty_override[3]),
+                ])
+                .unwrap();
+            assert_eq!(absent[0].to_vec_f32(), [0.; 8]);
+            assert_eq!(supplied[1].to_vec_f32(), [10.; 16]);
+            selected = vec![supplied[0].clone(), supplied[1].clone(), gated[0].clone()];
+        }
+        let encoded = entry
             .run(&[("vision_features", vision), ("mask_logits", &selected[1])])
             .unwrap();
         assert_eq!(encoded[0].shape, [4, 1, 4]);
