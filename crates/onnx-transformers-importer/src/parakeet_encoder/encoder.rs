@@ -1,0 +1,151 @@
+use super::{
+    attention::{AttentionConfig, bind_attention},
+    *,
+};
+use nxrt_mobius::{
+    models::{
+        conformer_convolution::{AffineConv1d, ConformerConvolution},
+        relative_conformer::{RelativeConformerBlock, build_relative_conformer},
+    },
+    nn::{LayerNorm, Linear, Mlp},
+};
+
+#[derive(Deserialize)]
+struct StackConfig {
+    encoder_config: Stack,
+}
+
+#[derive(Deserialize)]
+struct Stack {
+    intermediate_size: NonZeroUsize,
+    hidden_act: Option<String>,
+    conv_kernel_size: NonZeroUsize,
+    convolution_bias: Option<bool>,
+    scale_input: Option<bool>,
+}
+
+/// Import original TDT mel features to final encoder rows and their Int32 mask.
+/// Inputs are Float32 processor-padded features and a Boolean right-padding mask.
+pub fn import_parakeet_encoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    ensure!(
+        options.context_limit.is_none(),
+        "Parakeet TDT encoder does not use a text context_limit"
+    );
+    let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
+    let cfg = Parent::parse(&bytes)?;
+    let attention = serde_json::from_slice::<AttentionConfig>(&bytes)
+        .context("read original Parakeet TDT attention geometry")?
+        .encoder_config;
+    let stack = serde_json::from_slice::<StackConfig>(&bytes)
+        .context("read original Parakeet TDT Conformer geometry")?
+        .encoder_config;
+    let depth = attention.num_hidden_layers.get();
+    let hidden = cfg.encoder_config.hidden_size.get();
+    let inner = stack.intermediate_size.get();
+    let kernel = stack.conv_kernel_size.get();
+    ensure!(
+        depth <= options.graph_limits.max_nodes && kernel % 2 == 1,
+        "Parakeet TDT encoder requires depth {depth} within the graph budget and an odd convolution kernel; check the original config"
+    );
+    let act = match stack.hidden_act.as_deref().unwrap_or("silu") {
+        "silu" => Activation::Silu,
+        other => anyhow::bail!(
+            "unsupported Parakeet TDT encoder activation {other:?}; use the original SiLU configuration"
+        ),
+    };
+    let double = hidden
+        .checked_mul(2)
+        .context("Parakeet convolution GLU width overflowed")?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let stem = bind_stem(&cfg.encoder_config, &source)?;
+    let dtype = DataType::Float32;
+    let mut blocks = Vec::with_capacity(depth);
+    for i in 0..depth {
+        let prefix = format!("encoder.layers.{i}.");
+        let mut roles =
+            Roles::in_namespace(&source, &prefix, "norm_feed_forward1.weight", Some(dtype))?;
+        let norm = |r: &mut Roles<'_>, p: &str| -> Result<_> {
+            Ok(LayerNorm::new(
+                r.take_parameter(&format!("{p}.weight"), &[hidden])?,
+                Some(r.take_parameter(&format!("{p}.bias"), &[hidden])?),
+                1e-5,
+                dtype,
+            )?)
+        };
+        let ffn = |r: &mut Roles<'_>, n| -> Result<_> {
+            let mut linear = |i, out, input| -> Result<_> {
+                let key = format!("feed_forward{n}.linear{i}");
+                let w = r.take_parameter(&format!("{key}.weight"), &[out, input])?;
+                let b = attention
+                    .attention_bias
+                    .then(|| r.take_parameter(&format!("{key}.bias"), &[out]))
+                    .transpose()?;
+                Ok(Linear::new(w, b, dtype)?)
+            };
+            let mlp = Mlp::new(linear(1, inner, hidden)?, linear(2, hidden, inner)?, act)?;
+            Ok((norm(r, &format!("norm_feed_forward{n}"))?, mlp))
+        };
+        let mut conv = |key: &str, shape: [usize; 3]| -> Result<_> {
+            let weight = roles.take_parameter(&format!("conv.{key}.weight"), &shape)?;
+            let bias = stack
+                .convolution_bias
+                .unwrap_or(true)
+                .then(|| roles.take_parameter(&format!("conv.{key}.bias"), &[shape[0]]))
+                .transpose()?;
+            Ok(AffineConv1d { weight, bias })
+        };
+        let expand = conv("pointwise_conv1", [double, hidden, 1])?;
+        let depthwise = conv("depthwise_conv", [hidden, 1, kernel])?;
+        let project = conv("pointwise_conv2", [hidden, hidden, 1])?;
+        let mut bn = |key: &str| roles.take_parameter(&format!("conv.norm.{key}"), &[hidden]);
+        let normalization = [
+            bn("weight")?,
+            bn("bias")?,
+            bn("running_mean")?,
+            bn("running_var")?,
+        ];
+        if let Some(counter) = roles.source.remove("conv.norm.num_batches_tracked") {
+            ensure!(
+                counter.dtype == DataType::Int64 && counter.shape.is_empty(),
+                "Parakeet {prefix}conv.norm.num_batches_tracked must be an original Int64 scalar"
+            );
+        }
+        blocks.push(RelativeConformerBlock {
+            first_ffn: ffn(&mut roles, 1)?,
+            attention: (
+                norm(&mut roles, "norm_self_att")?,
+                bind_attention(&attention, hidden, &source, i)?,
+            ),
+            convolution: (
+                norm(&mut roles, "norm_conv")?,
+                ConformerConvolution {
+                    expand,
+                    depthwise,
+                    project,
+                    normalization,
+                    activation: act,
+                    dtype,
+                },
+            ),
+            last_ffn: ffn(&mut roles, 2)?,
+            output_norm: norm(&mut roles, "norm_out")?,
+        });
+        ensure!(
+            roles.source.keys().all(|k| k.starts_with("self_attn.")),
+            "unexpected Parakeet encoder tensor under {prefix}: {:?}; restore the original block",
+            roles.source.keys().find(|k| !k.starts_with("self_attn."))
+        );
+    }
+    let input_scale = if stack.scale_input.unwrap_or(true) {
+        (hidden as f64).sqrt() as f32
+    } else {
+        1.
+    };
+    let graph = build_relative_conformer(&stem, &blocks, input_scale, options.graph_limits)
+        .context("compose the Parakeet TDT mel subsampler and relative Conformer")?;
+    bind_output("parakeet_encoder", graph, &source, admission)
+}

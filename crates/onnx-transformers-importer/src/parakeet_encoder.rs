@@ -8,17 +8,19 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::nn::Activation;
+use nxrt_mobius::{models::mel_subsample::DepthwiseMelSubsample, nn::Activation};
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 mod attention;
+mod encoder;
 pub use attention::import_parakeet_attention_checkpoint;
+pub use encoder::import_parakeet_encoder_checkpoint;
 
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("parakeet_tdt")
-    .with_explicit_component("import_parakeet_subsampler_checkpoint");
+    .with_explicit_component("import_parakeet_encoder_checkpoint");
 
 #[derive(Deserialize)]
 struct Parent {
@@ -42,6 +44,33 @@ struct Encoder {
     torch_dtype: Option<String>,
 }
 
+impl Parent {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            resolver::checkpoint_identity(bytes)?.model_type == "parakeet_tdt",
+            "Parakeet TDT import requires the original parakeet_tdt parent config"
+        );
+        let cfg: Self =
+            serde_json::from_slice(bytes).context("read original Parakeet TDT encoder config")?;
+        ensure!(
+            cfg.architectures
+                .as_deref()
+                .is_none_or(|a| a == ["ParakeetForTDT"])
+                && cfg.encoder_config.model_type == "parakeet_encoder",
+            "Parakeet TDT import needs a ParakeetForTDT parent with nested parakeet_encoder config"
+        );
+        let enc = &cfg.encoder_config;
+        let dtype = declared_dtype(enc.dtype.as_deref(), enc.torch_dtype.as_deref())?.or(
+            declared_dtype(cfg.dtype.as_deref(), cfg.torch_dtype.as_deref())?,
+        );
+        ensure!(
+            dtype == Some(DataType::Float32),
+            "Parakeet TDT import requires the original Float32 checkpoint, got {dtype:?}"
+        );
+        Ok(cfg)
+    }
+}
+
 /// Import the original Float32 TDT mel subsampler, before encoder input scaling.
 /// Inputs are `[batch, frames, mel_bins]` and a Boolean right-padding mask.
 pub fn import_parakeet_subsampler_checkpoint(
@@ -54,26 +83,36 @@ pub fn import_parakeet_subsampler_checkpoint(
         "Parakeet TDT subsampling does not take a context_limit"
     );
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
-    ensure!(
-        resolver::checkpoint_identity(&bytes)?.model_type == "parakeet_tdt",
-        "Parakeet subsampling requires the original parakeet_tdt parent config"
-    );
-    let parent: Parent =
-        serde_json::from_slice(&bytes).context("read original Parakeet TDT subsampler config")?;
-    let enc = parent.encoder_config;
+    let parent = Parent::parse(&bytes)?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = bind_stem(&parent.encoder_config, &source)?
+        .build(options.graph_limits)
+        .context("build the Parakeet TDT mel subsampler")?;
+    bind_output("parakeet_subsampler", graph, &source, admission)
+}
+
+fn bind_output(
+    name: &str,
+    graph: Graph,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<(Graph, Arc<WeightStore>)> {
+    let (artifact, weights) = bind_component(
+        name,
+        ComponentArtifact::from_graph(graph),
+        source,
+        admission,
+    )?;
+    Ok((artifact.into_parts().0, weights))
+}
+
+fn bind_stem(enc: &Encoder, source: &AdmittedSafeTensors) -> Result<DepthwiseMelSubsample> {
     let factor = enc.subsampling_factor.get();
     let channels = enc.subsampling_conv_channels.get();
     let kernel = enc.subsampling_conv_kernel_size.get();
     let stride = enc.subsampling_conv_stride;
     ensure!(
-        parent
-            .architectures
-            .as_deref()
-            .is_none_or(|a| a == ["ParakeetForTDT"])
-            && enc.model_type == "parakeet_encoder"
-            && factor >= 2
-            && factor.is_power_of_two()
-            && kernel % 2 == 1,
+        factor >= 2 && factor.is_power_of_two() && kernel % 2 == 1,
         "Parakeet subsampling requires the original TDT encoder with a power-of-two factor >= 2 and an odd kernel"
     );
     let stages = factor.ilog2();
@@ -92,16 +131,13 @@ pub fn import_parakeet_subsampler_checkpoint(
         enc.subsampler_hidden_act.as_deref().unwrap_or("relu") == "relu",
         "Parakeet TDT subsampler expects the original ReLU configuration"
     );
-    let dtype = declared_dtype(enc.dtype.as_deref(), enc.torch_dtype.as_deref())?.or(
-        declared_dtype(parent.dtype.as_deref(), parent.torch_dtype.as_deref())?,
-    );
-    ensure!(
-        dtype == Some(DataType::Float32),
-        "Parakeet TDT subsampling requires the original Float32 checkpoint, got {dtype:?}"
-    );
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let roles = Roles::in_namespace(&source, "encoder.subsampling.", "layers.0.weight", dtype)?;
-    let stem = bind_depthwise_subsampler(
+    let roles = Roles::in_namespace(
+        source,
+        "encoder.subsampling.",
+        "layers.0.weight",
+        Some(DataType::Float32),
+    )?;
+    bind_depthwise_subsampler(
         roles,
         SubsamplingGeometry {
             mel_bins: enc.num_mel_bins,
@@ -114,15 +150,5 @@ pub fn import_parakeet_subsampler_checkpoint(
             mask_input: false,
         },
         ["layers", "linear"],
-    )?;
-    let graph = stem
-        .build(options.graph_limits)
-        .context("build the Parakeet TDT mel subsampler")?;
-    let (artifact, weights) = bind_component(
-        "parakeet_subsampler",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok((artifact.into_parts().0, weights))
+    )
 }
