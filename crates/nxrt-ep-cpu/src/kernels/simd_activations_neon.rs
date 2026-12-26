@@ -150,7 +150,11 @@ unsafe fn map(
         };
     }
     let tail = input.len() - body;
-    if tail != 0 {
+    if tail == 1 {
+        // Single-value decode gates still use the vector polynomial. Avoid
+        // copying a partial vector into and out of a stack buffer.
+        output[body] = vgetq_lane_f32::<0>(kernel(vdupq_n_f32(input[body])));
+    } else if tail != 0 {
         let mut lanes = [0.0; 4];
         lanes[..tail].copy_from_slice(&input[body..]);
         // SAFETY: stack buffer has four lanes; only the live prefix is copied.

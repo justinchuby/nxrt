@@ -729,9 +729,8 @@ where
 /// overhead. Below this the scalar loop wins (measured: crossover sits between
 /// 8 and 32 elements; 32 is the conservative side of it).
 ///
-/// Only the `x86_64` dispatch arms consult this, but the tests below use it as
-/// a length unit on every architecture, so it stays compiled rather than
-/// `cfg`-gated.
+/// Sigmoid and Softplus bypass this threshold. A one-ulp change in a gate
+/// can move a downstream quantized activation across a rounding boundary.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub(crate) const SIMD_MIN_LEN: usize = 32;
 
@@ -1499,27 +1498,30 @@ pub(crate) fn vector_path_available() -> bool {
     }
 }
 
-/// Dispatch helper: run `vector` when AVX2+FMA is present and the slice is
-/// long enough to amortise it, otherwise map `scalar` element-wise.
+/// Select the available vector kernel above the requested length threshold.
+/// Both NEON and AVX2 handle partial vectors, including a single element.
 ///
 /// `input` and `output` must have equal length; the caller guarantees it.
 macro_rules! dispatch {
+    (@all_lengths $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
+        dispatch!(@route false, 1, $input, $output, $scalar, $vector, $neon)
+    };
     (@observe $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
-        dispatch!(@route true, $input, $output, $scalar, $vector, $neon)
+        dispatch!(@route true, SIMD_MIN_LEN, $input, $output, $scalar, $vector, $neon)
     };
     ($input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {
-        dispatch!(@route false, $input, $output, $scalar, $vector, $neon)
+        dispatch!(@route false, SIMD_MIN_LEN, $input, $output, $scalar, $vector, $neon)
     };
     ($input:expr, $output:expr, $scalar:expr, $vector:expr) => {
-        dispatch!(@route false, $input, $output, $scalar, $vector)
+        dispatch!(@route false, SIMD_MIN_LEN, $input, $output, $scalar, $vector)
     };
-    (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
+    (@route $observe:literal, $min:expr, $input:expr, $output:expr, $scalar:expr, $vector:expr, $neon:path) => {{
         #[cfg(all(target_arch = "aarch64", not(miri)))]
         {
             let input: &[f32] = $input;
             let output: &mut [f32] = $output;
             debug_assert_eq!(input.len(), output.len());
-            if input.len() >= SIMD_MIN_LEN && std::arch::is_aarch64_feature_detected!("neon") {
+            if input.len() >= $min && std::arch::is_aarch64_feature_detected!("neon") {
                 if $observe {
                     crate::dispatch_ledger::record_with(|| {
                         crate::dispatch_ledger::Observation::elementwise(
@@ -1536,16 +1538,16 @@ macro_rules! dispatch {
                 return;
             }
         }
-        dispatch!(@route $observe, $input, $output, $scalar, $vector);
+        dispatch!(@route $observe, $min, $input, $output, $scalar, $vector);
     }};
 
-    (@route $observe:literal, $input:expr, $output:expr, $scalar:expr, $vector:expr) => {{
+    (@route $observe:literal, $min:expr, $input:expr, $output:expr, $scalar:expr, $vector:expr) => {{
         let input: &[f32] = $input;
         let output: &mut [f32] = $output;
         debug_assert_eq!(input.len(), output.len());
         #[cfg(target_arch = "x86_64")]
         {
-            if input.len() >= SIMD_MIN_LEN && vector_path_available() {
+            if input.len() >= $min && vector_path_available() {
                 if $observe {
                     crate::dispatch_ledger::record_with(|| {
                         crate::dispatch_ledger::Observation::elementwise(
@@ -1612,6 +1614,7 @@ pub(crate) fn sqrt_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `y = 1 / (1 + e^-x)`.
 pub(crate) fn sigmoid_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(
+        @all_lengths
         input,
         output,
         sigmoid_scalar,
@@ -1659,12 +1662,8 @@ pub(crate) fn exp_f32_slice(input: &[f32], output: &mut [f32]) {
 /// Slices shorter than [`SIMD_MIN_LEN`] take the correctly-rounded scalar
 /// fallback, so the *same* input value can differ by up to 1 ulp depending on
 /// how many elements the tensor has — measured at 286 of 2000 random values
-/// between a 31-element and a 40-element tensor. `Tanh` and `Sigmoid` have had
-/// exactly this seam since they were vectorised, and ORT has it too (MLAS
-/// dispatches its own scalar tail below the vector width). It is accepted for
-/// the same reason: 1 ulp is three orders of magnitude inside the conformance
-/// tolerance, and the alternative is making short tensors 20x slower to buy
-/// bit-stability nothing depends on.
+/// between a 31-element and a 40-element tensor. The scalar path keeps small
+/// Erf inputs within the conformance tolerance at lower dispatch cost.
 pub(crate) fn erf_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(@observe input, output, erf_scalar, erf_avx2, neon_erf::erf);
 }
@@ -1712,6 +1711,7 @@ pub(crate) fn mish_f32_slice(input: &[f32], output: &mut [f32]) {
 /// `y = ln(1 + e^x)`, numerically stable `Softplus`.
 pub(crate) fn softplus_f32_slice(input: &[f32], output: &mut [f32]) {
     dispatch!(
+        @all_lengths
         input,
         output,
         softplus_scalar,
@@ -3498,6 +3498,31 @@ mod tests {
         tanh_f32_slice(&x, &mut out);
         let worst = check(&x, &out, tanh_ref, TANH_BOUND, "tanh");
         eprintln!("tanh worst scaled error: {worst:e}");
+    }
+
+    fn check_chunk_lengths(activate: fn(&[f32], &mut [f32])) {
+        let input: Vec<_> = (-64..=64).map(|i| i as f32 / 13.0).collect();
+        let mut whole = vec![0.0; input.len()];
+        activate(&input, &mut whole);
+        for width in [1, 2, 3, 4, 7, 8, 17, 31, 32, 33] {
+            let mut split = vec![f32::NAN; input.len()];
+            for (x, y) in input.chunks(width).zip(split.chunks_mut(width)) {
+                activate(x, y);
+            }
+            for (i, (a, b)) in whole.iter().zip(split).enumerate() {
+                assert_eq!(a.to_bits(), b.to_bits(), "width {width}, index {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn sigmoid_independent_of_chunk_length() {
+        check_chunk_lengths(sigmoid_f32_slice);
+    }
+
+    #[test]
+    fn softplus_independent_of_chunk_length() {
+        check_chunk_lengths(softplus_f32_slice);
     }
 
     #[test]
