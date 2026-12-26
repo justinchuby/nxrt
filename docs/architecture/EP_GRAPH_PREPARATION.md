@@ -37,19 +37,20 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   providers do not take part. On eligible flat Host graphs without runtime
   artifacts or live model-local calls, a pin to a compile-only provider can
   use a compiler fork from an ordinary Host peer. This includes custom-domain
-  operators. Flat graphs consisting of standard operators and model-local
-  calls can also use this path if an exact source-node pin assigns a live
-  call to a compile-only owner. A cumulative portable expansion audit
-  still charges all calls, and every node needs an eligible region offer.
-  If the compiled cover declines, existing
-  function legalization still owns fallback diagnostics. Required private
-  lowering does not change the source imports.
+  operators. Required private lowering does not change the source imports.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
   conversion against the configured providers before placement and fails
   the build if it cannot complete the upgrade. Subsequent passes keep those
   imports. For a controlled compile-only Host cohort with exclusions, that
   check uses only eligible providers. An eligible exclusive primary still
   supplies the evidence alone. See [conversion semantics](ONNX_RS.md).
+
+With `auto` or `none`, a flat Host graph consisting of standard operators
+and model-local calls can use a compiler fork if an exact source-node pin
+assigns a live call to a compile-only owner. The cumulative portable
+expansion audit charges every call, and all nodes need eligible region
+offers. If the compiled cover declines, ordinary function legalization
+still provides the fallback diagnostics.
 
 All levels retain structural validation, required partition handling and
 provider-specific compilation. Ahead-of-time folding remains compatible with

@@ -2192,7 +2192,13 @@ fn explicit_source_pins_keep_live_functions_in_a_closed_host_cover() {
 }
 
 #[test]
-fn authored_function_pin_can_use_an_ordinary_host_peer() {
+fn source_function_pin_can_use_an_ordinary_host_peer() {
+    for (conversion, optimization) in [("none", "none"), ("auto", "all")] {
+        check_source_function_pin_with_host_peer(conversion, optimization);
+    }
+}
+
+fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str) {
     let mut graph = kept_fused_add_relu_graph(true);
     let call = graph.nodes().keys().next().unwrap();
     let tail_input = graph.outputs()[0];
@@ -2230,8 +2236,8 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
                     .then(head.clone())
                     .then(unused.clone()),
             )
-            .option("opset_conversion", "none")
-            .option("optimization", "none")
+            .option("opset_conversion", conversion)
+            .option("optimization", optimization)
             .load_limits(limits)
             .placement_control(
                 PlacementControl::new()
@@ -2275,7 +2281,9 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
         assert_eq!(compiles.load(Ordering::SeqCst), 0);
         return;
     }
-    let mut session = result.expect("Native CPU can compile the tail of the pinned function");
+    let mut session = result.unwrap_or_else(|error| {
+        panic!("Native CPU can compile the pinned function's tail with {conversion}/{optimization}: {error}")
+    });
     assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
     let plan = session.heterogeneous_plan().unwrap();
     assert!(plan.is_compiled_host_cover());
@@ -2301,21 +2309,25 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
         session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [-0., -1., -5., -80.]
     );
-    let mut unavailable = AcceleratorEp::new(vec!["Neg"]);
-    unavailable.device = DeviceId::cpu();
-    unavailable.host_compiler_forks = Some(forks.clone());
-    unavailable.host_compiler_fork_failure = Some("fixture optional Host compiler unavailable");
-    let error = build(&graph, Arc::new(unavailable), limits)
-        .err()
-        .expect("the declined fork must leave the normal legalization diagnostics");
-    assert!(
-        error
-            .to_string()
-            .contains("cannot satisfy PlacementControl::pin_region")
-            && error.to_string().contains("Add"),
-        "{error}"
-    );
-    assert_eq!(forks.load(Ordering::SeqCst), 2);
+    for (retains_call, expected) in [(false, "(Add, node#"), (true, "(OuterFusedAddRelu, node#")] {
+        let mut unavailable = AcceleratorEp::new(vec!["Neg"]);
+        unavailable.device = DeviceId::cpu();
+        unavailable.host_compiler_forks = Some(forks.clone());
+        unavailable.host_compiler_fork_failure = Some("fixture optional Host compiler unavailable");
+        if retains_call {
+            unavailable.claim_only = vec!["OuterFusedAddRelu"];
+        }
+        let error = build(&graph, Arc::new(unavailable), limits)
+            .err()
+            .expect("the declined fork must leave the normal legalization diagnostics");
+        let message = error.to_string();
+        assert!(
+            message.contains("cannot satisfy PlacementControl::pin_region")
+                && message.contains(expected),
+            "{error}"
+        );
+    }
+    assert_eq!(forks.load(Ordering::SeqCst), 3);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
 
     // The registered source and a private audit retaining Second fit. The
@@ -2349,7 +2361,7 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
         }))
     ));
     assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
-    assert_eq!(forks.load(Ordering::SeqCst), 2);
+    assert_eq!(forks.load(Ordering::SeqCst), 3);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
     let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
@@ -2365,7 +2377,7 @@ fn authored_function_pin_can_use_an_ordinary_host_peer() {
     assert_eq!(plan.transfers[0].value, tail_input);
     assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
-    assert_eq!(forks.load(Ordering::SeqCst), 3);
+    assert_eq!(forks.load(Ordering::SeqCst), 4);
     assert_eq!(compiles.load(Ordering::SeqCst), 2);
     assert_eq!(two.graph().node(call).op_type, "OuterFusedAddRelu");
     assert_eq!(two.graph().node(neg).op_type, "Second");
@@ -21455,7 +21467,7 @@ fn compile_only_host_covers_opt_out_child() {
     compile_only_host_search_reserves_a_later_whole_offer();
     controlled_host_cover_ignores_an_excluded_standalone_registration();
     authored_compile_only_host_pin_can_use_an_ordinary_native_cpu();
-    authored_function_pin_can_use_an_ordinary_host_peer();
+    source_function_pin_can_use_an_ordinary_host_peer();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
