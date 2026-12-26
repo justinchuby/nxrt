@@ -39,7 +39,9 @@ leaves the graph as received after ingress. External plugins need no ABI change.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
   conversion against the configured providers before placement and fails
   the build if it cannot complete the upgrade. Subsequent passes keep those
-  imports. See [conversion semantics](ONNX_RS.md).
+  imports. For a controlled compile-only Host cohort with exclusions, that
+  check uses only eligible providers. An eligible exclusive primary still
+  supplies the evidence alone. See [conversion semantics](ONNX_RS.md).
 
 All levels retain structural validation, required partition handling and
 provider-specific compilation. Ahead-of-time folding remains compatible with

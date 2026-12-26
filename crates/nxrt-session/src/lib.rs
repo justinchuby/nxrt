@@ -1701,7 +1701,27 @@ impl SessionBuilder {
         } else {
             None
         };
-        let has_fixed_host_owner = fixed_host_owner.is_some();
+        let fixed_host = fixed_host_owner.map(|owner| [owner.as_ref()]);
+        let controlled_hosts = if can_plan_controlled_regions
+            && (opset_conversion == OpsetConversionPolicy::None
+                || (opset_conversion == OpsetConversionPolicy::Strict
+                    && level == OptimizationLevel::All
+                    && hetero::is_plain_region_tree(&graph)))
+            && let Some(control) = &self.placement_control
+        {
+            PlacementPlanner::controlled_compile_only_host_cohort(
+                &providers,
+                control,
+                opset_conversion == OpsetConversionPolicy::Strict,
+            )?
+        } else {
+            None
+        };
+        let selected_hosts = fixed_host
+            .as_ref()
+            .map(|owner| owner.as_slice())
+            .or(controlled_hosts.as_deref());
+        let has_selected_hosts = selected_hosts.is_some();
         let conversion_providers = ConversionProviders {
             order: &providers,
             cpu_fallback: self.cpu_fallback_provider.as_deref(),
@@ -1711,9 +1731,9 @@ impl SessionBuilder {
                 && parameter_inputs.is_empty(),
             model_path: model_path.as_deref(),
         };
-        let admission = match (opset_conversion, fixed_host_owner) {
-            (OpsetConversionPolicy::Strict, Some(owner)) => {
-                StrictAdmission::FixedHost(conversion_providers, owner.as_ref())
+        let admission = match (opset_conversion, selected_hosts) {
+            (OpsetConversionPolicy::Strict, Some(hosts)) => {
+                StrictAdmission::ControlledHosts(conversion_providers, hosts)
             }
             _ => StrictAdmission::Legacy(conversion_providers),
         };
@@ -1809,15 +1829,10 @@ impl SessionBuilder {
             let candidates = placement_candidates(&providers);
             let can_plan_closed_regions = can_plan_controlled_regions
                 && (opset_conversion == OpsetConversionPolicy::Auto
-                    || has_fixed_host_owner
+                    || has_selected_hosts
                     || candidates.iter().all(|candidate| {
                         placement::compile_only_host_compiler(candidate.provider.as_ref())
-                    })
-                    || (opset_conversion == OpsetConversionPolicy::None
-                        && PlacementPlanner::authored_compile_only_host_cohort(
-                            &candidates,
-                            &control,
-                        )?));
+                    }));
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
             let cost_model = self.placement_cost_model.take();
             let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
@@ -2360,9 +2375,9 @@ struct ConversionProviders<'a> {
 
 enum StrictAdmission<'a> {
     Legacy(ConversionProviders<'a>),
-    FixedHost(
+    ControlledHosts(
         ConversionProviders<'a>,
-        &'a dyn nxrt_ep_api::ExecutionProvider,
+        &'a [&'a dyn nxrt_ep_api::ExecutionProvider],
     ),
     // The converted graph must receive a complete compiled Host cover.
     // No earlier leaf probe may authorize it or veto that cover.
@@ -2521,7 +2536,9 @@ fn convert_strict(
         if let Some(candidate) = candidate {
             let evidence = match &admission {
                 StrictAdmission::Legacy(providers) => Some((providers, None)),
-                StrictAdmission::FixedHost(providers, owner) => Some((providers, Some(*owner))),
+                StrictAdmission::ControlledHosts(providers, hosts) => {
+                    Some((providers, Some(*hosts)))
+                }
                 StrictAdmission::CompiledHostCover => None,
             };
             if let Some((providers, owner)) = evidence
@@ -2545,7 +2562,7 @@ fn changed_provider_decline(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     report: &onnx_std::ConvertReport,
     providers: &ConversionProviders<'_>,
-    fixed_host_owner: Option<&dyn nxrt_ep_api::ExecutionProvider>,
+    controlled_hosts: Option<&[&dyn nxrt_ep_api::ExecutionProvider]>,
 ) -> Option<String> {
     let order = providers.order;
     let model_path = providers.model_path;
@@ -2563,15 +2580,17 @@ fn changed_provider_decline(
     };
     let whole_device_offers_only = providers.whole_device_offers_only;
     let primary_cache_requested = providers.primary_cache_requested;
-    let providers = if let Some(owner) = fixed_host_owner {
-        vec![owner]
+    let providers = if let Some(hosts) = controlled_hosts {
+        std::borrow::Cow::Borrowed(hosts)
     } else {
-        std::iter::once(order.primary.as_ref())
-            .chain(additional.iter().map(AsRef::as_ref))
-            .chain(fallback)
-            .collect::<Vec<_>>()
+        std::borrow::Cow::Owned(
+            std::iter::once(order.primary.as_ref())
+                .chain(additional.iter().map(AsRef::as_ref))
+                .chain(fallback)
+                .collect::<Vec<_>>(),
+        )
     };
-    let structural_evidence_required = if fixed_host_owner.is_some() {
+    let structural_evidence_required = if controlled_hosts.is_some() {
         !order.additional.is_empty()
     } else {
         !additional.is_empty()
@@ -2603,7 +2622,7 @@ fn changed_provider_decline(
             }
         }
     }
-    if let [provider] = providers.as_slice()
+    if let [provider] = providers.as_ref()
         && provider.requires_closed_source_regions()
         && provider.host_region_compiler().is_some()
         && provider.device_id().is_host_accessible()
