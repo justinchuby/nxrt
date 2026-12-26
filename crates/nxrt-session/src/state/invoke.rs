@@ -212,7 +212,7 @@ impl InvocationSession {
         if let [input] = inputs.as_slice()
             && matches!(&owners[&input.input], StateOwner::Kv(owner) if owner.supports_rows())
         {
-            direct = Rows::select(&admitted, &providers)?;
+            direct = Rows::select(&admitted, &providers, &weights)?;
         }
         let execution = if let Some(rows) = direct {
             let wider = rows
@@ -311,7 +311,8 @@ impl InvocationSession {
             Execution::Tensor(_) => None,
         }
     }
-    /// Whether a tensor provider has actually been prepared.
+    /// Whether the full state graph has been lowered to tensor feedback.
+    /// Ordinary tensor producers before a row kernel do not export history.
     pub fn has_tensor_projection(&self) -> bool {
         match &self.execution {
             Execution::Rows { wider, .. } => wider.as_ref().is_some_and(Wider::ready),

@@ -135,3 +135,40 @@ fn bare_external_weights_branch_before_or_after_explicit_binding() -> anyhow::Re
     );
     Ok(())
 }
+
+#[test]
+fn mapped_bias_runs_before_append_and_survives_the_source_session() -> anyhow::Result<()> {
+    let root = write(native::reload()?.0, "v")?;
+    let (graph, weights) = nxrt_loader::load_model_ir_with_weights(
+        root.path().join("model.onnx"),
+        &Default::default(),
+    )?;
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?));
+    let open = |providers| -> anyhow::Result<_> {
+        Ok(InvocationSession::new(
+            graph.clone(),
+            weights.clone(),
+            providers,
+            &[("kv_tensor_0", owner.clone())],
+        )?)
+    };
+    let mut rows = open(cpu()?)?;
+    assert!(rows.row_provider().is_some());
+    let mut tensor = open(ExecutionProviderOrder::new(Arc::new(
+        CpuExecutionProvider::for_ort_plugin()?,
+    )))?;
+    assert!(tensor.row_provider().is_none());
+    let empty = tensor.empty("kv_tensor_0")?;
+    let next = step(&mut tensor, &empty, 1.)?.state("next")?.clone();
+    drop(tensor);
+    let before = counts.calls();
+    let out = step(&mut rows, &next, 5.)?;
+    assert!(!rows.has_tensor_projection());
+    assert_eq!(counts.calls(), (before.0, before.1, before.2 + 1));
+    assert_eq!(out.tensor("context")?.to_vec_f32(), [3.5, 7., 3.5, 7.]);
+    let [k, v] = out.state("next")?.export()?;
+    assert_eq!(k.to_vec_f32(), [1., 1., 5., 1.]);
+    assert_eq!(v.to_vec_f32(), [1.5, 3., 5.5, 11.]);
+    Ok(())
+}

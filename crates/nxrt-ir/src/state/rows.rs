@@ -2,7 +2,7 @@
 mod wiring;
 use super::*;
 use std::sync::Arc;
-pub use wiring::{KvRowField, KvRowOperand, KvRowWiring};
+pub use wiring::{KvRowField, KvRowOperand, KvRowPartition, KvRowProjections, KvRowWiring};
 
 /// Named, contiguous inputs for one append. Masks use canonical Boolean bytes
 /// (0 hidden, 1 visible) over the post-append length, independent of capacity.
@@ -71,6 +71,9 @@ impl KvRowRegion {
     }
 
     fn closed(g: &Graph, plan: Arc<KvPlan>) -> Option<Self> {
+        if !g.initializers().is_empty() {
+            return None;
+        }
         Self::prove(
             g,
             plan,
@@ -111,7 +114,6 @@ impl KvRowRegion {
         let successor = plan.source(*next);
         let exports = successor.ports();
         if reads.is_empty()
-            || !g.initializers().is_empty()
             || !g.sparse_initializers().is_empty()
             || outputs.len() != reads.len() + exports.len()
             || !outputs.ends_with(exports)
@@ -257,6 +259,30 @@ impl KvRowRegion {
         self.mask_inputs
     }
 
+    fn row_shapes(
+        &self,
+        kv_heads: usize,
+        key_width: usize,
+        value_width: usize,
+    ) -> ([[usize; 4]; 2], [usize; 4]) {
+        let step = [key_width, value_width].map(|width| [1, kv_heads, 1, width]);
+        (step, [1, self.heads, 1, key_width])
+    }
+
+    /// Verify full axes before flattening an internal tensor. Equal element
+    /// counts cannot distinguish a transposed head and feature dimension.
+    pub fn operand_shape(&self, name: &str, history: KvHistory) -> Option<[usize; 4]> {
+        let (step, query) = self.row_shapes(history.heads, history.key_width, history.value_width);
+        if let Some(i) = self.step.iter().position(|n| n == name) {
+            Some(step[i])
+        } else {
+            self.queries
+                .iter()
+                .any(|reader| reader.query == name)
+                .then_some(query)
+        }
+    }
+
     /// Resolve the row ABI once before staging. Queries follow output order.
     pub fn bind<'a>(
         &'a self,
@@ -267,8 +293,7 @@ impl KvRowRegion {
         inputs: KvRowInputs<'a>,
     ) -> Result<BoundKvRows<'a>, String> {
         let past = [key_width, value_width].map(|width| [1, kv_heads, prefix, width]);
-        let step = [key_width, value_width].map(|width| [1, kv_heads, 1, width]);
-        let query = [1, self.heads, 1, key_width];
+        let (step, query) = self.row_shapes(kv_heads, key_width, value_width);
         let context_len = self
             .heads
             .checked_mul(value_width)
@@ -353,7 +378,7 @@ impl KvRowRegion {
                     .find(|f| f.root == root && f.index == index)?;
                 tensor(&field.name)
             },
-            true,
+            plan::Boundary::Rows,
             |_, _| {},
         )?;
         let row =

@@ -1,22 +1,30 @@
 //! The EP handles only the append and its readers. Any tuple reads and
 //! replacements stay with the invocation, under the same publication ticket.
+mod compute;
 use super::*;
+use compute::Producers;
 use nxrt_ir::state::{KvRowOperand, KvRowWiring};
 
 pub(super) struct Rows {
     pub(super) program: StateProgram<KvRowRegion>,
-    mixed: Option<KvRowWiring>,
+    wiring: Option<KvRowWiring>,
+    producers: Option<Producers>,
 }
 
 impl Rows {
     pub(super) fn select(
         graph: &state::NativeStateGraph,
         providers: &ExecutionProviderOrder,
+        weights: &Arc<WeightStore>,
     ) -> Result<Option<Self>> {
-        let (region, mixed) = if let Some(region) = graph.kv_row_region() {
-            (region, None)
-        } else if let Some((region, wiring)) = graph.mixed_kv_rows() {
-            (region, Some(wiring))
+        let (region, wiring, projections) = if let Some(region) = graph.kv_row_region() {
+            (region, None, None)
+        } else if let Some(partition) = graph.partition_kv_rows() {
+            (
+                partition.region,
+                Some(partition.wiring),
+                partition.projections,
+            )
         } else {
             return Ok(None);
         };
@@ -24,9 +32,17 @@ impl Rows {
             .chain(&providers.additional)
             .map(|p| p.as_ref())
             .collect::<Vec<_>>();
-        Ok(StateProgram::select(region, &order)?
-            .program
-            .map(|program| Self { program, mixed }))
+        let Some(program) = StateProgram::select(region, &order)?.program else {
+            return Ok(None);
+        };
+        let producers = projections
+            .map(|p| Producers::new(p, providers.clone(), weights.clone()))
+            .transpose()?;
+        Ok(Some(Self {
+            program,
+            wiring,
+            producers,
+        }))
     }
 
     fn fields<'a>(
@@ -53,21 +69,50 @@ impl Rows {
                 .iter()
                 .map(|(_, t)| *t)
                 .chain(self.fields(states).map(|(_, t)| t))
-                .all(|t| t.shape[0] == 1 && t.shape[2] == 1)
+                // Public hidden vectors use [B,T,I]. Direct rows, masks
+                // and field operands use [B,H,T,D].
+                .all(|t| matches!(t.shape.as_slice(), [1, 1, _] | [1, _, 1, _]))
     }
 
     pub(super) fn invoke(
-        &self,
+        &mut self,
         outputs: &[InvocationPort],
         feeds: &HashMap<&str, Option<&Tensor>>,
         states: &HashMap<ValueId, &StateValue>,
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
+        let (past, successor) = match &self.wiring {
+            Some(w) => (states[&w.history], w.successor),
+            None => (
+                *states.values().next().expect("single history"),
+                outputs.last().expect("closed successor").id,
+            ),
+        };
+        let h = past.history()?;
+        let region = self.program.region();
+        let projection_outputs = self
+            .producers
+            .as_mut()
+            .map(|p| p.run(feeds, region, h))
+            .transpose()?
+            .unwrap_or_default();
+        let projected = self
+            .producers
+            .iter()
+            .flat_map(|p| p.names())
+            .zip(&projection_outputs);
+        let public = feeds
+            .iter()
+            .filter_map(|(&name, &t)| Some((name, t?)))
+            .filter(|(name, _)| {
+                self.producers
+                    .as_ref()
+                    .is_none_or(|p| !p.private_inputs.contains(*name))
+            });
         let mut rows = Vec::new();
         let mut masks = Vec::new();
-        let public = feeds.iter().filter_map(|(&name, &t)| Some((name, t?)));
-        for (name, t) in public.chain(self.fields(states)) {
+        for (name, t) in public.chain(self.fields(states)).chain(projected) {
             if t.dtype == DataType::Bool {
                 masks.push((name, t.try_as_host_bytes()?));
             } else {
@@ -81,15 +126,6 @@ impl Rows {
                 ));
             }
         }
-        let (past, successor) = match &self.mixed {
-            Some(w) => (states[&w.history], w.successor),
-            None => (
-                *states.values().next().expect("single history"),
-                outputs.last().expect("closed successor").id,
-            ),
-        };
-        let h = past.history()?;
-        let region = self.program.region();
         let bound = region
             .bind(
                 h.length,
@@ -107,7 +143,7 @@ impl Rows {
             .into_iter()
             .map(|data| Tensor::from_f32(&[1, region.query_heads(), 1, h.value_width], &data));
         let mut result = InvocationOutputs::default();
-        let Some(wiring) = &self.mixed else {
+        let Some(wiring) = &self.wiring else {
             for (port, data) in outputs.iter().zip(contexts) {
                 result.tensors.insert(port.name.clone(), data?);
             }
@@ -131,6 +167,7 @@ impl Rows {
             let binding = prior.bundle().expect("validated tuple");
             let sources = operands.iter().map(|operand| match operand {
                 KvRowOperand::Context(id) => &computed[id],
+                KvRowOperand::Projection(index) => &projection_outputs[*index],
                 KvRowOperand::Field { root, index } => {
                     &states[root].dense().expect("tuple")[*index]
                 }
