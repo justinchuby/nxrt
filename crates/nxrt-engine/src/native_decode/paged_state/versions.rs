@@ -17,7 +17,7 @@ pub use replica::{
 };
 
 use super::PagedKvStep;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use nxrt_ir::state::{KvRowInputs, KvRowRegion};
 use nxrt_kv::{KvCacheOps, MaterializedKv, PagedKvCache, SequenceId};
 use nxrt_session::state::{StateConflict, StateHandle, StateProgram, VersionPin, WriteTicket};
@@ -137,7 +137,21 @@ impl PagedHistory {
     }
 
     fn prefix(&self, rows: usize) -> Result<Self> {
-        let sequence = self.store.borrow()?.cache().fork(self.sequence, rows)?;
+        let mut loan = self.store.borrow()?;
+        let cache = loan.cache();
+        // Reject a gap even when the requested end is still retained.
+        // Revalidate and fork while holding the same exclusive cache loan.
+        cache
+            .validate_attention_cut(self.sequence, rows, 0, 0)
+            .with_context(|| {
+                format!(
+                    "full attention needs all rows 0..{rows} of the {}-row history",
+                    self.length
+                )
+            })?;
+        let sequence = cache
+            .fork(self.sequence, rows)
+            .with_context(|| format!("fork validated prefix at row {rows} of {}", self.length))?;
         Ok(Self {
             store: self.store.clone(),
             sequence,

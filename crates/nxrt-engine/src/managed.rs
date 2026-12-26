@@ -114,6 +114,24 @@ impl ManagedTrajectory {
         self.staged.steps()
     }
 
+    /// Bound the number of additional immutable slot versions for this attempt.
+    pub fn limit_snapshots(mut self, limit: usize) -> Result<Self> {
+        self.staged = self.staged.limit_snapshots(limit)?;
+        Ok(self)
+    }
+
+    pub fn retained_snapshots(&self) -> usize {
+        self.staged.retained_snapshots()
+    }
+
+    pub fn recovery(
+        &self,
+        step: NonZeroUsize,
+        slot: &str,
+    ) -> Result<nxrt_session::state::SlotRecovery> {
+        Ok(self.staged.recovery(step, slot)?)
+    }
+
     pub fn cancellation(&self) -> WriteCancellation<StateSlots> {
         self.staged.cancellation()
     }
