@@ -827,6 +827,37 @@ The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 check same-turn visibility, page release, cancellation, capacity exhaustion,
 isolation and independent forks.
 
+### Handing committed slots to another workflow
+
+Two independently loaded workflows can advance the same history. Bind
+the same owner for each logical slot in both workflows (for packages,
+use `ManagedLoadOptions::owners`). The application must ensure that slot
+names refer to the same model state, including weights and position
+conventions. Matching shapes alone cannot establish this.
+
+```rust,ignore
+let mut state = producer.start(&seeds)?;
+producer.run_tensors(&mut state, first_inputs)?;
+// Optional, when all groups allow independent branches.
+let retained = producer.fork(&state)?;
+consumer.handoff_slots(&mut state)?;
+assert_eq!(state.turn(), 0);
+consumer.run_tensors(&mut state, next_inputs)?;
+```
+
+Handoff moves the right to advance the entire committed bundle. It keeps
+the original slot map, pages and allocation grants. The retained branch
+still belongs to the producer. The consumer starts its own turn count and
+output cursors. Output delivery remains the caller's responsibility.
+
+Both workflows must use the same set of slot names and have no session
+tensor cells. Each destination slot must declare `initializer: required`.
+The runtime checks all owners and input contracts and rejects an increase
+in branch permissions before switching workers. Any failure leaves the
+source usable. There is no automatic conversion or Host staging. The
+[mixed package test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+checks a fixed recurrent bundle and paged KV together.
+
 ### Opening a managed package
 
 A selected program can own its graph bindings. The application supplies

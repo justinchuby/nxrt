@@ -281,11 +281,8 @@ fn direct_append_cannot_cut_across_a_fixed_replacement() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn moved_archive_replays_a_mixed_graph_from_a_shared_cut() -> anyhow::Result<()> {
-    let source = tempfile::tempdir()?;
-    let dest = tempfile::tempdir()?;
-    let doc: serde_json::Value = serde_yaml::from_str(
+fn manifest() -> anyhow::Result<serde_json::Value> {
+    Ok(serde_yaml::from_str(
         r#"
 schema_version: v2
 pipeline:
@@ -313,7 +310,20 @@ pipeline:
       - {kind: invoke, component: step, inputs: {kv_tensor_0: x}, outputs: {state_field_0: y}}
       - {kind: emit, value: y, output: result, mode: replace}
 "#,
-    )?;
+    )?)
+}
+
+fn feeds(x: [f32; 2]) -> anyhow::Result<nxrt_engine::PipelineTensors> {
+    Ok([("x".into(), Value::from_slice_f32(&x, &[1, 1, 1, 2])?)]
+        .into_iter()
+        .collect())
+}
+
+#[test]
+fn moved_archive_replays_a_mixed_graph_from_a_shared_cut() -> anyhow::Result<()> {
+    let source = tempfile::tempdir()?;
+    let dest = tempfile::tempdir()?;
+    let doc = manifest()?;
     fs::write(source.path().join("step.onnx"), bytes()?)?;
     save(source.path(), &doc)?;
     let path = dest.path().join("feedback.nxrtpackage");
@@ -348,11 +358,6 @@ fn replay_archive(
     let mut program = ManagedWorkflow::open_package(path, None, opts)?;
     let seed = program.initial_fields("carry", initial()?)?;
     let mut state = program.start(&[("carry", seed)])?;
-    let feeds = |x: [f32; 2]| -> anyhow::Result<nxrt_engine::PipelineTensors> {
-        Ok([("x".into(), Value::from_slice_f32(&x, &[1, 1, 1, 2])?)]
-            .into_iter()
-            .collect())
-    };
     program.run_tensors(&mut state, feeds([1., 2.])?)?;
     let mut fork = program.fork(&state)?;
     for (s, x) in [(&mut state, [3., 4.]), (&mut fork, [-4., 6.])] {
@@ -367,6 +372,88 @@ fn replay_archive(
     }
     // Three invocations, two explicit exports and no retries on overflow.
     assert_eq!(counts.calls(), expected);
+    Ok(())
+}
+
+#[test]
+fn handoff_moves_one_complete_cut_without_moving_payloads() -> anyhow::Result<()> {
+    let root = tempfile::tempdir()?;
+    let archives = tempfile::tempdir()?;
+    fs::write(root.path().join("step.onnx"), bytes()?)?;
+    let counts = Arc::new(StoreCounts::default());
+    let store = pool(12)?;
+    let owner = KvOwner::with_store(2.try_into()?, counts.observe(store.clone()));
+    let carry = BundleOwner::new();
+    let open = |name: &str, init: &str, access: &str, kv: &KvOwner| -> anyhow::Result<_> {
+        let mut doc = manifest()?;
+        let group = &mut doc["pipeline"]["workflow"]["slot_groups"]["coupled"];
+        group["binding"]["slots"]["history"]["initializer"] = json!(init);
+        group["recovery"]["branch_access"] = json!(access);
+        save(root.path(), &doc)?;
+        let path = archives.path().join(format!("{name}.nxrtpackage"));
+        pack(root.path(), &path)?;
+        let mut opts = options(Arc::default())?;
+        opts.owners.insert("history".into(), kv.clone().into());
+        opts.owners.insert("carry".into(), carry.clone().into());
+        ManagedWorkflow::open_package(&path, None, opts)
+    };
+    let mut producer = open("a", "empty", "allowed", &owner)?;
+    let seed = producer.initial_fields("carry", initial()?)?;
+    let mut state = producer.start(&[("carry", seed)])?;
+    producer.run_tensors(&mut state, feeds([1., 2.])?)?;
+    let mut sibling = producer.fork(&state)?;
+    let wrong = open(
+        "foreign",
+        "required",
+        "allowed",
+        &KvOwner::dense(2.try_into()?),
+    )?;
+    // The fixed bundle validates first, then the wrong KV owner must
+    // leave both values and the original execution right intact.
+    let error = wrong.handoff_slots(&mut state).unwrap_err();
+    assert!(format!("{error:#}").contains("foreign KVCache owner"));
+    assert!(producer.handoff_slots(&mut state).is_err());
+    assert!(
+        open("empty", "empty", "allowed", &owner)?
+            .handoff_slots(&mut state)
+            .is_err()
+    );
+    assert_eq!(state.turn(), 1);
+    let mut consumer = open("b", "required", "allowed", &owner)?;
+    consumer.handoff_slots(&mut sibling)?;
+    assert_eq!(sibling.turn(), 0);
+    assert!(
+        producer
+            .run_tensors(&mut sibling, feeds([3., 4.])?)
+            .is_err()
+    );
+    let x = [3., 4.];
+    let result = producer.run_tensors(&mut state, feeds(x)?)?;
+    close(&result["result"].to_vec_f32()?, second(x));
+    drop(producer);
+    let y = [-4., 6.];
+    let result = consumer.run_tensors(&mut sibling, feeds(y)?)?;
+    close(&result["result"].to_vec_f32()?, second(y));
+    assert_eq!((state.turn(), sibling.turn()), (2, 1));
+    assert_eq!(counts.calls(), (1, 0, 3));
+    assert_eq!(counts.exported_bytes(), 0);
+
+    let restricted = open("c", "required", "denied", &owner)?;
+    restricted.handoff_slots(&mut state)?;
+    assert!(consumer.handoff_slots(&mut state).is_err());
+    assert!(restricted.fork(&state).is_err());
+    let next = open("d", "required", "denied", &owner)?;
+    next.handoff_slots(&mut state)?;
+    assert!(next.fork(&state).is_err());
+    for (s, row) in [(&state, x), (&sibling, y)] {
+        close(&s.export_fields("carry")?[0].1.to_vec_f32(), second(row));
+        assert_eq!(
+            s.export_kv("history")?[1].to_vec_f32(),
+            [1., 2., row[0], row[1]]
+        );
+    }
+    drop((state, sibling));
+    assert_eq!(store.live_page_counts()?, (0, 0));
     Ok(())
 }
 

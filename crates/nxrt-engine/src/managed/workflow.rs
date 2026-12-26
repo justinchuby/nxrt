@@ -54,7 +54,8 @@ impl ManagedWorkflowState {
         Ok(self.slots.get(slot)?.export_fields()?)
     }
 
-    /// Counts committed workflow turns, including read-only turns.
+    /// Counts committed turns of the current workflow, including read-only turns.
+    /// A successful slot handoff starts a new workflow at turn zero.
     pub fn turn(&self) -> u64 {
         self.runtime.session_turn_version(SESSION)
     }
@@ -324,6 +325,64 @@ impl ManagedWorkflow {
             slots: Arc::new(self.graphs.initial_slots(initial)?),
             runtime: self.plan.worker(),
         })
+    }
+
+    /// Move all committed opaque slots into a fresh run of this workflow.
+    /// The caller asserts that matching slot names have the same meaning and
+    /// explicitly shares their owners. No export, conversion or fork occurs.
+    /// On error the original workflow can still advance the state.
+    ///
+    /// Turn numbers and output cursors are local to each run. Session tensor
+    /// cells cannot cross this boundary. To keep the original run, fork it
+    /// first and hand off the child.
+    pub fn handoff_slots(&self, state: &mut ManagedWorkflowState) -> Result<()> {
+        let target = &self.graphs;
+        ensure!(
+            !Arc::ptr_eq(&target.policy, &state.policy),
+            "slots already belong to this workflow, continue the current run or fork it"
+        );
+        if target.policy.blocked_branch.is_none() {
+            state.policy.require_branch().context(
+                "handoff would grant branch access, use a destination that also denies branching",
+            )?;
+        }
+        let runtime = self.plan.worker();
+        for (side, worker) in [("source", &state.runtime), ("destination", &runtime)] {
+            for (id, cell) in &worker.workflow_spec().state {
+                ensure!(
+                    cell.scope != nxrt_metadata::WorkflowStateScope::Session,
+                    "{side} session tensor cell {id:?} cannot participate in slot handoff, keep the workflow intact or use an opaque bundle"
+                );
+            }
+        }
+        let source = state.runtime.resolved_state_plan().opaque_slots();
+        for group in source.groups().values() {
+            for id in group.binding.slots.keys() {
+                ensure!(
+                    target.slots.contains_key(id),
+                    "handoff would drop slot {id:?}, declare all source slots in the destination"
+                );
+            }
+        }
+        for (id, (init, input)) in &target.slots {
+            ensure!(
+                *init == SlotInitializer::Required,
+                "destination slot {id:?} starts empty, declare a required initializer for handoff"
+            );
+            let value = state.slots.get(id).with_context(|| {
+                format!("missing source slot {id:?}, use matching slot names for handoff")
+            })?;
+            input.validate(value).with_context(|| {
+                format!(
+                    "cannot hand off slot {id:?}, check shared owners and destination contracts"
+                )
+            })?;
+        }
+        // The exclusive borrow keeps the original slot map and its grants
+        // intact. Only the authority and interpreter change at publication.
+        state.policy = target.policy.clone();
+        state.runtime = runtime;
+        Ok(())
     }
 
     fn check(&self, state: &ManagedWorkflowState) -> Result<()> {

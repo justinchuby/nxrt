@@ -247,6 +247,12 @@ fn managed_workflow_refuses_ambiguous_ownership_and_wrong_ports() -> anyhow::Res
     let mut a = bind(&spec, &owner)?;
     let mut b = bind(&spec, &owner)?;
     let mut state = a.start(&[])?;
+    let error = b.handoff_slots(&mut state).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("session tensor cell \"accumulator\"")
+    );
     assert!(a.fork(&state).is_err());
     assert!(
         a.attempt(&mut state, NonZeroUsize::MIN, GenerationControl::new())
