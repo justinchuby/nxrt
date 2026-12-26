@@ -888,12 +888,12 @@ The [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/
 check same-turn visibility, page release, cancellation, capacity exhaustion,
 isolation and independent forks.
 
-### Handing committed slots to another workflow
+### Handing a committed bundle to another workflow
 
 Two independently loaded workflows can advance the same history. Bind
 the same owner for each logical slot in both workflows (for packages,
-use `ManagedLoadOptions::owners`). The application must ensure that slot
-names refer to the same model state, including weights and position
+use `ManagedLoadOptions::owners`). The application must ensure that cell
+and slot names refer to the same model state, including weights and position
 conventions. Matching shapes alone cannot establish this.
 
 ```rust,ignore
@@ -901,7 +901,9 @@ let mut state = producer.start(&seeds)?;
 producer.run_tensors(&mut state, first_inputs)?;
 // Optional, when all groups allow independent branches.
 let retained = producer.fork(&state)?;
-consumer.handoff_slots(&mut state)?;
+let plan = consumer.plan_handoff(&mut state)?;
+anyhow::ensure!(plan.host_copy_bytes() <= max_copy_bytes, "handoff over budget");
+plan.install()?;
 assert_eq!(state.turn(), 0);
 consumer.run_tensors(&mut state, next_inputs)?;
 ```
@@ -911,13 +913,22 @@ the original slot map, pages and allocation grants. The retained branch
 still belongs to the producer. The consumer starts its own turn count and
 output cursors. Output delivery remains the caller's responsibility.
 
-Both workflows must use the same set of slot names and have no session
-tensor cells. Each destination slot must declare `initializer: required`.
-The runtime checks all owners and input contracts and rejects an increase
-in branch permissions before switching workers. Any failure leaves the
-source usable. There is no automatic conversion or Host staging. The
-[mixed package test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
-checks a fixed recurrent bundle and paged KV together.
+Both workflows must have the same slots and semantic session tensor cells.
+Destination slots must declare `initializer: required`. The runtime checks
+owners and input contracts and refuses to increase branch permissions.
+Every tensor cell needs a committed Host value and matching contract,
+carry mechanism, lifecycle, recurrence, lease and service binding. Advisory
+caches stay local to each run. No device download or conversion is implicit.
+
+Within one allocation scope the consumer shares immutable tensor payloads.
+Across scopes it copies them into the consumer's budget. The plan reports
+payload bytes only. Installation also needs space for descriptors and tables.
+Dropping the plan or failing any allocation leaves the producer in charge.
+
+The [package test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+moves opaque recurrent and KV slots. The [mixed test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+keeps two KV histories, LSTM state, an accumulator, a random stream and a
+pending draw consistent across a change of worker.
 
 ### Opening a managed package
 
