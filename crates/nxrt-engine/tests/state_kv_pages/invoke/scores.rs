@@ -146,6 +146,73 @@ fn compare(dtype: DataType, keep: [u8; 4]) -> anyhow::Result<()> {
 }
 
 #[test]
+fn per_head_bias_uses_the_live_version_after_reload_and_projection() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 16,
+        max_inline_bytes: 256,
+    });
+    let past = g.kv_state_input("kv_tensor_0")?;
+    let q = g.input(
+        "q",
+        DataType::Float32,
+        vec![1.into(), 2.into(), 3.into(), 2.into()],
+    )?;
+    let slopes = [-0.25f32, 0.5];
+    let bias = nxrt_mobius::nn::LinearDistanceBias::new(slopes.to_vec())?
+        .for_history(&mut g.ops(), &past)?;
+    let options = KvAttentionOptions {
+        visibility: KvVisibility {
+            causal: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let y = past.attention_with_options(&mut g.ops(), &q, options, Some(&bias))?;
+    g.output("y", &y)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+    let counts = StoreCounts::chunks();
+    let cap = 8.try_into()?;
+    let owner = KvOwner::with_store(cap, counts.observe(pool(8)?));
+    let query = Tensor::zeros(DataType::Float32, vec![1, 2, 3, 2])?;
+    for mut s in [
+        session(graph.clone(), cpu()?, &owner)?,
+        session(graph.clone(), cpu()?, &KvOwner::dense(cap))?,
+        projected(graph, owner)?,
+    ] {
+        for len in [4, 6] {
+            let shape = [1, 1, len, 2];
+            let values = (0..len).flat_map(|j| [j as f32, 1.]).collect::<Vec<_>>();
+            let history = s.initial(
+                "kv_tensor_0",
+                [
+                    Tensor::zeros(DataType::Float32, shape.to_vec())?,
+                    Tensor::from_f32(&shape, &values)?,
+                ],
+            )?;
+            let out = s.invoke(&[("q", &query)], &[("kv_tensor_0", &history)])?;
+            assert!(s.has_tensor_projection());
+            let y = out.tensor("y")?;
+            assert_eq!(y.shape, [1, 2, 3, 2]);
+            for (i, pair) in y.to_vec_f32().chunks_exact(2).enumerate() {
+                let pos = len - 3 + i % 3;
+                let mut sum = 0.;
+                let mut norm = 0.;
+                for key in 0..=pos {
+                    let weight = (-slopes[i / 3] * (pos - key) as f32).exp();
+                    sum += key as f32 * weight;
+                    norm += weight;
+                }
+                assert!((pair[0] - sum / norm).abs() < 2e-5 && (pair[1] - 1.).abs() < 2e-5);
+            }
+        }
+    }
+    // Two paged runs of both lengths. One export of K and V per call.
+    assert_eq!(counts.exported_bytes(), 2 * (4 + 6) * (2 + 2) * 4);
+    Ok(())
+}
+
+#[test]
 fn requested_score_stage_survives_projection_without_present_outputs() -> anyhow::Result<()> {
     use nxrt_ir::state::KvScoreMode;
     let counts = StoreCounts::chunks();

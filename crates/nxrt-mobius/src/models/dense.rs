@@ -3297,15 +3297,19 @@ impl LayerHistory for KvState {
         [query, key, value]: [Value; 3],
         input: &BlockInputs<Self>,
     ) -> Result<(Value, Self)> {
-        let ResolvedCausalMask::AppendOrder { window } = &layer.mask else {
-            return Err(invalid(
-                "opaque KV history",
-                "only append-order queries have an implicit causal frontier",
-            ));
+        let (window, bias) = match &layer.mask {
+            ResolvedCausalMask::AppendOrder { window } => (window.as_ref(), None),
+            ResolvedCausalMask::AppendLinearBias(bias) => (None, Some(bias)),
+            _ => {
+                return Err(invalid(
+                    "opaque KV history",
+                    "only append-order queries have an implicit causal frontier",
+                ));
+            }
         };
         let rule = nxrt_ir::state::KvVisibility {
             causal: true,
-            left: window.as_ref().map(SlidingWindowMask::left_extent),
+            left: window.map(SlidingWindowMask::left_extent),
             right: None,
         };
         let extent = |n| {
@@ -3325,7 +3329,17 @@ impl LayerHistory for KvState {
             scale,
             softcap: layer.attention_softcap,
         };
-        let mask = input.attention_mask.as_ref();
+        let key_bias = if let Some(bias) = bias {
+            require(
+                "append-order bias",
+                input.attention_mask.is_none(),
+                "append-order linear bias requires unpadded inputs without an external attention mask",
+            )?;
+            Some(bias.for_history(op, &next)?)
+        } else {
+            None
+        };
+        let mask = key_bias.as_ref().or(input.attention_mask.as_ref());
         let read = if let Some(sinks) = &layer.sinks {
             let [context, scores] = next.attention_with_scores(
                 op,
@@ -4334,7 +4348,7 @@ impl DenseDecoder {
     /// `left_window_size` for sliding-window layers).
     pub fn supports_attention_mask(&self) -> bool {
         self.uses_append_order() && self.cache_layers.iter().all(|&i| {
-            matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if layer.sinks.is_none())
+            matches!(&self.blocks[i].attention, AttentionModule::Causal(layer) if layer.sinks.is_none() && matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. }))
         })
     }
 
@@ -4345,7 +4359,7 @@ impl DenseDecoder {
                 matches!(
                     &self.blocks[i].attention,
                     AttentionModule::Causal(layer)
-                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. })
+                        if matches!(layer.mask, ResolvedCausalMask::AppendOrder { .. } | ResolvedCausalMask::AppendLinearBias(_))
                 )
             })
     }

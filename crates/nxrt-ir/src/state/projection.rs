@@ -2,10 +2,12 @@
 //! projection. Follow shape-preserving axes to a concrete public input.
 //! This proof grants no permission to remove or execute the producer.
 mod hidden;
+mod key_bias;
 mod rotary;
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 pub(super) use hidden::Origins;
+pub(super) use key_bias::per_key;
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
@@ -244,6 +246,18 @@ fn linear(
     origins: &mut Origins,
 ) -> Option<Projection> {
     let split = swap_time_and_heads(g, row)?;
+    // A feature slice may already have the final [B,T,H,D] shape.
+    // In that case the builder elides both inverse reshapes.
+    if let Some(slice) = node(g, split, "Slice") {
+        let [b, h, t, d] = shape;
+        if g.value(split).tensor_shape()?.as_slice() != [b, t, h, d] {
+            return None;
+        }
+        let width = h.as_static()?.checked_mul(d.as_static()?)?;
+        let packed = hidden::grouped_features(g, slice, [b, t], width)?;
+        let root = origins.resolve(g, packed)?;
+        return origin_binding(g, origins, id, root, false);
+    }
     let (z, dims) = reshape(g, split, 4)?;
     let [0, 0, h, d] = dims[..] else {
         return None;
@@ -289,14 +303,34 @@ fn linear(
     } else {
         z
     };
-    let (input, [b, t, _]) = gemm_input(g, linear, n)?;
-    if shape != [b, Dim::Static(h), t, Dim::Static(d)] {
+    // Fused projections can slice and clip the feature axis before the
+    // head split. Reuse the hidden-axis proof, which grants geometry only.
+    let [b, heads, t, width] = shape;
+    if [heads, width] != [Dim::Static(h), Dim::Static(d)] {
         return None;
     }
-    let root = origins.resolve(g, input)?;
-    // Hidden origins can traverse arbitrary attention readers. Only the
-    // public hidden input itself proves independence of other rows here.
-    let row_local = row == id && z == packed && input == root;
+    let (root, row_local) = if let Some((input, [batch, time, _])) = gemm_input(g, linear, n) {
+        if [batch, time] != [b, t] {
+            return None;
+        }
+        let root = origins.resolve(g, input)?;
+        (root, row == id && z == packed && input == root)
+    } else {
+        if g.value(linear).tensor_shape()?.as_slice() != [b, t, Dim::Static(n)] {
+            return None;
+        }
+        (origins.resolve(g, linear)?, false)
+    };
+    origin_binding(g, origins, id, root, row_local)
+}
+
+fn origin_binding(
+    g: &Graph,
+    origins: &mut Origins,
+    id: ValueId,
+    root: ValueId,
+    row_local: bool,
+) -> Option<Projection> {
     let x = g.value(root);
     origins.projected.insert(id, root);
     let input = x.name.clone()?;

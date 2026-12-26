@@ -40,7 +40,11 @@ Supply contiguous, unpadded chunks. The graph derives causal visibility
 from the history length independently of rotary position IDs. Each local
 layer additionally bounds the keys it reads. Both kinds of layer preserve
 the full history. There is no `attention_mask` feed. Per-layer scale and softcap
-travel with the read. Use `import_checkpoint` for other score policies or
+travel with the read. Append-order ALiBi uses a per-head bias broadcast
+across queries. The [MPT](tests/support/mpt_native.rs),
+[Falcon](tests/support/falcon_native.rs) and [BLOOM](tests/support/bloom_native.rs)
+tests compare branched native execution with independent scalar evaluation.
+Use `import_checkpoint` for other score policies or
 component-specific decoders.
 
 OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,

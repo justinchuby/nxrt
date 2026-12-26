@@ -1727,8 +1727,8 @@ For a learned zero-value sink, multiply the ordinary context by
 fallback materializes `4 × B × Hq × U × L` score bytes when requested.
 Ordinary readers omit this output and keep the direct paged path when eligible.
 
-Batch, head counts, widths and query length must be positive. Masks
-are public inputs. Indexed banks and quantized caches use standard tensor
+Batch, head counts, widths and query length must be positive. Use a public
+mask input or a [proven key bias](#scores-and-padding). Indexed banks and quantized caches use standard tensor
 paths. Linear attention, causal convolution, forward recurrent cells,
 streaming windows and Philox streams use the [bundle contract](#fixed-tensor-bundles) with standard tensor export.
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
@@ -1847,6 +1847,25 @@ query. Head-specific masks and FP32 biases can use the tensor projection.
 For example a [1,Hq,1,L] bias is added directly by standard Attention.
 All positions remain relative to the physical input sequence including
 padding. Use explicit visibility for other alignments.
+
+For append-order linear bias, all visible keys satisfy j ≤ i. The
+distance term `slope[h] * (j - i)` and the key term `slope[h] * j` give
+the same softmax over those keys. Only the key term is stored. The two
+expressions differ for raw masked scores and for a normalizer with an
+extra unshifted sink. Use the exact source formula in those cases.
+
+```text
+next ─ KVRead ─ K ─ Shape(axis 2) ─ Squeeze ─ Range(0,L,1) ─ Cast ─ × slopes
+  │                                                                    │
+  └────────────────────────── KVAttention(Q, next, bias) ◀──────────────┘
+```
+
+The FP32 bias costs `4 × Hq × L` bytes independently of batch and query
+count. This describes the bias alone. A tensor fallback may also materialize
+the history. Admission checks that the range uses this exact version's key
+axis, a fixed step and a [1,Hq,1,1] parameter. Tensor recognition follows
+the corresponding projected key through its Identity view. A matching
+length annotation on a different version cannot authorize this read.
 
 The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs)
 compare two readers with different numerical rules against scalar evaluation.
