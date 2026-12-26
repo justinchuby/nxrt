@@ -696,6 +696,13 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_llava_onevision15_patch_stem_checkpoint` imports the biasless
+Rice-ViT patch projection from a LLaVA OneVision 1.5 Transformers parent.
+Pass Float32 `pixel_values` rows flattened in channel/height/width order
+and arranged in processor order. `patch_embeddings` retains row order
+and checkpoint precision. CLS insertion, rotary attention and the merger
+are separate.
+
 `import_parakeet_subsampler_checkpoint` imports the Float32 mel subsampler
 from the original Parakeet TDT parent. Pass Float32 `[batch, frames, mel_bins]`
 and a Boolean right-padding mask. Supply processor-padded mel values:

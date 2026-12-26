@@ -30,6 +30,8 @@ mod cohere_asr_v2_subsampler;
 mod fun_asr_nano;
 #[path = "support/learned_decoder_native.rs"]
 mod learned_decoder;
+#[path = "support/llava_onevision15_native.rs"]
+mod llava_onevision15;
 #[path = "support/mistral_large4_indexer_native.rs"]
 mod mistral_large4_indexer;
 #[path = "support/omniasr_audio_native.rs"]
