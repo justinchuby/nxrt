@@ -1665,7 +1665,7 @@ its opset import and uses in nested graphs or local functions.
 For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
 stores no pages, owners, capacities or initializers for these ports. Both
-operators have one result. Only KVAttention accepts visibility attributes. Reject v1, unknown state
+operators have one result. Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
 operators, local functions, extra domains and state overloads. The only
 supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
 Concrete shapes must agree with all declared symbols.
@@ -1674,7 +1674,7 @@ Concrete shapes must agree with all declared symbols.
 |---|---|---|
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
-|`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional contiguous host Boolean [B,1,U,L]. Fully masked rows yield zero. Y [B,Hq,U,Dv].|Attention on complete K,V with matching visibility, default scaling and precision|
+|`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv].|Attention on complete K,V with matching visibility, scale and softcap|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 Batch, head counts, widths and query length must be positive. Masks
@@ -1757,7 +1757,12 @@ let visibility = nxrt_ir::state::KvVisibility {
     left: Some(4095), // window of 4096 including this position
     right: None,
 };
-let y = next.attention_with_visibility(&mut g.ops(), &q, visibility, None)?;
+let options = nxrt_ir::state::KvAttentionOptions {
+    visibility,
+    scale: Some(0.25),
+    softcap: Some(50.0),
+};
+let y = next.attention_with_options(&mut g.ops(), &q, options, None)?;
 ```
 
 `is_causal` (0 or 1, default 0) limits keys to j ≤ p. The optional
@@ -1774,6 +1779,27 @@ version for bounded or causal reads. This supplies ONNX Attention's
 `nonpad_kv_seqlen` so a projected full cache has the correct query offset.
 Neither path requires a generated [B,1,U,L] mask. A replica reader with
 a fixed tensor mask ABI still fills that binding at its boundary.
+
+#### Scores and padding
+
+`scale` and `softcap` belong to a reader. Neither changes a stored key.
+The default scale is 1/√D. Apply a positive finite scale, then optional
+`cap * tanh(score / cap)`, then any FP32 bias. On the wire a zero cap
+disables capping. A signed or zero source coefficient can be expressed
+by transforming Q before the read. An explicit native scale must be positive.
+
+Use a rank-four graph input broadcastable to [B,Hq,U,L] with exact L.
+A regular padded chunk can share a Boolean [B,1,1,L] across heads and
+queries. The CPU page reader clips a contiguous visible run once per
+reader and keeps holes when necessary. A Boolean [B,1,U,L] can vary by
+query. Head-specific masks and FP32 biases can use the tensor projection.
+For example a [1,Hq,1,L] bias is added directly by standard Attention.
+All positions remain relative to the physical input sequence including
+padding. Use explicit visibility for other alignments.
+
+The [score tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs)
+compare two readers with different numerical rules against scalar evaluation.
+They check which path exported the history and how many bytes moved.
 
 #### Embedded index inputs
 

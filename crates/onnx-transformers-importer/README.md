@@ -39,8 +39,9 @@ against full-prefix evaluation.
 Supply contiguous, unpadded chunks. The graph derives causal visibility
 from the history length independently of rotary position IDs. Each local
 layer additionally bounds the keys it reads. Both kinds of layer preserve
-the full history. There is no `attention_mask` feed. Use `import_checkpoint`
-for score-modified attention or component-specific decoders.
+the full history. There is no `attention_mask` feed. Per-layer scale and softcap
+travel with the read. Use `import_checkpoint` for other score policies or
+component-specific decoders.
 
 OpenAI GPT (`OpenAIGPTLMHeadModel`) uses learned absolute positions,
 input-major Conv1D projections, and a LayerNorm after each residual branch,
