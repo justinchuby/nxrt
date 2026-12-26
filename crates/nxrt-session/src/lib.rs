@@ -1696,8 +1696,7 @@ impl SessionBuilder {
                     && level == OptimizationLevel::All))
             && let Some(control) = &self.placement_control
             && (hetero::is_plain_region_tree(&graph)
-                || (opset_conversion == OpsetConversionPolicy::None
-                    && graph.subgraphs().is_empty()
+                || (graph.subgraphs().is_empty()
                     && hetero::can_skip_closed_provider_leaf_discovery(&graph)))
         {
             PlacementPlanner::fixed_compile_only_host_owner(&providers, control)?
