@@ -1931,8 +1931,8 @@ Tensor export shares a `Shape` / `Expand` length vector [B] per observed
 version for bounded or causal reads. This supplies ONNX Attention's
 `nonpad_kv_seqlen` so a projected full cache has the correct query offset.
 Neither path requires a generated [B,1,U,L] mask. The synchronous
-[replica reader](#run-the-reader-before-publication) also accepts compact
-lengths when one compiled window covers the readers.
+[replica reader](#run-the-reader-before-publication) shares compact
+lengths across different windows.
 
 #### Scores and padding
 
@@ -2292,10 +2292,37 @@ g.kv_output(&bank, &next)?;
 The caller supplies Int64 vectors of length B. Each lane writes T rows
 starting at a nonnegative offset. Require 1 ≤ T ≤ C for capacity C.
 Linear writes must end within the bank. Read them with
-`IndexedKvRead::Prefix { valid_lengths: &valid }`. For a ring, supply the
+`IndexedKvRead::Prefix { valid_lengths: &valid, options }`. Use
+`KvAttentionOptions::default()` to read the whole valid prefix. For a ring, supply the
 oldest nonnegative position of the version being read. Each valid length
 must be in 1..=C. Keep these controls together with the corresponding
 snapshot when forking or restoring it.
+
+For contiguous, unpadded writes, the fixed Dense and LFM3 builders compute
+one post-write length per lane. All layers share that vector.
+
+```text
+positions [B,U] → first position ──────┬─→ TensorScatter(K,V) → full banks
+                                       │                          │
+                     count U ─── Add ←─┘                          │
+                                  ↓                               ↓
+                           INT64 lengths [B] ────→ Attention(Q, K, V, …)
+                                                   per-reader window
+```
+
+ONNX `nonpad_kv_seqlen` sets the valid end and aligns query i to
+`start + i`. For a causal window of width W use left distance W−1.
+With U = 128 and C = 32,768, one Boolean [1,1,U,C] occupies 4 MiB.
+The shared length takes 8 bytes. This compares graph operands only.
+K/V still occupy their full banks and a provider can use score scratch.
+Explicit holes can be passed separately. A circular origin or arbitrary
+position order cannot be inferred from a prefix length.
+
+For a single sequence, `lower_fixed_attention_prefix` verifies the
+length comes from the same positions as the linear writes, then reuses it
+as the slice end for K/V before any storage casts. Full scatter outputs
+stay available to the next call. The pass also accepts a proved explicit
+slot mask. It checks all readers before modifying the graph.
 
 ```text
 C = 5, start = 4, T = 2, oldest = 3, valid = 3

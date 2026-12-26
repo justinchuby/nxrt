@@ -103,22 +103,25 @@ impl Attention {
         Ok((self.finish(op, x, context)?, cache))
     }
 
-    pub(crate) fn forward_fixed(
+    fn forward_fixed(
         &self,
         op: &mut OpBuilder<'_>,
         x: Value,
         positions: &Value,
-        write_start: &Value,
-        fixed_mask: &Value,
+        fixed: &super::fixed_attention::Positions,
         cache: &crate::state::KvCache,
     ) -> Result<(Value, crate::state::KvCache)> {
         let p = self.project(op, &x, positions)?;
-        let (ctx, cache) = super::fixed_attention::Geometry {
+        let (ctx, cache) = super::fixed_attention::CausalReader {
             heads: self.heads,
             kv_heads: self.kv_heads,
             head_width: self.head_width,
+            value_width: self.head_width,
+            left: self.window.as_ref().map(|w| w.left_extent()),
+            scale: None,
+            softcap: None,
         }
-        .forward_state(op, p, write_start, fixed_mask, cache)?;
+        .forward_state(op, p, fixed, cache)?;
         Ok((self.finish(op, x, ctx)?, cache))
     }
 
@@ -419,33 +422,9 @@ impl Lfm3 {
             mixers.push(mixer);
         }
         let mut op = graph.ops();
-        let fixed_kv_ctx = if fixed_kv {
-            let super::fixed_attention::Positions {
-                write_start,
-                cache_pos,
-                q_pos,
-                causal_mask,
-            } = super::fixed_attention::Positions::new(&mut op, &positions, context)?;
-            let mut window_masks = std::collections::BTreeMap::new();
-            for layer in &self.0.layers {
-                if let Mixer::Attention(m) = &layer.mixer
-                    && let Some(window) = &m.window
-                {
-                    let w = window.width();
-                    if let std::collections::btree_map::Entry::Vacant(e) = window_masks.entry(w) {
-                        let lo = op.onnx("Sub", &[(&q_pos).into(), Input::I64(w as i64)], &[])?;
-                        let in_win =
-                            op.onnx("Greater", &[(&cache_pos).into(), (&lo).into()], &[])?;
-                        let wmask =
-                            op.onnx("And", &[(&causal_mask).into(), (&in_win).into()], &[])?;
-                        e.insert(wmask);
-                    }
-                }
-            }
-            Some((write_start, causal_mask, window_masks))
-        } else {
-            None
-        };
+        let fixed_kv_ctx = fixed_kv
+            .then(|| super::fixed_attention::Positions::new(&mut op, &positions))
+            .transpose()?;
         let mut hidden = match task.sequence_source {
             SequenceInputKind::TokenIds => op.with_scope("model/embed_tokens", |op| {
                 TokenEmbedding::new(self.0.embedding.clone())?.forward(op, input)
@@ -468,13 +447,9 @@ impl Lfm3 {
                             (y, LayerState::Kv { input: past, next })
                         }
                         BoundMixer::IndexedAttention(m, past) => {
-                            let (write_start, causal_mask, window_masks) = fixed_kv_ctx.as_ref()
+                            let fixed = fixed_kv_ctx.as_ref()
                                 .ok_or_else(|| crate::MobiusError::InvalidArgument(format!("LFM3 layer {layer_idx} indexed KV is missing its positions; construct the fixed cache profile")))?;
-                            let mask = match &m.window {
-                                Some(window) => &window_masks[&window.width()],
-                                None => causal_mask,
-                            };
-                            let (y, next) = op.with_scope("self_attn", |op| m.forward_fixed(op, x, &positions, write_start, mask, &past))?;
+                            let (y, next) = op.with_scope("self_attn", |op| m.forward_fixed(op, x, &positions, fixed, &past))?;
                             (y, LayerState::Kv { input: past, next })
                         }
                         BoundMixer::ShortConv(m, past) => {

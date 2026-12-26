@@ -612,6 +612,27 @@ for mode in 1 0; do
 done
 ```
 
+#### Linear fixed banks
+
+The [linear prefix fixture](../../../crates/nxrt-mobius/src/state/tests/conformance.rs)
+writes two tokens into each of two four-slot banks. The lanes start at
+0 and 2. Both readers take lengths [2,4], a two-key causal window,
+scale 0.25 and softcap 2. Only the second reader takes explicit holes.
+The scalar check covers different K/V widths, unwritten slots filled
+with 99 and a fully hidden final row. Neither reader builds a slot grid.
+
+Run `bazelisk test //:nxrt-mobius-test //:onnx-gguf-importer-test-lfm3_native`.
+The mixed local/global model checks shared length identity and compares
+chunked fixed logits against the growing decoder. The scalar fixture
+also passed with exclusive Drift Metal placement on Apple M5 Ultra in
+both partition modes. With the trusted Metal environment and host lock
+above, run the following for each mode.
+
+```sh
+cargo test --locked -p nxrt-mobius --lib -- --ignored --test-threads=1 \
+    state::tests::conformance::metal_linear_prefix_
+```
+
 #### Visibility for flattened replica queries
 
 The [length tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
