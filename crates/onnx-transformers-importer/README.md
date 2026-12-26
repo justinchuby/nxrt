@@ -710,6 +710,12 @@ and sliding attention follow their configured default RoPE or explicit
 NoPE independently, with typed KV feedback. Image tokens, distinct
 multimodal positions, and DeepStack residual injection are not supported
 by this text-only route.
+`import_cohere_compass_multimodal_decoder_checkpoint` imports the parent
+decoder with Float32 `inputs_embeds` and Int64 `[3,batch,tokens]`
+`position_ids` in temporal, height, width order. This route supports the
+shared stride-three rotary section layout and preserves NoPE layers.
+The caller assembles the prompt and coordinates; DeepStack residual
+injection is not part of this graph.
 
 `import_cohere_compass_patch_stem_checkpoint` imports the biased Compass
 Conv3d stem from a North Micro Vision parent or standalone vision

@@ -3,7 +3,7 @@ use crate::{
     CONFIG, ComponentArtifact, DecoderDefinition, INDEX, ImportOptions, ImportedCheckpoint,
     ShardIndex, TaskOptions, bind_component, build_dense,
     config::{Config, Geometry, declared_dtype},
-    definition_in_namespace,
+    definition_in_namespace, dense_module,
     family_registry::FamilyRegistration,
     open_checkpoint_weights, read_checkpoint_metadata,
     registry::COMPASS_TEXT,
@@ -13,7 +13,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::dense::LayerRotary;
+use nxrt_mobius::models::dense::{CausalLMTask, LayerRotary};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
@@ -46,7 +46,7 @@ struct Rope {
 struct Text {
     config: Config,
     geometry: Geometry,
-    rotary: Vec<LayerRotary>,
+    rotary: Vec<(LayerRotary, Option<[usize; 3]>)>,
 }
 
 impl Text {
@@ -108,7 +108,7 @@ impl Text {
             let spec: Option<Rope> = serde_json::from_value(parameters.get(kind)
                 .with_context(|| format!("missing Compass rope_parameters.{kind}; declare default RoPE or explicit null for NoPE"))?.clone())
                 .with_context(|| format!("read Compass rope_parameters.{kind}"))?;
-            let Some(spec) = spec else { return Ok(LayerRotary::None); };
+            let Some(spec) = spec else { return Ok((LayerRotary::None, None)); };
             ensure!(spec.rope_type.as_deref().is_none_or(|x| x == "default")
                     && spec.partial_rotary_factor.is_none_or(|x| x == 1.),
                 "Compass rope_parameters.{kind} must specify default full-width RoPE or null; scaled rotary is unsupported");
@@ -117,7 +117,8 @@ impl Text {
                 "Compass rope_parameters.{kind} must use the original interleaved section metadata");
             let base = spec.rope_theta.filter(|x| x.is_finite() && *x > 0.)
                 .with_context(|| format!("Compass rope_parameters.{kind}.rope_theta must be finite and positive"));
-            Ok(LayerRotary::Custom { base: base?, scale: 1., use_model_factors: false })
+            Ok((LayerRotary::Custom { base: base?, scale: 1., use_model_factors: false },
+                Some(spec.mrope_section.unwrap_or([24,20,20]))))
         }).collect::<Result<_>>()?;
         let config: Config =
             serde_json::from_value(value).context("read original Compass text geometry")?;
@@ -135,6 +136,18 @@ impl Text {
         })
     }
 
+    fn sections(&self) -> Result<[usize; 3]> {
+        let mut layouts = self.rotary.iter().filter_map(|(_, sections)| *sections);
+        let first = layouts
+            .next()
+            .context("Compass three-axis decoding requires at least one rotary layer")?;
+        ensure!(
+            layouts.all(|sections| sections == first),
+            "Compass three-axis decoding requires a shared mrope_section across rotary layers; restore the original section layout"
+        );
+        Ok(first)
+    }
+
     fn bind(
         self,
         source: &AdmittedSafeTensors,
@@ -144,7 +157,7 @@ impl Text {
     ) -> Result<DecoderDefinition> {
         let mut definition =
             definition_in_namespace(self.config, self.geometry, dtype, source, namespace, trunk)?;
-        for (i, rotary) in self.rotary.into_iter().enumerate() {
+        for (i, (rotary, _)) in self.rotary.into_iter().enumerate() {
             definition.attention_extensions.entry(i).or_default().rotary = rotary;
         }
         Ok(definition)
@@ -168,9 +181,33 @@ pub fn import_cohere_compass_text_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedCheckpoint> {
+    import_parent_decoder(directory, admission, options, false)
+}
+
+/// Import Compass's language graph from a multimodal parent. Feed prepared
+/// `inputs_embeds`, Int64 `[3,batch,tokens]` temporal/height/width coordinates
+/// and the typed KV feedback. This route does not inject DeepStack residuals.
+pub fn import_cohere_compass_multimodal_decoder_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedCheckpoint> {
+    import_parent_decoder(directory, admission, options, true)
+}
+
+fn import_parent_decoder(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    three_axes: bool,
+) -> Result<ImportedCheckpoint> {
     let bytes = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let identity = resolver::checkpoint_identity(&bytes)?;
     if identity.model_type == "cohere_compass_text" {
+        ensure!(
+            !three_axes,
+            "Compass three-axis decoding needs the original cohere_compass multimodal parent"
+        );
         return crate::import_checkpoint(directory, admission, options);
     }
     ensure!(
@@ -187,6 +224,7 @@ pub fn import_cohere_compass_text_checkpoint(
         "Compass text requires the original conditional generation parent"
     );
     let text = Text::read(parent.text_config)?;
+    let sections = three_axes.then(|| text.sections()).transpose()?;
     ensure!(
         text.geometry.tied_head,
         "Compass parent text requires the original tied language embedding table"
@@ -225,14 +263,20 @@ pub fn import_cohere_compass_text_checkpoint(
         open_checkpoint_weights(directory, admission.clone())?
     };
     let definition = text.bind(&source, dtype, NAMESPACE, "")?;
-    let mut model = build_dense(
-        definition,
-        TaskOptions {
-            context_limit: options.context_limit,
-            ..TaskOptions::default()
-        },
-        options.graph_limits,
-    )?;
+    let task = TaskOptions {
+        context_limit: options.context_limit,
+        ..TaskOptions::default()
+    };
+    let mut model = if let Some(sections) = sections {
+        let mut module = dense_module(definition, options.graph_limits)?;
+        module.set_interleaved_rotary_sections(sections)?;
+        CausalLMTask {
+            options: task.with_inputs_embeds(),
+        }
+        .build(&module, options.graph_limits)?
+    } else {
+        build_dense(definition, task, options.graph_limits)?
+    };
     let (artifact, weights) = bind_component(
         "cohere_compass_text",
         ComponentArtifact::from_parts(model.graph, model.decoder.state_groups),

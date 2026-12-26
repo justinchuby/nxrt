@@ -122,7 +122,9 @@ use std::{
 pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
 pub use ast::{AstTask, ImportedAst, import_ast_checkpoint};
 pub use clip::{ImportedClip, import_clip_checkpoint};
-pub use cohere_compass_text::import_cohere_compass_text_checkpoint;
+pub use cohere_compass_text::{
+    import_cohere_compass_multimodal_decoder_checkpoint, import_cohere_compass_text_checkpoint,
+};
 pub use dac::{
     DacDecoderInput, ImportedDacDecoder, ImportedDacEncoder, import_dac_decoder_checkpoint,
     import_dac_encoder_checkpoint,
@@ -422,6 +424,13 @@ fn build_dense(
     task: TaskOptions,
     limits: Limits,
 ) -> Result<BuiltModel> {
+    let module = dense_module(definition, limits)?;
+    dense::CausalLMTask { options: task }
+        .build(&module, limits)
+        .map_err(Into::into)
+}
+
+fn dense_module(definition: DecoderDefinition, limits: Limits) -> Result<dense::DenseDecoder> {
     let resolved = dense::resolve_with_model_extensions(
         definition.model,
         512,
@@ -431,11 +440,8 @@ fn build_dense(
         definition.model_extensions,
     )
     .context("resolve Mobius decoder roles; check the original config and parameter geometry")?;
-    let module = dense::DenseDecoder::new(resolved, limits.max_inline_bytes)
-        .context("construct Mobius dense decoder within the graph limits")?;
-    dense::CausalLMTask { options: task }
-        .build(&module, limits)
-        .map_err(Into::into)
+    dense::DenseDecoder::new(resolved, limits.max_inline_bytes)
+        .context("construct Mobius dense decoder within the graph limits")
 }
 
 fn score_parameter(
