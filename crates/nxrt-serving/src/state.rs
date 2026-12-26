@@ -1036,9 +1036,7 @@ fn build_managed_handle(
         .as_ref()
         .and_then(|model| model.max_sequence_length);
     validate_preset_context(spec, declared, config.engine_config.context_limit)?;
-    let capacity = effective_model_context(declared, config.engine_config.context_limit)
-        .and_then(std::num::NonZeroUsize::new)
-        .context("serving managed slots requires a positive model.max_sequence_length or a configured context limit")?;
+    let capacity = package.generation_capacity()?;
     let tokenizer = assets.shared_tokenizer.clone().context("serving text requires package.tokenizer.artifacts, include the tokenizer in the selected package")?;
     let (tool_protocol, tool_protocol_metadata_path) =
         resolve_tool_protocol(Some(metadata), assets.directory.metadata_path.as_deref())?;

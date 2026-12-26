@@ -317,15 +317,22 @@ limit and resolves declared special token spellings. The application owns
 message rendering. The [generation API](../architecture/STATE_OPERATORS.md#generating-with-opaque-state)
 accepts the resulting prompt just like any other text or token request.
 
-#### Serving the root workflow
+#### Inspecting, running and serving the root workflow
 
-For managed text generation, point the ordinary server at the self-contained
-archive or its expanded directory. The server accepts both `.nxpkg` and
+For managed text generation, point the CLI or server at the self-contained
+archive or its expanded directory. Both accept `.nxpkg` and
 `.nxrtpackage` as archive filenames.
 
 ```sh
+nxrt show assistant.nxpkg
+nxrt generate assistant.nxpkg --prompt "Hello" --stream
 nxrt-server assistant.nxpkg --model-id assistant
 ```
+
+`show` reports declared components, ports, state groups and prompt assets.
+It does not start graph sessions. Use `generate --raw` to supply an already
+formatted prompt. If the model omits a sequence bound, pass `--max-context`
+to `generate`. A larger CLI limit cannot increase the model's declared bound.
 
 The root workflow declares `slot_groups`, the generation loop and the
 token output. Include a tokenizer and `model.max_sequence_length`, or set
