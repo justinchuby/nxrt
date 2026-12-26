@@ -2,14 +2,14 @@
 use super::*;
 use nxrt_ir::{
     Attribute,
-    state::{KvScoreKind, NativeKvInput, NativeStateGraph},
+    state::{KvPositionRule, KvScoreKind, NativeKvInput, NativeStateGraph},
 };
 use nxrt_mobius::{
     builder::Module,
     nn::{PositionBiasInputs, PositionCausalMask, PrefixWindowMask},
 };
 
-fn model(kind: KvScoreKind) -> anyhow::Result<Graph> {
+fn model(kind: KvPositionRule<()>, padding: bool) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 48,
         max_inline_bytes: 512,
@@ -24,6 +24,13 @@ fn model(kind: KvScoreKind) -> anyhow::Result<Graph> {
     )?;
     let old = g.input("old", DataType::Int32, vec![1.into(), p])?;
     let step = g.input("step", DataType::Int32, vec![1.into(), u])?;
+    let keep = if padding {
+        let l = g.symbol("length")?;
+        let valid = g.input("valid", DataType::Int64, vec![1.into(), l])?;
+        Some(g.ops().kv_padding(&valid)?)
+    } else {
+        None
+    };
     let mut op = g.ops();
     let all = op.onnx(
         "Concat",
@@ -35,12 +42,25 @@ fn model(kind: KvScoreKind) -> anyhow::Result<Graph> {
         key_positions: all.clone(),
     };
     let mask = match kind {
-        KvScoreKind::PrefixWindow => PrefixWindowMask::new(2, 3)?.batched(&mut op, positions)?,
-        _ => PositionCausalMask::new(
-            (kind == KvScoreKind::PositionDistance).then(|| vec![0., 0.25]),
-        )?
-        .forward(&mut op, positions)?
-        .into_value(),
+        KvPositionRule::Prefix { prefix, width } => {
+            let local = PrefixWindowMask::new(prefix.try_into()?, width.try_into()?)?
+                .batched(&mut op, positions)?;
+            match keep {
+                Some(keep) => op.onnx("And", &[(&keep).into(), (&local).into()], &[])?,
+                None => local,
+            }
+        }
+        _ => {
+            let mask = PositionCausalMask::new(
+                matches!(kind, KvPositionRule::Distance(_)).then(|| vec![0., 0.25]),
+            )?
+            .forward(&mut op, positions)?;
+            match keep {
+                Some(keep) => mask.intersect(&mut op, keep)?,
+                None => mask,
+            }
+            .into_value()
+        }
     };
     let y = past.attention(&mut op, &q, Some(&mask))?;
     g.output("out", &y)?;
@@ -62,69 +82,98 @@ fn coords(x: &[i32]) -> anyhow::Result<Tensor> {
 
 #[test]
 fn position_rules_borrow_chronological_coordinates_without_a_score_matrix() -> anyhow::Result<()> {
-    let cap = 16.try_into()?;
     for kind in [
-        KvScoreKind::PositionOrder,
-        KvScoreKind::PositionDistance,
-        KvScoreKind::PrefixWindow,
+        KvPositionRule::Causal,
+        KvPositionRule::Distance(()),
+        KvPositionRule::Prefix {
+            prefix: 2,
+            width: 3,
+        },
     ] {
-        let graph = model(kind)?;
-        let root = NativeKvInput {
-            input: graph.inputs()[0],
-            capacity: cap,
-        };
-        let plan = NativeStateGraph::new(graph.clone(), &[root]).map_err(anyhow::Error::msg)?;
-        let part = plan.partition_kv_rows().expect("compact position rule");
-        // The only tensor work is producing the same INT32 feedback
-        // that the caller retains. No per-reader cast or predicate stage.
-        let stage = part.waves[0].projections.as_ref().unwrap();
-        assert_eq!(stage.nodes().len(), 1);
-        assert_eq!(graph.node(stage.nodes()[0]).op_type, "Concat");
+        for padding in [true, false] {
+            check_reader(kind, padding)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_reader(kind: KvPositionRule<()>, padding: bool) -> anyhow::Result<()> {
+    let cap = 16.try_into()?;
+    let graph = model(kind, padding)?;
+    let root = NativeKvInput {
+        input: graph.inputs()[0],
+        capacity: cap,
+    };
+    let plan = NativeStateGraph::new(graph.clone(), &[root]).map_err(anyhow::Error::msg)?;
+    let part = plan.partition_kv_rows().expect("compact position rule");
+    // Retain only the coordinate concat and optional linear padding projection.
+    let stage = part.waves[0].projections.as_ref().unwrap();
+    let mut nodes = stage
+        .nodes()
+        .iter()
+        .map(|&id| graph.node(id).op_type.as_str())
+        .collect::<Vec<_>>();
+    nodes.sort_unstable();
+    if padding {
+        assert_eq!(nodes, ["Cast", "Concat", "Unsqueeze"]);
+    } else {
+        assert_eq!(nodes, ["Concat"]);
         assert_eq!(stage.outputs(), &graph.outputs()[1..]);
-        assert!(part.consumers.is_none());
-        let region = &part.regions[0].0;
-        assert_eq!(region.mask_inputs(), 1);
-        assert_eq!(region.reader_options().next().unwrap().score, Some(kind));
-        let counts = StoreCounts::chunks();
-        let owner = KvOwner::with_store(cap, counts.observe(pool(16)?));
-        for (paged, mut s) in [
-            (true, session(graph.clone(), cpu()?, &owner)?),
-            (false, session(graph.clone(), cpu()?, &KvOwner::dense(cap))?),
-            (true, projected(graph, owner)?),
-        ] {
-            let keys = [i32::MIN, 0, 5, 9, 6, 9, 2, i32::MAX];
-            let values = (0..8).flat_map(|i| [i as f32, 1.]).collect::<Vec<_>>();
-            let prefix = s.initial(
-                "kv_tensor_0",
-                [
-                    Tensor::zeros(DataType::Float32, vec![1, 1, 8, 2])?,
-                    Tensor::from_f32(&[1, 1, 8, 2], &values)?,
-                ],
-            )?;
-            for start in [0, 3, 7] {
-                let u = keys.len() - start;
-                let q = Tensor::zeros(DataType::Float32, vec![1, 2, u, 2])?;
-                let step = coords(&keys[start..])?;
-                let states = [("kv_tensor_0", &prefix)];
-                for n in [start + 1, start.saturating_sub(1)] {
-                    if n != start {
-                        assert!(
-                            s.invoke(
-                                &[("q", &q), ("old", &coords(&keys[..n])?), ("step", &step)],
-                                &states
-                            )
-                            .is_err()
-                        );
+    }
+    assert!(part.consumers.is_none());
+    let region = &part.regions[0].0;
+    assert_eq!(region.mask_inputs(), 1 + usize::from(padding));
+    assert_eq!(
+        region.reader_options().next().unwrap().score,
+        Some(KvScoreKind::Positions {
+            rule: kind,
+            masked: padding
+        })
+    );
+    let counts = StoreCounts::chunks();
+    let owner = KvOwner::with_store(cap, counts.observe(pool(16)?));
+    for (paged, mut s) in [
+        (true, session(graph.clone(), cpu()?, &owner)?),
+        (false, session(graph.clone(), cpu()?, &KvOwner::dense(cap))?),
+        (true, projected(graph, owner)?),
+    ] {
+        let keys = [i32::MIN, 0, 5, 9, 6, 9, 2, i32::MAX];
+        let values = (0..8).flat_map(|i| [i as f32, 1.]).collect::<Vec<_>>();
+        let prefix = s.initial(
+            "kv_tensor_0",
+            [
+                Tensor::zeros(DataType::Float32, vec![1, 1, 8, 2])?,
+                Tensor::from_f32(&[1, 1, 8, 2], &values)?,
+            ],
+        )?;
+        for start in [0, 3, 7] {
+            let u = keys.len() - start;
+            let q = Tensor::zeros(DataType::Float32, vec![1, 2, u, 2])?;
+            let step = coords(&keys[start..])?;
+            let states = [("kv_tensor_0", &prefix)];
+            let run =
+                |s: &mut InvocationSession, old: &Tensor, valid: &Tensor| -> anyhow::Result<_> {
+                    let mut feeds = vec![("q", &q), ("old", old), ("step", &step)];
+                    if padding {
+                        feeds.push(("valid", valid));
                     }
+                    Ok(s.invoke(&feeds, &states)?)
+                };
+            let old = coords(&keys[..start])?;
+            let all = Tensor::from_i64(&[1, 8], &[1; 8])?;
+            assert!(run(&mut s, &coords(&keys[..start + 1])?, &all).is_err());
+            if start != 0 {
+                assert!(run(&mut s, &coords(&keys[..start - 1])?, &all).is_err());
+            }
+            if padding {
+                for len in [1, 7, 9] {
+                    let wrong = Tensor::from_i64(&[1, len], &vec![1; len])?;
+                    assert!(run(&mut s, &old, &wrong).is_err());
                 }
-                let out = s.invoke(
-                    &[
-                        ("q", &q),
-                        ("old", &coords(&keys[..start])?),
-                        ("step", &step),
-                    ],
-                    &states,
-                )?;
+            }
+            let cases = [[0, 1, 0, 1, 1, 0, 1, 1], [0, 0, 1, 1, 1, 1, 1, 1], [0; 8]];
+            for &valid in if padding { &cases[..] } else { &[[1; 8]][..] } {
+                let out = run(&mut s, &old, &Tensor::from_i64(&[1, 8], &valid)?)?;
                 assert_eq!(s.has_tensor_projection(), !paged);
                 assert_eq!(out.tensor("all")?.as_bytes(), coords(&keys)?.as_bytes());
                 let y = out.tensor("out")?.to_vec_f32();
@@ -136,17 +185,24 @@ fn position_rules_borrow_chronological_coordinates_without_a_score_matrix() -> a
                     for (j, &key) in keys.iter().enumerate() {
                         let distance = query.abs_diff(key);
                         if key > query
-                            || (kind == KvScoreKind::PrefixWindow && key >= 2 && distance >= 3)
+                            || valid[j] == 0
+                            || (matches!(kind, KvPositionRule::Prefix { .. })
+                                && key >= 2
+                                && distance >= 3)
                         {
                             continue;
                         }
-                        let w = if kind == KvScoreKind::PositionDistance && i >= u {
+                        let w = if matches!(kind, KvPositionRule::Distance(_)) && i >= u {
                             (-(distance as f32) * 0.25).exp()
                         } else {
                             1.
                         };
                         sum += w * j as f32;
                         total += w;
+                    }
+                    if total == 0. {
+                        assert_eq!(pair, [0., 0.]);
+                        continue;
                     }
                     assert!(
                         (pair[0] - sum / total).abs() < 1e-5 && (pair[1] - 1.).abs() < 1e-5,
@@ -156,15 +212,15 @@ fn position_rules_borrow_chronological_coordinates_without_a_score_matrix() -> a
                 }
             }
         }
-        assert_eq!(counts.exported_bytes(), 0);
     }
+    assert_eq!(counts.exported_bytes(), 0);
     Ok(())
 }
 
 // Shape equality alone cannot establish where the coordinates came from.
 #[test]
 fn position_proof_requires_the_query_input_as_the_exact_suffix() -> anyhow::Result<()> {
-    let graph = model(KvScoreKind::PositionOrder)?;
+    let graph = model(KvPositionRule::Causal, false)?;
     let root = NativeKvInput {
         input: graph.inputs()[0],
         capacity: 16.try_into()?,
@@ -196,5 +252,83 @@ fn position_proof_requires_the_query_input_as_the_exact_suffix() -> anyhow::Resu
     swapped.replace_input(cmp, 0, Some(q));
     swapped.replace_input(cmp, 1, Some(k));
     assert!(NativeStateGraph::new(swapped, &[root]).is_err());
+    Ok(())
+}
+
+#[test]
+fn finite_outer_fill_is_not_position_padding() -> anyhow::Result<()> {
+    let mut graph = model(KvPositionRule::Distance(()), true)?;
+    let root = NativeKvInput {
+        input: graph.inputs()[0],
+        capacity: 16.try_into()?,
+    };
+    // Leave the inner coordinate selector untouched. A finite outer fill
+    // can restore softmax mass even to a causally excluded key.
+    let mask = graph
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "KVAttention")
+        .unwrap()
+        .inputs()[2]
+        .unwrap();
+    let outer = graph.value(mask).producer().unwrap();
+    let fill = graph.create_named_value("finite", DataType::Float32, vec![]);
+    graph.set_initializer(
+        fill,
+        nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData::from_raw(
+            DataType::Float32,
+            vec![],
+            (-1e4f32).to_le_bytes().to_vec(),
+        ))),
+    );
+    graph.replace_input(outer, 2, Some(fill));
+    let Err(reason) = NativeStateGraph::new(graph, &[root]) else {
+        anyhow::bail!("a finite fill was mistaken for a key exclusion")
+    };
+    assert!(reason.contains("KVAttention bias"), "{reason}");
+    Ok(())
+}
+
+#[test]
+fn long_padded_distance_borrows_pages_for_a_whole_chunk() -> anyhow::Result<()> {
+    const L: usize = 32_768;
+    const U: usize = 128;
+    let counts = StoreCounts::chunks();
+    let store = PagedKvStore::new(PagedKvCache::new_with_layer_tensor_configs(
+        128,
+        KvDType::F32,
+        vec![nxrt_kv::LayerTensorConfig::with_widths(1, 2, 2)],
+        L / 128,
+    ))?;
+    let owner = KvOwner::with_store(L.try_into()?, counts.observe(store));
+    let graph = model(KvPositionRule::Distance(()), true)?;
+    let mut s = session(graph, cpu()?, &owner)?;
+    let mut values = vec![0.; 2 * L];
+    values[2 * L - 2..].copy_from_slice(&[3., 7.]);
+    let prefix = s.initial(
+        "kv_tensor_0",
+        [
+            Tensor::zeros(DataType::Float32, vec![1, 1, L, 2])?,
+            Tensor::from_f32(&[1, 1, L, 2], &values)?,
+        ],
+    )?;
+    // Tied coordinates make the very last key visible to every query.
+    // Only that key passes padding, even though it follows earlier queries.
+    let mut keep = vec![0; L];
+    keep[L - 1] = 1;
+    let out = s.invoke(
+        &[
+            ("q", &Tensor::zeros(DataType::Float32, vec![1, 2, U, 2])?),
+            ("old", &coords(&vec![4; L - U])?),
+            ("step", &coords(&[4; U])?),
+            ("valid", &Tensor::from_i64(&[1, L], &keep)?),
+        ],
+        &[("kv_tensor_0", &prefix)],
+    )?;
+    assert_eq!(out.tensor("out")?.to_vec_f32(), [3., 7.].repeat(2 * U));
+    assert_eq!(out.tensor("all")?.shape, [1, L]);
+    assert!(!s.has_tensor_projection());
+    assert_eq!(counts.reads(), 1);
+    assert_eq!(counts.exported_bytes(), 0);
     Ok(())
 }

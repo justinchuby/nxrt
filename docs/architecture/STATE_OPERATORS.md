@@ -2099,22 +2099,35 @@ to one slot in the same handle as the KV slots. This keeps the matched
 versions together across sessions, forks, cancellation and restore.
 Raw invocation still lets the caller choose independent snapshots. A
 length check cannot identify a different branch of equal length. A graph that
-uses only append indices needs no coordinate feedback. A separate key
-padding input and speculative trunk cuts remain disabled for these rules.
+uses only append indices needs no coordinate feedback. Coordinate order
+alone cannot authorize speculative trunk cuts.
 
-|Reader capability|Rule on key k and query q|
+|`KvScoreKind::Positions` rule|Rule on key k and query q|
 |---|---|
-|`PositionOrder`|Keep k ≤ q. An explicit append window also applies its own causal frontier.|
-|`PrefixWindow`|Keep k ≤ q and either k < prefix or k > q − width. The prefix remains causal.|
-|`PositionDistance`|Keep k ≤ q and add −abs(k − q) × slope after softcap. Slopes can differ by query head.|
+|`Causal`|Keep k ≤ q. An explicit append window also applies its own causal frontier.|
+|`Prefix`|Keep k ≤ q and either k < prefix or k > q − width. The prefix remains causal.|
+|`Distance`|Keep k ≤ q and add −abs(k − q) × slope after softcap. Slopes can differ by query head.|
+
+All three rules can also require key padding (`masked: true`). Intersect
+Boolean results with `And(keep, rule)`. Select additive results with
+`Where(keep, bias, -∞)`. The compact reader accepts Boolean [B,1,1,L]
+validity, optionally shared across batches. Its key extent must match the
+observed KV length independently of the coordinate check. On keys
+`[5,9,6,9]`, padding `[1,0,1,1]` hides the first 9 only. A query at 9
+can still see the later 9 under position causality. Padding neither changes
+coordinates nor authorizes eviction.
 
 The standard tensor graph widens to INT64 before subtraction. The row
 partition proves that the trailing U coordinates are the query input and
 checks B, U and P + U = L against each reader before dispatch. CPU borrows
 the concatenated feedback directly, compares coordinates per key and
 computes unsigned distance over the full INT32 range. This needs one
-4 × B × L byte coordinate result across layers. It avoids a U × L mask
-or H × U × L bias without changing the number of pairwise comparisons.
+4 × B × L byte coordinate result across layers. A projected padding row
+adds B × L Boolean bytes. CPU narrows contiguous visibility once per reader
+and checks holes before loading keys. The direct path avoids a U × L
+predicate or H × U × L bias. For 32,768 keys, 128 queries and two heads,
+the compact operands occupy 160 KiB per lane. A dense FP32 bias alone
+would occupy 32 MiB. These sizes exclude inputs, KV pages and scratch.
 An EP may decline the rule and run the tensor graph. A visible mask
 intermediate can also require tensor execution. See the
 [coordinate tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/coordinates.rs).

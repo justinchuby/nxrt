@@ -196,13 +196,19 @@ impl KvPlan {
         }
     }
 
-    /// A fused rule borrows at most one compact runtime operand.
-    pub(super) fn score_input(&self, id: ValueId) -> Option<ValueId> {
-        self.score_rule(id)
-            .map_or(Some(id), |rule| match rule.term {
-                projection::ScoreTerm::Positions(keys, _) => Some(keys),
-                _ => rule.visible,
-            })
+    /// A score may borrow both the actual coordinates and key visibility.
+    pub(super) fn score_inputs(&self, id: ValueId) -> impl Iterator<Item = ValueId> {
+        let inputs = match self.score_rule(id) {
+            Some(rule) => [
+                match rule.term {
+                    projection::ScoreTerm::Positions(keys, _) => Some(keys),
+                    _ => None,
+                },
+                rule.visible,
+            ],
+            None => [Some(id), None],
+        };
+        inputs.into_iter().flatten()
     }
 
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
@@ -354,13 +360,13 @@ impl KvPlan {
                                 )));
                             }
                         };
-                        let rule = if let Some((keys, term, proof)) =
+                        let rule = if let Some((keys, term, proof, visible)) =
                             projection::coordinates(g, mask, query, field_reads)
                         {
                             add(keys, DataType::Int32, Role::Coordinates(proof))?;
                             Some(projection::ScoreRule {
                                 term: projection::ScoreTerm::Positions(keys, term),
-                                visible: None,
+                                visible,
                             })
                         } else if dtype == DataType::Bool {
                             projection::same_chunk(g, mask, state, query)

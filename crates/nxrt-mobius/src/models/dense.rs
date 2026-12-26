@@ -2601,12 +2601,14 @@ pub(crate) enum CausalAttentionMask<'a> {
     },
     AppendLinearBias(&'a nn::LinearDistanceBias, Option<&'a Value>),
     PositionOrder {
+        keep: Option<&'a Value>,
         window: Option<&'a SlidingWindowMask>,
         mask: &'a nn::PositionCausalMask,
         positions: &'a Value,
         history: &'a Value,
     },
     PrefixWindow {
+        keep: Option<&'a Value>,
         mask: &'a nn::PrefixWindowMask,
         positions: &'a Value,
         history: &'a Value,
@@ -2644,6 +2646,7 @@ impl<'a> CausalAttentionMask<'a> {
                 )
             }
             CausalAttentionMask::PositionOrder {
+                keep,
                 window,
                 mask,
                 positions,
@@ -2656,25 +2659,33 @@ impl<'a> CausalAttentionMask<'a> {
                         key_positions: history.clone(),
                     },
                 )?;
+                let position = match keep {
+                    Some(keep) => position.intersect(op, keep.clone())?,
+                    None => position,
+                };
                 // Position order alone need not follow append order. The optional
                 // local window also imposed append causality on the original mask.
                 (Some(position.into_value()), window, window.is_some())
             }
             CausalAttentionMask::PrefixWindow {
+                keep,
                 mask,
                 positions,
                 history,
-            } => (
-                Some(mask.batched(
+            } => {
+                let local = mask.batched(
                     op,
                     nn::PositionBiasInputs {
                         query_positions: positions.clone(),
                         key_positions: history.clone(),
                     },
-                )?),
-                None,
-                false,
-            ),
+                )?;
+                (
+                    Some(nn::PositionMaskValue::restrict_visibility(op, local, keep)?),
+                    None,
+                    false,
+                )
+            }
             CausalAttentionMask::Chunked { mask, keep } => {
                 let cache = match source {
                     MaskSource::Past(cache) => cache,
@@ -3215,6 +3226,7 @@ impl ResolvedCausalMask {
             }
             ResolvedCausalMask::PositionOrder { window, mask } => {
                 CausalAttentionMask::PositionOrder {
+                    keep: input.attention_mask.as_ref(),
                     window: window.as_ref(),
                     mask,
                     positions: &input.positions,
@@ -3227,6 +3239,7 @@ impl ResolvedCausalMask {
                 }
             }
             ResolvedCausalMask::PrefixWindow(mask) => CausalAttentionMask::PrefixWindow {
+                keep: input.attention_mask.as_ref(),
                 mask,
                 positions: &input.positions,
                 history: input.position_history.as_ref().ok_or_else(|| {
@@ -4332,7 +4345,7 @@ impl Module for DenseForward<'_> {
 impl DenseDecoder {
     fn validate_attention_inputs(&self, fixed: bool, masked: bool) -> Result<()> {
         if fixed {
-            let supported = self.supports_attention_mask()
+            let supported = self.uses_append_order()
                 && self.cache_layers.iter().all(|&i| {
                     let AttentionModule::Causal(layer) = &self.blocks[i].attention else {
                         return false;
@@ -4352,7 +4365,7 @@ impl DenseDecoder {
         if masked && !self.supports_attention_mask() {
             return Err(invalid(
                 "attention_mask",
-                "external key padding requires append-order attention. Omit attention_mask or compose visibility using the actual position history",
+                "external key padding requires a causal attention layer. Omit attention_mask for this graph",
             ));
         }
         Ok(())
@@ -4366,15 +4379,10 @@ impl DenseDecoder {
             })
     }
 
-    /// True when every causal attention layer uses append-order attention
-    /// (full, sliding-window, chunked or linear bias) without position history, so an optional
-    /// standard ONNX `attention_mask` (`Int64 [batch, total_tokens]`) can be
-    /// broadcast to `Bool [batch, 1, 1, total_tokens]` and passed to
-    /// `Attention(input 3)` alongside `is_causal = 1`. For linear bias
-    /// the mask selects the original chronological term or negative infinity.
-    /// Chunk membership intersects the same key visibility.
+    /// A key validity input can restrict every causal reader in this stack.
+    /// It leaves the append order and all explicit coordinates unchanged.
     pub fn supports_attention_mask(&self) -> bool {
-        self.uses_append_order()
+        !self.cache_layers.is_empty()
     }
 
     fn uses_append_order(&self) -> bool {
@@ -4462,7 +4470,8 @@ impl DenseForward<'_> {
 
     /// Compose the same decoder stack with immutable KV versions in a caller's
     /// graph. Supply one state per causal block. A Boolean mask can further
-    /// restrict the layer rules. An FP32 input adds score bias.
+    /// restrict the layer rules. Coordinate rules take Boolean key validity
+    /// [B,1,1,L]. A plain append-order reader also accepts FP32 bias.
     pub fn forward_with_history(
         &self,
         op: &mut OpBuilder<'_>,
@@ -4471,9 +4480,8 @@ impl DenseForward<'_> {
     ) -> Result<DenseOutputs<KvState>> {
         require(
             "opaque KV history",
-            !self.decoder.cache_layers.is_empty()
-                && (!self.decoder.position_history || mask.is_none()),
-            "supply causal blocks and omit the external mask when using coordinate history",
+            !self.decoder.cache_layers.is_empty(),
+            "supply at least one causal attention block",
         )?;
         let embeddings = self.validate_sequence(op, &input)?;
         if !self.decoder.position_history && self.decoder.rotary_sections.is_none() {
@@ -4793,8 +4801,8 @@ impl CausalLMTask {
     /// history. Padding restricts reads and does not suppress appends.
     /// Coordinate rules take INT32 position_ids and an opaque
     /// past_position_history bundle. Publish present_position_history
-    /// together with the matching KV versions. These rules do not accept
-    /// a separate padding input.
+    /// together with the matching KV versions. Padding follows the same
+    /// chronological key axis, including gaps and repeated coordinates.
     pub fn build_with_history(
         self,
         module: &DenseDecoder,

@@ -106,7 +106,36 @@ fn distance(g: &Graph, id: ValueId, k: ValueId, q: ValueId) -> Option<(ValueId, 
     .then_some((scale, Dim::Static(h)))
 }
 
+/// Peel only the outer intersection with a compact key mask. The inner
+/// rule must still prove the complete coordinate expression. In particular
+/// the local part of a prefix window cannot stand in for key padding.
 pub(in crate::state) fn coordinates(
+    g: &Graph,
+    mask: ValueId,
+    query: ValueId,
+    fields: &HashMap<ValueId, (ValueId, usize)>,
+) -> Option<(ValueId, PositionRule, Coordinates, Option<ValueId>)> {
+    if let Some((keys, rule, proof)) = position_rule(g, mask, query, fields) {
+        return Some((keys, rule, proof, None));
+    }
+    let [keep, inner] = binary(g, mask, "And", DataType::Bool)
+        .or_else(|| restricted(g, mask).map(|(k, v)| [k, v]))?;
+    let (keys, rule, proof) = position_rule(g, inner, query, fields)?;
+    let [batch, Dim::Static(1), Dim::Static(1), _] = g.value(keep).tensor_shape()?[..] else {
+        return None;
+    };
+    let target = g.value(inner).tensor_shape()?;
+    if (batch != target[0] && batch != Dim::Static(1))
+        || g.value(keep).tensor_dtype()? != DataType::Bool
+        || g.value(mask).tensor_dtype()? != g.value(inner).tensor_dtype()?
+        || g.value(mask).tensor_shape()?.get(..3)? != target.get(..3)?
+    {
+        return None;
+    }
+    Some((keys, rule, proof, Some(keep)))
+}
+
+fn position_rule(
     g: &Graph,
     mask: ValueId,
     query: ValueId,
@@ -149,6 +178,9 @@ pub(in crate::state) fn coordinates(
     } else {
         (PositionRule::Causal, Dim::Static(1))
     };
+    if g.value(mask).tensor_shape()?.len() != 4 {
+        return None;
+    }
     // The computed sum P+U can have distinct anonymous symbols after
     // serialization. Both key axes are checked against the bound version.
     (g.value(mask).tensor_shape()?.get(..3)? == [batch, heads, rows]).then_some((

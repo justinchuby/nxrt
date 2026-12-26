@@ -82,18 +82,33 @@ pub enum KvScoreKind {
     SameChunk,
     /// Same-chunk membership intersected with Boolean visibility.
     MaskedChunk,
-    PositionOrder,
-    PrefixWindow,
-    PositionDistance,
+    /// A coordinate rule, optionally intersected with compact key validity.
+    Positions {
+        rule: KvPositionRule<()>,
+        masked: bool,
+    },
 }
 
 /// Compare real coordinates, allowing gaps, ties and reversed order.
 /// All three rules require key <= query. Only distance adds a score term.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvPositionRule<S> {
     Causal,
     Prefix { prefix: i64, width: i64 },
     Distance(S),
+}
+
+impl<S> KvPositionRule<S> {
+    pub(super) fn map<'a, T>(&'a self, f: impl FnOnce(&'a S) -> T) -> KvPositionRule<T> {
+        match self {
+            Self::Causal => KvPositionRule::Causal,
+            Self::Prefix { prefix, width } => KvPositionRule::Prefix {
+                prefix: *prefix,
+                width: *width,
+            },
+            Self::Distance(slopes) => KvPositionRule::Distance(f(slopes)),
+        }
+    }
 }
 
 /// Checked score operand. A linear term uses one slope or one per query head.
@@ -102,6 +117,7 @@ pub enum KvScore<'a> {
     Plain,
     Positions {
         keys: &'a [[u8; 4]],
+        visible: Option<([usize; 4], &'a [u8])>,
         rule: KvPositionRule<&'a [f32]>,
     },
     Mask(KvRowMask<'a>),
@@ -118,14 +134,14 @@ pub enum KvScore<'a> {
 pub(super) enum RowTerm {
     Linear(Box<[f32]>),
     SameChunk(NonZeroUsize),
-}
-
-pub(super) enum ScoreSource {
-    Plain,
     Positions {
         name: String,
         rule: KvPositionRule<Box<[f32]>>,
     },
+}
+
+pub(super) enum ScoreSource {
+    Plain,
     Mask {
         name: String,
         kind: KvScoreKind,
@@ -140,13 +156,12 @@ impl ScoreSource {
     pub(super) fn kind(&self) -> Option<KvScoreKind> {
         match self {
             Self::Plain => None,
-            Self::Positions { rule, .. } => Some(match rule {
-                KvPositionRule::Causal => KvScoreKind::PositionOrder,
-                KvPositionRule::Prefix { .. } => KvScoreKind::PrefixWindow,
-                KvPositionRule::Distance(_) => KvScoreKind::PositionDistance,
-            }),
             Self::Mask { kind, .. } => Some(*kind),
             Self::Rule { term, visible } => Some(match (term, visible.is_some()) {
+                (RowTerm::Positions { rule, .. }, masked) => KvScoreKind::Positions {
+                    rule: rule.map(|_| ()),
+                    masked,
+                },
                 (RowTerm::Linear(_), false) => KvScoreKind::Linear,
                 (RowTerm::Linear(_), true) => KvScoreKind::MaskedLinear,
                 (RowTerm::SameChunk(_), false) => KvScoreKind::SameChunk,
@@ -155,11 +170,14 @@ impl ScoreSource {
         }
     }
 
-    pub(super) fn input(&self) -> Option<&str> {
+    pub(super) fn uses(&self, input: &str) -> bool {
         match self {
-            Self::Positions { name, .. } | Self::Mask { name, .. } => Some(name),
-            Self::Rule { visible, .. } => visible.as_deref(),
-            Self::Plain => None,
+            Self::Mask { name, .. } => name == input,
+            Self::Rule { term, visible } => {
+                visible.as_deref() == Some(input)
+                    || matches!(term, RowTerm::Positions { name, .. } if name == input)
+            }
+            Self::Plain => false,
         }
     }
 
@@ -196,18 +214,13 @@ impl ScoreSource {
             Some(_) => return None,
             None => None,
         };
-        let scale = match rule.term {
-            projection::ScoreTerm::SameChunk(size) => {
-                return Some(Self::Rule {
-                    term: RowTerm::SameChunk(size.try_into().ok()?),
-                    visible,
-                });
-            }
+        let term = match rule.term {
+            projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
             projection::ScoreTerm::Positions(keys, rule) => {
                 if !inputs.contains(&keys) {
                     return None;
                 }
-                return Some(Self::Positions {
+                RowTerm::Positions {
                     name: g.value(keys).name.clone()?,
                     rule: match rule {
                         KvPositionRule::Causal => KvPositionRule::Causal,
@@ -218,14 +231,11 @@ impl ScoreSource {
                             KvPositionRule::Distance(slopes(g, id, heads)?)
                         }
                     },
-                });
+                }
             }
-            projection::ScoreTerm::Linear(scale) => scale,
+            projection::ScoreTerm::Linear(scale) => RowTerm::Linear(slopes(g, scale, heads)?),
         };
-        Some(Self::Rule {
-            term: RowTerm::Linear(slopes(g, scale, heads)?),
-            visible,
-        })
+        Some(Self::Rule { term, visible })
     }
 }
 
