@@ -720,6 +720,12 @@ Waveform preprocessing, text decoding, and alignment are separate.
 original biasless cross-attention bridge. Its raw states and Int32 mask are
 unchanged.
 
+`import_cohere_asr_v2_cross_attention_checkpoint` imports a selected decoder
+layer's cross-attention branch. Pass pre-normalized `hidden_states`, projected
+`encoder_memory`, and its Int32 `output_attention_mask`, with at least one
+valid memory row per batch item. It returns `cross_attention_output` before
+residual addition. The graph projects memory each call and has no mutable state.
+
 `import_image_feature_checkpoint` accepts standalone Float32
 `InternVLVisionModel` checkpoints at their configured square image resolution.
 It returns the final CLS and patch rows as `hidden_states`, not the pooled

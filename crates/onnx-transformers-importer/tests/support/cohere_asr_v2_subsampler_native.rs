@@ -2,6 +2,81 @@ use super::*;
 use onnx_transformers_importer::import_cohere_asr_v2_subsampler_checkpoint;
 
 #[test]
+fn cohere_asr_v2_cross_attention_reads_projected_memory_and_int32_mask() {
+    use onnx_transformers_importer::import_cohere_asr_v2_cross_attention_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "cohere_asr_v2", "dtype": "bfloat16",
+        "decoder_config": {"model_type": "cohere_asr_v2_decoder", "hidden_size": 2,
+            "num_hidden_layers": 1, "num_attention_heads": 1}
+    });
+    let tensors: Vec<_> = [
+        ("q_proj.weight", vec![2, 2], vec![1., 0., 0., 1.]),
+        ("k_proj.weight", vec![2, 2], vec![1., 0., 0., 1.]),
+        ("v_proj.weight", vec![2, 2], vec![1., 0., 0., 1.]),
+        ("o_proj.weight", vec![2, 2], vec![0., 1., -2., 0.]),
+        ("q_norm.weight", vec![2], vec![0.75, 1.5]),
+        ("k_norm.weight", vec![2], vec![1.25, 0.5]),
+    ]
+    .into_iter()
+    .map(|(key, shape, data)| SourceTensor {
+        name: format!("transf_decoder._decoder.layers.0.cross_attention.{key}"),
+        shape,
+        dtype: "BF16",
+        bytes: voxtral_bf16_bytes(&data),
+    })
+    .collect();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let (graph, weights) = import_cohere_asr_v2_cross_attention_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+        0,
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for t in tensors {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let mut native = session(graph, weights, "none");
+    let bf = |x| half::bf16::from_f32(x).to_f32();
+    let bf_tensor =
+        |s, v: &[f32]| Tensor::from_raw(DataType::BFloat16, s, &voxtral_bf16_bytes(v)).unwrap();
+    let query = bf_tensor(vec![1, 1, 2], &[1., 0.]);
+    let bits = [1i32, 1, 0]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let mask = Tensor::from_raw(DataType::Int32, vec![1, 3], &bits).unwrap();
+    let mut run = |pad| {
+        let mem = bf_tensor(vec![1, 3, 2], &[2., 0., 0., 3., pad, -pad]);
+        native
+            .run(&[
+                ("hidden_states", &query),
+                ("encoder_memory", &mem),
+                ("output_attention_mask", &mask),
+            ])
+            .unwrap()
+    };
+    let a = run(31.);
+    let b = run(-63.);
+    let q = bf(bf(2f32.sqrt()) * 0.75);
+    let k = bf(bf(2f32.sqrt()) * 1.25);
+    let score = bf(bf(q * k) * 2f32.sqrt().recip());
+    let denom = 1. + (-score).exp();
+    let weighted = [
+        bf(2. * bf(denom.recip())),
+        bf(3. * bf((-score).exp() / denom)),
+    ];
+    assert_eq!(a[0].shape, [1, 1, 2]);
+    assert_eq!(
+        a[0].as_bytes(),
+        voxtral_bf16_bytes(&[weighted[1], -2. * weighted[0]])
+    );
+    assert_eq!(a[0].as_bytes(), b[0].as_bytes());
+}
+
+#[test]
 fn cohere_asr_v2_encoder_composes_biased_macaron_blocks_and_final_norm() {
     use onnx_transformers_importer::{
         import_cohere_asr_v2_encoder_checkpoint, import_cohere_asr_v2_projected_encoder_checkpoint,
