@@ -23,8 +23,8 @@ mod shared_input;
 pub use shared_input::SharedStateInput;
 mod slots;
 pub use slots::{
-    BoundInvocation, PendingInvocation, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory,
-    StateSlots,
+    BoundInvocation, PendingInvocation, PendingKvChunk, SlotBinding, SlotRecovery, SlotResults,
+    SlotTrajectory, StateSlots,
 };
 mod value;
 pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, StateValue, StoredKv};

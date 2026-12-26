@@ -6,8 +6,9 @@
 mod invoke;
 pub use invoke::{
     BoundInvocation, ExactKvPrefixes, InvocationOutputs, InvocationPort, InvocationSession,
-    InvocationType, KvOwner, KvRowStore, PendingInvocation, RowAppend, SharedStateInput,
-    SlotBinding, SlotRecovery, SlotResults, SlotTrajectory, StateSlots, StateValue, StoredKv,
+    InvocationType, KvOwner, KvRowStore, PendingInvocation, PendingKvChunk, RowAppend,
+    SharedStateInput, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory, StateSlots,
+    StateValue, StoredKv,
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};
