@@ -79,6 +79,10 @@ impl Origins {
                         if usize::try_from(n).ok()? != width {
                             return None;
                         }
+                        if let Some(slice) = node(g, split, "Slice") {
+                            pending.push(grouped_features(g, slice, [b, t], width)?);
+                            continue;
+                        }
                         let context = swap_time_and_heads(g, split)?;
                         let query = *self.queries.get(&context)?;
                         let [batch, h, time, d] = g.value(context).tensor_shape()?[..] else {
@@ -110,7 +114,7 @@ impl Origins {
                         continue;
                     }
                     ("Slice", _) => {
-                        pending.push(feature_slice(g, op, [b, t], width)?);
+                        pending.push(feature_slice(g, op, &[b, t], width)?);
                         continue;
                     }
                     (_, [Some(x), Some(y)]) if pointwise_join(op) => {
@@ -218,7 +222,7 @@ fn packed_attention_query(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) ->
 }
 
 /// A literal unit-step slice of the feature axis keeps the batch and row axes.
-fn feature_slice(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<ValueId> {
+fn feature_slice(g: &Graph, op: &Node, prefix: &[Dim], width: usize) -> Option<ValueId> {
     let [Some(x), Some(start), Some(end), Some(axis)] = op.inputs() else {
         return None;
     };
@@ -239,16 +243,47 @@ fn feature_slice(g: &Graph, op: &Node, axes: [Dim; 2], width: usize) -> Option<V
         usize::try_from(one(*end)?).ok()?,
     );
     let value = g.value(*x);
-    let [b, t, features] = value.tensor_shape()?[..] else {
-        return None;
-    };
-    (matches!(one(*axis)?, -1 | 2)
-        && [b, t] == axes
+    let (features, leading) = value.tensor_shape()?.split_last()?;
+    let axis = one(*axis)?;
+    ((axis == -1 || usize::try_from(axis).ok()? == prefix.len())
+        && leading == prefix
         && value.tensor_dtype() == Some(DataType::Float32)
         && start < end
         && end <= features.as_static()?
         && end - start == width)
         .then_some(*x)
+}
+
+/// [B,T,G*F] -> [B,T,G,F] -> slice final field -> [B,T,G*D].
+/// Both views must copy B and T literally. Slicing groups or tokens
+/// instead could mix rows even when the final annotation looks correct.
+pub(super) fn grouped_features(
+    g: &Graph,
+    slice: &Node,
+    [b, t]: [Dim; 2],
+    width: usize,
+) -> Option<ValueId> {
+    let grouped = slice.inputs().first().copied().flatten()?;
+    let (packed, dims) = reshape(g, grouped, 4)?;
+    let [0, 0, groups, fields] = dims[..] else {
+        return None;
+    };
+    let (groups, fields) = (usize::try_from(groups).ok()?, usize::try_from(fields).ok()?);
+    if groups == 0
+        || !width.is_multiple_of(groups)
+        || g.value(slice.outputs().first().copied().flatten()?)
+            .tensor_shape()?
+            .as_slice()
+            != [b, t, Dim::Static(groups), Dim::Static(width / groups)]
+        || g.value(packed).tensor_shape()?.as_slice()
+            != [b, t, Dim::Static(groups.checked_mul(fields)?)]
+        || g.value(grouped).tensor_shape()?.as_slice()
+            != [b, t, Dim::Static(groups), Dim::Static(fields)]
+    {
+        return None;
+    }
+    feature_slice(g, slice, &[b, t, Dim::Static(groups)], width / groups)?;
+    Some(packed)
 }
 
 /// Axis-zero Gather preserves both index axes and adds only the
@@ -280,6 +315,12 @@ fn indices(g: &Graph, op: &Node, axes: [Dim; 2], width: usize, dtype: DataType) 
 /// expand the batch or time axes. Execution still uses the original node.
 fn preserves_hidden(g: &Graph, op: &Node, rest: &[Option<ValueId>], width: usize) -> bool {
     match (op.op_type.as_str(), rest) {
+        ("Clip", [Some(lo), Some(hi)]) => {
+            op.attributes.is_empty()
+                && [lo, hi]
+                    .into_iter()
+                    .all(|id| parameter_dims(g, *id).is_some_and(<[usize]>::is_empty))
+        }
         ("Relu" | "Sigmoid" | "Tanh", []) => op.attributes.is_empty(),
         ("Swish", []) => op
             .attributes

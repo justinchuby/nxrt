@@ -497,6 +497,18 @@ a query-by-key mask. A shared Boolean padding row can further restrict keys.
 Position IDs used for embeddings may skip indices. Explicit position-ordered
 visibility still needs the tensor task.
 
+For append-order ALiBi, derive the bias from the same version the query
+reads. Share the resulting value among readers with identical slopes.
+
+```rust
+let bias = nxrt_mobius::nn::LinearDistanceBias::new(slopes)?
+    .for_history(op, &next)?;
+let context = next.attention_with_options(op, &q, causal_options, Some(&bias))?;
+```
+
+The [bias contract](STATE_OPERATORS.md#scores-and-padding) explains the
+broadcast shape and the limits of dropping a row-wise constant.
+
 For a standalone reader, `attention` defaults to unrestricted visibility.
 Use `attention_with_options` to set causal alignment, a window, scale or
 softcap. Choose `attention_with_scores` only for consumers that need a full

@@ -2,7 +2,7 @@
 //! Int32 coordinates widen before subtraction; the distance never overflows Int64.
 use crate::{
     MobiusError, Result,
-    builder::{Input, Module, OpBuilder, Value},
+    builder::{Input, KvState, Module, OpBuilder, Value},
 };
 use nxrt_ir::{DataType, TensorData};
 
@@ -139,20 +139,35 @@ impl LinearDistanceBias {
                 )));
             }
         };
-        let extent = |op: &mut OpBuilder<'_>, tensor: &Value, axis| {
-            let shape = op.onnx(
-                "Shape",
-                &[tensor.into()],
-                &[
-                    ("start", nxrt_ir::Attribute::Int(axis)),
-                    ("end", nxrt_ir::Attribute::Int(axis + 1)),
-                ],
-            )?;
-            op.onnx("Squeeze", &[(&shape).into(), Input::Ints(&[0])], &[])
-        };
-        let current = extent(op, query, query_axis)?;
-        let past = extent(op, past_key, 2)?;
+        let current = Self::extent(op, query, query_axis)?;
+        let past = Self::extent(op, past_key, 2)?;
         let total = op.add(&past, &current)?;
+        self.for_length(op, total)
+    }
+
+    fn extent(op: &mut OpBuilder<'_>, tensor: &Value, axis: i64) -> Result<Value> {
+        let shape = op.onnx(
+            "Shape",
+            &[tensor.into()],
+            &[
+                ("start", nxrt_ir::Attribute::Int(axis)),
+                ("end", nxrt_ir::Attribute::Int(axis + 1)),
+            ],
+        )?;
+        op.onnx("Squeeze", &[(&shape).into(), Input::Ints(&[0])], &[])
+    }
+
+    /// Return FP32 [1,H,1,L] with slope[h] * j at chronological key j.
+    /// Pass the result to attention on this same version. For causal
+    /// softmax this omits a query-dependent constant shared by all keys.
+    /// This uses KVRead and can require tensor fallback on paged stores.
+    pub fn for_history(&self, op: &mut OpBuilder<'_>, history: &KvState) -> Result<Value> {
+        let [keys, _] = history.read(op)?;
+        let total = Self::extent(op, &keys, 2)?;
+        self.for_length(op, total)
+    }
+
+    fn for_length(&self, op: &mut OpBuilder<'_>, total: Value) -> Result<Value> {
         let indices = op.onnx(
             "Range",
             &[Input::I64(0), (&total).into(), Input::I64(1)],

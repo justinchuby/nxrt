@@ -56,7 +56,7 @@ pub(super) enum Boundary {
 enum Role {
     Input,
     Row,
-    Output,
+    Computed,
 }
 
 /// A public feed and the axis corresponding to appended KV rows.
@@ -234,7 +234,7 @@ impl KvPlan {
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
                     Source::Feed(name, dtype)
                 }
-                (Role::Output, false) => {
+                (Role::Computed, false) => {
                     Source::Produced(v.name.clone().filter(|_| v.is_graph_output()))
                 }
                 (Role::Row, false) => {
@@ -243,7 +243,7 @@ impl KvPlan {
                     } else {
                         let origins = origins.get_or_insert_with(|| projection::Origins::new(&ops));
                         let proof = projection::prove(g, id, shape, origins).ok_or_else(|| error(format!(
-                        "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
+                        "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 projection with head split and transpose"
                     )))?;
                         Source::Projected {
                             proof,
@@ -285,16 +285,17 @@ impl KvPlan {
                     }
                     if let KvSource::Tensors(pair) = next {
                         for id in pair {
-                            add(id, DataType::Float32, Role::Output)?;
+                            add(id, DataType::Float32, Role::Computed)?;
                         }
                     }
                 }
                 KvOp::Read { outputs, .. } => {
                     for id in outputs {
-                        add(id, DataType::Float32, Role::Output)?;
+                        add(id, DataType::Float32, Role::Computed)?;
                     }
                 }
                 KvOp::Attention {
+                    state,
                     query,
                     mask,
                     scores,
@@ -311,11 +312,18 @@ impl KvPlan {
                                 )));
                             }
                         };
-                        add(mask, dtype, Role::Input)?;
+                        if dtype == DataType::Float32 && !g.value(mask).is_graph_input() {
+                            projection::per_key(g, mask, state).ok_or_else(|| error(format!(
+                                "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version"
+                            )))?;
+                            add(mask, dtype, Role::Computed)?;
+                        } else {
+                            add(mask, dtype, Role::Input)?;
+                        }
                     }
-                    add(output, DataType::Float32, Role::Output)?;
+                    add(output, DataType::Float32, Role::Computed)?;
                     if let Some((id, _)) = scores {
-                        add(id, DataType::Float32, Role::Output)?;
+                        add(id, DataType::Float32, Role::Computed)?;
                     }
                 }
             }
@@ -779,8 +787,8 @@ impl KvPlan {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
                         let supplied = facts[&id];
-                        let bias =
-                            matches!(self.ports[&id].source, Source::Feed(_, DataType::Float32));
+                        let boolean =
+                            matches!(self.ports[&id].source, Source::Feed(_, DataType::Bool));
                         let mut expected = [q[0], q[1], q[2], k[2]];
                         for (i, axis) in expected.iter_mut().enumerate() {
                             if i != 3 && supplied[i] == Some(1) {
@@ -788,7 +796,7 @@ impl KvPlan {
                             }
                         }
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
-                        if bound && !bias && checked_masks.insert(id) {
+                        if bound && boolean && checked_masks.insert(id) {
                             let (name, mask) = masks[&id];
                             let Some(width) = k[2] else {
                                 return Err(error("unresolved mask extent"));
