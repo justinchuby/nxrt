@@ -11,6 +11,7 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 pub use nxrt_mobius::models::fourier_sparse_prompts::SparsePrompts as Sam3TrackerSparsePrompts;
 use nxrt_mobius::{
+    builder::Parameter,
     models::{dense_mask_prompts::DenseMaskPrompts, fourier_sparse_prompts::FourierSparsePrompts},
     nn::{Activation, LayerNorm},
 };
@@ -26,7 +27,7 @@ struct Config {
 }
 
 #[derive(Default, Deserialize)]
-struct PromptConfig {
+pub(super) struct PromptConfig {
     model_type: Option<String>,
     auto_map: Option<serde_json::Value>,
     image_size: Option<Size>,
@@ -58,44 +59,8 @@ pub fn import_sam3_tracker_prompts_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerPrompts> {
     let prompt = read_prompt_config(&vision_config(directory, options)?)?;
-    let (image_side, _, grid_side) = prompt.geometry()?;
-    let width = prompt.hidden_size.unwrap_or(256);
-    let labels = prompt.num_point_embeddings.unwrap_or(4);
-    ensure!(
-        width > 0
-            && width.is_multiple_of(2)
-            && labels >= 4
-            && [width, labels]
-                .into_iter()
-                .all(|x| i64::try_from(x).is_ok()),
-        "SAM3 tracker needs positive even hidden_size and at least four point embeddings within ONNX Int64"
-    );
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let (namespace, _) = prompt_namespaces(&source)?;
-    let mut roles = Roles::in_namespace(
-        &source,
-        namespace,
-        "point_embed.weight",
-        Some(DataType::Float32),
-    )?;
-    let component = FourierSparsePrompts {
-        image_side,
-        grid_side,
-        width,
-        fourier: roles.take_parameter("shared_embedding.positional_embedding", &[2, width / 2])?,
-        labels: roles.take_parameter("point_embed.weight", &[labels, width])?,
-        not_a_point: roles.take_parameter("not_a_point_embed.weight", &[1, width])?,
-        no_mask: roles.take_parameter("no_mask_embed.weight", &[1, width])?,
-    };
-    if let Some(key) = roles
-        .source
-        .keys()
-        .find(|key| !key.starts_with("mask_embed."))
-    {
-        anyhow::bail!(
-            "unexpected SAM3 tracker prompt tensor {namespace}{key}; restore the original sparse prompt weights"
-        );
-    }
+    let component = prompt.bind_sparse(&source)?;
     let graph = component
         .build(prompts, options.graph_limits)
         .context("build SAM3 tracker sparse prompt embeddings")?;
@@ -108,13 +73,57 @@ pub fn import_sam3_tracker_prompts_checkpoint(
     Ok(ImportedSam3TrackerPrompts {
         graph: artifact.into_parts().0,
         weights,
-        image_side,
-        grid_side,
-        width,
+        image_side: component.image_side,
+        grid_side: component.grid_side,
+        width: component.width,
     })
 }
 
-fn read_prompt_config(bytes: &[u8]) -> Result<PromptConfig> {
+impl PromptConfig {
+    pub(super) fn bind_sparse(&self, source: &AdmittedSafeTensors) -> Result<FourierSparsePrompts> {
+        let (image_side, _, grid_side) = self.geometry()?;
+        let width = self.hidden_size.unwrap_or(256);
+        let labels = self.num_point_embeddings.unwrap_or(4);
+        ensure!(
+            width > 0
+                && width.is_multiple_of(2)
+                && labels >= 4
+                && [width, labels]
+                    .into_iter()
+                    .all(|x| i64::try_from(x).is_ok()),
+            "SAM3 tracker needs positive even hidden_size and at least four point embeddings within ONNX Int64"
+        );
+        let (namespace, _) = prompt_namespaces(source)?;
+        let mut roles = Roles::in_namespace(
+            source,
+            namespace,
+            "point_embed.weight",
+            Some(DataType::Float32),
+        )?;
+        let component = FourierSparsePrompts {
+            image_side,
+            grid_side,
+            width,
+            fourier: roles
+                .take_parameter("shared_embedding.positional_embedding", &[2, width / 2])?,
+            labels: roles.take_parameter("point_embed.weight", &[labels, width])?,
+            not_a_point: roles.take_parameter("not_a_point_embed.weight", &[1, width])?,
+            no_mask: roles.take_parameter("no_mask_embed.weight", &[1, width])?,
+        };
+        if let Some(key) = roles
+            .source
+            .keys()
+            .find(|key| !key.starts_with("mask_embed."))
+        {
+            anyhow::bail!(
+                "unexpected SAM3 tracker prompt tensor {namespace}{key}; restore the original sparse prompt weights"
+            );
+        }
+        Ok(component)
+    }
+}
+
+pub(super) fn read_prompt_config(bytes: &[u8]) -> Result<PromptConfig> {
     ensure!(
         checkpoint_identity(bytes)?.model_type == "sam3_tracker",
         "SAM3 tracker prompts require a built-in Sam3TrackerModel checkpoint"
@@ -144,6 +153,18 @@ fn read_prompt_config(bytes: &[u8]) -> Result<PromptConfig> {
         "SAM3 tracker prompts require original Float32 weights, got model dtype {dtype:?} and prompt dtype {prompt_dtype:?}"
     );
     Ok(prompt)
+}
+
+pub(super) fn bind_image_fourier(source: &AdmittedSafeTensors, width: usize) -> Result<Parameter> {
+    let (_, prefix) = prompt_namespaces(source)?;
+    let namespace = format!("{prefix}shared_image_embedding.");
+    let mut roles = Roles::in_namespace(
+        source,
+        &namespace,
+        "positional_embedding",
+        Some(DataType::Float32),
+    )?;
+    roles.take_parameter("positional_embedding", &[2, width / 2])
 }
 
 impl PromptConfig {
@@ -220,7 +241,7 @@ pub fn import_sam3_tracker_mask_prompt_checkpoint(
         ),
     };
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let (namespace, prefix) = prompt_namespaces(&source)?;
+    let (namespace, _) = prompt_namespaces(&source)?;
     let namespace = format!("{namespace}mask_embed.");
     let mut roles =
         Roles::in_namespace(&source, &namespace, "conv1.weight", Some(DataType::Float32))?;
@@ -250,14 +271,7 @@ pub fn import_sam3_tracker_mask_prompt_checkpoint(
             "unexpected SAM3 tracker mask tensor {namespace}{key}; restore the original mask prompt checkpoint"
         );
     }
-    let image_namespace = format!("{prefix}shared_image_embedding.");
-    let mut roles = Roles::in_namespace(
-        &source,
-        &image_namespace,
-        "positional_embedding",
-        Some(DataType::Float32),
-    )?;
-    let image_fourier = roles.take_parameter("positional_embedding", &[2, width / 2])?;
+    let image_fourier = bind_image_fourier(&source, width)?;
     let component = DenseMaskPrompts {
         mask_side,
         grid_side,

@@ -19,7 +19,7 @@ use onnx_transformers_importer::{
 };
 use onnx_transformers_importer::{
     import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_selected_masks_checkpoint,
-    import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_sparse_mask_checkpoint, import_sam3_tracker_two_way_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
@@ -1808,6 +1808,84 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
             &selected[3].to_vec_f32(),
             &[-2.; 6],
             "selection leaves object scores unchanged",
+        );
+    }
+    let mut cfg = cfg;
+    cfg["prompt_encoder_config"] = json!({"hidden_size":8,"image_size":4,"patch_size":2});
+    for (name, shape, value) in [
+        (
+            "prompt_encoder.shared_embedding.positional_embedding",
+            &[2, 4][..],
+            0.,
+        ),
+        ("prompt_encoder.point_embed.weight", &[4, 8], 0.),
+        ("prompt_encoder.not_a_point_embed.weight", &[1, 8], 0.),
+        ("prompt_encoder.no_mask_embed.weight", &[1, 8], 0.),
+        ("shared_image_embedding.positional_embedding", &[2, 4], 0.),
+    ] {
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: f32::to_le_bytes(value).repeat(shape.iter().product()),
+        });
+    }
+    let path = root.path().join("composed");
+    fs::create_dir(&path).unwrap();
+    write_checkpoint(&path, &cfg, &tensors, true);
+    let image = Tensor::from_f32(&[2, 8, 2, 2], &[0.; 64]).unwrap();
+    let fine = Tensor::from_f32(&[2, 8, 8, 8], &[0.025; 1024]).unwrap();
+    let mid = Tensor::from_f32(&[2, 8, 4, 4], &[0.; 256]).unwrap();
+    let points = Tensor::from_f32(&[2, 3, 1, 2], &[0.; 12]).unwrap();
+    let labels = Tensor::from_i64(&[2, 3, 1], &[-1; 6]).unwrap();
+    let sparse = Tensor::from_f32(&[2, 3, 2, 8], &[0.; 96]).unwrap();
+    let pos = Tensor::from_f32(&[1, 8, 2, 2], &[[0.; 16], [1.; 16]].concat()).unwrap();
+    let shared = [
+        ("image_embeddings", &image),
+        ("high_res_features.0", &fine),
+        ("high_res_features.1", &mid),
+    ];
+    let staged = import_sam3_tracker_selected_masks_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        false,
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let expected = session(staged.graph, staged.weights, "none")
+        .run(&[
+            shared[0],
+            shared[1],
+            shared[2],
+            ("dense_prompt_embeddings", &image),
+            ("image_positions", &pos),
+            ("sparse_prompt_embeddings", &sparse),
+        ])
+        .unwrap();
+    let model = import_sam3_tracker_sparse_mask_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        Sam3TrackerSparsePrompts::Points,
+        false,
+        ImportOptions::default(),
+    )
+    .unwrap();
+    let actual = session(model.graph, model.weights, "none")
+        .run(&[
+            shared[0],
+            shared[1],
+            shared[2],
+            ("input_points", &points),
+            ("input_labels", &labels),
+        ])
+        .unwrap();
+    assert_eq!(actual.len(), 4);
+    for (a, b) in actual.iter().zip(expected) {
+        assert_eq!(a.shape, b.shape);
+        near(
+            &a.to_vec_f32(),
+            &b.to_vec_f32(),
+            "composed tracker with point prompts",
         );
     }
 }

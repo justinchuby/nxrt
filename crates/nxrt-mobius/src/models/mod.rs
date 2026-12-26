@@ -86,6 +86,7 @@ pub mod shifted_window_vision;
 pub mod sigmoid_vision_classifier;
 pub mod soft_patch_tokens;
 pub mod soft_patch_vision;
+pub mod sparse_prompt_mask_pipeline;
 pub mod spatial_conv;
 pub mod spatial_feature_pyramid;
 pub mod spatial_fold_projection;

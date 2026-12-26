@@ -47,38 +47,46 @@ impl DenseMaskPrompts {
             dense = op.transpose(&dense, &[0, 3, 1, 2])?;
         }
         let dense = convolution(&mut op, &dense, &self.convolutions[2], 1)?;
-        let bytes = side
-            .checked_mul(side)
-            .and_then(|n| n.checked_mul(8))
-            .ok_or_else(|| {
-                MobiusError::InvalidArgument(
-                    "image Fourier grid exceeds the inline constant limit; reduce the spatial size"
-                        .into(),
-                )
-            })?;
-        op.check_inline_budget(bytes)?;
-        let grid = (0..side)
-            .flat_map(|y| {
-                (0..side).flat_map(move |x| {
-                    [x, y]
-                        .into_iter()
-                        .flat_map(move |i| ((i as f32 + 0.5) / side as f32).to_le_bytes())
-                })
-            })
-            .collect();
-        let grid = op.constant(&TensorData::from_raw(
-            DataType::Float32,
-            vec![side, side, 2],
-            grid,
-        ))?;
-        let matrix = read_parameter(&mut op, &self.image_fourier, DataType::Float32)?;
-        let positions = encode_fourier(&mut op, &grid, &matrix)?;
-        let positions = op.transpose(&positions, &[2, 0, 1])?;
-        let positions = unsqueeze(&mut op, &positions, &[0])?;
+        let positions = image_positions(&mut op, side, &self.image_fourier)?;
         graph.output("dense_embeddings", &dense)?;
         graph.output("image_positions", &positions)?;
         graph.finish()
     }
+}
+
+pub(super) fn image_positions(
+    op: &mut OpBuilder<'_>,
+    side: usize,
+    fourier: &Parameter,
+) -> Result<Value> {
+    let bytes = side
+        .checked_mul(side)
+        .and_then(|n| n.checked_mul(8))
+        .ok_or_else(|| {
+            MobiusError::InvalidArgument(
+                "image Fourier grid exceeds the inline constant limit; reduce the spatial size"
+                    .into(),
+            )
+        })?;
+    op.check_inline_budget(bytes)?;
+    let grid = (0..side)
+        .flat_map(|y| {
+            (0..side).flat_map(move |x| {
+                [x, y]
+                    .into_iter()
+                    .flat_map(move |i| ((i as f32 + 0.5) / side as f32).to_le_bytes())
+            })
+        })
+        .collect();
+    let grid = op.constant(&TensorData::from_raw(
+        DataType::Float32,
+        vec![side, side, 2],
+        grid,
+    ))?;
+    let matrix = read_parameter(op, fourier, DataType::Float32)?;
+    let positions = encode_fourier(op, &grid, &matrix)?;
+    let positions = op.transpose(&positions, &[2, 0, 1])?;
+    unsqueeze(op, &positions, &[0])
 }
 
 fn convolution(

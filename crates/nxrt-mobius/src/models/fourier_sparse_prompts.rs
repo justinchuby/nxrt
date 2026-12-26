@@ -27,6 +27,18 @@ pub struct FourierSparsePrompts {
 
 impl FourierSparsePrompts {
     pub fn build(&self, prompts: SparsePrompts, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let [sparse, dense] = self.embed_inputs(&mut graph, prompts)?;
+        graph.output("sparse_embeddings", &sparse)?;
+        graph.output("dense_embeddings", &dense)?;
+        graph.finish()
+    }
+
+    pub(super) fn embed_inputs(
+        &self,
+        graph: &mut GraphBuilder,
+        prompts: SparsePrompts,
+    ) -> Result<[Value; 2]> {
         let dim = |n| {
             i64::try_from(n).ok().filter(|&v| v > 0).ok_or_else(|| {
                 MobiusError::InvalidArgument(
@@ -38,7 +50,6 @@ impl FourierSparsePrompts {
         let grid = dim(self.grid_side)?;
         let width = dim(self.width)?;
         dim(self.image_side)?;
-        let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let sets = graph.symbol("prompt_sets")?;
         let points = if matches!(
@@ -127,9 +138,7 @@ impl FourierSparsePrompts {
         let no_mask = read_parameter(&mut op, &self.no_mask, DataType::Float32)?;
         let no_mask = op.reshape_to(&no_mask, &[1, width, 1, 1])?;
         let dense = op.onnx("Expand", &[(&no_mask).into(), (&shape).into()], &[])?;
-        graph.output("sparse_embeddings", &sparse)?;
-        graph.output("dense_embeddings", &dense)?;
-        graph.finish()
+        Ok([sparse, dense])
     }
 
     fn embed(

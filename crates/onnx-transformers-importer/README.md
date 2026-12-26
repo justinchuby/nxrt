@@ -670,6 +670,13 @@ the checkpoint's stability threshold when enabled, substituting the
 highest-IoU alternative for an unstable mask while retaining the primary
 mask token, as in Transformers.
 
+`import_sam3_tracker_sparse_mask_checkpoint` composes those selected outputs
+with point and/or box embedding, the no-mask embedding, and the learned
+image positions. Supply sparse prompts and the three prepared image feature
+maps. For first-frame features, include the no-memory addition in the
+coarsest `image_embeddings` map. Pixel encoding and temporal updates are
+not part of this graph.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention
