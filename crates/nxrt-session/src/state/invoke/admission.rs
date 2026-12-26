@@ -223,6 +223,13 @@ impl InvocationSession {
             });
             direct = Rows::select(&admitted, &out_ports, &providers, &weights, chunks)?;
         }
+        let mut bindings = HashMap::with_capacity(owners.len());
+        for port in &in_ports {
+            if let Some(owner) = owners.remove(&port.id) {
+                let input = SharedStateInput::bind(port, owner, admitted.source().1.schema())?;
+                bindings.insert(port.id, input);
+            }
+        }
         let execution = if let Some(rows) = direct {
             let wider = rows
                 .dynamic_rows()
@@ -235,12 +242,6 @@ impl InvocationSession {
             let projection = Projection::new(admitted, weights, providers)?;
             Execution::Tensor(Box::new(projection))
         };
-        let mut bindings = HashMap::with_capacity(owners.len());
-        for port in &in_ports {
-            if let Some(owner) = owners.remove(&port.id) {
-                bindings.insert(port.id, SharedStateInput::bind(port, owner)?);
-            }
-        }
         Ok(Self {
             inputs: in_ports,
             by_name,
