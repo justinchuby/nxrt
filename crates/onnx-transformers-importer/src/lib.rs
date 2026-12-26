@@ -511,7 +511,7 @@ pub struct ImportedDenseHistory {
 }
 
 /// Import an unpadded append-order decoder with opaque past.i and present.i.
-/// The graph carries per-layer causal and window bounds. For other attention
+/// The graph carries per-layer causal bounds, windows and chronological key bias. For other attention
 /// policies use the explicit tensor contract in [import_checkpoint].
 pub fn import_dense_with_history_checkpoint(
     directory: &Path,

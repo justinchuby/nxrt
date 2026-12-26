@@ -375,3 +375,83 @@ fn score_output_requires_a_valid_mode_and_matching_geometry() -> Result<()> {
     assert!(validate_native_schema(&bad).is_err());
     Ok(())
 }
+
+#[test]
+fn per_key_bias_is_tied_to_the_read_version_through_tensor_export() -> Result<()> {
+    use nxrt_ir::state::{KvAttentionOptions, KvBinding, KvVisibility, recognize_kv};
+    let mut g = builder();
+    let past = g.kv_state_input("past")?;
+    let x = g.input(
+        "rows",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 3.into(), 2.into()],
+    )?;
+    let next = past.append(&mut g.ops(), &x, &x)?;
+    let bias = crate::nn::LinearDistanceBias::new(vec![-0.5])?.for_history(&mut g.ops(), &next)?;
+    let options = KvAttentionOptions {
+        visibility: KvVisibility {
+            causal: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let y = next.attention_with_options(&mut g.ops(), &x, options, Some(&bias))?;
+    g.output("y", &y)?;
+    g.kv_state_output("next", &next)?;
+    let graph = g.finish()?;
+    let input = graph.inputs()[0];
+    let output = graph.outputs()[1];
+    let capacity = NonZeroUsize::new(8).unwrap();
+    let inputs = [NativeKvInput { input, capacity }];
+    let node = |op: &str| {
+        graph
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == op)
+            .unwrap()
+            .0
+    };
+    let attention = graph.node(node("KVAttention"));
+    let mask = graph.value(attention.inputs()[2].unwrap());
+    assert_eq!(&mask.tensor_shape().unwrap()[..3], &[Dim::Static(1); 3]);
+    let mut wrong = graph.clone();
+    wrong.replace_input(node("KVRead"), 0, Some(input));
+    let err = inspect_kv(&wrong, &inputs).unwrap_err();
+    assert!(err.contains("key axis"), "{err}");
+    let mut wrong_axis = graph.clone();
+    {
+        let mut shape = wrong_axis.node_mut(node("Shape"));
+        shape
+            .attributes_mut()
+            .insert("start".into(), nxrt_ir::Attribute::Int(1));
+        shape
+            .attributes_mut()
+            .insert("end".into(), nxrt_ir::Attribute::Int(2));
+    }
+    assert!(inspect_kv(&wrong_axis, &inputs).is_err());
+    let mut overridden = graph.clone();
+    let step = graph.node(node("Range")).inputs()[2].unwrap();
+    overridden.value_mut(step).set_name(Some("step".into()));
+    overridden.add_input(step);
+    assert!(inspect_kv(&overridden, &inputs).is_err());
+
+    let export = lower_kv(graph, &inputs).unwrap();
+    let binding = KvBinding {
+        past: export.ports[&input],
+        present: Some(export.ports[&output]),
+        capacity,
+    };
+    let mut tensor = export.graph;
+    assert!(recognize_kv(&tensor, &[binding]).is_some());
+    let view = tensor
+        .nodes()
+        .iter()
+        .find(|(_, n)| {
+            n.op_type == "Identity" && n.inputs()[0] == Some(binding.present.unwrap()[0])
+        })
+        .unwrap()
+        .0;
+    tensor.replace_input(view, 0, Some(binding.past[0]));
+    assert!(recognize_kv(&tensor, &[binding]).is_none());
+    Ok(())
+}

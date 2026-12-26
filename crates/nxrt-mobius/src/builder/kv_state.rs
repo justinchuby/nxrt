@@ -136,13 +136,13 @@ impl KvState {
         let mut inputs = vec![query, &self.edge];
         if let Some(mask) = mask {
             let id = op.builder.check(mask)?;
-            if !op.builder.graph.value(id).is_graph_input()
-                || !op.type_info(mask)?.is_some_and(|ty| {
-                    matches!(ty.dtype, DataType::Bool | DataType::Float32) && ty.rank() == 4
-                })
-            {
+            let feed = op.builder.graph.value(id).is_graph_input();
+            if !op.type_info(mask)?.is_some_and(|ty| {
+                ty.rank() == 4
+                    && (ty.dtype == DataType::Float32 || feed && ty.dtype == DataType::Bool)
+            }) {
                 return Err(invalid(
-                    "KVAttention mask requires a rank-four Boolean or FP32 graph input",
+                    "KVAttention mask requires a rank-four Boolean or FP32 graph input or a proven FP32 key bias",
                 ));
             }
             inputs.push(mask);
