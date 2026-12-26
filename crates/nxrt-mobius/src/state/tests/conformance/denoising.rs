@@ -1,7 +1,9 @@
 //! Shared model fixture for the example, serialized backend cases and
 //! transactional tests. Iteration and draw consumption stay in ONNX.
-use super::{GraphBuilder, Input, OpBuilder, RngDistribution, Value};
-use nxrt_ir::{DataType, Dim, Graph, Node, NodeId, static_shape};
+use super::{
+    BundleField, BundleSpec, GraphBuilder, Input, OpBuilder, RngDistribution, Value, builder,
+};
+use nxrt_ir::{DataType, Graph, state::NativeStateGraph};
 use nxrt_loader::{Model, encode_model};
 use std::error::Error;
 
@@ -20,7 +22,7 @@ pub(super) fn denoise(
     Ok((denoised, draw))
 }
 
-pub(super) fn model(mut g: GraphBuilder) -> Result<Vec<u8>, Box<dyn Error>> {
+pub(super) fn native(mut g: GraphBuilder) -> Result<Graph, Box<dyn Error>> {
     let iter = g.input("iteration", DataType::Int64, vec![])?;
     g.input("running", DataType::Bool, vec![])?;
     let latent = g.input("latent", DataType::Float32, vec![4.into()])?;
@@ -34,34 +36,50 @@ pub(super) fn model(mut g: GraphBuilder) -> Result<Vec<u8>, Box<dyn Error>> {
     g.output("denoised", &denoised)?;
     g.output("next", &next)?;
     g.output("bits", &bits)?;
-    let (body, _) = g.finish_component()?.into_parts();
+    let mut root = builder();
+    let trips = root.input("trips", DataType::Int64, vec![])?;
+    let start = root.input("start", DataType::Bool, vec![])?;
+    let checkpoint = root.bundle_input(
+        "checkpoint",
+        BundleSpec {
+            schema: "example.denoising.philox.v1".into(),
+            fields: vec![
+                BundleField {
+                    name: "latent".into(),
+                    dtype: DataType::Float32,
+                    shape: vec![4.into()],
+                },
+                BundleField {
+                    name: "stream".into(),
+                    dtype: DataType::Uint32,
+                    shape: vec![6.into()],
+                },
+            ],
+        },
+    )?;
+    let mut op = root.ops();
+    let fields = checkpoint.read(&mut op)?;
+    let step = op.tensor_loop(&trips, &start, &[&fields[0], &fields[1]], g)?;
+    let updated = checkpoint.replace(
+        &mut op,
+        &[("latent", &step.carried[0]), ("stream", &step.carried[1])],
+    )?;
+    root.bundle_output("updated", &updated)?;
+    root.output("draws", &step.scans[0])?;
+    Ok(root.finish()?)
+}
 
-    let mut root = Graph::new();
-    root.ir_version = body.ir_version;
-    root.set_opset_import("", 29);
-    let trips = root.create_named_value("trips", DataType::Int64, static_shape([]));
-    let start = root.create_named_value("start", DataType::Bool, static_shape([]));
-    let x = root.create_named_value("x", DataType::Float32, static_shape([4]));
-    let r = root.create_named_value("r", DataType::Uint32, static_shape([6]));
-    let y = root.create_named_value("y", DataType::Float32, static_shape([4]));
-    let s = root.create_named_value("s", DataType::Uint32, static_shape([6]));
-    let n = root.intern_symbol("executed");
-    let trace = root.create_named_value(
-        "draws",
-        DataType::Uint32,
-        vec![Dim::Symbolic(n), Dim::Static(4)],
-    );
-    let inputs = [trips, start, x, r];
-    for input in inputs {
-        root.add_input(input);
+pub(super) fn model(g: GraphBuilder) -> Result<Vec<u8>, Box<dyn Error>> {
+    let graph = native(g)?;
+    let ports = [
+        (graph.inputs()[2], ["x", "r"]),
+        (graph.outputs()[0], ["y", "s"]),
+    ];
+    let mut export = NativeStateGraph::new(graph, &[])?.lower()?;
+    for (state, names) in ports {
+        for (&port, name) in export.bundle_ports[&state].iter().zip(names) {
+            export.graph.value_mut(port).set_name(Some(name.into()));
+        }
     }
-    let owner = root.insert_node(Node::new(
-        NodeId(0),
-        "Loop",
-        inputs.map(Some).to_vec(),
-        vec![y, s, trace],
-    ));
-    root.set_subgraph(owner, "body", body);
-    root.set_outputs(vec![y, s, trace]);
-    Ok(encode_model(&Model::new(&root))?)
+    Ok(encode_model(&Model::new(&export.graph))?)
 }

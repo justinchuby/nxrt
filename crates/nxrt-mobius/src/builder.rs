@@ -3,7 +3,9 @@
 mod bundle;
 pub use bundle::{BundleField, BundleSpec, StateBundle};
 mod kv_state;
+mod tensor_loop;
 pub use kv_state::KvState;
+pub use tensor_loop::LoopOutputs;
 
 use crate::{
     MobiusError, Result,
@@ -312,7 +314,7 @@ impl GraphBuilder {
         let id = self.check(value)?;
         Ok(self.facts.get(&id).and_then(|v| v.type_info.as_ref()))
     }
-    fn auto_value(&mut self) -> ValueId {
+    fn fresh_name(&mut self) -> String {
         let name = loop {
             let name = format!("_mobius_v{}", self.serial);
             self.serial += 1;
@@ -321,6 +323,10 @@ impl GraphBuilder {
             }
         };
         self.names.insert(name.clone());
+        name
+    }
+    fn auto_value(&mut self) -> ValueId {
+        let name = self.fresh_name();
         let id = self
             .graph
             .create_named_value(name, DataType::Undefined, vec![]);

@@ -180,7 +180,8 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
             graph.ir_version
         ));
     }
-    require_scope(graph)?;
+    tensor_loop::check_scopes(graph)?;
+    require_revisions(graph)?;
     let mut bounds = HashMap::new();
     for input in inputs {
         if input.capacity.get() > i64::MAX as usize {
@@ -256,6 +257,7 @@ pub fn inspect_native(graph: &Graph, inputs: &[NativeKvInput]) -> Result<NativeS
     {
         let n = graph.node(id);
         if n.domain() != DOMAIN {
+            tensor_loop::check_node(graph, id, n)?;
             if n.input_values().chain(n.output_values()).any(|v| {
                 graph
                     .value(v)

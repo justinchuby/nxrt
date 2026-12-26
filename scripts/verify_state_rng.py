@@ -6,7 +6,6 @@ from pathlib import Path
 import numpy as np
 import onnx
 from onnx.reference import ReferenceEvaluator
-
 from verify_state_kv import backend_case
 
 FIRST = [0x6627E8D5, 0xE169C58D, 0xBC57AC4C, 0x9B00DBD8]
@@ -84,12 +83,22 @@ def block_cases():
 def verify_loop(path: Path, vectors: Path | None) -> None:
     model = onnx.load(path)
     assert {op.domain: op.version for op in model.opset_import} == {"": 29}
-    (loop,) = model.graph.node
-    assert loop.op_type == "Loop" and not loop.domain
+    # Two StateRead fields and two StateReplace fields become identities.
+    assert all(not n.domain for n in model.graph.node)
+    (loop,) = (n for n in model.graph.node if n.op_type == "Loop")
+    aliases = {
+        n.output[0]: n.input[0] for n in model.graph.node if n.op_type == "Identity"
+    }
+    assert len(model.graph.node) == 5 and len(aliases) == 4
+    assert list(loop.input[:2]) == ["trips", "start"]
+    assert [aliases[name] for name in loop.input[2:]] == ["x", "r"]
+    assert list(loop.output) == [aliases["y"], aliases["s"], "draws"]
     body = next(a.g for a in loop.attribute if a.name == "body")
     assert all(not n.domain and not n.op_type.startswith("Random") for n in body.node)
     onnx.checker.check_model(model, full_check=True)
-    inferred = onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
+    inferred = onnx.shape_inference.infer_shapes(
+        model, check_type=True, strict_mode=True
+    )
     runner = ReferenceEvaluator(inferred)
     if vectors:
         target = vectors / "test_philox_loop"

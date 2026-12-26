@@ -3,7 +3,9 @@
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
 mod bundle;
+mod tensor_loop;
 pub use bundle::{BundleField, BundleOp, BundleSpec, bundle_type};
+pub use tensor_loop::validate_tensor_loop_body;
 mod conv;
 mod effects;
 mod fixed_prefix;
@@ -121,6 +123,13 @@ fn opaque_type(name: &str) -> TypeProto {
 }
 
 fn require_scope(g: &Graph) -> Result<(), String> {
+    if !g.subgraphs().is_empty() {
+        return Err("tensor recognition requires a flat graph".into());
+    }
+    require_revisions(g)
+}
+
+fn require_revisions(g: &Graph) -> Result<(), String> {
     if g.opset_import("") != Some(29)
         || g.opset_imports()
             .keys()
@@ -128,11 +137,10 @@ fn require_scope(g: &Graph) -> Result<(), String> {
         || g.nodes()
             .values()
             .any(|n| !n.is_default_domain() && n.domain() != DOMAIN)
-        || !g.subgraphs().is_empty()
         || !g.model_functions.is_empty()
         || g.conflicting_opset().is_some()
     {
-        return Err("expected a flat graph with default opset 29, no local functions and consistent node revisions".into());
+        return Err("expected a graph with default opset 29, no local functions and consistent node revisions".into());
     }
     g.validate()
         .map_err(|e| format!("invalid source graph {e:?}"))
