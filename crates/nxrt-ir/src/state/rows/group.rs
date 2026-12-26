@@ -7,7 +7,7 @@ pub(super) struct RowGroup {
     pub outputs: Vec<ValueId>,
     pub inputs: Vec<ValueId>,
     ops: Vec<KvOp<KvSource>>,
-    biases: Vec<ValueId>,
+    rules: Vec<ValueId>,
     views: Vec<ValueId>,
 }
 
@@ -35,7 +35,7 @@ impl RowGroup {
                         history: past,
                         successor: Some(next),
                         outputs: Vec::new(),
-                        biases: Vec::new(),
+                        rules: Vec::new(),
                         views: Vec::new(),
                         inputs: step.to_vec(),
                         ops: vec![*roots.get(&past)?, op],
@@ -50,7 +50,7 @@ impl RowGroup {
                             history: state,
                             successor: None,
                             outputs: Vec::new(),
-                            biases: Vec::new(),
+                            rules: Vec::new(),
                             views: Vec::new(),
                             inputs: Vec::new(),
                             ops: vec![*roots.get(&state)?],
@@ -70,8 +70,8 @@ impl RowGroup {
                         } => {
                             group.inputs.push(query);
                             if let Some(id) = mask {
-                                if plan.key_bias(id).is_some() {
-                                    group.biases.push(id);
+                                if plan.score_rule(id).is_some() {
+                                    group.rules.push(id);
                                 }
                                 if let Some(input) = plan.score_input(id) {
                                     group.inputs.push(input);
@@ -140,15 +140,15 @@ impl RowGroup {
             })
             .collect::<Vec<_>>();
         let mut nodes = super::reader_extents(g, &contexts);
-        // Only a proven per-key recipe can own a KVRead. The graph-wide
+        // Only a proven score rule can own a KVRead. The graph-wide
         // coverage check rejects unused reads. A second stage or public
         // output needing any intermediate would claim the same nodes twice.
         let observed = self.successor.unwrap_or(self.history);
-        let bias_nodes = g.nodes_until(&self.biases, |id| {
+        let rule_nodes = g.nodes_until(&self.rules, |id| {
             observed.ports().contains(&id) || self.inputs.contains(&id)
         });
-        let bias_count = bias_nodes.len();
-        nodes.extend(bias_nodes);
+        let rule_count = rule_nodes.len();
+        nodes.extend(rule_nodes);
         if nodes.iter().any(|&id| !claimed.insert(id)) {
             return None;
         }
@@ -171,7 +171,7 @@ impl RowGroup {
             self.inputs
                 .iter()
                 .chain(&contexts)
-                .chain(&self.biases)
+                .chain(&self.rules)
                 .chain(&self.views)
                 .copied()
                 .chain(
@@ -185,7 +185,7 @@ impl RowGroup {
 
         inputs.extend_from_slice(self.history.ports());
         contexts.extend_from_slice(exports);
-        let region = KvRowRegion::prove(g, local, &inputs, &contexts, nodes, fields, bias_count)?;
+        let region = KvRowRegion::prove(g, local, &inputs, &contexts, nodes, fields, rule_count)?;
         Some((
             region,
             KvRowWiring {

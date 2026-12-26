@@ -501,6 +501,23 @@ once and share the resulting Boolean [B,1,1,L] across readers.
 Position IDs used for embeddings may skip indices. Explicit position-ordered
 visibility still needs the tensor task.
 
+For causal chunks, use `CausalMaskPolicy::Chunked { chunk_size }` on
+the participating layers. A chunk is aligned to chronological key zero.
+For example, with chunks of four, query 4 sees key 4 alone. A width-four
+sliding window would also see keys 1, 2 and 3. Padding never renumbers
+the chunks. A composed graph can build the same predicate explicitly.
+
+```rust
+let same = nxrt_mobius::nn::ChunkedAttentionMask::new(4)?
+    .same_chunk_for_history(op, &q, &next, Some(&keep))?;
+let context = next.attention_with_options(op, &q, causal_options, Some(&same))?;
+```
+
+Use a rank-four query, the exact version being read and Boolean key
+visibility or `None`. The predicate compares chunk membership. Set
+`causal_options.visibility.causal` to exclude later keys in that chunk.
+See [chunk membership](STATE_OPERATORS.md#chunk-membership) for costs.
+
 For append-order ALiBi, derive the bias from the same version the query
 reads. Share the resulting value among readers with identical slopes.
 
