@@ -93,6 +93,7 @@ pub mod streaming_frame_encoder;
 pub mod streaming_mel_stem;
 pub mod tapped_patch_encoder;
 pub mod temperature_indexer;
+pub mod text_repmixer;
 pub mod tiled_patch_stem;
 pub mod tiled_patch_transformer;
 pub mod trajectory_transformer;

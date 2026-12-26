@@ -1,4 +1,5 @@
 //! Encoder and cached decoder with absolute positions.
+use super::text_repmixer::TextMixerEdges;
 use crate::{
     MobiusError, Result,
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
@@ -255,15 +256,32 @@ impl AbsoluteSequence {
     pub fn build_bidirectional_pooled_text(
         &self,
         encoder: &EncoderStack,
+        mixers: Option<&TextMixerEdges>,
         pool: TokenPool,
         projection: &LinearWeights,
         limits: Limits,
     ) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
         graph.set_name("bidirectional_pooled_text");
-        let (ids, hidden) = self.encode_tokens(&mut graph, encoder, false)?;
+        let (ids, mut hidden, bias) = self.token_features(&mut graph, &encoder.input, false)?;
+        let mut op = graph.ops();
+        if let Some(mixers) = mixers {
+            hidden = op.with_scope("first_mixer", |op| mixers.first.forward(op, hidden))?;
+        }
+        hidden = self.encode_blocks(
+            &mut op,
+            hidden,
+            &encoder.layers,
+            &encoder.input.stack_norm,
+            encoder.input.heads,
+            &bias,
+        )?;
+        if let Some(last) = mixers.and_then(|mixers| mixers.last.as_ref()) {
+            hidden = op.with_scope("last_mixer", |op| last.forward(op, hidden))?;
+        }
+        let hidden = self.finish_stack(&mut op, hidden, &encoder.input.stack_norm)?;
         let pooled = Self::pool_text(
-            &mut graph.ops(),
+            &mut op,
             &ids,
             &hidden,
             pool,
@@ -315,6 +333,24 @@ impl AbsoluteSequence {
         encoder: &EncoderStack,
         causal: bool,
     ) -> Result<(Value, Value)> {
+        let (ids, x, bias) = self.token_features(graph, &encoder.input, causal)?;
+        let x = self.encode_features(
+            &mut graph.ops(),
+            x,
+            &encoder.layers,
+            &encoder.input.stack_norm,
+            encoder.input.heads,
+            &bias,
+        )?;
+        Ok((ids, x))
+    }
+
+    fn token_features(
+        &self,
+        graph: &mut GraphBuilder,
+        input: &TokenInput,
+        causal: bool,
+    ) -> Result<(Value, Value, Value)> {
         let batch = graph.symbol("batch")?;
         let seq = graph.symbol("source_sequence")?;
         let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
@@ -329,19 +365,24 @@ impl AbsoluteSequence {
             keep = op.onnx("And", &[(&keep).into(), (&visible).into()], &[])?;
         }
         let bias = additive_mask(&mut op, &keep)?;
-        let x = self.embed(&mut op, &ids, positions.as_ref(), None, &encoder.input)?;
-        let x = self.encode_features(
-            &mut op,
-            x,
-            &encoder.layers,
-            &encoder.input.stack_norm,
-            encoder.input.heads,
-            &bias,
-        )?;
-        Ok((ids, x))
+        let x = self.embed(&mut op, &ids, positions.as_ref(), None, input)?;
+        Ok((ids, x, bias))
     }
 
     pub(crate) fn encode_features(
+        &self,
+        op: &mut OpBuilder<'_>,
+        x: Value,
+        layers: &[Seq2SeqLayer],
+        stack: &StackNormalization,
+        heads: usize,
+        bias: &Value,
+    ) -> Result<Value> {
+        let x = self.encode_blocks(op, x, layers, stack, heads, bias)?;
+        self.finish_stack(op, x, stack)
+    }
+
+    fn encode_blocks(
         &self,
         op: &mut OpBuilder<'_>,
         mut x: Value,
@@ -361,7 +402,7 @@ impl AbsoluteSequence {
                 self.feed_forward(op, x, layer, stack)
             })?;
         }
-        self.finish_stack(op, x, stack)
+        Ok(x)
     }
 
     /// Append to each layer's typed self-attention state. The decoder key mask
