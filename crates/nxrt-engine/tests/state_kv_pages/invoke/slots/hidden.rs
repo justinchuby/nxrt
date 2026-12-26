@@ -7,7 +7,7 @@ use nxrt_mobius::state::{
 };
 use nxrt_session::state::BundleOwner;
 
-fn model(cell: RecurrentCell, layout: RecurrentLayout) -> anyhow::Result<Vec<u8>> {
+pub(super) fn model(cell: RecurrentCell, layout: RecurrentLayout) -> anyhow::Result<Vec<u8>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 48,
         max_inline_bytes: 1024,

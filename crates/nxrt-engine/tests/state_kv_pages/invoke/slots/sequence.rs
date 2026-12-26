@@ -11,12 +11,7 @@ use nxrt_mobius::{
 use nxrt_session::state::{BundleOwner, SlotResults};
 use std::num::NonZeroUsize;
 
-fn open(
-    owner: &BundleOwner,
-    gated: bool,
-    delta: bool,
-    trace: bool,
-) -> anyhow::Result<InvocationSession> {
+pub(super) fn model(gated: bool, delta: bool, trace: bool) -> anyhow::Result<Vec<u8>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 32,
         max_inline_bytes: 256,
@@ -92,7 +87,18 @@ fn open(
     }
     g.conv_history_output("suffix", &suffix)?;
     g.recurrent_state_output("updated", &step.next)?;
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    Ok(nxrt_loader::encode_model(&nxrt_loader::Model::new(
+        &g.finish()?,
+    ))?)
+}
+
+fn open(
+    owner: &BundleOwner,
+    gated: bool,
+    delta: bool,
+    trace: bool,
+) -> anyhow::Result<InvocationSession> {
+    let bytes = model(gated, delta, trace)?;
     let (graph, weights) =
         nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
     assert!(graph.model_metadata_props.is_empty());

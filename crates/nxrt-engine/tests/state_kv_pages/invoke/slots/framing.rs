@@ -3,12 +3,7 @@ use super::*;
 use nxrt_mobius::state::{WindowSpec, WindowTail};
 use nxrt_session::state::BundleOwner;
 
-fn open(
-    owner: &BundleOwner,
-    width: usize,
-    hop: usize,
-    tail: WindowTail,
-) -> anyhow::Result<InvocationSession> {
+pub(super) fn model(width: usize, hop: usize, tail: WindowTail) -> anyhow::Result<Vec<u8>> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 256,
         max_inline_bytes: 4096,
@@ -29,7 +24,18 @@ fn open(
     g.output("origins", &step.origins)?;
     g.output("accepted", &step.accepted)?;
     g.window_state_output("next", &step.next)?;
-    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    Ok(nxrt_loader::encode_model(&nxrt_loader::Model::new(
+        &g.finish()?,
+    ))?)
+}
+
+fn open(
+    owner: &BundleOwner,
+    width: usize,
+    hop: usize,
+    tail: WindowTail,
+) -> anyhow::Result<InvocationSession> {
+    let bytes = model(width, hop, tail)?;
     let (graph, weights) =
         nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
     assert!(graph.model_metadata_props.is_empty());
