@@ -41,6 +41,10 @@ mod tracker_pointers;
 mod video_association;
 mod video_detections;
 mod video_lifecycle;
+mod video_occlusion;
+pub use video_occlusion::{
+    Sam3VideoOcclusionPolicy, Sam3VideoOcclusionUpdate, import_sam3_video_occlusion_policy,
+};
 mod video_update;
 pub use tracker_frame_bank::{
     ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
