@@ -30,11 +30,15 @@ def verify_indexed(directory, vectors, mode, steps):
     runner = ReferenceEvaluator(
         onnx.shape_inference.infer_shapes(model, check_type=True, strict_mode=True)
     )
-    writers = [n for n in model.graph.node if n.op_type == "TensorScatter"]
+    op = "ScatterElements" if mode == "positions" else "TensorScatter"
+    writers = [n for n in model.graph.node if n.op_type == op]
     assert len(writers) == 2
     for writer in writers:
         attrs = {a.name: onnx.helper.get_attribute_value(a) for a in writer.attribute}
-        assert attrs == {"axis": 2, "mode": mode.encode()}
+        expected_attrs = {"axis": 2}
+        if mode != "positions":
+            expected_attrs["mode"] = mode.encode()
+        assert attrs == expected_attrs
     target = None
     if vectors:
         target = vectors / f"test_kv_{mode}"
@@ -59,7 +63,7 @@ def verify_indexed(directory, vectors, mode, steps):
             "key": dk,
             "value": dv,
             "query": query,
-            "start": np.asarray(start, np.int64),
+            ("positions" if mode == "positions" else "start"): np.asarray(start, np.int64),
             "valid": np.asarray(valid, np.int64),
             "mask": mask,
         }
@@ -69,7 +73,7 @@ def verify_indexed(directory, vectors, mode, steps):
         expected = np.empty((2, 1, 2, 3), np.float32)
         for lane in range(2):
             for t in range(count):
-                slot = start[lane] + t
+                slot = start[lane][t] if mode == "positions" else start[lane] + t
                 if mode == "circular":
                     slot %= 5
                 k[lane, 0, slot] = dk[lane, 0, t]
@@ -95,7 +99,7 @@ def verify_indexed(directory, vectors, mode, steps):
 
 
 def verify(directory: Path, vectors: Path | None) -> None:
-    # Each tuple holds the chunk size, write offsets, oldest positions and lengths.
+    # Each tuple holds the chunk size, write addresses, oldest positions and lengths.
     verify_indexed(
         directory,
         vectors,
@@ -118,6 +122,18 @@ def verify(directory: Path, vectors: Path | None) -> None:
             (3, [8, 5], [6, 3], [5, 5]),
             (5, [11, 8], [11, 8], [5, 5]),
             (1, [16, 13], [13, 11], [4, 3]),
+        ],
+    )
+    verify_indexed(
+        directory,
+        vectors,
+        "positions",
+        [
+            (2, [[3, 1], [-5, -1]], [0, 0], [4, 5]),
+            (2, [[0, -3], [3, 2]], [0, 0], [4, 3]),
+            (1, [[-1], [0]], [0, 0], [5, 2]),
+            (5, [[2, 1, 4, 3, 0], [-1, -2, -3, -4, -5]], [0, 0], [5, 5]),
+            (3, [[4, 1, 0], [0, 1, 4]], [0, 0], [2, 4]),
         ],
     )
     # Check the actual author's signature independently of the Rust loader.

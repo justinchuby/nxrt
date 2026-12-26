@@ -24,7 +24,23 @@ def attrs(node):
 def expand_recovery(model):
     """Unroll the two-value-head gated recurrence and keep every requested carry."""
     g = model.graph
-    conv, transpose, linear = g.node
+    conv, transpose, linear = (n for n in g.node if n.op_type != "Identity")
+    assert (len(conv.input), len(conv.output)) == (4, 2)
+    assert (len(transpose.input), len(transpose.output)) == (1, 1)
+    assert len(linear.input) == 5 and len(linear.output) in (2, 3)
+    # Lowering exposes both state reads and replacements as tensor identities.
+    # Prove the four edges explicitly before substituting the reference math.
+    identities = [n for n in g.node if n.op_type == "Identity"]
+    assert len(identities) == 4
+    assert all(
+        not n.attribute and len(n.input) == len(n.output) == 1 for n in identities
+    )
+    assert {(n.input[0], n.output[0]) for n in identities} == {
+        ("history", conv.input[3]),
+        ("matrix", linear.input[3]),
+        (conv.output[1], "next_history"),
+        (linear.output[1], "next_matrix"),
+    }
     (taps,) = g.initializer
     assert all(not node.domain and not node.overload for node in g.node)
     assert (conv.op_type, transpose.op_type, linear.op_type) == (
@@ -41,13 +57,11 @@ def expand_recovery(model):
         "scale": 1.0,
         "update_rule": b"gated",
     }
-    assert list(conv.input) == ["raw", taps.name, "", "history"]
+    assert list(conv.input[:3]) == ["raw", taps.name, ""]
     assert list(transpose.input) == [conv.output[0]]
-    assert list(linear.input) == ["q", "k", transpose.output[0], "matrix", "decay"]
-    assert [conv.output[1], *linear.output] in (
-        ["next_history", "readout", "next_matrix"],
-        ["next_history", "readout", "next_matrix", "trace"],
-    )
+    assert list(linear.input[:3]) == ["q", "k", transpose.output[0]]
+    assert list(linear.input[4:]) == ["decay"]
+    assert linear.output[0] == "readout" and list(linear.output[2:]) in ([], ["trace"])
     steps = 4 if len(linear.output) == 3 else 1
     expected = {
         "raw": [2, 2, steps],

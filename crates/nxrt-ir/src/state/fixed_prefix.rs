@@ -65,8 +65,16 @@ fn canonical_slots(graph: &Graph, slots: ValueId, capacity: usize) -> bool {
     })
 }
 
-fn position_rows(graph: &Graph, view: ValueId) -> Result<ValueId, String> {
+pub(super) fn position_rows(graph: &Graph, view: ValueId) -> Result<ValueId, String> {
     let expand = producer(graph, view, "Unsqueeze")?;
+    if !super::standard_output(expand, view)
+        || expand.inputs().len() != 2
+        || !expand.attributes.is_empty()
+    {
+        return Err(format!(
+            "expected a standard two-input Unsqueeze at {view:?} for row positions"
+        ));
+    }
     let axes = input(expand, 1)?;
     if !matches!(graph.initializer(axes), Some(WeightRef::Inline(t))
         if graph.is_constant_initializer(axes) && t.dtype == DataType::Int64
