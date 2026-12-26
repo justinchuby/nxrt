@@ -468,7 +468,7 @@ fn governed_rocm_runs_budgeted_fixed_device_cover() -> Result<(), Box<dyn std::e
     graph.set_outputs(vec![y]);
     graph.insert_node(Node::new(NodeId(0), "Abs", vec![Some(x)], vec![y]));
     let ep = EpId(1);
-    let build = |ceiling| {
+    let builder = |ceiling| {
         InferenceSession::builder()
             .model_graph(graph.clone(), weights.clone())
             .execution_providers(order.clone())
@@ -477,9 +477,8 @@ fn governed_rocm_runs_budgeted_fixed_device_cover() -> Result<(), Box<dyn std::e
                     .require_exclusive(ep)
                     .max_device_bytes(ep, ceiling),
             )
-            .build()
     };
-    let Err(error) = build(15) else {
+    let Err(error) = builder(15).build() else {
         panic!("a budget below the modeled footprint must refuse the fixed Device cover");
     };
     assert!(
@@ -488,7 +487,7 @@ fn governed_rocm_runs_budgeted_fixed_device_cover() -> Result<(), Box<dyn std::e
     );
     assert_eq!(ledger.used(Tier::Device), 0);
 
-    let mut session = build(16)?;
+    let mut session = builder(16).build()?;
     assert_whole_rocm(&session);
     let x = Tensor::from_f32(&[2], &[-3., 2.])?;
     assert_eq!(session.run(&[("x", &x)])?[0].to_vec_f32(), [3., 2.]);
