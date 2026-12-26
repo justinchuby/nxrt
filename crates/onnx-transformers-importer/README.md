@@ -701,6 +701,10 @@ from the original Parakeet TDT parent. Pass Float32 `[batch, frames, mel_bins]`
 and a Boolean right-padding mask. Supply processor-padded mel values:
 the first convolution reads them before applying the mask. The graph returns
 subsampled states and a Boolean mask, before encoder input scaling.
+`import_parakeet_attention_checkpoint` imports a selected Float32 TDT
+relative-attention branch. Pass already normalized `hidden_states`
+`[batch, frames, hidden]` and its Boolean valid-key mask. It returns
+`attention_output` before residual addition.
 
 `import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
 original OmniASR CTC parent. Pass normalized mono `input_values` shaped
