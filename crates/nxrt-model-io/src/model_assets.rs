@@ -572,11 +572,22 @@ impl crate::PipelineAssets {
 
     /// Recognize explicit single-file packages and ordinary directories whose
     /// root workflow declares managed slots. Other sources keep their existing
-    /// admission path. Once selected, an invalid closure is a hard load error.
+    /// admission path. An explicit workflow key selects only that program,
+    /// even when the default has no managed slots. Never silently fall back.
     pub fn discover_managed(
         root: &Path,
+        entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<Option<(Self, nxrt_loader::PackageRoot)>> {
+        if let Some(key) = entrypoint {
+            if !root.is_dir() && !Self::is_archive_path(root) {
+                return Err(ModelIoError::InvalidArgument(format!(
+                    "workflow {key:?} requires a package directory or .nxpkg/.nxrtpackage archive, got '{}'",
+                    root.display()
+                )));
+            }
+            return Self::load_entrypoint(root, Some(key), limits).map(Some);
+        }
         if root.is_file() {
             if Self::is_archive_path(root) {
                 return Self::load_entrypoint(root, None, limits).map(Some);
