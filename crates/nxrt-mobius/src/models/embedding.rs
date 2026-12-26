@@ -159,6 +159,53 @@ pub fn build_named_placeholder_embeddings(
     graph.finish_component()
 }
 
+/// Replace negative prompt markers using one feature stream in batch-major
+/// token order. Other negative IDs resolve to token zero, never a negative Gather index.
+pub fn build_negative_marker_embeddings(
+    table: Parameter,
+    markers: &[i64],
+    feature_dtype: DataType,
+    limits: Limits,
+) -> Result<ComponentArtifact> {
+    let [first, rest @ ..] = markers else {
+        return Err(MobiusError::InvalidArgument(
+            "negative marker assembly requires at least one marker".into(),
+        ));
+    };
+    if markers.iter().any(|&id| id >= 0)
+        || !matches!(
+            feature_dtype,
+            DataType::Float16 | DataType::BFloat16 | DataType::Float32
+        )
+    {
+        return Err(MobiusError::InvalidArgument(
+            "negative marker assembly requires negative marker IDs and floating features".into(),
+        ));
+    }
+    let lookup = TokenEmbedding::new(table.clone())?;
+    let mut graph = GraphBuilder::new(limits);
+    let batch = graph.symbol("batch")?;
+    let tokens = graph.symbol("tokens")?;
+    let rows = graph.symbol("feature_rows")?;
+    let ids = graph.input("input_ids", DataType::Int64, vec![batch, tokens])?;
+    let features = graph.input(
+        "projected_features",
+        feature_dtype,
+        vec![rows, table.binding().logical_shape[1].into()],
+    )?;
+    let op = &mut graph.ops();
+    let safe_ids = op.onnx("Max", &[(&ids).into(), Input::I64(0)], &[])?;
+    let text = lookup.forward(op, safe_ids)?;
+    let mut mask = op.onnx("Equal", &[(&ids).into(), Input::I64(*first)], &[])?;
+    for &marker in rest {
+        let current = op.onnx("Equal", &[(&ids).into(), Input::I64(marker)], &[])?;
+        mask = op.onnx("Or", &[(&mask).into(), (&current).into()], &[])?;
+    }
+    let result = replace_masked_rows(op, &mask, text, &features)?;
+    graph.output("inputs_embeds", &result)?;
+    graph.finish_component()
+}
+
 pub(crate) fn replace_token_rows(
     op: &mut OpBuilder<'_>,
     ids: &Value,
@@ -167,7 +214,16 @@ pub(crate) fn replace_token_rows(
     features: &Value,
 ) -> Result<Value> {
     let mask = op.onnx("Equal", &[ids.into(), Input::I64(placeholder)], &[])?;
-    let indices = op.onnx("NonZero", &[(&mask).into()], &[])?;
+    replace_masked_rows(op, &mask, embeddings, features)
+}
+
+fn replace_masked_rows(
+    op: &mut OpBuilder<'_>,
+    mask: &Value,
+    embeddings: Value,
+    features: &Value,
+) -> Result<Value> {
+    let indices = op.onnx("NonZero", &[mask.into()], &[])?;
     let indices = op.transpose(&indices, &[1, 0])?;
     let features = op.cast(features, DataType::Float32)?;
     op.onnx(

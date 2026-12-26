@@ -3211,6 +3211,12 @@ enum PlaceholderDecoder {
     FunAsrNano,
     Qianfan,
     Voxtral,
+    Ovis25,
+}
+
+#[test]
+fn ovis25_replaces_negative_visual_markers_and_replays_tied_qwen3_kv() {
+    check_media_placeholder_decoder(PlaceholderDecoder::Ovis25);
 }
 
 #[test]
@@ -3292,13 +3298,14 @@ fn step3p7_ffn_binds_dense_or_shared_expert_and_clips_after_silu() {
 fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     use onnx_transformers_importer::{
         import_audioflamingo3_text_checkpoint, import_fun_asr_nano_text_checkpoint,
-        import_moss_transcribe_diarize_text_checkpoint, import_qianfan_ocr_text_checkpoint,
-        import_voxtral_text_checkpoint,
+        import_moss_transcribe_diarize_text_checkpoint, import_ovis25_text_checkpoint,
+        import_qianfan_ocr_text_checkpoint, import_voxtral_text_checkpoint,
     };
 
     let moss = matches!(kind, PlaceholderDecoder::Moss);
     let fun = matches!(kind, PlaceholderDecoder::FunAsrNano);
-    let tied = moss || fun;
+    let ovis = matches!(kind, PlaceholderDecoder::Ovis25);
+    let tied = moss || fun || ovis;
     let qianfan = matches!(kind, PlaceholderDecoder::Qianfan);
     let voxtral = matches!(kind, PlaceholderDecoder::Voxtral);
     let root = tempfile::tempdir().unwrap();
@@ -3327,8 +3334,18 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
         .unwrap();
     let width = fixture.hidden;
     let audio = embedding.bytes[3 * width * 2..4 * width * 2].to_vec();
+    let visual: Vec<_> = [3, 4, 5, 6, 2]
+        .into_iter()
+        .flat_map(|id| {
+            embedding.bytes[id * width * 2..(id + 1) * width * 2]
+                .iter()
+                .copied()
+        })
+        .collect();
     for tensor in &mut tensors {
-        tensor.name = if tied {
+        tensor.name = if ovis {
+            format!("llm.{}", tensor.name)
+        } else if tied {
             format!(
                 "model.language_model.{}",
                 tensor.name.strip_prefix("model.").unwrap()
@@ -3344,7 +3361,14 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
     } else if !tied && !voxtral {
         text["model_max_length"] = json!(CONTEXT);
     }
-    let cfg = if voxtral {
+    let cfg = if ovis {
+        text["torch_dtype"] = json!("float32");
+        text["_attn_implementation_autoset"] = json!(true);
+        json!({"model_type":"ovis2_5","architectures":["Ovis2_5"],
+            "torch_dtype":"bfloat16", "llm_config":text, "hidden_size":width,
+            "vit_config":{"model_type":"siglip2_navit","hidden_size":4,
+                "num_channels":3,"patch_size":2,"num_patches":-1}})
+    } else if voxtral {
         json!({"model_type":"voxtral","architectures":["VoxtralForConditionalGeneration"],
             "torch_dtype":"bfloat16", "text_config":text, "audio_token_id":2})
     } else if qianfan {
@@ -3367,7 +3391,29 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
         })
     };
     let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
-    let (graph, embedding_weights, imported, token) = if voxtral {
+    let (graph, embedding_weights, imported, token) = if ovis {
+        let m = import_ovis25_text_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(m.visual_markers, [-300, -301, -302, -303, -304]);
+        for t in &tensors {
+            let bound = m.decoder.weights.named_initializer(&t.name).unwrap();
+            let WeightRef::External { path, offset, .. } = bound.weight() else {
+                panic!("expected external Ovis tensor {}", t.name);
+            };
+            assert_eq!((path, *offset), (&windows[&t.name].0, windows[&t.name].1));
+            assert_eq!(m.decoder.weights.bytes(bound.weight()).unwrap(), t.bytes);
+        }
+        (
+            m.embeddings,
+            m.embedding_weights,
+            m.decoder,
+            m.visual_markers[0],
+        )
+    } else if voxtral {
         let m = import_voxtral_text_checkpoint(
             root.path(),
             Arc::new(Admission::default()),
@@ -3471,7 +3517,7 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
             m.audio_token_id,
         )
     };
-    assert_eq!(token, 2);
+    assert_eq!(token, if ovis { -300 } else { 2 });
     assert_eq!(
         imported
             .model
@@ -3482,7 +3528,9 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
             .sum::<usize>(),
         2 * fixture.head_dims.len()
     );
-    let key = if tied {
+    let key = if ovis {
+        "llm.model.embed_tokens.weight"
+    } else if tied {
         "model.language_model.embed_tokens.weight"
     } else {
         "language_model.model.embed_tokens.weight"
@@ -3522,12 +3570,26 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
             })
         })
         .collect();
-    let source = Tensor::from_raw(DataType::BFloat16, vec![1, width], &audio).unwrap();
+    let (n, data) = if ovis { (5, &visual) } else { (1, &audio) };
+    let source = Tensor::from_raw(DataType::BFloat16, vec![n, width], data).unwrap();
     let empty = Tensor::from_raw(DataType::BFloat16, vec![0, width], &[]).unwrap();
-    for (ids, reference, pos, audio) in [
-        (&[1, 2][..], &[1, 3][..], &[0, 1][..], &source),
-        (&[4][..], &[4][..], &[2][..], &empty),
-    ] {
+    let steps = if ovis {
+        [
+            (
+                &[1, -304, -300, -301, -302, -303, -999][..],
+                &[1, 3, 4, 5, 6, 2, 0][..],
+                &[0, 1, 2, 3, 4, 5, 6][..],
+                &source,
+            ),
+            (&[4][..], &[4][..], &[7][..], &empty),
+        ]
+    } else {
+        [
+            (&[1, 2][..], &[1, 3][..], &[0, 1][..], &source),
+            (&[4][..], &[4][..], &[2][..], &empty),
+        ]
+    };
+    for (ids, reference, pos, audio) in steps {
         let ids = Tensor::from_i64(&[1, ids.len()], ids).unwrap();
         let reference = Tensor::from_i64(&[1, reference.len()], reference).unwrap();
         let positions = Tensor::from_i64(&[1, pos.len()], pos).unwrap();
@@ -3558,7 +3620,7 @@ fn check_media_placeholder_decoder(kind: PlaceholderDecoder) {
             }
         }
     }
-    let placeholder = Tensor::from_i64(&[1, 1], &[2]).unwrap();
+    let placeholder = Tensor::from_i64(&[1, 1], &[token]).unwrap();
     assert!(
         embed
             .run(&[("input_ids", &placeholder), ("projected_features", &empty)])

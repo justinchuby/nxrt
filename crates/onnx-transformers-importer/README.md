@@ -728,6 +728,12 @@ table. Select soft `token_probabilities` or Int64 `token_ids` as the input;
 both return language-width `embeddings` in checkpoint precision. Pass
 visual vocabulary indices, not negative processor marker IDs. This
 component does not splice embeddings into a text prompt.
+`import_ovis25_text_checkpoint` imports the original tied Qwen3 decoder
+and its prompt assembly graph. Supply visual atom and indicator embeddings
+as `projected_features` in batch-major marker order alongside the original
+`input_ids`. Run the decoder with `inputs_embeds`, positions, and its typed
+KV feedback. Text-only continuation uses zero projected rows. This route
+does not perform image preprocessing, prompt formatting, or sampling.
 
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
 vision tower from its Transformers parent. Feed Float32 flattened

@@ -17,18 +17,30 @@ pub(crate) fn bind_placeholder_decoder(
     token: i64,
     feature_dtype: DataType,
 ) -> Result<(Graph, Arc<WeightStore>, ImportedCheckpoint)> {
+    bind_placeholder_decoder_with(definition, source, admission, options, |table| {
+        Ok(build_placeholder_embeddings(
+            table,
+            token,
+            feature_dtype,
+            options.graph_limits,
+        )?)
+    })
+}
+
+pub(crate) fn bind_placeholder_decoder_with(
+    definition: DecoderDefinition,
+    source: &AdmittedSafeTensors,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    build_embeddings: impl FnOnce(Parameter) -> Result<ComponentArtifact>,
+) -> Result<(Graph, Arc<WeightStore>, ImportedCheckpoint)> {
     let embedding = definition
         .model
         .tensors
         .get(&definition.model.weights.embedding)
         .cloned()
         .context("text token embedding lost its original initializer binding")?;
-    let embeddings = build_placeholder_embeddings(
-        Parameter::new(embedding),
-        token,
-        feature_dtype,
-        options.graph_limits,
-    )?;
+    let embeddings = build_embeddings(Parameter::new(embedding))?;
     let (embeddings, embedding_weights) = bind_component(
         "placeholder_text_embeddings",
         embeddings,
