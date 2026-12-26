@@ -101,8 +101,8 @@ explicit seed. `NativeStateGraph::new` retains the source and validated
 plan. Calling `lower()` explicitly expands each opaque port in place into
 ordered tensor ports and returns their IDs keyed by source version.
 For named calls, pass the original graph to `InvocationSession`. It checks
-the original ports and prepares the tensor projection for the configured
-providers. This implementation keeps fixed state in Host memory. A graph can
+the original ports and prepares a tensor projection when needed.
+This implementation keeps fixed state in Host memory. A graph can
 also [combine fixed fields with KV](#mixed-state-in-one-graph).
 
 ```rust
@@ -177,7 +177,7 @@ an arbitrary internal tensor or a read after a computed replacement.
 The latter still needs a proof of its actual dimensions.
 
 An EP that implements KV alone cannot claim the whole mixed graph.
-`NativeStateGraph::mixed_kv_rows` can prove a smaller, complete region.
+`NativeStateGraph::partition_kv_rows` can prove a smaller, complete region.
 The session owns the tuple operations and the EP owns one append and
 all its attention readers. They share the original KV guards and IDs.
 
@@ -193,7 +193,7 @@ prior, input ──────────────────────�
 ```
 
 The session resolves each replacement field at preparation time to a
-public input, an incoming tuple field or a reader result. A context can
+public input, an incoming tuple field, a projected row or a reader result. A context can
 remain internal. Unrelated fields such as a scalar can pass through
 without becoming row operands. A compatible paged store borrows the old
 history and stages one private append. Retained tuple fields need their
@@ -1432,20 +1432,52 @@ if the graph retains the original shape annotations. The standard path
 remains available on recognition miss. Native graphs must pass admission.
 
 ```rust
-let next = g.ops().kv_append(&past, &k, &v)?;
-let mask = g.kv_visibility_input("visible", &q, &next)?;
-let y = g.ops().kv_attention(&q, &next, Some(&mask))?;
+let past = g.kv_state_input("history")?;
+let length = g.symbol("length")?;
+let mask = g.input("visible", DataType::Bool, vec![batch, 1.into(), tokens, length])?;
+let next = past.append(&mut g.ops(), &k, &v)?;
+let y = next.attention(&mut g.ops(), &q, Some(&mask))?;
 g.output("context", &y)?;
-g.kv_output(&past, &next)?;
+g.kv_state_output("extended", &next)?;
 ```
 
 The mask input inherits its length from the selected version. For example,
 after appending T rows to P cached rows, the mask ends in P+T. For causal
 self-attention supply true at key j when j ≤ P+i for query i. The
 [executable example](../../crates/nxrt-mobius/src/state/tests/projection.rs)
-uses two batches, multiple query heads and different K/V widths. The page
-adapter only claims closed regions with direct row inputs. An enclosing
-model must execute its projections.
+uses two batches, multiple query heads and different K/V widths.
+
+#### Paged execution with tensor producers
+
+For a single row, a graph can keep its projections and avoid exporting
+the history. The [IR partition](../../crates/nxrt-ir/src/state/rows/wiring.rs)
+accounts for each source node and each visible output before placement.
+
+```text
+  hidden + weights ──► ordinary tensor session ──► Q, K, V
+                                                  │
+  history + mask ────────────────────────────────► row kernel
+                                                  │
+                                     private append + contexts
+                                                  │
+                                  optional tuple updates and commit
+```
+
+Only the original tensor producers enter the first session. It shares
+the weight store and has no KV ports. The row kernel receives the actual
+projected tensors after their dtype and axes are checked against the
+bound history. The same source plan guards both boundaries. A projected
+append still cannot grant recovery at an arbitrary interior row.
+
+The [Native CPU test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
+alternates one and two rows with masked and unmasked grouped attention.
+Only the wider call needs full tensor feedback. A separate
+[mapped bias test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/weights.rs)
+hands a tensor-produced history to a paged row session. A rank-four
+input plus an immutable broadcast bias can also supply a row directly.
+Extra public projection outputs or other uncovered operations keep the
+whole graph on the tensor path. Tensor production and complete KV
+lowering are distinct costs. Only the latter sets `has_tensor_projection()`.
 
 ## Linear and circular KV snapshots
 

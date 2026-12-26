@@ -508,3 +508,6 @@ mod window;
 #[path = "invoke/counts.rs"]
 mod counts;
 use counts::StoreCounts;
+
+#[path = "invoke/projected.rs"]
+mod projected;
