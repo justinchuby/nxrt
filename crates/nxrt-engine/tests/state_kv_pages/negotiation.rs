@@ -146,10 +146,9 @@ impl ExecutionProvider for Mock {
 
 impl StateCompiler<KvRowRegion> for Mock {
     fn probe(&self, region: &KvRowRegion) -> StateSupport {
-        if region
-            .reader_options()
-            .any(|(rule, score)| score.is_some() || rule != Default::default())
-        {
+        if region.reader_options().any(|rule| {
+            rule.log_normalizer || rule.score.is_some() || rule.attention != Default::default()
+        }) {
             StateSupport::Decline("only unrestricted reads supported")
         } else if matches!(self.fault, Fault::Decline) {
             StateSupport::Decline("unavailable row profile")

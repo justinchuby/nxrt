@@ -30,7 +30,7 @@ pub(super) fn batches(
         .collect::<Vec<_>>();
     let mut writers = HashMap::new();
     for (index, group) in groups.iter().enumerate() {
-        for &id in &group.contexts {
+        for &id in &group.outputs {
             writers.insert(id, index);
         }
     }
@@ -108,7 +108,7 @@ impl KvRowPartition<'_> {
                 for &(_, id) in &wiring.projections {
                     last.insert(id, index);
                 }
-                for &id in &wiring.contexts {
+                for &id in &wiring.outputs {
                     last.insert(id, index);
                 }
             }
