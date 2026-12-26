@@ -15,6 +15,7 @@ pub(crate) mod mgp_str;
 pub(crate) mod mobilenet;
 pub(crate) mod mobilenet_v1;
 pub(crate) mod mobilevit;
+pub(crate) mod ovis25;
 pub(crate) mod poolformer;
 pub(crate) mod qianfan_projector;
 pub(crate) mod qianfan_stem;
@@ -35,8 +36,8 @@ pub(crate) mod swin;
 pub(crate) mod vit;
 
 use crate::{
-    CONFIG, ImportOptions, config::label_rows, open_checkpoint_weights, read_checkpoint_metadata,
-    registry, resolver,
+    CONFIG, INDEX, ImportOptions, ShardIndex, config::label_rows, open_checkpoint_weights,
+    read_checkpoint_metadata, registry, resolver,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
@@ -54,6 +55,37 @@ use nxrt_mobius::models::{
 };
 use serde::Deserialize;
 use std::{path::Path, sync::Arc};
+
+fn open_component_weights(
+    directory: &Path,
+    namespace: &str,
+    keys: &[&str],
+    admission: Arc<dyn ExternalMappingAdmission>,
+) -> Result<AdmittedSafeTensors> {
+    if directory
+        .join(INDEX)
+        .try_exists()
+        .with_context(|| format!("inspect checkpoint index for tensors under {namespace}"))?
+    {
+        let index: ShardIndex = serde_json::from_slice(&read_checkpoint_metadata(
+            directory,
+            INDEX,
+            64 * 1024 * 1024,
+        )?)
+        .with_context(|| format!("read SafeTensors index for tensors under {namespace}"))?;
+        ensure!(
+            index
+                .weight_map
+                .keys()
+                .filter(|k| k.starts_with(namespace))
+                .all(|k| keys.contains(&k.as_str())),
+            "unexpected checkpoint tensor under {namespace}; restore the original component tensors"
+        );
+        index.open_selected(directory, keys.iter().copied(), admission)
+    } else {
+        open_checkpoint_weights(directory, admission)
+    }
+}
 
 pub(crate) enum VisionDefinition {
     Transformer(Box<ClipDefinition>),
