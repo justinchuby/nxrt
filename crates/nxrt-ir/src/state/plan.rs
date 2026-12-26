@@ -19,10 +19,23 @@ struct Port {
 #[derive(Debug)]
 enum Source {
     Feed(String, DataType),
-    Projected(projection::Projection),
+    Projected {
+        proof: projection::Projection,
+        output: Option<String>,
+    },
     // Only a validated read of an incoming tuple can be bound this way.
-    Field { root: ValueId, index: usize },
+    Field {
+        root: ValueId,
+        index: usize,
+    },
     Produced(Option<String>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Boundary {
+    Static,
+    Graph,
+    Rows,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +90,22 @@ impl KvPlan {
             };
             Some((past, next, [feed(k)?, feed(v)?]))
         })
+    }
+
+    pub(super) fn projected_rows(&self) -> Vec<ValueId> {
+        let mut ids = self
+            .ports
+            .iter()
+            .filter_map(|(&id, port)| matches!(port.source, Source::Projected { .. }).then_some(id))
+            .collect::<Vec<_>>();
+        ids.sort_unstable_by_key(|id| id.0);
+        ids
+    }
+
+    pub(super) fn reads_feed(&self, id: ValueId) -> bool {
+        self.ports
+            .get(&id)
+            .is_some_and(|p| matches!(p.source, Source::Feed(..)))
     }
 
     pub(super) fn reads_field(&self, id: ValueId) -> bool {
@@ -138,7 +167,10 @@ impl KvPlan {
                         let proof = projection::prove(g, id, shape).ok_or_else(|| error(format!(
                         "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
                     )))?;
-                        Source::Projected(proof)
+                        Source::Projected {
+                            proof,
+                            output: v.name.clone(),
+                        }
                     }
                 }
                 _ => {
@@ -223,7 +255,7 @@ impl KvPlan {
             ports,
             offsets,
         };
-        plan.check(|_| None, |_| None, |_, _| None, false, |_, _| {})?;
+        plan.check(|_| None, |_| None, |_, _| None, Boundary::Static, |_, _| {})?;
         Ok(plan)
     }
 
@@ -313,7 +345,7 @@ impl KvPlan {
     /// Resolve dynamic lengths, GQA geometry and mask visibility before a
     /// provider sees any inputs. Never infer a request identity from its shape.
     pub fn bind<'a>(&self, inputs: impl Fn(&str) -> Option<Binding<'a>>) -> Result<(), String> {
-        self.check(inputs, |_| None, |_, _| None, true, |_, _| {})
+        self.check(inputs, |_| None, |_, _| None, Boundary::Graph, |_, _| {})
     }
 
     /// Validate the concrete logical history of each native input. No tensor
@@ -323,7 +355,7 @@ impl KvPlan {
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
     ) -> Result<(), String> {
-        self.check(inputs, histories, |_, _| None, true, |_, _| {})
+        self.check(inputs, histories, |_, _| None, Boundary::Graph, |_, _| {})
     }
 
     /// Check concrete operands and return the expected geometry of each
@@ -335,7 +367,7 @@ impl KvPlan {
         fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
     ) -> Result<HashMap<ValueId, KvHistory>, String> {
         let mut outputs = HashMap::new();
-        self.check(inputs, histories, fields, true, |id, history| {
+        self.check(inputs, histories, fields, Boundary::Graph, |id, history| {
             outputs.insert(id, history);
         })?;
         Ok(outputs)
@@ -346,9 +378,10 @@ impl KvPlan {
         inputs: impl Fn(&str) -> Option<Binding<'a>>,
         histories: impl Fn(ValueId) -> Option<KvHistory>,
         fields: impl Fn(ValueId, usize) -> Option<Binding<'a>>,
-        bound: bool,
+        boundary: Boundary,
         mut successor: impl FnMut(ValueId, KvHistory),
     ) -> Result<(), String> {
+        let bound = !matches!(boundary, Boundary::Static);
         type Shape = [Option<usize>; 4];
         let mut facts = HashMap::new();
         let mut symbols = HashMap::new();
@@ -358,12 +391,26 @@ impl KvPlan {
             if bound {
                 let (name, dtype, declared): (&str, _, _) = match &p.source {
                     Source::Feed(name, dtype) => (name, *dtype, p.shape.as_slice()),
-                    Source::Projected(projection::Projection::RowBias(name)) => {
-                        (name, DataType::Float32, p.shape.as_slice())
-                    }
-                    Source::Projected(projection::Projection::Linear { input, shape }) => {
-                        (input, DataType::Float32, shape.as_slice())
-                    }
+                    // The same operand is checked twice. At the graph boundary
+                    // prove the source axes. At the kernel boundary bind the
+                    // actual projected row under its own SSA name.
+                    Source::Projected { output, .. } if matches!(boundary, Boundary::Rows) => (
+                        output.as_deref().ok_or_else(|| {
+                            error(format!(
+                                "unnamed projected row {id:?}, preserve its SSA name"
+                            ))
+                        })?,
+                        DataType::Float32,
+                        p.shape.as_slice(),
+                    ),
+                    Source::Projected {
+                        proof: projection::Projection::RowBias(name),
+                        ..
+                    } => (name, DataType::Float32, p.shape.as_slice()),
+                    Source::Projected {
+                        proof: projection::Projection::Linear { input, shape },
+                        ..
+                    } => (input, DataType::Float32, shape.as_slice()),
                     Source::Field { .. } => ("bundle field", DataType::Float32, p.shape.as_slice()),
                     Source::Produced(_) => {
                         facts.insert(id, shape);

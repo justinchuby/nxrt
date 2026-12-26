@@ -123,7 +123,12 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
     assert_eq!(plan.kv().unwrap().direct_appends().count(), 0);
     assert!(uses_state_domain(admitted.graph()));
     assert!(admitted.kv_row_region().is_none());
-    let (region, wiring) = admitted.mixed_kv_rows().unwrap();
+    let nxrt_ir::state::KvRowPartition {
+        region,
+        wiring,
+        projections,
+    } = admitted.partition_kv_rows().unwrap();
+    assert!(projections.is_none());
     assert!(std::ptr::eq(region.plan(), plan.kv().unwrap()));
     assert_eq!(
         region.nodes(),
@@ -587,5 +592,81 @@ fn failed_mixed_append_never_replays_or_publishes_either_slot() -> anyhow::Resul
         [1., 2.]
     );
     assert_eq!(store.live_page_counts()?, (1, 0));
+    Ok(())
+}
+
+#[test]
+fn one_feed_reaches_both_the_tensor_producer_and_paged_kernel() -> anyhow::Result<()> {
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 8,
+        max_inline_bytes: 64,
+    });
+    let shape = SHAPE.map(Into::into);
+    let history = g.kv_state_input("history")?;
+    let prior = g.bundle_input(
+        "prior",
+        BundleSpec {
+            schema: "example.projected.v1".into(),
+            fields: ["query", "value"]
+                .map(|name| BundleField {
+                    name: name.into(),
+                    dtype: DataType::Float32,
+                    shape: shape.into(),
+                })
+                .into(),
+        },
+    )?;
+    let x = g.input("x", DataType::Float32, shape.into())?;
+    let mut op = g.ops();
+    let bias = op.constant(&nxrt_ir::TensorData::from_raw(
+        DataType::Float32,
+        vec![2],
+        [0.5f32, -1.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect(),
+    ))?;
+    let v = op.add(&x, &bias)?;
+    let fields = prior.read(&mut op)?;
+    let extended = history.append(&mut op, &x, &v)?;
+    let y = extended.attention(&mut op, &fields[0], None)?;
+    let next = prior.replace(&mut op, &[("query", &y), ("value", &v)])?;
+    g.kv_state_output("extended", &extended)?;
+    g.bundle_output("next", &next)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let (graph, weights) =
+        nxrt_loader::load_model_ir_bytes_with_weights(&bytes, ".", &Default::default())?;
+    let counts = Arc::new(StoreCounts::default());
+    let owners: [(&str, StateOwner); 2] = [
+        ("prior", BundleOwner::new().into()),
+        (
+            "history",
+            KvOwner::with_store(8.try_into()?, counts.observe(pool(8)?)).into(),
+        ),
+    ];
+    let mut s = InvocationSession::new(graph, weights, cpu()?, &owners)?;
+    assert!(s.row_provider().is_some());
+    let mut cache = s.empty("history")?;
+    let mut carry = s.initial_fields(
+        "prior",
+        vec![("query", row([0., 0.])?), ("value", row([0., 0.])?)],
+    )?;
+    for x in [[-0.5, 1.], [3.5, 7.]] {
+        let out = s.invoke(
+            &[("x", &row(x)?)],
+            &[("prior", &carry), ("history", &cache)],
+        )?;
+        cache = out.state("extended")?.clone();
+        carry = out.state("next")?.clone();
+    }
+    assert!(!s.has_tensor_projection());
+    assert_eq!(counts.calls(), (1, 0, 2));
+    let [k, v] = cache.export()?;
+    assert_eq!(k.to_vec_f32(), [-0.5, 1., 3.5, 7.]);
+    assert_eq!(v.to_vec_f32(), [0., 0., 4., 6.]);
+    let tuple = carry.export_fields()?;
+    // First context is zero so the second query gives equal weights.
+    assert_eq!(tuple[0].1.to_vec_f32(), [2., 3.]);
+    assert_eq!(tuple[1].1.to_vec_f32(), [4., 6.]);
     Ok(())
 }
