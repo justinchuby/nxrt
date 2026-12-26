@@ -9,7 +9,7 @@ use crate::{
     builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     nn::{Activation, LayerNorm, Linear, read_parameter},
 };
-use nxrt_ir::{Attribute, DataType, Graph};
+use nxrt_ir::{Attribute, DataType, Dim, Graph};
 use std::num::NonZeroUsize;
 
 const FLOAT: DataType = DataType::Float32;
@@ -33,12 +33,6 @@ pub struct PromptPixelDecoder {
 impl PromptPixelDecoder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let width = self.width.get();
-        let heads = self.heads.get();
-        let c = i64::try_from(width).ok()
-            .filter(|_| width.is_multiple_of(8) && width.is_multiple_of(heads))
-            .ok_or_else(|| MobiusError::InvalidArgument(
-                "prompt pixel decoder width must fit Int64 and be divisible by eight and by the number of heads".into(),
-            ))?;
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let height = graph.symbol("height")?;
@@ -53,26 +47,52 @@ impl PromptPixelDecoder {
         let queries = graph.input("decoder_queries", FLOAT, vec![batch, queries, width.into()])?;
         let prompt = graph.input("prompt_features", FLOAT, vec![batch, tokens, width.into()])?;
         let mask = graph.input("prompt_mask", DataType::Bool, vec![batch, tokens])?;
-        let skips = (0..self.stages.len())
+        let skips = self.skip_inputs(&mut graph, batch)?;
+        let [masks, semantic] =
+            self.forward(&mut graph.ops(), &image, queries, &prompt, &mask, &skips)?;
+        graph.output("pred_masks", &masks)?;
+        graph.output("semantic_seg", &semantic)?;
+        graph.finish()
+    }
+
+    pub(super) fn skip_inputs(&self, graph: &mut GraphBuilder, batch: Dim) -> Result<Vec<Value>> {
+        (0..self.stages.len())
             .map(|i| {
                 let h = graph.symbol(&format!("skip_height_{i}"))?;
                 let w = graph.symbol(&format!("skip_width_{i}"))?;
                 graph.input(
                     &format!("skip_features.{i}"),
                     FLOAT,
-                    vec![batch, width.into(), h, w],
+                    vec![batch, self.width.get().into(), h, w],
                 )
             })
-            .collect::<Result<Vec<_>>>()?;
-        let mut op = graph.ops();
-        let shape = op.shape(&image)?;
-        let rows = op.reshape_to(&image, &[0, -1, c])?;
-        let query = self.prompt_norm.forward(&mut op, rows.clone())?;
-        let keep = key_visibility(&mut op, &mask)?;
-        let bias = additive_mask(&mut op, &keep)?;
+            .collect()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        image: &Value,
+        queries: Value,
+        prompt: &Value,
+        mask: &Value,
+        skips: &[Value],
+    ) -> Result<[Value; 2]> {
+        let width = self.width.get();
+        let heads = self.heads.get();
+        let c = i64::try_from(width).ok()
+            .filter(|_| width.is_multiple_of(8) && width.is_multiple_of(heads) && skips.len() == self.stages.len())
+            .ok_or_else(|| MobiusError::InvalidArgument(
+                "prompt pixel decoder requires an Int64 width divisible by eight and by the number of heads, and one skip per stage".into(),
+            ))?;
+        let shape = op.shape(image)?;
+        let rows = op.reshape_to(image, &[0, -1, c])?;
+        let query = self.prompt_norm.forward(op, rows.clone())?;
+        let keep = key_visibility(op, mask)?;
+        let bias = additive_mask(op, &keep)?;
         let update = self.prompt_attention.forward(
-            &mut op,
-            [&query, &prompt, &prompt],
+            op,
+            [&query, prompt, prompt],
             heads as i64,
             Some(&bias),
         )?;
@@ -80,17 +100,15 @@ impl PromptPixelDecoder {
         let pixels = op.onnx("Reshape", &[(&rows).into(), (&shape).into()], &[])?;
         let mut pixels = op.transpose(&pixels, &[0, 3, 1, 2])?;
         for (i, (stage, skip)) in self.stages.iter().zip(skips).enumerate() {
-            pixels = op.with_scope(format!("stages/{i}"), |op| {
-                stage.forward(op, &pixels, &skip)
-            })?;
+            pixels = op.with_scope(format!("stages/{i}"), |op| stage.forward(op, &pixels, skip))?;
         }
-        let instances = conv(&mut op, &pixels, &self.instance, 0)?;
-        let semantic = conv(&mut op, &pixels, &self.semantic, 0)?;
+        let instances = conv(op, &pixels, &self.instance, 0)?;
+        let semantic = conv(op, &pixels, &self.semantic, 0)?;
         let mut embeddings = queries;
         for (i, layer) in self.mask_embedder.iter().enumerate() {
-            embeddings = layer.forward(&mut op, embeddings)?;
+            embeddings = layer.forward(op, embeddings)?;
             if i < 2 {
-                embeddings = Activation::Relu.forward(&mut op, embeddings)?;
+                embeddings = Activation::Relu.forward(op, embeddings)?;
             }
         }
         let masks = op.onnx(
@@ -98,9 +116,7 @@ impl PromptPixelDecoder {
             &[(&embeddings).into(), (&instances).into()],
             &[("equation", Attribute::String(b"bqc,bchw->bqhw".to_vec()))],
         )?;
-        graph.output("pred_masks", &masks)?;
-        graph.output("semantic_seg", &semantic)?;
-        graph.finish()
+        Ok([masks, semantic])
     }
 }
 

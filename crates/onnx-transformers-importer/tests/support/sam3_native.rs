@@ -1,6 +1,7 @@
 use super::*;
 use onnx_transformers_importer::import_sam3_detr_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
+use onnx_transformers_importer::import_sam3_image_head_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::{
@@ -887,6 +888,189 @@ fn sam3_mask_decoder_uses_floor_resize_skip_and_separate_readouts() {
         &norm.map(|x| 2. * x + 0.5),
         "SAM3 semantic projection",
     );
+}
+
+#[test]
+fn sam3_image_head_returns_final_normalized_corners_and_logits() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3","vision_config":{"scale_factors":[2.,1.]},
+        "detr_encoder_config":{"hidden_size":8,"intermediate_size":8,"num_attention_heads":2,"num_layers":1},
+        "detr_decoder_config":{"hidden_size":8,"intermediate_size":8,"num_attention_heads":2,"num_layers":2,"num_queries":2},
+        "mask_decoder_config":{"hidden_size":8,"num_attention_heads":2,"num_upsampling_stages":0}});
+    let mut tensors = Vec::new();
+    let mut put = |name: String, shape: &[usize], val: f32| {
+        tensors.push(SourceTensor {
+            name,
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: val.to_le_bytes().repeat(shape.iter().product()),
+        });
+    };
+    let mut roles = Vec::<(String, Vec<usize>, f32)>::new();
+    let mut affine = |name: String, dims: Vec<usize>, bias: f32| {
+        let out = dims[0];
+        roles.push((format!("{name}.weight"), dims, 0.));
+        roles.push((format!("{name}.bias"), vec![out], bias));
+    };
+    let attention = |add: &mut dyn FnMut(String, Vec<usize>, f32), name: &str| {
+        for role in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            add(format!("{name}.{role}"), vec![8, 8], 0.);
+        }
+    };
+    let mut norms = Vec::new();
+    for (component, count) in [("detr_encoder", 1), ("detr_decoder", 2)] {
+        for i in 0..count {
+            let stem = format!("{component}.layers.{i}");
+            attention(&mut affine, &format!("{stem}.self_attn"));
+            let (cross, norm): (&[&str], &[&str]) = if component == "detr_encoder" {
+                (
+                    &["cross_attn"],
+                    &["layer_norm1", "layer_norm2", "layer_norm3"],
+                )
+            } else {
+                (
+                    &["text_cross_attn", "vision_cross_attn"],
+                    &[
+                        "self_attn_layer_norm",
+                        "text_cross_attn_layer_norm",
+                        "vision_cross_attn_layer_norm",
+                        "mlp_layer_norm",
+                    ],
+                )
+            };
+            for name in cross {
+                attention(&mut affine, &format!("{stem}.{name}"));
+            }
+            for n in norm {
+                norms.push(format!("{stem}.{n}"));
+            }
+            for fc in ["fc1", "fc2"] {
+                affine(format!("{stem}.mlp.{fc}"), vec![8, 8], 0.);
+            }
+        }
+    }
+    for (name, input, out, n, bias) in [
+        ("ref_point_head", 16, 8, 2, 0.),
+        ("box_rpb_embed_x", 2, 2, 2, 0.),
+        ("box_rpb_embed_y", 2, 2, 2, 0.),
+        ("box_head", 8, 4, 3, 0.5),
+        ("presence_head", 8, 1, 3, 2.),
+    ] {
+        for i in 1..=n {
+            affine(
+                format!("detr_decoder.{name}.layer{i}"),
+                vec![if i == n { out } else { 8 }, if i == 1 { input } else { 8 }],
+                if i == n { bias } else { 0. },
+            );
+        }
+    }
+    for (name, bias) in [
+        ("text_mlp.layer1", 0.),
+        ("text_mlp.layer2", 0.),
+        ("text_proj", 1.),
+        ("query_proj", 1.),
+    ] {
+        affine(format!("dot_product_scoring.{name}"), vec![8, 8], bias);
+    }
+    attention(&mut affine, "mask_decoder.prompt_cross_attn");
+    for i in 0..3 {
+        affine(
+            format!("mask_decoder.mask_embedder.layers.{i}"),
+            vec![8, 8],
+            if i == 2 { 0.5 } else { 0. },
+        );
+    }
+    affine(
+        "mask_decoder.instance_projection".into(),
+        vec![8, 8, 1, 1],
+        1.,
+    );
+    affine(
+        "mask_decoder.semantic_projection".into(),
+        vec![1, 8, 1, 1],
+        -0.25,
+    );
+    for n in [
+        "detr_decoder.output_layer_norm",
+        "detr_decoder.presence_layer_norm",
+        "dot_product_scoring.text_mlp_out_norm",
+        "mask_decoder.prompt_cross_attn_norm",
+    ] {
+        norms.push(n.into());
+    }
+    for n in norms {
+        put(format!("{n}.weight"), &[8], 1.);
+        put(format!("{n}.bias"), &[8], 0.);
+    }
+    for (name, shape, val) in roles {
+        put(name, &shape, val);
+    }
+    for (name, shape) in [
+        ("query_embed.weight", &[2, 8][..]),
+        ("reference_points.weight", &[2, 4]),
+        ("presence_token.weight", &[1, 8]),
+    ] {
+        put(format!("detr_decoder.{name}"), shape, 0.);
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_image_head_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let image = Tensor::from_f32(&[1, 8, 2, 3], &[0.; 48]).unwrap();
+    let prompt = Tensor::from_f32(&[1, 2, 8], &[0.; 16]).unwrap();
+    let mask = Tensor::from_raw(DataType::Bool, vec![1, 2], &[1, 0]).unwrap();
+    let mut native = session(m.graph, m.weights, "none");
+    let out = native
+        .run(&[
+            ("vision_features", &image),
+            ("vision_positions", &image),
+            ("prompt_features", &prompt),
+            ("prompt_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(
+        native
+            .outputs()
+            .iter()
+            .map(|x| x.name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "pred_masks",
+            "pred_boxes",
+            "pred_logits",
+            "presence_logits",
+            "semantic_seg"
+        ]
+    );
+    assert_eq!(
+        out.iter().map(|x| x.shape.as_slice()).collect::<Vec<_>>(),
+        [
+            &[1, 2, 2, 3][..],
+            &[1, 2, 4],
+            &[1, 2],
+            &[1, 1],
+            &[1, 1, 2, 3]
+        ]
+    );
+    let box_size = 1. / (1. + (-1f32).exp());
+    near(&out[0].to_vec_f32(), &[4.; 12], "composed masks");
+    near(
+        &out[1].to_vec_f32(),
+        &[
+            box_size * 0.5,
+            box_size * 0.5,
+            box_size * 1.5,
+            box_size * 1.5,
+        ]
+        .repeat(2),
+        "composed corner boxes",
+    );
+    near(&out[2].to_vec_f32(), &[8f32.sqrt(); 2], "composed logits");
+    near(&out[3].to_vec_f32(), &[2.], "composed presence");
+    near(&out[4].to_vec_f32(), &[-0.25; 6], "composed semantic");
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {
