@@ -181,7 +181,7 @@ impl RegionSelector {
         graph: &Graph,
         node_id: NodeId,
         topo_index: usize,
-        workload_class: WorkloadClass,
+        workload_class: impl FnOnce() -> WorkloadClass,
     ) -> bool {
         match self {
             Self::Nodes(ids) => ids.contains(&node_id),
@@ -199,7 +199,7 @@ impl RegionSelector {
                 is_producer || is_consumer
             }
             Self::TopologicalSlice { start, end } => topo_index >= *start && topo_index < *end,
-            Self::Workload(class) => *class == workload_class,
+            Self::Workload(class) => *class == workload_class(),
         }
     }
 }
@@ -728,6 +728,12 @@ pub(crate) struct SessionRegionPlanning<'a> {
     pub(crate) compare_unpinned_covers: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionRegionScope {
+    General,
+    AuthoredHostPins,
+}
+
 struct PricedRegionCover {
     plan: HeterogeneousPlan,
     cost: LoweredCoverCost,
@@ -927,25 +933,24 @@ impl HardPlacementConstraints<'_> {
         graph: &Graph,
         node: NodeId,
         topo_index: usize,
-        workload: WorkloadClass,
+        mut workload: impl FnMut() -> WorkloadClass,
     ) -> Option<(EpId, String)> {
         self.pins
             .iter()
             .rev()
-            .find(|(selector, _)| selector.matches(graph, node, topo_index, workload))
+            .find(|(selector, _)| selector.matches(graph, node, topo_index, &mut workload))
             .map(|(selector, ep)| (*ep, selector.describe()))
     }
 
     fn resolve_pins(
         &self,
         graph: &Graph,
-        analyses: &HashMap<NodeId, NodeWorkloadAnalysis>,
+        mut workload: impl FnMut(NodeId) -> WorkloadClass,
     ) -> Result<HashMap<NodeId, (EpId, String)>> {
         let mut pinned = HashMap::new();
         if !self.pins.is_empty() {
             for (index, node) in graph.topological_order()?.into_iter().enumerate() {
-                if let Some(pin) = self.pin_for(graph, node, index, analyses[&node].workload_class)
-                {
+                if let Some(pin) = self.pin_for(graph, node, index, || workload(node)) {
                     pinned.insert(node, pin);
                 }
             }
@@ -1268,48 +1273,6 @@ impl PlacementPlanner {
         Self::resolve_hard_constraints(&self.control, &known_eps)
     }
 
-    pub(super) fn authored_host_pin_requires_cover(&self, graph: &Graph) -> Result<bool> {
-        if self.control.require_exclusive.is_some()
-            || !self.has_supported_region_cover_preferences()
-            || !graph.subgraphs().is_empty()
-            || !self.candidates.iter().all(|candidate| {
-                candidate.provider.device_id().is_host_accessible()
-                    && resident_device_plugin(candidate.provider.as_ref()).is_none()
-            })
-        {
-            return Ok(false);
-        }
-        let constraints = self.hard_constraints()?;
-        if constraints.pins.is_empty() || !constraints.pins_use_source_node_ids() {
-            return Ok(false);
-        }
-        let compile_only: HashSet<_> = self
-            .candidates
-            .iter()
-            .filter(|candidate| compile_only_host_compiler(candidate.provider.as_ref()))
-            .map(|candidate| candidate.ep)
-            .collect();
-        if compile_only.is_empty()
-            || !crate::hetero::is_plain_region_source(graph)
-            || constraints.validate_source(graph).is_err()
-        {
-            return Ok(false);
-        }
-        // Only effective node-ID pins count: a phase pin can override the
-        // same source node's base assignment.
-        let mut seen = HashSet::new();
-        for (selector, ep) in constraints.pins.iter().rev().copied() {
-            if let RegionSelector::Nodes(ids) = selector {
-                for &id in ids {
-                    if seen.insert(id) && compile_only.contains(ep) {
-                        return Ok(true);
-                    }
-                }
-            }
-        }
-        Ok(false)
-    }
-
     pub(super) fn controlled_compile_only_host_cohort<'a>(
         providers: &'a crate::ExecutionProviderOrder,
         control: &PlacementControl,
@@ -1511,8 +1474,8 @@ impl PlacementPlanner {
         let pinned_nodes = if hard.pins.is_empty() {
             HashMap::new()
         } else {
-            let analysis = analyze_graph(graph, self.control.phase);
-            hard.resolve_pins(graph, &analysis.nodes)?
+            let analysis = std::cell::LazyCell::new(|| analyze_graph(graph, self.control.phase));
+            hard.resolve_pins(graph, |node| analysis.nodes[&node].workload_class)?
         };
         Ok(HostCoverConstraints { hard, pinned_nodes })
     }
@@ -1522,6 +1485,10 @@ impl PlacementPlanner {
             || (self.candidates.len() == 1 && graph.nodes().values().any(executor_owns_node))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Cold cover discovery shares source, controls, and the caller's preparation and budget"
+    )]
     fn try_plan_controlled_region_cover(
         &self,
         graph: &Graph,
@@ -1530,6 +1497,7 @@ impl PlacementPlanner {
         effective_budgets: &HashMap<EpId, Option<u64>>,
         providers: &[ProviderPlacement],
         context: SessionRegionPlanning<'_>,
+        scope: SessionRegionScope,
     ) -> Result<Option<PricedRegionCover>> {
         let caller_byte_ceilings = self.has_caller_byte_ceilings();
         if !self.has_supported_region_cover_preferences() {
@@ -1541,6 +1509,10 @@ impl PlacementPlanner {
         // session ingress and the selected provider still validate semantics.
         source.normalize_domains();
         let plain_source = crate::hetero::is_plain_region_source(&source);
+        let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
+        if authored_host_pins && !plain_source {
+            return Ok(None);
+        }
         let unprepared_source =
             plain_source || crate::hetero::can_skip_closed_provider_leaf_discovery(&source);
         let fixed_budget_geometry =
@@ -1583,20 +1555,18 @@ impl PlacementPlanner {
         let hetero_enabled = crate::session_build::hetero_placement_env_enabled(true);
         let can_compete = hetero_enabled && !restricted_allocator;
         if let Err(error) = hard.validate_source(&source) {
-            if can_compete && !caller_byte_ceilings {
+            if can_compete && !caller_byte_ceilings && !authored_host_pins {
                 return Err(error);
             }
             // Legacy function expansion can introduce the referenced ID.
             tracing::trace!(%error, "leaving pin validation to legacy placement");
             return Ok(None);
         }
-        let mut analyses =
-            (!hard.pins.is_empty()).then(|| analyze_graph(&source, self.control.phase).nodes);
-        let pinned = if let Some(analyses) = &analyses {
-            hard.resolve_pins(&source, analyses)?
-        } else {
-            HashMap::new()
-        };
+        let mut analyses = None;
+        let pinned = hard.resolve_pins(&source, |node| {
+            analyses.get_or_insert_with(|| analyze_graph(&source, self.control.phase).nodes)[&node]
+                .workload_class
+        })?;
         let unpinned = pinned.is_empty();
         let allow_homogeneous_comparison = !hetero_enabled && !restricted_allocator && unpinned;
         let whole_only = !source.subgraphs().is_empty();
@@ -1605,6 +1575,15 @@ impl PlacementPlanner {
                 && implicit_host_compiler(candidate.provider.as_ref())
         };
         let pinned_owners: BTreeSet<_> = pinned.values().map(|(ep, _)| *ep).collect();
+        let pin_requires_cover = unprepared_source
+            && !whole_only
+            && self.candidates.iter().any(|candidate| {
+                pinned_owners.contains(&candidate.ep)
+                    && compile_only_host_compiler(candidate.provider.as_ref())
+            });
+        if authored_host_pins && !pin_requires_cover {
+            return Ok(None);
+        }
         let fully_pinned = pinned.len() == source.num_nodes();
         let fixed_device_ceiling = fully_pinned
             && (caller_byte_ceilings
@@ -2064,11 +2043,6 @@ impl PlacementPlanner {
             .collect();
         let has_standalone_baseline =
             |ep| !unprepared_source || !candidates[&ep].provider.requires_closed_source_regions();
-        let pin_requires_cover = unprepared_source
-            && !whole_only
-            && pinned
-                .values()
-                .any(|&(ep, _)| compile_only_host_compiler(candidates[&ep].provider.as_ref()));
         // Fixed ownership makes other providers irrelevant. Otherwise include
         // exclusive candidates pruned by a partial pin: only caller exclusions
         // can remove a candidate from the standalone baseline.
@@ -2678,6 +2652,38 @@ impl PlacementPlanner {
         limits: &OnnxLoadLimits,
         region_planning: Option<SessionRegionPlanning<'_>>,
     ) -> Result<PlacementPlan> {
+        self.plan_with_region_scope(
+            graph,
+            weights,
+            limits,
+            region_planning,
+            SessionRegionScope::General,
+        )
+    }
+
+    pub(super) fn plan_for_authored_host_pins(
+        &self,
+        graph: &Graph,
+        limits: &OnnxLoadLimits,
+        context: SessionRegionPlanning<'_>,
+    ) -> Result<PlacementPlan> {
+        self.plan_with_region_scope(
+            graph,
+            Some(context.weights),
+            limits,
+            Some(context),
+            SessionRegionScope::AuthoredHostPins,
+        )
+    }
+
+    fn plan_with_region_scope(
+        &self,
+        graph: &Graph,
+        weights: Option<&WeightStore>,
+        limits: &OnnxLoadLimits,
+        region_planning: Option<SessionRegionPlanning<'_>>,
+        scope: SessionRegionScope,
+    ) -> Result<PlacementPlan> {
         if self.candidates.is_empty() {
             return Err(SessionError::Internal(
                 "PlacementPlanner requires at least one EpCandidate; supply one or more execution providers".into(),
@@ -2722,7 +2728,24 @@ impl PlacementPlanner {
             .collect();
 
         let region_planning = region_planning.filter(|_| {
-            self.control.shared_weight_group.is_none()
+            (scope == SessionRegionScope::General
+                || (hard.exclusive.is_none()
+                    && !graph.nodes().is_empty()
+                    && graph.subgraphs().is_empty()
+                    && provider_slots.iter().all(|slot| {
+                        slot.provider.device_id().is_host_accessible()
+                            && resident_device_plugin(slot.provider.as_ref()).is_none()
+                    })
+                    && !hard
+                        .pins
+                        .iter()
+                        .any(|(selector, _)| matches!(selector, RegionSelector::Workload(_)))
+                    && hard.pins.iter().any(|(_, ep)| {
+                        provider_slots.iter().any(|slot| {
+                            slot.ep == *ep && compile_only_host_compiler(slot.provider.as_ref())
+                        })
+                    })))
+                && self.control.shared_weight_group.is_none()
                 && nxrt_loader::ep_context_nodes(graph).next().is_none()
                 && !graph
                     .nodes()
@@ -2758,7 +2781,8 @@ impl PlacementPlanner {
                 match hard.validate_source(graph) {
                     Ok(()) => {
                         let analyses = analyze_graph(graph, phase).nodes;
-                        let pinned = hard.resolve_pins(graph, &analyses)?;
+                        let pinned =
+                            hard.resolve_pins(graph, |node| analyses[&node].workload_class)?;
                         let owner = pinned
                             .values()
                             .next()
@@ -3008,6 +3032,7 @@ impl PlacementPlanner {
                 &effective_budgets,
                 &provider_slots,
                 context,
+                scope,
             )? {
                 (
                     Some(cover.plan),
@@ -3169,7 +3194,7 @@ impl PlacementPlanner {
 
             let pinned_target = match &mut resolved_pins {
                 Some(pinned) => pinned.remove(&nid),
-                None => hard.pin_for(&planned_graph, nid, topo_idx, analysis.workload_class),
+                None => hard.pin_for(&planned_graph, nid, topo_idx, || analysis.workload_class),
             };
             let bound_owner = if let Some(cover) = &declared_cover {
                 Some(*cover.node_placement.get(&nid).ok_or_else(|| {
