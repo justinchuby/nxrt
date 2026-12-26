@@ -762,6 +762,9 @@ memory-conditioned image features using the video checkpoint's own mask
 decoder and raw skip maps. Pass `None` for propagation without new prompts.
 This graph returns selected mask logits, IoUs, tokens, and object scores;
 it does not publish state or turn raw masks into video predictions.
+Use `import_sam3_tracker_video_mask_feedback_checkpoint` to re-decode
+conditioned features with prior mask logits and optional correction clicks.
+This is not the external mask override path.
 For the initial conditioning frame, use
 `import_sam3_tracker_video_initial_masks_checkpoint` with the raw coarse
 map instead. It adds the learned no-memory embedding when `num_maskmem`

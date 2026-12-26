@@ -39,7 +39,7 @@ use onnx_transformers_importer::{
     import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
     import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_initial_masks_checkpoint,
-    import_sam3_tracker_video_masks_checkpoint,
+    import_sam3_tracker_video_mask_feedback_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_tracker_pointer_packing_checkpoint,
@@ -3086,6 +3086,16 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
         );
     }
     check_sam3_mask_feedback(&path, &pixels, &image, &fine, &mid, &pos);
+    let video_path = root.path().join("video_feedback");
+    fs::create_dir(&video_path).unwrap();
+    let mut video = cfg.clone();
+    video["model_type"] = json!("sam3_tracker_video");
+    video["architectures"] = json!(["Sam3TrackerVideoModel"]);
+    video["image_size"] = json!(4);
+    video["mask_decoder_config"]["model_type"] = json!("sam3_tracker_video_mask_decoder");
+    video["prompt_encoder_config"]["model_type"] = json!("sam3_tracker_video_prompt_encoder");
+    write_checkpoint(&video_path, &video, &tensors, true);
+    check_sam3_video_mask_feedback(&path, &video_path, [&image, &fine, &mid]);
     cfg["vision_config"]["backbone_feature_sizes"][2] = json!([3, 3]);
     fs::write(path.join("config.json"), cfg.to_string()).unwrap();
     let error = import_sam3_tracker_image_masks_checkpoint(
@@ -3231,6 +3241,66 @@ fn check_sam3_mask_feedback(
                 assert_eq!(actual.shape, expected.shape);
                 near(&actual.to_vec_f32(), &expected.to_vec_f32(), label);
             }
+        }
+    }
+}
+
+fn check_sam3_video_mask_feedback(
+    image_path: &Path,
+    video_path: &Path,
+    [image, fine, middle]: [&Tensor; 3],
+) {
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    let logits = Tensor::from_f32(&[2, 1, 13, 17], &[0.75; 442]).unwrap();
+    let points = Tensor::from_f32(&[2, 1, 1, 2], &[0., 1., 1., 0.]).unwrap();
+    let labels = Tensor::from_i64(&[2, 1, 1], &[1, 0]).unwrap();
+    for mode in [None, Some(Sam3TrackerSparsePrompts::Points)] {
+        let reference = import_sam3_tracker_mask_feedback_checkpoint(
+            image_path,
+            admission.clone(),
+            mode,
+            false,
+            options,
+        )
+        .unwrap();
+        let video = import_sam3_tracker_video_mask_feedback_checkpoint(
+            video_path,
+            admission.clone(),
+            mode,
+            false,
+            options,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(
+            video
+                .weights
+                .named_initializer("prompt_encoder.no_mask_embed.weight")
+                .is_none()
+        );
+        let mut feeds = vec![
+            ("image_embeddings", image),
+            ("high_res_features.0", fine),
+            ("high_res_features.1", middle),
+            ("input_masks", &logits),
+        ];
+        if mode.is_some() {
+            feeds.extend([("input_points", &points), ("input_labels", &labels)]);
+        }
+        let expected = session(reference.graph, reference.weights, "none")
+            .run(&feeds)
+            .unwrap();
+        let actual = session(video.graph, video.weights, "none")
+            .run(&feeds)
+            .unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(expected) {
+            assert_eq!(actual.shape, expected.shape);
+            near(
+                &actual.to_vec_f32(),
+                &expected.to_vec_f32(),
+                "Tracker Video explicit mask feedback",
+            );
         }
     }
 }

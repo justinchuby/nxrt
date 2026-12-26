@@ -289,9 +289,35 @@ pub fn import_sam3_tracker_mask_feedback_checkpoint(
     multimask_output: bool,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_mask_feedback(directory, admission, mode, multimask_output, options, false)
+}
+
+/// Refine Tracker Video masks using the prior low-resolution mask logits
+/// (`input_masks`, Float32 `[batch, 1, H, W]`) and optional sparse prompts.
+/// Feed the current memory-conditioned coarse map and raw high-resolution
+/// skips. This is a decoder correction, not an external ground-truth mask
+/// override, and does not publish a new frame-bank version.
+pub fn import_sam3_tracker_video_mask_feedback_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
+    import_mask_feedback(directory, admission, mode, multimask_output, options, true)
+}
+
+fn import_mask_feedback(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+    video: bool,
+) -> Result<ImportedSam3TrackerMaskDecoder> {
     let bytes = vision_config(directory, options)?;
-    let config = read_config(&bytes)?;
-    let prompt_config = read_prompt_config(&bytes)?;
+    let config = read_config_for(&bytes, video)?;
+    let prompt_config = read_prompt_config_for(&bytes, video)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let prompts = prompt_config.bind_sparse(&source)?;
     let dense = prompt_config.bind_dense(&source)?;
@@ -307,7 +333,11 @@ pub fn import_sam3_tracker_mask_feedback_checkpoint(
     )
     .context("compose SAM3 tracker mask feedback and decode selected masks")?;
     let (artifact, weights) = bind_component(
-        "sam3_tracker_mask_feedback",
+        if video {
+            "sam3_tracker_video_mask_feedback"
+        } else {
+            "sam3_tracker_mask_feedback"
+        },
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
