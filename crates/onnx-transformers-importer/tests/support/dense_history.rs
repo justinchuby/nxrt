@@ -57,6 +57,13 @@ fn one_padding_feed_covers_full_and_local_history_without_changing_appends() -> 
         &graph.value(masks[0]).tensor_shape().unwrap()[1..3],
         &[1.into(), 1.into()]
     );
+    run_left_padded(imported, &model)
+}
+
+fn run_left_padded(
+    imported: onnx_transformers_importer::ImportedDenseHistory,
+    model: &oracle::Fixture,
+) -> anyhow::Result<()> {
     let owner = KvOwner::dense(16.try_into()?);
     let mut session = InvocationSession::new(
         imported.graph,
@@ -64,7 +71,7 @@ fn one_padding_feed_covers_full_and_local_history_without_changing_appends() -> 
         ExecutionProviderOrder::new(cpu_allocator()),
         &[("past.0", owner.clone()), ("past.1", owner)],
     )?;
-    let mut past = empty_history(&session, &model)?;
+    let mut past = empty_history(&session, model)?;
     // Ignore the first two physical keys. Logical positions of the other
     // tokens agree with a separate replay that never sees the padding.
     for (start, end) in [(0, 4), (4, 5)] {
@@ -135,6 +142,14 @@ pub(super) fn check_key_bias(
     options: ImportOptions,
     fixture: &oracle::Fixture,
 ) -> anyhow::Result<()> {
+    let padded = import_dense_with_history_checkpoint(
+        directory,
+        Arc::new(Admission::default()),
+        options,
+        None,
+        Some("valid_keys"),
+    )?;
+    run_left_padded(padded, fixture)?;
     let imported = import_dense_with_history_checkpoint(
         directory,
         Arc::new(Admission::default()),

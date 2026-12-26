@@ -70,10 +70,11 @@ impl RowGroup {
                         } => {
                             group.inputs.push(query);
                             if let Some(id) = mask {
-                                if plan.key_scale(id).is_some() {
+                                if plan.key_bias(id).is_some() {
                                     group.biases.push(id);
-                                } else {
-                                    group.inputs.push(id);
+                                }
+                                if let Some(input) = plan.score_input(id) {
+                                    group.inputs.push(input);
                                 }
                             }
                             group.outputs.push(output);
@@ -143,7 +144,9 @@ impl RowGroup {
         // coverage check rejects unused reads. A second stage or public
         // output needing any intermediate would claim the same nodes twice.
         let observed = self.successor.unwrap_or(self.history);
-        let bias_nodes = g.nodes_until(&self.biases, |id| observed.ports().contains(&id));
+        let bias_nodes = g.nodes_until(&self.biases, |id| {
+            observed.ports().contains(&id) || self.inputs.contains(&id)
+        });
         let bias_count = bias_nodes.len();
         nodes.extend(bias_nodes);
         if nodes.iter().any(|&id| !claimed.insert(id)) {

@@ -13,6 +13,7 @@ mod embedded;
 enum Edges {
     Sequential,
     MixedBias,
+    MaskedBias,
     Sinks,
     Padding(DataType),
     ReadBack,
@@ -117,14 +118,21 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
                 ..Default::default()
             };
             next.attention_with_options(&mut op, &q, options, Some(&bias))?
-        } else if matches!(edges, Edges::Sinks | Edges::Padding(_)) {
+        } else if matches!(edges, Edges::Sinks | Edges::Padding(_) | Edges::MaskedBias) {
             use nxrt_ir::{Attribute, state::KvScoreMode};
             use nxrt_mobius::builder::Input;
+            let scores_mask = if matches!(edges, Edges::MaskedBias) {
+                let bias = nxrt_mobius::nn::LinearDistanceBias::new(vec![-0.25, 0.5])?
+                    .for_history(&mut op, &next)?;
+                nxrt_mobius::nn::PositionMaskValue::restrict_bias(&mut op, bias, Some(&mask))?
+            } else {
+                mask.clone()
+            };
             let [y, scores] = next.attention_with_scores(
                 &mut op,
                 &q,
                 Default::default(),
-                Some(&mask),
+                Some(&scores_mask),
                 KvScoreMode::Masked,
             )?;
             let lse = op.onnx(
@@ -287,6 +295,11 @@ fn two_biased_layers_around_a_masked_layer_keep_history_in_pages() -> anyhow::Re
 #[test]
 fn sink_gates_feed_the_next_layers_projections_without_exporting_history() -> anyhow::Result<()> {
     compare_scored_layers(Edges::Sinks)
+}
+
+#[test]
+fn shared_visibility_with_version_local_bias_and_normalizers_stays_paged() -> anyhow::Result<()> {
+    compare_scored_layers(Edges::MaskedBias)
 }
 
 #[test]

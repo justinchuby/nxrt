@@ -23,6 +23,27 @@ enum PositionMaskKind {
     Additive(Value),
 }
 impl PositionMaskValue {
+    /// Apply visibility to additive scores without changing the positions
+    /// of later keys. Hidden keys contribute no softmax mass.
+    pub fn restrict_bias(
+        op: &mut OpBuilder<'_>,
+        bias: Value,
+        keep: Option<&Value>,
+    ) -> Result<Value> {
+        if !op
+            .type_info(&bias)?
+            .is_some_and(|ty| ty.dtype == DataType::Float32)
+        {
+            return Err(invalid(
+                "supply an FP32 additive bias before applying key visibility",
+            ));
+        }
+        let Some(keep) = keep else { return Ok(bias) };
+        let scores = Self {
+            kind: PositionMaskKind::Additive(bias),
+        };
+        Ok(scores.intersect(op, keep.clone())?.into_value())
+    }
     pub fn into_value(self) -> Value {
         match self.kind {
             PositionMaskKind::Boolean(value) | PositionMaskKind::Additive(value) => value,
@@ -226,15 +247,7 @@ impl Module for PositionCausalMask {
             }),
             Some(bias) => {
                 let bias = bias.forward_layout(op, &query, &key)?;
-                let value = op.onnx(
-                    "Where",
-                    &[
-                        (&valid).into(),
-                        (&bias).into(),
-                        Input::F32(f32::NEG_INFINITY),
-                    ],
-                    &[],
-                )?;
+                let value = PositionMaskValue::restrict_bias(op, bias, Some(&valid))?;
                 Ok(PositionMaskValue {
                     kind: PositionMaskKind::Additive(value),
                 })
