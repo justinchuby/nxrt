@@ -294,11 +294,13 @@ replacement Device factory. The GPU-free
 `ordered_governed_cover_keeps_the_caller_resource_envelope` regression checks
 this path separately, including rejection of a different Host context in the
 same resource domain.
-The `governed_rocm_orders_device_regions_around_a_listed_host` fixture checks the
-listed-CPU route against Native CPU on a real ROCm device, including both
-transfers and lease retirement. A GPU-free fixture checks the same placement
-trigger and preserves the mixed opt-out, exact context matching, and explicit
-whole fallback. Its Device regions use ordinary compute and flush, not batching.
+The built-in ROCm and listed-CPU mixed-cover fixtures compare both routes
+against Native CPU on a real ROCm device. They verify the two cross-provider
+edges, changed-input execution, and that returned Host outputs remain valid
+after the lane and session are dropped. The governed fixture also checks
+Device lease retirement. Both routes stay eager. A GPU-free fixture checks
+the ordered placement trigger, mixed opt-out, exact context matching, and
+explicit whole fallback.
 
 Plain sources can use the default ONNX and `ai.onnx.ml` domains without
 model-local function calls or runtime artifacts. Unused function declarations
