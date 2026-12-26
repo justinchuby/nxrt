@@ -68,12 +68,10 @@ impl<'a> KvRowMask<'a> {
 /// Required score capabilities in addition to scale, softcap and visibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvScoreKind {
-    /// A Boolean input shared by all query heads.
-    SharedVisibility,
-    /// The Boolean head axis can vary.
-    HeadVisibility,
-    /// Broadcast FP32 terms after capping.
-    Additive,
+    /// The head axis is shared only when the graph proves it is one.
+    Visibility { shared_heads: bool },
+    /// FP32 terms after capping, with the same head broadcast contract.
+    Additive { shared_heads: bool },
     /// Chronological key index times the query head's slope after capping.
     Linear,
     /// Linear bias restricted by a broadcast Boolean visibility operand.
@@ -196,12 +194,10 @@ impl ScoreSource {
                 return None;
             }
             let operand = g.value(id);
+            let shared_heads = operand.tensor_shape()?.get(1)?.as_static() == Some(1);
             let kind = match operand.tensor_dtype()? {
-                DataType::Bool if operand.tensor_shape()?[1].as_static() == Some(1) => {
-                    KvScoreKind::SharedVisibility
-                }
-                DataType::Bool => KvScoreKind::HeadVisibility,
-                DataType::Float32 => KvScoreKind::Additive,
+                DataType::Bool => KvScoreKind::Visibility { shared_heads },
+                DataType::Float32 => KvScoreKind::Additive { shared_heads },
                 _ => return None,
             };
             return Some(Self::Mask {

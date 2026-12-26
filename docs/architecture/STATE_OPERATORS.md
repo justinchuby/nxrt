@@ -3351,10 +3351,20 @@ so a right bound cannot exclude any additional keys.
 
 All readers without explicit masks share ONNX `nonpad_kv_seqlen`, one
 INT64 per query uploaded once per bound batch. A different left window
-changes an Attention attribute without creating a mask. Only a reader
-with explicit holes needs a Boolean row intersected with its window and
-live prefix. Both paths can use Drift indexed reads. Use `InvocationSession`
-for head-specific visibility, score biases or a log normalizer.
+changes an Attention attribute without creating a mask.
+
+An explicit Boolean visibility row or FP32 additive bias uses the reader's
+own binding. Host staging intersects the operand with the window and live
+prefix directly in that binding. Hidden keys receive false or negative
+infinity. The bias applies after softcap. This keeps later tokens in the
+same frozen fork invisible to an earlier query.
+
+The graph determines the budget. A singleton head axis uses one row per
+query. An explicit per-head or symbolic axis reserves all query heads.
+For a symbolic axis each token can supply either one row or one per head.
+The private binding spans the configured page capacity, so prefer length
+and window attributes when they describe the visibility exactly.
+Use `InvocationSession` for computed score rules or a log normalizer.
 
 Identical compiled policies reuse one set of bindings serially. Different
 policies run in one graph with shared page views, one Q per distinct graph
