@@ -1,13 +1,9 @@
-use super::{
-    Edge, invalid,
-    sequence::{StateNames, fixed_port, replacement},
-};
+use super::{BundleField, BundleSpec, StateBundle, invalid};
 use crate::{
     Result,
     builder::{GraphBuilder, Input, OpBuilder, Value},
 };
 use nxrt_ir::{Attribute, DataType};
-use nxrt_metadata::ScalarValue;
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Copy, Debug)]
@@ -28,7 +24,7 @@ pub struct WindowSpec {
 /// A bounded overlap buffer plus its sample cursor, next origin and EOS flag.
 #[derive(Clone, Debug)]
 pub struct WindowState {
-    edge: Edge<4>,
+    edge: StateBundle,
     spec: WindowSpec,
 }
 
@@ -42,48 +38,43 @@ pub struct WindowOutput {
 }
 
 impl GraphBuilder {
-    /// Input/output names are prefixes for the overlap, cursor, origin and EOS ports.
-    pub fn window_state_input(
-        &mut self,
-        names: StateNames<'_>,
-        spec: WindowSpec,
-    ) -> Result<WindowState> {
+    /// Declare one checkpoint for a stream with the specified width and hop.
+    pub fn window_state_input(&mut self, name: &str, spec: WindowSpec) -> Result<WindowState> {
         if spec.hop > spec.width || spec.width.get() > i64::MAX as usize / 2 {
             return Err(invalid(format!(
                 "streaming window requires 1 <= hop <= width <= INT64_MAX/2; got hop {} and width {}",
                 spec.hop, spec.width
             )));
         }
-        let port = |suffix, dtype, shape, initial| {
-            fixed_port(
-                &format!("{}.{suffix}", names.input),
-                &format!("{}.{suffix}", names.output),
-                dtype,
-                shape,
-                None,
-                Some(initial),
-            )
+        // Hop determines which origins are reachable. Tail policy changes
+        // only the final emitted frames, so both policies can resume a prefix.
+        let scalar = |name: &str, dtype| BundleField {
+            name: name.into(),
+            dtype,
+            shape: vec![],
         };
-        let group = replacement(names.group);
-        let edge = self.declare(
-            group,
-            [
-                port(
-                    "overlap",
-                    DataType::Float32,
-                    vec![(spec.width.get() - 1).into()],
-                    ScalarValue::Float(0.),
-                ),
-                port("cursor", DataType::Int64, vec![], ScalarValue::Integer(0)),
-                port("origin", DataType::Int64, vec![], ScalarValue::Integer(0)),
-                port("ended", DataType::Bool, vec![], ScalarValue::Bool(false)),
-            ],
+        let edge = self.bundle_input(
+            name,
+            BundleSpec {
+                schema: format!("pkg.nxrt.window.v1.w{}.h{}", spec.width, spec.hop),
+                fields: vec![
+                    BundleField {
+                        name: "overlap".into(),
+                        dtype: DataType::Float32,
+                        shape: vec![(spec.width.get() - 1).into()],
+                    },
+                    scalar("cursor", DataType::Int64),
+                    scalar("origin", DataType::Int64),
+                    scalar("ended", DataType::Bool),
+                ],
+            },
         )?;
         Ok(WindowState { edge, spec })
     }
 
-    pub fn window_state_output(&mut self, input: &WindowState, next: &WindowState) -> Result<()> {
-        self.bind(&input.edge, &next.edge)
+    /// Return a complete checkpoint. Inspect accepted before publishing it.
+    pub fn window_state_output(&mut self, name: &str, next: &WindowState) -> Result<()> {
+        self.bundle_output(name, &next.edge)
     }
 }
 
@@ -96,7 +87,6 @@ impl OpBuilder<'_> {
         state: &WindowState,
         end_of_stream: &Value,
     ) -> Result<WindowOutput> {
-        self.builder.check_write(&state.edge)?;
         for (value, dtype, rank, name) in [
             (chunk, DataType::Float32, 1, "chunk"),
             (end_of_stream, DataType::Bool, 0, "end_of_stream"),
@@ -112,7 +102,10 @@ impl OpBuilder<'_> {
         }
         let width = state.spec.width.get() as i64;
         let hop = state.spec.hop.get() as i64;
-        let [overlap, cursor, origin, ended] = &state.edge.values;
+        let fields = state.edge.read(self)?;
+        let [overlap, cursor, origin, ended] = fields.as_slice() else {
+            unreachable!("WindowState declares four fields")
+        };
         let chunk_shape = self.shape(chunk)?;
         let count = self.onnx("Gather", &[(&chunk_shape).into(), Input::I64(0)], &[])?;
         let positive_origin = self.onnx("GreaterOrEqual", &[origin.into(), Input::I64(0)], &[])?;
@@ -223,15 +216,29 @@ impl OpBuilder<'_> {
             &[("axis", Attribute::Int(0))],
         )?;
         let tail = self.onnx("Pad", &[(&tail).into(), (&pads).into()], &[])?;
+        // Dynamic pads hide the fixed extent from shape inference. A
+        // singleton overlap would broadcast without constraining that extent.
+        let tail = self.onnx(
+            "Reshape",
+            &[(&tail).into(), Input::Ints(&[width - 1])],
+            &[("allowzero", Attribute::Int(1))],
+        )?;
         let new_cursor = self.add(&safe_cursor, &used)?;
         let new_origin = self.add(&safe_origin, &advance)?;
         let new_origin = select(self, &flushing, (&new_cursor).into(), (&new_origin).into())?;
-        let next = state.edge.successor([
-            select(self, &apply, (&tail).into(), overlap.into())?,
-            select(self, &apply, (&new_cursor).into(), cursor.into())?,
-            select(self, &apply, (&new_origin).into(), origin.into())?,
-            self.onnx("Or", &[ended.into(), (&flushing).into()], &[])?,
-        ]);
+        let overlap = select(self, &apply, (&tail).into(), overlap.into())?;
+        let cursor = select(self, &apply, (&new_cursor).into(), cursor.into())?;
+        let origin = select(self, &apply, (&new_origin).into(), origin.into())?;
+        let ended = self.onnx("Or", &[ended.into(), (&flushing).into()], &[])?;
+        let next = state.edge.replace(
+            self,
+            &[
+                ("overlap", &overlap),
+                ("cursor", &cursor),
+                ("origin", &origin),
+                ("ended", &ended),
+            ],
+        )?;
         Ok(WindowOutput {
             frames,
             origins,

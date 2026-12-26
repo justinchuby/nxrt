@@ -76,6 +76,13 @@ pub struct PendingInvocation {
 }
 
 impl PendingInvocation {
+    /// Provisional outputs for the decision maker. Drop to abort. Only
+    /// publish() returns results that may be delivered to consumers.
+    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+        self.ticket.ensure_active()?;
+        Ok(&self.point.outputs)
+    }
+
     pub fn publish(self) -> Result<SlotResults> {
         self.point.publish(self.ticket)
     }

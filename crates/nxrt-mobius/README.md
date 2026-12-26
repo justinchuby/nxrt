@@ -32,15 +32,15 @@ with `transient_kv` and has no persistent feedback ports.
 
 `state` declares graph-local versions. The runtime owns storage.
 Use [native opaque state ports](../../docs/architecture/STATE_OPERATORS.md#named-invocation-without-a-manifest)
-for full-history FP32 KV, Philox streams and forward RNN, GRU and LSTM
-cells. Each LSTM step returns H and C together. The same batch symbol
+for full-history FP32 KV, Philox streams, streaming windows and forward
+RNN, GRU and LSTM cells. Each LSTM step returns H and C together. The same batch symbol
 binds the input, lengths and hidden fields. Use `NativeStateGraph::lower`
 for explicit tensor export. Keep the port map for the projected fields.
 
 For declared tensor feedback, bind each successor once and call
 `finish_component` to retain the local contract. Examples include indexed
-KV, read-only encoder KV, LinearAttention with optional per-step matrices,
-chronological causal convolution history and single-stream audio framing.
+KV, read-only encoder KV, LinearAttention with optional per-step matrices
+and chronological causal convolution history.
 Fixed KV write offsets control `TensorScatter`, while separately
 declared valid lengths control which keys attention reads. Standard sequential
 gated-delta layers bind the causal-convolution history and grouped Float32
@@ -56,8 +56,9 @@ same full key tensor feeds scoring and the declared history output.
 
 Audio framing starts at sample zero with fixed positive width and hop
 (`hop <= width`). End-of-stream is explicit, and the final incomplete frame can
-be dropped or zero padded. Observe the graph's `accepted` flag: malformed
-cursor state or input after EOS does not advance feedback or emit frames.
+be dropped or zero padded. [Stage the checkpoint](../../docs/architecture/STATE_OPERATORS.md#stream-checkpoints)
+and inspect `accepted` before publishing. A malformed cursor or new input
+after EOS returns unchanged fields and no frames.
 
 See the [GGUF importer](../onnx-gguf-importer/README.md) for executable import,
 header-only inspection, and architecture-specific source coverage.

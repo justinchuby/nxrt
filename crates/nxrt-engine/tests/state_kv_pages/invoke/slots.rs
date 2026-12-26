@@ -444,3 +444,6 @@ mod chunk;
 
 #[path = "slots/hidden.rs"]
 mod hidden;
+
+#[path = "slots/framing.rs"]
+mod framing;
