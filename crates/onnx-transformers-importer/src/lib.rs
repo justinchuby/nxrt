@@ -142,7 +142,10 @@ pub use encodec::{
     EncodecChunking, ImportedEncodecDecoder, ImportedEncodecEncoder,
     import_encodec_decoder_checkpoint, import_encodec_encoder_checkpoint,
 };
-pub use encoder::clip_text::{ImportedClipText, import_clip_text_checkpoint};
+pub use encoder::clip_text::{
+    ImportedClipText, ImportedSam3Prompt, import_clip_text_checkpoint,
+    import_sam3_prompt_checkpoint,
+};
 pub use encoder::embedding_gemma2::audio_conv::{
     EmbeddingGemma2AudioFeedForward, ImportedEmbeddingGemma2AudioAttention,
     ImportedEmbeddingGemma2AudioConv, ImportedEmbeddingGemma2AudioEncoder,
