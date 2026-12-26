@@ -2298,8 +2298,9 @@ oldest nonnegative position of the version being read. Each valid length
 must be in 1..=C. Keep these controls together with the corresponding
 snapshot when forking or restoring it.
 
-For contiguous, unpadded writes, the fixed Dense and LFM3 builders compute
-one post-write length per lane. All layers share that vector.
+For contiguous writes, fixed Dense, LFM3 and all-visible hybrid attention
+compute one post-write length per lane. Eligible layers in a graph share
+that vector.
 
 ```text
 positions [B,U] → first position ──────┬─→ TensorScatter(K,V) → full banks
@@ -2317,6 +2318,13 @@ The shared length takes 8 bytes. This compares graph operands only.
 K/V still occupy their full banks and a provider can use score scratch.
 Explicit holes can be passed separately. A circular origin or arbitrary
 position order cannot be inferred from a prefix length.
+
+Hybrid right padding uses consecutive physical positions for all U rows.
+For example, writing two real rows and two padding rows at start 5 gives
+length 9. Query 0 sees through slot 5 and query 1 through slot 6. Passing
+length 7 instead would shift both causal boundaries back by two. Only the
+real prefix advances recurrent state and the caller resumes at 7, replacing
+tentative rows. Keep this commit cursor separate from the attention length.
 
 For a single sequence, `lower_fixed_attention_prefix` verifies the
 length comes from the same positions as the linear writes, then reuses it

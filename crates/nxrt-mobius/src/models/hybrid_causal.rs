@@ -23,6 +23,38 @@ pub(super) enum IndexedCacheProfile {
     FixedDense,
 }
 
+impl IndexedCacheProfile {
+    // Dense fixed banks can omit index history only when every complete
+    // group fits the model's selection budget throughout this capacity.
+    pub(super) fn select(context: usize, dense: bool, sparse: bool) -> Self {
+        if context == 0 || i64::try_from(context).is_err() {
+            return Self::Append;
+        }
+        if dense {
+            Self::FixedDense
+        } else if sparse {
+            Self::FixedSparse
+        } else {
+            Self::Append
+        }
+    }
+    pub(super) fn fixed(self) -> bool {
+        !matches!(self, Self::Append)
+    }
+}
+
+impl HybridBackbone {
+    fn cache_profile(&self, context: usize, dense: bool, sparse: bool) -> IndexedCacheProfile {
+        IndexedCacheProfile::select(context, dense && self.fixed_qsa_eligible(context), sparse)
+    }
+
+    /// Right padding freezes recurrent state at the real prefix. It requires
+    /// fixed banks so that later writes can replace the uncommitted suffix.
+    pub fn supports_valid_tokens_for_qsa(&self, context: usize, dense: bool, sparse: bool) -> bool {
+        self.cache_profile(context, dense, sparse).fixed()
+    }
+}
+
 pub(super) struct IndexedBinding {
     cache: KvCache,
     index: Option<QsaIndexHistory>,
@@ -235,6 +267,8 @@ pub struct HybridCausalLMTask;
 impl HybridCausalLMTask {
     /// No padding/packed validity or embedding-only lexical-ID inference is
     /// implied. Rank2 text positions share the same coordinate on all mRoPE axes.
+    /// Fixed banks require consecutive absolute positions for the complete
+    /// physical chunk, including any right padding.
     #[allow(clippy::too_many_arguments)]
     pub fn build_with_extras(
         self,
@@ -263,12 +297,9 @@ impl HybridCausalLMTask {
             ));
         }
         let context = task.effective_context(g.context);
-        let fixed_qsa = prefer_fixed_qsa
-            && module.fixed_qsa_eligible(context)
-            && context <= limits.max_inline_bytes / std::mem::size_of::<i64>();
-        let fixed_sparse_qsa =
-            prefer_fixed_sparse_qsa && !fixed_qsa && context > 0 && i64::try_from(context).is_ok();
-        let fixed_kv = fixed_qsa || fixed_sparse_qsa;
+        let profile = module.cache_profile(context, prefer_fixed_qsa, prefer_fixed_sparse_qsa);
+        let fixed_kv = profile.fixed();
+        let fixed_sparse_qsa = matches!(profile, IndexedCacheProfile::FixedSparse);
         if valid_tokens_input.is_some() && !fixed_kv {
             return Err(invalid(
                 "valid_tokens prefix masking requires fixed-capacity QSA",
@@ -302,13 +333,7 @@ impl HybridCausalLMTask {
             Delta(GatedDeltaState),
             Indexed(Box<IndexedBinding>),
         }
-        let profile = if fixed_sparse_qsa {
-            IndexedCacheProfile::FixedSparse
-        } else if fixed_kv {
-            IndexedCacheProfile::FixedDense
-        } else {
-            IndexedCacheProfile::Append
-        };
+
         let mut states = Vec::new();
         let mut bindings = Vec::new();
         let mut first_key = None;
@@ -650,7 +675,7 @@ impl HybridCausalLMTask {
                     verify_outputs.push((format!("verify_ple_conv_in.{i}"), guarded));
                 }
                 if let Some(tail_in) = &trace.qsa_tail_in
-                    && !fixed_qsa
+                    && !matches!(profile, IndexedCacheProfile::FixedDense)
                 {
                     let guarded = guard_3d(&mut op, tail_in, qsa_tail_width)?;
                     verify_outputs.push((format!("verify_qsa_tail_in.{i}"), guarded));
