@@ -20,15 +20,6 @@ pub struct BoxPromptEmbedding {
 
 impl BoxPromptEmbedding {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
-        let width = i64::try_from(self.width)
-            .ok()
-            .filter(|w| *w > 0 && w % 4 == 0);
-        let roi = i64::try_from(self.roi_size).ok().filter(|&r| r > 0);
-        let (Some(width), Some(roi)) = (width, roi) else {
-            return Err(MobiusError::InvalidArgument(
-                "box prompt embedding requires positive ROI size and channel width divisible by four within Int64".into(),
-            ));
-        };
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let count = graph.symbol("boxes")?;
@@ -41,22 +32,37 @@ impl BoxPromptEmbedding {
             DataType::Float32,
             vec![batch, self.width.into(), h, w],
         )?;
-        let mut op = graph.ops();
+        let embedded = self.forward(&mut graph.ops(), &boxes, &labels, &vision)?;
+        graph.output("box_embeddings", &embedded)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        boxes: &Value,
+        labels: &Value,
+        vision: &Value,
+    ) -> Result<Value> {
+        let width = i64::try_from(self.width)
+            .ok()
+            .filter(|w| *w > 0 && w % 4 == 0);
+        let roi = i64::try_from(self.roi_size).ok().filter(|&r| r > 0);
+        let (Some(width), Some(roi)) = (width, roi) else {
+            return Err(MobiusError::InvalidArgument(
+                "box prompt embedding requires positive ROI size and channel width divisible by four within Int64".into(),
+            ));
+        };
         let axis = |op: &mut OpBuilder<'_>, i| {
             op.onnx(
                 "Gather",
-                &[(&boxes).into(), Input::I64(i)],
+                &[boxes.into(), Input::I64(i)],
                 &[("axis", Attribute::Int(2))],
             )
         };
-        let (cx, cy, bw, bh) = (
-            axis(&mut op, 0)?,
-            axis(&mut op, 1)?,
-            axis(&mut op, 2)?,
-            axis(&mut op, 3)?,
-        );
-        let h = dimension(&mut op, &vision, 2)?;
-        let w = dimension(&mut op, &vision, 3)?;
+        let (cx, cy, bw, bh) = (axis(op, 0)?, axis(op, 1)?, axis(op, 2)?, axis(op, 3)?);
+        let h = dimension(op, vision, 2)?;
+        let w = dimension(op, vision, 3)?;
         let h = op.cast(&h, DataType::Float32)?;
         let w = op.cast(&w, DataType::Float32)?;
         let half_w = op.onnx("Mul", &[(&bw).into(), Input::F32(0.5)], &[])?;
@@ -71,20 +77,20 @@ impl BoxPromptEmbedding {
             op.mul(&xmax, &w)?,
             op.mul(&ymax, &h)?,
         ];
-        let corners = columns(&mut op, &corners)?;
+        let corners = columns(op, &corners)?;
         let corners = op.reshape_to(&corners, &[-1, 4])?;
-        let batch = dimension(&mut op, &boxes, 0)?;
+        let batch = dimension(op, boxes, 0)?;
         let batch = op.onnx(
             "Range",
             &[Input::I64(0), (&batch).into(), Input::I64(1)],
             &[],
         )?;
-        let batch = unsqueeze(&mut op, &batch, &[1])?;
-        let leading = op.shape(&labels)?;
+        let batch = unsqueeze(op, &batch, &[1])?;
+        let leading = op.shape(labels)?;
         let batch = op.onnx("Expand", &[(&batch).into(), (&leading).into()], &[])?;
         let batch = op.reshape_to(&batch, &[-1])?;
-        let vision = op.transpose(&vision, &[0, 2, 3, 1])?;
-        let vision = self.vision_norm.forward(&mut op, vision)?;
+        let vision = op.transpose(vision, &[0, 2, 3, 1])?;
+        let vision = self.vision_norm.forward(op, vision)?;
         let vision = op.transpose(&vision, &[0, 3, 1, 2])?;
         let patches = op.onnx(
             "RoiAlign",
@@ -99,8 +105,8 @@ impl BoxPromptEmbedding {
                 ("sampling_ratio", Attribute::Int(0)),
             ],
         )?;
-        let kernel = read_parameter(&mut op, &self.pooled[0], DataType::Float32)?;
-        let bias = read_parameter(&mut op, &self.pooled[1], DataType::Float32)?;
+        let kernel = read_parameter(op, &self.pooled[0], DataType::Float32)?;
+        let bias = read_parameter(op, &self.pooled[1], DataType::Float32)?;
         let pooled = op.onnx(
             "Conv",
             &[(&patches).into(), (&kernel).into(), (&bias).into()],
@@ -112,23 +118,22 @@ impl BoxPromptEmbedding {
             &[("axis", Attribute::Int(0))],
         )?;
         let pooled = op.onnx("Reshape", &[(&pooled).into(), (&shape).into()], &[])?;
-        let [y, x] = sine_coordinates(&mut op, [&cy, &cx], self.width / 2)?;
-        let bh = unsqueeze(&mut op, &bh, &[2])?;
-        let bw = unsqueeze(&mut op, &bw, &[2])?;
+        let [y, x] = sine_coordinates(op, [&cy, &cx], self.width / 2)?;
+        let bh = unsqueeze(op, &bh, &[2])?;
+        let bw = unsqueeze(op, &bw, &[2])?;
         let pos = op.onnx(
             "Concat",
             &[(&y).into(), (&x).into(), (&bh).into(), (&bw).into()],
             &[("axis", Attribute::Int(2))],
         )?;
-        let pos = self.positional.forward(&mut op, pos)?;
-        let direct = self.direct.forward(&mut op, boxes)?;
-        let label_table = read_parameter(&mut op, &self.labels, DataType::Float32)?;
-        let label = op.onnx("Gather", &[(&label_table).into(), (&labels).into()], &[])?;
+        let pos = self.positional.forward(op, pos)?;
+        let direct = self.direct.forward(op, boxes.clone())?;
+        let label_table = read_parameter(op, &self.labels, DataType::Float32)?;
+        let label = op.onnx("Gather", &[(&label_table).into(), labels.into()], &[])?;
         let embedded = op.add(&direct, &pooled)?;
         let embedded = op.add(&embedded, &pos)?;
         let embedded = op.add(&label, &embedded)?;
-        graph.output("box_embeddings", &embedded)?;
-        graph.finish()
+        Ok(embedded)
     }
 }
 

@@ -2,10 +2,11 @@
 
 use super::{
     absolute_seq2seq::{AbsoluteSequence, EncoderStack, unsqueeze},
+    box_prompt_embedding::BoxPromptEmbedding,
     prompt_pixel_decoder::PromptPixelDecoder,
     prompt_query_scoring::PromptQueryScoring,
     spatial_feature_pyramid::{self, PyramidLevel},
-    spatial_prompt_encoder::PromptConditionedVisionEncoder,
+    spatial_prompt_encoder::{PromptConditionedVisionEncoder, SpatialPromptEncoder},
     spatial_query_decoder::SpatialQueryDecoder,
     tiled_patch_transformer::TiledPatchTransformer,
 };
@@ -21,6 +22,11 @@ pub struct PromptedImageHead {
     pub decoder: SpatialQueryDecoder,
     pub scoring: PromptQueryScoring,
     pub masks: PromptPixelDecoder,
+}
+
+pub struct GeometricPrompts {
+    pub embedding: BoxPromptEmbedding,
+    pub encoder: SpatialPromptEncoder,
 }
 
 impl PromptedImageHead {
@@ -57,6 +63,27 @@ impl PromptedImageHead {
         text: (&AbsoluteSequence, &EncoderStack, &LinearWeights),
         limits: Limits,
     ) -> Result<Graph> {
+        self.build_image(vision, text, None, limits)
+    }
+
+    /// Compose pixels, causal text, and a nonempty right-padded box input.
+    pub fn build_text_and_box_prompted(
+        &self,
+        vision: (&TiledPatchTransformer, &[PyramidLevel], usize),
+        text: (&AbsoluteSequence, &EncoderStack, &LinearWeights),
+        geometry: &GeometricPrompts,
+        limits: Limits,
+    ) -> Result<Graph> {
+        self.build_image(vision, text, Some(geometry), limits)
+    }
+
+    fn build_image(
+        &self,
+        vision: (&TiledPatchTransformer, &[PyramidLevel], usize),
+        text: (&AbsoluteSequence, &EncoderStack, &LinearWeights),
+        geometry: Option<&GeometricPrompts>,
+        limits: Limits,
+    ) -> Result<Graph> {
         let (tower, levels, width) = vision;
         if width != self.encoder.width.get()
             || levels.len().checked_sub(2) != Some(self.masks.stages.len())
@@ -69,6 +96,25 @@ impl PromptedImageHead {
         graph.set_name("text_prompted_image");
         let pixels = tower.input(&mut graph)?;
         let [_, prompt, mask] = text.0.causal_projected_text(&mut graph, text.1, text.2)?;
+        let box_inputs = if let Some(geometry) = geometry {
+            if geometry.embedding.width != width || geometry.encoder.width.get() != width {
+                return Err(MobiusError::InvalidArgument(
+                    "box embedding, geometry encoder, and detector pyramid widths must agree"
+                        .into(),
+                ));
+            }
+            let batch = graph.symbol("batch")?;
+            let count = graph.symbol("boxes")?;
+            let boxes = graph.input(
+                "input_boxes",
+                DataType::Float32,
+                vec![batch, count, 4.into()],
+            )?;
+            let labels = graph.input("input_boxes_labels", DataType::Int64, vec![batch, count])?;
+            Some((geometry, boxes, labels))
+        } else {
+            None
+        };
         let mut op = graph.ops();
         let mask = op.cast(&mask, DataType::Bool)?;
         // The source parent discards its final pyramid level before detection.
@@ -83,8 +129,35 @@ impl PromptedImageHead {
             .rev()
             .map(|(feature, _)| feature)
             .collect::<Vec<_>>();
+        let (prompt, mask) = if let Some((geometry, boxes, labels)) = box_inputs {
+            op.with_scope("geometry", |op| {
+                let padding = op.onnx("Equal", &[(&labels).into(), Input::I64(-10)], &[])?;
+                let keep = op.unary("Not", &padding)?;
+                let labels = op.onnx(
+                    "Where",
+                    &[(&padding).into(), Input::I64(0), (&labels).into()],
+                    &[],
+                )?;
+                let boxes = geometry.embedding.forward(op, &boxes, &labels, &image)?;
+                let [boxes, keep] = geometry.encoder.forward(op, &boxes, &keep, &image, &pos)?;
+                Ok((
+                    Self::concat_rows(op, &prompt, &boxes)?,
+                    Self::concat_rows(op, &mask, &keep)?,
+                ))
+            })?
+        } else {
+            (prompt, mask)
+        };
         let outputs = self.forward(&mut op, [&image, &pos, &prompt, &mask], &skips)?;
         finish(graph, outputs)
+    }
+
+    fn concat_rows(op: &mut OpBuilder<'_>, left: &Value, right: &Value) -> Result<Value> {
+        op.onnx(
+            "Concat",
+            &[left.into(), right.into()],
+            &[("axis", Attribute::Int(1))],
+        )
     }
 
     fn forward(

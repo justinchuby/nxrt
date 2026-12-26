@@ -171,16 +171,6 @@ pub struct SpatialPromptEncoder {
 impl SpatialPromptEncoder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let width = self.width.get();
-        let heads = self.heads.get();
-        let width_i64 = i64::try_from(width)
-            .ok()
-            .filter(|_| width.is_multiple_of(heads))
-            .ok_or_else(|| {
-                MobiusError::InvalidArgument(
-                    "spatial prompt width must fit Int64 and divide evenly into attention heads"
-                        .into(),
-                )
-            })?;
         let mut graph = GraphBuilder::new(limits);
         let batch = graph.symbol("batch")?;
         let count = graph.symbol("boxes")?;
@@ -195,40 +185,64 @@ impl SpatialPromptEncoder {
         let mask = graph.input("box_mask", DataType::Bool, vec![batch, count])?;
         let image = graph.input("vision_features", DataType::Float32, features.clone())?;
         let positions = graph.input("vision_positions", DataType::Float32, features)?;
-        let mut op = graph.ops();
-        let count = dimension(&mut op, &boxes, 1)?;
+        let [x, output_mask] = self.forward(&mut graph.ops(), &boxes, &mask, &image, &positions)?;
+        graph.output("last_hidden_state", &x)?;
+        graph.output("attention_mask", &output_mask)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        boxes: &Value,
+        mask: &Value,
+        image: &Value,
+        positions: &Value,
+    ) -> Result<[Value; 2]> {
+        let width = self.width.get();
+        let heads = self.heads.get();
+        let width_i64 = i64::try_from(width)
+            .ok()
+            .filter(|_| width.is_multiple_of(heads))
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "spatial prompt width must fit Int64 and divide evenly into attention heads"
+                        .into(),
+                )
+            })?;
+        let count = dimension(op, boxes, 1)?;
         let total = op.onnx("Add", &[(&count).into(), Input::I64(1)], &[])?;
         let indices = op.onnx(
             "Range",
             &[Input::I64(0), (&total).into(), Input::I64(1)],
             &[],
         )?;
-        let valid = op.cast(&mask, DataType::Int64)?;
+        let valid = op.cast(mask, DataType::Int64)?;
         let valid = op.onnx("ReduceSum", &[(&valid).into(), Input::Ints(&[1])], &[])?;
         let output_mask = op.onnx("LessOrEqual", &[(&indices).into(), (&valid).into()], &[])?;
         let at_cls = op.onnx("Equal", &[(&indices).into(), (&valid).into()], &[])?;
-        let at_cls = unsqueeze(&mut op, &at_cls, &[2])?;
+        let at_cls = unsqueeze(op, &at_cls, &[2])?;
         let padded = op.onnx(
             "Pad",
-            &[(&boxes).into(), Input::Ints(&[0, 0, 0, 0, 1, 0])],
+            &[boxes.into(), Input::Ints(&[0, 0, 0, 0, 1, 0])],
             &[],
         )?;
-        let cls = read_parameter(&mut op, &self.cls, DataType::Float32)?;
+        let cls = read_parameter(op, &self.cls, DataType::Float32)?;
         let prompts = op.onnx(
             "Where",
             &[(&at_cls).into(), (&cls).into(), (&padded).into()],
             &[],
         )?;
-        let x = self.projection.forward(&mut op, prompts)?;
-        let mut x = self.prompt_norm.forward(&mut op, x)?;
-        let keep = key_visibility(&mut op, &output_mask)?;
-        let keys = op.add(&image, &positions)?;
+        let x = self.projection.forward(op, prompts)?;
+        let mut x = self.prompt_norm.forward(op, x)?;
+        let keep = key_visibility(op, &output_mask)?;
+        let keys = op.add(image, positions)?;
         let memory = |op: &mut OpBuilder<'_>, map: &Value| {
             let map = op.reshape_to(map, &[0, width_i64, -1])?;
             op.transpose(&map, &[0, 2, 1])
         };
-        let keys = memory(&mut op, &keys)?;
-        let values = memory(&mut op, &image)?;
+        let keys = memory(op, &keys)?;
+        let values = memory(op, image)?;
         let attention = AttentionInputs {
             self_position: None,
             self_mask: Some(&keep),
@@ -240,9 +254,7 @@ impl SpatialPromptEncoder {
         for (i, layer) in self.layers.iter().enumerate() {
             x = op.with_scope(format!("layers/{i}"), |op| layer.forward(op, x, &attention))?;
         }
-        let x = self.output_norm.forward(&mut op, x)?;
-        graph.output("last_hidden_state", &x)?;
-        graph.output("attention_mask", &output_mask)?;
-        graph.finish()
+        let x = self.output_norm.forward(op, x)?;
+        Ok([x, output_mask])
     }
 }

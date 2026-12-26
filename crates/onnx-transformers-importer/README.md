@@ -706,6 +706,13 @@ complete `Sam3Model` image graph from prepared NCHW `pixel_values`, Int64
 raw image-head outputs. Image preprocessing, tokenization, box prompts,
 and mask postprocessing are not part of this graph.
 
+For combined prompts, `import_sam3_text_and_box_prompted_image_checkpoint`
+also takes Float32 `input_boxes` of shape `[batch, boxes, 4]` in normalized
+center-size order and Int64 `input_boxes_labels` of shape `[batch, boxes]`.
+Use `1` for positive boxes, `0` for negative boxes, and `-10` for right
+padding. Supply at least one box slot; use the text-only graph when no
+box prompts are supplied. The outputs are unchanged.
+
 `import_moonshine_streaming_frontend_checkpoint` imports the Float32 waveform
 frontend from a local Moonshine Streaming SafeTensors checkpoint. Feed
 `input_values` and a binary Int64 `attention_mask` of shape `[batch, samples]`,
