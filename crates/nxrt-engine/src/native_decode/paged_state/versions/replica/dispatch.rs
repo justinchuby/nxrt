@@ -8,7 +8,10 @@ use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaLayout, ReplicaWrit
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef,
-    state::{BoundKvRows, KvAttentionOptions, KvRowInputs, KvRowRegion, KvVisibility},
+    state::{
+        BoundKvRows, KvAttentionOptions, KvRowInputs, KvRowMask, KvRowRegion, KvScore, KvScoreKind,
+        KvVisibility,
+    },
     static_shape,
 };
 use nxrt_kv::{LayerKv, LayerTensorConfig};
@@ -47,21 +50,21 @@ enum Visibility {
 
 impl Visibility {
     fn resolve(region: &KvRowRegion) -> Result<(Self, KvAttentionOptions)> {
-        ensure!(
-            !region.has_key_bias(),
-            "the compiled replica cannot apply per-head key bias, use InvocationSession for this graph"
-        );
-        let mut readers = region.attention_options();
-        let mut options = readers
+        let (mut options, _) = region
+            .reader_options()
             .next()
             .context("paged replica requires a reader, use a direct append for write-only state")?;
-        let mut compact = region.mask_inputs() == 0;
-        for reader in readers {
+        let mut compact = true;
+        for (reader, score) in region.reader_options() {
+            ensure!(
+                matches!(score, None | Some(KvScoreKind::SharedVisibility)),
+                "the compiled replica supports only head-shared Boolean masks, use InvocationSession for other score operands"
+            );
             ensure!(
                 reader.scale == options.scale && reader.softcap == options.softcap,
                 "paged replica readers must agree on scale and softcap for one compiled Attention, use InvocationSession for different score options"
             );
-            compact &= reader.visibility.left == options.visibility.left;
+            compact &= score.is_none() && reader.visibility.left == options.visibility.left;
         }
         // Q has one row. The live length already excludes future rows.
         // The explicit mask path intersects each reader's rule on the host.
@@ -422,10 +425,14 @@ impl RowReader {
                         1,
                     );
                     dst[..lo].fill(0);
-                    if let Some(visible) = query.mask {
-                        dst[lo..hi].copy_from_slice(&visible[lo..hi]);
-                    } else {
-                        dst[lo..hi].fill(1);
+                    match query.score {
+                        KvScore::Mask(KvRowMask::Boolean(_, visible)) => {
+                            dst[lo..hi].copy_from_slice(&visible[lo..hi])
+                        }
+                        KvScore::Plain => dst[lo..hi].fill(1),
+                        _ => anyhow::bail!(
+                            "unexpected score bias in Boolean replica, rebuild the row program"
+                        ),
                     }
                     dst[hi..].fill(0);
                 }

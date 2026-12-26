@@ -1,5 +1,8 @@
 //! Single-lane attention over an input history or a functional append.
 mod group;
+mod mask;
+use mask::ScoreSource;
+pub use mask::{KvRowMask, KvScore, KvScoreKind};
 mod schedule;
 pub use schedule::KvRowWave;
 mod stage;
@@ -9,12 +12,12 @@ pub use stage::KvTensorStage;
 use std::{num::NonZeroUsize, sync::Arc};
 pub use wiring::{KvRowField, KvRowOperand, KvRowPartition, KvRowWiring};
 
-/// Named, contiguous inputs for a row program. Masks use canonical Boolean bytes
-/// (0 hidden, 1 visible) over the observed length, independent of capacity.
+/// Named, contiguous inputs for a row program. Preserve the original mask
+/// axes even when the flattened size also fits a different broadcast.
 #[derive(Clone, Copy)]
 pub struct KvRowInputs<'a> {
     pub rows: &'a [(&'a str, &'a [f32])],
-    pub masks: &'a [(&'a str, &'a [u8])],
+    pub masks: &'a [(&'a str, KvRowMask<'a>)],
 }
 
 impl<'a> KvRowInputs<'a> {
@@ -30,25 +33,19 @@ enum History {
 
 struct Reader {
     query: String,
-    mask: Option<String>,
-    slopes: Option<Box<[f32]>>,
+    score: ScoreSource,
     options: KvAttentionOptions,
 }
 
-/// A reader's visibility applies to every query head. Readers may share
-/// a declared mask input. Intersect it with the rule on this version.
+/// One reader of the observed version. Several readers may share a mask.
 #[derive(Clone, Copy)]
 pub struct KvQueryRow<'a> {
     pub values: &'a [f32],
     pub options: KvAttentionOptions,
-    /// One Boolean row shared by all tokens or one per query, in logical key order.
-    pub mask: Option<&'a [u8]>,
-    /// One slope per query head, or a singleton broadcast. Add slope * j
-    /// after softcap, where j is the absolute key index in this version.
-    pub key_slopes: Option<&'a [f32]>,
+    pub score: KvScore<'a>,
 }
 
-/// A proven whole region. Inputs are FP32 rows and optional Bool masks, with the
+/// A proven whole region. Inputs are FP32 rows and optional score operands, with the
 /// past pair supplied by a single logical history. No provider, store or
 /// request identity is involved in this proof.
 pub struct KvRowRegion {
@@ -168,6 +165,15 @@ impl KvRowRegion {
         let name = |id: ValueId| g.value(id).name.clone();
         // Dynamic dimensions are checked again against the concrete row
         // geometry at bind time. Decline already incompatible static geometry.
+        let mask_ports = reads
+            .iter()
+            .filter_map(|op| match op {
+                KvOp::Attention { mask: Some(id), .. } if plan.key_scale(*id).is_none() => {
+                    Some(*id)
+                }
+                _ => None,
+            })
+            .collect::<HashSet<_>>();
         let mut widths = [None, None];
         for &input in inputs {
             if matches!(source,KvSource::Native(id) if input == id) {
@@ -179,7 +185,7 @@ impl KvRowRegion {
             }
             // A key-padding row can be shared by an arbitrary number of
             // queries. Only Q/K/V operands constrain the dispatch width.
-            if g.value(input).tensor_dtype() == Some(DataType::Bool) {
+            if mask_ports.contains(&input) {
                 continue;
             }
             if !past.contains(&input)
@@ -204,7 +210,6 @@ impl KvRowRegion {
         let mut queries = Vec::with_capacity(readers);
         let mut heads = None;
         let mut query_ports = HashSet::new();
-        let mut mask_ports = HashSet::new();
         for &output in &outputs[..readers] {
             let (query, mask, options) = reads.iter().find_map(|op| match op {
                 KvOp::Attention {
@@ -225,47 +230,14 @@ impl KvRowRegion {
             }
             query_ports.insert(query);
             let h = g.value(query).tensor_shape()?[1].as_static()?;
-            let mut slopes = None;
-            let mask = if let Some(scale) = mask.and_then(|id| plan.key_scale(id)) {
-                // Only immutable inline parameters are available to this
-                // profile. Mapped and converted weights keep their tensor path.
-                let crate::WeightRef::Inline(w) = g.initializer(scale)? else {
-                    return None;
-                };
-                let [1, count, 1, 1] = w.dims[..] else {
-                    return None;
-                };
-                if (count != 1 && count != h) || w.data.len() != count.checked_mul(4)? {
-                    return None;
-                }
-                let values = crate::read_vec_le::<f32>(&w.data).ok()?;
-                if !values.iter().all(|x| x.is_finite()) {
-                    return None;
-                }
-                slopes = Some(values.into_boxed_slice());
-                None
-            } else if let Some(id) = mask {
-                // Other head-specific masks and float bias retain the tensor path.
-                let operand = g.value(id);
-                if !inputs.contains(&id)
-                    || operand.tensor_dtype() != Some(DataType::Bool)
-                    || operand.tensor_shape()?[1].as_static() != Some(1)
-                {
-                    return None;
-                }
-                mask_ports.insert(id);
-                Some(name(id)?)
-            } else {
-                None
-            };
+            let score = ScoreSource::prove(g, &plan, mask, inputs, h)?;
             if *heads.get_or_insert(h) != h {
                 return None;
             }
             queries.push(Reader {
                 query: name(query)?,
                 options,
-                mask,
-                slopes,
+                score,
             });
         }
         // No other computation, captures, extra inputs or observable results.
@@ -347,15 +319,20 @@ impl KvRowRegion {
         self.queries.len()
     }
 
-    /// Providers must support each reader's rule in addition to explicit masks.
-    pub fn attention_options(&self) -> impl Iterator<Item = KvAttentionOptions> + '_ {
-        self.queries.iter().map(|q| q.options)
+    /// One requirement per context output, in output order. Providers must
+    /// implement each pair. A linear bias has no public mask input.
+    pub fn reader_options(
+        &self,
+    ) -> impl Iterator<Item = (KvAttentionOptions, Option<KvScoreKind>)> + '_ {
+        self.queries.iter().map(|q| (q.options, q.score.kind()))
     }
 
-    /// Decline the whole region if any reader's chronological key bias
-    /// cannot be applied in logical order.
-    pub fn has_key_bias(&self) -> bool {
-        self.queries.iter().any(|reader| reader.slopes.is_some())
+    /// Distinguish an FP32 score operand from a query or append row.
+    pub fn is_mask(&self, name: &str) -> bool {
+        self.queries.iter().any(|reader| {
+            matches!(&reader.score,
+            ScoreSource::Mask {name: id, ..} if id == name)
+        })
     }
 
     pub fn mask_inputs(&self) -> usize {
@@ -443,7 +420,7 @@ impl KvRowRegion {
         if inputs.rows.len() != writes + self.query_inputs || inputs.masks.len() != self.mask_inputs
         {
             return Err(error(format!(
-                "supply {writes} append rows, {} queries and {} Boolean masks, received {} FP32 and {} Bool inputs",
+                "supply {writes} append rows, {} queries and {} score masks, received {} FP32 rows and {} masks",
                 self.query_inputs,
                 self.mask_inputs,
                 inputs.rows.len(),
@@ -453,8 +430,14 @@ impl KvRowRegion {
         let read_len = prefix
             .checked_add(if self.appends() { count } else { 0 })
             .ok_or_else(|| error("KV row length overflow, reduce prefix"))?;
-        let mask_shape = [1, 1, count, read_len];
-        let shared_mask_shape = [1, 1, 1, read_len];
+        for &(name, mask) in inputs.masks {
+            if !self.is_mask(name) {
+                return Err(error(format!(
+                    "unexpected mask {name:?}, supply each declared score input once"
+                )));
+            }
+            mask.check(name, self.heads, count, read_len)?;
+        }
         let get = |name: &str| {
             inputs
                 .rows
@@ -465,19 +448,11 @@ impl KvRowRegion {
             inputs
                 .masks
                 .iter()
-                .find_map(|&(n, data)| (n == name).then_some(data))
+                .find_map(|(n, data)| (*n == name).then_some(data))
         };
         let tensor = |name: &str| {
             if let Some(mask) = mask_data(name) {
-                return Some(Binding {
-                    dtype: DataType::Bool,
-                    shape: if mask.len() == read_len {
-                        &shared_mask_shape
-                    } else {
-                        &mask_shape
-                    },
-                    data: Some(mask),
-                });
+                return Some(mask.binding());
             }
             let shape = if let Some(i) = match &self.past {
                 History::Tensors(names) => names.iter().position(|n| n == name),
@@ -541,19 +516,21 @@ impl KvRowRegion {
                 .queries
                 .iter()
                 .map(|reader| {
-                    let mask = reader
-                        .mask
-                        .as_deref()
-                        .map(|name| {
-                            mask_data(name)
-                                .ok_or_else(|| error(format!("missing Boolean mask {name:?}")))
-                        })
-                        .transpose()?;
+                    let score = match &reader.score {
+                        ScoreSource::Plain => KvScore::Plain,
+                        ScoreSource::Linear(slopes) => KvScore::Linear(slopes),
+                        ScoreSource::Mask { name, .. } => {
+                            KvScore::Mask(*mask_data(name).ok_or_else(|| {
+                                error(format!(
+                                    "missing score mask {name:?}, supply the declared mask"
+                                ))
+                            })?)
+                        }
+                    };
                     Ok(KvQueryRow {
                         values: row(&reader.query)?,
                         options: reader.options,
-                        key_slopes: reader.slopes.as_deref(),
-                        mask,
+                        score,
                     })
                 })
                 .collect::<Result<_, String>>()?,
