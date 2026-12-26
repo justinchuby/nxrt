@@ -574,3 +574,6 @@ mod stack;
 
 #[path = "invoke/rotary.rs"]
 mod rotary;
+
+#[path = "invoke/trajectory.rs"]
+mod trajectory;
