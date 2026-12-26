@@ -102,7 +102,7 @@ fn reload(readout: Readout) -> anyhow::Result<(Graph, Arc<nxrt_loader::WeightSto
 
 #[test]
 fn only_the_complete_producer_region_can_feed_the_row_kernel() -> anyhow::Result<()> {
-    let (g, _) = reload(Readout::Contexts)?;
+    let (g, weights) = reload(Readout::Contexts)?;
     let input = NativeKvInput {
         input: g.inputs()[0],
         capacity: 8.try_into()?,
@@ -139,8 +139,30 @@ fn only_the_complete_producer_region_can_feed_the_row_kernel() -> anyhow::Result
     // Extra observable results cannot disappear into the private region.
     let mut exposed = g.clone();
     exposed.add_output(prefix.outputs()[0]);
-    let full = NativeStateGraph::new(exposed, &[input]).map_err(anyhow::Error::msg)?;
-    assert!(full.partition_kv_rows().is_none());
+    let name = exposed.value(prefix.outputs()[0]).name.clone().unwrap();
+    let input_name = exposed.value(input.input).name.clone().unwrap();
+    let run = |owner, paged| -> anyhow::Result<_> {
+        let mut session = InvocationSession::new(
+            exposed.clone(),
+            weights.clone(),
+            cpu()?,
+            &[(&input_name, owner)],
+        )?;
+        let state = session.empty(&input_name)?;
+        let x = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.])?;
+        let mask = visible(1, 0)?;
+        let result = session.invoke(
+            &[("visible", &mask), ("hidden", &x)],
+            &[(&input_name, &state)],
+        )?;
+        assert_eq!(!session.has_tensor_projection(), paged);
+        Ok(result.tensor(&name)?.to_vec_f32())
+    };
+    let got = run(
+        KvOwner::with_store(input.capacity, Arc::new(pool(4)?)),
+        true,
+    )?;
+    assert_eq!(got, run(KvOwner::dense(input.capacity), false)?);
     Ok(())
 }
 

@@ -748,6 +748,7 @@ pub(super) fn read_paged_gqa(
                 // through, so the paged and fresh-present oracles stay in
                 // agreement.
                 None,
+                None,
                 out_row,
                 scratch,
                 &mut scores,

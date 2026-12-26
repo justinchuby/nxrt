@@ -13,6 +13,7 @@ mod embedded;
 enum Edges {
     Sequential,
     MixedBias,
+    Sinks,
     ReadBack,
     Join,
     Embedded(DataType),
@@ -110,6 +111,33 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
                 ..Default::default()
             };
             next.attention_with_options(&mut op, &q, options, Some(&bias))?
+        } else if matches!(edges, Edges::Sinks) {
+            use nxrt_ir::{Attribute, state::KvScoreMode};
+            use nxrt_mobius::builder::Input;
+            let [y, scores] = next.attention_with_scores(
+                &mut op,
+                &q,
+                Default::default(),
+                Some(&mask),
+                KvScoreMode::Masked,
+            )?;
+            let lse = op.onnx(
+                "ReduceLogSumExp",
+                &[(&scores).into(), Input::Ints(&[-1])],
+                &[("keepdims", Attribute::Int(1))],
+            )?;
+            let sinks = op.constant(&TensorData::from_raw(
+                DataType::Float32,
+                vec![2],
+                [0.5f32, -0.5]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            ))?;
+            let sinks = op.reshape_to(&sinks, &[1, 2, 1, 1])?;
+            let delta = op.sub(&lse, &sinks)?;
+            let gate = op.unary("Sigmoid", &delta)?;
+            op.mul(&y, &gate)?
         } else {
             next.attention(&mut op, &q, Some(&mask))?
         };
@@ -187,7 +215,7 @@ fn dispatch_order_and_last_use_follow_tensor_edges() -> anyhow::Result<()> {
         for (_, id) in &wire.projections {
             assert!(wave.release.contains(id));
         }
-        assert!(!wave.release.contains(&part.regions[0].1.contexts[0]));
+        assert!(!wave.release.contains(&part.regions[0].1.outputs[0]));
     }
     assert_eq!(nodes, g.num_nodes());
     // The intermediate hidden input is also the next residual connection.
@@ -203,11 +231,11 @@ fn dispatch_order_and_last_use_follow_tensor_edges() -> anyhow::Result<()> {
     assert!(
         part.waves[2]
             .release
-            .contains(&part.regions[1].1.contexts[0])
+            .contains(&part.regions[1].1.outputs[0])
     );
 
     // Stale inferred shapes cannot stand in for the real permutation.
-    let tap = part.regions[0].1.contexts[0];
+    let tap = part.regions[0].1.outputs[0];
     let transpose = g.consumers(tap)[0];
     g.node_mut(transpose)
         .attributes_mut()
@@ -247,9 +275,18 @@ fn grouping_readers_can_introduce_a_cycle_in_an_acyclic_graph() -> anyhow::Resul
 
 #[test]
 fn two_biased_layers_around_a_masked_layer_keep_history_in_pages() -> anyhow::Result<()> {
+    compare_scored_layers(Edges::MixedBias)
+}
+
+#[test]
+fn sink_gates_feed_the_next_layers_projections_without_exporting_history() -> anyhow::Result<()> {
+    compare_scored_layers(Edges::Sinks)
+}
+
+fn compare_scored_layers(edges: Edges) -> anyhow::Result<()> {
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(16)?));
-    let (graph, weights) = stack(Edges::MixedBias, 0)?;
+    let (graph, weights) = stack(edges, 0)?;
     let session = |owner: KvOwner| -> anyhow::Result<_> {
         Ok(InvocationSession::new(
             graph.clone(),
@@ -512,7 +549,7 @@ fn independent_branches_join_before_a_shared_projection() -> anyhow::Result<()> 
     assert_eq!(plan.waves[1].regions, 2..3);
     let join = plan.waves[1].projections.as_ref().unwrap();
     for (_, wire) in &plan.regions[..2] {
-        assert!(join.input_ids().contains(&wire.contexts[0]));
+        assert!(join.input_ids().contains(&wire.outputs[0]));
     }
     assert_eq!(plan.regions[2].1.history, roots[0].input);
     join.materialize()?;

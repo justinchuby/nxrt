@@ -1,5 +1,8 @@
 //! One padding row serves every query and head. Float masks carry additive
 //! terms after score capping. Verify both against independent scalar scores.
+#[path = "scores/normalizer.rs"]
+mod normalizer;
+
 use super::*;
 use nxrt_ir::state::{KvAttentionOptions, KvVisibility};
 
@@ -133,7 +136,7 @@ fn additive_rows_borrow_the_declared_slice_and_validate_before_dispatch() -> any
     assert_eq!(
         region
             .reader_options()
-            .map(|(_, kind)| kind)
+            .map(|rule| rule.score)
             .collect::<Vec<_>>(),
         [Some(KvScoreKind::Additive); 2]
     );

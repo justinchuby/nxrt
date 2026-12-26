@@ -81,6 +81,9 @@ impl StateKernel<KvRowRegion> for RowAttention {
             };
             let (first, last) = span.unwrap_or((0, end));
             let mut output = vec![0.; rows.context_len()];
+            let mut normalizers = reader
+                .log_normalizer
+                .then(|| vec![0.; self.heads * rows.row_count()]);
             for (index, (q, out)) in reader
                 .values
                 .chunks_exact(key_width)
@@ -110,6 +113,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     out,
                     scale,
                     softcap: reader.options.softcap,
+                    log_normalizer: normalizers.as_mut().map(|v| &mut v[index]),
                 };
                 let keys = lo..hi;
                 match reader.score {
@@ -136,6 +140,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                 }
             }
             outputs.push(output);
+            outputs.extend(normalizers);
         }
         Ok(outputs)
     }
@@ -148,6 +153,7 @@ struct RowRead<'a> {
     out: &'a mut [f32],
     scale: f32,
     softcap: Option<f32>,
+    log_normalizer: Option<&'a mut f32>,
 }
 
 impl RowRead<'_> {
@@ -164,6 +170,7 @@ impl RowRead<'_> {
             out,
             scale,
             softcap,
+            log_normalizer,
         } = self;
         let checked = |row: &[f32], width: usize| {
             if row.len() != width {
@@ -196,6 +203,7 @@ impl RowRead<'_> {
             bias,
             SoftmaxExp::F64Intermediate,
             None,
+            log_normalizer,
             out,
             &mut [],
             scores,

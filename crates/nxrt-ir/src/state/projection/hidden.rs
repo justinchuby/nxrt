@@ -4,7 +4,7 @@ use super::*;
 
 pub(in crate::state) struct Origins {
     // Only contexts of admitted reads can introduce a history dependency.
-    queries: HashMap<ValueId, ValueId>,
+    queries: HashMap<ValueId, (ValueId, Option<ValueId>)>,
     pub(super) projected: HashMap<ValueId, ValueId>,
     hidden: HashMap<ValueId, ValueId>,
 }
@@ -14,7 +14,12 @@ impl Origins {
         let queries = ops
             .iter()
             .filter_map(|op| match *op {
-                KvOp::Attention { output, query, .. } => Some((output, query)),
+                KvOp::Attention {
+                    output,
+                    query,
+                    scores,
+                    ..
+                } => Some((output, (query, scores.map(|(id, _)| id)))),
                 _ => None,
             })
             .collect();
@@ -23,6 +28,42 @@ impl Origins {
             projected: HashMap::new(),
             hidden: HashMap::new(),
         }
+    }
+
+    /// A pointwise gate preserves the context axes when the reduction
+    /// belongs to that same reader and the only other term is per head.
+    /// The tensor stage still executes the subtraction, sigmoid and product.
+    fn context_query(&self, g: &Graph, id: ValueId) -> Option<ValueId> {
+        if let Some(&(query, _)) = self.queries.get(&id) {
+            return Some(query);
+        }
+        let mul = node(g, id, "Mul")?;
+        let [Some(context), Some(gate)] = mul.inputs() else {
+            return None;
+        };
+        let &(query, Some(scores)) = self.queries.get(context)? else {
+            return None;
+        };
+        let sigmoid = node(g, *gate, "Sigmoid")?;
+        let [Some(delta)] = sigmoid.inputs() else {
+            return None;
+        };
+        let sub = node(g, *delta, "Sub")?;
+        let [Some(z), Some(sink)] = sub.inputs() else {
+            return None;
+        };
+        if ![mul, sigmoid, sub].iter().all(|n| n.attributes.is_empty())
+            || reduced_scores(g, *z)? != scores
+            || g.value(id).tensor_shape()? != g.value(*context).tensor_shape()?
+        {
+            return None;
+        }
+        let [_, Dim::Static(heads), _, _] = g.value(id).tensor_shape()?[..] else {
+            return None;
+        };
+        let (parameter, dims) = reshape(g, *sink, 4)?;
+        (dims == [1, i64::try_from(heads).ok()?, 1, 1] && parameter_dims(g, parameter)? == [heads])
+            .then_some(query)
     }
 
     /// All paths through a pointwise join must preserve axes from the
@@ -84,7 +125,7 @@ impl Origins {
                             continue;
                         }
                         let context = swap_time_and_heads(g, split)?;
-                        let query = *self.queries.get(&context)?;
+                        let query = self.context_query(g, context)?;
                         let [batch, h, time, d] = g.value(context).tensor_shape()?[..] else {
                             return None;
                         };
