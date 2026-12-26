@@ -68,34 +68,31 @@ fn only_the_complete_producer_region_can_feed_the_row_kernel() -> anyhow::Result
     let part = admitted
         .partition_kv_rows()
         .expect("proven linear producers");
-    assert_eq!(part.region.nodes().len(), 3);
-    assert_eq!(part.region.readers(), 2);
-    assert!(part.region.dynamic_rows());
-    assert!(std::ptr::eq(
-        part.region.plan(),
-        admitted.plan().kv().unwrap()
-    ));
-    assert_eq!(part.region.plan().direct_appends().count(), 0);
+    let [(region, wiring)] = part.regions.as_slice() else {
+        panic!("one row program")
+    };
+    assert_eq!(region.nodes().len(), 3);
+    assert_eq!(region.readers(), 2);
+    assert!(region.dynamic_rows());
+    assert!(std::ptr::eq(region.plan(), admitted.plan().kv().unwrap()));
+    assert_eq!(region.plan().direct_appends().count(), 0);
     let prefix = part.projections.unwrap();
-    assert!(!uses_state_domain(&prefix.graph));
-    assert_eq!(prefix.graph.inputs(), &g.inputs()[1..2]);
-    assert_eq!(prefix.graph.outputs().len(), 3);
-    assert_eq!(
-        prefix.graph.num_nodes() + part.region.nodes().len(),
-        g.num_nodes()
-    );
+    assert!(!uses_state_domain(&prefix));
+    assert_eq!(prefix.inputs(), &g.inputs()[1..2]);
+    assert_eq!(prefix.outputs().len(), 3);
+    assert_eq!(prefix.num_nodes() + region.nodes().len(), g.num_nodes());
     assert!(
-        part.region
+        region
             .nodes()
             .iter()
-            .all(|&id| prefix.graph.try_node(id).is_none())
+            .all(|&id| prefix.try_node(id).is_none())
     );
-    assert!(prefix.private_inputs.contains("hidden"));
-    assert_eq!(prefix.graph.initializers().len(), g.initializers().len());
+    assert_eq!(wiring.feeds, ["visible"]);
+    assert_eq!(prefix.initializers().len(), g.initializers().len());
 
     // Extra observable results cannot disappear into the private region.
     let mut exposed = g.clone();
-    exposed.add_output(prefix.graph.outputs()[0]);
+    exposed.add_output(prefix.outputs()[0]);
     let full = NativeStateGraph::new(exposed, &[input]).map_err(anyhow::Error::msg)?;
     assert!(full.partition_kv_rows().is_none());
     Ok(())
