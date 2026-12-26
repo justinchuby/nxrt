@@ -130,6 +130,16 @@ impl ModelProfile {
     }
 }
 
+pub(crate) const COMPASS_TEXT: ModelProfile = ModelProfile {
+    default_logit_scale: Some(1.),
+    rotary_layout: RotaryLayout::SplitHalves,
+    windows: WindowPolicy::Periodic {
+        default_width: 4096,
+        default_every: 4,
+    },
+    ..ModelProfile::cohere("cohere_compass_text", "CohereCompassForCausalLM")
+};
+
 static BUILT_INS: &[ModelProfile] = &[
     seed_oss::PROFILE,
     vaultgemma::PROFILE,

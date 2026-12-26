@@ -3,8 +3,98 @@ use super::{
     reject, write_checkpoint, write_config,
 };
 use nxrt_ir::{Attribute, DataType};
+use onnx_transformers_importer::{ImportOptions, import_cohere_compass_text_checkpoint};
 use serde_json::{Value, json};
 use std::sync::Arc;
+
+#[test]
+fn compass_text_keeps_window_and_rotary_schedules_independent() {
+    let layers = 2;
+    let base = 50_000.;
+    let mut fixture = oracle::cohere(layers, false, 0.25, base);
+    fixture.rotary_split_half = true;
+    fixture.layer_windows = Some(vec![None, Some(2)]);
+    fixture.layers_without_rotary = vec![1];
+    let config = json!({
+        "model_type": "cohere_compass_text", "hidden_size": fixture.hidden, "intermediate_size": 23,
+        "num_attention_heads": fixture.hidden / fixture.head_dims[0], "num_key_value_heads": fixture.kv_heads,
+        "num_hidden_layers": layers, "max_position_embeddings": CONTEXT, "vocab_size": fixture.vocab,
+        "dtype": "float32", "logit_scale": 0.25, "layer_types": ["full_attention", "sliding_attention"],
+        "sliding_window": 2, "rope_parameters": {
+            "full_attention": {"rope_type": "default", "rope_theta": base, "mrope_interleaved": true},
+            "sliding_attention": null
+        }
+    });
+    for parent in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let mut tensors = hf_tensors(&fixture, false, "F32");
+        let config = if parent {
+            for t in &mut tensors {
+                t.name = format!(
+                    "model.language_model.{}",
+                    t.name.strip_prefix("model.").unwrap()
+                );
+            }
+            json!({"model_type": "cohere_compass", "architectures":["CohereCompassForConditionalGeneration"],
+                "text_config": config})
+        } else {
+            config.clone()
+        };
+        let files = write_checkpoint(root.path(), &config, &tensors, parent);
+        let admission = Arc::new(Admission::default());
+        let imported = if parent {
+            import_cohere_compass_text_checkpoint(
+                root.path(),
+                admission.clone(),
+                ImportOptions::default(),
+            )
+            .unwrap_or_else(|e| panic!("{e:#}"))
+        } else {
+            import(root.path(), admission.clone())
+        };
+        assert_original(
+            &imported,
+            &tensors,
+            &files,
+            &admission,
+            if parent { 2 } else { 1 },
+            true,
+        );
+        let rotations: Vec<_> = imported
+            .model
+            .graph
+            .nodes()
+            .iter()
+            .filter(|(_, n)| n.op_type == "RotaryEmbedding")
+            .map(|(_, n)| n.attr("interleaved").and_then(Attribute::as_int))
+            .collect();
+        assert_eq!(rotations.len(), 2);
+        assert!(rotations.iter().all(|&interleaved| interleaved != Some(1)));
+        assert_eq!(
+            imported
+                .model
+                .decoder
+                .state_groups
+                .iter()
+                .map(|g| g.ports.len())
+                .sum::<usize>(),
+            4
+        );
+        check_trace(
+            imported.model.graph,
+            imported.weights,
+            "none",
+            &fixture,
+            false,
+        );
+        if !parent {
+            let mut invalid = config;
+            invalid["rope_parameters"]["full_attention"]["rope_type"] = json!("linear");
+            write_config(root.path(), &invalid);
+            reject(root.path(), "scaled rotary is unsupported");
+        }
+    }
+}
 
 #[test]
 fn cohere_preserves_adjacent_rotary_qk_norm_and_direct_logits_scale() {

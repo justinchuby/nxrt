@@ -6,6 +6,7 @@ mod ast;
 mod bloom;
 mod clip;
 mod cohere_asr_v2;
+mod cohere_compass_text;
 mod config;
 mod dac;
 mod decision_transformer;
@@ -121,6 +122,7 @@ use std::{
 pub use absolute_seq2seq::{ImportedAbsoluteSeq2SeqCheckpoint, import_absolute_seq2seq_checkpoint};
 pub use ast::{AstTask, ImportedAst, import_ast_checkpoint};
 pub use clip::{ImportedClip, import_clip_checkpoint};
+pub use cohere_compass_text::import_cohere_compass_text_checkpoint;
 pub use dac::{
     DacDecoderInput, ImportedDacDecoder, ImportedDacEncoder, import_dac_decoder_checkpoint,
     import_dac_encoder_checkpoint,
