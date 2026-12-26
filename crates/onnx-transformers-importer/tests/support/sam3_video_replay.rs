@@ -7,8 +7,14 @@ use nxrt_session::{
 pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
     let path = root.join("video_replay");
     fs::create_dir(&path).unwrap();
-    config["vision_config"] =
-        json!({"fpn_hidden_size":8,"backbone_feature_sizes":[[8,8],[4,4],[2,2]]});
+    let (backbone, vision_weights) = vision_fixture();
+    tensors.extend(vision_weights);
+    config["vision_config"] = json!({
+        "model_type":"sam3_vision_model",
+        "backbone_config":backbone,
+        "fpn_hidden_size":8,
+        "backbone_feature_sizes":[[8,8],[4,4],[2,2]]
+    });
     config["num_maskmem"] = json!(3);
     config["memory_encoder_hidden_size"] = json!(8);
     config["memory_encoder_output_channels"] = json!(4);
@@ -128,6 +134,9 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
 
     let options = ImportOptions::default();
     let admission = Arc::new(Admission::default());
+    let vision = import_sam3_tracker_video_vision_checkpoint(&path, admission.clone(), options)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(vision.image_shape, [1, 4, 4]);
     let mode = Sam3TrackerSparsePrompts::Points;
     let initial = import_sam3_tracker_video_initial_masks_checkpoint(
         &path,
@@ -192,6 +201,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
         )
         .unwrap();
     let mut initial_masks = session(initial.graph, initial.weights, "none");
+    let mut vision_session = session(vision.graph, vision.weights, "none");
     let mut masks = session(masks.graph, masks.weights, "none");
     let mut readout = session(readout.graph, readout.weights, "none");
     let mut first_entry = session(first_entry.graph, first_entry.weights, "none");
@@ -199,9 +209,6 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let mut attention = session(attention.graph, attention.weights, "none");
     let mut packing = session(packing.graph, packing.weights, "none");
 
-    let fine = Tensor::from_f32(&[1, 8, 8, 8], &[0.25; 512]).unwrap();
-    let middle = Tensor::from_f32(&[1, 8, 4, 4], &[0.; 128]).unwrap();
-    let vision_pos = Tensor::from_f32(&[4, 1, 8], &[0.; 32]).unwrap();
     let points = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
     let labels = Tensor::from_i64(&[1, 1, 1], &[1]).unwrap();
     let empty = Tensor::from_i64(&[0], &[]).unwrap();
@@ -209,27 +216,16 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
     let mut tracked = Vec::new();
     let mut first_memory: Option<Tensor> = None;
     for frame in 0..3 {
-        let rows = (0..4)
-            .flat_map(|pixel| {
-                [
-                    0.5 + frame as f32 + pixel as f32 * 0.25,
-                    -0.5,
-                    0.,
-                    0.,
-                    0.,
-                    0.,
-                    0.,
-                    0.,
-                ]
-            })
+        let pixels = (0..16)
+            .map(|pixel| 0.5 + frame as f32 * 0.25 + pixel as f32 * 0.0625)
             .collect::<Vec<_>>();
-        let vision = Tensor::from_f32(&[4, 1, 8], &rows).unwrap();
+        let pixels = Tensor::from_f32(&[1, 1, 4, 4], &pixels).unwrap();
+        let features = vision_session.run(&[("pixel_values", &pixels)]).unwrap();
+        let [fine, middle, coarse, vision, vision_pos] = features.as_slice() else {
+            panic!("expected three maps and two raster outputs");
+        };
         let decoded = if frame == 0 {
-            let map = (0..8)
-                .flat_map(|c| rows.chunks_exact(8).map(move |row| row[c]))
-                .collect::<Vec<_>>();
-            let map = Tensor::from_f32(&[1, 8, 2, 2], &map).unwrap();
-            let mut feeds = decoder_feeds(&map, &fine, &middle).to_vec();
+            let mut feeds = decoder_feeds(coarse, fine, middle).to_vec();
             feeds.extend([("input_points", &points), ("input_labels", &labels)]);
             initial_masks.run(&feeds).unwrap()
         } else {
@@ -260,8 +256,8 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             let mut condition = |features| {
                 attention
                     .run(&[
-                        ("vision_features", &vision),
-                        ("vision_positions", &vision_pos),
+                        ("vision_features", vision),
+                        ("vision_positions", vision_pos),
                         ("memory_features", features),
                         ("memory_positions", positions),
                         ("object_pointers", &packed[0]),
@@ -279,9 +275,21 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                     .zip(without_spatial_memory[0].to_vec_f32())
                     .any(|(&x, y)| (x - y).abs() > 1e-3)
             );
-            masks
-                .run(&decoder_feeds(&conditioned[0], &fine, &middle))
-                .unwrap()
+            let decoded = masks
+                .run(&decoder_feeds(&conditioned[0], fine, middle))
+                .unwrap();
+            let ablated = masks
+                .run(&decoder_feeds(&without_spatial_memory[0], fine, middle))
+                .unwrap();
+            assert!(
+                decoded[0]
+                    .to_vec_f32()
+                    .iter()
+                    .zip(ablated[0].to_vec_f32())
+                    .any(|(&x, y)| (x - y).abs() > 1e-5),
+                "frame {frame}: committed spatial memory must affect mask logits"
+            );
+            decoded
         };
         let selected = readout
             .run(&[
@@ -299,7 +307,7 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
             &mut entry
         };
         let encoded = encoder
-            .run(&[("vision_features", &vision), ("mask_logits", &selected[1])])
+            .run(&[("vision_features", vision), ("mask_logits", &selected[1])])
             .unwrap();
         assert_eq!(encoded[0].shape, [4, 1, 4]);
         assert!(decoded[3].to_vec_f32()[0] > 0.);
@@ -329,6 +337,53 @@ pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec
                 slot: frame as i64,
             });
         }
+    }
+
+    fn vision_fixture() -> (serde_json::Value, Vec<SourceTensor>) {
+        let (mut config, mut tensors) = pyramid_fixture(
+            "sam3_tracker_video",
+            "Sam3TrackerVideoModel",
+            "vision_encoder.backbone.",
+            "vision_encoder.neck.",
+        );
+        let backbone = &mut config["vision_config"]["backbone_config"];
+        backbone["image_size"] = json!(4);
+        backbone["patch_size"] = json!(2);
+        backbone["pretrain_image_size"] = json!(6);
+        for tensor in &mut tensors {
+            if tensor.name.ends_with("patch_embeddings.projection.weight") {
+                tensor.shape = vec![4, 1, 2, 2];
+                tensor.bytes = [
+                    1_f32, 0., 0., 0., -1., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
+                ]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            } else if tensor.name.ends_with(".proj1.weight") {
+                let input = tensor.shape[1];
+                let mut weights = vec![0_f32; 8 * input];
+                weights[0] = 1.;
+                if input > 1 {
+                    weights[input + 1] = 1.;
+                }
+                tensor.shape[0] = 8;
+                tensor.bytes = weights.into_iter().flat_map(f32::to_le_bytes).collect();
+            } else if tensor.name.ends_with(".proj2.weight") {
+                let mut weights = [0_f32; 8 * 8 * 9];
+                weights[4] = 1.;
+                weights[81 + 4] = 1.;
+                tensor.shape = vec![8, 8, 3, 3];
+                tensor.bytes = weights.into_iter().flat_map(f32::to_le_bytes).collect();
+            } else if tensor.name.ends_with(".proj1.bias") || tensor.name.ends_with(".proj2.bias") {
+                let mut bias = [0_f32; 8];
+                if tensor.name.ends_with("fpn_layers.0.proj2.bias") {
+                    bias[0] = 0.25;
+                }
+                tensor.shape = vec![8];
+                tensor.bytes = bias.into_iter().flat_map(f32::to_le_bytes).collect();
+            }
+        }
+        (backbone.take(), tensors)
     }
 
     fn decoder_feeds<'a>(
