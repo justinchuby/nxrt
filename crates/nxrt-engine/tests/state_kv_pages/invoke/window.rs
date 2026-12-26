@@ -130,6 +130,18 @@ fn windowed_chunk_retains_global_history_across_fork_cancel_and_decode() -> anyh
             ("local", &local),
             ("global", &global),
         ];
+        if paged {
+            // This wrapper promises only whole versions. A rejected cut
+            // request must not even export the input to the tensor provider.
+            let err = prefill
+                .stage_kv_chunk(head.reserve(base.version())?, &inputs)
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("exact imported prefixes"), "{err}");
+            assert_eq!(exports.load(Ordering::Relaxed), 0);
+            assert!(!prefill.session().has_tensor_projection());
+            assert_eq!(head.version()?, *base.version());
+        }
         let ticket = head.reserve(base.version())?;
         let cancel = ticket.cancellation();
         let pending = prefill.stage(ticket, &inputs)?;

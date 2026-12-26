@@ -279,6 +279,46 @@ resume at and between page boundaries and check the next write. The
 removes a required page in the second slot after planning and checks that
 both private histories are released.
 
+#### Selecting rows inside one KV append
+
+When the choice is inside a single invocation, use `stage_kv_chunk` on
+`BoundInvocation` or `ManagedComponents`. Each selected successor must append
+public K/V rows directly to its bound input. The caller asserts that each
+row denotes the same decision across slots and batch lanes. The runtime
+checks one common positive width and keeps each slot's own starting length.
+Only the selected writes advance. Read-only slots keep their original pins.
+
+```rust,ignore
+let base = state.version()?;
+let chunk = components.stage_kv_chunk("verify", &state, &base, &inputs)?;
+let accepted = decide(chunk.inspect()?)?;
+if let Some(rows) = std::num::NonZeroUsize::new(accepted) {
+    let committed = chunk.publish(rows)?;
+} // Dropping the chunk keeps the original epoch.
+```
+
+```text
+                            four input rows        accept two
+slot A   [a b c]      →     [a b c | d e f g]  →  [a b c d e]
+slot B   [x]          →     [x     | y z u v]  →  [x y z]
+                                                    one publication
+```
+
+The [prefix tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
+show why publication returns **state only**. An unmasked query for the first
+row can read all four values. Slicing its output would expose rejected data.
+Use a proven causal reader or compute the required read from the chosen state.
+For coupled tensor carries, sampler decisions or other effects use
+[complete workflow turns](../genai/AUTHORING_GUIDE.md#selecting-a-prefix-of-whole-turns).
+
+An interior cut copies the accepted dense history per batch and head, or
+forks a checked exact prefix from a pinned FP32 page store. A multi-row
+invocation can still require tensor lowering and reimport. The store must
+opt into exact imported prefixes. This proof applies within that result
+only. A reimport still interrupts a trajectory's direct append chain.
+Unsupported stores, chained updates or mismatched widths decline before
+execution. A late coverage failure discards the whole candidate.
+
 ### Running a mixed workflow
 
 Use `nxrt_engine::managed::ManagedWorkflow` when the **workflow** chooses

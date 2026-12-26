@@ -8,8 +8,8 @@ use nxrt_metadata::{BranchAccess, SlotInitializer, WorkflowView};
 use nxrt_session::{
     Tensor,
     state::{
-        BoundInvocation, InvocationSession, InvocationType, SharedStateInput, SlotBinding,
-        SlotTrajectory, StateHandle, StateSlots, StateValue, StateVersion, VersionPin,
+        BoundInvocation, InvocationSession, InvocationType, PendingKvChunk, SharedStateInput,
+        SlotBinding, SlotTrajectory, StateHandle, StateSlots, StateValue, StateVersion, VersionPin,
         WriteCancellation,
     },
 };
@@ -122,6 +122,35 @@ impl ManagedSnapshot {
         Ok(ManagedState {
             policy: self.policy.clone(),
             head: self.pin.fork(),
+        })
+    }
+}
+
+/// One provisional KV chunk. Its outputs belong to the full invocation.
+/// Publishing an interior cut returns only a pin on the selected state.
+#[must_use = "publish a nonempty KV prefix or drop to reject the entire chunk"]
+pub struct ManagedKvChunk {
+    policy: Arc<BundlePolicy>,
+    staged: PendingKvChunk,
+}
+
+impl ManagedKvChunk {
+    pub fn rows(&self) -> NonZeroUsize {
+        self.staged.rows()
+    }
+
+    pub fn cancellation(&self) -> WriteCancellation<StateSlots> {
+        self.staged.cancellation()
+    }
+
+    pub fn inspect(&self) -> Result<&HashMap<String, Tensor>> {
+        Ok(self.staged.inspect()?)
+    }
+
+    pub fn publish(self, accepted: NonZeroUsize) -> Result<ManagedSnapshot> {
+        Ok(ManagedSnapshot {
+            policy: self.policy,
+            pin: self.staged.publish(accepted)?,
         })
     }
 }
@@ -328,6 +357,25 @@ impl ManagedComponents {
             values.push((id.as_str(), value));
         }
         Ok(StateSlots::new(&values)?)
+    }
+
+    /// Select a synchronized row prefix inside one invocation. The caller
+    /// determines row correspondence across all selected KV appends.
+    pub fn stage_kv_chunk(
+        &mut self,
+        component: &str,
+        state: &ManagedState,
+        expected: &StateVersion,
+        tensors: &[(&str, &Tensor)],
+    ) -> Result<ManagedKvChunk> {
+        let invocation = self.invocation(component, &state.policy)?;
+        let staged = invocation
+            .stage_kv_chunk(state.head.reserve(expected)?, tensors)
+            .with_context(|| format!("staging KV chunk for component {component}"))?;
+        Ok(ManagedKvChunk {
+            policy: state.policy.clone(),
+            staged,
+        })
     }
 
     /// Begin an optional bounded trajectory. Dropping it selects the

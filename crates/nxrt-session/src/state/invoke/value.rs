@@ -8,6 +8,13 @@ use std::num::NonZeroUsize;
 pub trait KvRowStore: Send + Sync {
     /// Import a validated FP32 pair. A failed import must release all staging.
     fn import(&self, history: KvHistory, tensors: &[Tensor; 2]) -> Result<Box<dyn StoredKv>>;
+
+    /// Admit interior cuts of an imported FP32 append only when every
+    /// imported row survives exactly and the result offers exact_prefixes.
+    /// Availability is still checked on the actual pinned version.
+    fn supports_import_prefixes(&self) -> bool {
+        false
+    }
 }
 
 /// Trusted store implementation. No mutation of an observable version.
@@ -18,8 +25,8 @@ pub trait StoredKv: Send + Sync {
     /// the child only after the writer and its synchronous reads succeed.
     fn append(&self, request: RowAppend<'_>) -> Result<Box<dyn StoredKv>>;
 
-    /// Opt in only when the pinned result of a direct append preserves
-    /// every previous row exactly. A rolling, lossy or evictable store
+    /// Opt in only when this pinned version preserves every row exactly.
+    /// A rolling, lossy or evictable store
     /// must decline unless it can guarantee that for this version.
     fn exact_prefixes(&self) -> Option<&dyn ExactKvPrefixes> {
         None
@@ -88,6 +95,12 @@ impl KvOwner {
     }
     pub(super) fn supports_rows(&self) -> bool {
         self.0.store.is_some()
+    }
+    pub(super) fn supports_chunk_prefixes(&self) -> bool {
+        self.0
+            .store
+            .as_ref()
+            .is_none_or(|s| s.supports_import_prefixes())
     }
     pub(super) fn same_owner(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -196,24 +209,85 @@ impl StateValue {
         }
     }
 
-    /// Called only with a boundary recorded along this exact append chain.
-    pub(super) fn fork_prefix(&self, rows: usize) -> Result<Self> {
+    pub(super) fn has_exact_prefixes(&self) -> bool {
+        match &self.0.backing {
+            Backing::Dense(_) => true,
+            Backing::Stored { value, .. } => value.exact_prefixes().is_some(),
+        }
+    }
+
+    pub(super) fn recover_prefix(
+        &self,
+        slot: &str,
+        step: NonZeroUsize,
+        rows: usize,
+    ) -> Result<Self> {
+        self.fork_prefix(rows)
+            .map_err(|source| crate::SessionError::SlotRecoveryFailed {
+                slot: slot.to_owned(),
+                step: step.get(),
+                rows,
+                source: Box::new(source),
+            })
+    }
+
+    /// The caller proves the selected boundary from the graph or a chain
+    /// of direct appends. Imported anchors never extend that chain.
+    fn fork_prefix(&self, rows: usize) -> Result<Self> {
         let history = self.history();
-        let prefixes = self.exact_append().filter(|_| rows < history.length)
-            .ok_or_else(|| rejected(format!(
+        let unavailable = || {
+            rejected(format!(
                 "cannot recover exact prefix of {rows} rows from {history:?}, retain the original version"
-            )))?;
-        let value = prefixes.fork_prefix(rows)?;
+            ))
+        };
+        if rows >= history.length {
+            return Err(unavailable());
+        }
+        let backing = match &self.0.backing {
+            Backing::Stored { value, .. } => Backing::Stored {
+                value: value
+                    .exact_prefixes()
+                    .ok_or_else(unavailable)?
+                    .fork_prefix(rows)?,
+                appended: false,
+            },
+            Backing::Dense(pair) => {
+                // Dense backing was validated and made contiguous at creation.
+                // Each batch/head has its own suffix to skip, even when Dk != Dv.
+                let copy = |tensor: &Tensor| -> Result<Tensor> {
+                    let mut shape = tensor.shape.clone();
+                    shape[2] = rows;
+                    let source = tensor.try_as_host_bytes()?;
+                    let stride = history
+                        .length
+                        .checked_mul(shape[3])
+                        .and_then(|n| n.checked_mul(tensor.dtype.byte_size()))
+                        .filter(|&n| n > 0)
+                        .ok_or_else(unavailable)?;
+                    Ok(tensor
+                        .host_tensor_allocator()?
+                        .fill(tensor.dtype, shape, |dest| {
+                            if rows != 0 {
+                                let keep = stride / history.length * rows;
+                                for (src, dst) in
+                                    source.chunks_exact(stride).zip(dest.chunks_exact_mut(keep))
+                                {
+                                    dst.copy_from_slice(&src[..keep]);
+                                }
+                            }
+                            Ok(())
+                        })?)
+                };
+                Backing::Dense(Box::new([copy(&pair[0])?, copy(&pair[1])?]))
+            }
+        };
         Ok(Self(Arc::new(Snapshot {
             owner: self.0.owner.clone(),
             history: KvHistory {
                 length: rows,
                 ..history
             },
-            backing: Backing::Stored {
-                value,
-                appended: false,
-            },
+            backing,
         })))
     }
 

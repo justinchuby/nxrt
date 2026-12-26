@@ -97,6 +97,8 @@ impl Candidate {
     }
 }
 
+mod chunk;
+pub use chunk::PendingKvChunk;
 mod trajectory;
 pub use trajectory::{SlotRecovery, SlotTrajectory};
 
