@@ -1,5 +1,6 @@
 //! Validate portable model products after graph construction and source admission.
 //! Owners are supplied by the caller; assembly never opens a file or runs a graph.
+mod opaque;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -337,6 +338,17 @@ pub fn finalize_metadata<'a>(
             return Err(invalid(format_args!("duplicate component {name:?}")));
         }
     }
+    let mut boundaries = BTreeMap::new();
+    if let Some(template) = metadata
+        .package
+        .as_ref()
+        .and_then(|p| p.prompt_template.as_ref())
+        && !has_asset(template)
+    {
+        return Err(invalid(format_args!(
+            "package.prompt_template requires missing asset {template:?}"
+        )));
+    }
     if let Some(tokenizer) = metadata
         .package
         .as_ref()
@@ -380,20 +392,26 @@ pub fn finalize_metadata<'a>(
                     ))
                 })?;
                 used.insert(name.as_str());
-                check_ports(
+                let inputs = check_ports(
                     graph,
                     name,
                     graph.inputs(),
                     &component.ports.inputs,
                     "input",
                 )?;
-                check_ports(
+                let outputs = check_ports(
                     graph,
                     name,
                     graph.outputs(),
                     &component.ports.outputs,
                     "output",
                 )?;
+                if !inputs.is_empty() || !outputs.is_empty() {
+                    boundaries.insert(
+                        name.clone(),
+                        opaque::Boundary::new(name, graph, inputs, outputs)?,
+                    );
+                }
             }
         }
         if let Some(name) = graphs_by_component
@@ -411,9 +429,13 @@ pub fn finalize_metadata<'a>(
     }
     nxrt_metadata::validate_metadata(&metadata).map_err(|errors| invalid(errors.join("; ")))?;
     if let Some(pipeline) = &metadata.pipeline {
-        for workflow in
-            std::iter::once(&pipeline.workflow).chain(pipeline.additional_workflows.values())
-        {
+        for (program, workflow) in std::iter::once(("workflow", &pipeline.workflow)).chain(
+            pipeline
+                .additional_workflows
+                .iter()
+                .map(|(k, v)| (k.as_str(), v)),
+        ) {
+            opaque::check(program, workflow, &boundaries)?;
             check_direct_links(&workflow.steps, &graphs_by_component, &mut BTreeMap::new())?;
         }
     }
@@ -542,13 +564,13 @@ fn check_assets(workflow: &WorkflowSpec, has_asset: &impl Fn(&str) -> bool) -> R
     Ok(())
 }
 
-fn check_ports(
-    graph: &Graph,
+fn check_ports<'a>(
+    graph: &'a Graph,
     name: &str,
     ports: &[ValueId],
     declared: &BTreeMap<String, TensorContract>,
     direction: &str,
-) -> Result<()> {
+) -> Result<BTreeMap<&'a str, ValueId>> {
     let mut actual = BTreeMap::new();
     for &id in ports {
         let port = graph
@@ -566,6 +588,20 @@ fn check_ports(
             )));
         }
     }
+    let mut opaque = BTreeMap::new();
+    actual.retain(|port, id| {
+        if graph
+            .value(*id)
+            .declared_type
+            .as_ref()
+            .and_then(|ty| ty.opaque_type())
+            .is_some()
+        {
+            opaque.insert(*port, *id);
+            return false;
+        }
+        true
+    });
     if !actual
         .keys()
         .copied()
@@ -586,7 +622,7 @@ fn check_ports(
             None,
         )?;
     }
-    Ok(())
+    Ok(opaque)
 }
 
 pub(crate) fn check_tensor(

@@ -297,6 +297,21 @@ fn invalid_final_output_cannot_publish_slots() -> anyhow::Result<()> {
         .unwrap()
         .push(json!({"kind":"emit","value":"first","output":"extra","mode":"replace"}));
     save(root.path(), &doc)?;
+    let error = open(root.path())
+        .err()
+        .expect("statically incompatible emit");
+    assert!(
+        format!("{error:#}").contains("incompatible tensor contracts"),
+        "{error:#}"
+    );
+
+    // An external producer can omit the optional port inventory. The same
+    // mismatch must still abort publication after the final inference.
+    doc["pipeline"]["workflow"]["components"]["prefill"]
+        .as_object_mut()
+        .unwrap()
+        .remove("ports");
+    save(root.path(), &doc)?;
     let mut engine = open(root.path())?;
     let error = engine
         .generate_with_pipeline_request(input("a"))

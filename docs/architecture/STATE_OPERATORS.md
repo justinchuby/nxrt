@@ -312,6 +312,14 @@ For a required slot use `program.initial_kv("left", [k, v])?` and pass
 `&[("left", initial)]` to `start`. All consumers constrain the import.
 Changing owners requires a new import. No provider handle appears on disk.
 
+When authoring a package, put only tensor ports in the component tensor
+inventory. Bind opaque inputs through each workflow's slot groups. Mobius
+checks each invoked state input against the graph's qualified type. For
+a writer, choose one public successor descended from that exact input.
+A read-only binding cannot hide an update. An unselected branch has no
+publication effect. Assembly and session binding use the same IR lineage
+proof. Only a live session supplies capacity and storage.
+
 The loader accepts one native inference metadata file, bounded by the
 caller's text limit. It validates the document, resolves only the selected
 graph closure and loads explicitly declared tokenizer assets. It uses the
@@ -335,7 +343,9 @@ interval from the same open file without extracting files. The host remains
 responsible for provenance and immutability.
 
 The [relocation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
-removes the original directory and compares three successive outputs and
+and [text generation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+exercise Mobius assembly and run from a directory and a ZIP after removing
+the source. The non-language case compares three successive outputs and
 each committed K and V against explicit invocations. It also checks a
 nonzero literal and [artifact seeds](../genai/MODEL_PACKAGE.md#tensor-input-assets),
 paged and dense slots, one external mapping and rejection
