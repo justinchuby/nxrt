@@ -326,8 +326,8 @@ must stay under the root. Programs retain their mapping grants and share
 read-only assets across workers. This API requires explicit
 state and fixed ONNX components. The generation driver also accepts an
 explicit runtime token-policy binding. It excludes external effects, custom
-preprocessing, adapter services, speculative drivers, hardware requirements
-and artifact-valued input feeds. An archive supplies binary ONNX graphs, optional standalone JSON
+preprocessing, adapter services, speculative drivers and hardware requirements.
+An archive supplies binary ONNX graphs, optional standalone JSON
 tokenization and STORE external data. Use directories for keyed containers.
 The loader reads the selected members and checks CRC before use, including
 one complete pass over each selected external file. It maps the exact byte
@@ -337,7 +337,8 @@ responsible for provenance and immutability.
 The [relocation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 removes the original directory and compares three successive outputs and
 each committed K and V against explicit invocations. It also checks a
-nonzero seed, paged and dense slots, one external mapping and rejection
+nonzero literal and [artifact seeds](../genai/MODEL_PACKAGE.md#tensor-input-assets),
+paged and dense slots, one external mapping and rejection
 of a bias that would change the number of rows.
 
 ### Generating with opaque state
