@@ -1,9 +1,96 @@
 use super::*;
-use onnx_transformers_importer::import_ovis25_visual_tokenizer_checkpoint;
+use onnx_transformers_importer::{
+    Ovis25VisualEmbeddingInput, import_ovis25_visual_embedding_checkpoint,
+    import_ovis25_visual_tokenizer_checkpoint,
+};
 use onnx_transformers_importer::{
     import_ovis25_patch_stem_checkpoint, import_ovis25_positions_checkpoint,
     import_ovis25_vision_block_checkpoint, import_ovis25_vision_encoder_checkpoint,
 };
+
+#[test]
+fn ovis25_visual_embeddings_share_original_table_for_soft_and_indicator_tokens() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "ovis2_5", "torch_dtype": "bfloat16", "hidden_size": 2, "visual_vocab_size": 6,
+        "vit_config": {"model_type": "siglip2_navit", "hidden_size": 1, "num_channels": 3,
+            "patch_size": 2, "num_patches": -1}
+    });
+    let table = [
+        [1.5, -2.],
+        [3., 5.5],
+        [1., 2.],
+        [7., -8.],
+        [4., -0.5],
+        [-3., 6.],
+    ];
+    let tensors = [
+        SourceTensor {
+            name: "vte.weight".into(),
+            shape: vec![6, 2],
+            dtype: "BF16",
+            bytes: voxtral_bf16_bytes(table.as_flattened()),
+        },
+        SourceTensor {
+            name: "model.unrelated.weight".into(),
+            shape: vec![1],
+            dtype: "BF16",
+            bytes: vec![0; 2],
+        },
+    ];
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    fs::remove_file(root.path().join(SHARD_B)).unwrap();
+    let admission = Arc::new(Admission::default());
+    let probabilities = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![2, 6],
+        &voxtral_bf16_bytes(&[0.25, 0.75, 0., 0., 0., 0., 0., 0., 0., 1., 0., 0.]),
+    )
+    .unwrap();
+    let ids = Tensor::from_i64(&[3], &[5, 3, 2]).unwrap();
+    for (mode, port, input, expected) in [
+        (
+            Ovis25VisualEmbeddingInput::SoftTokens,
+            "token_probabilities",
+            &probabilities,
+            vec![2.625, 3.625, 7., -8.],
+        ),
+        (
+            Ovis25VisualEmbeddingInput::TokenIds,
+            "token_ids",
+            &ids,
+            vec![-3., 6., 7., -8., 1., 2.],
+        ),
+    ] {
+        let (graph, weights) = import_ovis25_visual_embedding_checkpoint(
+            root.path(),
+            mode,
+            admission.clone(),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let initializer = weights.named_initializer("vte.weight").unwrap();
+        let weight = initializer.weight();
+        let WeightRef::External {
+            path, offset, dims, ..
+        } = weight
+        else {
+            panic!("expected external visual embedding table");
+        };
+        assert_eq!(
+            (path, *offset),
+            (&windows["vte.weight"].0, windows["vte.weight"].1)
+        );
+        assert_eq!(dims, &[6, 2]);
+        assert_eq!(weights.bytes(weight).unwrap(), tensors[0].bytes);
+        let out = session(graph, weights, "none")
+            .run(&[(port, input)])
+            .unwrap();
+        assert_eq!(out[0].shape, [expected.len() / 2, 2]);
+        assert_eq!(out[0].as_bytes(), voxtral_bf16_bytes(&expected));
+    }
+    assert_eq!(admission.calls.load(Ordering::SeqCst), 2);
+}
 
 #[test]
 fn ovis25_tokenizer_groups_rows_and_excludes_reserved_lanes_from_softmax() {

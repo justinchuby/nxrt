@@ -20,10 +20,12 @@ const KEYS: [&str; 2] = [
 ];
 
 mod block;
+mod embedding;
 mod encoder;
 mod positions;
 mod tokenizer;
 pub use block::import_ovis25_vision_block_checkpoint;
+pub use embedding::{Ovis25VisualEmbeddingInput, import_ovis25_visual_embedding_checkpoint};
 pub use encoder::{
     ImportedOvis25VisionEncoder, Ovis25VisionEncoderInputs, import_ovis25_vision_encoder_checkpoint,
 };
@@ -41,6 +43,7 @@ struct Parent {
     architectures: Option<Vec<String>>,
     auto_map: Option<PublishedMap>,
     vit_config: Vision,
+    hidden_size: Option<NonZeroUsize>,
     visual_vocab_size: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,

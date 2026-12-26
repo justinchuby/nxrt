@@ -722,7 +722,12 @@ the tokenizer head or support windowed encoder profiles.
 rows in processor order. Supply a whole number of `hidden_stride²` patch
 groups. The graph projects each group, applies affine LayerNorm and
 Float32 softmax over learned visual tokens, then appends four exact zero
-indicator lanes in the checkpoint dtype. It does not look up text embeddings.
+indicator lanes in the checkpoint dtype.
+`import_ovis25_visual_embedding_checkpoint` uses the original `vte.weight`
+table. Select soft `token_probabilities` or Int64 `token_ids` as the input;
+both return language-width `embeddings` in checkpoint precision. Pass
+visual vocabulary indices, not negative processor marker IDs. This
+component does not splice embeddings into a text prompt.
 
 `import_llava_onevision15_vision_checkpoint` composes the full Rice-ViT
 vision tower from its Transformers parent. Feed Float32 flattened
