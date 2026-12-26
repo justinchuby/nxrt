@@ -178,8 +178,9 @@ The latter still needs a proof of its actual dimensions.
 
 An EP that implements KV alone cannot claim the whole mixed graph.
 `NativeStateGraph::partition_kv_rows` can prove a smaller, complete region.
-The session owns the tuple operations and the EP owns one append and
-all its attention readers. They share the original KV guards and IDs.
+The session owns the tuple operations. Each EP region covers one append
+and all readers of its successor. Each region preserves the source graph
+IDs and operand proofs. The original plan checks the invocation as a whole.
 
 ```text
 prior ── StateRead ──► Q, K ──┐
@@ -290,9 +291,9 @@ against FP64 and exports both histories after each step.
 ```
 
 For page-backed execution use `KvOwner::with_store(limit, store)` with
-an `Arc<PagedKvStore>`. The adapter currently supports a single layer
-and batch one with FP32 rows. A complete compatible claim uses the
-existing EP row compiler. It appends into a private fork, without
+an `Arc<PagedKvStore>`. Each store currently supports a single layer
+and batch one with FP32 rows. One graph can use several such histories.
+A complete compatible claim uses the existing EP row compiler. It appends into a private fork, without
 exporting the parent. For dynamic graphs the first wider call builds
 and caches a tensor projection. A later single row can still take the
 direct path. `row_provider()` and `has_tensor_projection()` distinguish
@@ -305,6 +306,50 @@ The [executable examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke.r
 cover different session lifetimes, paged forks, a tensor-only provider,
 alternating dynamic chunk sizes, nonzero read-only inputs and page limits.
 Ordinary tensor-only applications continue using `InferenceSession::run`.
+
+### Independent paged histories
+
+Two histories can share inputs and computation without sharing a cursor.
+For example, a single projected key can feed both appends even when one
+history already contains a prefix. Each reader sees its own successor.
+
+```text
+                       check the full invocation
+                                 |
+                        compute shared key
+                        /                 \
+       history A + value A             history B + value B
+            bind A                         bind B + mask
+                        \                 /
+                        all bindings valid
+                                 |
+                 private append A and its readers
+                                 |
+                 private append B and its readers
+                                 |
+                    check tuple replacements
+                                 |
+                  return all candidates together
+```
+
+An invocation needs one public append per incoming KV and at least one
+reader per append. An EP must accept all regions before any compilation.
+An uncovered node, an old-version read or a dense owner prevents the
+direct claim. Each input may have its own capacity, length and query
+geometry. Region-local version numbers apply only inside that region.
+Use source IDs to wire the results and the full plan for recovery rights.
+
+The [two-history example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/multiple.rs)
+checks that a bad mask prevents both appends. With one available page,
+the second append fails and the first private page is released. With
+enough space, cancelling still discards both. Only publishing the slot
+ticket advances their shared epoch. With direct K/V inputs the example
+also publishes a common one-row prefix of a two-row chunk, resumes both
+histories and rejects the next call when only one store is full.
+
+This scope covers independent branches.
+A stack where the next layer consumes the previous context needs a separate
+proof for the intervening tensor program.
 
 ## Managed slots in memory
 

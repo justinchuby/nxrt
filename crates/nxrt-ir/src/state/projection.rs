@@ -4,7 +4,7 @@
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) enum Projection {
     RowBias(String),
     Linear { input: String, shape: [Dim; 3] },

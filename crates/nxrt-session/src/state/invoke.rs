@@ -209,15 +209,13 @@ impl InvocationSession {
         let admitted = state::NativeStateGraph::new(graph, &inputs).map_err(rejected)?;
         let (in_ports, out_ports) = Self::signature(&admitted, &owners)?;
         let mut direct = None;
-        if let [input] = inputs.as_slice()
-            && matches!(&owners[&input.input], StateOwner::Kv(owner) if owner.supports_rows())
+        if !inputs.is_empty()
+            && inputs.iter().all(|input| matches!(&owners[&input.input], StateOwner::Kv(owner) if owner.supports_rows()))
         {
             direct = Rows::select(&admitted, &providers, &weights)?;
         }
         let execution = if let Some(rows) = direct {
             let wider = rows
-                .program
-                .region()
                 .dynamic_rows()
                 .then(|| Wider::new(admitted, weights, providers));
             Execution::Rows {
@@ -294,7 +292,7 @@ impl InvocationSession {
 
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
-            Execution::Rows { rows, .. } => Some(rows.program.region().plan()),
+            Execution::Rows { rows, .. } => Some(&rows.plan),
             Execution::Tensor(p) => p.kv_plan.as_deref(),
         }
     }
@@ -307,7 +305,7 @@ impl InvocationSession {
     /// A direct synchronous row claim, or None for the tensor projection.
     pub fn row_provider(&self) -> Option<&str> {
         match &self.execution {
-            Execution::Rows { rows, .. } => Some(rows.program.provider()),
+            Execution::Rows { rows, .. } => Some(rows.provider()),
             Execution::Tensor(_) => None,
         }
     }
@@ -473,18 +471,14 @@ impl InvocationSession {
         };
         match &mut self.execution {
             Execution::Rows { rows, wider } => {
-                if rows.accepts(tensors, &values) {
-                    rows.invoke(&self.outputs, &feeds, &values, &expected, selected)
-                } else {
-                    let wider = wider.as_mut().ok_or_else(|| {
-                        rejected(
-                            "KV row requires one batch and one row, use a dynamic graph for chunks"
-                                .into(),
-                        )
-                    })?;
+                if let Some(wider) = wider
+                    && !rows.accepts(tensors, &values)
+                {
                     wider
                         .prepare()?
                         .invoke(&self.outputs, tensors, &values, &expected, selected)
+                } else {
+                    rows.invoke(&self.outputs, &feeds, &values, &expected, selected)
                 }
             }
             Execution::Tensor(p) => p.invoke(&self.outputs, tensors, &values, &expected, selected),

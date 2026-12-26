@@ -1,50 +1,36 @@
-//! The EP handles only the append and its readers. Any tuple reads and
-//! replacements stay with the invocation, under the same publication ticket.
+//! All independent appends share one provider claim and one publication
+//! boundary. Validate every input before staging the first private fork.
 mod compute;
 use super::*;
+use crate::state::region::Offer;
 use compute::Producers;
-use nxrt_ir::state::{KvRowOperand, KvRowWiring};
+use nxrt_ir::state::{BoundKvRows, KvRowOperand, KvRowWiring};
+use smallvec::SmallVec;
 
 pub(super) struct Rows {
-    pub(super) program: StateProgram<KvRowRegion>,
-    wiring: Option<KvRowWiring>,
+    pub(super) plan: Arc<KvPlan>,
+    groups: Vec<Group>,
+    replacements: HashMap<ValueId, Vec<KvRowOperand>>,
     producers: Option<Producers>,
 }
 
-impl Rows {
-    pub(super) fn select(
-        graph: &state::NativeStateGraph,
-        providers: &ExecutionProviderOrder,
-        weights: &Arc<WeightStore>,
-    ) -> Result<Option<Self>> {
-        let (region, wiring, projections) = if let Some(region) = graph.kv_row_region() {
-            (region, None, None)
-        } else if let Some(partition) = graph.partition_kv_rows() {
-            (
-                partition.region,
-                Some(partition.wiring),
-                partition.projections,
-            )
-        } else {
-            return Ok(None);
-        };
-        let order = std::iter::once(&providers.primary)
-            .chain(&providers.additional)
-            .map(|p| p.as_ref())
-            .collect::<Vec<_>>();
-        let Some(program) = StateProgram::select(region, &order)?.program else {
-            return Ok(None);
-        };
-        let producers = projections
-            .map(|p| Producers::new(p, providers.clone(), weights.clone()))
-            .transpose()?;
-        Ok(Some(Self {
-            program,
-            wiring,
-            producers,
-        }))
-    }
+struct Group {
+    program: StateProgram<KvRowRegion>,
+    wiring: KvRowWiring,
+    successor_port: usize,
+    // A context consumed by a replacement must stay available until all
+    // tuple checks finish. Otherwise write directly into the named result.
+    context_ports: Vec<Option<usize>>,
+}
 
+struct Operands<'a> {
+    past: &'a StateValue,
+    history: KvHistory,
+    rows: SmallVec<[(&'a str, &'a [f32]); 4]>,
+    masks: SmallVec<[(&'a str, &'a [u8]); 1]>,
+}
+
+impl Group {
     fn fields<'a>(
         &'a self,
         states: &'a HashMap<ValueId, &StateValue>,
@@ -57,21 +43,154 @@ impl Rows {
         })
     }
 
-    // Called only after the source plan has checked rank, actual extents,
-    // row agreement, capacity and mask visibility for all operands.
+    fn prepare<'a>(
+        &'a self,
+        feeds: &HashMap<&str, Option<&'a Tensor>>,
+        states: &'a HashMap<ValueId, &StateValue>,
+        projected: &'a [Tensor],
+    ) -> Result<Operands<'a>> {
+        let past = states[&self.wiring.history];
+        let history = past.history()?;
+        let region = self.program.region();
+        let public = self.wiring.feeds.iter().map(|name| {
+            (
+                name.as_str(),
+                feeds[name.as_str()].expect("validated tensor feed"),
+            )
+        });
+        let mut rows = SmallVec::new();
+        let mut masks = SmallVec::new();
+        for (name, t) in public.chain(self.fields(states)) {
+            if t.dtype == DataType::Bool {
+                masks.push((name, t.try_as_host_bytes()?));
+            } else {
+                rows.push((name, fp32(name, t)?));
+            }
+        }
+        for (name, index) in &self.wiring.projections {
+            let row = &projected[*index];
+            let shape = region
+                .operand_shape(name, history)
+                .expect("validated projection");
+            if row.dtype != DataType::Float32 || row.shape != shape {
+                return Err(rejected(format!(
+                    "projected row {name:?} requires FP32 {shape:?}, got {:?} {:?}, preserve head and feature axes",
+                    row.dtype, row.shape
+                )));
+            }
+            rows.push((name.as_str(), fp32(name, row)?));
+        }
+        Ok(Operands {
+            past,
+            history,
+            rows,
+            masks,
+        })
+    }
+
+    fn bind<'a>(&'a self, args: &'a Operands<'_>) -> Result<BoundKvRows<'a>> {
+        let h = args.history;
+        self.program
+            .region()
+            .bind(
+                h.length,
+                h.heads,
+                h.key_width,
+                h.value_width,
+                KvRowInputs {
+                    rows: &args.rows,
+                    masks: &args.masks,
+                },
+            )
+            .map_err(rejected)
+    }
+}
+
+fn fp32<'a>(name: &str, tensor: &'a Tensor) -> Result<&'a [f32]> {
+    tensor.try_as_slice_f32().ok_or_else(|| {
+        rejected(format!(
+            "KV row {name:?} requires aligned Host FP32 storage"
+        ))
+    })
+}
+
+impl Rows {
+    pub(super) fn select(
+        graph: &state::NativeStateGraph,
+        providers: &ExecutionProviderOrder,
+        weights: &Arc<WeightStore>,
+    ) -> Result<Option<Self>> {
+        let Some(partition) = graph.partition_kv_rows() else {
+            return Ok(None);
+        };
+        let (regions, wirings): (Vec<_>, Vec<_>) = partition.regions.into_iter().unzip();
+        let order = std::iter::once(&providers.primary)
+            .chain(&providers.additional)
+            .map(|p| p.as_ref())
+            .collect::<Vec<_>>();
+        let Some(offer) = Offer::probe(&regions, &order).program else {
+            return Ok(None);
+        };
+        let output_index = graph
+            .graph()
+            .outputs()
+            .iter()
+            .copied()
+            .enumerate()
+            .map(|(index, id)| (id, index))
+            .collect::<HashMap<_, _>>();
+        let groups = offer
+            .compile_all(regions)?
+            .into_iter()
+            .zip(wirings)
+            .map(|(program, wiring)| Group {
+                program,
+                successor_port: output_index[&wiring.successor],
+                context_ports: wiring
+                    .contexts
+                    .iter()
+                    .map(|id| output_index.get(id).copied())
+                    .collect(),
+                wiring,
+            })
+            .collect();
+        let producers = partition
+            .projections
+            .map(|p| Producers::new(p, providers.clone(), weights.clone()))
+            .transpose()?;
+        Ok(Some(Self {
+            plan: partition.plan,
+            groups,
+            replacements: partition.replacements,
+            producers,
+        }))
+    }
+
+    pub(super) fn provider(&self) -> &str {
+        self.groups[0].program.provider()
+    }
+
+    pub(super) fn dynamic_rows(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|g| g.program.region().dynamic_rows())
+    }
+
+    // The full source plan has already checked geometry, masks and capacity.
     pub(super) fn accepts(
         &self,
         tensors: &[(&str, &Tensor)],
         states: &HashMap<ValueId, &StateValue>,
     ) -> bool {
-        !self.program.region().dynamic_rows()
-            || tensors
-                .iter()
-                .map(|(_, t)| *t)
-                .chain(self.fields(states).map(|(_, t)| t))
-                // Public hidden vectors use [B,T,I]. Direct rows, masks
-                // and field operands use [B,H,T,D].
-                .all(|t| matches!(t.shape.as_slice(), [1, 1, _] | [1, _, 1, _]))
+        tensors
+            .iter()
+            .map(|(_, t)| *t)
+            .chain(
+                self.groups
+                    .iter()
+                    .flat_map(|g| g.fields(states).map(|(_, t)| t)),
+            )
+            .all(|t| matches!(t.shape.as_slice(), [1, 1, _] | [1, _, 1, _]))
     }
 
     pub(super) fn invoke(
@@ -82,85 +201,55 @@ impl Rows {
         expected: &HashMap<ValueId, KvHistory>,
         selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
-        let (past, successor) = match &self.wiring {
-            Some(w) => (states[&w.history], w.successor),
-            None => (
-                *states.values().next().expect("single history"),
-                outputs.last().expect("closed successor").id,
-            ),
-        };
-        let h = past.history()?;
-        let region = self.program.region();
         let projection_outputs = self
             .producers
             .as_mut()
-            .map(|p| p.run(feeds, region, h))
+            .map(|p| p.run(feeds))
             .transpose()?
             .unwrap_or_default();
-        let projected = self
-            .producers
+        let args = self
+            .groups
             .iter()
-            .flat_map(|p| p.names())
-            .zip(&projection_outputs);
-        let public = feeds
+            .map(|g| g.prepare(feeds, states, &projection_outputs))
+            .collect::<Result<SmallVec<[_; 1]>>>()?;
+        let ready = self
+            .groups
             .iter()
-            .filter_map(|(&name, &t)| Some((name, t?)))
-            .filter(|(name, _)| {
-                self.producers
-                    .as_ref()
-                    .is_none_or(|p| !p.private_inputs.contains(*name))
-            });
-        let mut rows = Vec::new();
-        let mut masks = Vec::new();
-        for (name, t) in public.chain(self.fields(states)).chain(projected) {
-            if t.dtype == DataType::Bool {
-                masks.push((name, t.try_as_host_bytes()?));
-            } else {
-                rows.push((
-                    name,
-                    t.try_as_slice_f32().ok_or_else(|| {
-                        rejected(format!(
-                            "KV row {name:?} requires aligned Host FP32 storage"
-                        ))
-                    })?,
-                ));
-            }
-        }
-        let bound = region
-            .bind(
-                h.length,
-                h.heads,
-                h.key_width,
-                h.value_width,
-                KvRowInputs {
-                    rows: &rows,
-                    masks: &masks,
-                },
-            )
-            .map_err(rejected)?;
-        let (next, contexts) = past.advance(&self.program, &bound, expected[&successor])?;
-        let contexts = contexts
-            .into_iter()
-            .map(|data| Tensor::from_f32(&[1, region.query_heads(), 1, h.value_width], &data));
+            .zip(&args)
+            .map(|(g, args)| Ok((g, args.past, g.bind(args)?)))
+            .collect::<Result<SmallVec<[_; 1]>>>()?;
+
         let mut result = InvocationOutputs::default();
-        let Some(wiring) = &self.wiring else {
-            for (port, data) in outputs.iter().zip(contexts) {
-                result.tensors.insert(port.name.clone(), data?);
-            }
+        let mut computed = HashMap::new();
+        for (group, past, bound) in ready {
+            let wiring = &group.wiring;
+            let (next, contexts) =
+                past.advance(&group.program, &bound, expected[&wiring.successor])?;
             result
                 .states
-                .insert(outputs.last().unwrap().name.clone(), next);
+                .insert(outputs[group.successor_port].name.clone(), next);
+            let shape = [1, bound.region().query_heads(), 1, bound.value_width()];
+            for ((&id, port), data) in wiring
+                .contexts
+                .iter()
+                .zip(&group.context_ports)
+                .zip(contexts)
+            {
+                let tensor = Tensor::from_f32(&shape, &data)?;
+                if !self.replacements.is_empty() {
+                    computed.insert(id, tensor);
+                } else if let Some(index) = port {
+                    result.tensors.insert(outputs[*index].name.clone(), tensor);
+                }
+            }
+        }
+        if self.replacements.is_empty() {
             return Ok(result);
-        };
-
-        let mut computed = HashMap::new();
-        for (&id, data) in wiring.contexts.iter().zip(contexts) {
-            computed.insert(id, data?);
         }
         // Detach retained fields from public tensors, prior state and each
         // other before handing any of them to the caller.
         for port in outputs {
-            let Some(operands) = wiring.replacements.get(&port.id) else {
+            let Some(operands) = self.replacements.get(&port.id) else {
                 continue;
             };
             let prior = states[&port.lineage.expect("tuple lineage").root];
@@ -185,9 +274,7 @@ impl Rows {
             }
         }
         for port in outputs {
-            if port.id == successor {
-                result.states.insert(port.name.clone(), next.clone());
-            } else if port.lineage.is_none() {
+            if port.lineage.is_none() {
                 result.tensors.insert(
                     port.name.clone(),
                     computed.remove(&port.id).expect("proven context"),

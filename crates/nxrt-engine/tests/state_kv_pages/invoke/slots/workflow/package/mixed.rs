@@ -124,10 +124,14 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
     assert!(uses_state_domain(admitted.graph()));
     assert!(admitted.kv_row_region().is_none());
     let nxrt_ir::state::KvRowPartition {
-        region,
-        wiring,
+        regions,
+        replacements,
         projections,
+        ..
     } = admitted.partition_kv_rows().unwrap();
+    let [(region, wiring)] = regions.as_slice() else {
+        panic!("one row program")
+    };
     assert!(projections.is_none());
     assert!(std::ptr::eq(region.plan(), plan.kv().unwrap()));
     assert_eq!(
@@ -140,7 +144,7 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
     assert_eq!(wiring.contexts, [y]);
     use nxrt_ir::state::KvRowOperand::{Context, Feed};
     assert_eq!(
-        wiring.replacements[&next],
+        replacements[&next],
         [Context(y), Feed("kv_tensor_0".into())]
     );
     let flat = admitted.lower().map_err(anyhow::Error::msg)?;

@@ -5,19 +5,14 @@ use super::*;
 pub(super) struct Producers {
     session: InferenceSession,
     inputs: Vec<String>,
-    pub(super) private_inputs: HashSet<String>,
 }
 
 impl Producers {
     pub(super) fn new(
-        projections: state::KvRowProjections,
+        graph: Graph,
         providers: ExecutionProviderOrder,
         weights: Arc<WeightStore>,
     ) -> Result<Self> {
-        let state::KvRowProjections {
-            graph,
-            private_inputs,
-        } = projections;
         let names = |ids: &[ValueId]| {
             ids.iter()
                 .map(|&id| {
@@ -43,23 +38,10 @@ impl Producers {
                 "row projection boundary changed during preparation, preserve inputs {inputs:?} and outputs {outputs:?} in order"
             )));
         }
-        Ok(Self {
-            session,
-            inputs,
-            private_inputs,
-        })
+        Ok(Self { session, inputs })
     }
 
-    pub(super) fn names(&self) -> impl Iterator<Item = &str> {
-        self.session.outputs().iter().map(|p| p.name.as_str())
-    }
-
-    pub(super) fn run(
-        &mut self,
-        feeds: &HashMap<&str, Option<&Tensor>>,
-        region: &KvRowRegion,
-        h: KvHistory,
-    ) -> Result<Vec<Tensor>> {
+    pub(super) fn run(&mut self, feeds: &HashMap<&str, Option<&Tensor>>) -> Result<Vec<Tensor>> {
         let args = self
             .inputs
             .iter()
@@ -77,16 +59,6 @@ impl Producers {
                 self.session.outputs().len(),
                 projected.len()
             )));
-        }
-        for (name, row) in self.names().zip(&projected) {
-            let shape = region.operand_shape(name, h).expect("validated projection");
-            if row.dtype != DataType::Float32 || row.shape != shape {
-                return Err(rejected(format!(
-                    "projected row {name:?} requires FP32 {shape:?}, got {:?} {:?}, preserve head and feature axes",
-                    row.dtype, row.shape
-                )));
-            }
-            row.try_as_host_bytes()?;
         }
         Ok(projected)
     }
