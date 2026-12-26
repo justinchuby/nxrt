@@ -3,6 +3,7 @@ use super::{
     clipped_swiglu::ClippedSwiGlu,
     conformer_attention::{ConformerAttention, narrow_rms},
     conformer_convolution::{ConformerConvolution, ConformerConvolutionInputs},
+    frame_boundary::FrameBoundary,
     mel_subsample::DepthwiseMelSubsample,
 };
 use crate::{
@@ -25,6 +26,7 @@ pub enum ConformerReadout<'a> {
     LayerLogits {
         index: usize,
         projection: &'a Linear,
+        boundary: Option<(usize, &'a FrameBoundary)>,
     },
 }
 
@@ -79,12 +81,24 @@ pub fn build_conformer_encoder(
                 layers.len()
             )));
         }
+        ConformerReadout::LayerLogits {
+            boundary: Some((index, head)),
+            ..
+        } if index >= layers.len()
+            || head.encoder_projection.input_width() != hidden
+            || head.input_dtype != dtype =>
+        {
+            return Err(MobiusError::InvalidArgument(format!(
+                "Conformer boundary readout needs a layer within depth {}, encoder width {hidden}, and {dtype:?} input; got layer {index}",
+                layers.len()
+            )));
+        }
         _ => {}
     }
     let mut graph = GraphBuilder::new(limits);
-    let (mel, mask) = stem.inputs(&mut graph)?;
+    let (mel, mel_mask) = stem.inputs(&mut graph)?;
     let op = &mut graph.ops();
-    let (mut x, mask) = stem.forward(op, mel, mask)?;
+    let (mut x, mask) = stem.forward(op, mel.clone(), mel_mask.clone())?;
     let scale = op.onnx(
         "Cast",
         &[Input::F32(ffn_scale)],
@@ -97,6 +111,7 @@ pub fn build_conformer_encoder(
         op.add(&x, &y)
     };
     let mut logits = None;
+    let mut boundary_logits = None;
     for (i, l) in layers.iter().enumerate() {
         x = op.with_scope(format!("layers/{i}"), |op| {
             let x = ffn(op, x, &l.first_ffn)?;
@@ -114,11 +129,21 @@ pub fn build_conformer_encoder(
             let x = op.add(&x, &y)?;
             ffn(op, x, &l.last_ffn)
         })?;
-        if let ConformerReadout::LayerLogits { index, projection } = readout
-            && i == index
+        if let ConformerReadout::LayerLogits {
+            index,
+            projection,
+            boundary,
+        } = readout
         {
-            let wide = op.cast(&x, DataType::Float32)?;
-            logits = Some(projection.forward(op, wide)?);
+            if i == index {
+                let wide = op.cast(&x, DataType::Float32)?;
+                logits = Some(projection.forward(op, wide)?);
+            }
+            if let Some((layer, head)) = boundary
+                && i == layer
+            {
+                boundary_logits = Some(head.forward(op, &x, &mel, &mel_mask, stem.mel_bins)?);
+            }
         }
     }
     let x = narrow_rms(op, &x, final_norm, dtype, epsilon)?;
@@ -137,6 +162,9 @@ pub fn build_conformer_encoder(
     }
     if let Some(logits) = logits {
         graph.output("word_timestamp_logits", &logits)?;
+    }
+    if let Some(logits) = boundary_logits {
+        graph.output("word_boundary_logits", &logits)?;
     }
     graph.finish()
 }

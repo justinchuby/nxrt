@@ -78,6 +78,34 @@ impl FrameBoundary {
     /// `hidden_states` come from the designated encoder block before final norm.
     /// Each batch row must have at least one unmasked mel frame.
     pub fn build(&self, mel_bins: NonZeroUsize, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let frames = graph.symbol("mel_frames")?;
+        let encoded = graph.symbol("encoder_frames")?;
+        let states = graph.input(
+            "hidden_states",
+            self.input_dtype,
+            vec![batch, encoded, self.encoder_projection.input_width().into()],
+        )?;
+        let mel = graph.input(
+            "input_features",
+            self.input_dtype,
+            vec![batch, frames, mel_bins.get().into()],
+        )?;
+        let keep = graph.input("attention_mask", DataType::Bool, vec![batch, frames])?;
+        let logits = self.forward(&mut graph.ops(), &states, &mel, &keep, mel_bins)?;
+        graph.output("word_boundary_logits", &logits)?;
+        graph.finish()
+    }
+
+    pub(super) fn forward(
+        &self,
+        op: &mut OpBuilder<'_>,
+        states: &Value,
+        mel: &Value,
+        keep: &Value,
+        mel_bins: NonZeroUsize,
+    ) -> Result<Value> {
         let invalid = || {
             MobiusError::InvalidArgument(
             "frame boundary head needs a matching subframe table, odd temporal kernels, and consistent projection and norm widths".into()
@@ -114,23 +142,7 @@ impl FrameBoundary {
                 Ok((b, dilation, pad))
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let frames = graph.symbol("mel_frames")?;
-        let encoded = graph.symbol("encoder_frames")?;
-        let states = graph.input(
-            "hidden_states",
-            self.input_dtype,
-            vec![batch, encoded, self.encoder_projection.input_width().into()],
-        )?;
-        let mel = graph.input(
-            "input_features",
-            self.input_dtype,
-            vec![batch, frames, mel_bins.get().into()],
-        )?;
-        let keep = graph.input("attention_mask", DataType::Bool, vec![batch, frames])?;
-        let op = &mut graph.ops();
-        let states = op.cast(&states, DataType::Float32)?;
+        let states = op.cast(states, DataType::Float32)?;
         let states = self.encoder_projection.forward(op, states)?;
         let states = op.onnx("Unsqueeze", &[(&states).into(), Input::Ints(&[2])], &[])?;
         let sub = read_parameter(op, &self.subframes, DataType::Float32)?;
@@ -143,7 +155,7 @@ impl FrameBoundary {
                 &[("start", Attribute::Int(1)), ("end", Attribute::Int(2))],
             )
         };
-        let len = length(op, &mel)?;
+        let len = length(op, mel)?;
         let have = length(op, &states)?;
         let extra = op.sub(&len, &have)?;
         let extra = op.onnx("Max", &[(&extra).into(), 0i64.into()], &[])?;
@@ -168,11 +180,11 @@ impl FrameBoundary {
             &[],
         )?;
         let states = op.transpose(&states, &[0, 2, 1])?;
-        let mel = op.cast(&mel, DataType::Float32)?;
+        let mel = op.cast(mel, DataType::Float32)?;
         let mel = op.transpose(&mel, &[0, 2, 1])?;
         let mel = apply_conv(op, &mel, &self.mel_projection, 1, mel_kernel / 2)?;
         let mut x = op.add(&states, &mel)?;
-        let keep = op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1])], &[])?;
+        let keep = op.onnx("Unsqueeze", &[keep.into(), Input::Ints(&[1])], &[])?;
         let mask = op.cast(&keep, DataType::Float32)?;
         let count = op.onnx("ReduceSum", &[(&mask).into(), Input::Ints(&[2])], &[])?;
         let count = op.onnx("Mul", &[(&count).into(), Input::F32(width as f32)], &[])?;
@@ -208,8 +220,6 @@ impl FrameBoundary {
         }
         let logits = apply_conv(op, &x, &self.classifier, 1, 0)?;
         let logits = masked(op, &logits, &keep)?;
-        let logits = op.transpose(&logits, &[0, 2, 1])?;
-        graph.output("word_boundary_logits", &logits)?;
-        graph.finish()
+        op.transpose(&logits, &[0, 2, 1])
     }
 }
