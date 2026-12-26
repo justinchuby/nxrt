@@ -733,6 +733,11 @@ memory storage conversion, and temporal updates are outside this stage.
 when occlusion is enabled. It resizes and conditions the mask, then
 returns BFloat16 memory features and Float32 positions in
 `[pixels, batch, channels]` order. It does not store or select frames.
+`import_sam3_tracker_memory_attention_checkpoint` consumes caller-selected
+frame memories, including their temporal position offsets, and optional
+object-pointer rows. It repeats the current raster's axial rotary grid
+for every memory frame and leaves pointer keys unrotated. It returns NCHW
+conditioned frame features without storing or selecting frames.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

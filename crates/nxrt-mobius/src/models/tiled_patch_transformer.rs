@@ -224,7 +224,7 @@ impl TiledPatchTransformer {
     }
 }
 
-fn axial_tables(
+pub(super) fn axial_tables(
     op: &mut OpBuilder<'_>,
     [h, w]: [usize; 2],
     d: usize,

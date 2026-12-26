@@ -6,6 +6,7 @@ use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_guided_masks_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_memory_attention_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_entry_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_mask_checkpoint;
@@ -1912,6 +1913,168 @@ fn sam3_tracker_video_memory_entry_conditions_logits_and_rounds_storage() {
             &out[1].to_vec_f32(),
             &positions,
             "tracker memory entry raster positions",
+        );
+    }
+}
+
+#[test]
+fn sam3_tracker_video_memory_attention_rotates_repeated_spatial_keys_but_not_pointers() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"sam3_tracker_video",
+        "memory_attention_hidden_size":4, "memory_attention_num_layers":1,
+        "memory_attention_rope_feat_sizes":[2,2],
+        "memory_attention_feed_forward_hidden_size":3
+    });
+    let mut tensors = Vec::new();
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("tracker_model.memory_attention.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    for (attention, cross) in [("self_attn", false), ("cross_attn_image", true)] {
+        for role in ["q", "k", "v", "o"] {
+            let input = if cross && matches!(role, "k" | "v") {
+                64
+            } else {
+                4
+            };
+            let mut matrix = vec![0.; 4 * input];
+            if cross {
+                for i in 0..4 {
+                    matrix[i * (input + 1)] = 1.;
+                }
+            }
+            let stem = format!("layers.0.{attention}.{role}_proj");
+            add(&format!("{stem}.weight"), &[4, input], &matrix);
+            add(&format!("{stem}.bias"), &[4], &[0.; 4]);
+        }
+    }
+    for layer in [
+        "layers.0.layer_norm1",
+        "layers.0.layer_norm2",
+        "layers.0.layer_norm3",
+        "layer_norm",
+    ] {
+        add(&format!("{layer}.weight"), &[4], &[1.; 4]);
+        add(&format!("{layer}.bias"), &[4], &[0.; 4]);
+    }
+    add("layers.0.linear1.weight", &[3, 4], &[0.; 12]);
+    add("layers.0.linear1.bias", &[3], &[0.; 3]);
+    add("layers.0.linear2.weight", &[4, 3], &[0.; 12]);
+    add("layers.0.linear2.bias", &[4], &[0.; 4]);
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let image_rows = [
+        [1., -1., 0.5, 0.75],
+        [2., 0.25, -1., 0.5],
+        [0.5, -2., -1., 0.25],
+        [0.25, 1., 2., -2.],
+    ];
+    let pos_rows = [[0.5, 0.25, -0.5, 2.]; 4];
+    let memory_rows = (0..8)
+        .map(|i| {
+            [
+                i as f32 * 0.25,
+                (i % 3) as f32 * -0.5,
+                -0.25,
+                (i % 4) as f32 - 2.,
+            ]
+        })
+        .collect::<Vec<_>>();
+    let memory_pos = (0..8)
+        .map(|i| [0.125, (i / 4) as f32, 0.5, -0.25])
+        .collect::<Vec<_>>();
+    let pointer = [2., -1.5, 1.25, 0.5];
+    let pointer_pos = [-0.25, 0.5, 0.125, 1.];
+    let widen = |rows: &[[f32; 4]]| {
+        rows.iter()
+            .flat_map(|row| row.iter().copied().chain([0.; 60]))
+            .collect::<Vec<_>>()
+    };
+    let image = Tensor::from_f32(&[4, 1, 4], &image_rows.concat()).unwrap();
+    let positions = Tensor::from_f32(&[4, 1, 4], &pos_rows.concat()).unwrap();
+    let memory = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![2, 4, 1, 64],
+        &widen(&memory_rows)
+            .into_iter()
+            .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let memory_positions = Tensor::from_f32(&[2, 4, 1, 64], &widen(&memory_pos)).unwrap();
+    let pointers = Tensor::from_f32(&[1, 1, 64], &widen(&[pointer])).unwrap();
+    let pointer_positions = Tensor::from_f32(&[1, 1, 64], &widen(&[pointer_pos])).unwrap();
+    let plus = |a: [f32; 4], b: [f32; 4]| std::array::from_fn(|i| a[i] + b[i]);
+    let norm = |row: [f32; 4]| {
+        let mean = row.iter().sum::<f32>() / 4.;
+        let scale = (row.iter().map(|&x| (x - mean).powi(2)).sum::<f32>() / 4. + 1e-5).sqrt();
+        row.map(|x| (x - mean) / scale)
+    };
+    let rotate = |[a, b, c, d]: [f32; 4], p: usize| {
+        let (sx, cx) = ((p % 2) as f32).sin_cos();
+        let (sy, cy) = ((p / 2) as f32).sin_cos();
+        [
+            a * cx - b * sx,
+            a * sx + b * cx,
+            c * cy - d * sy,
+            c * sy + d * cy,
+        ]
+    };
+    for with_pointers in [false, true] {
+        let m = import_sam3_tracker_memory_attention_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            with_pointers,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let mut feeds = vec![
+            ("vision_features", &image),
+            ("vision_positions", &positions),
+            ("memory_features", &memory),
+            ("memory_positions", &memory_positions),
+        ];
+        if with_pointers {
+            feeds.extend([
+                ("object_pointers", &pointers),
+                ("pointer_positions", &pointer_positions),
+            ]);
+        }
+        let actual = session(m.graph, m.weights, "none").run(&feeds).unwrap();
+        assert_eq!(actual[0].shape, [1, 4, 2, 2]);
+        let mut expected = [0.; 16];
+        for (p, (&image, &position)) in image_rows.iter().zip(&pos_rows).enumerate() {
+            let residual = plus(image, position.map(|x| x * 0.1));
+            let q = rotate(norm(residual), p);
+            let mut sum = 0.;
+            let mut mix = [0.; 4];
+            for (key, value) in memory_rows
+                .iter()
+                .zip(&memory_pos)
+                .enumerate()
+                .map(|(i, (&v, &pe))| (rotate(plus(v, pe), i % 4), v))
+                .chain(with_pointers.then_some((plus(pointer, pointer_pos), pointer)))
+            {
+                let weight = (q.iter().zip(key).map(|(&a, b)| a * b).sum::<f32>() * 0.5).exp();
+                sum += weight;
+                for i in 0..4 {
+                    mix[i] += weight * value[i];
+                }
+            }
+            let conditioned = norm(plus(residual, mix.map(|x| x / sum)));
+            for c in 0..4 {
+                expected[c * 4 + p] = conditioned[c];
+            }
+        }
+        near(
+            &actual[0].to_vec_f32(),
+            &expected,
+            "tracker video spatial/pointer attention",
         );
     }
 }
