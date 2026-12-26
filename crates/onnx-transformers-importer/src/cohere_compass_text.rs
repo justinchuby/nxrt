@@ -14,6 +14,11 @@ use nxrt_ir::DataType;
 use nxrt_loader::AdmittedSafeTensors;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::dense::{CausalLMTask, LayerRotary};
+mod prompt;
+pub use prompt::{
+    CohereCompassPromptInputs, CompassVisualRow, ImportedCohereCompassPrompt,
+    import_cohere_compass_prompt_checkpoint,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
@@ -27,6 +32,8 @@ struct Parent {
     architectures: Option<Vec<String>>,
     text_config: Value,
     vision_config: Option<VisionTaps>,
+    image_token_id: Option<i64>,
+    video_token_id: Option<i64>,
     #[serde(default)]
     dtype: Option<String>,
     #[serde(default)]
@@ -38,6 +45,20 @@ struct VisionTaps {
     #[serde(alias = "num_hidden_layers")]
     depth: NonZeroUsize,
     deepstack_visual_indexes: Option<Vec<usize>>,
+    spatial_merge_size: Option<NonZeroUsize>,
+}
+
+fn read_parent(bytes: &[u8]) -> Result<Parent> {
+    let parent: Parent =
+        serde_json::from_slice(bytes).context("read Compass parent configuration")?;
+    ensure!(
+        parent
+            .architectures
+            .as_deref()
+            .is_none_or(|a| a == ["CohereCompassForConditionalGeneration"]),
+        "Compass needs the original CohereCompassForConditionalGeneration parent"
+    );
+    Ok(parent)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -240,15 +261,7 @@ fn import_parent_decoder(
         identity.model_type == "cohere_compass",
         "Compass text import requires a cohere_compass parent or cohere_compass_text checkpoint"
     );
-    let parent: Parent =
-        serde_json::from_slice(&bytes).context("read Compass parent text_config")?;
-    ensure!(
-        parent
-            .architectures
-            .as_deref()
-            .is_none_or(|a| a == ["CohereCompassForConditionalGeneration"]),
-        "Compass text requires the original conditional generation parent"
-    );
+    let parent = read_parent(&bytes)?;
     let text = Text::read(parent.text_config)?;
     let sections = (input != DecoderInput::Text)
         .then(|| text.sections())
