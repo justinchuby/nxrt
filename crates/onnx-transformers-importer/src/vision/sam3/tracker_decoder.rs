@@ -12,7 +12,7 @@ use nxrt_ir::{DataType, Graph};
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::{
-    sparse_prompt_mask_pipeline,
+    sparse_prompt_mask_pipeline::{self, MaskPrompts},
     spatial_prompt_encoder::PromptAttention,
     two_way_mask_decoder::{MaskSelection, TwoWayMaskDecoder},
     two_way_spatial_attention::{SpatialFeedForward, TwoWaySpatialAttention, TwoWaySpatialLayer},
@@ -213,6 +213,47 @@ pub fn import_sam3_tracker_image_masks_checkpoint(
     multimask_output: bool,
     options: ImportOptions,
 ) -> Result<ImportedSam3TrackerImageMasks> {
+    import_image_masks(
+        directory,
+        admission,
+        ImagePrompts::Sparse(mode),
+        multimask_output,
+        options,
+    )
+}
+
+/// Import first-frame tracker masks from normalized NCHW `pixel_values`
+/// and a Float32 `input_masks` prompt `[batch, 1, height, width]`.
+/// Pass `None` for mask-only inference or select additional point/box prompts
+/// in the returned `prompt_image_side` coordinate system. No temporal state is used.
+pub fn import_sam3_tracker_image_mask_feedback_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: Option<Sam3TrackerSparsePrompts>,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerImageMasks> {
+    import_image_masks(
+        directory,
+        admission,
+        ImagePrompts::Feedback(mode),
+        multimask_output,
+        options,
+    )
+}
+
+enum ImagePrompts {
+    Sparse(Sam3TrackerSparsePrompts),
+    Feedback(Option<Sam3TrackerSparsePrompts>),
+}
+
+fn import_image_masks(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    mode: ImagePrompts,
+    multimask_output: bool,
+    options: ImportOptions,
+) -> Result<ImportedSam3TrackerImageMasks> {
     #[derive(Deserialize)]
     struct VisionSizes {
         backbone_feature_sizes: Option<Vec<[usize; 2]>>,
@@ -223,7 +264,7 @@ pub fn import_sam3_tracker_image_masks_checkpoint(
     }
     let bytes = vision_config(directory, options)?;
     let config = read_config(&bytes)?;
-    let prompts = read_prompt_config(&bytes)?;
+    let prompt_config = read_prompt_config(&bytes)?;
     let vision = PyramidConfig::read(&bytes)?;
     let sizes = serde_json::from_slice::<ImageConfig>(&bytes)
         .context("read tracker image feature sizes")?
@@ -232,7 +273,7 @@ pub fn import_sam3_tracker_image_masks_checkpoint(
         .unwrap_or_else(|| vec![[288; 2], [144; 2], [72; 2]]);
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let pyramid = vision.bind(&source)?;
-    let prompts = prompts.bind_sparse(&source)?;
+    let prompts = prompt_config.bind_sparse(&source)?;
     let levels: &[_; 3] = pyramid.levels.as_slice().try_into()
         .context("tracker pixel decoding requires exactly three pyramid levels ordered 4x, 2x, then 1x relative to the prompt grid")?;
     let image_shape = pyramid.tower.stem.image;
@@ -247,7 +288,18 @@ pub fn import_sam3_tracker_image_masks_checkpoint(
         pyramid.width,
         prompts.width
     );
-    let image_fourier = bind_image_fourier(&source, prompts.width)?;
+    let image_fourier;
+    let dense;
+    let mode = match mode {
+        ImagePrompts::Sparse(mode) => {
+            image_fourier = bind_image_fourier(&source, prompts.width)?;
+            MaskPrompts::Sparse(mode, &image_fourier)
+        }
+        ImagePrompts::Feedback(mode) => {
+            dense = prompt_config.bind_dense(&source)?;
+            MaskPrompts::Feedback(mode, &dense)
+        }
+    };
     let prefix = decoder_namespace(&source)?
         .strip_suffix("mask_decoder.")
         .context("resolve tracker no-memory weight namespace")?;
@@ -259,7 +311,7 @@ pub fn import_sam3_tracker_image_masks_checkpoint(
     let graph = sparse_prompt_mask_pipeline::build_from_pixels(
         (&pyramid.tower, levels),
         &no_memory,
-        (&prompts, mode, &image_fourier),
+        (&prompts, mode),
         &decoder,
         selection,
         options.graph_limits,

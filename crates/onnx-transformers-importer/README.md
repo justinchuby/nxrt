@@ -695,6 +695,10 @@ It accepts mask-only input or additional sparse prompts, resizes masks
 to the configured prompt resolution with antialiased bilinear sampling,
 and returns selected masks and scores. Feedback is explicit: callers
 pass the mask to use on each invocation.
+`import_sam3_tracker_image_mask_feedback_checkpoint` accepts the same mask
+and optional sparse prompts, but computes first-frame image maps from
+normalized NCHW `pixel_values` and applies the checkpoint's no-memory
+embedding. It does not propagate video state.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

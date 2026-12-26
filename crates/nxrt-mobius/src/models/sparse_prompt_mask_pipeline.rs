@@ -14,6 +14,42 @@ use crate::{
 };
 use nxrt_ir::{DataType, Graph};
 
+pub enum MaskPrompts<'a> {
+    Sparse(SparsePrompts, &'a Parameter),
+    Feedback(Option<SparsePrompts>, &'a DenseMaskPrompts),
+}
+
+impl MaskPrompts<'_> {
+    fn embed(
+        self,
+        graph: &mut GraphBuilder,
+        prompts: &FourierSparsePrompts,
+        image: &Value,
+    ) -> Result<[Value; 3]> {
+        match self {
+            Self::Sparse(mode, image_fourier) => {
+                let [sparse, dense] = prompts.embed_inputs(graph, mode)?;
+                let positions =
+                    image_positions(&mut graph.ops(), prompts.grid_side, image_fourier)?;
+                Ok([sparse, dense, positions])
+            }
+            Self::Feedback(mode, masks) => {
+                if masks.grid_side != prompts.grid_side {
+                    return Err(MobiusError::InvalidArgument(
+                        "tracker dense and sparse prompt grids must match".into(),
+                    ));
+                }
+                let [dense, positions] = masks.embed_inputs(graph, true)?;
+                let sparse = match mode {
+                    Some(mode) => prompts.sparse_inputs(graph, mode)?,
+                    None => prompts.absent_points(&mut graph.ops(), image)?,
+                };
+                Ok([sparse, dense, positions])
+            }
+        }
+    }
+}
+
 pub fn build(
     prompts: &FourierSparsePrompts,
     mode: SparsePrompts,
@@ -25,10 +61,9 @@ pub fn build(
     validate(prompts, decoder)?;
     let mut graph = GraphBuilder::new(limits);
     graph.set_name("sparse_prompt_mask_pipeline");
-    let side = prompts.grid_side;
     let [image, fine, middle] = prepared_image(&mut graph, prompts, decoder)?;
-    let [sparse, dense] = prompts.embed_inputs(&mut graph, mode)?;
-    let positions = image_positions(&mut graph.ops(), side, image_fourier)?;
+    let [sparse, dense, positions] =
+        MaskPrompts::Sparse(mode, image_fourier).embed(&mut graph, prompts, &image)?;
     decoder.finish(
         graph,
         selection,
@@ -45,19 +80,11 @@ pub fn build_with_mask(
     limits: Limits,
 ) -> Result<Graph> {
     validate(prompts, decoder)?;
-    if masks.grid_side != prompts.grid_side {
-        return Err(MobiusError::InvalidArgument(
-            "tracker dense and sparse prompt grids must match".into(),
-        ));
-    }
     let mut graph = GraphBuilder::new(limits);
     graph.set_name("mask_prompt_pipeline");
     let [image, fine, middle] = prepared_image(&mut graph, prompts, decoder)?;
-    let [dense, positions] = masks.embed_inputs(&mut graph, true)?;
-    let sparse = match mode {
-        Some(mode) => prompts.sparse_inputs(&mut graph, mode)?,
-        None => prompts.absent_points(&mut graph.ops(), &image)?,
-    };
+    let [sparse, dense, positions] =
+        MaskPrompts::Feedback(mode, masks).embed(&mut graph, prompts, &image)?;
     decoder.finish(
         graph,
         selection,
@@ -84,18 +111,20 @@ fn prepared_image(
 pub fn build_from_pixels(
     vision: (&TiledPatchTransformer, &[PyramidLevel; 3]),
     no_memory: &Parameter,
-    prompts: (&FourierSparsePrompts, SparsePrompts, &Parameter),
+    prompts: (&FourierSparsePrompts, MaskPrompts<'_>),
     decoder: &TwoWayMaskDecoder,
     selection: MaskSelection,
     limits: Limits,
 ) -> Result<Graph> {
     let (tower, levels) = vision;
-    let (prompts, mode, image_fourier) = prompts;
+    let (prompts, mode) = prompts;
     validate(prompts, decoder)?;
     let mut graph = GraphBuilder::new(limits);
-    graph.set_name("first_frame_sparse_mask_pipeline");
+    graph.set_name(match mode {
+        MaskPrompts::Sparse(..) => "first_frame_sparse_mask_pipeline",
+        MaskPrompts::Feedback(..) => "first_frame_mask_feedback_pipeline",
+    });
     let pixels = tower.input(&mut graph)?;
-    let [sparse, dense] = prompts.embed_inputs(&mut graph, mode)?;
     let mut op = graph.ops();
     let (_, features) = op.with_scope("vision", |op| {
         forward_features(op, tower, levels, prompts.width, &pixels)
@@ -122,7 +151,7 @@ pub fn build_from_pixels(
     let bias = read_parameter(&mut op, no_memory, DataType::Float32)?;
     let bias = op.reshape_to(&bias, &[1, c, 1, 1])?;
     let image = op.add(&image, &bias)?;
-    let positions = image_positions(&mut op, side, image_fourier)?;
+    let [sparse, dense, positions] = mode.embed(&mut graph, prompts, &image)?;
     decoder.finish(
         graph,
         selection,
