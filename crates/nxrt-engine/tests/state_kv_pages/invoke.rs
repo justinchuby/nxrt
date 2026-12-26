@@ -1,7 +1,7 @@
 //! Execute a Mobius-authored artifact solely through public named ports.
 use super::*;
 use nxrt_engine::native_decode::PagedKvStore;
-use nxrt_ir::Graph;
+use nxrt_ir::{Graph, state::KvEmptyError};
 use nxrt_session::{
     ExecutionProviderOrder,
     state::{InvocationOutputs, InvocationSession, InvocationType, KvOwner, StateValue},
@@ -131,7 +131,15 @@ fn read_only_requires_an_explicit_nonempty_compatible_input() -> anyhow::Result<
     let owner = KvOwner::dense(4.try_into()?);
     let graph = g.finish()?;
     let mut s = session(graph.clone(), cpu()?, &owner)?;
-    assert!(s.empty("kv_tensor_0").is_err());
+    let input = s.shared_state_input("kv_tensor_0")?;
+    assert_eq!(
+        input.requirements().empty_history(),
+        Err(KvEmptyError::NeedsRows)
+    );
+    let err = s.empty("kv_tensor_0").err().unwrap();
+    assert!(err.to_string().contains("nonempty history"), "{err}");
+    let bad = Tensor::zeros(DataType::Float32, vec![1, 3, 1, 2])?;
+    assert!(input.initial("kv_tensor_0", [bad.clone(), bad]).is_err());
     let q = Tensor::zeros(DataType::Float32, vec![1, 2, 1, 2])?;
     let k = Tensor::zeros(DataType::Float32, vec![1, 1, 2, 2])?;
     let v = Tensor::from_f32(&[1, 1, 2, 3], &[2., 4., 6., 4., 6., 8.])?;
@@ -174,6 +182,55 @@ fn read_only_requires_an_explicit_nonempty_compatible_input() -> anyhow::Result<
     );
     drop(read);
     assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
+#[test]
+fn readers_constrain_initialization_across_sessions() -> anyhow::Result<()> {
+    let owner = KvOwner::dense(8.try_into()?);
+    let reader = |heads: usize| -> anyhow::Result<_> {
+        let mut g = GraphBuilder::new(Limits {
+            max_nodes: 1,
+            max_inline_bytes: 0,
+        });
+        let bank = g.kv_state_input("kv_tensor_0")?;
+        let q = g.input(
+            "q",
+            DataType::Float32,
+            vec![1.into(), heads.into(), 1.into(), 2.into()],
+        )?;
+        let y = bank.attention(&mut g.ops(), &q, None)?;
+        g.output("y", &y)?;
+        Ok(session(g.finish()?, cpu()?, &owner)?.shared_state_input("kv_tensor_0")?)
+    };
+    let pair = |heads| -> anyhow::Result<_> {
+        let k = Tensor::zeros(DataType::Float32, vec![1, heads, 1, 2])?;
+        Ok([k.clone(), k])
+    };
+    let shared = reader(6)?.intersect(reader(4)?)?;
+    assert_eq!(shared.requirements().query_heads_gcd.unwrap().get(), 2);
+    assert_eq!(shared.requirements().heads, None);
+    shared.initial("bank", pair(1)?)?;
+    shared.initial("bank", pair(2)?)?;
+    assert!(shared.initial("bank", pair(3)?).is_err());
+    let single = shared.intersect(reader(5)?)?;
+    assert_eq!(single.requirements().heads, Some(1));
+    assert_eq!(
+        single.requirements().empty_history(),
+        Err(KvEmptyError::NeedsRows)
+    );
+
+    // The producer fixes two KV heads. A reader with three query heads
+    // cannot consume any version it produces, even with caller-supplied data.
+    let producer = session(dynamic()?, cpu()?, &owner)?;
+    let err = producer
+        .shared_state_input("kv_tensor_0")?
+        .intersect(reader(3)?)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("KV heads 2"), "{err}");
+    let valid = reader(4)?.intersect(producer.shared_state_input("kv_tensor_0")?)?;
+    assert_eq!(valid.empty()?.history().heads, 2);
     Ok(())
 }
 
@@ -335,7 +392,18 @@ fn unknown_batch_requires_initial_facts_and_real_operand_shapes() -> anyhow::Res
         key_width: 2,
         value_width: 3,
     };
+    let shared = s.shared_state_input("kv_tensor_0")?;
+    assert_eq!(
+        shared.requirements().empty_history(),
+        Err(KvEmptyError::NeedsDimensions)
+    );
     assert!(s.empty("kv_tensor_0").is_err());
+    assert_eq!(shared.empty_with(init)?.history(), init);
+    assert!(
+        shared
+            .empty_with(nxrt_ir::state::KvHistory { length: 1, ..init })
+            .is_err()
+    );
     assert!(
         s.empty_with(
             "kv_tensor_0",

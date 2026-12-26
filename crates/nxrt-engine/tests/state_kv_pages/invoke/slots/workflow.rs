@@ -1,5 +1,5 @@
 //! A tensor accumulator and two opaque histories share one interpreter turn.
-use super::*;
+use super::{weights::sum_graph, *};
 use nxrt_engine::{
     GeneratePrompt, GenerateRequest, GenerationBoundary, GenerationControl,
     PipelineGenerateRequest, ProcessorAllocationScope, managed::ManagedWorkflow,
@@ -90,19 +90,6 @@ steps:
 
 #[path = "workflow/package.rs"]
 mod package;
-
-fn sum_graph() -> anyhow::Result<Graph> {
-    let mut graph = GraphBuilder::new(Limits {
-        max_nodes: 1,
-        max_inline_bytes: 0,
-    });
-    let shape = vec![1.into(), 1.into(), 1.into(), 2.into()];
-    let a = graph.input("current", DataType::Float32, shape.clone())?;
-    let b = graph.input("delta", DataType::Float32, shape)?;
-    let sum = graph.ops().add(&a, &b)?;
-    graph.output("total", &sum)?;
-    Ok(graph.finish()?)
-}
 
 fn bind(w: &WorkflowSpec, owner: &KvOwner) -> anyhow::Result<ManagedWorkflow> {
     let add = InferenceSession::from_graph_with_provider(

@@ -1,7 +1,8 @@
 //! Move a closed package and compare its published values with explicit calls.
+use super::weights::with_bias;
 use super::*;
 use nxrt_engine::managed::ManagedLoadOptions;
-use nxrt_loader::proto::onnx::{NodeProto, StringStringEntryProto, TensorProto};
+use nxrt_loader::proto::onnx::StringStringEntryProto;
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use prost::Message;
 use serde_json::json;
@@ -37,48 +38,6 @@ fn options(grants: Arc<Mappings>) -> anyhow::Result<ManagedLoadOptions> {
         limits: Default::default(),
         mapping_admission: Some(grants),
     })
-}
-
-// Drive both an ordinary tensor graph and an opaque graph from the same
-// external initializer. Each use affects the history observed by the reader.
-fn with_bias(graph: Graph, input: &str) -> anyhow::Result<Vec<u8>> {
-    let mut model = nxrt_loader::encoder::encode_model_proto(&nxrt_loader::Model::new(&graph))?;
-    let g = model.graph.as_mut().unwrap();
-    for port in g.node.iter_mut().flat_map(|n| &mut n.input) {
-        if port == input {
-            *port = "incremented".into();
-        }
-    }
-    // State admission checks the original (pre-inference) tensor contract.
-    let mut info = g
-        .input
-        .iter()
-        .find(|port| port.name == input)
-        .unwrap()
-        .clone();
-    info.name = "incremented".into();
-    g.value_info.push(info);
-    g.initializer.push(TensorProto {
-        name: "offset".into(),
-        dims: vec![2],
-        data_type: 1,
-        data_location: 1,
-        external_data: vec![StringStringEntryProto {
-            key: "location".into(),
-            value: "bias.bin".into(),
-        }],
-        ..Default::default()
-    });
-    g.node.insert(
-        0,
-        NodeProto {
-            op_type: "Add".into(),
-            input: vec![input.into(), "offset".into()],
-            output: vec!["incremented".into()],
-            ..Default::default()
-        },
-    );
-    Ok(model.encode_to_vec())
 }
 
 fn write_package(root: &Path) -> anyhow::Result<serde_json::Value> {
@@ -610,3 +569,6 @@ fn zip_selection_pins_payload_identity_across_replacement() -> anyhow::Result<()
 
 #[path = "package/generation.rs"]
 mod generation;
+
+#[path = "package/branch.rs"]
+mod branch;

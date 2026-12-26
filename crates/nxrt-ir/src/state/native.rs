@@ -9,59 +9,8 @@ pub struct NativeKvInput {
     pub capacity: NonZeroUsize,
 }
 
-/// Logical facts common to all descendants of one graph input. A graph
-/// that reads its input directly requires nonempty history at invocation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KvRequirements {
-    pub batch: Option<usize>,
-    pub heads: Option<usize>,
-    pub key_width: Option<usize>,
-    pub value_width: Option<usize>,
-    pub reads_input: bool,
-}
-
-impl KvRequirements {
-    /// An empty history can be requested without further facts only when
-    /// the graph proves every extent and no reader observes the empty input.
-    pub fn empty_history(self) -> Option<KvHistory> {
-        let history = KvHistory {
-            batch: self.batch?,
-            heads: self.heads?,
-            length: 0,
-            key_width: self.key_width?,
-            value_width: self.value_width?,
-        };
-        self.accepts(history).then_some(history)
-    }
-
-    pub fn accepts(self, history: KvHistory) -> bool {
-        let observed = [
-            history.batch,
-            history.heads,
-            history.key_width,
-            history.value_width,
-        ];
-        (!self.reads_input || history.length > 0)
-            && self
-                .dimensions()
-                .into_iter()
-                .zip(observed)
-                .all(|(expected, actual)| actual > 0 && expected.is_none_or(|n| n == actual))
-    }
-    pub(super) fn dimensions(self) -> [Option<usize>; 4] {
-        [self.batch, self.heads, self.key_width, self.value_width]
-    }
-}
-
-/// Concrete geometry supplied by the owner of an immutable state version.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct KvHistory {
-    pub batch: usize,
-    pub heads: usize,
-    pub length: usize,
-    pub key_width: usize,
-    pub value_width: usize,
-}
+mod requirements;
+pub use requirements::{KvEmptyError, KvHistory, KvRequirements};
 
 fn cache(graph: &Graph, id: ValueId) -> Result<KvSource, String> {
     let value = graph.value(id);
@@ -318,9 +267,14 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
         }
     }
     let mut plan = KvPlan::new(graph, ops)?;
-    let mut roots = HashMap::new();
+    #[derive(Default)]
+    struct InputFacts {
+        dims: [Option<usize>; 4],
+        query_heads_gcd: Option<NonZeroUsize>,
+        reads_input: bool,
+    }
+    let lineage = plan.native_lineage();
     let mut geometry = HashMap::new();
-    let mut reads = HashSet::new();
     let dims = |id| {
         graph
             .value(id)
@@ -333,17 +287,14 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
                 state: KvSource::Native(id),
                 ..
             } => {
-                roots.insert(id, id);
-                geometry.insert(id, [None; 4]);
+                geometry.insert(id, InputFacts::default());
                 continue;
             }
             KvOp::Update {
                 past: KvSource::Native(past),
-                next: KvSource::Native(next),
                 step: [k, v],
                 ..
             } => {
-                roots.insert(next, roots[&past]);
                 let (k, v) = (dims(k), dims(v));
                 (
                     past,
@@ -361,8 +312,19 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
                 output,
                 ..
             } => {
-                reads.insert(id);
+                let root = lineage[&id].root;
+                let facts = geometry.get_mut(&root).expect("validated input");
+                facts.reads_input |= id == root;
                 let (q, y) = (dims(query), dims(output));
+                if let Some(heads) = q[1].as_static().or(y[1].as_static()) {
+                    let heads = NonZeroUsize::new(heads).ok_or_else(|| {
+                        error(format!(
+                            "KVAttention {query:?} requires positive query heads"
+                        ))
+                    })?;
+                    facts.query_heads_gcd =
+                        requirements::combine_heads(facts.query_heads_gcd, Some(heads));
+                }
                 (
                     id,
                     [
@@ -375,8 +337,8 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
             }
             _ => unreachable!("native schema has no tensor state sources"),
         };
-        let root = roots[&state];
-        let shape = geometry.get_mut(&root).unwrap();
+        let root = lineage[&state].root;
+        let shape = &mut geometry.get_mut(&root).expect("validated input").dims;
         for (i, (known, dim)) in shape.iter_mut().zip(constraints).enumerate() {
             if matches!((*known,dim),(Some(a),Some(b)) if a!=b) || dim == Some(0) {
                 return Err(error(format!(
@@ -387,35 +349,21 @@ pub fn inspect_kv(graph: &Graph, inputs: &[NativeKvInput]) -> Result<KvPlan, Str
             *known = known.or(dim);
         }
     }
-    for op in plan.source_operations() {
-        if let KvOp::Attention {
-            state: KvSource::Native(id),
-            query,
-            ..
-        } = op
-            && let (Some(hq), Some(hk)) = (dims(query)[1].as_static(), geometry[&roots[&id]][1])
-            && hq % hk != 0
-        {
-            return Err(error(format!(
-                "KVAttention {query:?} requires query heads {hq} divisible by KV heads {hk}"
-            )));
+    let mut requirements = Vec::with_capacity(geometry.len());
+    for (input, facts) in geometry {
+        let [batch, heads, key_width, value_width] = facts.dims;
+        let facts = KvRequirements {
+            batch,
+            heads,
+            key_width,
+            value_width,
+            reads_input: facts.reads_input,
+            query_heads_gcd: facts.query_heads_gcd,
         }
+        .resolve_heads()
+        .map_err(|reason| error(format!("KVCache input {input:?}: {reason}")))?;
+        requirements.push((input, facts));
     }
-    let mut requirements = geometry
-        .into_iter()
-        .map(|(input, [batch, heads, key_width, value_width])| {
-            (
-                input,
-                KvRequirements {
-                    batch,
-                    heads,
-                    key_width,
-                    value_width,
-                    reads_input: reads.contains(&input),
-                },
-            )
-        })
-        .collect::<Vec<_>>();
     requirements.sort_unstable_by_key(|(id, _)| id.0);
     plan.requirements = requirements.into_boxed_slice();
     Ok(plan)

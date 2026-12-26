@@ -66,7 +66,9 @@ does not give anyone a live value. Only the caller chooses which version
 to supply next.
 
 ```rust
-// The graph and its external weights come from the ordinary ONNX loader.
+let (graph, weights) = nxrt_loader::load_model_ir_with_weights(
+    "step.onnx", &Default::default(),
+)?;
 // providers is a caller-selected ExecutionProviderOrder.
 let owner = KvOwner::dense(4096.try_into()?);
 let mut session = InvocationSession::new(
@@ -84,13 +86,34 @@ let [k, v] = b.state("next")?.export()?;
 
 Use `inputs()` and `outputs()` to inspect original names and types. For
 KVCache, inspect the qualified opaque type, caller limit and inferred
-logical dimensions. `requirements.empty_history()` reports when a complete
-empty value can be requested from the graph facts alone. Supply missing
-facts with `empty_with` or pass an explicit FP32 pair to `initial`. A
-direct reader of an input needs a nonempty history. A read-only call
+logical dimensions. Inspect `requirements.empty_history()` before allocating.
+
+| Result | Action |
+|---|---|
+| `Ok(history)` | The graph proves all logical dimensions. Request `empty` explicitly. |
+| `Err(KvEmptyError::NeedsDimensions)` | Supply the concrete geometry via `empty_with` or import an FP32 pair with `initial`. |
+| `Err(KvEmptyError::NeedsRows)` | An operation reads the original input. Supply a nonempty history, even when some dimensions are unknown. |
+
+For shared inputs, call `shared_state_input` on each session and combine
+them with `intersect`. Inspect the resulting `requirements()` before importing
+one value. KV heads must divide every known query head count. Readers
+with six and four heads permit one or two KV heads. Adding a reader with
+five heads forces one. Dynamic query counts are checked on each call.
+A writer can start empty even when another session requires actual rows
+for its first read.
+
+A read-only call
 returns ordinary outputs without a dummy successor. `StateValue` pins
 the backing after its producer is gone. `export` returns independent
 Host tensors. No version is published by `invoke`.
+
+The [external weight examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/weights.rs)
+load only an ONNX file and its relative weight file. One graph uses
+ordinary tensor inference. Another compares independent calls with
+in-memory slot publication on two forks. The [branch test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/branch.rs)
+runs identical ONNX bytes through the raw loader and a relocated package,
+crossing direct CPU and tensor execution. It checks both attention readers
+against FP64 and exports both histories after each step.
 
 ```text
      typed bindings + caller-owned retained history
