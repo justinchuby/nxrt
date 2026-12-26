@@ -15,7 +15,8 @@ use onnx_transformers_importer::{
 };
 use onnx_transformers_importer::{
     Sam3TrackerStoredFrame, import_sam3_tracker_frame_bank_checkpoint,
-    import_sam3_tracker_frame_reader_checkpoint, import_sam3_tracker_frame_selector,
+    import_sam3_tracker_frame_reader_checkpoint, import_sam3_tracker_frame_readout_checkpoint,
+    import_sam3_tracker_frame_selector,
 };
 use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
@@ -2091,7 +2092,7 @@ fn sam3_tracker_video_memory_attention_rotates_repeated_spatial_keys_but_not_poi
 fn sam3_tracker_video_projects_and_packs_object_pointers() {
     let root = tempfile::tempdir().unwrap();
     let mut cfg = json!({
-        "model_type":"sam3_tracker_video",
+        "model_type":"sam3_tracker_video", "image_size":4,
         "vision_config":{"fpn_hidden_size":8},
         "memory_encoder_output_channels":2
     });
@@ -2157,11 +2158,74 @@ fn sam3_tracker_video_projects_and_packs_object_pointers() {
         &frame0,
         "tracker projected and absent pointers",
     );
+    check_sam3_frame_readout(root.path(), &tokens, &expected, &no_object);
     let frame1 = (0..24).map(|i| i as f32 * 0.25 - 1.).collect::<Vec<_>>();
     let frames = [frame0, frame1].concat();
     let frame_pointers = Tensor::from_f32(&[2, 3, 8], &frames).unwrap();
     let offsets = [-0.5_f32, 1.25];
     let offsets_input = Tensor::from_f32(&[2], &offsets).unwrap();
+    fn check_sam3_frame_readout(
+        path: &Path,
+        token: &[f32; 8],
+        pointer: &[f32; 8],
+        absent: &[f32; 8],
+    ) {
+        let model = import_sam3_tracker_frame_readout_checkpoint(
+            path,
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let masks = Tensor::from_f32(
+            &[3, 1, 2, 2, 2],
+            &[
+                -1., -1., -1., -1., 2., 4., 6., 8., 10., 12., 14., 16., -2., -2., -2., -2., 1., 1.,
+                1., 1., 2., 2., 2., 2.,
+            ],
+        )
+        .unwrap();
+        let ious = Tensor::from_f32(&[3, 1, 2], &[0.25, 0.75, 0.5, 0.5, 0.75, 0.25]).unwrap();
+        let tokens = Tensor::from_f32(
+            &[3, 1, 2, 8],
+            &[[2.; 8], *token, *token, [2.; 8], [2.; 8], *token].concat(),
+        )
+        .unwrap();
+        let score = Tensor::from_f32(&[3, 1, 1], &[1., 1., 0.]).unwrap();
+        let outputs = session(model.graph, model.weights, "none")
+            .run(&[
+                ("mask_logits", &masks),
+                ("iou_scores", &ious),
+                ("mask_tokens", &tokens),
+                ("object_score_logits", &score),
+            ])
+            .unwrap();
+        assert_eq!(outputs[0].shape, [3, 1, 2, 2]);
+        assert_eq!(outputs[1].shape, [3, 1, 4, 4]);
+        assert_eq!(outputs[2].shape, [3, 8]);
+        assert_eq!(
+            outputs[0].to_vec_f32(),
+            [
+                2., 4., 6., 8., 10., 12., 14., 16., -1024., -1024., -1024., -1024.
+            ]
+        );
+        let mut high = Vec::new();
+        for base in [2., 10.] {
+            for y in [0., 0.25, 0.75, 1.] {
+                high.extend([0., 0.25, 0.75, 1.].map(|x| base + 4. * y + 2. * x));
+            }
+        }
+        high.extend([-1024.; 16]);
+        near(
+            &outputs[1].to_vec_f32(),
+            &high,
+            "tracking readout half-pixel resize",
+        );
+        near(
+            &outputs[2].to_vec_f32(),
+            &[*pointer, *pointer, *absent].concat(),
+            "tracking readout selects the matching token or absent pointer",
+        );
+    }
     for temporal in [true, false] {
         cfg["enable_temporal_pos_encoding_for_object_pointers"] = json!(temporal);
         fs::write(root.path().join("config.json"), cfg.to_string()).unwrap();

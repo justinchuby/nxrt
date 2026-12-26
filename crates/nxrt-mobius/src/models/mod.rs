@@ -99,6 +99,7 @@ pub mod spatial_prompt_encoder;
 pub mod spatial_query_decoder;
 pub mod spatial_reduction_vision;
 pub mod spatial_stack;
+pub mod spatial_tracking_readout;
 pub mod spatial_vector_quantizer;
 pub mod speaker_fusion;
 pub mod spectrogram_patches;
