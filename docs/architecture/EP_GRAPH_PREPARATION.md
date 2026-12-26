@@ -39,6 +39,8 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   owner can cover authored custom source, and a pin to a compile-only provider
   can use a compiler fork from an ordinary Host peer. Required private
   lowering does not change the source imports.
+  Governed Device providers and their registered compile-only Host compiler
+  can likewise offer a complete cover of the authored graph.
 - `opset_conversion=strict` requires `optimization=all`. The session checks
   conversion against the configured providers before placement and fails
   the build if it cannot complete the upgrade. Subsequent passes keep those

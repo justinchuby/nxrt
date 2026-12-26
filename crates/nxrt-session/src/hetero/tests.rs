@@ -26548,12 +26548,20 @@ fn private_symbolic_host_graph_with_negation() -> (Graph, [NodeId; 3]) {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn controlled_device_host_cover_accepts_custom_source_offers() {
+    for conversion in ["auto", "none"] {
+        check_controlled_device_host_cover_with_custom_source(conversion);
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn check_controlled_device_host_cover_with_custom_source(conversion: &str) {
     let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
         "unpinned-device-host-custom-source",
         "plugin_ordered_regions.c",
     );
     let (fixture, ledger, stats) = deferred_region_provider(path, "ordered");
-    let (graph, [writer, relu]) = deferred_device_host_relu_graph();
+    let (mut graph, [writer, relu]) = deferred_device_host_relu_graph();
+    graph.set_opset_import("", 17);
     let deferred = graph.node(writer).outputs()[0].unwrap();
     let weights = weights();
     let host = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
@@ -26569,7 +26577,8 @@ fn controlled_device_host_cover_accepts_custom_source_offers() {
             .execution_providers(
                 crate::ExecutionProviderOrder::new(host.clone()).then(device.clone()),
             )
-            .option("optimization", "none")
+            .option("optimization", "all")
+            .option("opset_conversion", conversion)
             .placement_control(control)
             .build()
     };
@@ -26614,7 +26623,9 @@ fn controlled_device_host_cover_accepts_custom_source_offers() {
         return;
     }
 
-    let mut session = built.expect("the exact Device offer can cover the custom source node");
+    let mut session = built.unwrap_or_else(|error| {
+        panic!("the exact Device offer can cover the custom source node with {conversion}: {error}")
+    });
     let plan = session.heterogeneous_plan().unwrap();
     let [prefix, tail] = plan.partitions.as_slice() else {
         panic!("expected closed Device and Host regions");
@@ -26628,6 +26639,19 @@ fn controlled_device_host_cover_accepts_custom_source_offers() {
     assert_eq!((tail.ep, tail.nodes.as_slice()), (EpId(0), &[relu][..]));
     assert_eq!(tail.device, DeviceId::cpu());
     assert_eq!(session.graph().node(writer).domain(), "fixture");
+    assert_eq!(session.graph().opset_import(""), Some(17));
+    let preparation = plan
+        .host_preparation
+        .expect("keep the selected preparation");
+    assert_eq!(preparation.level, crate::OptimizationLevel::All);
+    assert_eq!(
+        preparation.conversion,
+        if conversion == "none" {
+            crate::OpsetConversionPolicy::None
+        } else {
+            crate::OpsetConversionPolicy::Auto
+        }
+    );
     let [edge] = plan.transfers.as_slice() else {
         panic!("expected one fixed Device-to-Host transfer");
     };

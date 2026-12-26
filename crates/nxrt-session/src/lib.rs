@@ -1856,11 +1856,7 @@ impl SessionBuilder {
                     && can_plan_controlled_regions
                     && opset_conversion == OpsetConversionPolicy::None
                 {
-                    planner.plan_for_authored_host_pins(
-                        &graph,
-                        &self.load_limits,
-                        region_planning,
-                    )?
+                    planner.plan_for_authored_source(&graph, &self.load_limits, region_planning)?
                 } else {
                     planner.plan_for_session(
                         &graph,
