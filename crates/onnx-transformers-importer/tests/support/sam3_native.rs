@@ -7,7 +7,8 @@ use onnx_transformers_importer::{
     import_sam3_box_embedding_checkpoint, import_sam3_geometry_encoder_checkpoint,
 };
 use onnx_transformers_importer::{
-    import_sam3_image_head_checkpoint, import_sam3_text_prompted_image_checkpoint,
+    import_sam3_image_head_checkpoint, import_sam3_text_and_box_prompted_image_checkpoint,
+    import_sam3_text_prompted_image_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
@@ -1137,6 +1138,7 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
         0.,
     );
     put("text_encoder.text_projection.weight".into(), &[4, 8], 0.);
+    let geometry_path = root.join("box-image");
     write_checkpoint(&path, &cfg, &tensors, true);
     let model = import_sam3_text_prompted_image_checkpoint(
         &path,
@@ -1175,6 +1177,76 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
         &[8f32.sqrt(); 2],
         "text-image composed logits",
     );
+    cfg["geometry_encoder_config"] = json!({"hidden_size":8,"roi_size":1,
+        "num_layers":1,"num_attention_heads":2,"intermediate_size":8});
+    let mut put = |name: &str, shape: &[usize], value: f32| {
+        tensors.push(SourceTensor {
+            name: format!("geometry_encoder.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: value.to_le_bytes().repeat(shape.iter().product()),
+        })
+    };
+    let mut affine = |name: &str, shape: &[usize]| {
+        put(&format!("{name}.weight"), shape, 0.);
+        put(&format!("{name}.bias"), &[shape[0]], 0.);
+    };
+    for (name, shape) in [
+        ("boxes_direct_project", &[8, 4][..]),
+        ("boxes_pos_enc_project", &[8, 10]),
+        ("boxes_pool_project", &[8, 8, 1, 1]),
+        ("final_proj", &[8, 8]),
+    ] {
+        affine(name, shape);
+    }
+    for attn in ["self_attn", "cross_attn"] {
+        for role in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+            affine(&format!("layers.0.{attn}.{role}"), &[8, 8]);
+        }
+    }
+    for role in ["fc1", "fc2"] {
+        affine(&format!("layers.0.mlp.{role}"), &[8, 8]);
+    }
+    for name in [
+        "vision_layer_norm",
+        "prompt_layer_norm",
+        "output_layer_norm",
+        "layers.0.layer_norm1",
+        "layers.0.layer_norm2",
+        "layers.0.layer_norm3",
+    ] {
+        put(&format!("{name}.weight"), &[8], 1.);
+        put(&format!("{name}.bias"), &[8], 0.);
+    }
+    put("cls_embed.weight", &[1, 8], 0.);
+    put("label_embed.weight", &[2, 8], 0.);
+    fs::create_dir(&geometry_path).unwrap();
+    write_checkpoint(&geometry_path, &cfg, &tensors, true);
+    let model = import_sam3_text_and_box_prompted_image_checkpoint(
+        &geometry_path,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let boxes = Tensor::from_f32(&[1, 2, 4], &[0.5, 0.5, 0.5, 0.5, 0., 0., 0., 0.]).unwrap();
+    let labels = Tensor::from_i64(&[1, 2], &[1, -10]).unwrap();
+    let combined = session(model.graph, model.weights, "none")
+        .run(&[
+            ("pixel_values", &img),
+            ("input_ids", &ids),
+            ("attention_mask", &mask),
+            ("input_boxes", &boxes),
+            ("input_boxes_labels", &labels),
+        ])
+        .unwrap();
+    for (text_only, combined) in out.iter().zip(combined) {
+        assert_eq!(combined.shape, text_only.shape);
+        near(
+            &combined.to_vec_f32(),
+            &text_only.to_vec_f32(),
+            "zero geometry preserves image head outputs",
+        );
+    }
 }
 
 fn windowed_tower() -> (serde_json::Value, Vec<SourceTensor>) {

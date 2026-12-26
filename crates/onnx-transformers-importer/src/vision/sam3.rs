@@ -18,7 +18,7 @@ mod geometry;
 mod image_head;
 pub use image_head::{
     ImportedSam3ImageHead, ImportedSam3TextPromptedImage, import_sam3_image_head_checkpoint,
-    import_sam3_text_prompted_image_checkpoint,
+    import_sam3_text_and_box_prompted_image_checkpoint, import_sam3_text_prompted_image_checkpoint,
 };
 mod mask;
 pub use detr_encoder::{ImportedSam3DetrEncoder, import_sam3_detr_encoder_checkpoint};

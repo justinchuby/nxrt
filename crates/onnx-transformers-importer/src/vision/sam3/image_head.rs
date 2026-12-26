@@ -1,4 +1,4 @@
-use super::{detr_decoder, detr_encoder, mask, pyramid, scoring};
+use super::{detr_decoder, detr_encoder, geometry, mask, pyramid, scoring};
 use crate::{
     ComponentArtifact, ImportOptions, bind_component, encoder::clip_text::bind_sam3_prompt,
     open_checkpoint_weights, resolver::checkpoint_identity, vision::vision_config,
@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
 use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::prompted_image_head::PromptedImageHead;
+use nxrt_mobius::models::prompted_image_head::{GeometricPrompts, PromptedImageHead};
 use std::{path::Path, sync::Arc};
 
 pub struct ImportedSam3ImageHead {
@@ -69,6 +69,27 @@ pub fn import_sam3_text_prompted_image_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3TextPromptedImage> {
+    import_image(directory, admission, options, false)
+}
+
+/// Import SAM3 image segmentation with text and box prompts. In addition
+/// to pixels and tokens, supply nonempty normalized `input_boxes` in
+/// center-size format and Int64 `input_boxes_labels`: 0 for negative,
+/// 1 for positive, and -10 for right padding. All inputs share the batch.
+pub fn import_sam3_text_and_box_prompted_image_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedSam3TextPromptedImage> {
+    import_image(directory, admission, options, true)
+}
+
+fn import_image(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+    boxes: bool,
+) -> Result<ImportedSam3TextPromptedImage> {
     let bytes = vision_config(directory, options)?;
     ensure!(
         checkpoint_identity(&bytes)?.model_type == "sam3",
@@ -84,15 +105,30 @@ pub fn import_sam3_text_prompted_image_checkpoint(
         text.projection_width,
         component.encoder.width
     );
-    let graph = component
-        .build_text_prompted(
-            (&pyramid.tower, &pyramid.levels, pyramid.width),
-            (&text.sequence, &text.stack, &text.projector),
-            options.graph_limits,
+    let vision = (&pyramid.tower, pyramid.levels.as_slice(), pyramid.width);
+    let prompt = (&text.sequence, &text.stack, &text.projector);
+    let (graph, name) = if boxes {
+        let config = geometry::read_geometry(&bytes)?;
+        let geometry = GeometricPrompts {
+            embedding: config.bind_embedding(&source)?,
+            encoder: config.bind_encoder(&source)?,
+        };
+        (
+            component
+                .build_text_and_box_prompted(vision, prompt, &geometry, options.graph_limits)
+                .context("compose SAM3 image segmentation with text and box prompts")?,
+            "sam3_text_and_box_prompted_image",
         )
-        .context("compose SAM3 vision, text prompts and detections")?;
+    } else {
+        (
+            component
+                .build_text_prompted(vision, prompt, options.graph_limits)
+                .context("compose SAM3 image segmentation with text prompts")?,
+            "sam3_text_prompted_image",
+        )
+    };
     let (artifact, weights) = bind_component(
-        "sam3_text_prompted_image",
+        name,
         ComponentArtifact::from_graph(graph),
         &source,
         admission,
