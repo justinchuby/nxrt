@@ -33956,8 +33956,8 @@ fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
         node_ids,
         lowered_work: None,
     };
-    for allow_cuts in [false, true] {
-        let label = format!("strict-device-between-host-offers-{allow_cuts}");
+    for (governed, suppress_dump) in [(false, false), (true, false), (true, true)] {
+        let label = format!("strict-device-between-host-offers-{governed}-{suppress_dump}");
         let (_dir, path) = crate::plugin_provider::domain_tests::compile_device_fixture(
             &label,
             "plugin_ordered_regions.c",
@@ -33987,11 +33987,17 @@ fn ordered_host_cover_recovers_across_a_declined_strict_device_slot() {
             crate::PluginExecutionProvider::new(fixture.spec().clone(), completion.clone())
                 .unwrap();
         assert!(device.device_id().is_host_accessible());
-        let device = Arc::new(if allow_cuts {
+        let device = if governed {
             device.with_mixed_device_placement(0).unwrap()
         } else {
             device
+        };
+        let device = Arc::new(if suppress_dump {
+            device.without_ep_context_dump().unwrap()
+        } else {
+            device
         });
+        let allow_cuts = governed && !suppress_dump;
         let mut session = crate::session_build::build_ordered_with_mode(
             graph.clone(),
             weights,
