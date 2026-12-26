@@ -1,7 +1,103 @@
 use super::*;
 use onnx_transformers_importer::{
-    import_vitpose_backbone_checkpoint, import_vitpose_patch_stem_checkpoint,
+    import_vitpose_backbone_checkpoint, import_vitpose_heatmaps_checkpoint,
+    import_vitpose_patch_stem_checkpoint,
 };
+
+#[test]
+fn vitpose_simple_heatmaps_match_relu_half_pixel_and_padded_convolution() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"vitpose","architectures":["VitPoseForPoseEstimation"],
+        "use_simple_decoder":true,"scale_factor":2,"num_labels":1,
+        "backbone_config":{"model_type":"vitpose_backbone","image_size":[10,15],
+            "patch_size":5,"num_channels":1,"hidden_size":2,"num_attention_heads":1,
+            "out_features":["stem"],"layer_norm_eps":0.25}
+    });
+    let values = [1f32, -2., 0.5, -1., 3., -0.25];
+    let positions = [0., 0.]
+        .into_iter()
+        .chain(values.into_iter().flat_map(|x| [x, -x]))
+        .collect::<Vec<_>>();
+    let mut kernel = [0.; 18];
+    kernel[4] = 0.5;
+    kernel[5] = -0.25;
+    kernel[10] = 0.75;
+    let tensors = [
+        (
+            "backbone.embeddings.patch_embeddings.projection.weight",
+            vec![2, 1, 5, 5],
+            &[0.; 50][..],
+        ),
+        (
+            "backbone.embeddings.patch_embeddings.projection.bias",
+            vec![2],
+            &[0.; 2],
+        ),
+        (
+            "backbone.embeddings.position_embeddings",
+            vec![1, 7, 2],
+            positions.as_slice(),
+        ),
+        ("backbone.layernorm.weight", vec![2], &[1.; 2]),
+        ("backbone.layernorm.bias", vec![2], &[0.; 2]),
+        ("head.conv.weight", vec![1, 2, 3, 3], &kernel),
+        ("head.conv.bias", vec![1], &[0.125]),
+    ]
+    .map(|(name, shape, vals)| SourceTensor {
+        name: name.into(),
+        shape,
+        dtype: "F32",
+        bytes: vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+    });
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let model = import_vitpose_heatmaps_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.feature_stage, 0);
+    let input = Tensor::from_f32(&[2, 1, 10, 15], &[0.; 300]).unwrap();
+    let outputs = session(model.graph, model.weights, "none")
+        .run(&[("pixel_values", &input)])
+        .unwrap();
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].shape, [2, 1, 4, 6]);
+    let sample = |channel: usize, y: i32, x: i32| {
+        if !(0..4).contains(&y) || !(0..6).contains(&x) {
+            return 0.;
+        }
+        let y = ((y as f32 + 0.5) * 0.5 - 0.5).clamp(0., 1.);
+        let x = ((x as f32 + 0.5) * 0.5 - 0.5).clamp(0., 2.);
+        let at = |r: usize, c: usize| {
+            let v = values[r * 3 + c] * if channel == 0 { 1. } else { -1. };
+            v.max(0.) / (v * v + 0.25).sqrt()
+        };
+        let blend = |a, b, t| a * (1. - t) + b * t;
+        let i = y.floor() as usize;
+        let j = x.floor() as usize;
+        let k = (j + 1).min(2);
+        blend(
+            blend(at(i, j), at(i, k), x.fract()),
+            blend(at((i + 1).min(1), j), at((i + 1).min(1), k), x.fract()),
+            y.fract(),
+        )
+    };
+    let plane = (0..4)
+        .flat_map(|r| {
+            (0..6).map(move |c| {
+                0.125 + 0.5 * sample(0, r, c) - 0.25 * sample(0, r, c + 1)
+                    + 0.75 * sample(1, r - 1, c)
+            })
+        })
+        .collect::<Vec<_>>();
+    near(
+        &outputs[0].to_vec_f32(),
+        &plane.repeat(2),
+        "ViTPose simple heatmaps",
+    );
+}
 
 #[test]
 fn vitpose_backbone_returns_independently_normalized_patch_taps() {

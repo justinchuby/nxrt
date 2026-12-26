@@ -12,10 +12,12 @@ use serde::Deserialize;
 use std::{path::Path, sync::Arc};
 
 mod backbone;
+mod heatmap;
 pub use backbone::{ImportedVitPoseBackbone, import_vitpose_backbone_checkpoint};
+pub use heatmap::{ImportedVitPoseHeatmaps, import_vitpose_heatmaps_checkpoint};
 
 pub(crate) const POSE: FamilyRegistration = FamilyRegistration::new("vitpose")
-    .with_explicit_component("import_vitpose_backbone_checkpoint");
+    .with_explicit_component("import_vitpose_heatmaps_checkpoint");
 pub(crate) const BACKBONE: FamilyRegistration = FamilyRegistration::new("vitpose_backbone")
     .with_explicit_component("import_vitpose_backbone_checkpoint");
 const WEIGHT: &str = "embeddings.patch_embeddings.projection.weight";
@@ -29,6 +31,8 @@ struct Config {
     torch_dtype: Option<String>,
     #[serde(flatten)]
     standalone: BackboneConfig,
+    #[serde(flatten)]
+    head: heatmap::HeadConfig,
 }
 
 #[derive(Deserialize)]
@@ -99,6 +103,14 @@ fn read_backbone_config(
     directory: &Path,
     options: ImportOptions,
 ) -> Result<(BackboneConfig, &'static str)> {
+    let (backbone, namespace, _) = read_config(directory, options)?;
+    Ok((backbone, namespace))
+}
+
+fn read_config(
+    directory: &Path,
+    options: ImportOptions,
+) -> Result<(BackboneConfig, &'static str, heatmap::HeadConfig)> {
     let bytes = vision_config(directory, options)?;
     resolver::checkpoint_identity(&bytes)?;
     let cfg: Config =
@@ -130,7 +142,7 @@ fn read_backbone_config(
         dtype.is_none_or(|d| d == DataType::Float32),
         "ViTPose patch import does not support {dtype:?}; supply original Float32 weights"
     );
-    Ok((backbone, namespace))
+    Ok((backbone, namespace, cfg.head))
 }
 
 impl BackboneConfig {
