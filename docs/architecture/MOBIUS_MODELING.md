@@ -498,8 +498,12 @@ a query-by-key mask. Pass `Some("attention_mask")` to declare an INT64
 [batch,total_tokens] input for key padding, including past tokens. This
 works with learned sinks. In a composed graph call `op.kv_padding(&valid)?`
 once and share the resulting Boolean [B,1,1,L] across readers.
-Position IDs used for embeddings may skip indices. Explicit position-ordered
-visibility still needs the tensor task.
+Position IDs used for embeddings may skip indices. For explicit position
+order, use INT32 position IDs and bind the position history alongside KV.
+The same optional key padding works with position causality, prefix windows
+and distance bias. It indexes keys in storage order, including past rows.
+Hiding a row leaves its coordinate and its place in the history unchanged.
+See [the compact coordinate reader](STATE_OPERATORS.md#explicit-position-history).
 
 For causal chunks, use `CausalMaskPolicy::Chunked { chunk_size }` on
 the participating layers. A chunk is aligned to chronological key zero.
