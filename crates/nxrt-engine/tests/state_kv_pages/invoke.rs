@@ -35,6 +35,78 @@ fn session(
     )?)
 }
 
+#[test]
+fn a_tensor_arm_cannot_join_an_opaque_successor() -> anyhow::Result<()> {
+    use nxrt_ir::{
+        Node, NodeId,
+        state::{DOMAIN, kv_cache_type},
+    };
+    let (mut graph, _) = native::reload()?;
+    let condition = graph.create_named_value("condition", DataType::Bool, vec![]);
+    graph.add_input(condition);
+    let selected = graph.create_named_value("selected", DataType::Undefined, vec![]);
+    graph
+        .value_mut(selected)
+        .set_declared_type(Some(kv_cache_type()));
+    let choose = graph.insert_node(Node::new(
+        NodeId(0),
+        "If",
+        vec![Some(condition)],
+        vec![selected],
+    ));
+    graph.add_output(selected);
+
+    // Capture the parent and one row by name. Only one arm produces a KV value.
+    let row = |body: &mut Graph, name: &str| {
+        body.create_named_value(
+            name,
+            DataType::Float32,
+            vec![1.into(), 1.into(), 1.into(), 2.into()],
+        )
+    };
+    let mut write = Graph::new();
+    let parent = write.create_named_value("kv_tensor_0", DataType::Undefined, vec![]);
+    let next = write.create_named_value("additional", DataType::Undefined, vec![]);
+    for id in [parent, next] {
+        write.value_mut(id).set_declared_type(Some(kv_cache_type()));
+    }
+    let k = row(&mut write, "k");
+    let v = row(&mut write, "v");
+    write.insert_node(
+        Node::new(
+            NodeId(0),
+            "KVAppend",
+            vec![Some(parent), Some(k), Some(v)],
+            vec![next],
+        )
+        .with_domain(DOMAIN),
+    );
+    write.add_output(next);
+    graph.set_subgraph(choose, "then_branch", write);
+
+    let mut tensor = Graph::new();
+    let input = row(&mut tensor, "v");
+    let output = row(&mut tensor, "row");
+    tensor.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(input)],
+        vec![output],
+    ));
+    tensor.add_output(output);
+    graph.set_subgraph(choose, "else_branch", tensor);
+    graph.validate().unwrap();
+
+    let store = pool(8)?;
+    let paged = KvOwner::with_store(16.try_into()?, Arc::new(store.clone()));
+    for owner in [paged, KvOwner::dense(16.try_into()?)] {
+        let error = session(graph.clone(), cpu()?, &owner).err().unwrap();
+        assert!(format!("{error:#}").contains("flat graph"), "{error:#}");
+    }
+    assert_eq!(store.live_page_counts()?, (0, 0));
+    Ok(())
+}
+
 fn step(
     s: &mut InvocationSession,
     history: &StateValue,

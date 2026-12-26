@@ -104,10 +104,8 @@ fn one_native_artifact_branches_on_rows_and_tensor_projection() -> anyhow::Resul
     let clean = tempfile::tempdir()?;
     let path = source.path().join("step.onnx");
     let (graph, _) = native::reload()?;
-    fs::write(
-        &path,
-        nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
-    )?;
+    let original = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
+    fs::write(&path, &original)?;
     let (graph, weights) = nxrt_loader::load_model_ir_with_weights(&path, &Default::default())?;
     assert!(graph.model_metadata_props.is_empty());
     // Load the graph first. Add the manifest only to distribute these bytes.
@@ -115,6 +113,20 @@ fn one_native_artifact_branches_on_rows_and_tensor_projection() -> anyhow::Resul
     let zip = clean.path().join("branch.nxrtpackage");
     pack(source.path(), &zip)?;
     source.close()?;
+
+    // The tensor executor must derive its projection from the native graph.
+    // There is no alternate graph or external projection in this package.
+    let mut archive = onnx_model_package::archive::PackageArchive::open(
+        fs::File::open(&zip)?,
+        Default::default(),
+    )?;
+    assert_eq!(archive.members().count(), 2);
+    assert!(archive.contains("inference_metadata.json"));
+    assert_eq!(
+        archive.read("step.onnx", original.len().try_into()?)?,
+        original
+    );
+    drop(archive);
 
     // Cross the paths so every result compares independent implementations.
     for direct in [true, false] {
