@@ -7,12 +7,14 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
 use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_mobius::models::pose_heatmap::BilinearHeatmap;
+use nxrt_mobius::models::pose_heatmap::{
+    HeatmapDecoder, HeatmapUpsampling, TransposedHeatmapStage,
+};
 use serde::Deserialize;
 use std::{collections::BTreeMap, num::NonZeroUsize, path::Path, sync::Arc};
 
 #[derive(Deserialize)]
-pub(super) struct HeadConfig {
+struct HeadConfig {
     scale_factor: Option<NonZeroUsize>,
     use_simple_decoder: Option<bool>,
     num_labels: Option<usize>,
@@ -27,7 +29,7 @@ pub struct ImportedVitPoseHeatmaps {
     pub feature_stage: usize,
 }
 
-/// Import a dense Float32 ViTPose pose-estimation checkpoint using the simple decoder.
+/// Import a dense Float32 ViTPose pose-estimation checkpoint with its original decoder.
 /// Feed prepared NCHW `pixel_values`. Output `heatmaps` is NCHW with one channel
 /// per keypoint, before flip ensembling and coordinate postprocessing.
 pub fn import_vitpose_heatmaps_checkpoint(
@@ -35,22 +37,19 @@ pub fn import_vitpose_heatmaps_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedVitPoseHeatmaps> {
-    let (backbone, namespace, head) = read_config(directory, options)?;
+    let (backbone, namespace, bytes) = read_config(directory, options)?;
     ensure!(
         namespace == "backbone.",
         "ViTPose heatmaps require a vitpose pose-estimation checkpoint with a head, not a standalone backbone"
     );
-    ensure!(
-        head.use_simple_decoder.unwrap_or(true),
-        "ViTPose classic decoder is unsupported by the heatmap importer; supply a checkpoint with use_simple_decoder=true"
-    );
+    let head: HeadConfig = serde_json::from_slice(&bytes)
+        .context("read the original ViTPose pose-estimation head config")?;
     let joints = label_rows(
         "ViTPose",
         head.num_labels,
         head.id2label.as_ref(),
         head.label2id.as_ref(),
     )?;
-    let scale = head.scale_factor.unwrap_or(NonZeroUsize::new(4).unwrap());
     let image = backbone.image_geometry()?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let dtype = Some(DataType::Float32);
@@ -62,14 +61,31 @@ pub fn import_vitpose_heatmaps_checkpoint(
         .context("ViTPose heatmaps require a selected feature stage")?;
     encoder.taps = vec![feature_stage];
     let mut roles = Roles::in_namespace(&source, "head.", "conv.weight", dtype)?;
-    let head = BilinearHeatmap {
-        scale,
-        weight: roles.take_parameter("conv.weight", &[joints, image.hidden, 3, 3])?,
+    let (upsampling, channels, kernel) = if head.use_simple_decoder.unwrap_or(true) {
+        let scale = head.scale_factor.unwrap_or(NonZeroUsize::new(4).unwrap());
+        (HeatmapUpsampling::Bilinear(scale), image.hidden, 3)
+    } else {
+        // The source classic head fixes both transposed layers at 256 output channels.
+        let channels = 256;
+        let stages = [
+            bind_transposed_stage(&mut roles, 1, image.hidden, channels)?,
+            bind_transposed_stage(&mut roles, 2, channels, channels)?,
+        ];
+        (HeatmapUpsampling::Transposed(Box::new(stages)), channels, 1)
+    };
+    let head = HeatmapDecoder {
+        upsampling,
+        weight: roles.take_parameter("conv.weight", &[joints, channels, kernel, kernel])?,
         bias: roles.take_parameter("conv.bias", &[joints])?,
     };
+    if let Some(role) = roles.source.keys().next() {
+        anyhow::bail!(
+            "unexpected ViTPose head tensor {role:?}; restore the weights matching use_simple_decoder"
+        );
+    }
     let graph = head
         .build(&encoder, options.graph_limits)
-        .context("build the ViTPose simple heatmap decoder")?;
+        .context("build the ViTPose heatmap decoder")?;
     let (artifact, weights) = bind_component(
         "vitpose_heatmaps",
         ComponentArtifact::from_graph(graph),
@@ -81,5 +97,30 @@ pub fn import_vitpose_heatmaps_checkpoint(
         weights,
         image_shape: image.shape,
         feature_stage,
+    })
+}
+
+fn bind_transposed_stage(
+    roles: &mut Roles<'_>,
+    stage: usize,
+    input: usize,
+    output: usize,
+) -> Result<TransposedHeatmapStage> {
+    let norm = format!("batchnorm{stage}");
+    let counter = format!("{norm}.num_batches_tracked");
+    if let Some(tensor) = roles.source.remove(counter.as_str()) {
+        ensure!(
+            tensor.dtype == DataType::Int64 && tensor.shape.is_empty(),
+            "ViTPose head.{counter} must be an original Int64 scalar; restore the BatchNorm counter"
+        );
+    }
+    Ok(TransposedHeatmapStage {
+        weight: roles.take_parameter(&format!("deconv{stage}.weight"), &[input, output, 4, 4])?,
+        norm: [
+            roles.take_parameter(&format!("{norm}.weight"), &[output])?,
+            roles.take_parameter(&format!("{norm}.bias"), &[output])?,
+            roles.take_parameter(&format!("{norm}.running_mean"), &[output])?,
+            roles.take_parameter(&format!("{norm}.running_var"), &[output])?,
+        ],
     })
 }

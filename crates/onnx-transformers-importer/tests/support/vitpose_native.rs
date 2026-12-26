@@ -5,6 +5,116 @@ use onnx_transformers_importer::{
 };
 
 #[test]
+fn vitpose_classic_heatmaps_preserve_deconv_channels_and_batchnorm_statistics() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"vitpose","use_simple_decoder":false,
+        "id2label":{"0":"Joint"},"label2id":{"Joint":0},
+        "backbone_config":{"image_size":[5,10],"patch_size":5,"num_channels":1,
+            "hidden_size":2,"num_attention_heads":1,"out_indices":[0],"layer_norm_eps":0.25}
+    });
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: key.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    add(
+        "backbone.embeddings.patch_embeddings.projection.weight",
+        &[2, 1, 5, 5],
+        &[0.; 50],
+    );
+    add(
+        "backbone.embeddings.patch_embeddings.projection.bias",
+        &[2],
+        &[0.; 2],
+    );
+    add(
+        "backbone.embeddings.position_embeddings",
+        &[1, 3, 2],
+        &[0., 0., 1., -1., -2., 2.],
+    );
+    add("backbone.layernorm.weight", &[2], &[1.; 2]);
+    add("backbone.layernorm.bias", &[2], &[0.; 2]);
+    let mut first = vec![0.; 2 * 256 * 16];
+    first[(256 + 3) * 16 + 5] = 2.;
+    first[(256 + 3) * 16 + 6] = -1.;
+    add("head.deconv1.weight", &[2, 256, 4, 4], &first);
+    let mut second = vec![0.; 256 * 256 * 16];
+    second[(3 * 256 + 5) * 16 + 5] = 1.;
+    second[(3 * 256 + 5) * 16 + 10] = 3.;
+    add("head.deconv2.weight", &[256, 256, 4, 4], &second);
+    for (stage, channel, scale, bias, mean, variance) in
+        [(1, 3, 1.5, 0.2, 0.25, 4.), (2, 5, 0.5, -0.05, -0.1, 0.25)]
+    {
+        for (role, value, default) in [
+            ("weight", scale, 1.),
+            ("bias", bias, 0.),
+            ("running_mean", mean, 0.),
+            ("running_var", variance, 1.),
+        ] {
+            let mut v = [default; 256];
+            v[channel] = value;
+            add(&format!("head.batchnorm{stage}.{role}"), &[256], &v);
+        }
+    }
+    let mut projection = [0.; 256];
+    projection[5] = 2.;
+    add("head.conv.weight", &[1, 256, 1, 1], &projection);
+    add("head.conv.bias", &[1], &[-0.125]);
+    tensors.push(SourceTensor {
+        name: "head.batchnorm1.num_batches_tracked".into(),
+        shape: vec![],
+        dtype: "I64",
+        bytes: 17i64.to_le_bytes().to_vec(),
+    });
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let model = import_vitpose_heatmaps_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        model
+            .weights
+            .named_initializer("head.batchnorm1.num_batches_tracked")
+            .is_none()
+    );
+    let x = Tensor::from_f32(&[1, 1, 5, 10], &[0.; 50]).unwrap();
+    let out = session(model.graph, model.weights, "none")
+        .run(&[("pixel_values", &x)])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 1, 4, 8]);
+    let a = -1f32 / 1.25f32.sqrt();
+    let b = 2f32 / 4.25f32.sqrt();
+    let first = [2. * a, -a, 2. * b, -b, 0., 0., 0., 0.]
+        .map(|x| (1.5 * (x - 0.25) / 4.00001f32.sqrt() + 0.2).max(0.));
+    let wanted = (0..4)
+        .flat_map(|row| {
+            (0..8).map(move |col| {
+                let factor = match (row % 2, col % 2) {
+                    (0, 0) => 1.,
+                    (1, 1) => 3.,
+                    _ => 0.,
+                };
+                let x = first[(row / 2) * 4 + col / 2] * factor;
+                2. * (0.5 * (x + 0.1) / 0.25001f32.sqrt() - 0.05).max(0.) - 0.125
+            })
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &wanted,
+        "ViTPose classic heatmap geometry and per-channel BatchNorm",
+    );
+}
+
+#[test]
 fn vitpose_simple_heatmaps_match_relu_half_pixel_and_padded_convolution() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({

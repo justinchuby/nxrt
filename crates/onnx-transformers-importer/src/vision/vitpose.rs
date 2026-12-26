@@ -31,8 +31,6 @@ struct Config {
     torch_dtype: Option<String>,
     #[serde(flatten)]
     standalone: BackboneConfig,
-    #[serde(flatten)]
-    head: heatmap::HeadConfig,
 }
 
 #[derive(Deserialize)]
@@ -110,7 +108,7 @@ fn read_backbone_config(
 fn read_config(
     directory: &Path,
     options: ImportOptions,
-) -> Result<(BackboneConfig, &'static str, heatmap::HeadConfig)> {
+) -> Result<(BackboneConfig, &'static str, Vec<u8>)> {
     let bytes = vision_config(directory, options)?;
     resolver::checkpoint_identity(&bytes)?;
     let cfg: Config =
@@ -142,7 +140,7 @@ fn read_config(
         dtype.is_none_or(|d| d == DataType::Float32),
         "ViTPose patch import does not support {dtype:?}; supply original Float32 weights"
     );
-    Ok((backbone, namespace, cfg.head))
+    Ok((backbone, namespace, bytes))
 }
 
 impl BackboneConfig {
