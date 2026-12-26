@@ -633,6 +633,16 @@ cargo test --locked -p nxrt-mobius --lib -- --ignored --test-threads=1 \
     state::tests::conformance::metal_linear_prefix_
 ```
 
+Run `bazelisk test //:onnx-gguf-importer-test-qwen4exp_causal_native` for
+hybrid attention. Synthetic backbone and MTP graphs at capacities 16 and
+4,096 fit a 16 KiB inline limit with the same node count within each pair.
+The previous 4,096-entry INT64 slot array alone needed 32 KiB. Check the
+two linear writes, the absence of a slot comparison and the length input.
+The CPU draft compares logits and hidden states with a growing cache on a
+three-token chunk and a continuation. Backbone cases cover resuming after
+right padding and crossing the selection budget. These are graph and
+numerical checks, not measurements of peak memory or throughput.
+
 #### Visibility for flattened replica queries
 
 The [length tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)

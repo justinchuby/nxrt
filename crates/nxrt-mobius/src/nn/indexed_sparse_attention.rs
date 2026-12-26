@@ -179,24 +179,8 @@ impl IndexedSparseAttention {
         context <= self.all_visible_limit()
     }
 
-    pub(crate) fn fixed_causal_mask(
-        op: &mut OpBuilder<'_>,
-        positions: &Value,
-        capacity: usize,
-    ) -> Result<Value> {
-        let capacity =
-            i64::try_from(capacity).map_err(|_| invalid("fixed QSA capacity exceeds INT64"))?;
-        let slots: Vec<_> = (0..capacity).collect();
-        let positions = op.onnx("Unsqueeze", &[positions.into(), Input::Ints(&[1, 3])], &[])?;
-        op.onnx(
-            "LessOrEqual",
-            &[Input::Ints(&slots), (&positions).into()],
-            &[],
-        )
-    }
-
-    /// Updates fixed-capacity K/V and reads the supplied causal or sparse mask.
-    pub(crate) fn forward_fixed(
+    /// Sparse selection can leave holes and needs explicit physical indices.
+    fn forward_fixed(
         &self,
         op: &mut OpBuilder<'_>,
         [query, key, value]: [&Value; 3],

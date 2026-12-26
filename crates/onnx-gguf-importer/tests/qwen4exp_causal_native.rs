@@ -2,6 +2,22 @@
 #[allow(dead_code)]
 mod fixture {
     include!("support/qwen4exp_fixture.rs");
+
+    // Keep the recurrent first layer and turn the last indexed layer into
+    // the draft block of an inline MTP checkpoint.
+    pub fn with_draft() -> Vec<u8> {
+        let mut f = SyntheticQwen4Fixture::new().with_indexer_budget(4096, 2);
+        let next = integer("nextn_predict_layers", 1);
+        let field = f.facts.iter_mut().find(|fact| fact.0 == next.0).unwrap();
+        *field = next;
+        f.tensors.extend([
+            tensor("blk.1.nextn.eh_proj.weight", &[4, 8]),
+            tensor("blk.1.nextn.enorm.weight", &[4]),
+            tensor("blk.1.nextn.hnorm.weight", &[2, 4]),
+        ]);
+        residual(&mut f.tensors, "blk.1.nextn.hc_head", 4, false);
+        f.single_file()
+    }
 }
 use fixture::{SyntheticQwen4Fixture, TOKENS};
 use nxrt_ir::DataType;
@@ -162,7 +178,30 @@ fn run_with_qsa_profiles(
             .values()
             .find(|n| n.op_type == "Attention")
             .unwrap();
-        if fixed_qsa || fixed_sparse_qsa {
+        if fixed_qsa {
+            assert_eq!(
+                attention.attr("is_causal").and_then(|a| a.as_int()),
+                Some(1)
+            );
+            assert_eq!(attention.inputs()[3..6], [None; 3]);
+            assert!(attention.inputs()[6].is_some());
+            assert!(
+                !built
+                    .graph
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "LessOrEqual")
+            );
+            assert_eq!(
+                built
+                    .graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.op_type == "TensorScatter")
+                    .count(),
+                2
+            );
+        } else if fixed_sparse_qsa {
             assert_eq!(attention.inputs().len(), 4);
             assert!(attention.inputs()[3].is_some());
         } else {
@@ -537,6 +576,131 @@ fn qwen4exp_causal_attention_switches_at_the_first_over_budget_group() {
     assert_eq!(preferred_logits, selected_logits);
 }
 
+fn run_draft(
+    model: nxrt_mobius::models::decoder::BuiltModel,
+    weights: KeyedWeightFile,
+) -> Vec<f32> {
+    let output_vocab = model.output_vocab;
+    let abi = model.decoder_abi();
+    let mut state = seed(&abi);
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(model.graph, vec![weights])
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    let mut observed = Vec::new();
+    for (start, end) in [(0, 3), (3, 4)] {
+        let n = end - start;
+        let ids = Tensor::from_i64(&[1, n], &TOKENS[start..end]).unwrap();
+        let positions =
+            Tensor::from_i64(&[1, n], &(start as i64..end as i64).collect::<Vec<_>>()).unwrap();
+        let hidden = Tensor::from_f32(
+            &[1, n, 8],
+            &(8 * start..8 * end)
+                .map(|x| x as f32 / 32.)
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut inputs = vec![
+            ("input_ids", &ids),
+            ("position_ids", &positions),
+            ("hidden_states", &hidden),
+        ];
+        inputs.extend(state.iter().map(|(name, t)| (name.as_str(), t)));
+        let values = session.run(&inputs).unwrap();
+        let outputs = session
+            .outputs()
+            .iter()
+            .map(|p| p.name.clone())
+            .zip(values)
+            .collect::<BTreeMap<_, _>>();
+        for name in ["logits", "mtp_hidden_state"] {
+            observed.extend(outputs[name].to_vec_f32());
+        }
+        for port in abi.state_groups.iter().flat_map(|g| &g.ports) {
+            state.insert(port.input.clone(), outputs[&port.output].clone());
+        }
+    }
+    assert_eq!(observed.len(), 4 * (output_vocab + 8));
+    observed
+}
+
+#[test]
+fn contiguous_fixed_graphs_fit_without_an_inline_slot_array() {
+    let dir = tempfile::tempdir().unwrap();
+    let limits = nxrt_mobius::builder::Limits {
+        max_nodes: options().max_nodes,
+        max_inline_bytes: 16 * 1024,
+    };
+    for draft in [false, true] {
+        let path = dir
+            .path()
+            .join(if draft { "draft.gguf" } else { "trunk.gguf" });
+        let data = if draft {
+            fixture::with_draft()
+        } else {
+            SyntheticQwen4Fixture::new()
+                .with_indexer_budget(4096, 2)
+                .single_file()
+        };
+        std::fs::write(&path, data).unwrap();
+        let source = admitted_source::open(&path);
+        let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+            std::slice::from_ref(&source),
+            1,
+            source.bytes().len(),
+            || Ok(()),
+        )
+        .unwrap();
+        let build = |capacity| {
+            let options = BuildOptions {
+                max_inline_bytes: limits.max_inline_bytes,
+                context_limit: std::num::NonZeroUsize::new(capacity),
+                ..options()
+            };
+            if draft {
+                gguf::build_qwen4_mtp_sidecar(&group, options, None, true, false).unwrap()
+            } else {
+                let resolved = gguf::resolve(&group, options, None).unwrap();
+                assert!(resolved.supports_valid_tokens_for_qsa(true, false));
+                resolved.build_fixed_attention(limits, None).unwrap()
+            }
+        };
+        let short = build(16);
+        let long = build(4096);
+        assert_eq!(long.max_sequence_length, 4096);
+        assert_eq!(short.graph.num_nodes(), long.graph.num_nodes());
+        for graph in [&short.graph, &long.graph] {
+            let nodes = graph.nodes();
+            let read = nodes.values().find(|n| n.op_type == "Attention").unwrap();
+            assert_eq!(read.inputs()[3..6], [None; 3]);
+            assert!(read.inputs()[6].is_some());
+            assert_eq!(
+                nodes
+                    .values()
+                    .filter(|n| n.op_type == "TensorScatter")
+                    .count(),
+                2
+            );
+            assert!(!nodes.values().any(|n| n.op_type == "LessOrEqual"));
+        }
+        // Compare a chunk and a continuation with a growing-cache draft.
+        if draft {
+            let execute = |model| run_draft(model, KeyedWeightFile::gguf_source(source.clone()));
+            let reference = execute(
+                gguf::build_qwen4_mtp_sidecar(&group, options(), None, false, false).unwrap(),
+            );
+            for model in [short, long] {
+                let actual = execute(model);
+                assert_eq!(actual.len(), reference.len());
+                for (a, b) in actual.iter().zip(&reference) {
+                    assert!((a - b).abs() <= 2e-4 * (1. + b.abs()), "{a} != {b}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn qwen4exp_fixed_qsa_matches_growing_cache_across_prefill_and_decode() {
     let dir = tempfile::tempdir().unwrap();
@@ -615,7 +779,12 @@ fn qwen4exp_padded_prefix_preserves_gated_delta_and_ple_feedback_and_verify_trac
                 end: usize,
                 valid: Option<i64>| {
         let len = end - start;
-        let ids = Tensor::from_i64(&[1, len], &TOKENS[start..end]).unwrap();
+        let mut tokens = TOKENS[start..end].to_vec();
+        if let Some(real) = valid {
+            // Deliberately choose padding different from the next real tokens.
+            tokens[real as usize..].fill(6);
+        }
+        let ids = Tensor::from_i64(&[1, len], &tokens).unwrap();
         let positions =
             Tensor::from_i64(&[1, len], &(start as i64..end as i64).collect::<Vec<_>>()).unwrap();
         let valid = valid.map(|n| Tensor::from_i64(&[1], &[n]).unwrap());
@@ -656,6 +825,21 @@ fn qwen4exp_padded_prefix_preserves_gated_delta_and_ple_feedback_and_verify_trac
             );
         }
     };
+    // The next real write starts at the accepted cursor. It must overwrite
+    // the first padded key and leave the second one invisible.
+    let resume = |outputs: &BTreeMap<String, Tensor>| {
+        abi.state_groups
+            .iter()
+            .flat_map(|g| &g.ports)
+            .map(|p| (p.input.clone(), outputs[&p.output].clone()))
+            .collect()
+    };
+    let cursor = 1 + ACCEPTED;
+    let next = call(&mut reference, &resume(&short), cursor, cursor + 1, None);
+    let resumed = call(&mut masked, &resume(&padded), cursor, cursor + 1, Some(1));
+    for name in ["logits", "last_hidden_state"] {
+        assert_close(name, &resumed[name].to_vec_f32(), &next[name].to_vec_f32());
+    }
     let history = "present_state.0.gdn_conv";
     let matrix = "present_state.0.gdn_recurrent";
     assert_eq!(short[history].shape, [1, 16, 1]);
