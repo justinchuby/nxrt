@@ -1,6 +1,7 @@
 //! A private tensor bridge from a proven row transition to an ordinary
 //! execution provider. Only the store stages writes. Readers with distinct
 //! policies share a table and frozen page views inside one ONNX graph.
+mod schedule;
 mod score;
 use super::super::super::{Candidate, geometry};
 use super::super::{PendingPagedChunk, PendingPagedStep};
@@ -18,6 +19,7 @@ use nxrt_session::{
     InferenceSession, SessionBuilder, Tensor,
     state::{StateConflict, WriteTicket},
 };
+use schedule::{Schedule, plan_readers};
 use score::{Policy, ScorePort, bounded_layout, fill_mask};
 use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
@@ -37,7 +39,7 @@ struct RowReader {
     capacity: usize,
     staging: Vec<Staged>,
     initialized: bool,
-    outputs: usize,
+    schedule: Schedule,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +56,9 @@ pub(super) enum Operand {
         index: usize,
         shared: bool,
     },
+    PackedQueries {
+        kv_heads: usize,
+    },
     Linear(usize),
     Mask {
         index: usize,
@@ -66,7 +71,7 @@ impl Operand {
     pub(super) fn active(self, refresh: Refresh) -> bool {
         match self {
             Self::Linear(_) => matches!(refresh, Refresh::Initial),
-            Self::Lengths => !matches!(refresh, Refresh::Reader),
+            Self::Lengths | Self::PackedQueries { .. } => !matches!(refresh, Refresh::Reader),
             Self::Query { shared, .. } | Self::Mask { shared, .. } => {
                 !shared || !matches!(refresh, Refresh::Reader)
             }
@@ -92,6 +97,22 @@ impl Staged {
             Operand::Lengths => {
                 for (dst, range) in bytes.chunks_exact_mut(8).zip(ranges) {
                     dst.copy_from_slice(&(range.len() as i64).to_le_bytes());
+                }
+            }
+            Operand::PackedQueries { kv_heads } => {
+                // [B, KV head, reader, queries per KV head, D]. Concatenating
+                // whole Q rows would map later readers to the wrong KV head.
+                for (dst, row) in bytes.chunks_exact_mut(bytes.len() / rows.len()).zip(rows) {
+                    let width = row.queries()[0].values.len() / kv_heads;
+                    let mut words = dst.chunks_exact_mut(4);
+                    for h in 0..kv_heads {
+                        for query in row.queries() {
+                            let group = &query.values[h * width..][..width];
+                            for (value, word) in group.iter().zip(words.by_ref()) {
+                                word.copy_from_slice(&value.to_le_bytes());
+                            }
+                        }
+                    }
                 }
             }
             Operand::Query { index, .. } => {
@@ -147,7 +168,7 @@ impl PagedReplica {
         builder: SessionBuilder,
     ) -> Result<ReplicaRowSession> {
         let store = PagedKvStore(self.store.upgrade().ok_or(StateConflict::Foreign)?);
-        store.compile_reader(self.layout, region, builder, move |_, _| {
+        store.compile_reader(self.layout, region, builder, None, move |_, _| {
             Ok(Storage::Tensors(Box::new(self)))
         })
     }
@@ -158,7 +179,9 @@ impl PagedKvStore {
     /// Block counts are ceilings. Tighten them for proven local readers
     /// before allocating pools, indices and explicit score bindings.
     /// The limit covers all input and output payloads, excluding workspace and
-    /// Host staging. Optional capture runs after a successful eager warmup.
+    /// Host staging. Compatible readers pack Q heads when they fit the limit
+    /// and reuse one binding set serially otherwise. Optional capture runs
+    /// after a successful eager warmup.
     pub fn compile_bound_rows(
         &self,
         layout: ReplicaLayout,
@@ -169,15 +192,20 @@ impl PagedKvStore {
     ) -> Result<ReplicaRowSession> {
         let page = self.read()?.cache().page_table.page_size;
         let layout = bounded_layout(layout, &region, page)?;
-        self.compile_reader(layout, region, builder, |session, ports| {
-            Ok(Storage::Bindings(Box::new(BoundPools::new(
-                session,
-                layout,
-                ports,
-                binding_byte_limit,
-                try_capture,
-            )?)))
-        })
+        self.compile_reader(
+            layout,
+            region,
+            builder,
+            Some(binding_byte_limit),
+            |session, ports| {
+                Ok(Storage::Bindings(Box::new(BoundPools::new(
+                    session,
+                    layout,
+                    ports,
+                    try_capture,
+                )?)))
+            },
+        )
     }
 
     fn compile_reader(
@@ -185,6 +213,7 @@ impl PagedKvStore {
         layout: ReplicaLayout,
         region: KvRowRegion,
         builder: SessionBuilder,
+        limit: Option<usize>,
         storage: impl FnOnce(&InferenceSession, &ReaderPorts) -> Result<Storage>,
     ) -> Result<ReplicaRowSession> {
         ensure!(
@@ -201,7 +230,6 @@ impl PagedKvStore {
             (geometry(cache)?, cache.page_table.page_size)
         };
         layout.validate(size)?;
-        let policies = Policy::resolve(&region, size)?;
         let heads = region.query_heads();
         ensure!(
             heads > 0 && heads.is_multiple_of(layer.num_kv_heads),
@@ -228,7 +256,7 @@ impl PagedKvStore {
                 "paged Attention shape {shape:?} exceeds addressable memory, reduce batch, heads or page capacity"
             );
         }
-        let (graph, ports) = reader_graph(layout, layer, size, &region, &policies)?;
+        let (graph, ports, schedule) = plan_readers(layout, layer, size, &region, limit)?;
         let session = builder
             .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
             .build()
@@ -243,7 +271,7 @@ impl PagedKvStore {
                 layout,
                 session,
                 capacity,
-                outputs: policies.len(),
+                schedule,
                 initialized: false,
                 staging: ports
                     .stages
@@ -263,6 +291,12 @@ impl PagedKvStore {
 }
 
 impl ReplicaRowSession {
+    /// Number of synchronous session runs for one admitted query batch.
+    /// Provider kernels and device submissions can differ from this count.
+    pub fn runs_per_batch(&self) -> usize {
+        self.reader.schedule.runs(self.region.readers())
+    }
+
     /// Inspect placement without exposing the mutable executor or its buffers.
     pub fn graph(&self) -> &Graph {
         self.reader.session.graph()
@@ -437,7 +471,7 @@ impl RowReader {
         pending: &mut [PendingPagedChunk],
     ) -> Result<ReplicaWrites> {
         let session = &mut self.session;
-        let heads = rows[0].region().query_heads();
+        let heads = self.schedule.heads(rows[0].region());
         // Each query projects its own range of the frozen fork. Placement
         // deduplicates shared pages across queries and independent lineages.
         // The read graph never consumes write slots or sequence cursors.
@@ -468,7 +502,14 @@ impl RowReader {
             }
         };
         drop(inputs);
-        for base in (0..rows[0].queries().len()).step_by(self.outputs) {
+        let readers = rows[0].queries().len();
+        let outputs = if matches!(self.schedule, Schedule::Joint) {
+            readers
+        } else {
+            1
+        };
+
+        for base in 0..self.schedule.runs(readers) {
             for chunk in pending.iter() {
                 chunk.ticket.ensure_active()?;
             }
@@ -511,10 +552,10 @@ impl RowReader {
             // initialize all constant bindings.
             self.initialized = true;
             ensure!(
-                contexts.len() == self.outputs,
+                contexts.len() == outputs,
                 "paged KV reader returned {} contexts, expected {}, check output placement",
                 contexts.len(),
-                self.outputs
+                outputs
             );
             for (i, context) in contexts.iter().enumerate() {
                 let expected = [rows.len(), heads, 1, rows[0].value_width()];
@@ -526,10 +567,10 @@ impl RowReader {
                     context.shape
                 );
                 let bytes = context.try_as_host_bytes()?;
-                let stride = rows[0].context_len() * size_of::<f32>();
+                let stride = heads * rows[0].value_width() * size_of::<f32>();
                 let outputs = pending.iter_mut().flat_map(|chunk| &mut chunk.contexts);
                 for (contexts, part) in outputs.zip(bytes.chunks_exact(stride)) {
-                    contexts.push(nxrt_ir::read_vec_le::<f32>(part)?);
+                    self.schedule.unpack(part, readers, contexts)?;
                 }
             }
         }
@@ -564,6 +605,7 @@ fn reader_graph(
     size: usize,
     region: &KvRowRegion,
     policies: &[Policy],
+    schedule: Schedule,
 ) -> Result<(Graph, ReaderPorts)> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
@@ -575,7 +617,7 @@ fn reader_graph(
     } = layout;
     let time = cols * size;
     let kv = layer.num_kv_heads;
-    let heads = region.query_heads();
+    let heads = schedule.heads(region);
     let mut ports = ReaderPorts {
         shapes: Vec::new(),
         stages: Vec::new(),
@@ -602,7 +644,7 @@ fn reader_graph(
     // A single program can be executed serially for several readers.
     // Keep an input live across those executions only if all sources and
     // the staging transformation agree. Every new batch refreshes it.
-    let serial = policies.len() == 1 && region.readers() > 1;
+    let serial = matches!(schedule, Schedule::Serial);
     let shared_query = serial && identical(region.reader_queries());
     let shared_mask = serial
         && identical(
@@ -617,9 +659,12 @@ fn reader_graph(
     for (i, (policy, source)) in policies.iter().zip(region.reader_queries()).enumerate() {
         // Deduplicate by graph provenance, never by matching runtime values.
         let q = *queries.entry(source).or_insert_with(|| {
-            ports.stages.push(Operand::Query {
-                index: i,
-                shared: shared_query,
+            ports.stages.push(match schedule {
+                Schedule::Packed { kv_heads, .. } => Operand::PackedQueries { kv_heads },
+                _ => Operand::Query {
+                    index: i,
+                    shared: shared_query,
+                },
             });
             input(
                 port_name("q", i),

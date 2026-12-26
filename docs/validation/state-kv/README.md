@@ -726,7 +726,7 @@ tolerance 0.00003) and checks the committed version remains unchanged.
 
 |Two readers, capacity 32|Visibility uploads per batch|Q uploads per batch|Binding budget|
 |---|---:|---:|---:|
-|Identical policies, serial reuse|16 bytes|64 bytes|864 bytes|
+|Identical policies, same Q and score edge|16 bytes|32 bytes|864 bytes|
 |Different windows, scales or softcaps, same Q|16 bytes|32 bytes|896 bytes|
 
 These are binding counters on Native CPU and Drift Metal, Apple M5 Ultra,
@@ -736,6 +736,15 @@ visibility policies. The previous different-window path uploaded
 The extra context binding costs 32 bytes here. The binding budget
 includes pages and the block table, excluding provider packing and
 workspace. These figures do not establish a latency improvement.
+
+The [packed head test](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch.rs)
+uses two KV heads, two readers with different queries, four query heads
+per reader, key width two and value width three. A shared Boolean mask
+uploads 64 bytes. With 2,320 binding bytes both readers run together.
+At 2,319 bytes they run serially, and below 2,160 bytes neither schedule
+fits. Both successful plans upload 128 query bytes, return 192 context
+bytes, match sequential attention and publish only the selected prefix.
+See the [matched fork comparison](fork.md) for the unmasked case.
 
 The same fixture compares two explicit readers with sequential CPU
 attention on a fork. It alternates broadcast and per-head inputs across

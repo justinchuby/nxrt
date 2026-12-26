@@ -75,7 +75,8 @@ def run(artifacts, folder, rep, case, n):
         if digest(path) != expected:
             raise RuntimeError(f"artifact changed during sweep: {path}")
     trace = rep == 0
-    name = ROOT + ("metal_paged" if case == "metal_split" else case) + f"_{n}"
+    selector = "metal_paged" if case in ("metal_split", "metal_serial") else case
+    name = ROOT + selector + f"_{n}"
     env = {k: v for k, v in os.environ.items() if not k.startswith("NXRT_")}
     env.update(
         NXRT_ORT_LIB="/nonexistent/nxrt-no-ort",
@@ -102,7 +103,7 @@ def run(artifacts, folder, rep, case, n):
     log.write_text(text)
     pages = case not in ("cpu_dense", "metal_dense")
     identity = (
-        f"kvfork prefix={n} gpu={str(case in GPU).lower()} "
+        f"kvfork prefix={n} gpu={str(selector in GPU).lower()} "
         f"pages={str(pages).lower()} checked={COUNT} "
     )
     if (
@@ -117,7 +118,12 @@ def run(artifacts, folder, rep, case, n):
         )
     if trace:
         result = parse_receipts(text)
-        expected = {"metal_dense": 1, "metal_paged": 2, "metal_split": 10}
+        expected = {
+            "metal_dense": 1,
+            "metal_paged": 1,
+            "metal_split": 5,
+            "metal_serial": 2,
+        }
         if result[0] != expected[case]:
             raise RuntimeError(f"{case} changed graph count, inspect {log}")
         return result
@@ -126,7 +132,7 @@ def run(artifacts, folder, rep, case, n):
     return [*(int(stats[k]) for k in COSTS), rss, gpu_before]
 
 
-def sweep(binary, folder):
+def sweep(binary, folder, serial=None):
     folder.mkdir()
     artifacts = {
         path: digest(path)
@@ -136,6 +142,15 @@ def sweep(binary, folder):
             Path(os.environ["NXRT_ML_DRIFT_BACKEND_LIBRARY"]).resolve(strict=True),
         )
     }
+    variants = dict.fromkeys(CPU + GPU, artifacts)
+    if serial is not None:
+        _, plugin, backend = artifacts
+        variants["metal_serial"] = {
+            serial: digest(serial),
+            plugin: artifacts[plugin],
+            backend: artifacts[backend],
+        }
+        print("serial", serial, variants["metal_serial"][serial], flush=True)
     print("lock", LOCK, LOCK.stat().st_ino, "load", os.getloadavg(), flush=True)
     for path, sha in artifacts.items():
         print(path.name, sha, flush=True)
@@ -152,8 +167,9 @@ def sweep(binary, folder):
                 "traced_wait_median_ms",
             ]
         )
-        for case, n in itertools.product(GPU, (16, 19)):
-            out.writerow([case, n, *run(artifacts, folder, 0, case, n)])
+        traces = [case for case in variants if case not in CPU]
+        for case, n in itertools.product(traces, (16, 19)):
+            out.writerow([case, n, *run(variants[case], folder, 0, case, n)])
             file.flush()
     with (folder / "fork.csv").open("w") as file:
         out = csv.writer(file, lineterminator="\n")
@@ -161,18 +177,25 @@ def sweep(binary, folder):
             ["rep", "case", "prefix", *COSTS, "peak_rss_bytes", "gpu_before_pct"]
         )
         for rep, order in enumerate(itertools.permutations(GPU), 1):
+            # Keep matching paged calls adjacent and alternate the pair order.
+            if serial is not None:
+                order = list(order)
+                order.insert(order.index("metal_paged") + rep % 2, "metal_serial")
             for n in (16, 19) if rep % 2 else (19, 16):
                 for case in (*(CPU if rep % 2 else reversed(CPU)), *order):
-                    out.writerow([rep, case, n, *run(artifacts, folder, rep, case, n)])
+                    out.writerow(
+                        [rep, case, n, *run(variants[case], folder, rep, case, n)]
+                    )
                     file.flush()
             print("round", rep, "load", os.getloadavg(), flush=True)
 
 
 if __name__ == "__main__":
-    if sys.platform != "darwin" or len(sys.argv) != 3:
-        sys.exit(
-            "Run on macOS with the release test executable and a new output directory"
-        )
+    if sys.platform != "darwin" or len(sys.argv) not in (3, 4):
+        sys.exit("Run on macOS with TEST_BINARY NEW_OUTPUT_DIR [SERIAL_BASELINE]")
     with LOCK.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        sweep(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))
+        baseline = (
+            Path(sys.argv[3]).resolve(strict=True) if len(sys.argv) == 4 else None
+        )
+        sweep(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]), baseline)
