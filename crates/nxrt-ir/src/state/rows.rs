@@ -200,17 +200,14 @@ impl KvRowRegion {
             if matches!(source,KvSource::Native(id) if input == id) {
                 continue;
             }
-            let dims = g.value(input).tensor_shape()?;
-            if dims.first()?.as_static().is_some_and(|n| n != 1) {
+            let dims = plan.operand_axes(input)?;
+            if dims[0].as_static().is_some_and(|n| n != 1) {
                 return None;
             }
             // A key-padding row can be shared by an arbitrary number of
             // queries. Only Q/K/V operands constrain the dispatch width.
             if mask_ports.contains(&input) {
                 continue;
-            }
-            if dims.len() != 4 {
-                return None;
             }
             if !past.contains(&input)
                 && let Some(n) = dims[2].as_static()

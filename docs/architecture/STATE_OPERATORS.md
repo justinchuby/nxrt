@@ -1790,7 +1790,7 @@ Concrete shapes must agree with all declared symbols.
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
 |`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Identity edges from that version. Flat graphs omit an unused V alias.|
-|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
+|`KVAttention(Q,S,mask?) → Y, scores?`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional Boolean mask or FP32 additive bias with one to four axes. Fully masked rows yield zero. Y [B,Hq,U,Dv]. Optional scores [B,Hq,U,L].|Attention on complete K,V with matching visibility, scale and softcap. Scores occupy ONNX output 4 with both present outputs omitted.|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
 
 State defines what persists. Operators define what it means. EPs decide how to execute it.
@@ -1952,14 +1952,28 @@ The default scale is 1/√D. Apply a positive finite scale, then optional
 disables capping. A signed or zero source coefficient can be expressed
 by transforming Q before the read. An explicit native scale must be positive.
 
-Use a rank-four graph input broadcastable to [B,Hq,U,L] with exact L.
+Align a public Boolean mask or FP32 bias from the right against
+`[B,Hq,U,L]`. The graph signature keeps its declared rank. Bind that exact
+rank, even if adding a singleton would give the same number of bytes.
+Only the row adapter fills in missing leading axes, borrowing the same data.
+
+|Graph input|Meaning|
+|---|---|
+|`[L]`|One key row shared by all queries and heads|
+|`[U,L]`|A different row per query|
+|`[Hq,1,L]`|A different row per head|
+|`[Hq,U,L]`|Per-head, per-query rows shared across the batch|
+|`[B,1,1,L]`|Per-lane padding or bias|
+
+A two-axis operand always indexes queries and keys. For per-lane
+`[B,L]` validity use `kv_padding`, even when B happens to equal U.
+A scalar has no key axis. Every key extent must equal L.
 The tensor builders `kv_attention_with_options` (append),
 `kv_cross_attention_with_options` (immutable bank) and
 `kv_indexed_attention` (fixed bank) share this convention. Use capacity C
-in place of L for a fixed bank. A [B,1,1,C] keep mask applies to every
-query head and token. A [1,Hq,1,C] FP32 bias varies by head. A last axis
-of one is only valid for a single key. Use `kv_padding` to lift a
-two-dimensional validity input without expanding it over the queries.
+in place of L for a fixed bank. A bounded prefix slices the last axis
+of each operand. A circular bank rotates the chronological columns for
+each lane, preserving all head and query broadcasts.
 
 An immutable bank has no feedback edge. With a window or causal rule,
 append and immutable tensor readers derive [B] lengths from the observed
@@ -2036,7 +2050,7 @@ keys → Shape → Range → Cast → Mul(slopes) ───┐
 valid [B,L] → Cast → Unsqueeze → keep ───────┘
 ```
 
-The visibility can also be a public rank-four Boolean input with
+The visibility can also be a public Boolean input with
 broadcast axes. Check its key length independently. A singleton key
 axis cannot authorize a longer history. For the direct CPU page reader
 the tensor stage owns only the visibility projection. The reader accepts
@@ -2135,7 +2149,7 @@ alone cannot authorize speculative trunk cuts.
 All three rules can also require key padding (`masked: true`). Intersect
 Boolean results with `And(keep, rule)`. Select additive results with
 `Where(keep, bias, -∞)`. The compact reader accepts Boolean [B,1,1,L]
-validity, optionally shared across batches. Its key extent must match the
+validity, including a single shared [L] row. Its key extent must match the
 observed KV length independently of the coordinate check. On keys
 `[5,9,6,9]`, padding `[1,0,1,1]` hides the first 9 only. A query at 9
 can still see the later 9 under position causality. Padding neither changes

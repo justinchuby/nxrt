@@ -89,6 +89,7 @@ impl KvState {
     }
 
     /// Compare logical positions relative to the end of this version.
+    /// Align mask axes from the right against [B,Hq,U,L]. Only leading axes may be omitted.
     /// A Boolean mask intersects the interval. FP32 bias is added after softcap.
     pub fn attention_with_options(
         &self,
@@ -136,10 +137,11 @@ impl KvState {
         let mut inputs = vec![query, &self.edge];
         if let Some(mask) = mask {
             if !op.type_info(mask)?.is_some_and(|ty| {
-                ty.rank() == 4 && matches!(ty.dtype, DataType::Bool | DataType::Float32)
+                (1..=4).contains(&ty.rank())
+                    && matches!(ty.dtype, DataType::Bool | DataType::Float32)
             }) {
                 return Err(invalid(
-                    "KVAttention mask requires a rank-four Boolean or FP32 tensor. Supply a graph input, broadcast padding or a proven key bias",
+                    "KVAttention mask requires a Boolean or FP32 tensor with one to four axes ending in key length. Use [Q,L] for query rows or [B,1,1,L] for batch padding",
                 ));
             }
             inputs.push(mask);

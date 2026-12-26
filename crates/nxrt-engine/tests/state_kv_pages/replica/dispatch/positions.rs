@@ -20,7 +20,7 @@ enum Rule {
     Coordinates,
 }
 
-fn region(rule: Rule) -> anyhow::Result<KvRowRegion> {
+fn region(rule: Rule, compact: bool) -> anyhow::Result<KvRowRegion> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 100,
         max_inline_bytes: 1024,
@@ -41,11 +41,15 @@ fn region(rule: Rule) -> anyhow::Result<KvRowRegion> {
     let keep = match rule {
         Rule::Masked | Rule::Coordinates => {
             let h = if matches!(rule, Rule::Masked) { 2 } else { 1 };
-            Some(g.input(
-                "keep",
-                DataType::Bool,
-                vec![1.into(), h.into(), 1.into(), length],
-            )?)
+            let axes = [1.into(), h.into(), 1.into(), length];
+            let omit = if !compact {
+                0
+            } else if h == 1 {
+                3
+            } else {
+                1
+            };
+            Some(g.input("keep", DataType::Bool, axes[omit..].to_vec())?)
         }
         _ => None,
     };
@@ -149,7 +153,7 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
         Rule::Causal,
     ] {
         let reference = store.bind(
-            StateProgram::select(region(rule)?, &[&CpuExecutionProvider::new()?])?
+            StateProgram::select(region(rule, false)?, &[&CpuExecutionProvider::new()?])?
                 .program
                 .unwrap(),
         );
@@ -169,7 +173,13 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                     let heads = if matches!(rule, Rule::Shared) { 1 } else { 2 };
                     let bytes = 768 + 24 + 16 + 32 + 64 + 2 * heads * 48 * 4;
                     let error = store
-                        .compile_bound_rows(layout, region(rule)?, placement(), bytes - 1, false)
+                        .compile_bound_rows(
+                            layout,
+                            region(rule, bound)?,
+                            placement(),
+                            bytes - 1,
+                            false,
+                        )
                         .err()
                         .expect("immutable bindings count against the limit");
                     assert!(
@@ -182,11 +192,11 @@ fn exercise(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> 
                 } else {
                     4096
                 };
-                store.compile_bound_rows(layout, region(rule)?, placement(), limit, false)?
+                store.compile_bound_rows(layout, region(rule, bound)?, placement(), limit, false)?
             } else {
                 store
                     .host_replica(layout, &HostTensorAllocator::standalone())?
-                    .compile_rows(region(rule)?, placement())?
+                    .compile_rows(region(rule, bound)?, placement())?
             };
             if plugin.is_some() {
                 assert!(

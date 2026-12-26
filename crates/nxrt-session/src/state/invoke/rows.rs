@@ -4,7 +4,7 @@ mod compute;
 use super::*;
 use crate::state::region::Offer;
 use compute::TensorStage;
-use nxrt_ir::state::{BoundKvRows, KvRowMask, KvRowOperand, KvRowWiring};
+use nxrt_ir::state::{BoundKvRows, KvRowMask, KvRowOperand, KvRowWiring, kv_mask_axes};
 use smallvec::SmallVec;
 use std::num::NonZeroUsize;
 
@@ -91,15 +91,19 @@ impl Group {
                         }
                         KvRowMask::Coordinates([b, 1, 1, l], data)
                     }
-                    (DataType::Bool, &[b, h, u, l]) => {
-                        KvRowMask::Boolean([b, h, u, l], t.try_as_host_bytes()?)
-                    }
-                    (DataType::Float32, &[b, h, u, l]) => {
-                        KvRowMask::Additive([b, h, u, l], fp32(name, t)?)
+                    (dtype @ (DataType::Bool | DataType::Float32), dims) => {
+                        let axes = kv_mask_axes(dims, 1).ok_or_else(|| rejected(format!(
+                            "score {name:?} needs one to four axes ending in key length, got {dims:?}"
+                        )))?;
+                        if dtype == DataType::Bool {
+                            KvRowMask::Boolean(axes, t.try_as_host_bytes()?)
+                        } else {
+                            KvRowMask::Additive(axes, fp32(name, t)?)
+                        }
                     }
                     _ => {
                         return Err(rejected(format!(
-                            "score {name:?} requires rank four Boolean or FP32, or INT32 [B,L] coordinates, got {:?} {:?}",
+                            "score {name:?} requires Boolean or FP32, or INT32 [B,L] coordinates, got {:?} {:?}",
                             t.dtype, t.shape
                         )));
                     }

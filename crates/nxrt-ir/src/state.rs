@@ -38,6 +38,18 @@ pub use rows::{
     KvTensorStage,
 };
 
+/// Align a non-scalar score operand to [batch, head, query, key].
+/// Only leading axes can be omitted. The last axis always indexes the
+/// complete logical key range, even when the reader has a local window.
+pub fn kv_mask_axes<T: Clone>(shape: &[T], one: T) -> Option<[T; 4]> {
+    if !(1..=4).contains(&shape.len()) {
+        return None;
+    }
+    let mut axes = std::array::from_fn(|_| one.clone());
+    axes[4 - shape.len()..].clone_from_slice(shape);
+    Some(axes)
+}
+
 pub const DOMAIN: &str = "pkg.nxrt.state";
 pub const VERSION: u64 = 2;
 pub type Pair = [ValueId; 2];

@@ -490,7 +490,10 @@ let graph = g.finish()?;
 keeps the same identity. Append twice to `past` for siblings, or append
 to `next` for a chain. A read of `past` never sees either write. For
 cross-attention, read the input directly and return only the context.
-A Boolean visibility mask can be supplied as a graph input. Use
+Supply a Boolean keep mask or FP32 bias using [right-aligned score axes](STATE_OPERATORS.md#scores-and-padding).
+For example, `[L]` shares one key row, `[U,L]` varies by query and
+`[Hq,1,L]` varies by head. For per-lane `[B,L]` validity call
+`kv_padding` before the read. Use
 `finish_component()` when retaining parameter bindings. Neither finish
 path invents a state group, selects a successor or allocates a cache.
 

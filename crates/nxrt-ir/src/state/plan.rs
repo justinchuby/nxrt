@@ -31,7 +31,13 @@ struct Port {
 
 #[derive(Debug, Clone)]
 enum Source {
-    Feed(String, DataType),
+    Feed {
+        name: String,
+        dtype: DataType,
+        // Graph calls bind the original rank. Row calls already have
+        // canonical axes and must prove the implied singleton dimensions.
+        rank: usize,
+    },
     Projected {
         proof: projection::Projection,
         output: Option<String>,
@@ -58,7 +64,7 @@ pub(super) enum Boundary {
 enum Role {
     Coordinates(projection::Coordinates),
     Input,
-    Visibility,
+    Mask,
     Row,
     Computed,
     ScoreRule(projection::ScoreRule),
@@ -113,7 +119,7 @@ impl KvPlan {
     /// nothing about a reader's outputs, which may see the entire append.
     pub fn direct_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [&str; 2])> {
         self.appends_with(|source| match source {
-            Source::Feed(name, _) => Some(name.as_str()),
+            Source::Feed { name, .. } => Some(name.as_str()),
             _ => None,
         })
     }
@@ -122,7 +128,7 @@ impl KvPlan {
     /// applies only to the appended state, never to reader outputs.
     pub fn prefix_appends(&self) -> impl Iterator<Item = (KvSource, KvSource, [KvRowFeed<'_>; 2])> {
         self.appends_with(|source| match source {
-            Source::Feed(name, _) => Some(KvRowFeed { name, axis: 2 }),
+            Source::Feed { name, .. } => Some(KvRowFeed { name, axis: 2 }),
             Source::Projected { proof, .. } => {
                 let (name, axis) = proof.prefix_feed()?;
                 Some(KvRowFeed { name, axis })
@@ -189,6 +195,10 @@ impl KvPlan {
         ids
     }
 
+    pub(super) fn operand_axes(&self, id: ValueId) -> Option<[Dim; 4]> {
+        Some(self.ports.get(&id)?.shape)
+    }
+
     pub(super) fn score_rule(&self, id: ValueId) -> Option<projection::ScoreRule> {
         match self.ports.get(&id)?.source {
             Source::ScoreRule(rule) => Some(rule),
@@ -214,7 +224,7 @@ impl KvPlan {
     pub(super) fn reads_feed(&self, id: ValueId) -> bool {
         self.ports
             .get(&id)
-            .is_some_and(|p| matches!(p.source, Source::Feed(..)))
+            .is_some_and(|p| matches!(p.source, Source::Feed { .. }))
     }
 
     pub(super) fn reads_field(&self, id: ValueId) -> bool {
@@ -257,9 +267,17 @@ impl KvPlan {
             }
             // The concatenated [B,L] coordinate tensor is itself the
             // feedback result. Borrow it as a broadcast row with no cast.
-            let shape = match (&role, v.tensor_shape().map(|s| s.as_slice())) {
-                (Role::Coordinates(_), Some(&[b, l])) => [b, Dim::Static(1), Dim::Static(1), l],
-                (_, Some(&[b, h, u, d])) => [b, h, u, d],
+            let declared = v
+                .tensor_shape()
+                .ok_or_else(|| error(format!("{id:?} needs a declared KV operand rank")))?;
+            let shape = match (&role, declared.as_slice()) {
+                (Role::Coordinates(_), &[b, l]) => [b, Dim::Static(1), Dim::Static(1), l],
+                (Role::Mask, dims) if v.is_graph_input() => {
+                    kv_mask_axes(dims, Dim::Static(1)).ok_or_else(|| error(format!(
+                        "KVAttention mask {id:?} has shape {dims:?}, supply one to four axes ending in the exact key length"
+                    )))?
+                }
+                (_, &[b, h, u, d]) => [b, h, u, d],
                 _ => {
                     return Err(error(format!(
                         "{id:?} requires known rank 4 or proven [B,L] coordinates"
@@ -267,16 +285,16 @@ impl KvPlan {
                 }
             };
             let source = match (role, v.is_graph_input()) {
-                (Role::Input | Role::Row | Role::Visibility, true) => {
+                (Role::Input | Role::Row | Role::Mask, true) => {
                     let name = v
                         .name
                         .clone()
                         .ok_or_else(|| error(format!("unnamed operand {id:?}")))?;
-                    Source::Feed(name, dtype)
+                    Source::Feed { name, dtype, rank: declared.len() }
                 }
                 (Role::Coordinates(info), false) => Source::Coordinates(info),
                 (Role::ScoreRule(rule), false) => Source::ScoreRule(rule),
-                (Role::Visibility, false) => Source::Projected {
+                (Role::Mask, false) => Source::Projected {
                     proof: projection::padding(g, id, shape).ok_or_else(|| error(format!(
                         "KVAttention mask {id:?} needs public Boolean visibility, expanded [B,L] padding, aligned position coordinates or a proven same-chunk mask from this query and KV version"
                     )))?,
@@ -379,13 +397,11 @@ impl KvPlan {
                         };
                         if let Some(rule) = rule {
                             if let Some(keep) = rule.visible {
-                                add(keep, DataType::Bool, Role::Visibility)?;
+                                add(keep, DataType::Bool, Role::Mask)?;
                             }
                             add(mask, dtype, Role::ScoreRule(rule))?;
-                        } else if dtype == DataType::Bool {
-                            add(mask, dtype, Role::Visibility)?;
                         } else {
-                            add(mask, dtype, Role::Input)?;
+                            add(mask, dtype, Role::Mask)?;
                         }
                     }
                     add(output, DataType::Float32, Role::Computed)?;
@@ -416,7 +432,7 @@ impl KvPlan {
     pub fn has_value_guards(&self) -> bool {
         !self.indices.is_empty()
             || self.ports.values().any(|p| match &p.source {
-                Source::Feed(_, dtype) => *dtype == DataType::Bool,
+                Source::Feed { dtype, .. } => *dtype == DataType::Bool,
                 Source::Projected { proof, .. } => proof.binding(&p.shape).1 == DataType::Bool,
                 _ => false,
             })
@@ -428,9 +444,9 @@ impl KvPlan {
             KvOp::Import {
                 state: KvSource::Tensors(pair),
                 ..
-            } => pair
-                .iter()
-                .any(|id| matches!(&self.ports[id].source, Source::Feed(name, _) if name == input)),
+            } => pair.iter().any(
+                |id| matches!(&self.ports[id].source, Source::Feed { name, .. } if name == input),
+            ),
             _ => false,
         })
     }
@@ -461,7 +477,7 @@ impl KvPlan {
             match op {
                 KvOp::Import { state, .. } => {
                     let names = pair(state)?.map(|id| match &self.ports[&id].source {
-                        Source::Feed(name, _) => name.as_str(),
+                        Source::Feed { name, .. } => name.as_str(),
                         _ => unreachable!("validated import is a graph input"),
                     });
                     roots.insert(state, names);
@@ -609,7 +625,14 @@ impl KvPlan {
             let mut shape = p.shape.map(Dim::as_static);
             if bound {
                 let (name, dtype, declared): (&str, _, &[Dim]) = match &p.source {
-                    Source::Feed(name, dtype) => (name, *dtype, p.shape.as_slice()),
+                    Source::Feed { name, dtype, rank } => {
+                        let declared = if matches!(boundary, Boundary::Rows) {
+                            p.shape.as_slice()
+                        } else {
+                            &p.shape[4 - rank..]
+                        };
+                        (name, *dtype, declared)
+                    }
                     // The same operand is checked twice. At the graph boundary
                     // prove the source axes. At the kernel boundary bind the
                     // actual projected row under its own SSA name.

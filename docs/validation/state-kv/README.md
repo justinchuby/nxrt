@@ -300,6 +300,18 @@ assembly and decoder fixtures are deliberately small.
 
 ## Paged decode at a 32K boundary
 
+The [single-vector case](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores.rs)
+uses one Boolean `[32768]` input for 128 queries and two query heads.
+Within each four-key causal window, only even keys pass. Both the opaque
+graph and its recognized tensor export read 8,192 logical KV bytes per
+invocation (2 heads × 128 queries × 2 keys × 16 bytes) and export no
+history. Each result is checked against the mean of its two visible values.
+The test rejects any single calling-thread Rust allocation as large as
+the 32 KiB mask and total requests reaching one 4 MiB query-by-key grid.
+Input creation, persistent pages and allocations on other threads are
+outside that check. Omitting singleton axes alone saves no payload bytes
+over an equivalent `[1,1,1,32768]` input.
+
 The [Native CPU test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
 loads one opaque graph and runs three consecutive decode steps against a
 page pool and its tensor reference. Both execute the projections, two
