@@ -34,6 +34,8 @@ mod learned_decoder;
 mod mistral_large4_indexer;
 #[path = "support/omniasr_audio_native.rs"]
 mod omniasr_audio;
+#[path = "support/parakeet_native.rs"]
+mod parakeet;
 #[path = "support/qwen3_5_native.rs"]
 mod qwen3_5;
 #[path = "support/voxtral_realtime_text_native.rs"]

@@ -1,8 +1,10 @@
 //! Original Cohere ASR v2 encoder parameter binding.
 use crate::{
-    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
-    family_registry::FamilyRegistration, open_checkpoint_weights, read_checkpoint_metadata,
-    resolver,
+    CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component,
+    config::declared_dtype,
+    family_registry::FamilyRegistration,
+    mel_subsampling::{SubsamplingGeometry, bind_depthwise_subsampler},
+    open_checkpoint_weights, read_checkpoint_metadata, resolver,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
@@ -10,7 +12,7 @@ use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::conformer_convolution::{AffineConv1d, ConformerConvolution},
-    models::mel_subsample::{DepthwiseMelStage, DepthwiseMelSubsample},
+    models::mel_subsample::DepthwiseMelSubsample,
     nn::{Activation, Linear},
 };
 use serde::Deserialize;
@@ -246,41 +248,19 @@ fn bind_subsampler(cfg: &Config, source: &AdmittedSafeTensors) -> Result<Depthwi
         ),
     };
     let declared = cfg.dtype()?;
-    let mut roles = Roles::in_namespace(source, "encoder.pre_encode.", "conv.0.weight", declared)?;
-    let dtype = roles.dtype;
-    let mut conv = |i, shape: &[usize]| -> Result<_> {
-        Ok((
-            roles.take_parameter(&format!("conv.{i}.weight"), shape)?,
-            roles.take_parameter(&format!("conv.{i}.bias"), &[channels])?,
-        ))
-    };
-    let mut stages = vec![DepthwiseMelStage {
-        spatial: conv(0, &[channels, 1, kernel, kernel])?,
-        pointwise: None,
-    }];
-    for i in 0..count - 1 {
-        stages.push(DepthwiseMelStage {
-            spatial: conv(2 + 3 * i, &[channels, 1, kernel, kernel])?,
-            pointwise: Some(conv(3 + 3 * i, &[channels, channels, 1, 1])?),
-        });
-    }
-    let hidden = enc.hidden_size.get();
-    let projection = Linear::new(
-        roles.take_parameter("out.weight", &[hidden, width])?,
-        Some(roles.take_parameter("out.bias", &[hidden])?),
-        DataType::Float32,
-    )?;
-    ensure!(
-        roles.source.is_empty(),
-        "unexpected Cohere ASR v2 subsampler tensor {:?}; restore the original pre_encode namespace",
-        roles.source.keys().next()
-    );
-    Ok(DepthwiseMelSubsample {
-        mel_bins: enc.num_mel_bins,
-        stride,
-        stages,
-        activation,
-        projection,
-        dtype,
-    })
+    let roles = Roles::in_namespace(source, "encoder.pre_encode.", "conv.0.weight", declared)?;
+    bind_depthwise_subsampler(
+        roles,
+        SubsamplingGeometry {
+            mel_bins: enc.num_mel_bins,
+            stride,
+            stages: count,
+            channels,
+            kernel,
+            projection: [enc.hidden_size.get(), width],
+            activation,
+            mask_input: true,
+        },
+        ["conv", "out"],
+    )
 }
