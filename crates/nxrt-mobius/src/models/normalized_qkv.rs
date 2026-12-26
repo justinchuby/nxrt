@@ -23,6 +23,10 @@ pub struct SplitRotary {
 }
 
 impl SplitRotary {
+    pub(super) fn width(&self) -> usize {
+        self.width as usize
+    }
+
     pub(super) fn fits(&self, head_width: usize) -> bool {
         usize::try_from(self.width).is_ok_and(|width| width <= head_width)
     }
