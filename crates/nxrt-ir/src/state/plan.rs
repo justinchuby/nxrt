@@ -160,6 +160,7 @@ impl KvPlan {
                 return Err(error(format!("ambiguous graph input {name:?}")));
             }
         }
+        let mut origins = None;
         let mut add = |id: ValueId, dtype: DataType, role: Role| -> Result<(), String> {
             let v = g
                 .try_value(id)
@@ -188,7 +189,8 @@ impl KvPlan {
                     if let Some(&(root, index)) = field_reads.get(&id) {
                         Source::Field { root, index }
                     } else {
-                        let proof = projection::prove(g, id, shape).ok_or_else(|| error(format!(
+                        let origins = origins.get_or_insert_with(|| projection::Origins::new(&ops));
+                        let proof = projection::prove(g, id, shape, origins).ok_or_else(|| error(format!(
                         "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 Gemm projection with head split and transpose"
                     )))?;
                         Source::Projected {

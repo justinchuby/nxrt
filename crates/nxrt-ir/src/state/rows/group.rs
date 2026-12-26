@@ -1,7 +1,7 @@
 //! Split by source SSA lineage, independent of node, input and output order.
 use super::*;
 
-pub(super) struct Independent {
+pub(super) struct RowGroup {
     pub history: ValueId,
     pub successor: ValueId,
     pub contexts: Vec<ValueId>,
@@ -9,7 +9,7 @@ pub(super) struct Independent {
     ops: Vec<KvOp<KvSource>>,
 }
 
-impl Independent {
+impl RowGroup {
     /// Each root has exactly one append. Readers must observe that append,
     /// never the input, a sibling version or an intermediate update.
     pub(super) fn split(plan: &KvPlan) -> Option<Vec<Self>> {
@@ -77,15 +77,14 @@ impl Independent {
         for &id in &self.inputs {
             match sources.get(&id)? {
                 KvRowOperand::Feed(name) => feeds.push(name.clone()),
-                KvRowOperand::Projection(index) => {
-                    projections.push((g.value(id).name.clone()?, *index))
+                KvRowOperand::Computed(value) => {
+                    projections.push((g.value(id).name.clone()?, *value))
                 }
                 KvRowOperand::Field { root, index } => fields.push(KvRowField {
                     root: *root,
                     index: *index,
                     name: g.value(id).name.clone()?,
                 }),
-                KvRowOperand::Computed(_) => return None,
             }
         }
         let nodes = std::iter::once(&self.successor)

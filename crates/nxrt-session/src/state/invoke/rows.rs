@@ -1,5 +1,5 @@
-//! All independent appends share one provider claim and one publication
-//! boundary. Validate every input before staging the first private fork.
+//! One provider claim and one publication boundary across dependent appends.
+//! Check source guards globally, then bind each batch as its rows become ready.
 mod compute;
 use super::*;
 use crate::state::region::Offer;
@@ -11,8 +11,14 @@ pub(super) struct Rows {
     pub(super) plan: Arc<KvPlan>,
     groups: Vec<Group>,
     replacements: HashMap<ValueId, Vec<KvRowOperand>>,
-    producers: Option<TensorStage>,
+    waves: Vec<Wave>,
     consumers: Option<TensorStage>,
+}
+
+struct Wave {
+    regions: std::ops::Range<usize>,
+    projections: Option<TensorStage>,
+    release: Vec<ValueId>,
 }
 
 struct Group {
@@ -48,7 +54,7 @@ impl Group {
         &'a self,
         feeds: &HashMap<&str, Option<&'a Tensor>>,
         states: &'a HashMap<ValueId, &StateValue>,
-        projected: &'a [Tensor],
+        projected: &'a HashMap<ValueId, Tensor>,
     ) -> Result<Operands<'a>> {
         let past = states[&self.wiring.history];
         let history = past.history()?;
@@ -68,8 +74,8 @@ impl Group {
                 rows.push((name, fp32(name, t)?));
             }
         }
-        for (name, index) in &self.wiring.projections {
-            let row = &projected[*index];
+        for (name, id) in &self.wiring.projections {
+            let row = &projected[id];
             let shape = region
                 .operand_shape(name, history)
                 .expect("validated projection");
@@ -156,13 +162,23 @@ impl Rows {
             })
             .collect();
         let prepare = |stage| TensorStage::new(stage, providers.clone(), weights.clone());
-        let producers = partition.projections.map(prepare).transpose()?;
+        let waves = partition
+            .waves
+            .into_iter()
+            .map(|wave| {
+                Ok(Wave {
+                    regions: wave.regions,
+                    projections: wave.projections.map(prepare).transpose()?,
+                    release: wave.release,
+                })
+            })
+            .collect::<Result<_>>()?;
         let consumers = partition.consumers.map(prepare).transpose()?;
         Ok(Some(Self {
             plan: partition.plan,
             groups,
             replacements: partition.replacements,
-            producers,
+            waves,
             consumers,
         }))
     }
@@ -171,8 +187,8 @@ impl Rows {
         self.groups[0].program.provider()
     }
 
-    pub(super) fn has_consumers(&self) -> bool {
-        self.consumers.is_some()
+    pub(super) fn needs_dimension_join(&self) -> bool {
+        self.waves.len() > 1 || self.consumers.is_some()
     }
 
     pub(super) fn dynamic_rows(&self) -> bool {
@@ -192,7 +208,12 @@ impl Rows {
         self.groups
             .iter()
             .flat_map(|g| g.wiring.feeds.iter().map(String::as_str))
-            .chain(self.producers.iter().flat_map(TensorStage::input_names))
+            .chain(
+                self.waves
+                    .iter()
+                    .filter_map(|w| w.projections.as_ref())
+                    .flat_map(TensorStage::feed_names),
+            )
             .map(|name| feeds[name].expect("row input"))
             .chain(
                 self.groups
@@ -211,54 +232,58 @@ impl Rows {
         selected: Option<&HashSet<ValueId>>,
     ) -> Result<InvocationOutputs> {
         let mut computed = HashMap::new();
-        let projection_outputs = self
-            .producers
-            .as_mut()
-            .map(|p| p.run(|op| operand(op, feeds, states, &[], &computed)))
-            .transpose()?
-            .unwrap_or_default();
-        let args = self
-            .groups
-            .iter()
-            .map(|g| g.prepare(feeds, states, &projection_outputs))
-            .collect::<Result<SmallVec<[_; 1]>>>()?;
-        let ready = self
-            .groups
-            .iter()
-            .zip(&args)
-            .map(|(g, args)| Ok((g, args.past, g.bind(args)?)))
-            .collect::<Result<SmallVec<[_; 1]>>>()?;
-
         let mut result = InvocationOutputs::default();
-        let direct = self.replacements.is_empty() && self.consumers.is_none();
-        for (group, past, bound) in ready {
-            let wiring = &group.wiring;
-            let (next, contexts) =
-                past.advance(&group.program, &bound, expected[&wiring.successor])?;
-            result
-                .states
-                .insert(outputs[group.successor_port].name.clone(), next);
-            let shape = [1, bound.region().query_heads(), 1, bound.value_width()];
-            for ((&id, port), data) in wiring
-                .contexts
+        let direct =
+            self.replacements.is_empty() && self.consumers.is_none() && self.waves.len() == 1;
+        for wave in &mut self.waves {
+            if let Some(stage) = &mut wave.projections {
+                let rows = stage.run(|op| operand(op, feeds, states, &computed))?;
+                computed.extend(stage.outputs.iter().copied().zip(rows));
+            }
+            let groups = &self.groups[wave.regions.clone()];
+            let args = groups
                 .iter()
-                .zip(&group.context_ports)
-                .zip(contexts)
-            {
-                let tensor = Tensor::from_f32(&shape, &data)?;
-                if !direct {
-                    computed.insert(id, tensor);
-                } else if let Some(index) = port {
-                    result.tensors.insert(outputs[*index].name.clone(), tensor);
+                .map(|g| g.prepare(feeds, states, &computed))
+                .collect::<Result<SmallVec<[_; 1]>>>()?;
+            let ready = groups
+                .iter()
+                .zip(&args)
+                .map(|(g, args)| Ok((g, args.past, g.bind(args)?)))
+                .collect::<Result<SmallVec<[_; 1]>>>()?;
+            let mut pending = SmallVec::<[(_, _); 2]>::new();
+            for (group, past, bound) in ready {
+                let wiring = &group.wiring;
+                let (next, contexts) =
+                    past.advance(&group.program, &bound, expected[&wiring.successor])?;
+                result
+                    .states
+                    .insert(outputs[group.successor_port].name.clone(), next);
+                let shape = [1, bound.region().query_heads(), 1, bound.value_width()];
+                for ((&id, port), data) in wiring
+                    .contexts
+                    .iter()
+                    .zip(&group.context_ports)
+                    .zip(contexts)
+                {
+                    let tensor = Tensor::from_f32(&shape, &data)?;
+                    if !direct {
+                        pending.push((id, tensor));
+                    } else if let Some(index) = port {
+                        result.tensors.insert(outputs[*index].name.clone(), tensor);
+                    }
                 }
+            }
+            drop(args);
+            computed.extend(pending);
+            for id in &wave.release {
+                computed.remove(id);
             }
         }
         if direct {
             return Ok(result);
         }
         if let Some(stage) = &mut self.consumers {
-            let values =
-                stage.run(|op| operand(op, feeds, states, &projection_outputs, &computed))?;
+            let values = stage.run(|op| operand(op, feeds, states, &computed))?;
             computed.extend(stage.outputs.iter().copied().zip(values));
         }
         // Detach retained fields from public tensors, prior state and each
@@ -271,7 +296,7 @@ impl Rows {
             let binding = prior.bundle().expect("validated tuple");
             let sources = operands
                 .iter()
-                .map(|op| operand(op, feeds, states, &projection_outputs, &computed));
+                .map(|op| operand(op, feeds, states, &computed));
             if selected.is_some_and(|ids| !ids.contains(&port.id)) {
                 binding.check(sources, prior.dense())?;
             } else {
@@ -299,12 +324,10 @@ fn operand<'a>(
     op: &KvRowOperand,
     feeds: &HashMap<&str, Option<&'a Tensor>>,
     states: &HashMap<ValueId, &'a StateValue>,
-    projected: &'a [Tensor],
     computed: &'a HashMap<ValueId, Tensor>,
 ) -> &'a Tensor {
     match op {
         KvRowOperand::Computed(id) => &computed[id],
-        KvRowOperand::Projection(index) => &projected[*index],
         KvRowOperand::Field { root, index } => &states[root].dense().expect("tuple")[*index],
         KvRowOperand::Feed(name) => feeds[name.as_str()].expect("tensor feed"),
     }
