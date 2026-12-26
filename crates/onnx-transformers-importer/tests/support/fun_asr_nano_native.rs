@@ -2,6 +2,89 @@ use super::*;
 use onnx_transformers_importer::import_fun_asr_nano_encoder_checkpoint;
 
 #[test]
+fn fun_asr_nano_adaptor_packs_projected_rows_in_batch_major_order() {
+    use onnx_transformers_importer::import_fun_asr_nano_adaptor_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type": "fun_asr_nano", "dtype": "bfloat16",
+        "audio_config": {"hidden_size": 2}, "text_config": {"hidden_size": 2},
+        "adaptor_config": {"hidden_size": 2, "intermediate_size": 3, "num_hidden_layers": 1,
+            "num_attention_heads": 1, "projector_hidden_size": 2}
+    });
+    let mut tensors: Vec<_> = [
+        ("linear_1.weight", vec![2, 2], vec![1., 0., 0., 1.]),
+        ("linear_1.bias", vec![2], vec![0.5, -0.5]),
+        ("linear_2.weight", vec![2, 2], vec![0., -2., 1., 0.]),
+        ("linear_2.bias", vec![2], vec![0.25, 1.]),
+        ("layers.0.input_layernorm.weight", vec![2], vec![1.; 2]),
+        ("layers.0.input_layernorm.bias", vec![2], vec![0.; 2]),
+        (
+            "layers.0.post_attention_layernorm.weight",
+            vec![2],
+            vec![1.; 2],
+        ),
+        (
+            "layers.0.post_attention_layernorm.bias",
+            vec![2],
+            vec![0.; 2],
+        ),
+        ("layers.0.mlp.fc1.weight", vec![3, 2], vec![0.; 6]),
+        ("layers.0.mlp.fc1.bias", vec![3], vec![0.; 3]),
+        ("layers.0.mlp.fc2.weight", vec![2, 3], vec![0.; 6]),
+        ("layers.0.mlp.fc2.bias", vec![2], vec![0.125; 2]),
+    ]
+    .into_iter()
+    .map(|(key, shape, data)| SourceTensor {
+        name: format!("model.multi_modal_projector.{key}"),
+        shape,
+        dtype: "BF16",
+        bytes: voxtral_bf16_bytes(&data),
+    })
+    .collect();
+    for p in ["q", "k", "v", "o"] {
+        for (suffix, shape, n) in [("weight", vec![2, 2], 4), ("bias", vec![2], 2)] {
+            tensors.push(SourceTensor {
+                name: format!("model.multi_modal_projector.layers.0.self_attn.{p}_proj.{suffix}"),
+                shape,
+                dtype: "BF16",
+                bytes: vec![0; 2 * n],
+            });
+        }
+    }
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let (graph, weights) = import_fun_asr_nano_adaptor_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    for t in tensors {
+        let w = weights.named_initializer(&t.name).unwrap();
+        assert_eq!(weights.bytes(w.weight()).unwrap(), t.bytes);
+    }
+    let x = Tensor::from_raw(
+        DataType::BFloat16,
+        vec![2, 3, 2],
+        &voxtral_bf16_bytes(&[1., 2., 33., -31., -1., 0., 99., -91., 0., 1., 2., 0.]),
+    )
+    .unwrap();
+    let mask = [1i64, 0, 1, 0, 1, 1]
+        .into_iter()
+        .flat_map(i64::to_le_bytes)
+        .collect::<Vec<_>>();
+    let mask = Tensor::from_raw(DataType::Int64, vec![2, 3], &mask).unwrap();
+    let y = session(graph, weights, "none")
+        .run(&[("audio_hidden_states", &x), ("input_features_mask", &mask)])
+        .unwrap();
+    assert_eq!(y[0].shape, [4, 2]);
+    assert_eq!(y[0].dtype, DataType::BFloat16);
+    assert_eq!(
+        y[0].as_bytes(),
+        voxtral_bf16_bytes(&[-2.625, 2.625, 0.375, 1.125, -0.625, 1.625, 0.375, 3.625])
+    );
+}
+
+#[test]
 fn fun_asr_nano_encoder_filters_values_with_asymmetric_padding() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
