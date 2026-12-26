@@ -1,0 +1,244 @@
+//! Decode all mask candidates from sparse prompts and a spatial feature pyramid.
+
+use super::{
+    absolute_seq2seq::{dimension, unsqueeze},
+    two_way_spatial_attention::{SpatialFeedForward, TwoWaySpatialAttention},
+};
+use crate::{
+    MobiusError, Result,
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
+    nn::{Activation, LayerNorm, read_parameter},
+};
+use nxrt_ir::{Attribute, DataType, Graph};
+
+const FLOAT: DataType = DataType::Float32;
+
+pub struct TwoWayMaskDecoder {
+    pub transformer: TwoWaySpatialAttention,
+    pub output_tokens: [Parameter; 3],
+    pub upscale: [[Parameter; 2]; 2],
+    pub upscale_norm: LayerNorm,
+    pub skips: [[Parameter; 2]; 2],
+    pub hypernetworks: Vec<SpatialFeedForward>,
+    pub iou: SpatialFeedForward,
+    pub object_score: SpatialFeedForward,
+}
+
+impl TwoWayMaskDecoder {
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let width = self.transformer.width.get();
+        let c = i64::try_from(width)
+            .ok()
+            .filter(|c| c % 8 == 0)
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "two-way mask decoder needs an Int64 hidden width divisible by eight".into(),
+                )
+            })?;
+        let count = i64::try_from(self.hypernetworks.len())
+            .ok()
+            .filter(|&count| count > 0 && count < i64::MAX - 2)
+            .ok_or_else(|| {
+                MobiusError::InvalidArgument(
+                    "two-way mask decoder requires at least one mask hypernetwork".into(),
+                )
+            })?;
+        let mut graph = GraphBuilder::new(limits);
+        graph.set_name("two_way_mask_decoder");
+        let batch = graph.symbol("batch")?;
+        let sets = graph.symbol("prompt_sets")?;
+        let rows = graph.symbol("prompt_tokens")?;
+        let h = graph.symbol("height")?;
+        let w = graph.symbol("width")?;
+        let h2 = graph.symbol("height_2x")?;
+        let w2 = graph.symbol("width_2x")?;
+        let h4 = graph.symbol("height_4x")?;
+        let w4 = graph.symbol("width_4x")?;
+        let shape = vec![batch, width.into(), h, w];
+        let image = graph.input("image_embeddings", FLOAT, shape.clone())?;
+        let dense = graph.input("dense_prompt_embeddings", FLOAT, shape)?;
+        let pos = graph.input("image_positions", FLOAT, vec![1.into(), width.into(), h, w])?;
+        let sparse = graph.input(
+            "sparse_prompt_embeddings",
+            FLOAT,
+            vec![batch, sets, rows, width.into()],
+        )?;
+        let fine = graph.input(
+            "high_res_features.0",
+            FLOAT,
+            vec![batch, width.into(), h4, w4],
+        )?;
+        let middle = graph.input(
+            "high_res_features.1",
+            FLOAT,
+            vec![batch, width.into(), h2, w2],
+        )?;
+        let mut op = graph.ops();
+        let sparse_shape = op.shape(&sparse)?;
+        let leading = slice(&mut op, &sparse_shape, 0, 0, 2)?;
+        let image = op.add(&image, &dense)?;
+        let image_shape = op.shape(&image)?;
+        let spatial = slice(&mut op, &image_shape, 0, 2, 4)?;
+
+        let [obj, iou, masks] = &self.output_tokens;
+        let obj = read_parameter(&mut op, obj, FLOAT)?;
+        let iou = read_parameter(&mut op, iou, FLOAT)?;
+        let masks = read_parameter(&mut op, masks, FLOAT)?;
+        let output_tokens = concat(&mut op, &[(&obj).into(), (&iou).into(), (&masks).into()], 0)?;
+        let token_shape = concat(
+            &mut op,
+            &[(&leading).into(), Input::Ints(&[count + 2, c])],
+            0,
+        )?;
+        let output_tokens = op.onnx(
+            "Expand",
+            &[(&output_tokens).into(), (&token_shape).into()],
+            &[],
+        )?;
+        let tokens = concat(&mut op, &[(&output_tokens).into(), (&sparse).into()], 2)?;
+        let token_len = dimension(&mut op, &sparse, 2)?;
+        let token_len = op.onnx("Add", &[(&token_len).into(), Input::I64(count + 2)], &[])?;
+        let token_len = unsqueeze(&mut op, &token_len, &[0])?;
+        let token_shape = concat(
+            &mut op,
+            &[Input::Ints(&[-1]), (&token_len).into(), Input::Ints(&[c])],
+            0,
+        )?;
+        let tokens = op.onnx("Reshape", &[(&tokens).into(), (&token_shape).into()], &[])?;
+        let image = repeat_map(&mut op, &image, &leading, c)?;
+        let pos = repeat_map(&mut op, &pos, &leading, c)?;
+        let rows = |op: &mut OpBuilder<'_>, x| {
+            let x = op.reshape_to(x, &[0, c, -1])?;
+            op.transpose(&x, &[0, 2, 1])
+        };
+        let image = rows(&mut op, &image)?;
+        let pos = rows(&mut op, &pos)?;
+        let [tokens, image] = op.with_scope("transformer", |op| {
+            self.transformer.forward(op, &tokens, &image, &pos)
+        })?;
+        let image = op.transpose(&image, &[0, 2, 1])?;
+        let image_shape = concat(&mut op, &[Input::Ints(&[-1, c]), (&spatial).into()], 0)?;
+        let image = op.onnx("Reshape", &[(&image).into(), (&image_shape).into()], &[])?;
+        let middle = convolution(&mut op, &middle, &self.skips[1], false)?;
+        let middle = repeat_map(&mut op, &middle, &leading, c / 4)?;
+        let fine = convolution(&mut op, &fine, &self.skips[0], false)?;
+        let fine = repeat_map(&mut op, &fine, &leading, c / 8)?;
+        let up = convolution(&mut op, &image, &self.upscale[0], true)?;
+        let up = op.add(&up, &middle)?;
+        let up = op.transpose(&up, &[0, 2, 3, 1])?;
+        let up = self.upscale_norm.forward(&mut op, up)?;
+        let up = Activation::GeluErf.forward(&mut op, up)?;
+        let up = op.transpose(&up, &[0, 3, 1, 2])?;
+        let up = convolution(&mut op, &up, &self.upscale[1], true)?;
+        let up = op.add(&up, &fine)?;
+        let up = Activation::GeluErf.forward(&mut op, up)?;
+
+        let mask_tokens = slice(&mut op, &tokens, 1, 2, count + 2)?;
+        let hyper = self
+            .hypernetworks
+            .iter()
+            .enumerate()
+            .map(|(i, head)| {
+                let row = gather(&mut op, &mask_tokens, i as i64)?;
+                let row = head.forward(&mut op, row)?;
+                unsqueeze(&mut op, &row, &[1])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let hyper = concat(
+            &mut op,
+            &hyper.iter().map(Input::from).collect::<Vec<_>>(),
+            1,
+        )?;
+        let up_shape = op.shape(&up)?;
+        let up_spatial = slice(&mut op, &up_shape, 0, 2, 4)?;
+        let up = op.reshape_to(&up, &[0, c / 8, -1])?;
+        let masks = op.matmul(&hyper, &up)?;
+        let mask_shape = concat(
+            &mut op,
+            &[
+                (&leading).into(),
+                Input::Ints(&[count]),
+                (&up_spatial).into(),
+            ],
+            0,
+        )?;
+        let masks = op.onnx("Reshape", &[(&masks).into(), (&mask_shape).into()], &[])?;
+        let iou = gather(&mut op, &tokens, 1)?;
+        let iou = self.iou.forward(&mut op, iou)?;
+        let iou = op.unary("Sigmoid", &iou)?;
+        let obj = gather(&mut op, &tokens, 0)?;
+        let obj = self.object_score.forward(&mut op, obj)?;
+        let iou = restore(&mut op, &leading, &iou, &[count])?;
+        let obj = restore(&mut op, &leading, &obj, &[1])?;
+        let mask_tokens = restore(&mut op, &leading, &mask_tokens, &[count, c])?;
+        graph.output("pred_masks", &masks)?;
+        graph.output("iou_scores", &iou)?;
+        graph.output("mask_tokens", &mask_tokens)?;
+        graph.output("object_score_logits", &obj)?;
+        graph.finish()
+    }
+}
+
+fn repeat_map(op: &mut OpBuilder<'_>, x: &Value, leading: &Value, c: i64) -> Result<Value> {
+    let shape = op.shape(x)?;
+    let spatial = slice(op, &shape, 0, 2, 4)?;
+    let expanded = concat(
+        op,
+        &[leading.into(), Input::Ints(&[c]), (&spatial).into()],
+        0,
+    )?;
+    let x = unsqueeze(op, x, &[1])?;
+    let x = op.onnx("Expand", &[(&x).into(), (&expanded).into()], &[])?;
+    let folded = concat(op, &[Input::Ints(&[-1, c]), (&spatial).into()], 0)?;
+    op.onnx("Reshape", &[(&x).into(), (&folded).into()], &[])
+}
+
+fn restore(op: &mut OpBuilder<'_>, leading: &Value, x: &Value, tail: &[i64]) -> Result<Value> {
+    let shape = concat(op, &[leading.into(), Input::Ints(tail)], 0)?;
+    op.onnx("Reshape", &[x.into(), (&shape).into()], &[])
+}
+
+fn convolution(
+    op: &mut OpBuilder<'_>,
+    x: &Value,
+    [weight, bias]: &[Parameter; 2],
+    up: bool,
+) -> Result<Value> {
+    let w = read_parameter(op, weight, FLOAT)?;
+    let b = read_parameter(op, bias, FLOAT)?;
+    let args = [x.into(), (&w).into(), (&b).into()];
+    if up {
+        op.onnx(
+            "ConvTranspose",
+            &args,
+            &[("strides", Attribute::Ints(vec![2; 2]))],
+        )
+    } else {
+        op.onnx("Conv", &args, &[])
+    }
+}
+
+fn gather(op: &mut OpBuilder<'_>, x: &Value, i: i64) -> Result<Value> {
+    op.onnx(
+        "Gather",
+        &[x.into(), Input::I64(i)],
+        &[("axis", Attribute::Int(1))],
+    )
+}
+
+fn slice(op: &mut OpBuilder<'_>, x: &Value, axis: i64, start: i64, end: i64) -> Result<Value> {
+    op.onnx(
+        "Slice",
+        &[
+            x.into(),
+            Input::Ints(&[start]),
+            Input::Ints(&[end]),
+            Input::Ints(&[axis]),
+        ],
+        &[],
+    )
+}
+
+fn concat(op: &mut OpBuilder<'_>, args: &[Input<'_>], axis: i64) -> Result<Value> {
+    op.onnx("Concat", args, &[("axis", Attribute::Int(axis))])
+}

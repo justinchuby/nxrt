@@ -106,6 +106,7 @@ pub mod tiled_patch_stem;
 pub mod tiled_patch_transformer;
 pub mod trajectory_transformer;
 pub mod transducer_step;
+pub mod two_way_mask_decoder;
 pub mod two_way_spatial_attention;
 pub mod value_memory_encoder;
 pub mod waveform_position_encoder;

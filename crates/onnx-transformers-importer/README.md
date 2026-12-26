@@ -657,6 +657,14 @@ per prompt set. Include the learned output tokens and dense prompt addition
 before calling. The two embedding outputs precede mask readouts, selection,
 and temporal memory updates. Target-guided attention is not included.
 
+`import_sam3_tracker_mask_decoder_checkpoint` combines the two-way
+transformer with mask upsampling and readouts. Feed NCHW `image_embeddings`
+and `dense_prompt_embeddings`, singleton-batch NCHW `image_positions`,
+and `sparse_prompt_embeddings` as `[batch, sets, tokens, width]`.
+Supply NCHW `high_res_features.0` and `.1` at 4x and 2x the image grid,
+before skip projection. It returns all `pred_masks`, `iou_scores`,
+`mask_tokens`, and `object_score_logits` before mask selection or tracking.
+
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
 When configured, RepMixer blocks replace the first and last attention

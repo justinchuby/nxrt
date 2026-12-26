@@ -4,7 +4,6 @@ use onnx_transformers_importer::import_sam3_detr_encoder_checkpoint;
 use onnx_transformers_importer::import_sam3_mask_decoder_checkpoint;
 use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
-use onnx_transformers_importer::import_sam3_tracker_two_way_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
 };
@@ -17,6 +16,9 @@ use onnx_transformers_importer::{
 };
 use onnx_transformers_importer::{
     import_sam3_lite_text_encoder_checkpoint, import_sam3_lite_text_prompt_checkpoint,
+};
+use onnx_transformers_importer::{
+    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_two_way_checkpoint,
 };
 use onnx_transformers_importer::{
     import_sam3_vision_checkpoint, import_sam3_vit_checkpoint,
@@ -1599,6 +1601,139 @@ fn sam3_tracker_two_way_first_layer_replaces_tokens_before_cross_attention() {
             .flat_map(|x| [norm(x), -norm(x)])
             .collect::<Vec<_>>(),
         "SAM3 tracker image output keeps raster rows and excludes positions",
+    );
+}
+
+#[test]
+fn sam3_tracker_decoder_restores_image_and_prompt_set_axes_for_all_candidates() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({"model_type":"sam3_tracker","mask_decoder_config":{
+        "hidden_size":8,"mlp_dim":8,"num_hidden_layers":1,"num_attention_heads":1,
+        "attention_downsample_rate":2,"num_multimask_outputs":1,"iou_head_hidden_dim":8,
+        "iou_head_depth":2}});
+    let mut tensors = Vec::new();
+    let mut put = |name: String, shape: &[usize], value: f32| {
+        tensors.push(SourceTensor {
+            name: format!("mask_decoder.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: value.to_le_bytes().repeat(shape.iter().product()),
+        });
+    };
+    let mut affine = |name: &str, shape: &[usize], bias: f32| {
+        let out = if name.starts_with("upscale_conv") {
+            shape[1]
+        } else {
+            shape[0]
+        };
+        put(format!("{name}.weight"), shape, 0.);
+        put(format!("{name}.bias"), &[out], bias);
+    };
+    for (name, width) in [
+        ("layers.0.self_attn", 8),
+        ("layers.0.cross_attn_token_to_image", 4),
+        ("layers.0.cross_attn_image_to_token", 4),
+        ("final_attn_token_to_image", 4),
+    ] {
+        for role in ["q_proj", "k_proj", "v_proj"] {
+            affine(&format!("transformer.{name}.{role}"), &[width, 8], 0.);
+        }
+        affine(&format!("transformer.{name}.o_proj"), &[8, width], 0.);
+    }
+    for role in ["proj_in", "proj_out"] {
+        affine(&format!("transformer.layers.0.mlp.{role}"), &[8, 8], 0.);
+    }
+    for (name, out, bias, middle) in [
+        ("iou_prediction_head", 2, 0., false),
+        ("pred_obj_score_head", 1, -2., true),
+        ("output_hypernetworks_mlps.0", 1, 1., true),
+        ("output_hypernetworks_mlps.1", 1, -2., true),
+    ] {
+        affine(&format!("{name}.proj_in"), &[8, 8], 0.);
+        if middle {
+            affine(&format!("{name}.layers.0"), &[8, 8], 0.);
+        }
+        affine(&format!("{name}.proj_out"), &[out, 8], bias);
+    }
+    affine("upscale_conv1", &[8, 2, 2, 2], 0.);
+    affine("upscale_conv2", &[2, 1, 2, 2], 0.);
+    affine("conv_s1", &[2, 8, 1, 1], 0.);
+    affine("conv_s0", &[1, 8, 1, 1], 0.);
+    tensors
+        .iter_mut()
+        .find(|x| x.name == "mask_decoder.conv_s0.weight")
+        .unwrap()
+        .bytes[..4]
+        .copy_from_slice(&1f32.to_le_bytes());
+    let mut put = |name: &str, shape: &[usize], value: f32| {
+        tensors.push(SourceTensor {
+            name: format!("mask_decoder.{name}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: value.to_le_bytes().repeat(shape.iter().product()),
+        });
+    };
+    for (name, width) in [
+        ("transformer.layers.0.layer_norm1", 8),
+        ("transformer.layers.0.layer_norm2", 8),
+        ("transformer.layers.0.layer_norm3", 8),
+        ("transformer.layers.0.layer_norm4", 8),
+        ("transformer.layer_norm_final_attn", 8),
+        ("upscale_layer_norm", 2),
+    ] {
+        put(&format!("{name}.weight"), &[width], 1.);
+        put(&format!("{name}.bias"), &[width], 0.);
+    }
+    put("obj_score_token.weight", &[1, 8], 0.);
+    put("iou_token.weight", &[1, 8], 0.);
+    put("mask_tokens.weight", &[2, 8], 0.);
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_sam3_tracker_mask_decoder_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let image = Tensor::from_f32(&[2, 8, 1, 2], &[0.; 32]).unwrap();
+    let pos = Tensor::from_f32(&[1, 8, 1, 2], &[0.; 16]).unwrap();
+    let sparse = Tensor::from_f32(&[2, 3, 1, 8], &[0.; 48]).unwrap();
+    let mid = Tensor::from_f32(&[2, 8, 2, 4], &[0.; 128]).unwrap();
+    let mut fine = [0.; 512];
+    fine[..32].fill(0.5);
+    fine[256..288].fill(1.);
+    let fine = Tensor::from_f32(&[2, 8, 4, 8], &fine).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[
+            ("image_embeddings", &image),
+            ("dense_prompt_embeddings", &image),
+            ("image_positions", &pos),
+            ("sparse_prompt_embeddings", &sparse),
+            ("high_res_features.0", &fine),
+            ("high_res_features.1", &mid),
+        ])
+        .unwrap();
+    assert_eq!(
+        out.iter().map(|t| t.shape.as_slice()).collect::<Vec<_>>(),
+        [&[2, 3, 2, 4, 8][..], &[2, 3, 2], &[2, 3, 2, 8], &[2, 3, 1]]
+    );
+    let mut want = Vec::new();
+    for x in [0.34573123f32, 0.8413447] {
+        for _ in 0..3 {
+            want.extend([x; 32]);
+            want.extend([-2. * x; 32]);
+        }
+    }
+    near(
+        &out[0].to_vec_f32(),
+        &want,
+        "SAM3 tracker masks follow image and prompt set order",
+    );
+    near(&out[1].to_vec_f32(), &[0.5; 12], "SAM3 tracker IoU sigmoid");
+    near(&out[2].to_vec_f32(), &[0.; 96], "SAM3 tracker mask tokens");
+    near(
+        &out[3].to_vec_f32(),
+        &[-2.; 6],
+        "SAM3 tracker raw object scores",
     );
 }
 
