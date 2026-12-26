@@ -5,10 +5,10 @@
 //! Providers must retain each in-flight use until completion, even on abort.
 mod invoke;
 pub use invoke::{
-    BoundInvocation, ExactKvPrefixes, InvocationOutputs, InvocationPort, InvocationSession,
-    InvocationType, KvOwner, KvRowStore, PendingInvocation, PendingKvChunk, RowAppend,
-    SharedStateInput, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory, StateSlots,
-    StateValue, StoredKv,
+    BoundInvocation, BundleOwner, ExactKvPrefixes, InvocationOutputs, InvocationPort,
+    InvocationSession, InvocationType, KvOwner, KvRowStore, PendingInvocation, PendingKvChunk,
+    RowAppend, SharedStateInput, SlotBinding, SlotRecovery, SlotResults, SlotTrajectory,
+    StateOwner, StateRequirements, StateSlots, StateValue, StoredKv,
 };
 mod conv_chain;
 pub use conv_chain::{ConvChain, ConvChainState, StagedConvChain};

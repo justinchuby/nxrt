@@ -154,7 +154,7 @@ fn one_native_artifact_branches_on_rows_and_tensor_projection() -> anyhow::Resul
         if direct {
             opts.providers = tensor()?;
         }
-        opts.owners.insert("prefix".into(), other);
+        opts.owners.insert("prefix".into(), other.into());
         let mut program = ManagedWorkflow::open_package(&zip, None, opts)?;
         let mut base = program.start(&[])?;
         let empty = raw.empty("kv_tensor_0")?;

@@ -132,7 +132,7 @@ impl InvocationSession {
                     "bindings {first} and {i} both target slot {slot:?}, bind it once"
                 )));
             }
-            let (source, _, _) = self.state_input(input)?;
+            let (source, _) = self.state_input(input)?;
             let root = source.id;
             if let Some(first) = inputs.insert(root, i) {
                 return Err(rejected(format!(

@@ -235,6 +235,6 @@ fn chained_successor_is_not_a_single_append() -> anyhow::Result<()> {
     assert!(error.to_string().contains("direct append"), "{error}");
     assert_eq!(head.version()?, base);
     let full = bound.run(head.reserve(&base)?, &feeds)?;
-    assert_eq!(full.state.get().get("second")?.history().length, 4);
+    assert_eq!(full.state.get().get("second")?.history()?.length, 4);
     Ok(())
 }

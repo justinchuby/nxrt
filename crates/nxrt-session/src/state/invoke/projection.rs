@@ -40,8 +40,20 @@ impl Wider {
 
 pub(super) struct Projection {
     session: InferenceSession,
-    pub(super) plan: KvPlan,
-    feeds: HashMap<ValueId, [String; 2]>,
+    pub(super) kv_plan: Option<KvPlan>,
+    feeds: HashMap<ValueId, Vec<String>>,
+}
+
+fn projection_names(graph: &Graph, ids: &[ValueId]) -> Vec<String> {
+    ids.iter()
+        .map(|&p| {
+            graph
+                .value(p)
+                .name
+                .clone()
+                .expect("named tensor projection")
+        })
+        .collect()
 }
 
 impl Projection {
@@ -58,26 +70,49 @@ impl Projection {
                 let id = binding.input;
                 (
                     id,
-                    projected.ports[&id].map(|p| {
-                        projected
-                            .graph
-                            .value(p)
-                            .name
-                            .clone()
-                            .expect("named tensor projection")
-                    }),
+                    projection_names(&projected.graph, &projected.ports[&id]),
                 )
             })
             .collect();
-        let expected_names = projected
-            .graph
+        Self::prepare(
+            projected.graph,
+            weights,
+            providers,
+            feeds,
+            Some(projected.plan),
+        )
+    }
+
+    pub(super) fn bundles(
+        admitted: state::NativeBundleGraph,
+        weights: Arc<WeightStore>,
+        providers: ExecutionProviderOrder,
+    ) -> Result<Self> {
+        let projected = admitted.lower().map_err(rejected)?;
+        let feeds = projected
+            .ports
+            .iter()
+            .filter(|(id, _)| projected.plan.version(**id).is_some_and(|v| v.root == **id))
+            .map(|(&id, ids)| (id, projection_names(&projected.graph, ids)))
+            .collect();
+        Self::prepare(projected.graph, weights, providers, feeds, None)
+    }
+
+    fn prepare(
+        graph: Graph,
+        weights: Arc<WeightStore>,
+        providers: ExecutionProviderOrder,
+        feeds: HashMap<ValueId, Vec<String>>,
+        kv_plan: Option<KvPlan>,
+    ) -> Result<Self> {
+        let expected_names = graph
             .outputs()
             .iter()
-            .map(|&id| projected.graph.value(id).name.clone().unwrap())
+            .map(|&id| graph.value(id).name.clone().unwrap())
             .collect::<Vec<_>>();
         let session = InferenceSession::builder()
             .execution_providers(providers)
-            .model_graph(projected.graph, weights)
+            .model_graph(graph, weights)
             .build()?;
         if !session
             .outputs()
@@ -86,14 +121,14 @@ impl Projection {
             .eq(&expected_names)
         {
             return Err(rejected(
-                "tensor preparation changed output order, preserve the KV projection signature"
+                "tensor preparation changed output order, preserve the state projection signature"
                     .into(),
             ));
         }
 
         Ok(Self {
             session,
-            plan: projected.plan,
+            kv_plan,
             feeds,
         })
     }
@@ -114,8 +149,8 @@ impl Projection {
         }
         let mut args = tensors.to_vec();
         for (&id, state) in states {
-            let pair = state.dense().unwrap_or_else(|| &exported[&id]);
-            for (name, t) in self.feeds[&id].iter().zip(pair) {
+            let fields = state.dense().unwrap_or_else(|| &exported[&id]);
+            for (name, t) in self.feeds[&id].iter().zip(fields) {
                 args.push((name, t));
             }
         }
@@ -130,12 +165,29 @@ impl Projection {
             if let Some(version) = port.lineage {
                 let root = version.root;
                 let source = states[&root];
+                let discarded = selected.is_some_and(|ids| !ids.contains(&port.id));
+                if let Some(binding) = source.bundle() {
+                    let fields = (0..binding.spec.fields.len())
+                        .map(|_| next())
+                        .collect::<Result<Vec<_>>>()?;
+                    if discarded || port.id == root {
+                        binding.check(&fields)?;
+                        if !discarded {
+                            result.states.insert(port.name.clone(), source.clone());
+                        }
+                    } else {
+                        result
+                            .states
+                            .insert(port.name.clone(), binding.retain(fields)?);
+                    }
+                    continue;
+                }
                 let pair = [next()?, next()?];
-                if selected.is_some_and(|ids| !ids.contains(&port.id)) {
+                if discarded {
                     // Validate even a discarded branch, without charging the
                     // state store for a version nobody can observe.
                     let history = if port.id == root {
-                        source.history()
+                        source.history()?
                     } else {
                         expected[&port.id]
                     };
@@ -147,7 +199,7 @@ impl Projection {
                     // Do not charge the store for a second copy of its pages.
                     source.clone()
                 } else {
-                    source.owner().create(expected[&port.id], pair)?
+                    source.kv_owner()?.create(expected[&port.id], pair)?
                 };
                 result.states.insert(port.name.clone(), version);
             } else {

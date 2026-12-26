@@ -1,63 +1,163 @@
 //! Admission of one logical input shared across graph sessions.
-use super::{InvocationSession, KvHistory, KvOwner, KvRequirements, Result, StateValue, rejected};
+use super::*;
 use nxrt_ir::state::KvEmptyError;
+
+#[derive(Clone)]
+pub enum StateOwner {
+    Kv(KvOwner),
+    Bundle(BundleOwner),
+}
+
+impl StateOwner {
+    /// Choose a fresh Host owner from a qualified graph type. The capacity
+    /// bounds only KV history. Fixed fields follow the graph's schema.
+    pub fn host(domain: &str, name: &str, kv_capacity: NonZeroUsize) -> Result<Self> {
+        match (domain, name) {
+            (state::DOMAIN, "KVCache") => Ok(KvOwner::dense(kv_capacity).into()),
+            (state::DOMAIN, "TensorBundle") => Ok(BundleOwner::new().into()),
+            _ => Err(rejected(format!(
+                "no Host state owner for {domain}::{name}, use a supported opaque graph type"
+            ))),
+        }
+    }
+}
+
+impl From<KvOwner> for StateOwner {
+    fn from(owner: KvOwner) -> Self {
+        Self::Kv(owner)
+    }
+}
+impl From<BundleOwner> for StateOwner {
+    fn from(owner: BundleOwner) -> Self {
+        Self::Bundle(owner)
+    }
+}
+
+#[derive(Clone)]
+enum Input {
+    Kv(KvOwner, KvRequirements),
+    Bundle(BundleBinding),
+}
 
 /// Intersection of the graph constraints on one immutable value. An empty
 /// initializer needs at least one entrypoint that can consume empty history.
 /// Other entrypoints still enforce nonempty history when actually invoked.
-pub struct SharedStateInput {
-    owner: KvOwner,
-    requirements: KvRequirements,
-}
+#[derive(Clone)]
+pub struct SharedStateInput(Input);
 
 impl InvocationSession {
     pub fn shared_state_input(&self, input: &str) -> Result<SharedStateInput> {
-        let (_, requirements, owner) = self.state_input(input)?;
-        Ok(SharedStateInput {
-            owner: owner.clone(),
-            requirements,
-        })
+        Ok(self.state_input(input)?.1.clone())
     }
 }
 
 impl SharedStateInput {
-    pub fn intersect(self, other: Self) -> Result<Self> {
-        if !self.owner.same_owner(&other.owner) {
-            return Err(rejected(
-                "different state owners, bind both inputs to the same owner".into(),
-            ));
+    pub(super) fn bind(port: &InvocationPort, owner: StateOwner) -> Result<Self> {
+        match (&port.kind, owner) {
+            (
+                InvocationType::State {
+                    requirements: StateRequirements::Kv { constraints, .. },
+                    ..
+                },
+                StateOwner::Kv(owner),
+            ) => Ok(Self(Input::Kv(owner, *constraints))),
+            (
+                InvocationType::State {
+                    requirements: StateRequirements::Bundle(spec),
+                    ..
+                },
+                StateOwner::Bundle(owner),
+            ) => Ok(Self(Input::Bundle(BundleBinding {
+                owner,
+                spec: spec.clone(),
+            }))),
+            _ => Err(rejected(format!(
+                "input {:?} requires an owner matching its opaque type, got incompatible owner",
+                port.name
+            ))),
         }
-        let requirements = self
-            .requirements
-            .shared_with(other.requirements)
-            .map_err(|reason| rejected(format!("{reason}, bind separate slots")))?;
-        Ok(Self {
-            owner: self.owner,
-            requirements,
-        })
     }
 
-    /// Inspect the combined logical constraints without importing or allocating.
-    pub fn requirements(&self) -> KvRequirements {
-        self.requirements
+    pub fn intersect(self, other: Self) -> Result<Self> {
+        match (self.0, other.0) {
+            (Input::Bundle(a), Input::Bundle(b)) => {
+                a.accepts(&b)?;
+                Ok(Self(Input::Bundle(a)))
+            }
+            (Input::Kv(owner, a), Input::Kv(other, b)) => {
+                if !owner.same_owner(&other) {
+                    return Err(rejected(
+                        "different state owners, bind both inputs to the same owner".into(),
+                    ));
+                }
+                let constraints = a
+                    .shared_with(b)
+                    .map_err(|reason| rejected(format!("{reason}, bind separate slots")))?;
+                Ok(Self(Input::Kv(owner, constraints)))
+            }
+            _ => Err(rejected(
+                "cannot bind KVCache and TensorBundle to one slot, use separate slots".into(),
+            )),
+        }
+    }
+
+    pub(super) fn kv(&self) -> Result<(&KvOwner, KvRequirements)> {
+        match &self.0 {
+            Input::Kv(owner, r) => Ok((owner, *r)),
+            Input::Bundle(_) => Err(rejected(
+                "TensorBundle requires all fields, supply initial_fields instead of a KV history"
+                    .into(),
+            )),
+        }
+    }
+
+    pub fn kv_requirements(&self) -> Result<KvRequirements> {
+        Ok(self.kv()?.1)
+    }
+
+    pub fn bundle_spec(&self) -> Option<&state::BundleSpec> {
+        match &self.0 {
+            Input::Bundle(b) => Some(&b.spec),
+            _ => None,
+        }
+    }
+
+    pub fn initial_fields(&self, fields: Vec<(&str, Tensor)>) -> Result<StateValue> {
+        match &self.0 {
+            Input::Bundle(b) => b.initial(fields),
+            _ => Err(rejected(
+                "KVCache requires a key/value pair, use initial".into(),
+            )),
+        }
     }
 
     /// Check initializer compatibility without copying or exporting data.
     pub fn validate(&self, value: &StateValue) -> Result<()> {
-        if !self.owner.owns(value) || !self.requirements.accepts(value.history()) {
-            return Err(rejected(format!(
-                "expected a state value from the shared owner satisfying {:?}, got {:?}",
-                self.requirements,
-                value.history()
-            )));
+        match &self.0 {
+            Input::Kv(owner, r) => {
+                if !owner.owns(value) {
+                    return Err(rejected(
+                        "foreign KVCache owner, explicitly bind the same owner in both sessions"
+                            .into(),
+                    ));
+                }
+                let history = value.history()?;
+                if !r.accepts(history) {
+                    return Err(rejected(format!("KVCache requires {r:?}, got {history:?}")));
+                }
+                Ok(())
+            }
+            Input::Bundle(b) => b.accepts(
+                value
+                    .bundle()
+                    .ok_or_else(|| rejected("expected TensorBundle, got KVCache".into()))?,
+            ),
         }
-        Ok(())
     }
 
     /// Import one pair that must satisfy all consumers of this shared slot.
     pub fn initial(&self, name: &str, pair: [crate::Tensor; 2]) -> Result<StateValue> {
-        let r = self.requirements;
-        let owner = &self.owner;
+        let (owner, r) = self.kv()?;
         let ([batch, heads, length, key_width], [_, _, _, value_width]) =
             (pair[0].shape.as_slice(), pair[1].shape.as_slice())
         else {
@@ -96,7 +196,7 @@ impl SharedStateInput {
         name: &str,
         supplied: Option<KvHistory>,
     ) -> Result<StateValue> {
-        let r = self.requirements;
+        let (owner, r) = self.kv()?;
         let history = match supplied {
             None => r.empty_history().map_err(|why| {
                 let remedy = match why {
@@ -116,6 +216,6 @@ impl SharedStateInput {
                 )));
             }
         };
-        self.owner.empty(history)
+        owner.empty(history)
     }
 }
