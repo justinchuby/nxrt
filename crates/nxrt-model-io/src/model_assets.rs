@@ -550,77 +550,6 @@ pub struct PipelineModelDirectory {
     pub tokenizer_assets: PipelineTokenizerAssets,
 }
 
-/// One profile and its resolved program from the same pinned package.
-pub struct ChatAssets {
-    pub program: crate::PipelineAssets,
-    pub root: nxrt_loader::PackageRoot,
-    pub contract: nxrt_metadata::task_profiles::ChatContract,
-    pub template: crate::ChatTemplate,
-}
-
-impl ChatAssets {
-    pub fn load(
-        root: &Path,
-        profile: Option<&str>,
-        limits: &nxrt_loader::OnnxLoadLimits,
-    ) -> Result<Self> {
-        let invalid = ModelIoError::InvalidArgument;
-        let (program, root, (contract, text)) = crate::PipelineAssets::load_selected(
-            root,
-            limits,
-            |metadata, read| {
-                let contract = nxrt_metadata::task_profiles::chat_contract(metadata, profile)
-                    .map_err(invalid)?;
-                if metadata
-                    .generation
-                    .as_ref()
-                    .is_some_and(|g| g.defaults.is_some() || !g.overrides.is_empty())
-                    || metadata
-                        .package
-                        .as_ref()
-                        .is_some_and(|p| p.tool_protocol.is_some())
-                {
-                    return Err(invalid("chat v1 supports greedy text only, remove generation settings and tool protocols".into()));
-                }
-                let text = read(&contract.template, "chat template")?;
-                Ok((contract.workflow.clone(), (contract, text)))
-            },
-        )?;
-        let tokenizer = program
-            .shared_tokenizer
-            .as_ref()
-            .ok_or_else(|| invalid("chat requires the declared package tokenizer".into()))?;
-        if tokenizer.contiguous_token_id_prefix_len() != contract.vocabulary
-            || tokenizer.maximum_token_id().map(|n| n as usize) != Some(contract.vocabulary - 1)
-        {
-            return Err(invalid(format!(
-                "profiles.{} requires contiguous tokenizer IDs 0..{}, check package.tokenizer.vocab_size and the logits width",
-                contract.profile, contract.vocabulary
-            )));
-        }
-        let spelling = |id| {
-            tokenizer
-                .inner()
-                .id_to_token(id)
-                .ok_or_else(|| invalid(format!("missing chat control token {id}")))
-        };
-        let template = crate::ChatTemplate::from_source_with_special_tokens(
-            text,
-            contract.bos.map(spelling).transpose()?,
-            Some(spelling(contract.eos[0])?),
-        );
-        template
-            .validate_source()
-            .map_err(|e| invalid(format!("{}: {e}", contract.template)))?;
-        Ok(Self {
-            program,
-            root,
-            contract,
-            template,
-        })
-    }
-}
-
 impl crate::PipelineAssets {
     /// Load a native workflow and its declared tokenizer without probing
     /// neighboring graphs or caches. Keep the package immutable while in use.
@@ -629,19 +558,6 @@ impl crate::PipelineAssets {
         entrypoint: Option<&str>,
         limits: &nxrt_loader::OnnxLoadLimits,
     ) -> Result<(Self, nxrt_loader::PackageRoot)> {
-        let (program, root, ()) =
-            Self::load_selected(root, limits, |_, _| Ok((entrypoint.map(str::to_owned), ())))?;
-        Ok((program, root))
-    }
-
-    fn load_selected<T>(
-        root: &Path,
-        limits: &nxrt_loader::OnnxLoadLimits,
-        select: impl FnOnce(
-            &InferenceMetadata,
-            &dyn Fn(&str, &str) -> Result<String>,
-        ) -> Result<(Option<String>, T)>,
-    ) -> Result<(Self, nxrt_loader::PackageRoot, T)> {
         use crate::package_members::Members;
         use nxrt_loader::{PackageMembers, PackageRoot};
         use std::io::Read;
@@ -732,15 +648,22 @@ impl crate::PipelineAssets {
             .pipeline
             .as_ref()
             .ok_or_else(|| invalid(format!("{name} needs a pipeline.workflow")))?;
-        let (entrypoint, selected) = select(&metadata, &read_text)?;
         let mut workflow = pipeline
-            .selected_workflow(entrypoint.as_deref())
+            .selected_workflow(entrypoint)
             .map_err(invalid)?
             .resolved_program();
         let invoked = workflow.invoked_components();
         workflow.components.retain(|id, _| invoked.contains(id));
         let mut model_paths = BTreeMap::new();
         for (id, component) in &workflow.components {
+            // Runtime bindings carry no model file. The selected executor
+            // must prove that it implements the exact declared contract.
+            if matches!(
+                component.implementation,
+                nxrt_metadata::ComponentImplementation::Binding
+            ) {
+                continue;
+            }
             let nxrt_metadata::ComponentImplementation::Onnx { artifact: path } =
                 &component.implementation
             else {
@@ -757,6 +680,12 @@ impl crate::PipelineAssets {
         }
         let shared =
             resolve_declared_tokenizer(&metadata, |path| artifact(path, "package tokenizer"))?;
+        let template = metadata
+            .package
+            .as_ref()
+            .and_then(|p| p.prompt_template.as_deref())
+            .map(|path| read_text(path, "package.prompt_template").map(|source| (path, source)))
+            .transpose()?;
         let (package, tokenizer) = if let Some(source) = archive {
             let tokenizer = shared.as_ref().map(|asset| {
                 if !asset.format.is_standalone_json() {
@@ -799,6 +728,17 @@ impl crate::PipelineAssets {
                     .transpose()?,
             )
         };
+        let prompt_template = template.map(|(path,source)| {
+            let special = metadata.package.as_ref().and_then(|p| p.tokenizer.as_ref()).and_then(|t| t.special_tokens.as_ref());
+            let spelling = |id| tokenizer.as_ref().and_then(|t|t.inner().id_to_token(id))
+                .ok_or_else(||invalid(format!("package.prompt_template {path:?} needs declared token {id}, check the tokenizer")));
+            let template = crate::ChatTemplate::from_source_with_special_tokens(
+                source, special.and_then(|s|s.bos_token_id).map(spelling).transpose()?,
+                special.and_then(|s|s.eos_token_id.first().copied()).map(spelling).transpose()?,
+            );
+            template.validate_source().map_err(|e|invalid(format!("package.prompt_template {path:?}: {e}")))?;
+            Ok::<_,ModelIoError>(template)
+        }).transpose()?;
         let directory = PipelineModelDirectory {
             root,
             metadata_path: Some(metadata_path),
@@ -815,11 +755,9 @@ impl crate::PipelineAssets {
                 per_component: Default::default(),
             },
         };
-        Ok((
-            Self::hosted(directory, *limits, tokenizer),
-            package,
-            selected,
-        ))
+        let mut assets = Self::hosted(directory, *limits, tokenizer);
+        assets.prompt_template = prompt_template;
+        Ok((assets, package))
     }
 }
 

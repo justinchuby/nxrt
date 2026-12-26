@@ -86,3 +86,27 @@ impl WorkflowRuntime {
         Ok(self.package_outputs(values, rows, publications))
     }
 }
+
+impl WorkflowRuntime {
+    pub(crate) fn bind_managed_backend(&mut self, backend: crate::managed::ManagedBackend) {
+        self.backend.managed = Some(Box::new(std::cell::RefCell::new(backend)));
+    }
+}
+
+impl crate::Engine {
+    /// Export independent Host copies from a committed, named workflow turn.
+    pub fn export_workflow_kv(
+        &self,
+        session: &str,
+        slot: &str,
+    ) -> anyhow::Result<[nxrt_session::Tensor; 2]> {
+        self.workflow_runtime()
+            .backend
+            .managed
+            .as_ref()
+            .context("no managed slots, open a workflow package with slot_groups")?
+            .try_borrow()
+            .context("wait for the active workflow turn to complete")?
+            .export_kv(session, slot)
+    }
+}

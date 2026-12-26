@@ -324,7 +324,8 @@ agree with known graph facts. Symbolic extents are checked at execution.
 Keep the root and all payloads immutable while in use. Canonical payloads
 must stay under the root. Programs retain their mapping grants and share
 read-only assets across workers. This API requires explicit
-state and fixed ONNX components. It excludes external effects, custom
+state and fixed ONNX components. The generation driver also accepts an
+explicit runtime token-policy binding. It excludes external effects, custom
 preprocessing, adapter services, speculative drivers, hardware requirements
 and artifact-valued input feeds. An archive supplies binary ONNX graphs, optional standalone JSON
 tokenization and STORE external data. Use directories for keyed containers.
@@ -339,85 +340,46 @@ each committed K and V against explicit invocations. It also checks a
 nonzero seed, paged and dense slots, one external mapping and rejection
 of a bias that would change the number of rows.
 
-### Running a packaged chat profile
+### Generating with opaque state
 
-The workflow defines a token transition. The chat profile tells the engine
-how to turn messages into calls and where to read scores. A graph sees the
-same inputs whether it is processing a prompt or generating a reply.
+Messages, raw text and token IDs can all feed the same generation workflow.
+If the application accepts messages, render them with the template from
+`engine.models()?.prompt_template` before submitting the request. The template
+supplies no execution authority. The workflow decides how many tokens to
+prefill together, how to feed predictions back and when to stop.
 
 ```text
-messages -> template -> tokenizer -> prompt IDs
-                                          |
-                                     one ID at a time
-                                          v
-                                +---------------------+
-                                | workflow + private  |<-- next non-EOS ID
-                                | state for this call |          |
-                                +---------------------+          |
-                                          |                      |
-                                     final row --------------> argmax
-```
-
-Example fields alongside a workflow with input `token` and output `scores`
-in `inference_metadata.yaml`:
-
-```yaml
-package:
-  tokenizer:
-    vocab_size: 6
-    artifacts: [{location: tokenizer.json}]
-    special_tokens: {eos_token_id: [5]}
-profiles:
-  text:
-    kind: chat
-    version: "1"
-    generation_affecting: true
-    chat: {template: chat.jinja, token_input: token, streaming: true}
-    outputs: {logits: scores}
+application -> GenerateRequest -> generation driver -> workflow interpreter
+                                                        |           |
+                                                graph calls     token policy
+                                                private KV      if delegated
+                                                        |           |
+                                                  validate output
+                                                         |
+                                               commit KV and carries
 ```
 
 ```rust,ignore
-let limits = ChatLimits { template: template_limits, reply_bytes: 8192.try_into()? };
-let mut chat = ManagedChat::open_package(root, Some("text"), options, limits)?;
-let reply = chat.complete(&[ChatMessage::user("hello")], 8.try_into()?, &control)?;
+let mut engine = Engine::from_workflow_package(
+    root, None, &config, capacity, None,
+)?;
+let request = PipelineGenerateRequest::new(request).with_session_id("turns");
+let result = engine.generate_with_pipeline_request(request)?;
+let [keys, values] = engine.export_workflow_kv("turns", "left")?;
+engine.forget_workflow_session("turns")?;
 ```
 
-Use `None` for a unique supported chat profile. Set `chat.workflow` to
-select an additional program. The profile references workflow IDs, so the
-application alias and graph port names can differ. The input is a required
-application int64 [1,1] tensor. Other inputs must be literals. The logits
-output supplies one Host float32 row [1,V] or [1,1,V] over contiguous
-tokenizer IDs. V1 uses one standalone JSON tokenizer. The template owns
-special-token insertion. It receives the declared BOS and first EOS
-spellings and the generation prompt flag. All declared EOS IDs stop decoding.
+This entrypoint currently takes one sequence per turn on Native CPU,
+empty initial slots and commit-only publication. An unnamed request owns
+its history for one turn. A named request reuses its committed head.
+Cancellation or validation failure before commit leaves that head unchanged.
+A disconnected consumer after commit cannot roll back the turn. For
+explicit initial values or a fork use the managed workflow API above.
+Tensor-only checkpoints cannot capture a managed generation session.
 
-Each call reserves room in its logical token budget for the complete prompt
-and the requested reply. The engine advances a fresh worker for each ID,
-including the last generated ID at the length limit. EOS terminates before
-feedback. Cancellation or failure drops the private worker. Success returns
-text, IDs, the stop reason and the resulting state together. V1 supports
-greedy text and rejects generation settings and tool protocols.
-
-Set `chat.streaming` to true to also offer incremental delivery. It defaults
-to false. Both calls use the same request-scoped decoder and reply byte limit.
-A decoder can buffer partial UTF-8 or defer context-dependent text until EOS.
-Each nonempty delta has one commit receipt. The sink can apply backpressure
-by blocking, or terminate the request by returning an error.
-
-```rust,ignore
-let stream = StreamingGenerationControl::new();
-let (terminal, reply) = chat.stream(&messages, max_tokens, &stream, |receipt, delta| {
-    send_text(receipt.id().get(), delta)
-})?;
-```
-
-Use a fresh authority per stream. Cancellation preserves previously delivered
-text and prevents later commits. The terminal receipt and the final state
-are available only on success. An immediate EOS produces zero text receipts
-and one terminal receipt. A retry begins with fresh history.
-
-Use the [relocatable fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/chat.rs)
-to compare both storage formats against explicit state transitions.
+The [generation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
+uses a three-token prefill and one-token feedback. Changing logit bias
+changes the selected token and the actual rows in history.
 
 ## Version semantics
 

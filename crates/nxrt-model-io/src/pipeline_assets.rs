@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 pub struct PipelineAssets {
     pub graph_io_metadata: BTreeMap<String, GraphIoMetadata>,
     pub tokenizers: BTreeMap<String, Tokenizer>,
+    /// Declared rendering asset, independent of the generation implementation.
+    pub prompt_template: Option<crate::ChatTemplate>,
     pub shared_tokenizer: Option<Tokenizer>,
     pub directory: PipelineModelDirectory,
     pub onnx_load_limits: OnnxLoadLimits,
@@ -50,6 +52,7 @@ impl PipelineAssets {
 
         Ok(Self {
             directory,
+            prompt_template: None,
             onnx_load_limits,
             graph_io_metadata,
             shared_tokenizer,
@@ -65,6 +68,7 @@ impl PipelineAssets {
     ) -> Self {
         Self {
             directory,
+            prompt_template: None,
             onnx_load_limits,
             shared_tokenizer,
             graph_io_metadata: BTreeMap::new(),
@@ -80,6 +84,7 @@ impl PipelineAssets {
             graph_io_metadata: self.graph_io_metadata.clone(),
             tokenizers: self.tokenizers.clone(),
             shared_tokenizer: self.shared_tokenizer.clone(),
+            prompt_template: self.prompt_template.clone(),
         }
     }
     /// Return a component-specific tokenizer, falling back to the shared tokenizer.
