@@ -59,6 +59,8 @@ impl ReplicaLayout {
 pub struct ReplicaInput<'a> {
     history: &'a PagedHistory,
     queries: NonZeroUsize,
+    start: usize,
+    end: usize,
 }
 
 impl PagedHistory {
@@ -67,6 +69,8 @@ impl PagedHistory {
         ReplicaInput {
             history: self,
             queries,
+            start: 0,
+            end: self.rows(),
         }
     }
 }
@@ -283,27 +287,31 @@ fn index_plan(
         if !Arc::ptr_eq(&store.0, &history.store.0) {
             return Err(StateConflict::Foreign.into());
         }
+        let blocks = (input.start..input.end).len().div_ceil(size);
         ensure!(
-            history.rows().div_ceil(size) <= layout.blocks_per_sequence,
+            blocks <= layout.blocks_per_sequence,
             "sequence {i} needs {} blocks, increase replica row width beyond {}",
-            history.rows().div_ceil(size),
+            blocks,
             layout.blocks_per_sequence
         );
         let query_len = input.queries.get();
         total = total
             .checked_add(query_len)
             .context("replica query count overflow, reduce the batch")?;
-        requests.push(PagedRequest {
-            seq: history.sequence,
-            query_len,
-        });
+        requests.push((
+            PagedRequest {
+                seq: history.sequence,
+                query_len,
+            },
+            input.start..input.end,
+        ));
     }
     ensure!(
         total == layout.queries,
         "replica expects {} query rows, got {total}, select a matching layout",
         layout.queries
     );
-    Ok(cache.emit_paged_index_plan(&requests)?)
+    Ok(PagedIndexPlan::build_ranges(&cache.page_table, &requests)?)
 }
 
 fn unchanged(old: Option<Option<Source>>, next: Option<Source>) -> bool {

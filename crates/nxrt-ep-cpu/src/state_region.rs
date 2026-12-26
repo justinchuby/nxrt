@@ -85,22 +85,7 @@ impl StateKernel<KvRowRegion> for RowAttention {
                     ));
                 }
             };
-            let key_range = |remaining| {
-                let (lo, hi) = AttentionWindow::kv_range(reader.options.visibility, end, remaining);
-                if let KvScore::SameChunk { size, .. } = reader.score {
-                    // Integer ONNX Div truncates toward zero. A query just
-                    // before key zero still lies in chunk zero. Earlier
-                    // chunks have no keys. Causality independently clips hi.
-                    if remaining.saturating_sub(end) >= size.get() {
-                        return (0, 0);
-                    }
-                    let position = end.saturating_sub(remaining);
-                    let start = position - position % size;
-                    (lo.max(start), hi.min(start.saturating_add(size.get())))
-                } else {
-                    (lo, hi)
-                }
-            };
+            let key_range = |remaining| AttentionWindow::reader_range(reader, end, remaining);
             let span = match visibility {
                 Some(([1, 1, 1, _], visible)) => {
                     // The first query has the earliest window start and

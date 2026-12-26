@@ -734,6 +734,27 @@ with a declared singleton head axis and 512 with a symbolic axis. The
 binding totals are 1,264 and 1,520 bytes respectively. Both limits admit
 the reader and one byte less fails. These counts include no length port.
 
+The projected-page test starts from a pinned 31-row history and appends
+two tokens across a 16-row page boundary. All local cases copy 17 live
+rows (272 bytes). Adding a global reader copies 33 (528 bytes). This is
+the first projection of FP32 K and V with two components each. The
+counts exclude clearing, indices and provider transfers. Every case
+compares both contexts against a sequential fork and accepts one token,
+then exports all 32 rows including the first page.
+
+For two readers using 16-row chunks, a ceiling of 2,048 blocks and
+2,048 columns fits a 632-byte persistent binding budget. Two page slots
+use 512 bytes, two table entries use 8, lengths use 16, Q uses 32 and
+the two outputs use 64. There is no mask port. The test also covers
+three-row chunks, per-head holes and a windowed FP32 bias.
+
+The CPU test `two_slots_span_a_32k_boundary` repeats the aligned case
+with 32,767 committed rows. It checks the same 632-byte binding budget
+and 272 live bytes copied. Both rows are scored before accepting just
+the first. The original pin and the new 32,768-row version share 2,047
+complete pages. Each has its own tail. These counts exclude the source
+store, page metadata and workspace.
+
 Use the Metal environment and lock above, with timing disabled. Repeat the
 first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
 
