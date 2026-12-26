@@ -57,6 +57,14 @@ use nxrt_mobius::models::{
 use serde::Deserialize;
 use std::{path::Path, sync::Arc};
 
+fn merge_coordinates(h: usize, w: usize, merge: usize) -> impl Iterator<Item = [usize; 2]> {
+    (0..h).step_by(merge).flat_map(move |y| {
+        (0..w).step_by(merge).flat_map(move |x| {
+            (0..merge).flat_map(move |dy| (0..merge).map(move |dx| [y + dy, x + dx]))
+        })
+    })
+}
+
 fn open_component_weights(
     directory: &Path,
     namespace: &str,

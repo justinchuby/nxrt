@@ -15,7 +15,12 @@ use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
 const ENTRY: &str = "import_cohere_compass_patch_stem_checkpoint";
 mod merger;
+mod positions;
 pub use merger::{CohereCompassMerger, import_cohere_compass_merger_checkpoint};
+pub use positions::{
+    CohereCompassPositionInputs, ImportedCohereCompassPositions,
+    import_cohere_compass_positions_checkpoint,
+};
 pub(crate) const PARENT: FamilyRegistration =
     FamilyRegistration::new("cohere_compass").with_explicit_component(ENTRY);
 pub(crate) const VISION: FamilyRegistration =
@@ -40,6 +45,7 @@ struct Vision {
     spatial_merge_size: Option<NonZeroUsize>,
     out_hidden_size: Option<NonZeroUsize>,
     deepstack_visual_indexes: Option<Vec<usize>>,
+    num_position_embeddings: Option<NonZeroUsize>,
     dtype: Option<String>,
     torch_dtype: Option<String>,
 }

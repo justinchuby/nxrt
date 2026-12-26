@@ -6,6 +6,7 @@ pub mod frame_encoder;
 pub mod frame_prelude;
 pub mod hybrid;
 pub mod patch_merger;
+pub mod patch_positions;
 pub mod patch_projection;
 pub mod segmented;
 

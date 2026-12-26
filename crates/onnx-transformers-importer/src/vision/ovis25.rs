@@ -1,6 +1,6 @@
 //! Checkpoint binding for the original Ovis2.5 visual tokenizer patch projection.
 
-use super::open_component_weights;
+use super::{merge_coordinates, open_component_weights};
 use crate::{
     CONFIG, ComponentArtifact, ImportOptions, Roles, bind_component, config::declared_dtype,
     family_registry::FamilyRegistration, read_checkpoint_metadata,
@@ -157,14 +157,6 @@ fn bind_graph(
         admission,
     )?;
     Ok((artifact.into_parts().0, weights))
-}
-
-fn merge_coordinates(h: usize, w: usize, merge: usize) -> impl Iterator<Item = [usize; 2]> {
-    (0..h).step_by(merge).flat_map(move |y| {
-        (0..w).step_by(merge).flat_map(move |x| {
-            (0..merge).flat_map(move |dy| (0..merge).map(move |dx| [y + dy, x + dx]))
-        })
-    })
 }
 
 impl Parent {
