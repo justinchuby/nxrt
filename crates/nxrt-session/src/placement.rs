@@ -2329,16 +2329,18 @@ impl PlacementPlanner {
                 }
             }
         }
-        // Keep exact whole offers reachable if partial alternatives spend the
-        // trial budget, including when ownership is already fixed.
+        // Keep exact whole offers reachable after the bounded split search,
+        // including for unpinned cohorts without a standalone path.
         let budget_competition =
             fixed_owner.is_none() && !ownership_pinned && !cover_budgets.owners.is_empty();
-        let reserved_whole_owners =
-            if fixed_owner.is_some() || compare_homogeneous || budget_competition {
-                &owners
-            } else {
-                &whole_program_owners
-            };
+        let reserved_whole_owners = if fixed_owner.is_some()
+            || (unpinned && region_only_comparison)
+            || budget_competition
+        {
+            &owners
+        } else {
+            &whole_program_owners
+        };
         let allow_split = can_compete && fixed_owner.is_none() && !compare_whole_programs;
         // Audited function calls can also be reserved as source nodes. A
         // failed search still leaves their legacy legalization available.
