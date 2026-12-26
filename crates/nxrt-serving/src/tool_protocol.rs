@@ -90,6 +90,11 @@ impl ToolProtocol {
         request: &ChatCompletionRequest,
     ) -> Result<ToolOutputConstraint, ToolProtocolError> {
         match self.0 {
+            // Match request_policy: a structured final disables the tools channel,
+            // even when the caller also supplied a required tool choice.
+            ParsedToolProtocol::ChannelXmlV1 if request.response_schema().is_some() => {
+                Ok(ToolOutputConstraint::Unchanged)
+            }
             // Channel framing and XML <function=...> calls are parsed and
             // schema-validated by the Engine staged observer rather than a
             // tagged-JSON Lark grammar.

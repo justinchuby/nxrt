@@ -443,7 +443,7 @@ fn check_prepared_native_frontend_source_with_state<F: Fn(&[u32]) -> Vec<f32>>(
     assert_eq!(std::fs::read(&path)?, case.wrapped);
     assert_eq!(case.original, original_before);
     Ok(
-        serde_json::json!({"label":case.label,"prepared_identity":prepared_identity,"cache_source_ordinals":cache_source_ordinals,"original_sha256":format!("{:x}",Sha256::digest(&case.original)),"wrapped_sha256":format!("{:x}",Sha256::digest(&case.wrapped)),"original_bytes":case.original.len(),"wrapped_bytes":case.wrapped.len(),"source_context":case.source_context,"effective_context":case.effective_context,"vocab":case.vocab,"whole_cached_reset_logits_compared":comparisons,"fixed_tolerance":case.tolerance,"request_refusal_before_forward":true,"healthy_retry_forwards":forwards.load(Ordering::SeqCst),"scope":"authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"}),
+        serde_json::json!({"label":case.label,"prepared_identity":prepared_identity,"cache_source_ordinals":cache_source_ordinals,"original_sha256":hex::encode(Sha256::digest(&case.original)),"wrapped_sha256":hex::encode(Sha256::digest(&case.wrapped)),"original_bytes":case.original.len(),"wrapped_bytes":case.wrapped.len(),"source_context":case.source_context,"effective_context":case.effective_context,"vocab":case.vocab,"whole_cached_reset_logits_compared":comparisons,"fixed_tolerance":case.tolerance,"request_refusal_before_forward":true,"healthy_retry_forwards":forwards.load(Ordering::SeqCst),"scope":"authored tiny source plus explicit test tokenizer; actual Native whole/cache/reset and request admission; no pretrained tokenizer or full checkpoint claim"}),
     )
 }
 #[test]

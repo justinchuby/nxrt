@@ -38,7 +38,7 @@ use nxrt_metadata::{
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 use rand::rngs::StdRng;
-use rand::{Rng as _, SeedableRng as _};
+use rand::{RngExt as _, SeedableRng as _};
 
 use super::execution_admission::{
     CandidateTreeExecutionMode, CandidateTreeExecutionPlan, CandidateTreeTopologyInput,

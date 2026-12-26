@@ -41,7 +41,7 @@ impl Drop for TransferRecovery {
     }
 }
 
-type PendingOutputs = SmallVec<[(usize, ValueId, ResidentValue); 2]>;
+type PendingOutputs = SmallVec<(usize, ValueId, ResidentValue), 2>;
 
 pub(super) struct TransferBatch<'a> {
     pub(super) outputs: PendingOutputs,
@@ -49,7 +49,7 @@ pub(super) struct TransferBatch<'a> {
     pub(super) residents: &'a mut RegionValues,
     owner: &'a Arc<dyn ExecutionProvider>,
     recovery: &'a mut TransferRecovery,
-    pending: SmallVec<[(ValueId, EpId); 4]>,
+    pending: SmallVec<(ValueId, EpId), 4>,
 }
 
 impl<'a> TransferBatch<'a> {

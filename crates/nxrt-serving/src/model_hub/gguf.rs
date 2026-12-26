@@ -115,7 +115,7 @@ async fn fixture_with_transfer_gate(
         }
         files.insert("mmproj-F16.gguf".into(), vec![0x31u8; 64 * 1024]);
     }
-    let mut siblings=files.iter().map(|(name,bytes)|serde_json::json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}})).collect::<Vec<_>>();
+    let mut siblings=files.iter().map(|(name,bytes)|serde_json::json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))}})).collect::<Vec<_>>();
     // Unselected payload must not count against selected download byte quota.
     siblings.push(serde_json::json!({"rfilename":"model-F64.gguf","size":u64::MAX}));
     let info = serde_json::json!({"sha":"a".repeat(40),"siblings":siblings});

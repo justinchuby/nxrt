@@ -383,7 +383,7 @@ pub struct Executor {
     pub(super) scratch_input_views: ParkedViewVec<TensorView<'static>>,
     pub(super) scratch_output_views: ParkedViewVec<TensorMut<'static>>,
     pub(super) scratch_output_shapes: Vec<Vec<usize>>,
-    pub(super) scratch_output_strides: Vec<SmallVec<[i64; 6]>>,
+    pub(super) scratch_output_strides: Vec<SmallVec<i64, 6>>,
     pub(super) scratch_materialized_inputs: Vec<Option<(Vec<u8>, Vec<i64>)>>,
     /// Mixed logical and capacity inputs can share sequence symbols.
     pub(super) scratch_logical_symbols: FastSet<SymbolId>,
@@ -577,12 +577,12 @@ pub(super) enum WorkspaceSiteRegistration<'a> {
 struct WorkspaceIndexedSite {
     identity: WorkspaceSite,
     plan_index: Option<usize>,
-    symbols: SmallVec<[SymbolId; 4]>,
+    symbols: SmallVec<SymbolId, 4>,
 }
 
 struct WorkspaceSymbolDependency {
     binding: Option<usize>,
-    sites: SmallVec<[WorkspaceSiteId; 2]>,
+    sites: SmallVec<WorkspaceSiteId, 2>,
 }
 
 #[derive(Default)]
@@ -623,7 +623,7 @@ impl WorkspaceDependencyIndex {
         updates: &[WorkspaceSiteUpdate],
         additions: WorkspaceDependencyIndex,
     ) {
-        let mut affected_symbols = SmallVec::<[SymbolId; 8]>::new();
+        let mut affected_symbols = SmallVec::<SymbolId, 8>::new();
         for update in updates {
             affected_symbols.extend(std::mem::take(
                 &mut self.sites[update.original.index()].symbols,

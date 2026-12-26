@@ -77,14 +77,22 @@ fn serving_interleaves_native_rows_and_matches_solo() -> anyhow::Result<()> {
     );
     let handles = prompts.map(|ids| manager.submit(request(ids)).unwrap());
     let mut output = Capture::default();
+    // Native slots advance independently. Both must have resident state before
+    // either finishes, even when each physical forward runs a single row.
+    let mut overlapped = false;
     for _ in 0..32 {
         manager.drive_step(&mut output)?;
+        let rows = manager.diagnostic()?.rows;
+        overlapped |= handles.iter().all(|h| {
+            rows.iter()
+                .any(|row| row.handle == Some(*h) && row.resident_tokens > 0)
+        });
         if manager.is_idle() {
             break;
         }
     }
     assert!(manager.is_idle());
-    assert_eq!(manager.occupancy().max_rows_in_step, 2);
+    assert!(overlapped);
     assert_eq!(
         handles.map(|h| output.finished.remove(&h).unwrap()),
         expected

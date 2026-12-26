@@ -7,7 +7,7 @@ use super::*;
 pub(super) fn resolve_runtime_elementwise_into(
     node: &Node,
     input_shapes: &[Vec<usize>],
-    out: &mut SmallVec<[usize; 6]>,
+    out: &mut SmallVec<usize, 6>,
 ) -> Option<std::result::Result<(), nxrt_ir::IrError>> {
     if !node.is_default_domain() {
         return None;
@@ -25,7 +25,7 @@ pub(super) fn resolve_runtime_elementwise_into(
     }
 
     out.clear();
-    out.extend_from_slice(&input_shapes[0]);
+    out.extend(&input_shapes[0]);
     for input in &input_shapes[1..input_count] {
         if out.as_slice() == input.as_slice() {
             continue;
@@ -33,7 +33,7 @@ pub(super) fn resolve_runtime_elementwise_into(
         let a_len = out.len();
         let b_len = input.len();
         let rank = a_len.max(b_len);
-        let mut next: SmallVec<[usize; 6]> = SmallVec::with_capacity(rank);
+        let mut next: SmallVec<usize, 6> = SmallVec::with_capacity(rank);
         for axis in 0..rank {
             let da = if axis + a_len >= rank {
                 out[axis + a_len - rank]
@@ -510,7 +510,7 @@ pub(super) fn dynamic_output_shapes(
         }
         "Expand" if node.is_default_domain() && input_shapes.len() == 2 => {
             let target_vals = input_values.get(1)?.as_ref()?;
-            let target: smallvec::SmallVec<[usize; 6]> = target_vals
+            let target: smallvec::SmallVec<usize, 6> = target_vals
                 .iter()
                 .map(|&d| usize::try_from(d).ok())
                 .collect::<Option<_>>()?;
@@ -520,7 +520,7 @@ pub(super) fn dynamic_output_shapes(
             let data = &input_shapes[0];
             let raw_axes = input_values.get(1)?.as_ref()?;
             let out_rank = data.len() + raw_axes.len();
-            let mut axes: smallvec::SmallVec<[usize; 6]> = raw_axes
+            let mut axes: smallvec::SmallVec<usize, 6> = raw_axes
                 .iter()
                 .map(|&a| {
                     let norm = if a < 0 { a + out_rank as i64 } else { a };
@@ -549,7 +549,8 @@ pub(super) fn dynamic_output_shapes(
             let data = &input_shapes[0];
             let rank = data.len();
             if let Some(raw_axes) = input_values.get(1).and_then(|v| v.as_ref()) {
-                let mut drop_mask: smallvec::SmallVec<[bool; 8]> = smallvec::smallvec![false; rank];
+                let mut drop_mask: smallvec::SmallVec<bool, 8> =
+                    std::iter::repeat_n(false, rank).collect();
                 for &a in raw_axes {
                     let norm = if a < 0 { a + rank as i64 } else { a };
                     let idx = usize::try_from(norm).ok()?;

@@ -36,11 +36,12 @@ tracing = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tokio-stream = { workspace = true, optional = true }
-getrandom = "0.3"
-base64 = "0.22"
+getrandom = "0.4"
+base64 = "0.23"
+hex.workspace = true
 sha2 = { workspace = true }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-toml = { version = "0.8", default-features = false, features = ["parse"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 image = { workspace = true, features = ["png", "jpeg"] }
 
 [target.'cfg(unix)'.dependencies]

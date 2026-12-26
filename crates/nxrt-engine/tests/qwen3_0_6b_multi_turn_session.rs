@@ -58,7 +58,7 @@ fn package() -> PathBuf {
     let metadata = dir.join("inference_metadata.yaml");
     let document = std::fs::read_to_string(&metadata)
         .unwrap_or_else(|error| panic!("{}: {error}", metadata.display()));
-    let digest = format!("{:x}", Sha256::digest(document.as_bytes()));
+    let digest = hex::encode(Sha256::digest(document.as_bytes()));
     assert_eq!(
         digest,
         PINNED_METADATA_SHA256,

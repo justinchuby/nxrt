@@ -35,6 +35,9 @@ def _declare(name, spec):
     rlib = "lib" in spec.get("types", []) or "rlib" in spec.get("types", [])
     if "lib" in spec:
         library = _library(name, spec)
+        if name == "nxrt-einsum-conformance":
+            # The library starts the Python adapter after the compiler sandbox is gone.
+            library["rustc_env_files"] = ["@manifest_dirs//:{}.env".format(path)]
         if rlib:
             rust_library(name = label(name)[1:], testonly = name in ["nxrt-einsum-conformance", "nxrt-paged-attention-conformance"], tags = tags, **library)
         if "cdylib" in spec["types"]:

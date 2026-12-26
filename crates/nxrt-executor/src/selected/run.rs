@@ -1112,7 +1112,7 @@ impl Executor {
         let borrow_align = TensorLayout::contiguous().alignment;
         let mut input_bytes = 0usize;
         let mut borrowed_bytes = 0usize;
-        let mut borrowed_inputs: SmallVec<[(ValueId, &[u8]); 8]> = SmallVec::new();
+        let mut borrowed_inputs: SmallVec<(ValueId, &[u8]), 8> = SmallVec::new();
         for (name, tensor) in inputs {
             let vid = self.input_ports.index[*name];
             if let Some(strings) = tensor.strings() {

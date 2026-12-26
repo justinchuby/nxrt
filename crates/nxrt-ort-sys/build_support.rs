@@ -62,7 +62,7 @@ pub fn verify_checksum(path: &Path, artifact: &Artifact) -> Result<(), String> {
         }
         hasher.update(&buffer[..n]);
     }
-    let actual = format!("{:x}", hasher.finalize());
+    let actual = hex::encode(hasher.finalize());
     if actual != artifact.sha256 {
         return Err(format!(
             "SHA-256 mismatch for ONNX Runtime wheel {}: expected {}, got {actual}; refusing extraction. Remove {} and retry the pinned PyPI download",

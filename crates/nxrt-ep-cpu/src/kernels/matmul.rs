@@ -383,8 +383,8 @@ fn dense_operand_cache_bytes(node: &Node, graph: &Graph, index: usize) -> u64 {
 struct MatMulCopyKey<const ELEMENT_BYTES: usize> {
     source: usize,
     dtype: DataType,
-    shape: SmallVec<[usize; 4]>,
-    strides: SmallVec<[i64; 4]>,
+    shape: SmallVec<usize, 4>,
+    strides: SmallVec<i64, 4>,
 }
 
 impl<const ELEMENT_BYTES: usize> MatMulCopyKey<ELEMENT_BYTES> {
@@ -392,8 +392,8 @@ impl<const ELEMENT_BYTES: usize> MatMulCopyKey<ELEMENT_BYTES> {
         Self {
             source: view.data_ptr::<u8>() as usize,
             dtype: view.dtype,
-            shape: SmallVec::from_slice(view.shape),
-            strides: SmallVec::from_slice(view.strides),
+            shape: SmallVec::from(view.shape),
+            strides: SmallVec::from(view.strides),
         }
     }
 }

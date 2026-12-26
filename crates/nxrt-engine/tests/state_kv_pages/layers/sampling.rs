@@ -3,7 +3,8 @@
 use super::*;
 use nxrt_engine::{native_decode::RecoveryCuts, sampling::sample_categorical};
 use nxrt_session::state::StateHandle;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha12Rng;
 
 type Pin = VersionPin<PagedBundle<Generation>>;
 
@@ -15,7 +16,7 @@ enum Frontier {
 
 struct Generation {
     h: TensorState,
-    rng: StdRng,
+    rng: ChaCha12Rng,
     history: Vec<u32>,
     frontier: Frontier,
 }
@@ -143,7 +144,7 @@ fn cancelled_sample_after_two_of_four_matches_uninterrupted_generation() -> anyh
     let seed = {
         let head = ordinary.start(Generation {
             h: spec.initial(vec![("h", Tensor::from_f32(&[2], &[0., 0.])?)])?,
-            rng: StdRng::seed_from_u64(42),
+            rng: ChaCha12Rng::seed_from_u64(42),
             history: vec![1],
             frontier: Frontier::Pending(1),
         })?;

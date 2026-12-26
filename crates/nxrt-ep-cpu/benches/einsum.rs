@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{FloatDType, Tensor, assert_close, float_values, make_kernel, process_cpu_time};
-use criterion::{BenchmarkId, Criterion, Throughput, black_box};
+use criterion::{BenchmarkId, Criterion, Throughput};
 use nxrt_ep_api::{
     DevicePtrMut, Kernel, KernelFactory, TensorMetadata, TensorMut, TensorView, WorkspaceView,
 };
@@ -19,6 +19,7 @@ use nxrt_ep_cpu::kernels::einsum::{
 };
 use nxrt_hostmon::{AllowedCpus, Contention};
 use nxrt_ir::{Attribute, Node, NodeId};
+use std::hint::black_box;
 
 const EXPECTED_CRITERION_SELECTORS: usize = 26;
 const ABSOLUTE_REPS: usize = 3;

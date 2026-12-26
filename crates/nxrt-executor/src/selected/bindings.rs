@@ -2791,7 +2791,7 @@ fn workspace_output_metadata(
     node: &Node,
     symbols: &impl WorkspaceSymbolBindings,
     external: Option<&ExternalBindings<'_>>,
-) -> SmallVec<[OutputMetadata<'static>; 8]> {
+) -> SmallVec<OutputMetadata<'static>, 8> {
     node.outputs()
         .iter()
         .enumerate()

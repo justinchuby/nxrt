@@ -144,11 +144,11 @@ impl PreparedKernel {
         inputs: &[TensorView],
         outputs: &mut [TensorMut],
     ) -> Result<()> {
-        let metadata: smallvec::SmallVec<[_; 8]> = inputs
+        let metadata: smallvec::SmallVec<_, 8> = inputs
             .iter()
             .map(|input| TensorMetadata::new(input.dtype, input.shape, !input.is_absent()))
             .collect();
-        let output_metadata: smallvec::SmallVec<[_; 4]> = outputs
+        let output_metadata: smallvec::SmallVec<_, 4> = outputs
             .iter()
             .map(nxrt_ep_api::OutputMetadata::from_view)
             .collect();

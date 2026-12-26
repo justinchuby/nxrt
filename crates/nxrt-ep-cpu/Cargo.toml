@@ -73,7 +73,7 @@ atomic-wait = "1"
 # set read via GetThreadGroupAffinity. Already present transitively in the
 # workspace lock; gated to Windows targets so no non-Windows build pulls it in.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
@@ -84,7 +84,7 @@ windows-sys = { version = "0.61", features = [
 nxrt-ep-api = { path = "../nxrt-ep-api", version = "=0.1.0-dev.9", features = ["ort-bridge"] }
 nxrt-loader = { workspace = true }
 nxrt-quantization = { workspace = true, features = ["test-conformance"] }
-criterion = "0.5"
+criterion = "0.8"
 nxrt-einsum-conformance = { workspace = true }
 nxrt-hostmon = { workspace = true }
 nxrt-operator-selection = { workspace = true }

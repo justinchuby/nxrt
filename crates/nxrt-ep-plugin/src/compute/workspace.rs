@@ -864,14 +864,14 @@ pub(super) fn buf_view_mut(
 
 pub(super) fn workspace_outputs<'a>(
     views: &[TensorMut<'a>],
-) -> smallvec::SmallVec<[OutputMetadata<'a>; 4]> {
+) -> smallvec::SmallVec<OutputMetadata<'a>, 4> {
     views.iter().map(OutputMetadata::from_view).collect()
 }
 
 pub(super) fn unresolved_workspace_outputs(
     requested: &[bool],
     dtypes: &[DataType],
-) -> smallvec::SmallVec<[OutputMetadata<'static>; 4]> {
+) -> smallvec::SmallVec<OutputMetadata<'static>, 4> {
     requested
         .iter()
         .enumerate()

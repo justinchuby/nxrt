@@ -2,7 +2,7 @@
 //! in ordinary workflow invokes; all persistent state is an explicit tensor.
 use super::*;
 use nxrt_preprocess::audio::*;
-use rand::{Rng, SeedableRng, seq::SliceRandom};
+use rand::{RngExt, SeedableRng, seq::SliceRandom};
 use std::{borrow::Cow, num::NonZeroUsize};
 
 struct Arguments<'a> {

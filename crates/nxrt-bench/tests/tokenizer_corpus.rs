@@ -230,7 +230,7 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
                 add_text(&mut pieces, &text);
             }
             assert_eq!(
-                format!("{:x}", pieces.finalize()),
+                hex::encode(pieces.finalize()),
                 "8ad0660f6ac0d1a44c226e611105fe3ee117ed72747f4d419fbf7aca67d45886",
                 "single-token BERT pieces differ from llama_detokenize"
             );
@@ -269,12 +269,12 @@ fn gguf_matches_llama_cpp_vocabulary_vectors() -> anyhow::Result<()> {
             add_text(&mut decoded, &kept);
         }
         assert_eq!(
-            format!("{:x}", decoded.finalize()),
+            hex::encode(decoded.finalize()),
             decode_reference,
             "{file} sequence decodes differ from llama_detokenize for seed 0x9ef3_ba78"
         );
         assert_eq!(
-            format!("{:x}", digest.finalize()),
+            hex::encode(digest.finalize()),
             reference,
             "{file} differs from llama_tokenize for seed 0x9ef3_ba78; compare IDs with the pinned reference before updating the digest"
         );

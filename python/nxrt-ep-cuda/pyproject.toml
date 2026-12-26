@@ -50,12 +50,12 @@ classifiers = [
 # newer toolkit line whose JIT output may exceed the validated driver line.
 dependencies = [
     "nvidia-cuda-runtime==13.1.80",
-    "nvidia-cublas==13.1.1.3",       # libcublas + libcublasLt (cuBLASLt MatMul)
+    "nvidia-cublas==13.1.2.11",       # libcublas + libcublasLt (cuBLASLt MatMul)
     "nvidia-cufft==12.1.0.78",       # cuFFT release paired with CUDA 13.1
     "nvidia-nvjitlink==13.1.115",    # cuFFT JIT dependency, driver-line matched
     "nvidia-cuda-nvrtc==13.1.115",   # runtime NVRTC compilation
     "nvidia-cuda-cupti==13.1.115",   # standard CUDA diagnostics/tracing set
-    "nvidia-cudnn-cu13==9.24.0.43",  # required by advertised Conv/pooling
+    "nvidia-cudnn-cu13==9.29.0.40",  # required by advertised Conv/pooling
 ]
 
 [project.optional-dependencies]

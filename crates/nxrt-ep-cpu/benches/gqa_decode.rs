@@ -27,13 +27,14 @@
 mod common;
 
 use common::{FloatDType, Tensor};
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
 use nxrt_ep_api::{ExecutionProvider, Kernel};
 use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ep_cpu::kernels::sdpa::{SoftmaxExp, sdpa_decode_group, sdpa_decode_row};
 use nxrt_ir::{Attribute, DataType, DeviceId, Node, NodeId, compute_contiguous_strides};
 use rayon::ThreadPoolBuilder;
+use std::hint::black_box;
 
 /// `(label, num_heads, kv_num_heads, head_size)` for shipped decoder configs.
 /// `group = num_heads / kv_num_heads` is the KV re-read factor the fusion

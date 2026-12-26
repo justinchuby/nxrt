@@ -230,7 +230,7 @@ impl ExpertCache {
             self.ready = false;
             return Ok(true);
         }
-        let mut banks = SmallVec::<[BankView<'_>; 8]>::new();
+        let mut banks = SmallVec::<BankView<'_>, 8>::new();
         for (operand, cold) in source.operands().iter().zip(&self.cold_sources) {
             let input = &inputs[operand.source().get()];
             let pointer = (input.data.0 as usize).checked_add(input.byte_offset);

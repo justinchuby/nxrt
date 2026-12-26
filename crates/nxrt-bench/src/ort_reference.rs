@@ -8,7 +8,7 @@ use nxrt_engine::{
 };
 use nxrt_model_io::{ModelDirectory, Tokenizer};
 use nxrt_ort::{SessionOptions, decode::ReferenceSession};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::path::Path;
 
 pub struct ReferenceDecoder {
@@ -106,7 +106,7 @@ impl ReferenceDecoder {
         let mut rng = o
             .seed
             .map(StdRng::seed_from_u64)
-            .unwrap_or_else(StdRng::from_os_rng);
+            .unwrap_or_else(rand::make_rng);
         for step in 0..o.max_new_tokens {
             let value = self.session.forward(&input)?;
             let width = usize::try_from(*value.shape().last().context("no vocabulary dimension")?)?;

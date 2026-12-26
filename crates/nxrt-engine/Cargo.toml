@@ -137,12 +137,13 @@ sha2 = { workspace = true }
 serde = { workspace = true }
 serde_yaml = { workspace = true }
 tokenizers = { workspace = true }
-rand = "0.9.5"
+rand = "0.10"
+rand_chacha = "0.10"
 half = { workspace = true, features = ["use-intrinsics"] }
 fancy-regex = { package = "nxrt-fancy-regex", path = "../nxrt-fancy-regex", version = "=0.1.0-dev.9" }
 regex = "1.12"
 regex-automata = { workspace = true }
-regex-syntax = "0.8.11"
+regex-syntax = "0.8.12"
 # One maintained, publishable compiler source, also bundled in Python sdists.
 nxrt-llguidance = { workspace = true }
 toktrie_hf_tokenizers = { workspace = true }
@@ -155,6 +156,7 @@ tempfile = "3"
 libc = "0.2"
 
 [dev-dependencies]
+hex.workspace = true
 minijinja = { workspace = true, features = ["json", "preserve_order", "fuel", "serde", "unstable_machinery"] }
 minijinja-contrib = { workspace = true, features = ["pycompat"] }
 # Direct kernel fixtures only. Hosts discover the provider at runtime.
