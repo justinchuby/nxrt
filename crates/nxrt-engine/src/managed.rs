@@ -21,6 +21,7 @@ use std::{
 pub(crate) use workflow::ManagedBackend;
 pub use workflow::{
     ManagedLoadOptions, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,
+    ProvisionalTensor, WorkflowAttempt,
 };
 
 struct BundlePolicy {

@@ -184,6 +184,9 @@ turn. Use `run_tensors` for application inputs or `run` for request controls.
 Each state represents one logical request. This in-memory API requires
 commit-only output and fixed graphs with explicit state.
 
+Use [a bounded attempt](#selecting-a-prefix-of-whole-turns) when the caller
+needs to inspect candidate outputs before choosing a common state version.
+
 For a [directory entrypoint](../architecture/STATE_OPERATORS.md#opening-a-managed-directory),
 declare each invoked component as `{kind: onnx, artifact: graphs/step.onnx}`.
 Use portable relative paths. Put a nonzero tensor seed in the workflow as
@@ -192,6 +195,44 @@ accepts a history explicitly imported through `initial_kv`.
 
 See the [executable multi-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 for two groups, a required prefix and a reader with a nonempty precondition.
+
+### Selecting a prefix of whole turns
+
+Suppose four inputs advance two KV histories, an accumulator, LSTM H/C
+and a sampler. After inspecting the results the application accepts two.
+The sampler still needs to account for the failed check and replacement.
+Publishing immediately at turn two would lose those draws. Instead, run
+one more private turn with the model disabled and the sampler enabled.
+
+```rust,ignore
+// Application helpers supply the workflow's tensor inputs.
+let mut attempt = program.attempt(&mut state, 5.try_into()?, control)?;
+for x in [1., 2., 4., 8.] {
+    attempt = attempt.advance(&mut program, step_inputs(Some(x), 1)?)?;
+}
+let preview = attempt.inspect(2.try_into()?, "score")?;
+// The decision in this example accepts two inputs.
+let outputs = attempt.rewind(2)?
+    .advance(&mut program, step_inputs(None, 2)?)?
+    .publish(3.try_into()?)?;
+```
+
+The caller gets the two accepted outputs and the decision output together.
+The model has advanced twice and the sampler four times. The workflow
+defines the switches and draw counts. See the [executable test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
+for every rejection position, a bonus on full acceptance and the next turn.
+
+- Each retained boundary costs a workflow fork and its outputs. Set the
+  limit to cover the longest retained path, including any decision turn.
+  All groups must allow branching. Ordinary calls retain no extra history.
+- Inspection borrows a provisional host tensor. Keep external effects until
+  publication succeeds. The attempt holds exclusive access to this state.
+  The program can still serve other states between calls.
+- Publish a retained prefix directly, or rewind to any retained boundary
+  (zero selects the parent) and continue. Dropping the attempt, a failed
+  transition or cancellation before commit leaves the parent intact.
+- A turn may itself contain a loop or a batch. To select an interior point,
+  expose separate turns or replay the chosen inputs from a retained boundary.
 
 ## 2. Autoregressive Decoder LLM (Compact `port_templates` + Hybrid / Quantized State)
 
