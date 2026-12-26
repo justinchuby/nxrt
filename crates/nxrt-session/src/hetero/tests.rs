@@ -20010,6 +20010,86 @@ fn ordered_host_cover_recovers_later_fork_before_querying_another_provider() {
 }
 
 #[test]
+fn ordered_host_cover_keeps_exclusive_offers_only_as_a_complete_cover() {
+    let graph = build_chain(&["Neg", "Abs", "Relu"]);
+    let weights = weights();
+    let limits = OnnxLoadLimits::default();
+    let cache = source_view_cache(&graph).unwrap();
+    let view = nxrt_ir::GraphView::new(&graph, &cache);
+    let nodes = view.nodes().collect::<Vec<_>>();
+    let offer = |members: &[nxrt_ir::NodeIndex]| {
+        SourceRegionClaim::from_membership(&view, members, |node| members.contains(&node))
+    };
+    let provider = |offers, exclusive_host| {
+        let mut fixture = AcceleratorEp::new(vec![]);
+        fixture.device = DeviceId::cpu();
+        fixture.host_model_paths = Some(ModelPathLog::default());
+        fixture.host_search_events = Some(Mutex::new(Vec::new()));
+        fixture.host_offers = Some(offers);
+        fixture.exclusive_host = exclusive_host;
+        fixture.return_host_artifact = true;
+        fixture.compiled_regions_only = true;
+        fixture.legacy_optimizer_decline = Some("fixture only compiles issued Host offers");
+        fixture.inner = fixture.inner.with_host_region_compiler(Arc::new(
+            nxrt_executor::NativeGraphCompiler::new(weights.clone(), limits),
+        ));
+        Arc::new(fixture)
+    };
+    let x = Tensor::from_f32(&[4], &[-1., 2., -3., 4.]).unwrap();
+    for complete in [false, true] {
+        let mut exclusive_offers = vec![offer(&nodes[..2])];
+        if complete {
+            // The initial greedy prefix overlaps the valid complete cover.
+            exclusive_offers.extend([offer(&nodes[..1]), offer(&nodes[1..])]);
+        }
+        let later = provider(vec![offer(&nodes)], false);
+        let exclusive = provider(exclusive_offers, true);
+        let mut session = crate::session_build::build_ordered_with_mode(
+            graph.clone(),
+            weights.clone(),
+            crate::ExecutionProviderOrder::new(provider(Vec::new(), false))
+                .then(exclusive.clone())
+                .then(later.clone()),
+            false,
+            true,
+            None,
+            None,
+            &limits,
+        )
+        .expect("an incomplete exclusive claim must not block later whole Host offers");
+        let plan = &session.routing().unwrap().program.plan;
+        assert!(plan.is_compiled_host_cover());
+        let owner = if complete { EpId(1) } else { EpId(2) };
+        assert!(plan.partitions.iter().all(|part| part.ep == owner));
+        assert_eq!(plan.partitions.len(), if complete { 2 } else { 1 });
+        assert!(plan.transfers.is_empty());
+        assert_eq!(
+            later
+                .host_search_events
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&event| event == "offers")
+                .count(),
+            usize::from(!complete)
+        );
+        let allocator: Arc<dyn ExecutionProvider> =
+            if complete { exclusive.clone() } else { later };
+        assert!(Arc::ptr_eq(session.allocation_provider(), &allocator));
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
+            [1., 2., 3., 4.]
+        );
+        assert_eq!(
+            exclusive.compiled_host_claims.lock().unwrap().len(),
+            if complete { 2 } else { 0 }
+        );
+    }
+}
+
+#[test]
 fn ordered_host_cover_skips_exclusive_slot_without_unlocking_prefix_recovery() {
     let graph = build_chain(&["Neg", "Abs", "Relu"]);
     let cache = source_view_cache(&graph).unwrap();

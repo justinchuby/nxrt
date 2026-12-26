@@ -4552,6 +4552,7 @@ type HostCompletionCheck<'a> = dyn Fn(&[&SourceRegionClaim]) -> Result<()> + 'a;
 enum HostCompletion<'a> {
     IncompleteOnly(&'a HostCompletionCheck<'a>),
     ValidateGreedy(&'a HostCompletionCheck<'a>),
+    RequireComplete(&'a HostCompletionCheck<'a>),
 }
 
 fn validate_host_completion(
@@ -4618,15 +4619,16 @@ fn select_host_offers<'a>(
         }
     }
 
-    // At the last provider, keep earlier regions fixed and retry if the
-    // greedy completion is incomplete or its boundary geometry is rejected.
+    // Keep earlier regions fixed while looking for another completion if
+    // the greedy choice is incomplete or exposes incompatible geometry.
     if let Some((graph, completion)) = completion {
         let complete = covered.len() + occupied.len() == graph.num_nodes();
+        let require_complete = matches!(completion, HostCompletion::RequireComplete(_));
         let validate_completion = match completion {
             HostCompletion::IncompleteOnly(_) if complete => return Ok(chosen),
-            HostCompletion::IncompleteOnly(validate) | HostCompletion::ValidateGreedy(validate) => {
-                validate
-            }
+            HostCompletion::IncompleteOnly(validate)
+            | HostCompletion::ValidateGreedy(validate)
+            | HostCompletion::RequireComplete(validate) => validate,
         };
         if complete {
             match validate_completion(&chosen) {
@@ -4639,7 +4641,7 @@ fn select_host_offers<'a>(
         } else if !skipped {
             // All eligible offers were selected; there is no alternate
             // combination that can cover the missing nodes.
-            return Ok(chosen);
+            return Ok(if require_complete { Vec::new() } else { chosen });
         }
         let mut by_node = HashMap::<_, Vec<_>>::new();
         let mut seen = HashSet::new();
@@ -4684,8 +4686,11 @@ fn select_host_offers<'a>(
             // Preserve the original candidate if no valid alternative exists
             // so the caller can report the original boundary error.
             if let Some(recovered) = recovered {
-                chosen = recovered;
+                return Ok(recovered);
             }
+        }
+        if require_complete {
+            return Ok(Vec::new());
         }
     }
     Ok(chosen)
@@ -5142,7 +5147,6 @@ fn select_priority_regions<'a>(
             .is_some_and(|discovery| !matches!(discovery.mode, HostOfferMode::All)))
     .then(Vec::new);
     let mut retained_requested_fork = false;
-    let mut retained_exclusive_host = false;
     for (index, slot) in providers.iter().enumerate() {
         if covered.len() == graph.num_nodes() {
             break;
@@ -5293,22 +5297,30 @@ fn select_priority_regions<'a>(
             let validate_completion = |candidate: &[&SourceRegionClaim]| {
                 validate_host_completion(graph, slot, &regions, candidate)
             };
+            let require_complete = exclusive
+                && unseeded
+                && providers.len() > 1
+                && matches!(discovery.mode, HostOfferMode::PreferWhole);
+            let completion = if require_complete {
+                Some(HostCompletion::RequireComplete(&validate_completion))
+            } else {
+                (last
+                    || first_fork_completion
+                    || end_of_requested
+                    || (is_requested_fork && !unseeded && !exclusive))
+                    .then_some(HostCompletion::ValidateGreedy(&validate_completion))
+            };
             let selected = select_host_offers(
                 &offer_view,
                 &regions,
                 &covered,
                 offers.iter(),
-                (last
-                    || first_fork_completion
-                    || end_of_requested
-                    || (is_requested_fork && !unseeded && !exclusive && !retained_exclusive_host))
-                    .then_some((graph, HostCompletion::ValidateGreedy(&validate_completion))),
+                completion.map(|completion| (graph, completion)),
             )?;
             if index == 0 && first_fork && selected.is_empty() {
                 return Ok(PriorityRegionSelection::NoRetainedRegion);
             }
             retained_requested_fork |= is_requested_fork && !selected.is_empty();
-            retained_exclusive_host |= exclusive && !selected.is_empty();
             for offer in selected {
                 for id in &offer.node_ids {
                     covered.insert(*id);
@@ -5319,7 +5331,7 @@ fn select_priority_regions<'a>(
             if covered.len() < graph.num_nodes()
                 && let Some(batches) = &mut recovery_batches
             {
-                if !skip_exclusive {
+                if !skip_exclusive && !require_complete {
                     batches.push(HostRecoveryBatch {
                         slot,
                         unseeded_offers: unseeded.then_some(offers),
@@ -5345,7 +5357,11 @@ fn select_priority_regions<'a>(
                 declines.entry(id).or_default().push(LeafDecline {
                     slot_index: index,
                     provider: slot.provider.name(),
-                    reason: "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) and compatible geometry covers this node".into(),
+                    reason: if require_complete {
+                        "requires exclusive graph ownership but offered no complete, schedulable Host cover; offer the full graph or select a different provider".into()
+                    } else {
+                        "no nonoverlapping, schedulable Host offer with a complete source boundary (including initializers) and compatible geometry covers this node".into()
+                    },
                 });
             }
             continue;
