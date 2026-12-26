@@ -44,6 +44,8 @@ mod ovis25;
 mod parakeet;
 #[path = "support/qwen3_5_native.rs"]
 mod qwen3_5;
+#[path = "support/superpoint_native.rs"]
+mod superpoint;
 #[path = "support/uvdoc_native.rs"]
 mod uvdoc;
 #[path = "support/voxtral_realtime_text_native.rs"]

@@ -696,6 +696,14 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_superpoint_dense_checkpoint` imports SuperPoint's dense maps
+from original Float32 checkpoint tensors. Feed prepared Float32 NCHW
+`pixel_values` with three channels and at least eight pixels on both
+spatial axes. The graph reads channel 0, returns `score_map` after
+dustbin softmax and pixel shuffle, and returns the coarse
+`descriptor_map` normalized along channels. NMS and sparse descriptor
+sampling are not part of this route.
+
 `import_uvdoc_checkpoint` imports the UVDoc document rectification grid
 from original Float32 checkpoint tensors. Feed prepared Float32 NCHW
 `pixel_values` at or above `minimum_image_side`. The `last_hidden_state`

@@ -296,6 +296,7 @@ pub use vision::step3p7_stem::{
     ImportedStep3p7Stem, import_step3p7_projected_vision_checkpoint,
     import_step3p7_stem_checkpoint, import_step3p7_vision_checkpoint,
 };
+pub use vision::superpoint::import_superpoint_dense_checkpoint;
 pub use vision::uvdoc::{
     ImportedUvDoc, ImportedUvDocBackbone, import_uvdoc_backbone_checkpoint, import_uvdoc_checkpoint,
 };
