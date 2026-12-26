@@ -243,8 +243,15 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
         vec![Some(magnitude), Some(negative)],
         vec![y],
     ));
-    let (mut session, mut reference, ledger) = if ordered {
-        let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let mut reference = InferenceSession::builder()
+        .model_graph(source.clone(), weights.clone())
+        .device(DevicePreference::Explicit {
+            device_type: DeviceType::Cpu,
+            index: 0,
+        })
+        .build()?;
+    let (mut session, ledger) = if ordered {
         let host = Arc::new(
             CpuExecutionProvider::initialized_with_resources(Default::default())?
                 .with_host_region_compiler(Arc::new(HostGapCompiler {
@@ -259,26 +266,19 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
         let (device, ledger) = governed_rocm_cover_provider(host.clone())?;
         let device = Arc::new(device.with_mixed_device_placement(64 << 10)?);
         let session = InferenceSession::builder()
-            .model_graph(source.clone(), weights.clone())
+            .model_graph(source, weights)
             .execution_providers(nxrt_session::ExecutionProviderOrder::new(host).then(device))
             .build()?;
-        let reference = InferenceSession::builder()
-            .model_graph(source, weights)
-            .device(DevicePreference::Explicit {
-                device_type: DeviceType::Cpu,
-                index: 0,
-            })
-            .build()?;
-        (session, Some(reference), Some(ledger))
+        (session, Some(ledger))
     } else {
         let session = InferenceSession::builder()
-            .model_graph(source, Default::default())
+            .model_graph(source, weights)
             .device(DevicePreference::Explicit {
                 device_type: DeviceType::Rocm,
                 index: 0,
             })
             .build()?;
-        (session, None, None)
+        (session, None)
     };
     let plan = session
         .heterogeneous_plan()
@@ -316,6 +316,7 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
     let mut lane = session.execution_lane();
     let (trace, events) = nxrt_tracer::TraceContext::in_memory();
     trace.set_enabled(true);
+    let mut retained = None;
     for (run, values) in [[-1_f32, 4.], [9., -2.], [-3., 5.]].into_iter().enumerate() {
         let _span = trace.span("test.default_mixed_rocm_lane", "test");
         let input = Tensor::from_f32(&[2], &values)?;
@@ -330,13 +331,18 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
         assert_eq!(outputs[1].shape, [1, 2]);
         assert_eq!(outputs[1].to_vec_f32(), values.map(|x| -x.abs()));
         assert_eq!(outputs[2].to_vec_f32(), values);
-        if let Some(reference) = &mut reference {
-            let expected = reference.run(&[("x", &input)])?;
-            assert_eq!(outputs.len(), expected.len());
-            for (device, cpu) in outputs.iter().zip(&expected) {
-                assert_eq!(device.shape, cpu.shape);
-                assert_eq!(device.as_bytes(), cpu.as_bytes());
-            }
+        let expected = reference.run(&[("x", &input)])?;
+        assert_eq!(outputs.len(), expected.len());
+        for (device, cpu) in outputs.iter().zip(&expected) {
+            assert_eq!(device.shape, cpu.shape);
+            assert_eq!(device.as_bytes(), cpu.as_bytes());
+        }
+        if run == 0 {
+            let expected: Vec<_> = expected
+                .iter()
+                .map(|output| output.as_bytes().to_vec())
+                .collect();
+            retained = Some((outputs, expected));
         }
         assert_eq!(
             lane.captured_device_sequence_count(),
@@ -360,6 +366,10 @@ fn check_rocm_device_host_device(ordered: bool) -> Result<(), Box<dyn std::error
     drop(session);
     if let Some(ledger) = ledger {
         assert_eq!(ledger.used(nxrt_memory_api::Tier::Device), 0);
+    }
+    let (outputs, expected) = retained.expect("retain the first mixed invocation's outputs");
+    for (output, expected) in outputs.iter().zip(&expected) {
+        assert_eq!(output.as_bytes(), expected);
     }
     Ok(())
 }
