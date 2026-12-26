@@ -584,7 +584,7 @@ impl KvRowRegion {
                                     }
                                 }
                                 RowTerm::Linear(slopes) => KvScore::Linear { slopes, visible },
-                                RowTerm::SameChunk(size) => KvScore::SameChunk {
+                                RowTerm::SameChunk { size, .. } => KvScore::SameChunk {
                                     size: *size,
                                     visible,
                                 },

@@ -2,10 +2,19 @@
 use super::*;
 use nxrt_ir::state::{KvAttentionOptions, KvVisibility, NativeKvInput};
 
+const EDGE: usize = 32 * 1024;
+
+#[derive(Clone, Copy)]
 enum Scores {
     Plain,
-    Explicit { shared_bias: bool },
-    SameChunk,
+    Explicit {
+        shared_bias: bool,
+    },
+    Chunks {
+        size: usize,
+        global: bool,
+        holes: bool,
+    },
 }
 
 fn region_with(
@@ -31,6 +40,27 @@ fn region_with(
     let v = row("v", 1)?;
     let next = past.append(&mut g.ops(), &k, &v)?;
     let length = g.symbol("length")?;
+    let chunk = if let Scores::Chunks { size, holes, .. } = scores {
+        let keep = if holes {
+            Some(g.input(
+                "keep",
+                DataType::Bool,
+                vec![1.into(), 2.into(), 1.into(), length],
+            )?)
+        } else {
+            None
+        };
+        Some(
+            nxrt_mobius::nn::ChunkedAttentionMask::new(size)?.same_chunk_for_history(
+                &mut g.ops(),
+                &q,
+                &next,
+                keep.as_ref(),
+            )?,
+        )
+    } else {
+        None
+    };
     for i in 0..2 {
         let rule = KvAttentionOptions {
             visibility: KvVisibility {
@@ -43,15 +73,8 @@ fn region_with(
         };
         let mask = match scores {
             Scores::Plain => None,
-            Scores::SameChunk if i == 1 => None,
-            Scores::SameChunk => Some(
-                nxrt_mobius::nn::ChunkedAttentionMask::new(3)?.same_chunk_for_history(
-                    &mut g.ops(),
-                    &q,
-                    &next,
-                    None,
-                )?,
-            ),
+            Scores::Chunks { global: true, .. } if i == 1 => None,
+            Scores::Chunks { .. } => chunk.clone(),
             Scores::Explicit { shared_bias } => {
                 let (name, dtype) = [("keep", DataType::Bool), ("bias", DataType::Float32)][i];
                 let heads = if i == 1 && shared_bias {
@@ -69,9 +92,9 @@ fn region_with(
     let graph = g.finish()?;
     let input = NativeKvInput {
         input: graph.inputs()[0],
-        capacity: 64.try_into()?,
+        capacity: (EDGE + 1).try_into()?,
     };
-    if matches!(scores, Scores::SameChunk) {
+    if matches!(scores, Scores::Chunks { .. }) {
         // Computed rules use the invocation proof for their helper nodes.
         let plan =
             nxrt_ir::state::NativeStateGraph::new(graph, &[input]).map_err(anyhow::Error::msg)?;
@@ -196,19 +219,283 @@ fn exercise_policies(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Re
 }
 
 #[test]
-fn computed_rules_decline_before_replica_allocation() -> anyhow::Result<()> {
-    let (store, _) = setup()?;
-    let region = region_with([None; 2], [1.; 2], [None; 2], Scores::SameChunk)?;
-    let error = store
-        .compile_bound_rows(LAYOUT, region, InferenceSession::builder(), 0, false)
-        .err()
-        .expect("no lowering for computed rules in this bridge");
-    let message = error.to_string();
-    assert!(
-        message.contains("SameChunk") && message.contains("InvocationSession"),
-        "{message}"
+fn two_slots_span_a_32k_boundary() -> anyhow::Result<()> {
+    use nxrt_engine::native_decode::PagedChunk;
+    let store = PagedKvStore::new(PagedKvCache::new_with_tensor_config(
+        PageTensorConfig {
+            num_layers: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            page_size: 16,
+            dtype: KvDType::F32,
+        },
+        EDGE / 16 + 2,
+    ))?;
+    let seed = region_with([Some(0); 2], [1.; 2], [None; 2], Scores::Plain)?;
+    let session = store.bind(
+        StateProgram::select(seed, &[&CpuExecutionProvider::new()?])?
+            .program
+            .unwrap(),
     );
-    assert_eq!(store.live_page_counts()?, (0, 0));
+    let head = store.start()?;
+    let row = [
+        ("q", &[0.; 4][..]),
+        ("k", &[0.; 2][..]),
+        ("v", &[1., -1.][..]),
+    ];
+    let pin = session
+        .bind_batch(&[PagedChunk {
+            handle: &head,
+            expected: &head.version()?,
+            steps: &vec![KvRowInputs::unmasked(&row); EDGE - 1],
+        }])?
+        .stage()?
+        .pop()
+        .unwrap()
+        .staged?
+        .publish_prefix((EDGE - 1).try_into()?)?;
+    let region = region_with(
+        [None, Some(1)],
+        [1.; 2],
+        [None; 2],
+        Scores::Chunks {
+            size: 16,
+            global: false,
+            holes: false,
+        },
+    )?;
+    let mut reader = store.compile_bound_rows(
+        ReplicaLayout {
+            blocks: EDGE / 16 + 2,
+            blocks_per_sequence: EDGE / 16 + 1,
+            ..LAYOUT
+        },
+        region,
+        InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+        632,
+        false,
+    )?;
+    let values = [[17., -17.], [7., -7.]];
+    let rows = values.each_ref().map(|v| [row[0], row[1], ("v", &v[..])]);
+    let (mut staged, writes) = reader.stage_chunks([(
+        reserve(&head),
+        rows.each_ref().map(|r| KvRowInputs::unmasked(r)),
+    )])?;
+    let pending = staged.pop().unwrap();
+    assert_eq!(writes.pages, 2);
+    assert_eq!(writes.kv_bytes, 17 * 16);
+    // Uniform scores. The last query of a chunk sees 16 or 2 keys.
+    // The next query sees only itself despite sharing the final fork.
+    let both = |x: f32| vec![x, -x, x, -x];
+    assert_eq!(
+        pending.contexts(),
+        &[vec![both(2.), both(9.)], vec![both(7.), both(7.)]]
+    );
+    let accepted = pending.publish_prefix(1.try_into()?)?;
+    assert_eq!(accepted.get().rows(), EDGE);
+    assert_eq!(pin.get().rows(), EDGE - 1);
+    assert_eq!(store.live_page_counts()?, (EDGE / 16 + 1, EDGE / 16 - 1));
+    Ok(())
+}
+
+#[test]
+fn projected_pages_preserve_logical_history() -> anyhow::Result<()> {
+    projected_pages(None)
+}
+
+#[test]
+#[ignore = "requires exclusive Drift Metal placement"]
+fn metal_projected_pages_preserve_logical_history() -> anyhow::Result<()> {
+    projected_pages(Some(metal()?))
+}
+
+fn projected_pages(plugin: Option<Arc<PluginExecutionProvider>>) -> anyhow::Result<()> {
+    let (store, cpu) = setup()?;
+    let head = store.start()?;
+    for token in 1..=31 {
+        append(&cpu, &head, token as f32)?;
+    }
+    let prefix = head.pin()?;
+    let placement = || match &plugin {
+        Some(ep) => InferenceSession::builder().execution_provider(ep.clone()),
+        None => InferenceSession::builder().device(nxrt_session::DevicePreference::Cpu),
+    };
+    let rows = [32., 33.].map(|x| [x, 1.]);
+    let values = [32., 33.].map(|x| [x, -x]);
+    let inputs: [_; 2] =
+        std::array::from_fn(|i| [("q", &[0.; 4][..]), ("k", &rows[i]), ("v", &values[i])]);
+    // On each head, give the old pages and the two live pages different
+    // patterns. The second head of the last query is fully masked.
+    let keeps = [32, 33].map(|n| {
+        let mut bits = vec![0; n * 2];
+        bits[n - 1] = 1;
+        bits[2 * n - 2] = 1;
+        bits
+    });
+    let biases = [32, 33].map(|n| {
+        let mut values = vec![f32::NEG_INFINITY; n];
+        values[n - 1] = 0.;
+        values
+    });
+    let masks: [_; 2] = std::array::from_fn(|i| {
+        [
+            ("keep", KvRowMask::Boolean([1, 2, 1, 32 + i], &keeps[i])),
+            ("bias", KvRowMask::Additive([1, 1, 1, 32 + i], &biases[i])),
+        ]
+    });
+    // Both queries share one final history but need different slices.
+    // A global sibling must retain the first page, even for aligned chunks.
+    for (scores, left, width, mask_count) in [
+        (Scores::Plain, [Some(2), Some(0)], 2, 0),
+        (
+            Scores::Chunks {
+                size: 16,
+                global: false,
+                holes: false,
+            },
+            [None, Some(1)],
+            1,
+            0,
+        ),
+        (
+            Scores::Chunks {
+                size: 3,
+                global: false,
+                holes: false,
+            },
+            [None, Some(1)],
+            2,
+            0,
+        ),
+        (
+            Scores::Chunks {
+                size: 16,
+                global: false,
+                holes: true,
+            },
+            [None, Some(1)],
+            1,
+            1,
+        ),
+        (
+            Scores::Chunks {
+                size: 16,
+                global: true,
+                holes: false,
+            },
+            [None; 2],
+            3,
+            0,
+        ),
+        (
+            Scores::Explicit { shared_bias: true },
+            [Some(2), Some(0)],
+            2,
+            2,
+        ),
+    ] {
+        let region = || region_with(left, [1., 0.5], [None; 2], scores);
+        let reference = store.bind(
+            StateProgram::select(region()?, &[&CpuExecutionProvider::new()?])?
+                .program
+                .unwrap(),
+        );
+        let feeds: [_; 2] = std::array::from_fn(|i| KvRowInputs {
+            rows: &inputs[i],
+            masks: &masks[i][..mask_count],
+        });
+        let layout = ReplicaLayout {
+            blocks: width.max(2),
+            blocks_per_sequence: width,
+            ..LAYOUT
+        };
+        for bound in [false, true] {
+            let mut reader = if bound {
+                // A large caller ceiling must not reserve full-capacity masks
+                // or page pools for a provably bounded reader.
+                let ceiling = if width == 3 {
+                    layout
+                } else {
+                    ReplicaLayout {
+                        blocks: 2048,
+                        blocks_per_sequence: 2048,
+                        ..LAYOUT
+                    }
+                };
+                let limit = if width == 1 && mask_count == 0 {
+                    632
+                } else {
+                    2048
+                };
+                store.compile_bound_rows(ceiling, region()?, placement(), limit, false)?
+            } else {
+                store
+                    .host_replica(layout, &HostTensorAllocator::standalone())?
+                    .compile_rows(region()?, placement())?
+            };
+            let head = prefix.fork();
+            let branch = prefix.fork();
+            let (mut chunks, writes) = reader.stage_chunks([(reserve(&head), feeds)])?;
+            let chunk = chunks.pop().unwrap();
+            assert_eq!(writes.pages, width.max(2));
+            let copied = if width == 3 { 33 } else { 17 };
+            assert_eq!(writes.kv_bytes, copied * 16);
+            for (actual, feed) in chunk.contexts().iter().zip(feeds) {
+                let expected = reference.stage(reserve(&branch), feed)?.publish()?.contexts;
+                assert_eq!(actual.len(), 2);
+                for (got, want) in actual.iter().zip(expected) {
+                    assert_eq!(got.len(), 4);
+                    assert!(
+                        got.iter().zip(&want).all(|(x, y)| (x - y).abs() < 5e-5),
+                        "{got:?} vs {want:?}"
+                    );
+                }
+            }
+            if bound {
+                let stats = reader
+                    .binding_transfers()
+                    .collect::<std::collections::HashMap<_, _>>();
+                if width == 1 && mask_count == 0 {
+                    assert_eq!(stats["lengths"].host_upload_bytes, 16);
+                    assert!(!stats.contains_key("mask"));
+                }
+                if width == 2 && mask_count == 2 {
+                    assert_eq!(stats["mask"].host_upload_bytes, 2 * 2 * 32);
+                    assert_eq!(stats["mask1"].host_upload_bytes, 2 * 32 * 4);
+                }
+                if width == 3 {
+                    assert_eq!(stats["mask"].host_upload_bytes, 2 * 48);
+                    assert_eq!(stats["lengths"].host_upload_bytes, 16);
+                }
+            }
+            let accepted = chunk.publish_prefix(1.try_into()?)?;
+            assert_eq!(accepted.get().rows(), 32);
+            let full = accepted.get().export()?;
+            assert_eq!(full.layers[0].value[0], 1.);
+            assert_eq!(full.layers[0].value[62], 32.);
+            assert_eq!(prefix.get().rows(), 31);
+        }
+    }
+    let mut reader = store.compile_bound_rows(
+        LAYOUT,
+        region_with([Some(1), None], [1.; 2], [None; 2], Scores::Plain)?,
+        placement(),
+        2048,
+        false,
+    )?;
+    let before = store.live_page_counts()?;
+    let err = reader
+        .stage_chunks([(
+            reserve(&head),
+            inputs.each_ref().map(|r| KvRowInputs::unmasked(r)),
+        )])
+        .err()
+        .expect("global sibling needs three pages");
+    assert!(
+        err.to_string().contains("increase blocks_per_sequence"),
+        "{err:#}"
+    );
+    assert_eq!(store.live_page_counts()?, before);
     Ok(())
 }
 

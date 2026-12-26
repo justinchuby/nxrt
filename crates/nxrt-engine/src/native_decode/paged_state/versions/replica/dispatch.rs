@@ -4,8 +4,9 @@
 use super::super::super::{Candidate, geometry};
 use super::super::{PendingPagedChunk, PendingPagedStep};
 use super::bound::BoundPools;
-use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaLayout, ReplicaWrites};
+use super::{PagedHistory, PagedKvStore, PagedReplica, ReplicaInput, ReplicaLayout, ReplicaWrites};
 use anyhow::{Context, Result, ensure};
+use nxrt_ep_api::attention_window::AttentionWindow;
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, WeightRef,
     state::{
@@ -19,13 +20,14 @@ use nxrt_session::{
     InferenceSession, SessionBuilder, Tensor,
     state::{StateConflict, WriteTicket},
 };
-use std::{num::NonZeroUsize, sync::Arc};
+use std::{num::NonZeroUsize, ops::Range, sync::Arc};
 
 /// Explicit synchronous placement for one KV pair and a fixed total query count.
 /// The reader owns reusable scratch and replica slots, never a committed head.
 pub struct ReplicaRowSession {
     region: KvRowRegion,
     reader: RowReader,
+    ranges: Vec<Range<usize>>,
 }
 
 struct RowReader {
@@ -44,8 +46,60 @@ struct Policy {
     attention: KvAttentionOptions,
 }
 
+fn chunk_size(score: Option<KvScoreKind>) -> Option<NonZeroUsize> {
+    match score {
+        Some(KvScoreKind::SameChunk { size } | KvScoreKind::MaskedChunk { size, .. }) => Some(size),
+        _ => None,
+    }
+}
+
+/// Bound new allocations by the widest possible reader. A window can
+/// straddle two pages even when its token count fits in a single page.
+/// An aligned chunk starts on a page, so no extra leading page is needed.
+fn bounded_layout(
+    mut layout: ReplicaLayout,
+    region: &KvRowRegion,
+    page: usize,
+) -> Result<ReplicaLayout> {
+    layout.validate(page)?;
+    let width = region
+        .reader_options()
+        .map(|rule| {
+            let mut width = layout.blocks_per_sequence;
+            if let Some(left) = rule
+                .attention
+                .visibility
+                .left
+                .and_then(|n| usize::try_from(n).ok())
+            {
+                width = width.min(1 + left.div_ceil(page));
+            }
+            if let Some(size) = chunk_size(rule.score) {
+                let span = size.get();
+                let pages = if span.is_multiple_of(page) {
+                    span / page
+                } else {
+                    1 + (span - 1).div_ceil(page)
+                };
+                width = width.min(pages);
+            }
+            width
+        })
+        .max()
+        .unwrap_or(layout.blocks_per_sequence);
+    layout.blocks_per_sequence = width;
+    layout.blocks = layout.blocks.min(layout.batch * width);
+    Ok(layout)
+}
+
 impl Policy {
-    fn resolve(region: &KvRowRegion) -> Result<Vec<Self>> {
+    fn resolve(region: &KvRowRegion, page_size: usize) -> Result<Vec<Self>> {
+        // A page boundary enforces a chunk boundary only when every
+        // reader can drop the earlier pages. A global sibling prevents it.
+        let mut chunks = region.reader_options().map(|r| chunk_size(r.score));
+        let common_chunk = chunks.next().flatten().filter(|size| {
+            size.get().is_multiple_of(page_size) && chunks.all(|n| n == Some(*size))
+        });
         let mut policies = Vec::new();
         for rule in region.reader_options() {
             ensure!(
@@ -55,9 +109,12 @@ impl Policy {
             let heads = |shared| if shared { 1 } else { region.query_heads() };
             let mask = match rule.score {
                 None => None,
-                Some(KvScoreKind::Visibility { shared_heads }) => {
-                    Some((DataType::Bool, heads(shared_heads)))
-                }
+                Some(KvScoreKind::SameChunk { size }) if Some(size) == common_chunk => None,
+                Some(KvScoreKind::SameChunk { .. }) => Some((DataType::Bool, 1)),
+                Some(
+                    KvScoreKind::Visibility { shared_heads }
+                    | KvScoreKind::MaskedChunk { shared_heads, .. },
+                ) => Some((DataType::Bool, heads(shared_heads))),
                 Some(KvScoreKind::Additive { shared_heads }) => {
                     Some((DataType::Float32, heads(shared_heads)))
                 }
@@ -106,15 +163,20 @@ pub(super) struct Staged {
 }
 
 impl Staged {
-    fn fill(&mut self, rows: &[BoundKvRows<'_>], base: usize) -> Result<()> {
+    fn fill(
+        &mut self,
+        rows: &[BoundKvRows<'_>],
+        ranges: &[Range<usize>],
+        base: usize,
+    ) -> Result<()> {
         if matches!(self.source, Operand::Lengths) && base != 0 {
             return Ok(());
         }
         let bytes = self.tensor.unique_host_bytes_mut()?;
         match self.source {
             Operand::Lengths => {
-                for (dst, row) in bytes.chunks_exact_mut(8).zip(rows) {
-                    dst.copy_from_slice(&((row.prefix() + 1) as i64).to_le_bytes());
+                for (dst, range) in bytes.chunks_exact_mut(8).zip(ranges) {
+                    dst.copy_from_slice(&(range.len() as i64).to_le_bytes());
                 }
             }
             Operand::Query(index) => {
@@ -127,8 +189,8 @@ impl Staged {
             }
             Operand::Mask { index, heads } => {
                 let row_bytes = bytes.len() / rows.len();
-                for (dst, row) in bytes.chunks_exact_mut(row_bytes).zip(rows) {
-                    fill_mask(dst, heads, row.prefix() + 1, row.queries()[base + index])?;
+                for ((dst, row), range) in bytes.chunks_exact_mut(row_bytes).zip(rows).zip(ranges) {
+                    fill_mask(dst, heads, range, row.queries()[base + index])?;
                 }
             }
         }
@@ -138,18 +200,30 @@ impl Staged {
 
 /// Write the intersection directly into the reusable binding. A symbolic
 /// head axis reserves all heads, but a token may provide one broadcast row.
-fn fill_mask(dst: &mut [u8], heads: usize, length: usize, query: KvQueryRow<'_>) -> Result<()> {
-    let (lo, hi) = nxrt_ep_api::attention_window::AttentionWindow::kv_range(
-        query.options.visibility,
-        length,
-        1,
-    );
+fn fill_mask(
+    dst: &mut [u8],
+    heads: usize,
+    range: &Range<usize>,
+    query: KvQueryRow<'_>,
+) -> Result<()> {
+    let length = range.end;
+    let (start, end) = AttentionWindow::reader_range(&query, length, 1);
+    let (lo, hi) = (start - range.start, end - range.start);
     let rows = dst.chunks_exact_mut(dst.len() / heads);
     match query.score {
-        KvScore::Mask(KvRowMask::Boolean(_, visible)) => {
+        KvScore::SameChunk { visible: None, .. } => {
+            dst[..lo].fill(0);
+            dst[lo..hi].fill(1);
+            dst[hi..].fill(0);
+        }
+        KvScore::Mask(KvRowMask::Boolean(_, visible))
+        | KvScore::SameChunk {
+            visible: Some((_, visible)),
+            ..
+        } => {
             for (out, src) in rows.zip(visible.chunks_exact(length).cycle()) {
                 out[..lo].fill(0);
-                out[lo..hi].copy_from_slice(&src[lo..hi]);
+                out[lo..hi].copy_from_slice(&src[start..end]);
                 out[hi..].fill(0);
             }
         }
@@ -160,7 +234,7 @@ fn fill_mask(dst: &mut [u8], heads: usize, length: usize, query: KvQueryRow<'_>)
             for (out, src) in rows.zip(bias.chunks_exact(length).cycle()) {
                 let (words, _) = out.as_chunks_mut::<4>();
                 words[..lo].fill(hidden);
-                for (word, value) in words[lo..hi].iter_mut().zip(&src[lo..hi]) {
+                for (word, value) in words[lo..hi].iter_mut().zip(&src[start..end]) {
                     *word = value.to_le_bytes();
                 }
                 words[hi..].fill(hidden);
@@ -194,6 +268,8 @@ impl PagedReplica {
 
 impl PagedKvStore {
     /// Allocate persistent inputs and context on one selected executor.
+    /// Block counts are ceilings. Tighten them for proven local readers
+    /// before allocating pools, indices and explicit score bindings.
     /// The limit covers all input and output payloads, excluding workspace and
     /// Host staging. Optional capture runs after a successful eager warmup.
     pub fn compile_bound_rows(
@@ -204,6 +280,8 @@ impl PagedKvStore {
         binding_byte_limit: usize,
         try_capture: bool,
     ) -> Result<ReplicaRowSession> {
+        let page = self.read()?.cache().page_table.page_size;
+        let layout = bounded_layout(layout, &region, page)?;
         self.compile_reader(layout, region, builder, |session, ports| {
             Ok(Storage::Bindings(Box::new(BoundPools::new(
                 session,
@@ -226,7 +304,6 @@ impl PagedKvStore {
             region.appends(),
             "paged replica steps require an append, use InvocationSession for read-only attention"
         );
-        let policies = Policy::resolve(&region)?;
         ensure!(
             layout.queries == layout.batch,
             "paged row dispatch needs one table row per query, set batch and queries to the total token count"
@@ -237,6 +314,7 @@ impl PagedKvStore {
             (geometry(cache)?, cache.page_table.page_size)
         };
         layout.validate(size)?;
+        let policies = Policy::resolve(&region, size)?;
         let heads = region.query_heads();
         ensure!(
             heads > 0 && heads.is_multiple_of(layer.num_kv_heads),
@@ -271,6 +349,7 @@ impl PagedKvStore {
         let host = session.host_tensor_allocator()?;
         Ok(ReplicaRowSession {
             region,
+            ranges: Vec::new(),
             reader: RowReader {
                 storage: storage(&session, &ports)?,
                 store: Arc::downgrade(&self.0),
@@ -364,6 +443,7 @@ impl ReplicaRowSession {
         let cache = loan.cache();
         let capacity = self.reader.capacity;
         let mut rows = Vec::new();
+        self.ranges.clear();
         let mut members = Vec::new();
         // Validate the entire workload before the first fork. Every accepted
         // member consumes at least one of the compiled query rows.
@@ -375,12 +455,27 @@ impl ReplicaRowSession {
                 chunk.len() <= total - rows.len(),
                 "paged chunk {index} exceeds the {total} compiled query rows, reduce the batch"
             );
-            ensure!(
-                chunk.len() <= capacity.saturating_sub(base.length),
-                "paged row {index} would exceed {capacity} slots, increase blocks_per_sequence before appending"
-            );
             let start = rows.len();
             store.bind_chunk_rows(cache, &self.region, index, base, chunk, &mut rows)?;
+            // Every reader sees a suffix of this query's prefix, possibly
+            // with holes. Only skip whole pages excluded by every reader.
+            // Keep the logical coordinates for mask strides and chunk math.
+            let size = cache.page_table.page_size;
+            for (offset, row) in rows[start..].iter().enumerate() {
+                let end = row.prefix() + 1;
+                let first = row
+                    .queries()
+                    .iter()
+                    .map(|q| AttentionWindow::reader_range(q, end, 1).0)
+                    .min()
+                    .unwrap_or(0);
+                let range = first - first % size..end;
+                ensure!(
+                    range.len() <= capacity,
+                    "paged row {index} token {offset} needs rows {range:?} in {capacity} replica slots, increase blocks_per_sequence before appending"
+                );
+                self.ranges.push(range);
+            }
             // Dense fallback can multiply a hidden future value by zero.
             // A nonfinite suffix would then corrupt an earlier context.
             for (offset, row) in rows[start..].iter().enumerate().skip(1) {
@@ -428,7 +523,9 @@ impl ReplicaRowSession {
             });
         }
         drop(loan);
-        let writes = self.reader.dispatch(&store, &rows, &mut pending)?;
+        let writes = self
+            .reader
+            .dispatch(&store, &rows, &self.ranges, &mut pending)?;
         for step in &pending {
             step.ticket.ensure_active()?;
             ensure!(
@@ -448,17 +545,23 @@ impl RowReader {
         &mut self,
         store: &PagedKvStore,
         rows: &[BoundKvRows<'_>],
+        ranges: &[Range<usize>],
         pending: &mut [PendingPagedChunk],
     ) -> Result<ReplicaWrites> {
         let session = &mut self.session;
         let heads = rows[0].region().query_heads();
-        // Flatten queries onto the graph batch axis. Repeat only the table
-        // references. Replica placement deduplicates the physical pages.
+        // Each query projects its own range of the frozen fork. Placement
+        // deduplicates shared pages across queries and independent lineages.
         // The read graph never consumes write slots or sequence cursors.
         let inputs = pending
             .iter()
-            .flat_map(|p| {
-                std::iter::repeat_n(p.next.replica_input(NonZeroUsize::MIN), p.contexts.len())
+            .flat_map(|p| std::iter::repeat_n(&p.next, p.contexts.len()))
+            .zip(ranges)
+            .map(|(history, range)| ReplicaInput {
+                history,
+                queries: NonZeroUsize::MIN,
+                start: range.start,
+                end: range.end,
             })
             .collect::<Vec<_>>();
         enum Reader<'a> {
@@ -482,7 +585,7 @@ impl RowReader {
                 chunk.ticket.ensure_active()?;
             }
             for port in &mut self.staging {
-                port.fill(rows, base)?;
+                port.fill(rows, ranges, base)?;
             }
             let result;
             let failure = || {

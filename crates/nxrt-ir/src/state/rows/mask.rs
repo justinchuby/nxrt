@@ -77,9 +77,12 @@ pub enum KvScoreKind {
     /// Linear bias restricted by a broadcast Boolean visibility operand.
     MaskedLinear,
     /// Chronological keys in the trailing query's own chunk.
-    SameChunk,
+    SameChunk { size: NonZeroUsize },
     /// Same-chunk membership intersected with Boolean visibility.
-    MaskedChunk,
+    MaskedChunk {
+        size: NonZeroUsize,
+        shared_heads: bool,
+    },
     /// A coordinate rule, optionally intersected with compact key validity.
     Positions {
         rule: KvPositionRule<()>,
@@ -131,7 +134,10 @@ pub enum KvScore<'a> {
 
 pub(super) enum RowTerm {
     Linear(Box<[f32]>),
-    SameChunk(NonZeroUsize),
+    SameChunk {
+        size: NonZeroUsize,
+        shared_heads: bool,
+    },
     Positions {
         name: String,
         rule: KvPositionRule<Box<[f32]>>,
@@ -162,8 +168,11 @@ impl ScoreSource {
                 },
                 (RowTerm::Linear(_), false) => KvScoreKind::Linear,
                 (RowTerm::Linear(_), true) => KvScoreKind::MaskedLinear,
-                (RowTerm::SameChunk(_), false) => KvScoreKind::SameChunk,
-                (RowTerm::SameChunk(_), true) => KvScoreKind::MaskedChunk,
+                (RowTerm::SameChunk { size, .. }, false) => KvScoreKind::SameChunk { size: *size },
+                (RowTerm::SameChunk { size, shared_heads }, true) => KvScoreKind::MaskedChunk {
+                    size: *size,
+                    shared_heads: *shared_heads,
+                },
             }),
         }
     }
@@ -211,7 +220,13 @@ impl ScoreSource {
             None => None,
         };
         let term = match rule.term {
-            projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk(size.try_into().ok()?),
+            projection::ScoreTerm::SameChunk(size) => RowTerm::SameChunk {
+                size: size.try_into().ok()?,
+                shared_heads: match rule.visible {
+                    Some(id) => g.value(id).tensor_shape()?.get(1)?.as_static() == Some(1),
+                    None => true,
+                },
+            },
             projection::ScoreTerm::Positions(keys, rule) => {
                 if !inputs.contains(&keys) {
                     return None;
