@@ -80,6 +80,12 @@ fn used_names(graph: &Graph) -> HashSet<String> {
     graph
         .values()
         .values()
+        .chain(
+            graph
+                .subgraphs()
+                .values()
+                .flat_map(|body| body.values().values()),
+        )
         .filter_map(|v| v.name.clone())
         .collect()
 }

@@ -38,6 +38,9 @@ and forward RNN, GRU and LSTM cells. Each LSTM step returns H and C together.
 The same batch symbol
 binds the input, lengths and hidden fields. Use `NativeStateGraph::lower`
 for explicit tensor export. Keep the port map for the projected fields.
+Use [`OpBuilder::tensor_loop`](../../docs/architecture/STATE_OPERATORS.md#cancel-and-replay-a-graph-loop)
+between a bundle read and replacement to carry fixed-shape tensors through
+multiple steps and publish their final values together.
 
 For explicit tensor workflows use `tensor_recurrent_state_input` or
 `tensor_conv_history_input`, bind each successor once and call

@@ -3,7 +3,7 @@
 use nxrt_ir::DataType;
 use nxrt_loader::{Model, encode_model};
 use nxrt_mobius::builder::{GraphBuilder, Input, Limits, OpBuilder, Value};
-use nxrt_mobius::state::RngDistribution;
+use nxrt_mobius::state::{BundleField, BundleSpec, RngDistribution};
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
 use std::{error::Error, path::PathBuf};
 
@@ -19,7 +19,7 @@ fn builder() -> GraphBuilder {
 
 fn samples(dynamic: bool) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut g = builder();
-    let input = g.input("state", DataType::Uint32, vec![6.into()])?;
+    let input = g.rng_input("state")?;
     let like = if dynamic {
         let shape = vec![g.symbol("height")?, g.symbol("width")?];
         Some(g.input("like", DataType::Float32, shape)?)
@@ -28,8 +28,8 @@ fn samples(dynamic: bool) -> Result<Vec<u8>, Box<dyn Error>> {
     };
     let mut op = g.ops();
     let mut draw = |kind| match &like {
-        Some(x) => op.philox_draw_like(&input, x, kind),
-        None => op.philox_draw(&input, &[4], kind),
+        Some(x) => op.rng_draw_like(&input, x, kind),
+        None => op.rng_draw(&input, &[4], kind),
     };
     let (raw, _) = draw(RngDistribution::Raw)?;
     let (uniform, _) = draw(RngDistribution::Uniform)?;
@@ -37,9 +37,17 @@ fn samples(dynamic: bool) -> Result<Vec<u8>, Box<dyn Error>> {
     g.output("raw", &raw)?;
     g.output("uniform", &uniform)?;
     g.output("normal", &normal)?;
-    g.output("next", &next)?;
-    let component = g.finish_component()?;
-    Ok(encode_model(&Model::new(component.graph()))?)
+    g.rng_output("next", &next)?;
+    let graph = g.finish()?;
+    let ports = [(graph.inputs()[0], "state"), (graph.outputs()[3], "next")];
+    let mut export = nxrt_ir::state::NativeStateGraph::new(graph, &[])?.lower()?;
+    for (port, name) in ports {
+        export
+            .graph
+            .value_mut(export.bundle_ports[&port][0])
+            .set_name(Some(name.into()));
+    }
+    Ok(encode_model(&Model::new(&export.graph))?)
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
