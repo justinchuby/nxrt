@@ -15,14 +15,14 @@ use std::sync::Arc;
 /// A routed cover may have zero Native regions when all calls are opaque.
 pub(crate) struct SessionPlan {
     routes: Option<Box<RegionRouting>>,
-    native: smallvec::SmallVec<[Executor; 1]>,
+    native: smallvec::SmallVec<Executor, 1>,
     direct_memory_owner: Option<Arc<dyn ExecutionProvider>>,
 }
 
 impl SessionPlan {
     pub(crate) fn direct(exec: Executor) -> Self {
         Self {
-            native: smallvec::smallvec![exec],
+            native: smallvec::SmallVec::from([exec]),
             routes: None,
             direct_memory_owner: None,
         }
@@ -38,7 +38,7 @@ impl SessionPlan {
         }
     }
 
-    pub(crate) fn routed(native: smallvec::SmallVec<[Executor; 1]>, routes: RegionRouting) -> Self {
+    pub(crate) fn routed(native: smallvec::SmallVec<Executor, 1>, routes: RegionRouting) -> Self {
         Self {
             native,
             routes: Some(Box::new(routes)),

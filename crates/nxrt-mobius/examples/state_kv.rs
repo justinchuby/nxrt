@@ -1,5 +1,8 @@
 //! Author native KV once. Derive the tensor reference on explicit export.
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::{
+    DataType, Graph,
+    state::{KvAttentionOptions, KvVisibility},
+};
 use nxrt_loader::{Model, encode_model};
 use nxrt_metadata::StateAliasing;
 use nxrt_mobius::{
@@ -110,21 +113,42 @@ fn indexed(address: Address) -> Result<Graph, Box<dyn Error>> {
     };
     let valid = g.input("valid", DataType::Int64, vec![2.into()])?;
     let mask = g.kv_visibility_input("mask", &q, &cache)?;
-    let oldest;
-    let read = if circular {
-        oldest = g.input("oldest", DataType::Int64, vec![2.into()])?;
-        IndexedKvRead::Circular {
-            oldest: &oldest,
+    let bias = g.input(
+        "bias",
+        DataType::Float32,
+        vec![1.into(), 1.into(), 1.into(), 5.into()],
+    )?;
+    let oldest = circular
+        .then(|| g.input("oldest", DataType::Int64, vec![2.into()]))
+        .transpose()?;
+    let read = |options| match oldest.as_ref() {
+        Some(oldest) => IndexedKvRead::Circular {
+            oldest,
             valid_lengths: &valid,
-        }
-    } else {
-        IndexedKvRead::Prefix {
+            options,
+        },
+        None => IndexedKvRead::Prefix {
             valid_lengths: &valid,
-            options: Default::default(),
-        }
+            options,
+        },
     };
-    let y = g.ops().kv_indexed_attention(&q, &next, read, Some(&mask))?;
+    let local = KvAttentionOptions {
+        visibility: KvVisibility {
+            causal: true,
+            left: Some(1),
+            right: None,
+        },
+        scale: Some(0.25),
+        softcap: Some(2.0),
+    };
+    let y = g
+        .ops()
+        .kv_indexed_attention(&q, &next, read(Default::default()), Some(&mask))?;
+    let z = g
+        .ops()
+        .kv_indexed_attention(&q, &next, read(local), Some(&bias))?;
     g.output("context", &y)?;
+    g.output("local_context", &z)?;
     g.kv_output(&cache, &next)?;
     Ok(g.finish_component()?.into_parts().0)
 }

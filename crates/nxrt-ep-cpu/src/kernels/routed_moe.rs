@@ -187,11 +187,11 @@ impl<S: Semantics> RoutedMoe<S> {
         let metadata = inputs
             .iter()
             .map(|x| TensorMetadata::new(x.dtype, x.shape, !x.is_absent()))
-            .collect::<smallvec::SmallVec<[_; 8]>>();
+            .collect::<smallvec::SmallVec<_, 8>>();
         let facts = outputs
             .iter()
             .map(OutputMetadata::from_view)
-            .collect::<smallvec::SmallVec<[_; 1]>>();
+            .collect::<smallvec::SmallVec<_, 1>>();
         let g = Geometry::new(self, &metadata, &facts)?;
         if g.tokens == 0 {
             return self.validate_empty(inputs, &outputs[0], &g);

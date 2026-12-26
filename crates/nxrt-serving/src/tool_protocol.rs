@@ -90,8 +90,8 @@ impl ToolProtocol {
         request: &ChatCompletionRequest,
     ) -> Result<ToolOutputConstraint, ToolProtocolError> {
         match self.0 {
-            // Match request_policy and the channel parser. A structured
-            // final disables tools even when tool_choice would force a call.
+            // Match request_policy: a structured final disables the tools channel,
+            // even when the caller also supplied a required tool choice.
             ParsedToolProtocol::ChannelXmlV1 if request.response_schema().is_some() => {
                 Ok(ToolOutputConstraint::Unchanged)
             }

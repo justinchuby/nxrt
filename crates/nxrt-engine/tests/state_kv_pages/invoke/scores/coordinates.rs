@@ -127,7 +127,8 @@ fn check_reader(kind: KvPositionRule<()>, padding: bool) -> anyhow::Result<()> {
         region.reader_options().next().unwrap().score,
         Some(KvScoreKind::Positions {
             rule: kind,
-            masked: padding
+            masked: padding,
+            shared_heads: !matches!(kind, KvPositionRule::Distance(_)),
         })
     );
     let counts = StoreCounts::chunks();

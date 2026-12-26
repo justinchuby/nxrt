@@ -119,11 +119,11 @@ impl MeanVarianceNormalization {
         let metadata = inputs
             .iter()
             .map(|x| TensorMetadata::new(x.dtype, x.shape, !x.is_absent()))
-            .collect::<smallvec::SmallVec<[_; 1]>>();
+            .collect::<smallvec::SmallVec<_, 1>>();
         let facts = outputs
             .iter()
             .map(OutputMetadata::from_view)
-            .collect::<smallvec::SmallVec<[_; 1]>>();
+            .collect::<smallvec::SmallVec<_, 1>>();
         let geometry = self.geometry(&metadata, &facts)?;
         let direct = Self::direct(
             &inputs[0],

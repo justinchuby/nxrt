@@ -305,6 +305,7 @@ pub use vision::qwen4_vision::{
     import_qwen4_vision_checkpoint,
 };
 pub use vision::sam3::import_sam3_tracker_frame_readout_checkpoint;
+pub use vision::sam3::prepare_sam3_video_memory_masks;
 pub use vision::sam3::{
     ImportedSam3BoxEmbedding, ImportedSam3Vision, ImportedSam3Vit, ImportedSam3VitPatchStem,
     import_sam3_box_embedding_checkpoint, import_sam3_tracker_video_vision_checkpoint,
@@ -347,6 +348,26 @@ pub use vision::sam3::{
     import_sam3_tracker_memory_mask_checkpoint, import_sam3_tracker_pointer_packing_checkpoint,
     import_sam3_tracker_pointer_projection_checkpoint, import_sam3_tracker_prompts_checkpoint,
     import_sam3_tracker_video_override_pointer_gate_checkpoint,
+};
+pub use vision::sam3::{
+    Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
+    Sam3VideoAssociator, Sam3VideoDetection, Sam3VideoDetectionFilter,
+    import_sam3_video_associator, import_sam3_video_detection_filter,
+};
+pub use vision::sam3::{
+    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
+    import_sam3_video_frame_planner,
+};
+pub use vision::sam3::{
+    Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,
+    import_sam3_video_lifecycle,
+};
+pub use vision::sam3::{
+    Sam3VideoNewObject, Sam3VideoReconditioningMask, Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner,
+    import_sam3_video_update_planner,
+};
+pub use vision::sam3::{
+    Sam3VideoOcclusionPolicy, Sam3VideoOcclusionUpdate, import_sam3_video_occlusion_policy,
 };
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{

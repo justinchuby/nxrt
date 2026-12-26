@@ -251,9 +251,10 @@ runs it after the source directory has been deleted.
    `cache_specs(batch)` to get actual participating layers in forward order.
    The context, layer, heads and separate key and value widths must match.
 2. Choose append KV with a shared symbolic past length or indexed KV with
-   contiguous absolute positions and the declared capacity. Indexed KV
-   requires unpadded full attention, equal K/V widths and default scale.
-   A single forward uses one addressing policy. Use
+   contiguous absolute positions and the declared capacity. Linear indexed
+   readers use append-order causality and can apply their own window, scale
+   and softcap. Use append KV for learned sinks. A single forward uses one
+   addressing policy. Use
    `position_history_input` for a mask that needs prior coordinates.
 3. Pass `Vec<KvCache>` into `DenseInputs`. Bind returned versions to the
    original declarations with `kv_output` and `PositionHistory::bind`.
@@ -263,6 +264,19 @@ runs it after the source directory has been deleted.
 4. Finish the component and use `bind_weights` to give the graph to a
    keyed loader while preserving the authored interface. Supply the retained
    owner to `ModelAssembly`. Binding, assembly and export require no session.
+
+For key visibility, call `lowered.forward_with_padding(op, inputs, &keep)?`.
+Pass Boolean or INT32/INT64 rows where zero hides a key. An append bank
+uses [batch, past + query]. A linear indexed bank uses [batch, capacity].
+Its writers still advance over hidden slots. Each layer intersects the
+shared [batch, 1, 1, capacity] view with its own causal window and the
+written prefix. For example, after writing slots 4 and 5, hiding slot 4
+leaves slot 5 at position 5. The next write starts at 6.
+
+Use this composition API to bind slots explicitly. The generated decoder
+step's optional mask only covers past + query rows. For one sequence,
+the [fixed read optimization](STATE_OPERATORS.md#linear-and-circular-kv-snapshots)
+can shorten all readers without changing feedback ports.
 
 ### Who owns a state fact?
 
@@ -509,6 +523,22 @@ The same optional key padding works with position causality, prefix windows
 and distance bias. It indexes keys in storage order, including past rows.
 Hiding a row leaves its coordinate and its place in the history unchanged.
 See [the compact coordinate reader](STATE_OPERATORS.md#explicit-position-history).
+
+When building a GGUF decoder with `build_with_history_and_hybrid_extras`,
+choose `AppendHistory` according to what the next call can observe.
+
+* `Full { mask_input: None }` keeps every append row. Engine uses this for
+  unpadded Host token steps that would otherwise pass all ones. At 32,768
+  keys and batch one this removes a 256 KiB INT64 input and its Boolean
+  conversion from the graph. The input buffer could previously be reused.
+* `Full { mask_input: Some(name) }` keeps the same rows and binds explicit
+  key validity, for example for device replay or a specialized plugin port.
+* `AllowLocal` permits an unpadded task to return a shorter suffix only
+  when all readers can use it. For example, a Gemma 4 layer with a local
+  window must keep the entire bank if a later global layer shares its KV.
+
+Each reader still applies its own visibility rule. Indexed banks and
+recurrent steps have separate validity and update contracts.
 
 For causal chunks, use `CausalMaskPolicy::Chunked { chunk_size }` on
 the participating layers. A chunk is aligned to chronological key zero.

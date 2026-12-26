@@ -3,18 +3,18 @@
 use crate::ProcessorAllocationScope;
 use crate::config::GenerateOptions;
 use crate::logits::{ProcessorContext, TokenId};
-use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha12Rng;
 
 /// Per-request random state used only by categorical sampling.
 #[derive(Clone)]
 pub(crate) struct SamplingRng {
-    rng: StdRng,
+    rng: ChaCha12Rng,
 }
 
 impl SamplingRng {
     pub(crate) fn new(seed: Option<u64>) -> Self {
-        let rng = seed.map_or_else(StdRng::from_os_rng, StdRng::seed_from_u64);
+        let rng = seed.map_or_else(rand::make_rng, ChaCha12Rng::seed_from_u64);
         Self { rng }
     }
 

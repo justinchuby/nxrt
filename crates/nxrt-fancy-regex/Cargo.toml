@@ -32,11 +32,11 @@ default-features = false
 features = ["alloc", "syntax", "meta", "nfa", "dfa", "hybrid"]
 
 [dependencies.regex-syntax]
-version = "=0.8.11"
+version = "0.8.12"
 default-features = false
 
 [dependencies.bit-set]
-version = "0.8"
+version = "0.11"
 default-features = false
 
 [dev-dependencies]

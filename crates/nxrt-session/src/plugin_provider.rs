@@ -1897,7 +1897,7 @@ impl TensorBodyKernel {
         &self,
         inputs: &[nxrt_ep_api::TensorView<'a>],
         outputs: usize,
-    ) -> nxrt_ep_api::Result<smallvec::SmallVec<[nxrt_ep_api::TensorView<'a>; 8]>> {
+    ) -> nxrt_ep_api::Result<smallvec::SmallVec<nxrt_ep_api::TensorView<'a>, 8>> {
         if inputs.len() != self.input_count || outputs != self.output_order.len() {
             return Err(EpError::KernelFailed(format!(
                 "plugin tensor body expected {} input and {} output slots, got {} and {outputs}; preserve the compiled runtime boundary",
@@ -1974,7 +1974,7 @@ impl nxrt_ep_api::Kernel for TensorBodyKernel {
         let workspace = kernel_execution_context.workspace();
 
         let inputs = self.inputs(inputs, requested.len())?;
-        let requested: smallvec::SmallVec<[_; 4]> = self
+        let requested: smallvec::SmallVec<_, 4> = self
             .output_order
             .iter()
             .map(|&slot| requested[slot])

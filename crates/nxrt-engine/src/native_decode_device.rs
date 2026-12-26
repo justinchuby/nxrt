@@ -111,10 +111,10 @@ impl NativeDecodeDevice {
         }
     }
 
-    /// Whether this decode session route supplies the host-bound `valid_tokens`
-    /// step input used by padded recurrent/QSA prefill buckets.
+    /// Host steps supply only valid append keys. Padded recurrent/QSA
+    /// buckets carry their accepted prefix in a separate `valid_tokens` input.
     #[must_use]
-    pub(crate) fn admits_host_valid_tokens(&self) -> bool {
+    pub(crate) fn uses_host_step_inputs(&self) -> bool {
         match self {
             NativeDecodeDevice::Cpu
             | NativeDecodeDevice::HybridExperts { .. }

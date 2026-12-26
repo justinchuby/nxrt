@@ -152,7 +152,7 @@ impl HubClient {
         );
         if let Some(expected) = sha256 {
             ensure!(
-                format!("{:x}", Sha256::digest(&bytes)) == expected,
+                hex::encode(Sha256::digest(&bytes)) == expected,
                 "package index {:?} failed its LFS SHA-256 check; restore the immutable repository file",
                 file.rfilename
             );
@@ -580,7 +580,7 @@ pub mod fixtures {
             .iter()
             .map(|(name, bytes)| {
                 serde_json::json!({"rfilename":name,"size":bytes.len(),"lfs":{
-                    "size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))
+                    "size":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))
                 }})
             })
             .collect::<Vec<_>>();

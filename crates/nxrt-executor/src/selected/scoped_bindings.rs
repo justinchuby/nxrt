@@ -336,7 +336,7 @@ impl<'exec, 'input, Source> BindingScope<'exec, 'input, Source> {
     fn bind_host_inputs(
         &mut self,
         inputs: &'input [(&'input str, crate::HostTensorRef<'input>)],
-    ) -> Result<SmallVec<[(&'input str, crate::HostTensorRef<'input>); 8]>> {
+    ) -> Result<SmallVec<(&'input str, crate::HostTensorRef<'input>), 8>> {
         self.bindings.host_inputs = inputs;
         // Staged views have no loan slot. Only that fallback needs a set.
         let mut staged = FastSet::default();
@@ -451,7 +451,7 @@ impl<'exec, 'input, Source> BindingScope<'exec, 'input, Source> {
                 outputs.len(),
             )));
         }
-        let mut ranges: SmallVec<[std::ops::Range<usize>; 8]> = SmallVec::new();
+        let mut ranges: SmallVec<std::ops::Range<usize>, 8> = SmallVec::new();
         for (slot, (&id, output)) in graph_outputs.iter().zip(outputs).enumerate() {
             let value = self.executor.graph.value(id);
             let invalid = |reason| EpError::InvalidTensorView {
@@ -765,7 +765,7 @@ impl Executor {
         }
         // An earlier region can also supply managed strings. Keep those
         // as tensors and stage only the Host views that could not be lent.
-        let mut staged = SmallVec::<[(&str, RegionFeed<'_>); 8]>::from_slice(feeds);
+        let mut staged = SmallVec::<(&str, RegionFeed<'_>), 8>::from(feeds);
         staged.extend(
             copied
                 .iter()
@@ -784,8 +784,8 @@ impl Executor {
         }
         let mut scope = BindingScope::new(self, (inputs, captures));
         scope.bindings.parent_sources = Some(captures.source);
-        let mut bound: SmallVec<[ValueId; 16]> = SmallVec::new();
-        let mut copied: SmallVec<[(&str, &Tensor); 8]> = SmallVec::new();
+        let mut bound: SmallVec<ValueId, 16> = SmallVec::new();
+        let mut copied: SmallVec<(&str, &Tensor), 8> = SmallVec::new();
         for &(name, tensor) in inputs {
             if tensor.dtype.bit_size() != 0
                 && tensor.device().is_host_accessible()

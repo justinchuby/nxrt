@@ -185,7 +185,7 @@ pub(super) fn workspace_input_metadata<'a>(
     inputs: &[Option<ValueId>],
     views: &[TensorView<'a>],
     weights: &'a HashMap<ValueId, WeightHandle>,
-) -> SmallVec<[TensorMetadata<'a>; 16]> {
+) -> SmallVec<TensorMetadata<'a>, 16> {
     views
         .iter()
         .enumerate()
@@ -216,10 +216,7 @@ pub(super) fn refill_contiguous_strides(strides: &mut Vec<i64>, shape: &[usize])
     Ok(())
 }
 
-fn refill_contiguous_strides_inline(
-    strides: &mut SmallVec<[i64; 6]>,
-    shape: &[usize],
-) -> Result<()> {
+fn refill_contiguous_strides_inline(strides: &mut SmallVec<i64, 6>, shape: &[usize]) -> Result<()> {
     let plan = nxrt_ir::ContiguousStridePlan::new(shape)?;
     strides.resize(shape.len(), 0);
     plan.write(strides)?;
@@ -1156,7 +1153,7 @@ impl Executor {
             // Only offer storage that we can move into the live buffer table.
             // Existing backing (including aliases and external bindings) must
             // retain its own allocation and publication contract.
-            let fresh: SmallVec<[bool; 16]> = node
+            let fresh: SmallVec<bool, 16> = node
                 .outputs()
                 .iter()
                 .map(|slot| {
@@ -1300,7 +1297,7 @@ impl Executor {
             return Ok(());
         }
         if graph_kernel && output_shapes.len() != outputs.len() {
-            let metadata: SmallVec<[TensorMetadata<'_>; 16]> = in_infos
+            let metadata: SmallVec<TensorMetadata<'_>, 16> = in_infos
                 .iter()
                 .map(|info| {
                     TensorMetadata::new(
@@ -1481,7 +1478,7 @@ impl Executor {
                     .and_then(|value| value.strides.as_deref())
             {
                 strides.clear();
-                strides.extend_from_slice(fixed);
+                strides.extend(fixed);
             } else {
                 refill_contiguous_strides_inline(strides, shape)?;
             }
@@ -1540,7 +1537,7 @@ impl Executor {
         external: &ExternalBindings<'_>,
     ) -> Result<Vec<Vec<usize>>> {
         let node = self.graph.node(node_id);
-        let mut elem_shape: SmallVec<[usize; 6]> = SmallVec::new();
+        let mut elem_shape: SmallVec<usize, 6> = SmallVec::new();
         if let Some(res) = resolve_runtime_elementwise_into(node, input_shapes, &mut elem_shape) {
             res.map_err(|_| {
                 let node_name = if node.name.is_empty() {
@@ -1678,7 +1675,7 @@ impl Executor {
                     node.op_type.as_str(),
                     "Reshape" | "Slice" | "Unsqueeze" | "Squeeze" | "Expand" | "Tile"
                 );
-            let input_values: SmallVec<[Option<Vec<i64>>; 6]> = if gqa_present_capacity_bound
+            let input_values: SmallVec<Option<Vec<i64>>, 6> = if gqa_present_capacity_bound
                 || skip_all_i64
             {
                 SmallVec::new()
@@ -1710,7 +1707,7 @@ impl Executor {
                     })
                     .collect()
             };
-            let input_float_values: SmallVec<[Option<Vec<f64>>; 6]> = inputs
+            let input_float_values: SmallVec<Option<Vec<f64>>, 6> = inputs
                 .iter()
                 .enumerate()
                 .map(|(i, v)| {
@@ -1865,7 +1862,7 @@ impl Executor {
         has_lazy_bindings: bool,
         capabilities: &ExecutionProviderCapabilities,
         mapping_source: &'source dyn MmapRegionSource,
-    ) -> Result<(Vec<InInfo>, SmallVec<[LazyInputBinding<'source>; 16]>)> {
+    ) -> Result<(Vec<InInfo>, SmallVec<LazyInputBinding<'source>, 16>)> {
         let mut weight_bindings = SmallVec::new();
         if in_infos.len() < inputs.len() {
             in_infos.resize_with(inputs.len(), || InInfo {
@@ -2338,7 +2335,7 @@ fn build_output_bindings<'o>(
     buffers: &mut FastMap<ValueId, DeviceBuffer>,
     outputs: &[ValueId],
     output_shapes: &'o [Vec<usize>],
-    out_strides: &'o [SmallVec<[i64; 6]>],
+    out_strides: &'o [SmallVec<i64, 6>],
     output_dtypes: &[DataType],
     external: &ExternalBindings<'_>,
 ) -> Result<Vec<TensorMut<'o>>> {
@@ -2361,7 +2358,7 @@ fn build_output_bindings_into<'o>(
     buffer_logical_lens: &FastMap<ValueId, usize>,
     outputs: &[ValueId],
     output_shapes: &'o [Vec<usize>],
-    out_strides: &'o [SmallVec<[i64; 6]>],
+    out_strides: &'o [SmallVec<i64, 6>],
     output_dtypes: &[DataType],
     external: &ExternalBindings<'_>,
     mut outs: Vec<TensorMut<'o>>,
@@ -2422,8 +2419,8 @@ fn kernel_input_views<'a>(
     mat: &'a MaterializedInputs,
     node: &Node,
     external: &'a ExternalBindings<'a>,
-) -> Result<SmallVec<[TensorView<'a>; 16]>> {
-    let mut views: SmallVec<[TensorView; 16]> = SmallVec::with_capacity(in_infos.len());
+) -> Result<SmallVec<TensorView<'a>, 16>> {
+    let mut views: SmallVec<TensorView, 16> = SmallVec::with_capacity(in_infos.len());
     for (i, info) in in_infos.iter().enumerate() {
         if !info.present {
             views.push(TensorView::absent(info.dtype));
@@ -3165,7 +3162,7 @@ impl KernelDispatchContext<'_> {
         let execution = {
             let _s = phase_span!("exec_kernel.compute");
             let workspace = if kernel.uses_workspace() {
-                let output_metadata: SmallVec<[OutputMetadata<'_>; 8]> =
+                let output_metadata: SmallVec<OutputMetadata<'_>, 8> =
                     outs.iter().map(OutputMetadata::from_view).collect();
                 Some(self.prepare_kernel_workspace(
                     compiled,
@@ -3327,7 +3324,7 @@ pub(super) fn record_bound_present_input_shapes(
 pub(super) fn unresolved_output_metadata(
     node: &Node,
     graph: &Graph,
-) -> SmallVec<[OutputMetadata<'static>; 8]> {
+) -> SmallVec<OutputMetadata<'static>, 8> {
     node.outputs()
         .iter()
         .map(|slot| match slot {
@@ -3366,7 +3363,7 @@ mod output_binding_tests {
             },
         );
         let shapes = [vec![2]];
-        let strides = [smallvec::smallvec![2]];
+        let strides = [smallvec::SmallVec::from([2])];
         let mut buffers = FastMap::default();
         let mut views = build_output_bindings(
             &mut buffers,
@@ -3404,7 +3401,7 @@ mod output_binding_tests {
                 .map(|(value, buffer)| (*value, buffer.as_ptr() as usize))
                 .collect::<HashMap<_, _>>();
             let shapes = [vec![4], vec![8]];
-            let strides = [smallvec::smallvec![1], smallvec::smallvec![1]];
+            let strides = [smallvec::SmallVec::from([1]), smallvec::SmallVec::from([1])];
             let error = build_output_bindings(
                 &mut buffers,
                 &outputs,
@@ -3491,7 +3488,7 @@ mod output_binding_tests {
 
         // Exact logical extent succeeds.
         let ok_shapes = [vec![65_537usize]];
-        let ok_strides = [SmallVec::from_slice(&[1i64])];
+        let ok_strides = [SmallVec::from(&[1i64])];
         assert!(
             build_output_bindings_into(
                 &mut buffers,

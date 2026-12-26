@@ -119,6 +119,16 @@ pub(super) struct PyramidConfig {
 }
 
 impl PyramidConfig {
+    pub(super) fn read_parent_detector(bytes: &[u8]) -> Result<Self> {
+        let mut config = Self::read(bytes)?;
+        ensure!(
+            matches!(config.route, VisionRoute::Image),
+            "SAM3 Video detector requires an image detector vision configuration"
+        );
+        config.route = VisionRoute::VideoDetector;
+        Ok(config)
+    }
+
     pub(super) fn read(bytes: &[u8]) -> Result<Self> {
         let root: Value =
             serde_json::from_slice(bytes).context("read SAM3 vision checkpoint config")?;
@@ -252,6 +262,7 @@ enum VisionRoute {
     Tracker,
     TrackerVideo,
     VideoParent,
+    VideoDetector,
 }
 
 impl VisionRoute {
@@ -265,6 +276,10 @@ impl VisionRoute {
             Self::Standalone => Ok(["backbone.", "neck."]),
             Self::Image => Ok(IMAGE),
             Self::VideoParent => Ok(["detector_model.vision_encoder.backbone.", "tracker_neck."]),
+            Self::VideoDetector => Ok([
+                "detector_model.vision_encoder.backbone.",
+                "detector_model.vision_encoder.neck.",
+            ]),
             Self::Tracker | Self::TrackerVideo => {
                 let wrapped = if matches!(self, Self::TrackerVideo) {
                     [

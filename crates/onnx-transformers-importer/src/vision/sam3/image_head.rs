@@ -34,11 +34,7 @@ pub fn import_sam3_image_head_checkpoint(
     options: ImportOptions,
 ) -> Result<ImportedSam3ImageHead> {
     let bytes = vision_config(directory, options)?;
-    let (bytes, prefix) = if checkpoint_identity(&bytes)?.model_type == "sam3_video" {
-        (parent_detector_config(&bytes)?, "detector_model.")
-    } else {
-        (bytes, "")
-    };
+    let (bytes, prefix) = detector_config(bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
     let component = bind_head(&bytes, &source, prefix)?;
     let graph = component
@@ -71,6 +67,14 @@ fn parent_detector_config(bytes: &[u8]) -> Result<Vec<u8>> {
         .entry("model_type")
         .or_insert(Value::String("sam3".into()));
     serde_json::to_vec(&detector).context("resolve nested SAM3 Video detector config")
+}
+
+fn detector_config(bytes: Vec<u8>) -> Result<(Vec<u8>, &'static str)> {
+    if checkpoint_identity(&bytes)?.model_type == "sam3_video" {
+        Ok((parent_detector_config(&bytes)?, "detector_model."))
+    } else {
+        Ok((bytes, ""))
+    }
 }
 
 pub struct ImportedSam3TextPromptedImage {
@@ -115,16 +119,22 @@ fn import_image(
     boxes: bool,
 ) -> Result<ImportedSam3TextPromptedImage> {
     let bytes = vision_config(directory, options)?;
+    let (bytes, prefix) = detector_config(bytes)?;
     let family = ImageFamily::read(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = bind_head(&bytes, &source, "")?;
-    let pyramid = pyramid::PyramidConfig::read(&bytes)?.bind(&source)?;
+    let component = bind_head(&bytes, &source, prefix)?;
+    let pyramid = if prefix.is_empty() {
+        pyramid::PyramidConfig::read(&bytes)?
+    } else {
+        pyramid::PyramidConfig::read_parent_detector(&bytes)?
+    }
+    .bind(&source)?;
     let clip;
     let lite;
     let (prompt, attention, projection_width, vocab_size, position_rows, max_sequence_length) =
         match family {
             ImageFamily::Standard => {
-                clip = bind_sam3_prompt(&bytes, &source)?;
+                clip = bind_sam3_prompt(&bytes, &source, prefix)?;
                 (
                     (&clip.sequence, &clip.stack, &clip.projector),
                     ImageTextAttention::Causal,
@@ -160,8 +170,8 @@ fn import_image(
     let geometry = if boxes {
         let config = geometry::read_geometry(&bytes)?;
         Some(GeometricPrompts {
-            embedding: config.bind_embedding(&source)?,
-            encoder: config.bind_encoder(&source)?,
+            embedding: config.bind_embedding(&source, prefix)?,
+            encoder: config.bind_encoder(&source, prefix)?,
         })
     } else {
         None

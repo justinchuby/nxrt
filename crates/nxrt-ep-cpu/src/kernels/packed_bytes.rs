@@ -202,7 +202,7 @@ impl<'a> PackedByteSource<'a> {
                 consume(index, self.linear_byte(index, stride));
             }
         } else {
-            let mut coordinates = SmallVec::<[usize; 4]>::new();
+            let mut coordinates = SmallVec::<usize, 4>::new();
             coordinates.resize(self.shape.len(), 0);
             for index in 0..self.len {
                 let offset = elem_offset(self.strides, &coordinates);

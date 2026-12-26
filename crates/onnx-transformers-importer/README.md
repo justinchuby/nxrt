@@ -804,6 +804,37 @@ It does not run detection, decode video files, or process prompts. For
 parent detection over prepared prompts and detector feature maps, use
 `import_sam3_image_head_checkpoint` on the same checkpoint. That route
 binds the original `detector_model.*` head weights, not tracker weights.
+For detection from normalized pixels and text token IDs, use
+`import_sam3_text_prompted_image_checkpoint` on the parent checkpoint.
+`import_sam3_text_and_box_prompted_image_checkpoint` also accepts box
+prompts. Both use the detector's own neck and leave tracking separate.
+For each frame and prompt, `import_sam3_video_detection_filter` combines
+class and presence probabilities, applies the checkpoint's strict score
+threshold, and suppresses overlapping positive-logit masks when enabled.
+It returns accepted query indices and scores in detector order; use those
+indices to select boxes and masks for the tracker.
+Use `import_sam3_video_associator` to compare accepted detections with
+existing tracks on a common mask raster. It keeps prompt groups separate
+and returns new detections, unmatched and empty tracks, and candidates
+for reconditioning. It does not allocate tracks or publish state.
+`import_sam3_video_update_planner` uses those candidates to plan new
+object IDs under the configured capacity and select a mask source for
+periodic reconditioning. The caller owns track lifecycle and state commits.
+`import_sam3_video_lifecycle` applies keep-alive counters and hotstart
+removal or suppression to caller-owned snapshots. Start with a default
+`Sam3VideoLifecycleState` and publish the returned successor only after
+the frame succeeds. Streaming tracks the counters without removing or
+suppressing tracks through the hotstart policy.
+`import_sam3_video_occlusion_policy` compares masks within each prompt
+using the prior occlusion times. Replace suppressed masks with logits of
+`-10` before encoding memory and commit the returned times with that frame.
+`import_sam3_video_frame_planner` combines association, admission,
+reconditioning, lifecycle, and occlusion for one frame. Start with a
+default `Sam3VideoFrameState`; publish its successor together with the
+matching frame-bank versions after running the planned updates.
+After applying reconditioning and memory suppression, use
+`prepare_sam3_video_memory_masks` to apply the parent's per-prompt area
+rule and derive object score logits for the memory encoder.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

@@ -38,6 +38,21 @@ mod tracker_mask_override;
 mod tracker_memory;
 mod tracker_memory_attention;
 mod tracker_pointers;
+mod video_association;
+mod video_detections;
+mod video_frame_plan;
+pub use video_frame_plan::{
+    Sam3VideoFrame, Sam3VideoFramePlan, Sam3VideoFramePlanner, Sam3VideoFrameState,
+    import_sam3_video_frame_planner,
+};
+mod video_lifecycle;
+mod video_memory_masks;
+pub use video_memory_masks::prepare_sam3_video_memory_masks;
+mod video_occlusion;
+pub use video_occlusion::{
+    Sam3VideoOcclusionPolicy, Sam3VideoOcclusionUpdate, import_sam3_video_occlusion_policy,
+};
+mod video_update;
 pub use tracker_frame_bank::{
     ImportedSam3TrackerFrameBank, import_sam3_tracker_frame_bank_checkpoint,
     import_sam3_tracker_frame_reader_checkpoint,
@@ -48,6 +63,21 @@ pub use tracker_frame_selection::{
 };
 pub use tracker_mask_override::{
     ImportedSam3TrackerMaskOverride, import_sam3_tracker_video_mask_override_checkpoint,
+};
+pub use video_association::{
+    Sam3VideoAssociation, Sam3VideoAssociationDetection, Sam3VideoAssociationTrack,
+    Sam3VideoAssociator, import_sam3_video_associator,
+};
+pub use video_detections::{
+    Sam3VideoDetection, Sam3VideoDetectionFilter, import_sam3_video_detection_filter,
+};
+pub use video_lifecycle::{
+    Sam3VideoLifecycle, Sam3VideoLifecycleState, Sam3VideoLifecycleUpdate,
+    import_sam3_video_lifecycle,
+};
+pub use video_update::{
+    Sam3VideoNewObject, Sam3VideoReconditioningMask, Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner,
+    import_sam3_video_update_planner,
 };
 mod tracker_prompts;
 

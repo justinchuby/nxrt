@@ -47,7 +47,7 @@ pub const IDENTITY_SCHEME: &str = "onnx-genai-metadata-identity-v1:sha256";
 pub fn semantic_identity(document: &serde_json::Value) -> String {
     let encoded = canonicalize(document, &Path::Root).unwrap_or_else(|| "{}".to_string());
     let digest = Sha256::digest(encoded.as_bytes());
-    format!("{IDENTITY_SCHEME}:{digest:x}")
+    format!("{IDENTITY_SCHEME}:{}", hex::encode(digest))
 }
 
 /// Compute the canonical semantic identity of a serialized metadata document.

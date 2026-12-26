@@ -69,7 +69,7 @@ async fn hub_download_cache_load_auto_mmproj_executes_native_image_chat_and_expl
         ("mmproj-F16.gguf".to_owned(), projector.clone()),
     ]);
     let commit = "a".repeat(40);
-    let info = json!({"sha":commit,"siblings":files.iter().map(|(name,bytes)|json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}})).collect::<Vec<_>>()});
+    let info = json!({"sha":commit,"siblings":files.iter().map(|(name,bytes)|json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))}})).collect::<Vec<_>>()});
     let trace = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen = trace.clone();
     let hub_router = Router::new().fallback_service(get(move |request: HubRequest| {
@@ -306,7 +306,7 @@ async fn hub_split_metadata_zero_missing_member_retry_loads_native_qwen4_text_bu
     );
     let commit = "b".repeat(40);
     let info = json!({"sha":commit,"siblings":files.iter().map(|(name,bytes)|json!({
-        "rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(bytes))}
+        "rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":hex::encode(Sha256::digest(bytes))}
     })).collect::<Vec<_>>()});
     let trace = Arc::new(Mutex::new(Vec::<String>::new()));
     let missing = Arc::new(std::sync::atomic::AtomicBool::new(true));

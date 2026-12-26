@@ -120,7 +120,7 @@ impl HubModel {
                 }
                 // No colon: pinned INI tag canonicalization must be the identity
                 // function over managed keys, independently of repository/quant.
-                format!("#hf-file-{:x}", identity.finalize())
+                format!("#hf-file-{}", hex::encode(identity.finalize()))
             })
             .into();
         self
@@ -798,7 +798,7 @@ impl HubClient {
                 if file
                     .sha256
                     .as_ref()
-                    .is_none_or(|expected| format!("{:x}", hash.clone().finalize()) == *expected)
+                    .is_none_or(|expected| hex::encode(hash.clone().finalize()) == *expected)
                 {
                     completed += downloaded;
                     continue;
@@ -918,7 +918,7 @@ impl HubClient {
                 file.bytes
             );
             if let Some(expected) = &file.sha256
-                && format!("{:x}", hash.finalize()) != *expected
+                && hex::encode(hash.finalize()) != *expected
             {
                 output.set_len(0).await?;
                 output.sync_all().await?;
@@ -966,7 +966,7 @@ pub mod fixtures {
             "model.onnx.textproto",
         ] {
             let mut bytes = std::fs::read(fixture.join(name)).unwrap();
-            siblings.push(json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":format!("{:x}",Sha256::digest(&bytes))}}));
+            siblings.push(json!({"rfilename":name,"size":bytes.len(),"lfs":{"size":bytes.len(),"sha256":hex::encode(Sha256::digest(&bytes))}}));
             if name == "tokenizer.json" {
                 match transfer {
                     Transfer::Valid

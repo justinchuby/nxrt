@@ -1306,13 +1306,58 @@ fn check_sam3_text_image(root: &Path, mut cfg: serde_json::Value, mut tensors: V
             ("input_boxes_labels", &labels),
         ])
         .unwrap();
-    for (text_only, combined) in out.iter().zip(combined) {
+    for (text_only, combined) in out.iter().zip(&combined) {
         assert_eq!(combined.shape, text_only.shape);
         near(
             &combined.to_vec_f32(),
             &text_only.to_vec_f32(),
             "zero geometry preserves image head outputs",
         );
+    }
+    let parent_path = root.join("parent-text-image");
+    fs::create_dir(&parent_path).unwrap();
+    let parent = json!({"model_type":"sam3_video","detector_config":cfg});
+    let mut parent_weights = tensors.clone();
+    for weight in &mut parent_weights {
+        weight.name = format!("detector_model.{}", weight.name);
+    }
+    write_checkpoint(&parent_path, &parent, &parent_weights, true);
+    let text = import_sam3_text_prompted_image_checkpoint(
+        &parent_path,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let mixed = import_sam3_text_and_box_prompted_image_checkpoint(
+        &parent_path,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    let feeds = [
+        ("pixel_values", &img),
+        ("input_ids", &ids),
+        ("attention_mask", &mask),
+    ];
+    let mixed_feeds = [
+        feeds[0],
+        feeds[1],
+        feeds[2],
+        ("input_boxes", &boxes),
+        ("input_boxes_labels", &labels),
+    ];
+    for (model, inputs, reference) in [
+        (text, feeds.as_slice(), &out),
+        (mixed, mixed_feeds.as_slice(), &combined),
+    ] {
+        let result = session(model.graph, model.weights, "none")
+            .run(inputs)
+            .unwrap();
+        assert_eq!(result.len(), reference.len());
+        for (actual, expected) in result.iter().zip(reference) {
+            assert_eq!(actual.shape, expected.shape);
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
+        }
     }
     cfg["model_type"] = json!("sam3_lite_text");
     cfg["architectures"] = json!(["Sam3LiteTextModel"]);

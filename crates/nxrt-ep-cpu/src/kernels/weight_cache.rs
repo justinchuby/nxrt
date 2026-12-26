@@ -3,7 +3,7 @@
 //! Flat vectors and native packed panels share admission, reader lifetime,
 //! cold-fill and idle-pressure rules. Dense expansion limits remain policy.
 
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -108,8 +108,8 @@ impl<'a, K: WeightCacheKey> WeightSpec<'a, K> {
 // Most consumers hold one projection or an expert's two/three projections.
 // Larger groups spill normally; inline capacity is not an admission limit.
 pub(super) struct LoadedWeights<P = Vec<f32>> {
-    pub(super) weights: SmallVec<[Arc<GrantedWeight<P>>; 3]>,
-    pub(super) statuses: SmallVec<[WeightCacheStatus; 3]>,
+    pub(super) weights: SmallVec<Arc<GrantedWeight<P>>, 3>,
+    pub(super) statuses: SmallVec<WeightCacheStatus, 3>,
 }
 
 pub(super) enum WeightLoad<P = Vec<f32>> {
@@ -162,8 +162,8 @@ struct OwnedWeightSpec<K> {
 /// Cold tickets are not reentrant: consume or drop one before preparing another
 /// miss on the same cache. Warm ownership-only hits bypass the fill gate.
 pub(super) struct WeightBuildTicket<K, P> {
-    values: SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]>,
-    specs: SmallVec<[OwnedWeightSpec<K>; 3]>,
+    values: SmallVec<Option<Arc<GrantedWeight<P>>>, 3>,
+    specs: SmallVec<OwnedWeightSpec<K>, 3>,
     inner: Arc<Mutex<CacheState<K, P>>>,
     retain_new: bool,
     keyed: bool,
@@ -293,12 +293,12 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
         Some(value)
     }
 
-    fn lookup(&self, specs: &[WeightSpec<'_, K>]) -> SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]> {
+    fn lookup(&self, specs: &[WeightSpec<'_, K>]) -> SmallVec<Option<Arc<GrantedWeight<P>>>, 3> {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let values: SmallVec<[_; 3]> = specs
+        let values: SmallVec<_, 3> = specs
             .iter()
             .map(|spec| {
                 spec.key
@@ -323,8 +323,8 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
     }
 
     fn complete_weights(
-        values: SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]>,
-    ) -> SmallVec<[Arc<GrantedWeight<P>>; 3]> {
+        values: SmallVec<Option<Arc<GrantedWeight<P>>>, 3>,
+    ) -> SmallVec<Arc<GrantedWeight<P>>, 3> {
         let complete = |value: Option<Arc<GrantedWeight<P>>>| {
             value.expect("every dense projection hit or built successfully")
         };
@@ -338,8 +338,8 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
         }
     }
 
-    fn ready_hits(values: SmallVec<[Option<Arc<GrantedWeight<P>>>; 3]>) -> LoadedWeights<P> {
-        let statuses = smallvec![WeightCacheStatus::Hit; values.len()];
+    fn ready_hits(values: SmallVec<Option<Arc<GrantedWeight<P>>>, 3>) -> LoadedWeights<P> {
+        let statuses = std::iter::repeat_n(WeightCacheStatus::Hit, values.len()).collect();
         LoadedWeights {
             weights: Self::complete_weights(values),
             statuses,
@@ -379,7 +379,7 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightCache<K, P> {
         let mut values = if keyed {
             self.lookup(specs)
         } else {
-            smallvec![None; specs.len()]
+            std::iter::repeat_n(None, specs.len()).collect()
         };
         if values.iter().all(Option::is_some) {
             return Ok(WeightPreparation::Ready(Self::ready_hits(values)));
@@ -532,7 +532,8 @@ impl<K: WeightCacheKey, P: WeightPayload> WeightBuildTicket<K, P> {
         mut self,
         mut build: impl FnMut(usize, usize) -> Result<P>,
     ) -> Result<LoadedWeights<P>> {
-        let mut statuses = smallvec![WeightCacheStatus::Hit; self.specs.len()];
+        let mut statuses: SmallVec<_, 3> =
+            std::iter::repeat_n(WeightCacheStatus::Hit, self.specs.len()).collect();
         for (index, spec) in self.specs.iter().enumerate() {
             if self.values[index].is_some() {
                 continue;

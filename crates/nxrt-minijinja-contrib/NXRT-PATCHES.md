@@ -6,7 +6,7 @@ Original archive SHA-256: `64b62a39daf92d02b89f7888ab57f08d15d22dab862e5c9535325
 
 Contrib Rust source is byte-identical to the original archive. Only the maintained manifest identity and both normal/dev MiniJinja dependency edges change, selecting the canonical nxrt-minijinja package. This is necessary because pycompat exposes that package's actual Value/State types. No contrib feature or primitive-method implementation is expanded.
 
-The default/optional feature tables and original runtime version constraints are preserved. Both packages use the workspace release version. Consumers use versioned maintained package identities, so a packaged release cannot silently revert to unpatched registry MiniJinja. There is no root [patch.crates-io] illusion.
+The default and optional features are preserved. The maintained manifest uses jiff 1. Tests use similar-asserts 2. Both packages use the workspace release version. Consumers use versioned maintained package identities, so a packaged release cannot silently revert to unpatched registry MiniJinja. There is no root [patch.crates-io] illusion.
 
 Source preparation is not runtime/distribution validation. Required gates before publication: resolver-validated lock, exact type closure, primitive/macro/loop/callable non-execution controls, full renderer plus original upstream template suite, native limits, maintained-source differential lint and packaged archive/license/provenance checks. Register these two packages in the existing differential lint/release graph only after review; no generic framework is added here. Remove the maintained packages only when a published upstream version provides the exact capability and all consumers are updated together.
 

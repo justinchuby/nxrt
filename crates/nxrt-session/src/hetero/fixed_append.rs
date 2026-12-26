@@ -261,7 +261,7 @@ impl FixedAppendLane<'_> {
             .bind_inputs(inputs, |id| self.private.contains(&id))?;
         // Preserve the inline single-writer path. Larger groups pass their
         // existing allocation to the batch commit after output conversion.
-        let mut turns: smallvec::SmallVec<[_; 1]> = self
+        let mut turns: smallvec::SmallVec<_, 1> = self
             .replays
             .iter_mut()
             .map(PreparedDeviceReplay::begin_turn)

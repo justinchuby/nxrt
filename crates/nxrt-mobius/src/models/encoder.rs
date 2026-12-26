@@ -917,7 +917,7 @@ impl NonCausalEncoder {
             .transpose()?;
         let padding_mask = attention_mask
             .as_ref()
-            .map(|mask| encoder_key_mask(&mut graph.ops(), mask))
+            .map(|mask| graph.ops().kv_padding(mask))
             .transpose()?;
 
         // Build position vector [0, 1, ..., seq - 1] dynamically from sequence port shape.
@@ -1787,7 +1787,7 @@ impl NonCausalEncoder {
                 DataType::Int64,
                 vec![1usize.into(), enc_seq_sym],
             )?;
-            Some(encoder_key_mask(&mut graph.ops(), &input)?)
+            Some(graph.ops().kv_padding(&input)?)
         } else {
             None
         };
@@ -2037,10 +2037,13 @@ impl NonCausalEncoder {
                                     .forward(s, k)?;
                             }
                             let bank = s.read_only_kv(&k, &v)?;
-                            let ctx = s.kv_cross_attention_scaled(
+                            let ctx = s.kv_cross_attention_with_options(
                                 &q,
                                 &bank,
-                                dec.attention_scale,
+                                nxrt_ir::state::KvAttentionOptions {
+                                    scale: Some(dec.attention_scale),
+                                    ..Default::default()
+                                },
                                 encoder_key_mask.as_ref(),
                             )?;
                             let ctx = s.onnx(
@@ -2092,11 +2095,6 @@ impl NonCausalEncoder {
             decoder_start_token_id: dec.decoder_start_token_id,
         })
     }
-}
-
-fn encoder_key_mask(op: &mut OpBuilder<'_>, mask: &Value) -> Result<Value> {
-    let keep = op.cast(mask, DataType::Bool)?;
-    op.onnx("Unsqueeze", &[(&keep).into(), Input::Ints(&[1, 2])], &[])
 }
 
 pub(crate) fn mean_pool(

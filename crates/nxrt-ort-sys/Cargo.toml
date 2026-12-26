@@ -16,8 +16,9 @@ nxrt-api.workspace = true
 libloading.workspace = true
 
 [dev-dependencies]
-bindgen = "0.72"
-sha2 = "0.10"
+bindgen = "0.73"
+hex.workspace = true
+sha2.workspace = true
 zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [lints]

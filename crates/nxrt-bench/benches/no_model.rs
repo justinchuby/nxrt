@@ -1,6 +1,4 @@
-use criterion::{
-    BatchSize, BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main,
-};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nxrt_bench::{
     grammar_constraint, logit_processor_chain, processor_context, synthetic_logits, tokenizer,
 };
@@ -9,6 +7,7 @@ use nxrt_engine::logits::{
 };
 use nxrt_engine::{CategoricalSampler, GreedySampler, Sampler};
 use nxrt_kv::{KvCacheOps, PagedKvCache};
+use std::hint::black_box;
 
 fn tokenization(c: &mut Criterion) {
     let tokenizer = tokenizer();

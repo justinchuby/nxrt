@@ -385,7 +385,7 @@ fn load_first_by_name(names: &[&str], tried: &mut Vec<String>) -> Option<Library
     for name in names {
         // SAFETY: these are trusted NVIDIA libraries. The returned handle is
         // retained for the process lifetime by `require`.
-        match unsafe { Library::new(name) } {
+        match unsafe { Library::new(*name) } {
             Ok(handle) => return Some(handle),
             Err(error) => {
                 // libloading keeps the Windows OS error in `source`, not `Display`.

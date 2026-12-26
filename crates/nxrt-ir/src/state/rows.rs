@@ -559,7 +559,7 @@ impl KvRowRegion {
                 .map(|reader| {
                     let score = match &reader.score {
                         ScoreSource::Plain => KvScore::Plain,
-                        ScoreSource::Rule { term, visible } => {
+                        ScoreSource::Rule { term, visible, .. } => {
                             let visible = visible
                                 .as_deref()
                                 .map(|name| match mask_data(name) {

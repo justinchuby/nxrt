@@ -10,6 +10,7 @@ mod circular;
 mod denoising;
 mod native_loop;
 mod positions;
+mod readers;
 mod rng_loop;
 mod rng_tensor;
 mod stream;
@@ -277,6 +278,7 @@ fn indexed_kv_keeps_unwritten_rows_and_cross_attention_never_writes() {
             &q,
             &next,
             IndexedKvRead::Circular {
+                options: Default::default(),
                 oldest: &start,
                 valid_lengths: &length
             },

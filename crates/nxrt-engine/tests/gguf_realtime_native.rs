@@ -175,14 +175,14 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         "first speech frame must leave a live response and synthesis tail"
     );
     eprintln!(
-        "first speech PCM-f32 SHA256={:x}",
-        Sha256::digest(
+        "first speech PCM-f32 SHA256={}",
+        hex::encode(Sha256::digest(
             first
                 .audio
                 .iter()
                 .flat_map(|sample| sample.to_le_bytes())
                 .collect::<Vec<_>>()
-        )
+        ))
     );
     let cancelled = session.step(
         RealtimeInput::Cancel,
@@ -230,13 +230,13 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         "fresh response must flush exactly its own frame, without cancelled mel/codec tails"
     );
     eprintln!(
-        "recovered speech PCM-f32 SHA256={:x}",
-        Sha256::digest(
+        "recovered speech PCM-f32 SHA256={}",
+        hex::encode(Sha256::digest(
             next.audio
                 .iter()
                 .flat_map(|sample| sample.to_le_bytes())
                 .collect::<Vec<_>>()
-        )
+        ))
     );
     session.step(
         RealtimeInput::Text(&question),

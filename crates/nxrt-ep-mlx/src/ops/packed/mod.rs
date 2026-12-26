@@ -1707,7 +1707,7 @@ mod tests {
                 .flat_map(|value| value.to_le_bytes())
                 .collect();
             assert_eq!(
-                format!("{:x}", Sha256::digest(encoded)),
+                hex::encode(Sha256::digest(encoded)),
                 expected_hash,
                 "{name}"
             );
@@ -1761,7 +1761,7 @@ mod tests {
                 .flat_map(|value| value.to_le_bytes())
                 .collect();
             assert_eq!(
-                format!("{:x}", Sha256::digest(encoded)),
+                hex::encode(Sha256::digest(encoded)),
                 expected_hash,
                 "{name}"
             );

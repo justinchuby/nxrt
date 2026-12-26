@@ -59,10 +59,14 @@ fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
         let part = plan.partition_kv_rows().expect("compact chunk rule");
         let region = &part.regions[0].0;
         assert_eq!(region.mask_inputs(), usize::from(padding));
+        let size = 3.try_into()?;
         let kind = if padding {
-            KvScoreKind::MaskedChunk
+            KvScoreKind::MaskedChunk {
+                size,
+                shared_heads: true,
+            }
         } else {
-            KvScoreKind::SameChunk
+            KvScoreKind::SameChunk { size }
         };
         assert_eq!(
             region.reader_options().map(|r| r.score).collect::<Vec<_>>(),

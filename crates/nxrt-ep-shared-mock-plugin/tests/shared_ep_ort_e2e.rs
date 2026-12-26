@@ -121,7 +121,7 @@ impl Fixture {
         let mut sym = name.as_bytes().to_vec();
         sym.push(0);
         // SAFETY: the plugin exports these as `extern "C" fn() -> usize`.
-        let f: libloading::Symbol<'_, CounterFn> = unsafe { self.plugin_lib.get(&sym) }
+        let f: libloading::Symbol<'_, CounterFn> = unsafe { self.plugin_lib.get(sym.as_slice()) }
             .unwrap_or_else(|e| panic!("counter symbol {name} missing from plugin: {e}"));
         unsafe { f() }
     }

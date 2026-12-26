@@ -13,10 +13,11 @@
 
 mod common;
 
-use criterion::{BenchmarkId, Criterion, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use nxrt_ep_cpu::kernels::sdpa::{
     NoBias, NoMask, ScaleMode, SdpaConfig, SdpaTensors, sdpa_f32, sdpa_f32_scalar,
 };
+use std::hint::black_box;
 
 struct Geometry {
     name: &'static str,

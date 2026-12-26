@@ -87,7 +87,7 @@ name = "str_format"
 path = "tests/str_format.rs"
 
 [dependencies.jiff]
-version = "0.2.35"
+version = "1"
 features = ["std"]
 optional = true
 default-features = false
@@ -120,7 +120,7 @@ features = [
 ]
 
 [dev-dependencies.jiff]
-version = "0.2.35"
+version = "1"
 features = [
     "serde",
     "std",
@@ -138,4 +138,4 @@ features = [
 ]
 
 [dev-dependencies.similar-asserts]
-version = "1.4.2"
+version = "2"

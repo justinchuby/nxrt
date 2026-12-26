@@ -161,30 +161,33 @@ struct LayerWriter<'a, 'cache> {
     bytes_read: &'a Cell<usize>,
 }
 
-fn checked_row(
-    row: Result<Option<&[f32]>, KvError>,
+fn checked_row<'a>(
+    row: Result<Option<&'a [f32]>, KvError>,
     head: usize,
     position: usize,
-) -> nxrt_ep_api::Result<&[f32]> {
-    row.map_err(|e|EpError::Backend{operation:"reading a paged KV row",source:Box::new(e)})?
+    bytes_read: &Cell<usize>,
+) -> nxrt_ep_api::Result<&'a [f32]> {
+    let row = row.map_err(|e| EpError::Backend {
+        operation: "reading a paged KV row",
+        source: Box::new(e),
+    })?
         .ok_or_else(|| EpError::InvalidTensorView {
-            reason:format!("cannot borrow FP32 KV head {head} at position {position}, bind an exact FP32 page store")
-        })
+            reason: format!(
+                "cannot borrow FP32 KV head {head} at position {position}, bind an exact FP32 page store"
+            ),
+        })?;
+    bytes_read.set(bytes_read.get().saturating_add(std::mem::size_of_val(row)));
+    Ok(row)
 }
 
 impl LayerWriter<'_, '_> {
     fn read(&self, kind: KvKind, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
-        let row = checked_row(
+        checked_row(
             self.token.head_token_row(kind, head, position),
             head,
             position,
-        )?;
-        self.bytes_read.set(
-            self.bytes_read
-                .get()
-                .saturating_add(std::mem::size_of_val(row)),
-        );
-        Ok(row)
+            self.bytes_read,
+        )
     }
 }
 

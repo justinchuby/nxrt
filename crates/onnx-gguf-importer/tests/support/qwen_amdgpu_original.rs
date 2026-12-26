@@ -43,14 +43,16 @@ pub fn original_graph() -> Result<(Graph, Arc<WeightStore>, DecoderAbi)> {
         max_nodes: 16384,
         max_inline_bytes: 1024 * 1024,
     };
-    let model = gguf::resolve(&group, options, None)?.build_with_attention_mask_and_hybrid_extras(
+    let model = gguf::resolve(&group, options, None)?.build_with_history_and_hybrid_extras(
         options.sequence_source,
         Limits {
             max_nodes: options.max_nodes,
             max_inline_bytes: options.max_inline_bytes,
         },
         Some("logits_indices"),
-        Some("attention_mask"),
+        nxrt_mobius::models::decoder::AppendHistory::Full {
+            mask_input: Some("attention_mask"),
+        },
         None,
         false,
         false,

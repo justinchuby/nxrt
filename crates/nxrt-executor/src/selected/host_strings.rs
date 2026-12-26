@@ -116,7 +116,7 @@ impl Executor {
                     .into()),
                 }
             })
-            .collect::<Result<smallvec::SmallVec<[_; 2]>>>()?;
+            .collect::<Result<smallvec::SmallVec<_, 2>>>()?;
         let inputs = plan
             .inputs
             .iter()
@@ -141,7 +141,7 @@ impl Executor {
                         .ok_or_else(|| missing_host_string(graph, value))?,
                 }))
             })
-            .collect::<Result<smallvec::SmallVec<[_; 2]>>>()?;
+            .collect::<Result<smallvec::SmallVec<_, 2>>>()?;
         let shape_facts = self.kernel_shape_facts[pi];
         let kernel = if let Some(kernel) = self.kernel_bindings[pi]
             .as_ref()
@@ -150,8 +150,10 @@ impl Executor {
             kernel
         } else {
             let count = inputs.len();
-            let constant_inputs: smallvec::SmallVec<[_; 2]> = smallvec::smallvec![false; count];
-            let constant_values: smallvec::SmallVec<[_; 2]> = smallvec::smallvec![None; count];
+            let constant_inputs: smallvec::SmallVec<_, 2> =
+                std::iter::repeat_n(false, count).collect();
+            let constant_values: smallvec::SmallVec<_, 2> =
+                std::iter::repeat_n(None, count).collect();
             let (kernel, key) = self.cache.get_or_create(
                 plan.node_id,
                 node,
@@ -182,7 +184,7 @@ impl Executor {
             .outputs
             .iter()
             .copied()
-            .collect::<smallvec::SmallVec<[_; 2]>>();
+            .collect::<smallvec::SmallVec<_, 2>>();
         for (value, output) in slots.into_iter().zip(outputs) {
             self.store_managed_host_output(&op, value, output, resolved, external)?;
         }

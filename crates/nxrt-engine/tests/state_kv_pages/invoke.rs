@@ -644,6 +644,9 @@ mod window;
 mod counts;
 use counts::StoreCounts;
 
+#[path = "../../../nxrt-ep-cpu/tests/support/allocation_observer.rs"]
+mod allocation_observer;
+
 #[path = "invoke/projected.rs"]
 mod projected;
 

@@ -24,7 +24,7 @@
 //! dense-f32 cache admission, preserving its arithmetic independently of budgets.
 
 use super::weight_cache::{WeightCache, WeightCacheStatus, WeightLoad, WeightSpec};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 use std::borrow::Cow;
 #[cfg(test)]
 use std::sync::Arc;
@@ -719,10 +719,10 @@ impl BlockQuantizedMoEKernel {
         dims: Dimensions,
         packed_lane: &mut ProjectionScratch<'_>,
     ) -> Result<WeightLoad> {
-        let mut projections: SmallVec<[_; 3]> = smallvec![
+        let mut projections: SmallVec<_, 3> = smallvec::SmallVec::from([
             (2, dims.fc1_size, dims.hidden, self.formats.fc1, 1u8),
             (4, dims.hidden, dims.inter, self.formats.fc2, 2u8),
-        ];
+        ]);
         if optional_input(inputs, 6).is_some() {
             projections.push((
                 6,
@@ -734,9 +734,9 @@ impl BlockQuantizedMoEKernel {
                 3,
             ));
         }
-        let mut sources: SmallVec<[_; 3]> = SmallVec::new();
-        let mut keys: SmallVec<[_; 3]> = SmallVec::new();
-        let mut sizes: SmallVec<[_; 3]> = SmallVec::new();
+        let mut sources: SmallVec<_, 3> = SmallVec::new();
+        let mut keys: SmallVec<_, 3> = SmallVec::new();
+        let mut sizes: SmallVec<_, 3> = SmallVec::new();
         for (slot, out_features, in_features, format, role) in projections {
             let packed = &inputs[slot];
             let layout = ProjectionLayout::new(format, out_features, in_features, dims.experts);
@@ -763,14 +763,14 @@ impl BlockQuantizedMoEKernel {
             sizes.push(bytes);
             sources.push((source, format, out_features, in_features));
         }
-        let specs: SmallVec<[_; 3]> = keys
+        let specs: SmallVec<_, 3> = keys
             .iter()
             .zip(&sizes)
             .map(|(key, bytes)| match key.as_deref() {
                 Some(key) => WeightSpec::cached(key),
                 None => Ok(WeightSpec::transient(*bytes)),
             })
-            .collect::<Result<SmallVec<[_; 3]>>>()?;
+            .collect::<Result<SmallVec<_, 3>>>()?;
         let loaded = self.weight_cache.load_group(&specs, |index, output| {
             BLOCK_QUANT_MOE_DENSE_EXPANSIONS.fetch_add(1, Ordering::Relaxed);
             let (source, format, out_features, in_features) = &sources[index];

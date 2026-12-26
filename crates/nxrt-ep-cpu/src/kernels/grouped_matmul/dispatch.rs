@@ -282,8 +282,8 @@ impl Dispatched {
             ScratchPlans::prepare(&self.scratch, &self.workspace_context, tile, |rows| {
                 let x = [rows, l.k];
                 let y = [rows, l.n];
-                let mut inputs: smallvec::SmallVec<[_; 8]> =
-                    smallvec::smallvec![TensorMetadata::new(DataType::Float32, &x, true)];
+                let mut inputs: smallvec::SmallVec<_, 8> =
+                    smallvec::SmallVec::from([TensorMetadata::new(DataType::Float32, &x, true)]);
                 for op in self.source.operands() {
                     inputs.push(TensorMetadata::new(op.dtype(), op.body_shape(), true));
                 }
@@ -511,13 +511,13 @@ impl Dispatched {
         let stride_x = [l.k as i64, 1];
         let shape_y = [count, l.n];
         let stride_y = [l.n as i64, 1];
-        let mut views: smallvec::SmallVec<[_; 8]> = smallvec::smallvec![TensorView::new(
+        let mut views: smallvec::SmallVec<_, 8> = smallvec::SmallVec::from([TensorView::new(
             DevicePtr(x.as_ptr().cast()),
             DataType::Float32,
             &shape_x,
             &stride_x,
-            DeviceId::cpu()
-        )];
+            DeviceId::cpu(),
+        )]);
         if !use_cache {
             for operand in self.source.operands() {
                 let source = &inputs[operand.source().get()];
@@ -546,7 +546,7 @@ impl Dispatched {
             &stride_y,
             DeviceId::cpu(),
         )];
-        let metadata: smallvec::SmallVec<[_; 8]> = views
+        let metadata: smallvec::SmallVec<_, 8> = views
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
             .collect();

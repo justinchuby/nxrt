@@ -269,7 +269,10 @@ impl CacheRoot {
         for id in &commit.ids {
             let stage = stage_name(id);
             let published = package_name(id);
-            let backup = format!(".nxrt-trash-swap-{:x}", Sha256::digest(id.as_bytes()));
+            let backup = format!(
+                ".nxrt-trash-swap-{}",
+                hex::encode(Sha256::digest(id.as_bytes()))
+            );
             if self.directory.exists(&stage) {
                 let dir = self.directory.open_dir(&stage)?;
                 let plan = self.read_plan(&dir)?;
@@ -317,7 +320,10 @@ impl CacheRoot {
         }
         for id in &commit.removals {
             let published = package_name(id);
-            let backup = format!(".nxrt-trash-swap-{:x}", Sha256::digest(id.as_bytes()));
+            let backup = format!(
+                ".nxrt-trash-swap-{}",
+                hex::encode(Sha256::digest(id.as_bytes()))
+            );
             if self.directory.exists(&published) {
                 let old = self.read_plan(&self.directory.open_dir(&published)?)?;
                 ensure!(
@@ -590,7 +596,10 @@ mod tests {
         file.write_all(&bytes).unwrap();
         file.sync_all().unwrap();
         drop(file);
-        let backup = format!(".nxrt-trash-swap-{:x}", Sha256::digest(ids[0].as_bytes()));
+        let backup = format!(
+            ".nxrt-trash-swap-{}",
+            hex::encode(Sha256::digest(ids[0].as_bytes()))
+        );
         cache
             .0
             .directory
@@ -834,7 +843,10 @@ mod tests {
         file.write_all(&journal).unwrap();
         file.sync_all().unwrap();
         drop(file);
-        let backup = format!(".nxrt-trash-swap-{:x}", Sha256::digest(id.as_bytes()));
+        let backup = format!(
+            ".nxrt-trash-swap-{}",
+            hex::encode(Sha256::digest(id.as_bytes()))
+        );
         cache
             .0
             .directory

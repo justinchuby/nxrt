@@ -269,6 +269,7 @@ impl IndexedMixer {
                 crate::nn::ProjectionValues { query, key, value },
                 prefix,
                 state.cache.declared()?,
+                None,
             )?;
             (
                 context,

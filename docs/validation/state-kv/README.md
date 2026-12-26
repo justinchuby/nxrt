@@ -298,6 +298,46 @@ GPU Philox replay, direct ANE and CUDA execution, asynchronous publication
 across providers and large-checkpoint throughput remain unverified. The
 assembly and decoder fixtures are deliberately small.
 
+## Paged decode at a 32K boundary
+
+The [Native CPU test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected/traffic.rs)
+loads one opaque graph and runs three consecutive decode steps against a
+page pool and its tensor reference. Both execute the projections, two
+attention readers, residual, logits and score selection. Each invocation
+compares the exposed context, logits and score within 0.00003 and checks
+both exported state fields byte for byte. The next call uses the previous
+successor.
+
+With two query heads sharing one FP32 KV head, widths two and 16 rows
+per page, each head borrows all P+1 pairs and one selected pair. One
+pair occupies 16 bytes. Only a partial tail incurs a page copy.
+
+|Prior rows P|Logical bytes borrowed|Page checkouts|COW pages|
+|---:|---:|---:|---:|
+|32,767|1,048,608|1|1|
+|32,768|1,048,640|1|0|
+|32,769|1,048,672|1|1|
+
+The test verifies shared page counts, unchanged peak page-store bytes,
+zero migration or rollback snapshots and zero internal imports or exports.
+The calling thread's largest Rust allocation request must stay below one
+old K field (8P bytes). After first use, the sum of requests must also
+stay below that field. Cold initialization can exceed the cumulative
+threshold. Reallocations count their entire new size. Explicit export
+outside the interval must trigger at least two requests of the exact
+successor field size, proving that the observer sees real dense payloads.
+
+These checks allow score scratch and page indices. Borrow counts do not
+measure bus traffic. The allocator observes neither other threads nor
+foreign allocations or copies into existing scratch. The pool counter
+measures page stores only. Repeat with ORT unavailable.
+
+```sh
+bazelisk test //:nxrt-engine-test-state_kv_pages \
+  --test_env=NXRT_ORT_LIB=/nonexistent/nxrt-no-ort \
+  --test_arg=projected_decode_borrows_rows --test_arg=--nocapture --test_output=all
+```
+
 ## Paged replica on Metal
 
 The [replica test](../../../crates/nxrt-engine/tests/state_kv_pages/replica.rs)
@@ -643,6 +683,24 @@ three-token chunk and a continuation. Backbone cases cover resuming after
 right padding and crossing the selection budget. These are graph and
 numerical checks, not measurements of peak memory or throughput.
 
+#### Reading the same keys in different storage orders
+
+The [reader tests](../../../crates/nxrt-mobius/src/state/tests/conformance/readers.rs)
+compare linear and wrapped banks against scalar GQA calculations for two
+lanes, two query heads and different valid lengths. Cases cover a per-head
+bias, right lookahead, causal clipping, fully hidden rows and maximal INT64
+window bounds. The graph checks that neither a shared per-head bias nor
+per-lane key padding needs query-sized rotation indices. Run
+`bazelisk test //:nxrt-mobius-test` with ORT disabled.
+
+The [portable example](../../../crates/nxrt-mobius/examples/state_kv.rs)
+writes each bank once. Two readers use the successor. One reads a Boolean
+mask with holes. The other applies a local causal rule, scale, softcap and
+a shared five-element key bias. The [reference script](../../../scripts/verify_state_kv.py)
+reorders valid keys in NumPy before selecting the window, independently
+of the graph's physical addressing. It compares each reader and both
+feedback outputs over five steps for each indexed write mode.
+
 #### Visibility for flattened replica queries
 
 The [length tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/lengths.rs)
@@ -667,12 +725,53 @@ The extra context binding costs 32 bytes here. The binding budget
 includes pages and the block table, excluding provider packing and
 workspace. These figures do not establish a latency improvement.
 
+The same fixture compares two explicit readers with sequential CPU
+attention on a fork. It alternates broadcast and per-head inputs across
+tokens and calls, including fully hidden heads. A large positive bias
+outside the second query's window must have no effect. Per two-query
+dispatch the Boolean input uses 128 bytes. The FP32 bias uses 256 bytes
+with a declared singleton head axis and 512 with a symbolic axis. The
+binding totals are 1,264 and 1,520 bytes respectively. Both limits admit
+the reader and one byte less fails. These counts include no length port.
+
+The projected-page test starts from a pinned 31-row history and appends
+two tokens across a 16-row page boundary. All local cases copy 17 live
+rows (272 bytes). Adding a global reader copies 33 (528 bytes). This is
+the first projection of FP32 K and V with two components each. The
+counts exclude clearing, indices and provider transfers. Every case
+compares both contexts against a sequential fork and accepts one token,
+then exports all 32 rows including the first page.
+
+For two readers using 16-row chunks, a ceiling of 2,048 blocks and
+2,048 columns fits a 632-byte persistent binding budget. Two page slots
+use 512 bytes, two table entries use 8, lengths use 16, Q uses 32 and
+the two outputs use 64. There is no mask port. The test also covers
+three-row chunks, per-head holes and a windowed FP32 bias.
+
+The CPU test `two_slots_span_a_32k_boundary` repeats the aligned case
+with 32,767 committed rows. It checks the same 632-byte binding budget
+and 272 live bytes copied. Both rows are scored before accepting just
+the first. The original pin and the new 32,768-row version share 2,047
+complete pages. Each has its own tail. These counts exclude the source
+store, page metadata and workspace.
+
+The [position tests](../../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch/positions.rs)
+reuse one compiled reader for prefixes of 31 and 5 rows. Both two-query
+batches are checked against sequential CPU forks. Cases include distinct
+slopes of the same shape, a shared slope with per-head holes, repeated
+and reversed coordinates, INT32 extremes, fully hidden heads and a
+rejected short coordinate history. With capacity 48, each immutable bias
+uploads 192 bytes for one slope or 384 for two across both batches
+combined. Lengths upload 32 bytes total. The two static readers together
+fit 1,288 or 1,672 binding bytes respectively. One byte less fails.
+These are binding counters, excluding provider packing and workspace.
+
 Use the Metal environment and lock above, with timing disabled. Repeat the
 first command with `NXRT_DRIFT_COMPILE_PARTITION=0` for the unfused control.
 
 ```sh
 cargo test --locked -p nxrt-engine --test state_kv_pages -- \
-    --ignored replica::dispatch::lengths::metal_ --test-threads=1
+    --ignored replica::dispatch::lengths::metal_ replica::dispatch::positions::metal_ --test-threads=1
 cargo test --locked -p nxrt-ep-drift --no-default-features --lib -- \
     --ignored --exact attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
 ```

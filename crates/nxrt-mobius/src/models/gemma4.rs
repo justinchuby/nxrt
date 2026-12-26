@@ -4,7 +4,7 @@
 //! scaled RMS router and per-expert `ffn_down_exps.scale`), and Edge (E2B / E4B
 //! Per-Layer Embeddings + KV-cache sharing).
 use super::{
-    decoder::{BuiltModel, TaskOptions, head_major_decoder_io},
+    decoder::{AppendHistory, BuiltModel, TaskOptions, head_major_decoder_io},
     dense::{self, CausalAttentionMask, CausalAttentionOptions, Rotary},
     embedding::TokenEmbedding,
 };
@@ -245,7 +245,7 @@ impl Gemma4 {
         task: TaskOptions,
         limits: Limits,
         logits_indices_input: Option<&str>,
-        attention_mask_input: Option<&str>,
+        history: AppendHistory<'_>,
     ) -> Result<BuiltModel> {
         let context = task.effective_context(self.0.context);
         let mut graph = GraphBuilder::new(limits);
@@ -267,6 +267,7 @@ impl Gemma4 {
             )?,
         };
         let positions = graph.input("position_ids", DataType::Int64, vec![1.into(), tokens])?;
+        let attention_mask_input = history.mask_input();
         let attention_mask = if let Some(name) = attention_mask_input {
             let total = graph.symbol("total_tokens")?;
             Some(graph.input(name, DataType::Int64, vec![1.into(), total])?)
@@ -280,13 +281,25 @@ impl Gemma4 {
             None
         };
 
-        let fixed_capacity_kv = attention_mask.is_some();
+        // A narrower owner cannot discard keys that a wider or global
+        // reader may observe next time. Inspect the whole sharing relation
+        // before declaring any feedback ports.
+        let mut retain_local = vec![history == AppendHistory::AllowLocal; self.0.layers.len()];
+        for layer in &self.0.layers {
+            if let Gemma4KvSource::Shared { source_layer, .. } = &layer.attn.kv {
+                let owner = &self.0.layers[*source_layer].attn;
+                retain_local[*source_layer] &= matches!(
+                    (&owner.window, &layer.attn.window),
+                    (Some(owner), Some(reader)) if reader.width() <= owner.width()
+                );
+            }
+        }
         let mut past_caches: Vec<Option<KvCache>> = Vec::with_capacity(self.0.layers.len());
         for (i, layer) in self.0.layers.iter().enumerate() {
             match &layer.attn.kv {
                 Gemma4KvSource::Own { .. } => {
                     let name = format!("gemma4.{i}.kv");
-                    let local = layer.attn.window.as_ref().filter(|_| !fixed_capacity_kv);
+                    let local = layer.attn.window.as_ref().filter(|_| retain_local[i]);
                     let positive = |size| {
                         NonZeroUsize::new(size).ok_or_else(|| {
                             MobiusError::InvalidArgument(format!(
@@ -324,16 +337,10 @@ impl Gemma4 {
             .layers
             .iter()
             .any(|l| matches!(l.attn.kv, Gemma4KvSource::Shared { .. }));
-        let attn_mask_4d = if let Some(mask) = &attention_mask {
-            let bool_mask = op.cast(mask, DataType::Bool)?;
-            Some(op.onnx(
-                "Unsqueeze",
-                &[Input::Value(&bool_mask), Input::Ints(&[1, 2])],
-                &[],
-            )?)
-        } else {
-            None
-        };
+        let attn_mask_4d = attention_mask
+            .as_ref()
+            .map(|mask| op.kv_padding(mask))
+            .transpose()?;
         let valid_len_1d = if let (Some(mask), true) = (&attention_mask, has_shared_kv) {
             Some(op.onnx(
                 "ReduceSum",

@@ -104,7 +104,7 @@ pub fn check_conformance(run: impl Fn(&str, &[u8], &[usize], Option<DataType>) -
     for &(name, width, bytes, offsets, expected) in CASES {
         let packed = corpus(name, bytes, offsets);
         let actual = run(name, &packed, &[4, 8, 2 * width], None);
-        assert_eq!(format!("{:x}", Sha256::digest(actual)), expected, "{name}");
+        assert_eq!(hex::encode(Sha256::digest(actual)), expected, "{name}");
     }
     // The pinned GGML digest corpus predates the one-byte E4M3 profile.
     let codes = [0x00, 0x80, 0x01, 0x81, 0x38, 0xb8, 0x7e, 0xfe, 0x7f, 0xff];

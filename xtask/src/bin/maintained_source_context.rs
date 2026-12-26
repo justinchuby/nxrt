@@ -135,7 +135,7 @@ impl<'ast> Visit<'ast> for Mapper {
         let trait_name = node
             .trait_
             .as_ref()
-            .map(|(_, path, _)| path.to_token_stream().to_string())
+            .map(|(path, _)| path.to_token_stream().to_string())
             .unwrap_or_default();
         self.enter(
             node.span(),

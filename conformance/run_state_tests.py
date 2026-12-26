@@ -36,6 +36,7 @@ CASES = {
 # State copies, discrete results and Philox uniforms are exact.
 TOLERANCE = {
     "context": 2e-5,
+    "local_context": 2e-5,
     "normal": 2e-6,
     "readout": 2e-5,
     "next_matrix": 2e-5,

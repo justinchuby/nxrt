@@ -111,8 +111,8 @@ impl Dispatched {
     fn scratch_plans(&self, rows: usize) -> Result<Ref<'_, ScratchPlans>> {
         ScratchPlans::prepare(&self.scratch, &self.context, rows, |count| {
             let shape = [count, self.source.hidden()];
-            let mut inputs: smallvec::SmallVec<[_; 8]> =
-                smallvec::smallvec![TensorMetadata::new(DataType::Float32, &shape, true)];
+            let mut inputs: smallvec::SmallVec<_, 8> =
+                smallvec::SmallVec::from([TensorMetadata::new(DataType::Float32, &shape, true)]);
             for operand in self.source.operands() {
                 inputs.push(TensorMetadata::new(
                     operand.dtype(),
@@ -198,11 +198,11 @@ impl Dispatched {
         driver: &mut dyn RoutedDriver,
     ) -> Result<()> {
         let workspace = kernel_execution_context.workspace();
-        let metadata: smallvec::SmallVec<[_; 8]> = inputs
+        let metadata: smallvec::SmallVec<_, 8> = inputs
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent()))
             .collect();
-        let facts: smallvec::SmallVec<[_; 1]> =
+        let facts: smallvec::SmallVec<_, 1> =
             outputs.iter().map(OutputMetadata::from_view).collect();
         let g = self.geometry(&metadata, &facts)?;
         if g.tokens == 0 {
@@ -524,13 +524,13 @@ impl Dispatched {
         }
         let shape = [group.len(), g.hidden];
         let strides = [g.hidden as i64, 1];
-        let mut views: smallvec::SmallVec<[_; 8]> = smallvec::smallvec![TensorView::new(
+        let mut views: smallvec::SmallVec<_, 8> = smallvec::SmallVec::from([TensorView::new(
             DevicePtr(gather.as_ptr().cast()),
             DataType::Float32,
             &shape,
             &strides,
-            DeviceId::cpu()
-        )];
+            DeviceId::cpu(),
+        )]);
         if !use_cache {
             for operand in self.source.operands() {
                 let source = &inputs[operand.source().get()];
@@ -562,7 +562,7 @@ impl Dispatched {
             DeviceId::cpu(),
         );
         let mut destinations = [destination];
-        let metadata: smallvec::SmallVec<[_; 8]> = views
+        let metadata: smallvec::SmallVec<_, 8> = views
             .iter()
             .map(|v| TensorMetadata::new(v.dtype, v.shape, true))
             .collect();

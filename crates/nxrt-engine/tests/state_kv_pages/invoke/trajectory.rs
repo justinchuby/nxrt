@@ -3,7 +3,7 @@
 use super::*;
 use nxrt_ir::state::{NativeKvInput, NativeStateGraph};
 use nxrt_session::state::TensorKvBinding;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const CAPACITY: usize = 9;
 

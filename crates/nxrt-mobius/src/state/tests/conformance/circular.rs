@@ -38,6 +38,7 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
     let length = g.input("valid", DataType::Int64, vec![4.into()])?;
     let mask = g.kv_visibility_input("mask", &q, &ring)?;
     let window = IndexedKvRead::Circular {
+        options: Default::default(),
         oldest: &oldest,
         valid_lengths: &length,
     };
@@ -61,6 +62,7 @@ fn circular_kv_keeps_physical_presents_and_rotates_only_visibility() -> Result<(
             &q,
             &ring,
             IndexedKvRead::Circular {
+                options: Default::default(),
                 oldest: &k,
                 valid_lengths: &length
             },
@@ -421,6 +423,7 @@ fn chunk_crossing_ring_end_keeps_both_causal_windows() -> Result<()> {
         &q,
         &next,
         IndexedKvRead::Circular {
+            options: Default::default(),
             oldest: &oldest,
             valid_lengths: &valid,
         },
