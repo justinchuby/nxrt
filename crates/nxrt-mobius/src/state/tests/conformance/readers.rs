@@ -3,6 +3,13 @@ use nxrt_ir::state::KvVisibility;
 
 #[test]
 fn fixed_prefix_slices_one_bank_with_independent_score_operands() -> Result<()> {
+    for rank in 2..=4 {
+        check_fixed_prefix(rank)?;
+    }
+    Ok(())
+}
+
+fn check_fixed_prefix(rank: usize) -> Result<()> {
     use nxrt_ir::state::lower_fixed_attention_prefix;
     let mut g = builder();
     let cache = g.indexed_kv_input("kv", 0, spec(), StateAliasing::Forbidden)?;
@@ -16,7 +23,7 @@ fn fixed_prefix_slices_one_bank_with_independent_score_operands() -> Result<()> 
     let bias = g.input(
         "bias",
         DataType::Float32,
-        vec![1.into(), 1.into(), t, 8.into()],
+        [1.into(), 1.into(), t, 8.into()][4 - rank..].to_vec(),
     )?;
     let mut op = g.ops();
     let start = op.onnx(
@@ -119,7 +126,7 @@ fn fixed_prefix_slices_one_bank_with_independent_score_operands() -> Result<()> 
                     &Tensor::from_raw(DataType::Bool, vec![1, 8], &[1, 0, 1, 1, 1, 1, 1, 1])
                         .unwrap(),
                 ),
-                ("bias", &float(&[1, 1, 2, 8], &scores)),
+                ("bias", &float(&[1, 1, 2, 8][4 - rank..], &scores)),
             ])
             .unwrap()
             .into_iter()
@@ -138,7 +145,7 @@ fn fixed_prefix_slices_one_bank_with_independent_score_operands() -> Result<()> 
 
 // Both storage layouts consume the same chronological inputs. A full write
 // rotates the ring by a different amount for each lane.
-fn indexed(circular: bool) -> Result<Vec<Vec<f32>>> {
+fn indexed(circular: bool, rank: usize) -> Result<Vec<Vec<f32>>> {
     let mut g = builder();
     let spec = KvSpec {
         batch: 2.into(),
@@ -165,7 +172,7 @@ fn indexed(circular: bool) -> Result<Vec<Vec<f32>>> {
     let bias = g.input(
         "bias",
         DataType::Float32,
-        vec![1.into(), 2.into(), 1.into(), 4.into()],
+        [1.into(), 2.into(), 1.into(), 4.into()][4 - rank..].to_vec(),
     )?;
     let keep = g.input(
         "keep",
@@ -266,7 +273,7 @@ fn indexed(circular: bool) -> Result<Vec<Vec<f32>>> {
             (
                 "bias",
                 &float(
-                    &[1, 2, 1, 4],
+                    &[1, 2, 1, 4][4 - rank..],
                     &[0., 0., 0., 0., 0., 1., f32::NEG_INFINITY, 0.],
                 ),
             ),
@@ -294,7 +301,8 @@ fn indexed_readers_keep_logical_bias_windows_and_padding_across_wrap() -> Result
     let c = pair(3., 4., 0.);
     let biased = pair(1., 2., 1.);
     for circular in [false, true] {
-        let actual = indexed(circular)?;
+        let actual = indexed(circular, 4)?;
+        assert_eq!(actual, indexed(circular, 3)?);
         for (got, want) in actual.iter().zip([
             [a, b, biased, 2., b, c, 2., 4.],
             [2., 2., 2., 2., 0., 0., 0., 0.],

@@ -3,7 +3,14 @@ use super::*;
 use nxrt_ir::state::{KvScoreKind, NativeKvInput, NativeStateGraph};
 use nxrt_mobius::nn::ChunkedAttentionMask;
 
-fn model(padding: bool, causal: bool) -> anyhow::Result<Graph> {
+#[derive(Clone, Copy, PartialEq)]
+enum Visibility {
+    All,
+    Padding,
+    Vector,
+}
+
+fn model(visibility: Visibility, causal: bool) -> anyhow::Result<Graph> {
     let mut g = GraphBuilder::new(Limits {
         max_nodes: 40,
         max_inline_bytes: 512,
@@ -15,10 +22,14 @@ fn model(padding: bool, causal: bool) -> anyhow::Result<Graph> {
         DataType::Float32,
         vec![1.into(), 2.into(), u, 2.into()],
     )?;
-    let keep = if padding {
+    let keep = if visibility != Visibility::All {
         let l = g.symbol("length")?;
-        let valid = g.input("valid", DataType::Int64, vec![1.into(), l])?;
-        Some(g.ops().kv_padding(&valid)?)
+        Some(if visibility == Visibility::Vector {
+            g.input("valid", DataType::Bool, vec![l])?
+        } else {
+            let valid = g.input("valid", DataType::Int64, vec![1.into(), l])?;
+            g.ops().kv_padding(&valid)?
+        })
     } else {
         None
     };
@@ -49,8 +60,12 @@ fn model(padding: bool, causal: bool) -> anyhow::Result<Graph> {
 #[test]
 fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
     let cap = 16.try_into()?;
-    for (padding, causal) in [(false, true), (true, true), (false, false), (true, false)] {
-        let graph = model(padding, causal)?;
+    for (visibility, causal) in [Visibility::All, Visibility::Padding, Visibility::Vector]
+        .into_iter()
+        .flat_map(|v| [(v, true), (v, false)])
+    {
+        let graph = model(visibility, causal)?;
+        let padding = visibility != Visibility::All;
         let root = NativeKvInput {
             input: graph.inputs()[0],
             capacity: cap,
@@ -90,13 +105,24 @@ fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
                 )?;
                 let q = Tensor::zeros(DataType::Float32, vec![1, 2, rows, 2])?;
                 let visible = |j: usize| !padding || !matches!(j, 1 | 3 | 4 | 7);
-                let valid = Tensor::from_i64(
-                    &[1, len],
-                    &(0..len).map(|j| i64::from(visible(j))).collect::<Vec<_>>(),
-                )?;
+                let validity = |n| {
+                    if visibility == Visibility::Vector {
+                        Tensor::from_raw(
+                            DataType::Bool,
+                            vec![n],
+                            &(0..n).map(|j| u8::from(visible(j))).collect::<Vec<_>>(),
+                        )
+                    } else {
+                        Tensor::from_i64(
+                            &[1, n],
+                            &(0..n).map(|j| i64::from(visible(j))).collect::<Vec<_>>(),
+                        )
+                    }
+                };
+                let valid = validity(len)?;
                 let mut feeds = vec![("q", &q)];
                 if padding {
-                    let short = Tensor::from_i64(&[1, len - 1], &vec![1; len - 1])?;
+                    let short = validity(len - 1)?;
                     assert!(
                         s.invoke(&[("q", &q), ("valid", &short)], &[("kv_tensor_0", &prefix)])
                             .is_err()
@@ -141,7 +167,7 @@ fn chunked_and_global_readers_share_untrimmed_pages() -> anyhow::Result<()> {
 
 #[test]
 fn chunk_proof_requires_exact_lengths_and_equal_divisors() -> anyhow::Result<()> {
-    let g = model(false, true)?;
+    let g = model(Visibility::All, true)?;
     let root = NativeKvInput {
         input: g.inputs()[0],
         capacity: 16.try_into()?,

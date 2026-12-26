@@ -241,11 +241,11 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
                     if !matches!(
                         value.tensor_dtype(),
                         Some(DataType::Bool | DataType::Float32)
-                    ) || !matches!(value.tensor_shape().map(Vec::as_slice),
-                            Some([_, _, _, Dim::Static(n)]) if *n == capacity)
+                    ) || !matches!(value.tensor_shape().and_then(|shape| super::kv_mask_axes(shape, Dim::Static(1))),
+                            Some([_, _, _, Dim::Static(n)]) if n == capacity)
                     {
                         return Err(format!(
-                            "fixed Attention {id:?} needs a Boolean mask or FP32 bias with four axes ending in capacity {capacity} at {mask:?}. Use full reads for other broadcasts"
+                            "fixed Attention {id:?} needs a Boolean mask or FP32 bias with one to four axes ending in capacity {capacity} at {mask:?}. Use full reads for other broadcasts"
                         ));
                     }
                 }
@@ -340,8 +340,9 @@ pub fn lower_fixed_attention_prefix(graph: &mut Graph, capacity: usize) -> Resul
     for (id, key, value) in verified {
         let mut node = graph.node(id).clone();
         if let Some(operand) = node.inputs()[3] {
-            let axis = *score_axis.get_or_insert_with(|| i64_vector(graph, &[3]));
-            node.set_input(3, Some(slice(graph, operand, axis, 3)));
+            let key_axis = graph.value(operand).shape().len() - 1;
+            let axis = *score_axis.get_or_insert_with(|| i64_vector(graph, &[-1]));
+            node.set_input(3, Some(slice(graph, operand, axis, key_axis)));
         }
         for (slot, (cast, present, output)) in [(1, key), (2, value)] {
             let sliced = slice(graph, present, kv_axis, 2);

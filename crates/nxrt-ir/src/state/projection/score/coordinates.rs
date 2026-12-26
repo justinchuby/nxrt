@@ -121,7 +121,9 @@ pub(in crate::state) fn coordinates(
     let [keep, inner] = binary(g, mask, "And", DataType::Bool)
         .or_else(|| restricted(g, mask).map(|(k, v)| [k, v]))?;
     let (keys, rule, proof) = position_rule(g, inner, query, fields)?;
-    let [batch, Dim::Static(1), Dim::Static(1), _] = g.value(keep).tensor_shape()?[..] else {
+    let [batch, Dim::Static(1), Dim::Static(1), _] =
+        kv_mask_axes(g.value(keep).tensor_shape()?, Dim::Static(1))?
+    else {
         return None;
     };
     let target = g.value(inner).tensor_shape()?;

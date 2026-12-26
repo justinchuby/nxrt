@@ -158,12 +158,12 @@ impl ChunkedAttentionMask {
             ));
         }
         if let Some(keep) = keep
-            && !op
-                .type_info(keep)?
-                .is_some_and(|ty| ty.dtype == nxrt_ir::DataType::Bool && ty.rank() == 4)
+            && !op.type_info(keep)?.is_some_and(|ty| {
+                ty.dtype == nxrt_ir::DataType::Bool && (1..=4).contains(&ty.rank())
+            })
         {
             return Err(MobiusError::InvalidArgument(
-                "chunked attention requires rank-four Boolean key visibility, supply projected padding or omit the mask".into(),
+                "chunked attention requires Boolean visibility with one to four axes ending in key length, supply projected padding or omit the mask".into(),
             ));
         }
         let [keys, _] = history.read(op)?;
