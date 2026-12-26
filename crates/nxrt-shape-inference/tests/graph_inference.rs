@@ -2792,10 +2792,20 @@ fn inferred_tensor_facts_are_visible_without_fabricating_unknown_rank() {
 
 #[test]
 fn dynamic_attention_preserves_dtype_without_inventing_a_rank() {
+    check_dynamic_attention(None);
+}
+
+#[test]
+fn dynamic_attention_propagates_rank_from_runtime_target_length() {
+    check_dynamic_attention(Some(3));
+}
+
+fn check_dynamic_attention(rank: Option<usize>) {
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
     let x = graph.create_named_value("x", DataType::Float16, nxrt_ir::static_shape([2, 16]));
-    let target = graph.create_named_value("target", DataType::Int64, nxrt_ir::static_shape([3]));
+    let length = rank.map_or_else(|| Dim::Symbolic(graph.intern_symbol("rank")), Dim::Static);
+    let target = graph.create_named_value("target", DataType::Int64, vec![length]);
     let weights = graph.create_named_value("w", DataType::Float32, nxrt_ir::static_shape([8, 8]));
     for id in [x, target, weights] {
         graph.add_input(id);
@@ -2848,7 +2858,13 @@ fn dynamic_attention_preserves_dtype_without_inventing_a_rank() {
             },
             "step {i}"
         );
-        assert_eq!(graph.value(id).tensor_shape(), None, "step {i}");
+        let shape = graph.value(id).tensor_shape();
+        assert_eq!(shape.map(|dims| dims.len()), rank, "step {i}");
+        if i == 0
+            && let Some(dims) = shape
+        {
+            assert!(dims.iter().all(|dim| matches!(dim, Dim::Symbolic(_))));
+        }
     }
 }
 
