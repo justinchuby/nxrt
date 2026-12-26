@@ -15,6 +15,12 @@ keys and have no GGUF field or filename conventions. Original factor banks and
 whole concatenated gate/up matrices retain their source bindings; only selected
 factor roles and actual coefficient consumers become graph initializers.
 
+`nn::TiledFp8Weight` expands original Float8E4M3FN matrix values with a
+separate Float32 scale per complete row/column tile. The weight bytes and
+scale grid stay external in their original layouts. The returned Float32
+matrix is a graph value; callers choose activation quantization and compute
+precision explicitly.
+
 A caller composing a `DenseForward` in its own graph uses
 `cache_specs(batch)` to declare each participating layer with `kv_input` or
 `indexed_kv_input`. Pass the resulting `Vec<KvCache>` in `DenseInputs`.
