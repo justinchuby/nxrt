@@ -1,7 +1,8 @@
 use super::{ImageFamily, detr_decoder, detr_encoder, geometry, mask, pyramid, scoring};
 use crate::{
     ComponentArtifact, ImportOptions, bind_component, encoder::clip_text::bind_sam3_prompt,
-    encoder::sam3_lite_text::bind_lite_text_prompt, open_checkpoint_weights, vision::vision_config,
+    encoder::sam3_lite_text::bind_lite_text_prompt, open_checkpoint_weights,
+    resolver::checkpoint_identity, vision::vision_config,
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::Graph;
@@ -10,6 +11,7 @@ use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::prompted_image_head::{
     GeometricPrompts, ImageTextAttention, PromptedImageHead,
 };
+use serde_json::Value;
 use std::{path::Path, sync::Arc};
 
 pub struct ImportedSam3ImageHead {
@@ -23,16 +25,22 @@ pub struct ImportedSam3ImageHead {
 /// Import the full SAM3 detector and mask head over prepared prompts and
 /// NCHW pyramid maps. Supply the coarsest retained detector map as
 /// `vision_features`, its `vision_positions`, and successively finer
-/// `skip_features.{i}`. This graph does not prepare the image or prompts.
+/// `skip_features.{i}`. For a `Sam3VideoModel` checkpoint, uses its nested
+/// detector configuration and original `detector_model.*` weights. This
+/// graph does not prepare the image or prompts or run tracking.
 pub fn import_sam3_image_head_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedSam3ImageHead> {
     let bytes = vision_config(directory, options)?;
-    ImageFamily::read(&bytes)?;
+    let (bytes, prefix) = if checkpoint_identity(&bytes)?.model_type == "sam3_video" {
+        (parent_detector_config(&bytes)?, "detector_model.")
+    } else {
+        (bytes, "")
+    };
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = bind_head(&bytes, &source)?;
+    let component = bind_head(&bytes, &source, prefix)?;
     let graph = component
         .build(options.graph_limits)
         .context("compose the SAM3 detector and mask head")?;
@@ -49,6 +57,20 @@ pub fn import_sam3_image_head_checkpoint(
         num_queries: component.decoder.queries.get(),
         skip_levels: component.masks.stages.len(),
     })
+}
+
+fn parent_detector_config(bytes: &[u8]) -> Result<Vec<u8>> {
+    let mut root: Value = serde_json::from_slice(bytes).context("read SAM3 Video config")?;
+    pyramid::check_config(&root, "sam3_video", "Sam3VideoModel")?;
+    let detector = root["detector_config"].take();
+    pyramid::check_config(&detector, "sam3", "Sam3Model")?;
+    let mut detector = detector;
+    detector
+        .as_object_mut()
+        .context("SAM3 Video detector_config must be an object")?
+        .entry("model_type")
+        .or_insert(Value::String("sam3".into()));
+    serde_json::to_vec(&detector).context("resolve nested SAM3 Video detector config")
 }
 
 pub struct ImportedSam3TextPromptedImage {
@@ -95,7 +117,7 @@ fn import_image(
     let bytes = vision_config(directory, options)?;
     let family = ImageFamily::read(&bytes)?;
     let source = open_checkpoint_weights(directory, admission.clone())?;
-    let component = bind_head(&bytes, &source)?;
+    let component = bind_head(&bytes, &source, "")?;
     let pyramid = pyramid::PyramidConfig::read(&bytes)?.bind(&source)?;
     let clip;
     let lite;
@@ -180,11 +202,15 @@ fn import_image(
     })
 }
 
-fn bind_head(bytes: &[u8], source: &AdmittedSafeTensors) -> Result<PromptedImageHead> {
+fn bind_head(
+    bytes: &[u8],
+    source: &AdmittedSafeTensors,
+    prefix: &str,
+) -> Result<PromptedImageHead> {
     Ok(PromptedImageHead {
-        encoder: detr_encoder::bind(bytes, source)?,
-        decoder: detr_decoder::bind(bytes, source)?,
-        scoring: scoring::bind(bytes, source)?,
-        masks: mask::bind(bytes, source)?,
+        encoder: detr_encoder::bind(bytes, source, prefix)?,
+        decoder: detr_decoder::bind(bytes, source, prefix)?,
+        scoring: scoring::bind(bytes, source, prefix)?,
+        masks: mask::bind(bytes, source, prefix)?,
     })
 }

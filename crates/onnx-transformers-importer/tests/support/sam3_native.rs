@@ -1092,6 +1092,39 @@ fn sam3_image_head_returns_final_normalized_corners_and_logits() {
         ]
     );
     let box_size = 1. / (1. + (-1f32).exp());
+    let wrapped = root.path().join("parent_detector");
+    fs::create_dir(&wrapped).unwrap();
+    let mut prefixed = tensors.clone();
+    for weight in &mut prefixed {
+        weight.name = format!("detector_model.{}", weight.name);
+    }
+    let parent =
+        json!({"model_type":"sam3_video","architectures":["Sam3VideoModel"],"detector_config":cfg});
+    write_checkpoint(&wrapped, &parent, &prefixed, true);
+    let m = import_sam3_image_head_checkpoint(
+        &wrapped,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        m.weights
+            .named_initializer("detector_model.detr_decoder.query_embed.weight")
+            .is_some()
+    );
+    let wrapped = session(m.graph, m.weights, "none")
+        .run(&[
+            ("vision_features", &image),
+            ("vision_positions", &image),
+            ("prompt_features", &prompt),
+            ("prompt_mask", &mask),
+        ])
+        .unwrap();
+    assert_eq!(wrapped.len(), out.len());
+    for (actual, expected) in wrapped.iter().zip(&out) {
+        assert_eq!(actual.shape, expected.shape);
+        assert_eq!(actual.as_bytes(), expected.as_bytes());
+    }
     near(&out[0].to_vec_f32(), &[4.; 12], "composed masks");
     near(
         &out[1].to_vec_f32(),
