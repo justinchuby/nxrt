@@ -53,10 +53,10 @@ leaves the graph as received after ingress. External plugins need no ABI change.
   conversion against the configured providers before placement and fails
   the build if it cannot complete the upgrade. Subsequent passes keep those
   imports. For a controlled compile-only Host cohort with exclusions, that
-  check uses only eligible providers. An eligible exclusive primary still
-  supplies the evidence alone. A caller-fixed compile-only Host owner can
-  supply that evidence on flat source with independent custom operators;
-  all nodes still need a complete cover. See [conversion semantics](ONNX_RS.md).
+  check uses only eligible providers, including on flat source with
+  independent custom operators. An eligible exclusive primary still
+  supplies the evidence alone. All nodes still need a complete cover.
+  See [conversion semantics](ONNX_RS.md).
 
 With `auto` or `none`, an eligible flat Host graph can use a closed cover
 if an exact source-node pin assigns a live call to a compile-only owner.
