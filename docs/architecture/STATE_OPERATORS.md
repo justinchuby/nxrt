@@ -178,8 +178,8 @@ The latter still needs a proof of its actual dimensions.
 
 An EP that implements KV alone cannot claim the whole mixed graph.
 `NativeStateGraph::partition_kv_rows` can prove a smaller, complete region.
-The session owns the tuple operations. Each EP region covers one append
-and all readers of its successor. Each region preserves the source graph
+The session owns the tuple operations. Each EP region covers all readers
+of one version and its optional append. Each region preserves the source graph
 IDs and operand proofs. The original plan checks the invocation as a whole.
 
 ```text
@@ -352,6 +352,35 @@ admission. Use [ordinary tensor feedback](#two-graph-entry-points) when the
 caller needs those individual projections. Ordinary loading never selects
 this calling convention by name or by metadata.
 
+### Borrowing paged histories
+
+A decoder can read a fixed encoder bank for every generated token. Requiring
+an append would change the bank. Exporting the entire bank to run one query
+would move the same data on every call. Instead, group Attention readers by
+the exact version they observe.
+
+```text
+encoder  ──── borrow ─────────────────────────► cross attention
+parent   ─┬── borrow ─────────────────────────► old context
+          ├── private append A ── read A ─────► context A, successor A
+          └── private append B ── read B ─────► context B, successor B
+```
+
+The [mixed read/write fixture](../../crates/nxrt-engine/tests/state_kv_pages/invoke/borrow.rs)
+runs both calling conventions with an encoder bank at capacity. A borrow
+uses the committed rows without a fork, append or state output. Its mask
+spans P positions. An append reads its private P+1 version. Siblings each
+start from the parent, and neither child can advance the other. The caller
+chooses what to retain. A failed dispatch releases any private children.
+
+For a read-only slot, bind `successor: None`. Use `BoundInvocation::read`
+with a pin for an entirely read-only graph. For a mixed graph, stage as
+usual and publish only the declared writes. An empty bank cannot serve a
+reader. A multi-row invocation can still require full tensor execution.
+A borrow holds the same exclusive pool loan as a synchronous append.
+Overlapping calls to that pool can return `PagedStoreBusy`. Retry after
+the first call finishes, or use independent pools to run concurrently.
+
 ### Independent paged histories
 
 Two histories can share inputs and computation without sharing a cursor.
@@ -377,10 +406,10 @@ history already contains a prefix. Each reader sees its own successor.
                   return all candidates together
 ```
 
-An invocation needs one public append per incoming KV and at least one
-reader per append. An EP must accept all regions before any compilation.
-An uncovered node, an old-version read or a dense owner prevents the
-direct claim. Each input may have its own capacity, length and query
+Each appended version must be public and have a reader. A history can
+also be borrowed directly. An EP must accept all regions before any
+compilation. An uncovered node, a chain of appends or a dense owner
+prevents the direct claim. Each input may have its own capacity, length and query
 geometry. Region-local version numbers apply only inside that region.
 Use source IDs to wire the results and the full plan for recovery rights.
 
@@ -427,7 +456,7 @@ annotations alone cannot prove those axes. Native admission requires
 proven geometry even when execution uses the tensor path.
 
 The [scheduler](../../crates/nxrt-ir/src/state/rows/schedule.rs) groups
-one append with all its readers, then batches the groups whose dependencies
+the readers of each version, then batches the groups whose dependencies
 are ready. Run shared tensor producers once and validate every actual row
 in the batch before its first append. Release intermediates at their last
 use, retaining public results and inputs to terminal computations and tuple
@@ -2410,9 +2439,19 @@ also covers an unaligned file range and failure after loading the taps.
 Use `KvRowRegion::native` for a typed graph and `KvRowRegion::probe` with
 `KvBinding` for tensor inputs. Both borrow the graph. A malformed native
 graph is an error. A declined region leaves tensor execution available. The
-probe grants no access to a cache. It accepts only a closed single-layer
-append followed by one or more reads of its successor. All context
-outputs precede the opaque successor or the projected K,V pair. No extra computation may be skipped.
+probe grants no access to a cache. It accepts a closed set of reads of one
+incoming history or a direct append followed by reads of its successor.
+For an append, all context outputs precede the opaque successor or the
+projected K,V pair. No extra computation may be skipped.
+
+Check `region.appends()` during probing. The standalone page step, batch,
+layer and replica writers require an append. Use `InvocationSession` for
+[borrowed histories](#borrowing-paged-histories). The store handles
+`RowRead` with an immutable reader and `RowAppend` with a private writer.
+The kernel calls `KvRowDispatch::acquire()` exactly once and iterates
+`rows.read_len()` positions before masking. The dispatcher only stages the
+declared pair for an append. A wrong access mode, omitted acquisition or
+second attempt fails the invocation.
 
 ```text
 committed parent ── fork ── append one row ── read Q1, Q2, ...
@@ -2429,7 +2468,7 @@ let region = KvRowRegion::native(&graph, binding)
     .map_err(anyhow::Error::msg)?.expect("closed KV step");
 let selection = StateProgram::select(region, &[&provider])?;
 // Inspect selection.declines before choosing a tensor fallback on a miss.
-if let Some(program) = selection.program {
+if let Some(program) = selection.program.filter(|p| p.region().appends()) {
     let step = PagedKvStep::new(program);
     let staged = step.stage(&mut cache, parent, KvRowInputs::unmasked(&feeds))?;
     consume(staged.contexts())?;

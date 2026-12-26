@@ -110,7 +110,19 @@ fn read_only_attention_needs_no_writer_or_feedback() -> Result<()> {
         present: None,
         capacity,
     };
-    assert!(KvRowRegion::probe(&loaded, binding).is_none());
+    let region = KvRowRegion::probe(&loaded, binding).expect("read-only row proof");
+    assert!(!region.appends());
+    let rows = [("query", &[0., 0.][..])];
+    let masks = [("visible", &[0, 1][..])];
+    let inputs = nxrt_ir::state::KvRowInputs {
+        rows: &rows,
+        masks: &masks,
+    };
+    let bound = region.bind(2, 1, 2, 3, inputs).unwrap();
+    assert_eq!(bound.read_len(), 2);
+    assert_eq!(bound.queries()[0].visibility, Some(&[0, 1][..]));
+    assert!(bound.step().is_none());
+    assert!(region.bind(1, 1, 2, 3, inputs).is_err());
     let mut reversed = binding;
     reversed.past.reverse();
     assert!(recognize_kv(&loaded, &[reversed]).is_none());

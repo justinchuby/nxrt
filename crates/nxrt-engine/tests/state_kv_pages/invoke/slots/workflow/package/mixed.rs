@@ -140,7 +140,7 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
     );
     assert_eq!(region.fields().len(), 2);
     assert_eq!(wiring.history, history);
-    assert_eq!(wiring.successor, extended);
+    assert_eq!(wiring.successor, Some(extended));
     assert_eq!(wiring.contexts, [y]);
     use nxrt_ir::state::KvRowOperand::{Computed, Feed};
     assert_eq!(

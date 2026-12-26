@@ -3,46 +3,61 @@ use super::*;
 
 pub(super) struct RowGroup {
     pub history: KvSource,
-    pub successor: KvSource,
+    pub successor: Option<KvSource>,
     pub contexts: Vec<ValueId>,
     pub inputs: Vec<ValueId>,
     ops: Vec<KvOp<KvSource>>,
 }
 
 impl RowGroup {
-    /// Each root has exactly one append. Readers must observe that append,
-    /// never the input, a sibling version or an intermediate update.
+    /// Group readers by the exact version they observe. A borrowed input
+    /// and its private append may both be read, in either dependency order.
+    /// Only direct appends to caller-owned inputs can be staged here.
     pub(super) fn split(plan: &KvPlan) -> Option<Vec<Self>> {
         let mut roots = HashMap::new();
-        let mut writers = HashMap::new();
+        let mut by_version = HashMap::new();
         let mut groups = Vec::<Self>::new();
         for op in plan.source_operations() {
             match op {
-                KvOp::Import { state: id, .. } => {
-                    roots.insert(id, op);
+                KvOp::Import { state, .. } => {
+                    roots.insert(state, op);
                 }
                 KvOp::Update {
-                    past: history,
-                    next: successor,
+                    past,
+                    next,
                     write: KvWrite::Append,
                     step,
                 } => {
-                    writers.insert(successor, groups.len());
+                    by_version.insert(next, groups.len());
                     groups.push(Self {
-                        history,
-                        successor,
+                        history: past,
+                        successor: Some(next),
                         contexts: Vec::new(),
                         inputs: step.to_vec(),
-                        ops: vec![roots.remove(&history)?, op],
+                        ops: vec![*roots.get(&past)?, op],
                     });
                 }
                 KvOp::Attention {
-                    state: id,
+                    state,
                     query,
                     mask,
                     output,
                 } => {
-                    let group = &mut groups[*writers.get(&id)?];
+                    let index = if let Some(&index) = by_version.get(&state) {
+                        index
+                    } else {
+                        let index = groups.len();
+                        groups.push(Self {
+                            history: state,
+                            successor: None,
+                            contexts: Vec::new(),
+                            inputs: Vec::new(),
+                            ops: vec![*roots.get(&state)?],
+                        });
+                        by_version.insert(state, index);
+                        index
+                    };
+                    let group = &mut groups[index];
                     group.inputs.push(query);
                     group.inputs.extend(mask);
                     group.contexts.push(output);
@@ -50,6 +65,9 @@ impl RowGroup {
                 }
                 _ => return None,
             }
+        }
+        for group in &groups {
+            roots.remove(&group.history);
         }
         if groups.is_empty() || !roots.is_empty() {
             return None;
@@ -87,7 +105,8 @@ impl RowGroup {
         // Fused Attention produces the context and both successor lanes.
         // Count its producer once, but never share a node across groups.
         let mut nodes = Vec::new();
-        for &id in self.successor.ports().iter().chain(&self.contexts) {
+        let exports = self.successor.as_ref().map_or(&[][..], KvSource::ports);
+        for &id in exports.iter().chain(&self.contexts) {
             let node = g.value(id).producer()?;
             if claimed.insert(node) {
                 nodes.push(node);
@@ -103,8 +122,8 @@ impl RowGroup {
             self.history.anchor(),
             self.ops,
             self.inputs.iter().chain(&self.contexts).copied().chain(
-                [&self.history, &self.successor]
-                    .into_iter()
+                std::iter::once(&self.history)
+                    .chain(&self.successor)
                     .filter_map(lanes)
                     .flatten(),
             ),
@@ -113,14 +132,14 @@ impl RowGroup {
         let mut outputs = self.contexts;
         let contexts = outputs.len();
         inputs.extend_from_slice(self.history.ports());
-        outputs.extend_from_slice(self.successor.ports());
+        outputs.extend_from_slice(exports);
         let region = KvRowRegion::prove(g, local, &inputs, &outputs, nodes, fields)?;
         outputs.truncate(contexts);
         Some((
             region,
             KvRowWiring {
                 history: self.history.anchor(),
-                successor: self.successor.anchor(),
+                successor: self.successor.map(KvSource::anchor),
                 contexts: outputs,
                 feeds,
                 projections,

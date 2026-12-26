@@ -155,7 +155,8 @@ fn both_history_lanes_bind_their_original_dimensions_before_dispatch() -> anyhow
 
 #[test]
 fn a_read_only_bank_can_borrow_the_result_of_another_graph() -> anyhow::Result<()> {
-    let owner = KvOwner::dense(4.try_into()?);
+    let counts = Arc::new(StoreCounts::default());
+    let owner = KvOwner::with_store(4.try_into()?, counts.observe(pool(2)?));
     let (g, b) = fused(owner.clone(), false);
     let mut writer = open(g, b)?;
     let x = Tensor::from_f32(&[1, 1, 1, 2], &[3., 7.])?;
@@ -185,8 +186,12 @@ fn a_read_only_bank_can_borrow_the_result_of_another_graph() -> anyhow::Result<(
         },
     )?;
     assert!(reader.empty("memory").is_err());
+    assert!(reader.row_provider().is_some());
+    let before = counts.calls();
     let read = reader.invoke(&[("q", &x)], &[("memory", written.state("updated")?)])?;
     assert_eq!(read.tensor("y")?.to_vec_f32(), [3., 7.]);
     assert!(read.into_parts().1.is_empty());
+    assert_eq!(counts.calls(), before);
+    assert_eq!(counts.reads(), 1);
     Ok(())
 }

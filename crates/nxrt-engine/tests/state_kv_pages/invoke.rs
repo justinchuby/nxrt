@@ -563,6 +563,9 @@ mod projected;
 #[path = "invoke/multiple.rs"]
 mod multiple;
 
+#[path = "invoke/borrow.rs"]
+mod borrow;
+
 #[path = "invoke/paired.rs"]
 mod paired;
 

@@ -1,5 +1,5 @@
 //! Synchronous, closed FP32 transitions. All attention readers see
-//! the same staged successor. The store retains page and publication policy.
+//! the same admitted version. The store retains page and publication policy.
 use crate::{
     CpuExecutionProvider,
     kernels::sdpa::{SoftmaxExp, try_sdpa_decode_row_accessor},
@@ -62,8 +62,8 @@ impl StateKernel<KvRowRegion> for RowAttention {
         let value_width = rows.value_width();
         let group = self.heads / rows.kv_heads();
         let scale = 1.0 / (key_width as f32).sqrt();
-        let end = rows.prefix() + 1; // checked by KvPlan::bind
-        let history = call.append()?;
+        let end = rows.read_len();
+        let history = call.acquire()?;
         // Reuse score storage across heads and readers. Sparse masks only
         // populate visible entries, and no per-head index list is needed.
         let mut scores = Vec::new();

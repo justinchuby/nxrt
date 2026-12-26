@@ -1,6 +1,6 @@
 //! Observe the actual storage boundary without production instrumentation.
 use super::*;
-use nxrt_session::state::{KvRowStore, RowAppend, StoredKv};
+use nxrt_session::state::{KvRowStore, RowAppend, RowRead, StoredKv};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Default)]
@@ -8,6 +8,7 @@ pub(super) struct StoreCounts {
     imports: AtomicUsize,
     exports: AtomicUsize,
     appends: AtomicUsize,
+    reads: AtomicUsize,
 }
 impl StoreCounts {
     pub(super) fn observe(self: &Arc<Self>, store: PagedKvStore) -> Arc<dyn KvRowStore> {
@@ -17,6 +18,9 @@ impl StoreCounts {
         })
     }
 
+    pub(super) fn reads(&self) -> usize {
+        self.reads.load(Ordering::Relaxed)
+    }
     pub(super) fn calls(&self) -> (usize, usize, usize) {
         (
             self.imports.load(Ordering::Relaxed),
@@ -48,6 +52,10 @@ impl KvRowStore for CountOperations<PagedKvStore> {
 }
 
 impl StoredKv for CountOperations<Box<dyn StoredKv>> {
+    fn read(&self, request: RowRead<'_>) -> StoreResult<()> {
+        self.counts.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.read(request)
+    }
     fn export(&self) -> StoreResult<[Tensor; 2]> {
         self.counts.exports.fetch_add(1, Ordering::Relaxed);
         self.inner.export()

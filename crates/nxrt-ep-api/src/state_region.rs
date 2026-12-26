@@ -58,34 +58,53 @@ pub trait KvRowWriter {
     fn append(&mut self, step: [&[f32]; 2]) -> Result<&dyn KvRowReader>;
 }
 
-/// The kernel can stage exactly the declared rows, then read their successor.
-/// Failed appends consume the write right too.
+/// A borrowed history carries no write capability. An append can only
+/// stage the checked operands and never receives the parent as its reader.
+enum Access<'a> {
+    Borrow(&'a dyn KvRowReader),
+    Append(&'a mut dyn KvRowWriter),
+}
+
 pub struct KvRowDispatch<'a> {
     rows: &'a BoundKvRows<'a>,
-    writer: Option<&'a mut dyn KvRowWriter>,
-    staged: bool,
+    access: Option<Access<'a>>,
+    acquired: bool,
 }
 
 impl<'a> KvRowDispatch<'a> {
-    pub fn new(rows: &'a BoundKvRows<'a>, writer: &'a mut dyn KvRowWriter) -> Self {
+    pub fn for_append(rows: &'a BoundKvRows<'a>, writer: &'a mut dyn KvRowWriter) -> Self {
         Self {
             rows,
-            writer: Some(writer),
-            staged: false,
+            access: Some(Access::Append(writer)),
+            acquired: false,
+        }
+    }
+    pub fn for_read(rows: &'a BoundKvRows<'a>, reader: &'a dyn KvRowReader) -> Self {
+        Self {
+            rows,
+            access: Some(Access::Borrow(reader)),
+            acquired: false,
         }
     }
     pub fn rows(&self) -> &'a BoundKvRows<'a> {
         self.rows
     }
-    pub fn append(&mut self) -> Result<&dyn KvRowReader> {
-        self.staged = false;
-        let writer = self.writer.take().ok_or_else(|| {
-            EpError::KernelFailed(
-                "KV row append already attempted, dispatch one writer per step".into(),
-            )
-        })?;
-        let reader = writer.append(self.rows.step())?;
-        self.staged = true;
+
+    /// Acquire the declared version once. Stage the write first only when
+    /// the region reads a successor. Even failed attempts consume access.
+    pub fn acquire(&mut self) -> Result<&dyn KvRowReader> {
+        self.acquired = false;
+        let reader = match (self.access.take(),self.rows.step()) {
+            (Some(Access::Borrow(reader)),None)=>reader,
+            (Some(Access::Append(writer)),Some(step))=>writer.append(step)?,
+            (None,_)=>return Err(EpError::KernelFailed(
+                "KV history already acquired, dispatch once per region".into()
+            )),
+            _=>return Err(EpError::KernelFailed(
+                "KV storage access disagrees with the proven effect, provide a writer only for an append".into()
+            )),
+        };
+        self.acquired = true;
         Ok(reader)
     }
 }
@@ -108,15 +127,20 @@ impl StateRegion for KvRowRegion {
         result: &Self::Completion,
     ) -> Result<()> {
         let queries = invocation.rows.queries();
-        if !invocation.staged
+        if !invocation.acquired
             || result.len() != queries.len()
             || result
                 .iter()
                 .any(|out| out.len() != invocation.rows.context_len())
         {
             return Err(EpError::KernelFailed(format!(
-                "{} requires one successful append and {} complete context rows of {} elements in output order, discard this candidate",
+                "{} requires {} and {} complete context rows of {} elements in output order, discard this candidate",
                 Self::PROFILE,
+                if invocation.rows.region().appends() {
+                    "one successful append"
+                } else {
+                    "one history borrow"
+                },
                 queries.len(),
                 invocation.rows.context_len()
             )));

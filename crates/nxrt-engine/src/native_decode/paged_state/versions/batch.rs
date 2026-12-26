@@ -42,6 +42,10 @@ impl PagedKvStore {
         steps: &[KvRowInputs<'a>],
         rows: &mut Vec<BoundKvRows<'a>>,
     ) -> Result<()> {
+        ensure!(
+            region.appends(),
+            "paged chunk {index} requires an append, use InvocationSession for read-only attention"
+        );
         let layer = geometry(cache)?;
         if !Arc::ptr_eq(&self.0, &base.store.0) {
             return Err(StateConflict::Foreign.into());

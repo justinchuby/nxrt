@@ -67,6 +67,10 @@ impl PagedKvStep {
         parent: SequenceId,
         inputs: KvRowInputs<'_>,
     ) -> Result<StagedKvStep<'a>> {
+        ensure!(
+            self.program.region().appends(),
+            "a paged step requires an append, use InvocationSession to borrow a read-only history"
+        );
         let layer = geometry(cache)?;
         let p = cache.len(parent)?;
         let rows = self
@@ -109,7 +113,7 @@ impl PagedKvStep {
     ) -> Result<Vec<Vec<f32>>> {
         let mut writer = LayerWriter { token, bytes_read };
         self.program
-            .dispatch(KvRowDispatch::new(rows, &mut writer))
+            .dispatch(KvRowDispatch::for_append(rows, &mut writer))
             .map_err(|e| match e {
                 // Keep the typed cache error available to pressure/retry policy.
                 SessionError::StateProvider {
@@ -157,20 +161,24 @@ struct LayerWriter<'a, 'cache> {
     bytes_read: &'a Cell<usize>,
 }
 
+fn checked_row(
+    row: Result<Option<&[f32]>, KvError>,
+    head: usize,
+    position: usize,
+) -> nxrt_ep_api::Result<&[f32]> {
+    row.map_err(|e|EpError::Backend{operation:"reading a paged KV row",source:Box::new(e)})?
+        .ok_or_else(|| EpError::InvalidTensorView {
+            reason:format!("cannot borrow FP32 KV head {head} at position {position}, bind an exact FP32 page store")
+        })
+}
+
 impl LayerWriter<'_, '_> {
     fn read(&self, kind: KvKind, head: usize, position: usize) -> nxrt_ep_api::Result<&[f32]> {
-        let row = self
-            .token
-            .head_token_row(kind, head, position)
-            .map_err(|e| EpError::Backend {
-                operation: "reading the staged KV row",
-                source: Box::new(e),
-            })?
-            .ok_or_else(|| EpError::InvalidTensorView {
-                reason: format!(
-                    "cannot borrow FP32 KV head {head} at position {position}, bind an exact FP32 page store"
-                ),
-            })?;
+        let row = checked_row(
+            self.token.head_token_row(kind, head, position),
+            head,
+            position,
+        )?;
         self.bytes_read.set(
             self.bytes_read
                 .get()
