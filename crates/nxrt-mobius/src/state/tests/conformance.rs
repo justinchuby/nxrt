@@ -747,7 +747,7 @@ fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
         let mut latent = g
             .input("latent", DataType::Float32, vec![4.into()])
             .unwrap();
-        let rng = g.rng_input("step_noise", "rng", "next_rng").unwrap();
+        let rng = g.rng_input("rng").unwrap();
         let mut next = rng.clone();
         let mut noise = None;
         let mut op = g.ops();
@@ -760,13 +760,8 @@ fn stochastic_denoising_advances_explicit_stream_and_replays_checkpoint() {
         }
         g.output("denoised", &latent).unwrap();
         g.output("step_noise", &noise.unwrap()).unwrap();
-        g.rng_output(&rng, &next).unwrap();
-        let (graph, groups) = g.finish_component().unwrap().into_parts();
-        assert_replacement(&groups[0]);
-        let rng = &groups[0].ports[0].contract;
-        assert_eq!(rng.dtype, "uint32");
-        assert_eq!(rng.shape, [nxrt_metadata::TensorDimension::Fixed(6)]);
-        graph
+        g.rng_output("next_rng", &next).unwrap();
+        rng_projection(g)
     };
     let mut unrolled = session(graph(2));
     let mut session = session(graph(1));
@@ -871,7 +866,7 @@ fn narrow_linear_attention_output_does_not_round_the_recurrence_or_cut() {
 #[test]
 fn philox_distributions_advance_whole_blocks_and_abort_keeps_the_parent() {
     let mut g = builder();
-    let stream = g.rng_input("stream", "rng", "next").unwrap();
+    let stream = g.rng_input("rng").unwrap();
     let (uniform, second) = g
         .ops()
         .rng_draw(&stream, &[4], RngDistribution::Uniform)
@@ -887,8 +882,8 @@ fn philox_distributions_advance_whole_blocks_and_abort_keeps_the_parent() {
         .unwrap();
     g.output("uniform", &uniform).unwrap();
     g.output("normal", &normal).unwrap();
-    g.rng_output(&stream, &end).unwrap();
-    let graph = g.finish_component().unwrap().into_parts().0;
+    g.rng_output("next", &end).unwrap();
+    let graph = rng_projection(g);
     let mut s = InferenceSession::builder()
         .model_graph(graph, Arc::new(WeightStore::new()))
         .device(DevicePreference::Cpu)
@@ -983,7 +978,25 @@ fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<
     g.output("last_context", &context)?;
     g.output("linear_output", &linear.output)?;
     g.kv_output(&kv, &next)?;
+    assert!(
+        g.recurrent_state_output(&matrix, &matrix)
+            .unwrap_err()
+            .to_string()
+            .contains("successor")
+    );
+    assert!(
+        g.recurrent_state_output(&linear.next, &linear.next)
+            .unwrap_err()
+            .to_string()
+            .contains("original input")
+    );
     g.recurrent_state_output(&matrix, &linear.next)?;
+    assert!(
+        g.recurrent_state_output(&matrix, &linear.next)
+            .unwrap_err()
+            .to_string()
+            .contains("feedback producer")
+    );
     let mut model = session(g.finish_component()?.into_parts().0);
     let mut run = |state: &[Tensor], xs: &[f32]| {
         let shape = [1, 1, xs.len(), 1];
@@ -999,11 +1012,11 @@ fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<
             .unwrap()
     };
     let mut g = builder();
-    let rng = g.rng_input("sampler", "stream", "next")?;
+    let rng = g.rng_input("stream")?;
     let (sample, next) = g.ops().rng_draw(&rng, &[4], RngDistribution::Raw)?;
     g.output("draw", &sample)?;
-    g.rng_output(&rng, &next)?;
-    let mut sampler = session(g.finish_component()?.into_parts().0);
+    g.rng_output("next", &next)?;
+    let mut sampler = session(rng_projection(g));
     let mut draw = |stream: &Tensor| sampler.run(&[("stream", stream)]).unwrap();
     let seed = Tensor::from_raw(DataType::Uint32, vec![6], &[0; 24]).unwrap();
     let empty = || float(&[1, 1, 0, 1], &[]);
@@ -1056,14 +1069,14 @@ fn speculative_cuts_replay_hybrid_state_and_keep_the_decision_draws() -> Result<
 fn logical_streams_survive_worker_reordering_and_odd_sample_counts() {
     fn worker(streams: &[[u32; 6]]) -> Vec<(Vec<f32>, Vec<f32>)> {
         let mut g = builder();
-        let rng = g.rng_input("noise", "rng", "next").unwrap();
+        let rng = g.rng_input("rng").unwrap();
         let mut op = g.ops();
         let (three, state) = op.rng_draw(&rng, &[3], RngDistribution::Uniform).unwrap();
         let (z, next) = op.rng_draw(&state, &[4], RngDistribution::Normal).unwrap();
         g.output("uniform", &three).unwrap();
         g.output("normal", &z).unwrap();
-        g.rng_output(&rng, &next).unwrap();
-        let mut s = session(g.finish_component().unwrap().into_parts().0);
+        g.rng_output("next", &next).unwrap();
+        let mut s = session(rng_projection(g));
         streams
             .iter()
             .map(|stream| {

@@ -292,3 +292,66 @@ pipeline:
     verify(resumed.export_fields("carry")?, 7., 2., 2);
     Ok(())
 }
+
+#[test]
+fn dynamic_philox_replays_across_sessions_and_shape_changes() -> anyhow::Result<()> {
+    use nxrt_mobius::state::{PhiloxSeed, RngState};
+    let mut g = GraphBuilder::new(Limits {
+        max_nodes: 512,
+        max_inline_bytes: 4096,
+    });
+    let stream = g.rng_input("prior")?;
+    let n = g.symbol("n")?;
+    let like = g.input("like", DataType::Float32, vec![n])?;
+    let (draw, next) = g
+        .ops()
+        .rng_draw_like(&stream, &like, RngDistribution::Raw)?;
+    g.output("draw", &draw)?;
+    g.rng_output("next", &next)?;
+    let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g.finish()?))?;
+    let owner = BundleOwner::new();
+    let mut first = open(&bytes, &owner)?;
+    assert!(first.empty("prior").is_err());
+    let words = PhiloxSeed::new(0).root();
+    let seed = Tensor::from_raw(
+        DataType::Uint32,
+        vec![6],
+        &words.map(u32::to_le_bytes).concat(),
+    )?;
+    let start = first.initial_fields("prior", vec![(RngState::FIELD, seed)])?;
+    let shape = |n| Tensor::zeros(DataType::Float32, vec![n]);
+    let four = first.invoke(&[("like", &shape(4)?)], &[("prior", &start)])?;
+    drop(first);
+    let mut second = open(&bytes, &owner)?;
+    let empty = second.invoke(&[("like", &shape(0)?)], &[("prior", four.state("next")?)])?;
+    assert_eq!(empty.tensor("draw")?.shape, [0]);
+    let one = second.invoke(&[("like", &shape(1)?)], &[("prior", empty.state("next")?)])?;
+    let five = second.invoke(&[("like", &shape(5)?)], &[("prior", &start)])?;
+    let expected = [
+        0x6627e8d5u32,
+        0xe169c58d,
+        0xbc57ac4c,
+        0x9b00dbd8,
+        0xf8e4cca4,
+    ]
+    .map(u32::to_le_bytes)
+    .concat();
+    assert_eq!(four.tensor("draw")?.as_bytes(), &expected[..16]);
+    assert_eq!(one.tensor("draw")?.as_bytes(), &expected[16..]);
+    assert_eq!(five.tensor("draw")?.as_bytes(), expected);
+    for (state, counter) in [
+        (&start, 0u32),
+        (four.state("next")?, 1),
+        (empty.state("next")?, 1),
+        (one.state("next")?, 2),
+        (five.state("next")?, 2),
+    ] {
+        let fields = state.export_fields()?;
+        assert_eq!(fields[0].0, RngState::FIELD);
+        assert_eq!(
+            fields[0].1.as_bytes(),
+            [counter, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat()
+        );
+    }
+    Ok(())
+}

@@ -248,20 +248,11 @@ complete returned buffers as replacement state; workflow-level indexed
 scatter needs separate cursor and valid-length declarations. Aliasing is
 forbidden for append.
 
-For random generation, `PhiloxSeed::new(seed).root()` and `.split(&labels)`
-prepare caller-owned streams. Split labels are nonzero and distinct within a
-key's logical namespace; they do not depend on batch or worker order. Bind
-the UINT32 state with `rng_input`, draw with `rng_draw` or `rng_draw_like`,
-and bind the successor with `rng_output`. Each group of up to four
-[Random123 Philox4x32-10](https://github.com/DEShawResearch/random123/blob/main/tests/kat_vectors)
-words consumes one block, even when the samples are discarded. The six
-state words are block low/high, stream low/high, and key low/high. A stream
-must not be reused after its 64-bit block counter wraps.
-
-Portable output uses only standard ONNX operators; the local declaration does
-not introduce an experimental wire format. The separate [opt-in Mobius KV profile](../../docs/architecture/STATE_OPERATORS.md) does not change GGUF export. Seed-only random
-nodes are not a substitute for caller-owned state. Runtime publication,
-further state families, and cross-component assembly are separate work.
+Mobius owns [explicit Philox streams](../../docs/architecture/STATE_OPERATORS.md#stochastic-workloads).
+Use `rng_input` and `rng_output` for an opaque versioned stream. For
+standard ONNX tensor graphs use `philox_draw` or `philox_draw_like` with
+caller-supplied UINT32[6] state. This leaves GGUF export unchanged.
+Keep live streams and the publication decision with the caller.
 
 Run `cargo test -p nxrt-mobius` in the workspace. Prepublication standalone
 archive checks use exact local dependency patches when workspace development

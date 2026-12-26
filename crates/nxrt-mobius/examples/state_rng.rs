@@ -19,7 +19,7 @@ fn builder() -> GraphBuilder {
 
 fn samples(dynamic: bool) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut g = builder();
-    let input = g.rng_input("noise", "state", "next")?;
+    let input = g.input("state", DataType::Uint32, vec![6.into()])?;
     let like = if dynamic {
         let shape = vec![g.symbol("height")?, g.symbol("width")?];
         Some(g.input("like", DataType::Float32, shape)?)
@@ -28,8 +28,8 @@ fn samples(dynamic: bool) -> Result<Vec<u8>, Box<dyn Error>> {
     };
     let mut op = g.ops();
     let mut draw = |kind| match &like {
-        Some(x) => op.rng_draw_like(&input, x, kind),
-        None => op.rng_draw(&input, &[4], kind),
+        Some(x) => op.philox_draw_like(&input, x, kind),
+        None => op.philox_draw(&input, &[4], kind),
     };
     let (raw, _) = draw(RngDistribution::Raw)?;
     let (uniform, _) = draw(RngDistribution::Uniform)?;
@@ -37,7 +37,7 @@ fn samples(dynamic: bool) -> Result<Vec<u8>, Box<dyn Error>> {
     g.output("raw", &raw)?;
     g.output("uniform", &uniform)?;
     g.output("normal", &normal)?;
-    g.rng_output(&input, &next)?;
+    g.output("next", &next)?;
     let component = g.finish_component()?;
     Ok(encode_model(&Model::new(component.graph()))?)
 }

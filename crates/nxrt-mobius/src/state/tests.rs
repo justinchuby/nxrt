@@ -214,47 +214,94 @@ fn kv_causal_attention_matches_direct_attention_graph_and_checks_lineage() -> Re
 }
 
 #[test]
-fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
+fn stream_outputs_follow_graph_lineage_and_allow_branches() -> Result<()> {
     let mut g = builder();
-    let left = g.rng_input("left", "left", "next_left").unwrap();
-    let right = g.rng_input("right", "right", "next_right").unwrap();
-    let mut foreign = builder();
-    let foreign_left = foreign.rng_input("left", "left", "next_left").unwrap();
+    let left = g.rng_input("left")?;
+    let foreign = builder().rng_input("left")?;
     assert!(
         g.ops()
-            .rng_draw(&foreign_left, &[4], RngDistribution::Raw)
-            .unwrap_err()
-            .to_string()
-            .contains("different graph")
+            .rng_draw(&foreign, &[4], RngDistribution::Raw)
+            .is_err()
     );
-    let (samples, next) = g.ops().rng_draw(&left, &[4], RngDistribution::Raw).unwrap();
-    let (_, alternate) = g.ops().rng_draw(&left, &[4], RngDistribution::Raw).unwrap();
-    assert!(
-        g.rng_output(&right, &next)
-            .unwrap_err()
-            .to_string()
-            .contains("same declaration")
+    assert!(g.rng_output("invalid", &left).is_err());
+    let (_, next) = g.ops().rng_draw(&left, &[4], RngDistribution::Raw)?;
+    let (_, alternate) = g.ops().rng_draw(&left, &[5], RngDistribution::Raw)?;
+    g.rng_output("one", &next)?;
+    assert!(g.rng_output("again", &next).is_err());
+    g.rng_output("two", &alternate)?;
+    let graph = rng_projection(g);
+    let mut s = session(graph);
+    let seed = Tensor::zeros(DataType::Uint32, vec![6]).unwrap();
+    let out = s.run(&[("left", &seed)]).unwrap();
+    assert_eq!(out.len(), 2);
+    for (tensor, count) in out.iter().zip([1u32, 2]) {
+        assert_eq!(
+            tensor.as_bytes(),
+            [count, 0, 0, 0, 0, 0].map(u32::to_le_bytes).concat()
+        );
+    }
+    Ok(())
+}
+
+// Keep the portable vector fixtures' public input names while exercising the
+// native stream topology and the same projection used in fallback.
+fn rng_projection(g: GraphBuilder) -> Graph {
+    let (graph, groups) = g.finish_component().unwrap().into_parts();
+    assert!(groups.is_empty());
+    project_stream(graph)
+}
+
+fn project_stream(graph: Graph) -> Graph {
+    let native = nxrt_ir::state::NativeStateGraph::new(graph, &[]).unwrap();
+    let (id, spec) = native
+        .graph()
+        .inputs()
+        .iter()
+        .find_map(|&id| {
+            native
+                .plan()
+                .schema()
+                .bundle_spec(id)
+                .map(|spec| (id, spec))
+        })
+        .unwrap();
+    assert_eq!(spec.schema, "pkg.nxrt.philox4x32-10.v1");
+    assert_eq!(
+        spec.fields,
+        [BundleField {
+            name: "stream".into(),
+            dtype: DataType::Uint32,
+            shape: vec![6],
+        }]
     );
-    assert!(
-        g.rng_output(&left, &left)
-            .unwrap_err()
-            .to_string()
-            .contains("successor")
-    );
-    assert!(
-        g.rng_output(&next, &alternate)
-            .unwrap_err()
-            .to_string()
-            .contains("original input")
-    );
-    g.rng_output(&left, &next).unwrap();
-    assert!(
-        g.rng_output(&left, &alternate)
-            .unwrap_err()
-            .to_string()
-            .contains("feedback producer")
-    );
-    g.output("samples", &samples).unwrap();
+    let name = native.graph().value(id).name.clone();
+    let mut lowered = native.lower().unwrap();
+    lowered
+        .graph
+        .value_mut(lowered.bundle_ports[&id][0])
+        .set_name(name);
+    lowered.graph
+}
+
+#[test]
+fn tensor_feedback_rejects_abandoned_edges() -> Result<()> {
+    let mut g = builder();
+    let past = g.symbol("past")?;
+    let prior = g.indexer_history(
+        StateNames {
+            group: "right",
+            input: "right",
+            output: "next_right",
+        },
+        0,
+        1.into(),
+        past,
+        NonZeroUsize::MIN,
+        NonZeroUsize::new(8).unwrap(),
+    )?;
+    let keys = g.input("keys", DataType::Float32, vec![1.into(); 3])?;
+    let next = g.ops().append_indexer_keys(&prior, &keys)?;
+    g.output("result", next.keys())?;
     let Err(err) = g.finish_component() else {
         panic!("abandoned declaration accepted")
     };
@@ -262,6 +309,7 @@ fn state_binding_rejects_foreign_stale_and_conflicting_edges() {
         err.to_string()
             .contains("group \"right\" has no feedback producer")
     );
+    Ok(())
 }
 
 #[test]
@@ -428,13 +476,13 @@ fn ordinary_component_has_no_state_domain_and_rng_has_no_kv_plan() {
             .contains("another graph")
     );
     let mut stateful = builder();
-    let state = stateful.rng_input("noise", "seed_state", "next").unwrap();
+    let state = stateful.rng_input("seed_state").unwrap();
     let (samples, next) = stateful
         .ops()
         .rng_draw(&state, &[4], RngDistribution::Raw)
         .unwrap();
     stateful.output("draw", &samples).unwrap();
-    stateful.rng_output(&state, &next).unwrap();
+    stateful.rng_output("next", &next).unwrap();
     assert!(
         stateful
             .finish_component()
@@ -448,23 +496,21 @@ fn ordinary_component_has_no_state_domain_and_rng_has_no_kv_plan() {
 #[test]
 fn explicit_philox_feedback_matches_raw_vectors_and_split_is_order_independent() {
     let mut g = builder();
-    let state = g.rng_input("noise", "state", "next").unwrap();
+    let state = g.rng_input("state").unwrap();
     let (samples, next) = g
         .ops()
         .rng_draw(&state, &[4], RngDistribution::Raw)
         .unwrap();
     g.output("samples", &samples).unwrap();
-    g.rng_output(&state, &next).unwrap();
-    let component = g.finish_component().unwrap();
-    assert!(component.state_groups()[0].ports[0].initializer.is_none());
+    g.rng_output("next", &next).unwrap();
+    let graph = rng_projection(g);
     assert!(
-        !component
-            .graph()
+        !graph
             .nodes()
             .values()
             .any(|n| n.op_type.starts_with("Random"))
     );
-    let mut s = session(component.into_parts().0);
+    let mut s = session(graph);
     let seed = PhiloxSeed::new(0);
     let a = NonZeroU64::new(42).unwrap();
     let b = NonZeroU64::new(1 << 48).unwrap();
