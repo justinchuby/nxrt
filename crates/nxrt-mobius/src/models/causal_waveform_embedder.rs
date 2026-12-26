@@ -49,13 +49,17 @@ pub struct CausalWaveformEmbedder {
 impl CausalWaveformEmbedder {
     pub fn build(&self, limits: Limits) -> Result<Graph> {
         let mut graph = GraphBuilder::new(limits);
-        let (x, mask) = self.forward(&mut graph)?;
+        let (x, mask) = self.forward(&mut graph, "attention_mask")?;
         graph.output("audio_embeddings", &x)?;
         graph.output("audio_attention_mask", &mask)?;
         graph.finish()
     }
 
-    pub(super) fn forward(&self, graph: &mut GraphBuilder) -> Result<(Value, Value)> {
+    pub(super) fn forward(
+        &self,
+        graph: &mut GraphBuilder,
+        mask_name: &str,
+    ) -> Result<(Value, Value)> {
         let frame = i64::try_from(self.projection.input_width()).map_err(|_| {
             MobiusError::InvalidArgument("waveform frame size exceeds ONNX Int64".into())
         })?;
@@ -78,7 +82,7 @@ impl CausalWaveformEmbedder {
         let batch = graph.symbol("batch")?;
         let samples = graph.symbol("samples")?;
         let values = graph.input("input_values", FLOAT, vec![batch, samples])?;
-        let mask = graph.input("attention_mask", DataType::Int64, vec![batch, samples])?;
+        let mask = graph.input(mask_name, DataType::Int64, vec![batch, samples])?;
         let mut op = graph.ops();
         let frames = op.reshape_to(&values, &[0, -1, frame])?;
         let mean = |op: &mut OpBuilder<'_>, x: &Value| {

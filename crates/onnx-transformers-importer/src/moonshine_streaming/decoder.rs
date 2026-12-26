@@ -1,4 +1,6 @@
 use super::{
+    Encoder,
+    encoder::bind_encoder,
     memory::{bind_memory, decoder_roles, memory_geometry},
     read_config_and_bytes,
 };
@@ -61,6 +63,7 @@ pub fn import_moonshine_streaming_decoder_checkpoint(
         source,
         positions,
         encoder_width,
+        ..
     } = bind_decoder(directory, admission.clone(), options)?;
     let graph = decoder
         .build(options.graph_limits)
@@ -76,6 +79,54 @@ pub fn import_moonshine_streaming_decoder_checkpoint(
         weights,
         max_audio_frames: positions,
         encoder_width,
+        max_sequence_length: options
+            .context_limit
+            .map_or(positions, |n| n.get().min(positions)),
+    })
+}
+
+pub struct ImportedMoonshineStreamingWaveformLogits {
+    pub graph: Graph,
+    pub weights: Arc<WeightStore>,
+    pub sample_rate: usize,
+    pub frame_samples: usize,
+    pub max_audio_frames: usize,
+    pub max_sequence_length: usize,
+}
+
+/// Import an offline whole-prefix graph directly from prepared waveforms to logits.
+/// Feed Float32 `input_values` and binary Int64 `audio_sample_mask` padded to
+/// a positive multiple of `frame_samples`, plus Int64 `input_ids` and binary
+/// Int64 `attention_mask` for the decoder prefix.
+pub fn import_moonshine_streaming_waveform_logits_checkpoint(
+    directory: &Path,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    options: ImportOptions,
+) -> Result<ImportedMoonshineStreamingWaveformLogits> {
+    let BoundDecoder {
+        decoder,
+        source,
+        positions,
+        encoder_config,
+        ..
+    } = bind_decoder(directory, admission.clone(), options)?;
+    let framing = encoder_config.framing()?;
+    let encoder = bind_encoder(&encoder_config, &framing, &source)?;
+    let graph = decoder
+        .build_from_waveform(&encoder, options.graph_limits)
+        .context("compose the Moonshine Streaming waveform-to-logits graph")?;
+    let (artifact, weights) = bind_component(
+        "moonshine_streaming_waveform_logits",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedMoonshineStreamingWaveformLogits {
+        graph: artifact.into_parts().0,
+        weights,
+        sample_rate: framing.sample_rate,
+        frame_samples: framing.frame_samples,
+        max_audio_frames: positions,
         max_sequence_length: options
             .context_limit
             .map_or(positions, |n| n.get().min(positions)),
@@ -124,6 +175,7 @@ struct BoundDecoder {
     source: AdmittedSafeTensors,
     positions: usize,
     encoder_width: usize,
+    encoder_config: Encoder,
 }
 
 fn bind_decoder(
@@ -133,6 +185,9 @@ fn bind_decoder(
 ) -> Result<BoundDecoder> {
     let (config, bytes) = read_config_and_bytes(directory)?;
     let [positions, encoder_width, hidden] = memory_geometry(&config)?;
+    let encoder_config = config
+        .encoder_config
+        .context("Moonshine Streaming parent needs its original encoder_config")?;
     let cfg: DecoderConfig =
         serde_json::from_slice(&bytes).context("read Moonshine Streaming text decoder geometry")?;
     ensure!(
@@ -300,6 +355,7 @@ fn bind_decoder(
         source,
         positions,
         encoder_width,
+        encoder_config,
     })
 }
 

@@ -2,18 +2,18 @@ use super::*;
 use onnx_transformers_importer::{
     import_moonshine_streaming_decoder_checkpoint,
     import_moonshine_streaming_self_attention_checkpoint,
+    import_moonshine_streaming_waveform_logits_checkpoint,
 };
 
-#[test]
-fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
-    let dir = tempfile::tempdir().unwrap();
+const IDENTITY: [f32; 16] = [
+    1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
+];
+
+fn decoder_fixture(positions: usize) -> (Value, Vec<SourceTensor>) {
     let config = json!({"model_type":"moonshine_streaming",
-        "hidden_size":4,"encoder_config":{"hidden_size":4},"max_position_embeddings":4,
+        "hidden_size":4,"encoder_config":{"hidden_size":4},"max_position_embeddings":positions,
         "vocab_size":4,"num_hidden_layers":1,"num_attention_heads":1,"intermediate_size":2,
         "rope_parameters":{"partial_rotary_factor":0.5}});
-    let identity = [
-        1f32, 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.,
-    ];
     let mut tensors = Vec::new();
     let mut add = |key: &str, shape: &[usize], data: &[f32]| {
         tensors.push(SourceTensor {
@@ -24,9 +24,13 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
         });
     };
     let ns = "model.decoder.";
-    add(&format!("{ns}embed_tokens.weight"), &[4, 4], &identity);
-    add(&format!("{ns}pos_emb.weight"), &[4, 4], &[0.25; 16]);
-    add("proj_out.weight", &[4, 4], &identity);
+    add(&format!("{ns}embed_tokens.weight"), &[4, 4], &IDENTITY);
+    add(
+        &format!("{ns}pos_emb.weight"),
+        &[positions, 4],
+        &vec![0.25; positions * 4],
+    );
+    add("proj_out.weight", &[4, 4], &IDENTITY);
     add(&format!("{ns}norm.weight"), &[4], &[1.; 4]);
     let layer = format!("{ns}layers.0");
     for norm in [
@@ -41,7 +45,7 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
             add(
                 &format!("{layer}.{kind}.{projection}.weight"),
                 &[4, 4],
-                &identity,
+                &IDENTITY,
             );
         }
     }
@@ -53,6 +57,128 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
         &[1., 0., 0., 1., 0., 0., 0., 0.],
     );
     add(&format!("{layer}.mlp.fc2.bias"), &[4], &[0.; 4]);
+    (config, tensors)
+}
+
+#[test]
+fn moonshine_waveform_logits_match_the_staged_path_with_audio_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut cfg, mut tensors) = decoder_fixture(5);
+    cfg["encoder_config"] = json!({
+        "model_type":"moonshine_streaming_encoder","hidden_size":4,
+        "sample_rate":1000,"frame_ms":2.0,"num_hidden_layers":1,"num_attention_heads":1,
+        "num_key_value_heads":1,"intermediate_size":4,"sliding_windows":[[2,1]],
+    });
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: format!("model.encoder.{key}"),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    add(
+        "embedder.linear.weight",
+        &[4, 2],
+        &[1., 0., 0., 1., 0., 0., 0., 0.],
+    );
+    add("embedder.comp.log_k", &[], &[0.]);
+    add("embedder.conv1.weight", &[8, 4, 5], &[0.; 160]);
+    add("embedder.conv1.bias", &[8], &[0.; 8]);
+    add("embedder.conv2.weight", &[4, 8, 5], &[0.; 160]);
+    add("embedder.conv2.bias", &[4], &[0.5, 1., -0.25, 0.]);
+    for name in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+        add(
+            &format!("layers.0.self_attn.{name}.weight"),
+            &[4, 4],
+            &[0.; 16],
+        );
+    }
+    for name in ["fc1", "fc2"] {
+        add(&format!("layers.0.mlp.{name}.weight"), &[4, 4], &[0.; 16]);
+        add(&format!("layers.0.mlp.{name}.bias"), &[4], &[0.; 4]);
+    }
+    for name in [
+        "layers.0.input_layernorm",
+        "layers.0.post_attention_layernorm",
+        "final_norm",
+    ] {
+        add(&format!("{name}.gamma"), &[4], &[0.; 4]);
+    }
+    write_checkpoint(dir.path(), &cfg, &tensors, true);
+    let admission = Arc::new(Admission::default());
+    let options = ImportOptions::default();
+    let encoder =
+        import_moonshine_streaming_encoder_checkpoint(dir.path(), admission.clone(), options)
+            .unwrap();
+    let decoder =
+        import_moonshine_streaming_decoder_checkpoint(dir.path(), admission.clone(), options)
+            .unwrap();
+    let composed =
+        import_moonshine_streaming_waveform_logits_checkpoint(dir.path(), admission, options)
+            .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(
+        [
+            composed.sample_rate,
+            composed.frame_samples,
+            composed.max_audio_frames
+        ],
+        [1000, 2, 5]
+    );
+    let waveform = Tensor::from_f32(&[2, 36], &[0.; 72]).unwrap();
+    let audio_mask = Tensor::from_i64(
+        &[2, 36],
+        &(0..72).map(|i| i64::from(i < 39)).collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let text = Tensor::from_i64(&[2, 2], &[0, 1, 2, 3]).unwrap();
+    let text_mask = Tensor::from_i64(&[2, 2], &[1; 4]).unwrap();
+    let audio = session(encoder.graph, encoder.weights, "none")
+        .run(&[("input_values", &waveform), ("attention_mask", &audio_mask)])
+        .unwrap();
+    assert_eq!(audio[1].as_bytes(), &[1, 1, 1, 1, 1, 1, 1, 1, 1, 0]);
+    let mut decoder = session(decoder.graph, decoder.weights, "none");
+    let decode = |runtime: &mut InferenceSession, mask: &Tensor| {
+        runtime
+            .run(&[
+                ("input_ids", &text),
+                ("attention_mask", &text_mask),
+                ("encoder_hidden_states", &audio[0]),
+                ("encoder_attention_mask", mask),
+            ])
+            .unwrap()
+    };
+    let staged = decode(&mut decoder, &audio[1]);
+    let unmasked = Tensor::from_raw(DataType::Bool, vec![2, 5], &[1; 10]).unwrap();
+    let unmasked = decode(&mut decoder, &unmasked);
+    let out = session(composed.graph, composed.weights, "none")
+        .run(&[
+            ("input_values", &waveform),
+            ("audio_sample_mask", &audio_mask),
+            ("input_ids", &text),
+            ("attention_mask", &text_mask),
+        ])
+        .unwrap();
+    assert_eq!(out[0].shape, [2, 2, 4]);
+    let logits = out[0].to_vec_f32();
+    near(
+        &logits,
+        &staged[0].to_vec_f32(),
+        "composed Moonshine waveform logits",
+    );
+    assert!(
+        logits
+            .iter()
+            .zip(unmasked[0].to_vec_f32())
+            .any(|(a, b)| (a - b).abs() > 0.01)
+    );
+}
+
+#[test]
+fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (config, tensors) = decoder_fixture(4);
     write_checkpoint(dir.path(), &config, &tensors, true);
     let model = import_moonshine_streaming_decoder_checkpoint(
         dir.path(),
@@ -101,7 +227,7 @@ fn moonshine_decoder_respects_causal_text_and_masked_audio_keys() {
         "decoder value-before-gate projection order",
     );
 
-    check_self_attention(dir.path(), &identity, a);
+    check_self_attention(dir.path(), &IDENTITY, a);
 }
 
 fn check_self_attention(directory: &Path, identity: &[f32; 16], a: f32) {
@@ -183,7 +309,7 @@ fn check_self_attention(directory: &Path, identity: &[f32; 16], a: f32) {
     let mut values = Vec::new();
     let mut updates = Vec::new();
     for step in 0..2 {
-        let hidden = Tensor::from_f32(&[1, 1, 4], &identity[4 * step..4 * (step + 1)]).unwrap();
+        let hidden = Tensor::from_f32(&[1, 1, 4], &IDENTITY[4 * step..4 * (step + 1)]).unwrap();
         let position = Tensor::from_i64(&[1, 1], &[step as i64]).unwrap();
         let v = std::array::from_fn::<_, 4, _>(|i| if i == step { a } else { -a / 3. });
         let (sin, cos) = (step as f32).sin_cos();

@@ -1,8 +1,8 @@
-use super::read_encoder_config;
+use super::{Encoder, Framing, read_encoder_config};
 use crate::{ComponentArtifact, ImportOptions, Roles, bind_component, open_checkpoint_weights};
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::WeightStore;
+use nxrt_loader::{AdmittedSafeTensors, WeightStore};
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::{
     models::windowed_waveform_encoder::{WindowedWaveformBlock, WindowedWaveformEncoder},
@@ -26,6 +26,29 @@ pub fn import_moonshine_streaming_encoder_checkpoint(
 ) -> Result<ImportedMoonshineStreamingEncoder> {
     let config = read_encoder_config(directory, options)?;
     let framing = config.framing()?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let graph = bind_encoder(&config, &framing, &source)?
+        .build(options.graph_limits)
+        .context("build the Moonshine Streaming windowed acoustic encoder")?;
+    let (artifact, weights) = bind_component(
+        "moonshine_streaming_encoder",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedMoonshineStreamingEncoder {
+        graph: artifact.into_parts().0,
+        weights,
+        sample_rate: framing.sample_rate,
+        frame_samples: framing.frame_samples,
+    })
+}
+
+pub(super) fn bind_encoder(
+    config: &Encoder,
+    framing: &Framing,
+    source: &AdmittedSafeTensors,
+) -> Result<WindowedWaveformEncoder> {
     let hidden = framing.hidden;
     let depth = config.num_hidden_layers.unwrap_or(6);
     let defaults = [[16, 4], [16, 4], [16, 0], [16, 0], [16, 4], [16, 4]];
@@ -68,10 +91,9 @@ pub fn import_moonshine_streaming_encoder_checkpoint(
             "Moonshine Streaming encoder hidden_act={name:?} is unsupported; use a GELU, ReLU, or SiLU checkpoint"
         ),
     };
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let (frontend, namespace) = framing.bind_frontend(&source)?;
+    let (frontend, namespace) = framing.bind_frontend(source)?;
     let dtype = DataType::Float32;
-    let mut roles = Roles::in_namespace(&source, namespace, "final_norm.gamma", Some(dtype))?;
+    let mut roles = Roles::in_namespace(source, namespace, "final_norm.gamma", Some(dtype))?;
     let mut linear = |name: &str, out, input, bias: bool| -> Result<Linear> {
         let weight = roles.take_parameter(&format!("{name}.weight"), &[out, input])?;
         let bias_key = format!("{name}.bias");
@@ -132,25 +154,11 @@ pub fn import_moonshine_streaming_encoder_checkpoint(
             "unexpected Moonshine Streaming encoder tensor {role:?}; restore the weights matching the layer configuration"
         );
     }
-    let graph = WindowedWaveformEncoder {
+    Ok(WindowedWaveformEncoder {
         frontend,
         query_heads,
         kv_heads,
         blocks,
         final_scale,
-    }
-    .build(options.graph_limits)
-    .context("build the Moonshine Streaming windowed acoustic encoder")?;
-    let (artifact, weights) = bind_component(
-        "moonshine_streaming_encoder",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedMoonshineStreamingEncoder {
-        graph: artifact.into_parts().0,
-        weights,
-        sample_rate: framing.sample_rate,
-        frame_samples: framing.frame_samples,
     })
 }

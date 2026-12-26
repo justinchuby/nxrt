@@ -4,6 +4,7 @@ use super::{
     absolute_seq2seq::{additive_mask, causal_visibility, dimension, key_visibility},
     dense::Rotary,
     positioned_memory::PositionedMemory,
+    windowed_waveform_encoder::WindowedWaveformEncoder,
 };
 use crate::{
     MobiusError, Result,
@@ -11,7 +12,7 @@ use crate::{
     functional::{SdpaLayout, SdpaOptions, sdpa},
     nn::{Activation, LayerNorm, Linear, ProjectionPair, read_parameter_rows},
 };
-use nxrt_ir::{DataType, Graph};
+use nxrt_ir::{DataType, Dim, Graph};
 use std::num::NonZeroUsize;
 
 pub struct DecoderAttention {
@@ -161,6 +162,53 @@ impl RotaryCrossDecoder {
     }
 
     pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let [_, memory_width] = self.memory.positions.binding().logical_shape.as_slice() else {
+            return Err(MobiusError::InvalidArgument(
+                "cross-attention needs a [position, encoder_width] table".into(),
+            ));
+        };
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let audio = graph.symbol("audio_frames")?;
+        let text = text_inputs(&mut graph, batch)?;
+        let memory = graph.input(
+            "encoder_hidden_states",
+            DataType::Float32,
+            vec![batch, audio, (*memory_width).into()],
+        )?;
+        let audio_mask =
+            graph.input("encoder_attention_mask", DataType::Bool, vec![batch, audio])?;
+        self.finish_logits(graph, text, memory, audio_mask)
+    }
+
+    /// Connect waveform encoder states and their Boolean mask directly to the decoder.
+    pub fn build_from_waveform(
+        &self,
+        encoder: &WindowedWaveformEncoder,
+        limits: Limits,
+    ) -> Result<Graph> {
+        if self.memory.positions.binding().logical_shape.get(1)
+            != Some(&encoder.frontend.projection.output_width())
+        {
+            return Err(MobiusError::InvalidArgument(
+                "waveform encoder output width must match the decoder's audio position table"
+                    .into(),
+            ));
+        }
+        let mut graph = GraphBuilder::new(limits);
+        let (memory, mask) = encoder.forward(&mut graph, "audio_sample_mask")?;
+        let batch = graph.symbol("batch")?;
+        let text = text_inputs(&mut graph, batch)?;
+        self.finish_logits(graph, text, memory, mask)
+    }
+
+    fn finish_logits(
+        &self,
+        mut graph: GraphBuilder,
+        (ids, text_mask): (Value, Value),
+        memory: Value,
+        audio_mask: Value,
+    ) -> Result<Graph> {
         let bad_heads = || {
             MobiusError::InvalidArgument(
                 "rotary cross decoder needs Int64 query and KV heads with exact grouping".into(),
@@ -171,24 +219,6 @@ impl RotaryCrossDecoder {
         if q_heads % kv_heads != 0 {
             return Err(bad_heads());
         }
-        let [_, memory_width] = self.memory.positions.binding().logical_shape.as_slice() else {
-            return Err(MobiusError::InvalidArgument(
-                "cross-attention needs a [position, encoder_width] table".into(),
-            ));
-        };
-        let mut graph = GraphBuilder::new(limits);
-        let batch = graph.symbol("batch")?;
-        let seq = graph.symbol("sequence")?;
-        let audio = graph.symbol("audio_frames")?;
-        let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
-        let text_mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
-        let memory = graph.input(
-            "encoder_hidden_states",
-            DataType::Float32,
-            vec![batch, audio, (*memory_width).into()],
-        )?;
-        let audio_mask =
-            graph.input("encoder_attention_mask", DataType::Bool, vec![batch, audio])?;
         let mut op = graph.ops();
         let n = dimension(&mut op, &ids, 1)?;
         let axis = op.onnx("Range", &[Input::I64(0), (&n).into(), Input::I64(1)], &[])?;
@@ -231,9 +261,17 @@ impl RotaryCrossDecoder {
                 op.add(&x, &y)
             })?;
         }
+
         let x = self.final_norm.forward(&mut op, x)?;
         let logits = self.logits.forward(&mut op, x)?;
         graph.output("logits", &logits)?;
         graph.finish()
     }
+}
+
+fn text_inputs(graph: &mut GraphBuilder, batch: Dim) -> Result<(Value, Value)> {
+    let seq = graph.symbol("sequence")?;
+    let ids = graph.input("input_ids", DataType::Int64, vec![batch, seq])?;
+    let mask = graph.input("attention_mask", DataType::Int64, vec![batch, seq])?;
+    Ok((ids, mask))
 }
