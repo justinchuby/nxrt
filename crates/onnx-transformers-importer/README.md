@@ -696,6 +696,13 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_cohere_asr_v2_subsampler_checkpoint` imports the mel subsampler from
+the original Cohere Transcribe 2.0 parent. Pass checkpoint-dtype
+`input_features` shaped `[batch, frames, mel_bins]` and a Boolean
+right-padding `attention_mask` shaped `[batch, frames]`. The graph returns
+subsampled `hidden_states` and `output_attention_mask`. The encoder blocks,
+waveform preprocessing, and text decoder are separate.
+
 `import_image_feature_checkpoint` accepts standalone Float32
 `InternVLVisionModel` checkpoints at their configured square image resolution.
 It returns the final CLS and patch rows as `hidden_states`, not the pooled
