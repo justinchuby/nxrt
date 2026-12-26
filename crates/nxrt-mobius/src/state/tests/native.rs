@@ -10,6 +10,24 @@ fn row(g: &mut GraphBuilder, name: &str, d: usize) -> Result<Value> {
 }
 
 #[test]
+fn key_padding_requires_a_validity_matrix_before_emitting_any_nodes() -> Result<()> {
+    let mut g = builder();
+    let bias = g.input("bias", DataType::Float32, vec![1.into(), 3.into()])?;
+    let vector = g.input("vector", DataType::Int64, vec![3.into()])?;
+    for invalid in [bias, vector] {
+        let err = g.ops().kv_padding(&invalid).unwrap_err();
+        assert!(err.to_string().contains("[batch,keys]"), "{err}");
+    }
+    let valid = g.input("valid", DataType::Bool, vec![1.into(), 3.into()])?;
+    let mask = g.ops().kv_padding(&valid)?;
+    g.output("mask", &mask)?;
+    let graph = g.finish()?;
+    assert_eq!(graph.num_nodes(), 1);
+    assert_eq!(graph.nodes().values().next().unwrap().op_type, "Unsqueeze");
+    Ok(())
+}
+
+#[test]
 fn versions_are_values_without_a_management_contract() -> Result<()> {
     let mut g = builder();
     let parent = g.kv_state_input("past")?;

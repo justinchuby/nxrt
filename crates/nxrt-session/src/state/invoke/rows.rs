@@ -71,7 +71,16 @@ impl Group {
         });
         let mut rows = SmallVec::new();
         let mut masks = SmallVec::new();
-        for (name, t) in public.chain(self.fields(states)) {
+        let projections = self
+            .wiring
+            .projections
+            .iter()
+            .map(|(name, id)| (name.as_str(), &projected[id], true));
+        for (name, t, computed) in public
+            .chain(self.fields(states))
+            .map(|(name, t)| (name, t, false))
+            .chain(projections)
+        {
             if region.is_mask(name) {
                 let shape = t.shape.as_slice().try_into().map_err(|_| {
                     rejected(format!(
@@ -86,21 +95,19 @@ impl Group {
                 };
                 masks.push((name, mask));
             } else {
+                if computed {
+                    let shape = region
+                        .operand_shape(name, history, count)
+                        .expect("validated projection");
+                    if t.dtype != DataType::Float32 || t.shape != shape {
+                        return Err(rejected(format!(
+                            "projected row {name:?} requires FP32 {shape:?}, got {:?} {:?}, preserve head and feature axes",
+                            t.dtype, t.shape
+                        )));
+                    }
+                }
                 rows.push((name, fp32(name, t)?));
             }
-        }
-        for (name, id) in &self.wiring.projections {
-            let row = &projected[id];
-            let shape = region
-                .operand_shape(name, history, count)
-                .expect("validated projection");
-            if row.dtype != DataType::Float32 || row.shape != shape {
-                return Err(rejected(format!(
-                    "projected row {name:?} requires FP32 {shape:?}, got {:?} {:?}, preserve head and feature axes",
-                    row.dtype, row.shape
-                )));
-            }
-            rows.push((name.as_str(), fp32(name, row)?));
         }
         Ok(Operands {
             past,

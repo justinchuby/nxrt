@@ -513,7 +513,9 @@ pub struct ImportedDenseHistory {
     pub max_sequence_length: usize,
 }
 
-/// Import an unpadded append-order decoder with opaque past.i and present.i.
+/// Import an append-order decoder with opaque past.i and present.i.
+/// Name an optional INT64 [batch,total_tokens] padding feed to restrict
+/// visible keys across the entire history. Omit it for unpadded calls.
 /// The graph carries per-layer causal bounds, windows and chronological key bias. For other attention
 /// policies use the explicit tensor contract in [import_checkpoint].
 pub fn import_dense_with_history_checkpoint(
@@ -521,13 +523,14 @@ pub fn import_dense_with_history_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
     resolvers: Option<&ArchitectureResolvers>,
+    attention_mask_input: Option<&str>,
 ) -> Result<ImportedDenseHistory> {
     let (bytes, resolve, source, task) =
         open_decoder(directory, admission.clone(), options, resolvers)?;
     let module = dense_module(resolve.dense(&bytes, &source)?, options.graph_limits)?;
     let max_sequence_length = task.effective_context(module.source_context());
     let graph = dense::CausalLMTask { options: task }
-        .build_with_history(&module, options.graph_limits)
+        .build_with_history(&module, options.graph_limits, attention_mask_input)
         .context("build the native dense decoder from config.json and SafeTensors")?;
     let (component, weights) = bind_component(
         "decoder",

@@ -28,19 +28,25 @@ let weights = imported.weights; // Keep with the graph; owns the original byte w
 ```
 
 To supply your own KV history, use
-`import_dense_with_history_checkpoint(directory, admission, options, None)`.
-Pass `Some(&resolvers)` for registered dense architectures. The result contains
+`import_dense_with_history_checkpoint(directory, admission, options, None, None)`.
+Pass `Some(&resolvers)` as the fourth argument for registered dense architectures. The result contains
 a raw graph, its original weight mappings and an effective context limit.
 Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
 `present.i` values to the next call, or reuse the same prefix for two branches.
 The [two-layer example](tests/support/dense_history.rs) checks both branches
 against full-prefix evaluation.
 
-Supply contiguous, unpadded chunks. The graph derives causal visibility
+The last argument names an optional INT64 [batch,total_tokens] key mask.
+Pass `None` for unpadded chunks. For example, with `Some("attention_mask")`
+the caller supplies one row per lane covering both past and new keys.
+Zero hides a key. Every token still contributes to the next history.
+Full and windowed layers reuse the same projected Boolean mask.
+
+The graph derives causal visibility
 from the history length independently of rotary position IDs. Each local
 layer additionally bounds the keys it reads. Both kinds of layer preserve
-the full history. There is no `attention_mask` feed. Per-layer scale and softcap
-travel with the read. Append-order ALiBi uses a per-head bias broadcast
+the full history. Per-layer scale and softcap
+travel with the read. Append-order ALiBi requires unpadded input and uses a per-head bias broadcast
 across queries. The [MPT](tests/support/mpt_native.rs),
 [Falcon](tests/support/falcon_native.rs) and [BLOOM](tests/support/bloom_native.rs)
 tests compare branched native execution with independent scalar evaluation.

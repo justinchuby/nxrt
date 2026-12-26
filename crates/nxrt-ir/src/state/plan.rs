@@ -57,6 +57,7 @@ pub(super) enum Boundary {
 #[derive(Clone, Copy)]
 enum Role {
     Input,
+    Visibility,
     Row,
     Computed,
     KeyBias(ValueId),
@@ -237,7 +238,7 @@ impl KvPlan {
                 .and_then(|s| s.as_slice().try_into().ok())
                 .ok_or_else(|| error(format!("{id:?} requires known rank 4")))?;
             let source = match (role, v.is_graph_input()) {
-                (Role::Input | Role::Row, true) => {
+                (Role::Input | Role::Row | Role::Visibility, true) => {
                     let name = v
                         .name
                         .clone()
@@ -245,6 +246,12 @@ impl KvPlan {
                     Source::Feed(name, dtype)
                 }
                 (Role::KeyBias(scale), false) => Source::KeyBias(scale),
+                (Role::Visibility, false) => Source::Projected {
+                    proof: projection::padding(g, id, shape).ok_or_else(|| error(format!(
+                        "KVAttention mask {id:?} needs a public Boolean mask or [B,L] padding expanded on axes 1 and 2 after an optional integer-to-Boolean Cast"
+                    )))?,
+                    output: v.name.clone(),
+                },
                 (Role::Computed, false) => {
                     Source::Produced(v.name.clone().filter(|_| v.is_graph_output()))
                 }
@@ -328,6 +335,8 @@ impl KvPlan {
                                 "KVAttention bias {mask:?} must follow the key axis of {state:?}, use a public FP32 bias or derive the range from this version"
                             )))?;
                             add(mask, dtype, Role::KeyBias(scale))?;
+                        } else if dtype == DataType::Bool {
+                            add(mask, dtype, Role::Visibility)?;
                         } else {
                             add(mask, dtype, Role::Input)?;
                         }
@@ -359,10 +368,11 @@ impl KvPlan {
     /// A shape-only signature cannot prove visibility or write addresses.
     pub fn has_value_guards(&self) -> bool {
         !self.indices.is_empty()
-            || self
-                .ports
-                .values()
-                .any(|p| matches!(p.source, Source::Feed(_, DataType::Bool)))
+            || self.ports.values().any(|p| match &p.source {
+                Source::Feed(_, dtype) => *dtype == DataType::Bool,
+                Source::Projected { proof, .. } => proof.binding(&p.shape).1 == DataType::Bool,
+                _ => false,
+            })
     }
 
     /// Both histories and fixed banks require the full supplied tensor. An unrelated feedback slot may use separate capacity and length.
@@ -556,13 +566,13 @@ impl KvPlan {
                     // The same operand is checked twice. At the graph boundary
                     // prove the source axes. At the kernel boundary bind the
                     // actual projected row under its own SSA name.
-                    Source::Projected { output, .. } if matches!(boundary, Boundary::Rows) => (
+                    Source::Projected { output, proof } if matches!(boundary, Boundary::Rows) => (
                         output.as_deref().ok_or_else(|| {
                             error(format!(
                                 "unnamed projected row {id:?}, preserve its SSA name"
                             ))
                         })?,
-                        DataType::Float32,
+                        proof.output_dtype(),
                         p.shape.as_slice(),
                     ),
                     Source::Projected { proof, .. } => proof.binding(&p.shape),
@@ -798,8 +808,6 @@ impl KvPlan {
                         // A singleton batch, head or query axis broadcasts. Keep
                         // the key axis exact because short masks pad missing keys.
                         let supplied = facts[&id];
-                        let boolean =
-                            matches!(self.ports[&id].source, Source::Feed(_, DataType::Bool));
                         let mut expected = [q[0], q[1], q[2], k[2]];
                         for (i, axis) in expected.iter_mut().enumerate() {
                             if i != 3 && supplied[i] == Some(1) {
@@ -807,8 +815,9 @@ impl KvPlan {
                             }
                         }
                         verify(id, &self.ports[&id], expected, &mut symbols)?;
-                        if bound && boolean && checked_masks.insert(id) {
-                            let (name, mask) = masks[&id];
+                        if let Some(&(name, mask)) = masks.get(&id)
+                            && checked_masks.insert(id)
+                        {
                             let Some(width) = k[2] else {
                                 return Err(error("unresolved mask extent"));
                             };

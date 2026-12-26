@@ -14,6 +14,7 @@ enum Edges {
     Sequential,
     MixedBias,
     Sinks,
+    Padding(DataType),
     ReadBack,
     Join,
     Embedded(DataType),
@@ -50,7 +51,12 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
         Edges::Embedded(dtype) => g.input("indices", dtype, vec![1.into(), t])?,
         _ => g.input("hidden", DataType::Float32, vec![1.into(), t, 3.into()])?,
     };
-    let mask = g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?;
+    let mask = if let Edges::Padding(dtype) = edges {
+        let valid = g.input("visible", dtype, vec![1.into(), l])?;
+        g.ops().kv_padding(&valid)?
+    } else {
+        g.input("visible", DataType::Bool, vec![1.into(), 1.into(), t, l])?
+    };
     let mut op = g.ops();
     let mut weight = |dims: &[usize], data: &[f32]| {
         op.constant(&TensorData::from_raw(
@@ -111,7 +117,7 @@ fn stack(edges: Edges, extra: usize) -> anyhow::Result<(Graph, Arc<nxrt_loader::
                 ..Default::default()
             };
             next.attention_with_options(&mut op, &q, options, Some(&bias))?
-        } else if matches!(edges, Edges::Sinks) {
+        } else if matches!(edges, Edges::Sinks | Edges::Padding(_)) {
             use nxrt_ir::{Attribute, state::KvScoreMode};
             use nxrt_mobius::builder::Input;
             let [y, scores] = next.attention_with_scores(
@@ -283,7 +289,55 @@ fn sink_gates_feed_the_next_layers_projections_without_exporting_history() -> an
     compare_scored_layers(Edges::Sinks)
 }
 
+#[test]
+fn padding_is_shared_until_the_last_reader_and_rejects_a_forged_cast() -> anyhow::Result<()> {
+    let (mut g, _) = stack(Edges::Padding(DataType::Int64), 0)?;
+    let roots = g.inputs()[..3]
+        .iter()
+        .map(|&input| NativeKvInput {
+            input,
+            capacity: 8.try_into().unwrap(),
+        })
+        .collect::<Vec<_>>();
+    let graph = NativeStateGraph::new(g.clone(), &roots).map_err(anyhow::Error::msg)?;
+    let part = graph.partition_kv_rows().expect("paged stack");
+    let mask = g
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "KVAttention")
+        .unwrap()
+        .inputs()[2]
+        .unwrap();
+    let expand = g.node(g.value(mask).producer().unwrap());
+    let cast = g.value(expand.inputs()[0].unwrap()).producer().unwrap();
+    assert_eq!(part.waves.len(), 3);
+    for (i, wave) in part.waves.iter().enumerate() {
+        let stage = wave.projections.as_ref().unwrap();
+        assert_eq!(stage.nodes().contains(&cast), i == 0);
+        assert_eq!(stage.outputs().contains(&mask), i == 0);
+        assert_eq!(wave.release.contains(&mask), i == 2);
+    }
+    g.node_mut(cast).attributes_mut().insert(
+        "to".into(),
+        nxrt_ir::Attribute::Int(i64::from(DataType::Float32.to_onnx())),
+    );
+    assert!(NativeStateGraph::new(g, &roots).is_err());
+    Ok(())
+}
+
+#[test]
+fn shared_padding_matches_explicit_masks_across_prefill_and_decode() -> anyhow::Result<()> {
+    for dtype in [DataType::Int64, DataType::Bool, DataType::Int32] {
+        compare_scored_layers(Edges::Padding(dtype))?;
+    }
+    Ok(())
+}
+
 fn compare_scored_layers(edges: Edges) -> anyhow::Result<()> {
+    let padding = match edges {
+        Edges::Padding(dtype) => Some(dtype),
+        _ => None,
+    };
     let counts = StoreCounts::chunks();
     let owner = KvOwner::with_store(8.try_into()?, counts.observe(pool(16)?));
     let (graph, weights) = stack(edges, 0)?;
@@ -296,7 +350,18 @@ fn compare_scored_layers(edges: Edges) -> anyhow::Result<()> {
         )?)
     };
     let mut direct = session(owner)?;
-    let mut control = session(KvOwner::dense(8.try_into()?))?;
+    let dense = KvOwner::dense(8.try_into()?);
+    let mut control = if padding.is_some() {
+        let (g, w) = stack(Edges::Sinks, 0)?;
+        InvocationSession::new(
+            g,
+            w,
+            cpu()?,
+            &[("a", dense.clone()), ("b", dense.clone()), ("c", dense)],
+        )?
+    } else {
+        session(dense)?
+    };
     assert!(direct.row_provider().is_some());
     let initial = |s: &InvocationSession| -> anyhow::Result<_> {
         Ok([s.empty("a")?, s.empty("b")?, s.empty("c")?])
@@ -305,24 +370,50 @@ fn compare_scored_layers(edges: Edges) -> anyhow::Result<()> {
     let mut oracle = initial(&control)?;
     for (t, length) in [(2, 2), (1, 3)] {
         let x = Tensor::from_f32(&[1, t, 3], &[0., 2., 3., -1., 1., 4.][..t * 3])?;
-        let mask = Tensor::from_raw(
-            DataType::Bool,
-            vec![1, 1, t, length],
-            &[1, 0, 1, 1][..t * length],
-        )?;
-        let run =
-            |s: &mut InvocationSession, [a, b, c]: &mut [StateValue; 3]| -> anyhow::Result<_> {
-                let y = s.invoke(
-                    &[("visible", &mask), ("hidden", &x)],
-                    &[("c", c), ("a", a), ("b", b)],
-                )?;
-                *a = y.state("a_out")?.clone();
-                *b = y.state("b_out")?.clone();
-                *c = y.state("c_out")?.clone();
-                Ok(y)
+        let data: &[u8] = if padding.is_some() {
+            &[0, 1, 0, 1]
+        } else {
+            &[1, 0, 1, 1]
+        };
+        let mask = Tensor::from_raw(DataType::Bool, vec![1, 1, t, length], &data[..t * length])?;
+        let projected = match padding {
+            Some(DataType::Int64) => Tensor::from_i64(&[1, length], &[0, -3, 0][..length])?,
+            Some(DataType::Int32) => Tensor::from_raw(
+                DataType::Int32,
+                vec![1, length],
+                &[0i32, 2, 0]
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>()[..4 * length],
+            )?,
+            Some(_) => Tensor::from_raw(DataType::Bool, vec![1, length], &data[..length])?,
+            None => mask.clone(),
+        };
+        let run = |s: &mut InvocationSession,
+                   [a, b, c]: &mut [StateValue; 3],
+                   mask: &Tensor|
+         -> anyhow::Result<_> {
+            let y = s.invoke(
+                &[("visible", mask), ("hidden", &x)],
+                &[("c", c), ("a", a), ("b", b)],
+            )?;
+            *a = y.state("a_out")?.clone();
+            *b = y.state("b_out")?.clone();
+            *c = y.state("c_out")?.clone();
+            Ok(y)
+        };
+        if padding == Some(DataType::Int64) {
+            let short = Tensor::from_i64(&[1, 1], &[1])?;
+            assert!(run(&mut direct, &mut past, &short).is_err());
+        } else if padding == Some(DataType::Bool) {
+            let invalid = Tensor::from_raw(DataType::Bool, vec![1, length], &[0, 2, 0][..length])?;
+            let Err(err) = run(&mut direct, &mut past, &invalid) else {
+                panic!("noncanonical Boolean padding reached the reader");
             };
-        let actual = run(&mut direct, &mut past)?;
-        let expected = run(&mut control, &mut oracle)?;
+            assert!(err.to_string().contains("0 or 1"), "{err}");
+        }
+        let actual = run(&mut direct, &mut past, &projected)?;
+        let expected = run(&mut control, &mut oracle, &mask)?;
         for name in ["tap", "logits"] {
             let y = actual.tensor(name)?;
             let want = expected.tensor(name)?;
