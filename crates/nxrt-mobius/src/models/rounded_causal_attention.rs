@@ -1,14 +1,15 @@
 //! Grouped causal attention with eager checkpoint-precision boundaries.
 use super::{
+    clipped_swiglu::ClippedSwiGlu,
     head_gated_readout::HeadGatedReadout,
     normalized_qkv::{NormalizedQkv, SplitRotary},
 };
 use crate::{
     MobiusError, Result,
-    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     component::ComponentArtifact,
     models::grid_rotary_vision::round_source,
-    nn::{SlidingWindowMask, WindowInputs},
+    nn::{RmsNorm, SlidingWindowMask, WindowInputs},
     state::{KvCache, KvSpec},
 };
 use nxrt_ir::{Attribute, DataType};
@@ -21,6 +22,14 @@ pub struct RoundedCausalAttention {
     pub dtype: DataType,
     pub context_limit: NonZeroUsize,
     pub window: Option<NonZeroUsize>,
+}
+
+pub struct OffsetRmsDenseBlock<'a> {
+    pub attention_norm: Parameter,
+    pub ffn_norm: Parameter,
+    pub epsilon: f32,
+    pub scale_offset: f32,
+    pub ffn: &'a ClippedSwiGlu,
 }
 
 impl RoundedCausalAttention {
@@ -93,6 +102,30 @@ impl RoundedCausalAttention {
         layer: usize,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
+        self.build_projected_graph(qkv, rotary, readout, None, layer, limits)
+    }
+
+    pub fn build_dense_block(
+        &self,
+        qkv: &NormalizedQkv,
+        rotary: &SplitRotary,
+        readout: &HeadGatedReadout,
+        block: OffsetRmsDenseBlock<'_>,
+        layer: usize,
+        limits: Limits,
+    ) -> Result<ComponentArtifact> {
+        self.build_projected_graph(qkv, rotary, readout, Some(block), layer, limits)
+    }
+
+    fn build_projected_graph(
+        &self,
+        qkv: &NormalizedQkv,
+        rotary: &SplitRotary,
+        readout: &HeadGatedReadout,
+        block: Option<OffsetRmsDenseBlock<'_>>,
+        layer: usize,
+        limits: Limits,
+    ) -> Result<ComponentArtifact> {
         self.validate()?;
         if !qkv.check_attention_geometry(
             self.heads.get(),
@@ -134,13 +167,48 @@ impl RoundedCausalAttention {
             past,
         )?;
         let op = &mut g.ops();
-        let p = op.with_scope("qkv", |op| qkv.forward(op, hidden.clone()))?;
+        let norms = block
+            .as_ref()
+            .map(|b| {
+                let norm = |p: &Parameter| -> Result<RmsNorm> {
+                    if p.binding().logical_shape != [qkv.input_width()] {
+                        return Err(MobiusError::InvalidArgument(
+                            "block norm scale must match the hidden width".into(),
+                        ));
+                    }
+                    RmsNorm::new(p.clone(), b.epsilon, DataType::Float32)?
+                        .with_scale_offset(b.scale_offset)
+                };
+                Ok::<_, MobiusError>((norm(&b.attention_norm)?, norm(&b.ffn_norm)?))
+            })
+            .transpose()?;
+        let normalize = |op: &mut OpBuilder<'_>, norm: &RmsNorm, x: &Value| {
+            let x = op.cast(x, DataType::Float32)?;
+            let x = norm.forward(op, x)?;
+            op.cast(&x, self.dtype)
+        };
+        let attention_input = if let Some((norm, _)) = &norms {
+            normalize(op, norm, &hidden)?
+        } else {
+            hidden.clone()
+        };
+        let p = op.with_scope("qkv", |op| qkv.forward(op, attention_input.clone()))?;
         let p = op.with_scope("rotary", |op| rotary.forward(op, p, &positions, self.dtype))?;
         let (context, next) = op.with_scope("attention", |op| {
             self.forward(op, [p.query, p.key, p.value], &state)
         })?;
-        let out = op.with_scope("readout", |op| readout.forward(op, hidden, context))?;
-        g.output("attention_output", &out)?;
+        let out = op.with_scope("readout", |op| {
+            readout.forward(op, attention_input, context)
+        })?;
+        if let Some((block, (_, norm))) = block.zip(norms) {
+            let residual = op.add(&hidden, &out)?;
+            let x = normalize(op, &norm, &residual)?;
+            let out = op.with_scope("ffn", |op| block.ffn.forward(op, x))?;
+            let out = op.add(&residual, &out)?;
+            g.output("layer_output", &out)?;
+        } else {
+            g.output("attention_output", &out)?;
+        }
         g.kv_output(&state, &next)?;
         g.finish_component()
     }
