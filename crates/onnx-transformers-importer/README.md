@@ -607,8 +607,10 @@ no class token.
 
 `import_vitpose_backbone_checkpoint` composes that stem with a dense ViTPose
 encoder and exposes the normalized `feature_map_{stage}` patch rows selected
-by `out_features` or `out_indices`. It does not include dataset-routed
-ViTPose+ experts, pose heatmaps, or keypoint postprocessing.
+by `out_features` or `out_indices`. `import_vitpose_heatmaps_checkpoint`
+uses the last configured tap and the simple decoder to emit NCHW `heatmaps`
+from a dense pose-estimation checkpoint. Dataset-routed ViTPose+ experts, the
+classic decoder, flip ensembling, and keypoint postprocessing are not included.
 
 `import_lilt_embeddings_checkpoint` imports LiLT's paired text and
 bounding-box embeddings from base or task checkpoints with original

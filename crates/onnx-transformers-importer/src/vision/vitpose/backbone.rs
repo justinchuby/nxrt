@@ -57,7 +57,7 @@ pub fn import_vitpose_backbone_checkpoint(
 }
 
 impl BackboneConfig {
-    fn bind_dense_encoder(
+    pub(super) fn bind_dense_encoder(
         &self,
         image: &ImageGeometry,
         mut roles: Roles<'_>,

@@ -305,7 +305,8 @@ pub use vision::uvdoc::{
     ImportedUvDoc, ImportedUvDocBackbone, import_uvdoc_backbone_checkpoint, import_uvdoc_checkpoint,
 };
 pub use vision::vitpose::{
-    ImportedVitPoseBackbone, ImportedVitPosePatchStem, import_vitpose_backbone_checkpoint,
+    ImportedVitPoseBackbone, ImportedVitPoseHeatmaps, ImportedVitPosePatchStem,
+    import_vitpose_backbone_checkpoint, import_vitpose_heatmaps_checkpoint,
     import_vitpose_patch_stem_checkpoint,
 };
 pub use vision::{
