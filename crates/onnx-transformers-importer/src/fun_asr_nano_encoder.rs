@@ -15,8 +15,11 @@ use nxrt_mobius::{
 use serde::Deserialize;
 use std::{num::NonZeroUsize, path::Path, sync::Arc};
 
+mod text;
+pub use text::{ImportedFunAsrNanoText, import_fun_asr_nano_text_checkpoint};
+
 pub(crate) const REGISTRATION: FamilyRegistration = FamilyRegistration::new("fun_asr_nano")
-    .with_explicit_component("import_fun_asr_nano_encoder_checkpoint");
+    .with_explicit_component("import_fun_asr_nano_audio_checkpoint");
 
 #[derive(Deserialize)]
 struct Config {

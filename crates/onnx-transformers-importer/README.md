@@ -708,6 +708,11 @@ projects and refines the rows, then returns only valid `audio_embeds` in
 batch-major, time-major order.
 `import_fun_asr_nano_audio_checkpoint` runs both stages from stacked mel
 features and returns `last_hidden_state` and packed `audio_embeds` together.
+`import_fun_asr_nano_text_checkpoint` imports the nested tied Qwen3 decoder
+and its audio-placeholder assembly graph. Pass packed `audio_embeds` as
+`projected_features`, one row per audio placeholder in input order. Pass
+zero feature rows on ordinary continuation calls. The decoder consumes
+`inputs_embeds`, chronological positions, and its declared KV feedback.
 
 `import_cohere_asr_v2_subsampler_checkpoint` imports the mel subsampler from
 the original Cohere Transcribe 2.0 parent. Pass checkpoint-dtype
