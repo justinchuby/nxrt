@@ -1276,12 +1276,12 @@ impl PlacementPlanner {
     pub(super) fn controlled_compile_only_host_cohort<'a>(
         providers: &'a crate::ExecutionProviderOrder,
         control: &PlacementControl,
-        respect_primary_exclusivity: bool,
+        strict_conversion: bool,
     ) -> Result<Option<Vec<&'a dyn ExecutionProvider>>> {
         let registered = std::iter::once(&providers.primary).chain(&providers.additional);
         // Leave Device placement outside this Host-only extension, even
         // when a Device registration is excluded.
-        if providers.additional.len() < 2
+        if providers.additional.is_empty()
             || control.require_exclusive.is_some()
             || !Self::supports_region_cover_preferences(control)
             || registered.clone().any(|provider| {
@@ -1293,7 +1293,7 @@ impl PlacementPlanner {
         }
         let excluded = Self::effective_exclusions(control);
         if excluded.is_empty()
-            || (respect_primary_exclusivity
+            || (strict_conversion
                 && providers.primary.requires_exclusive_graph_claim()
                 && !excluded.contains(&EpId(0)))
         {
@@ -1305,8 +1305,10 @@ impl PlacementPlanner {
             .filter(|(_, index)| !excluded.contains(&EpId(*index)))
             .map(|(provider, _)| provider.as_ref())
             .collect();
-        // Keep the current fixed-owner and unfiltered admission decisions.
-        if eligible.len() < 2
+        // Authored source only needs an eligible compiler. Strict keeps its
+        // separate fixed-owner conversion proof.
+        if eligible.is_empty()
+            || (strict_conversion && eligible.len() == 1)
             || eligible.len() == providers.additional.len() + 1
             || !eligible
                 .iter()
@@ -1514,7 +1516,7 @@ impl PlacementPlanner {
         let authored_host_pins = scope == SessionRegionScope::AuthoredHostPins;
         // Structural selectors can match nodes introduced by expansion.
         let function_source_with_exact_pins = !unprepared_source && hard.pins_use_source_node_ids();
-        let can_cover_function_pin = function_source_with_exact_pins
+        let can_audit_host_function_source = function_source_with_exact_pins
             && context.preparation.conversion != crate::OpsetConversionPolicy::Strict
             && source.subgraphs().is_empty()
             && crate::hetero::is_unprepared_region_source(&source)
@@ -1522,7 +1524,7 @@ impl PlacementPlanner {
                 slot.provider.device_id().is_host_accessible()
                     && resident_device_plugin(slot.provider.as_ref()).is_none()
             });
-        if authored_host_pins && !unprepared_source && !can_cover_function_pin {
+        if authored_host_pins && !unprepared_source && !can_audit_host_function_source {
             return Ok(None);
         }
         let fixed_budget_geometry =
@@ -1588,7 +1590,7 @@ impl PlacementPlanner {
         // An exact compile-only pin on a live call needs a closed offer on
         // the original source. The expansion audit still charges every call,
         // and ordinary legalization remains available after a decline.
-        let function_pin_requires_cover = can_cover_function_pin
+        let function_pin_requires_cover = can_audit_host_function_source
             && pinned.iter().any(|(&node, &(ep, _))| {
                 source
                     .model_functions
@@ -1598,9 +1600,10 @@ impl PlacementPlanner {
                             && compile_only_host_compiler(candidate.provider.as_ref())
                     })
             });
-        // The pinned-call route can also admit independent custom operators:
-        // their providers still must prove each closed cut on this source.
+        // A pinned live call or an unpinned compile-only cohort can keep
+        // independent custom operators; each still needs its own closed offer.
         let host_function_source = function_pin_requires_cover
+            || (unpinned && can_audit_host_function_source)
             || (function_source_with_exact_pins
                 && crate::hetero::is_flat_host_region_source(&source));
         let pin_requires_cover = function_pin_requires_cover

@@ -2192,7 +2192,7 @@ fn explicit_source_pins_keep_live_functions_in_a_closed_host_cover() {
 }
 
 #[test]
-fn source_function_pin_can_use_an_ordinary_host_peer() {
+fn source_function_cover_can_use_installed_or_forked_host_compilers() {
     for (conversion, optimization) in [("none", "none"), ("auto", "all")] {
         check_source_function_pin_with_host_peer(conversion, optimization);
     }
@@ -2228,10 +2228,11 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
     let mut unused = AcceleratorEp::new(vec![]);
     unused.device = DeviceId::cpu();
     let unused = Arc::new(unused);
-    let build_with_extra = |source: &Graph,
+    let build_controlled = |source: &Graph,
                             cpu: Arc<dyn ExecutionProvider>,
                             extra: Arc<dyn ExecutionProvider>,
-                            limits| {
+                            limits,
+                            control| {
         crate::InferenceSession::builder()
             .model_graph(source.clone(), weights.clone())
             .execution_providers(
@@ -2242,11 +2243,13 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             .option("opset_conversion", conversion)
             .option("optimization", optimization)
             .load_limits(limits)
-            .placement_control(
-                PlacementControl::new()
-                    .pin_region(crate::RegionSelector::Nodes([call].into()), EpId(1)),
-            )
+            .placement_control(control)
             .build()
+    };
+    let pinned =
+        PlacementControl::new().pin_region(crate::RegionSelector::Nodes([call].into()), EpId(1));
+    let build_with_extra = |source: &Graph, cpu, extra, limits| {
+        build_controlled(source, cpu, extra, limits, pinned.clone())
     };
     let build = |source: &Graph, cpu: Arc<dyn ExecutionProvider>, limits| {
         build_with_extra(source, cpu, unused.clone(), limits)
@@ -2307,7 +2310,17 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             "the pinned provider cannot cover both calls alone"
         );
         assert!(build_with_extra(&custom_graph, cpu, extra.clone(), limits).is_err());
-        assert!(build_with_extra(&custom_graph, installed, extra.clone(), limits).is_err());
+        assert!(build_with_extra(&custom_graph, installed.clone(), extra.clone(), limits).is_err());
+        assert!(
+            build_controlled(
+                &custom_graph,
+                installed,
+                extra.clone(),
+                limits,
+                PlacementControl::new(),
+            )
+            .is_err()
+        );
         assert!(extra.compiled_host_claims.lock().unwrap().is_empty());
         assert_eq!(forks.load(Ordering::SeqCst), 0);
         assert_eq!(compiles.load(Ordering::SeqCst), 0);
@@ -2365,14 +2378,26 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
     // The registered source and a private audit retaining Second fit. The
     // ordinary audit must still charge expansion of the unpinned call.
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
-    for (source, compiler, peer) in [
+    for (source, compiler, peer, control) in [
         (
             &two_call_graph,
             cpu.clone() as Arc<dyn ExecutionProvider>,
             unused.clone(),
+            pinned.clone(),
         ),
-        (&custom_graph, cpu.clone(), extra.clone()),
-        (&custom_graph, installed.clone(), extra.clone()),
+        (&custom_graph, cpu.clone(), extra.clone(), pinned.clone()),
+        (
+            &custom_graph,
+            installed.clone(),
+            extra.clone(),
+            pinned.clone(),
+        ),
+        (
+            &custom_graph,
+            installed.clone(),
+            extra.clone(),
+            PlacementControl::new(),
+        ),
     ] {
         let limited = OnnxLoadLimits {
             expanded_nodes: (1..30)
@@ -2393,7 +2418,7 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
         };
         assert!(nxrt_executor::validate_portable_function_expansion(source, &limited).is_err());
         assert!(matches!(
-            build_with_extra(source, compiler, peer, limited),
+            build_controlled(source, compiler, peer, limited, control),
             Err(SessionError::Load(nxrt_loader::LoaderError::LoadLimit {
                 limit: "expanded_nodes",
                 maximum,
@@ -2401,7 +2426,7 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             })) if maximum == limited.expanded_nodes.get()
         ));
     }
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 3);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 4);
     assert_eq!(forks.load(Ordering::SeqCst), 3);
     assert_eq!(compiles.load(Ordering::SeqCst), 1);
     assert!(
@@ -2440,34 +2465,42 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
 
     let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
     let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
-    for (index, peer) in [cpu.clone() as Arc<dyn ExecutionProvider>, installed]
-        .into_iter()
-        .enumerate()
-    {
-        let mut custom_session = build_with_extra(
+    for (peer, forked, pinned_call) in [
+        (cpu.clone() as Arc<dyn ExecutionProvider>, true, true),
+        (installed.clone(), false, true),
+        (installed, false, false),
+    ] {
+        let control = if pinned_call {
+            pinned.clone()
+        } else {
+            PlacementControl::new()
+        };
+        let mut custom_session = build_controlled(
             &custom_graph,
             peer.clone(),
             extra.clone(),
             limits,
+            control,
         )
         .unwrap_or_else(|error| {
-            panic!(
-                "custom source with {conversion}/{optimization} and installed compiler={}: {error}",
-                index == 1
-            )
+            panic!("custom source with {conversion}/{optimization}, forked={forked}, pinned={pinned_call}: {error}")
         });
         let plan = custom_session.heterogeneous_plan().unwrap();
         assert!(plan.is_compiled_host_cover());
         assert_eq!(
             plan.node_placement,
-            HashMap::from([(call, EpId(1)), (neg, EpId(0)), (custom, EpId(2))])
+            HashMap::from([
+                (call, EpId(u32::from(pinned_call))),
+                (neg, EpId(0)),
+                (custom, EpId(2))
+            ])
         );
-        assert_eq!(plan.transfers.len(), 2);
+        assert_eq!(plan.transfers.len(), 1 + usize::from(pinned_call));
         assert!(Arc::ptr_eq(
             custom_session.exec.allocation_provider(),
             &peer
         ));
-        assert_eq!(plan.host_compiler_forks.len(), usize::from(index == 0));
+        assert_eq!(plan.host_compiler_forks.len(), usize::from(forked));
         assert_eq!(custom_session.graph().opset_import(domain), Some(1));
         assert_eq!(custom_session.graph().node(custom).domain(), domain);
         assert_eq!(
@@ -2480,8 +2513,8 @@ fn check_source_function_pin_with_host_peer(conversion: &str, optimization: &str
             [-1., 0., -15., -60.]
         );
     }
-    assert_eq!(extra.compiled_host_claims.lock().unwrap().len(), 2);
-    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 2);
+    assert_eq!(extra.compiled_host_claims.lock().unwrap().len(), 3);
+    assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 3);
     assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
     let compiled = compiles.load(Ordering::SeqCst);
     let error = build(&custom_graph, cpu, limits)
@@ -19739,6 +19772,47 @@ fn homogeneous_host_retry_can_complete_a_cover_with_a_live_function() {
         assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), before_audits + 2);
         assert_eq!(compiled.load(Ordering::SeqCst), before + 2);
     }
+    let mut excluded = AcceleratorEp::new(vec![]);
+    excluded.device = DeviceId::cpu();
+    let excluded_queries = ModelPathLog::default();
+    excluded.host_model_paths = Some(excluded_queries.clone());
+    let excluded = Arc::new(excluded);
+    let allocation_owner = cpu.clone();
+    for conversion in ["none", "auto"] {
+        let audits = PORTABLE_HOST_SOURCE_AUDITS.get();
+        let probes = crate::placement::SCORED_SOURCE_LEAF_PROBES.get();
+        let mut session = crate::InferenceSession::builder()
+            .model_graph(custom.clone(), weights.clone())
+            .execution_providers(
+                crate::ExecutionProviderOrder::new(excluded.clone()).then(cpu.clone()),
+            )
+            .option("opset_conversion", conversion)
+            .option("optimization", "none")
+            .placement_control(PlacementControl::new().exclude_ep(EpId(0)))
+            .build()
+            .unwrap_or_else(|error| panic!("fixed Host cover with {conversion}: {error}"));
+        let plan = session.heterogeneous_plan().unwrap();
+        assert!(plan.is_compiled_host_cover());
+        assert_eq!(
+            plan.node_placement,
+            HashMap::from([(call, EpId(1)), (neg, EpId(1)), (abs, EpId(1))])
+        );
+        assert!(plan.transfers.is_empty());
+        assert!(Arc::ptr_eq(
+            session.exec.allocation_provider(),
+            &allocation_owner
+        ));
+        assert_eq!(session.graph().node(call).op_type, "OuterFusedAddRelu");
+        assert_eq!(session.graph().opset_import(PRIVATE_NEG), Some(1));
+        assert_eq!(PORTABLE_HOST_SOURCE_AUDITS.get(), audits + 1);
+        assert_eq!(crate::placement::SCORED_SOURCE_LEAF_PROBES.get(), probes);
+        assert_eq!(
+            session.run(&[("x", &x)]).unwrap()[1].to_vec_f32(),
+            [-0., -1., -5., -80.]
+        );
+    }
+    assert!(excluded_queries.lock().unwrap().is_empty());
+
     let before = declined_discovery.load(Ordering::SeqCst);
     let incomplete = crate::session_build::build_ordered_with_mode(
         custom,
@@ -22054,7 +22128,8 @@ fn compile_only_host_covers_opt_out_child() {
     compile_only_host_search_reserves_a_later_whole_offer();
     controlled_host_cover_ignores_an_excluded_standalone_registration();
     authored_compile_only_host_pin_can_use_an_ordinary_native_cpu();
-    source_function_pin_can_use_an_ordinary_host_peer();
+    source_function_cover_can_use_installed_or_forked_host_compilers();
+    homogeneous_host_retry_can_complete_a_cover_with_a_live_function();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         controlled_device_host_cover_accepts_custom_source_offers();
