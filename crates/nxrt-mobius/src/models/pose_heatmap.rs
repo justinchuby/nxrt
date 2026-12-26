@@ -39,9 +39,9 @@ impl HeatmapDecoder {
         dim(*outputs)?;
         let shape = encoder.stem.grid.grid_shape();
         let mut graph = GraphBuilder::new(limits);
-        let pixels = encoder.stem.input(&mut graph)?;
+        let (pixels, dataset) = encoder.inputs(&mut graph)?;
         let mut op = graph.ops();
-        let features = encoder.forward(&mut op, &pixels)?;
+        let features = encoder.forward(&mut op, &pixels, dataset.as_ref())?;
         let final_map = features
             .last()
             .ok_or_else(|| invalid("heatmap requires an encoder feature tap"))?;

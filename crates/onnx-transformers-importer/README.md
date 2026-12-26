@@ -605,13 +605,15 @@ at the configured height and width. `patch_embeddings` contains raster
 patch rows with the learned positional table and shared offset added; it has
 no class token.
 
-`import_vitpose_backbone_checkpoint` composes that stem with a dense ViTPose
+`import_vitpose_backbone_checkpoint` composes that stem with a ViTPose
 encoder and exposes the normalized `feature_map_{stage}` patch rows selected
 by `out_features` or `out_indices`. `import_vitpose_heatmaps_checkpoint`
 uses the last configured tap and the checkpoint's simple or classic decoder
-to emit NCHW `heatmaps` from a dense pose-estimation checkpoint.
-Dataset-routed ViTPose+ experts, flip ensembling, and keypoint postprocessing
-are not included.
+to emit NCHW `heatmaps` from a pose-estimation checkpoint. When the graph
+includes ViTPose+ expert layers, both routes require an Int64 `dataset_index`
+vector with one dataset ID per image. The original separate expert weights
+and biases stay separate; an unmatched ID leaves the expert tail zero, as in
+the source model. Flip ensembling and keypoint postprocessing are not included.
 
 `import_lilt_embeddings_checkpoint` imports LiLT's paired text and
 bounding-box embeddings from base or task checkpoints with original

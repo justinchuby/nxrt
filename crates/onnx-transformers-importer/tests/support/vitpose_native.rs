@@ -5,6 +5,125 @@ use onnx_transformers_importer::{
 };
 
 #[test]
+fn vitpose_plus_selects_a_separate_biased_expert_for_each_image() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"vitpose_backbone","image_size":[5,10],"patch_size":5,
+        "num_channels":1,"hidden_size":3,"num_attention_heads":1,"num_hidden_layers":1,
+        "mlp_ratio":1,"num_experts":2,"part_features":1,"hidden_act":"relu",
+        "qkv_bias":false,"layer_norm_eps":0.25
+    });
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: key.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    add(
+        "embeddings.patch_embeddings.projection.weight",
+        &[3, 1, 5, 5],
+        &[0.; 75],
+    );
+    add(
+        "embeddings.patch_embeddings.projection.bias",
+        &[3],
+        &[0.; 3],
+    );
+    add(
+        "embeddings.position_embeddings",
+        &[1, 3, 3],
+        &[0., 0., 0., 1., 0., -1., 0., 2., 1.],
+    );
+    for norm in [
+        "layernorm",
+        "encoder.layer.0.layernorm_before",
+        "encoder.layer.0.layernorm_after",
+    ] {
+        add(&format!("{norm}.weight"), &[3], &[1.; 3]);
+        add(&format!("{norm}.bias"), &[3], &[0.; 3]);
+    }
+    for name in ["query", "key", "value"] {
+        add(
+            &format!("encoder.layer.0.attention.attention.{name}.weight"),
+            &[3, 3],
+            &[0.; 9],
+        );
+    }
+    for (role, width, weight, bias) in [
+        ("attention.output.dense", 3, &[0.; 9][..], &[0.; 3][..]),
+        ("mlp.fc1", 3, &[0.; 9][..], &[1., 2., -1.][..]),
+        (
+            "mlp.fc2",
+            2,
+            &[1., 0., 0., 0., 1., 0.][..],
+            &[0.5, -0.25][..],
+        ),
+        ("mlp.experts.0", 1, &[2., 0., 0.][..], &[0.5][..]),
+        ("mlp.experts.1", 1, &[0., -1., 0.][..], &[-0.5][..]),
+    ] {
+        add(
+            &format!("encoder.layer.0.{role}.weight"),
+            &[width, 3],
+            weight,
+        );
+        add(&format!("encoder.layer.0.{role}.bias"), &[width], bias);
+    }
+    let windows = write_checkpoint(root.path(), &cfg, &tensors, true);
+    let model = import_vitpose_backbone_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.dataset_experts, Some(2));
+    for key in [
+        "encoder.layer.0.mlp.experts.0.weight",
+        "encoder.layer.0.mlp.experts.1.bias",
+    ] {
+        let initializer = model.weights.named_initializer(key).unwrap();
+        let WeightRef::External { path, offset, .. } = initializer.weight() else {
+            panic!("expected original expert storage");
+        };
+        assert_eq!((path, *offset), (&windows[key].0, windows[key].1));
+    }
+    let x = Tensor::from_f32(&[3, 1, 5, 10], &[0.; 150]).unwrap();
+    let index = Tensor::from_i64(&[3], &[1, 0, -1]).unwrap();
+    let mut native = session(model.graph, model.weights, "none");
+    let out = native
+        .run(&[("pixel_values", &x), ("dataset_index", &index)])
+        .unwrap();
+    assert_eq!(out[0].shape, [3, 2, 3]);
+    let wanted = [-2.5, 2.5, 0.]
+        .into_iter()
+        .flat_map(|tail| {
+            [[2.5, 1.75, tail - 1.], [1.5, 3.75, tail + 1.]]
+                .into_iter()
+                .flat_map(|v| {
+                    let mean = v.iter().sum::<f32>() / 3.;
+                    let z = v.map(|x| x - mean);
+                    let denom = (z.iter().map(|x| x * x).sum::<f32>() / 3. + 0.25).sqrt();
+                    z.map(|x| x / denom)
+                })
+        })
+        .collect::<Vec<_>>();
+    near(
+        &out[0].to_vec_f32(),
+        &wanted,
+        "per-image original ViTPose+ expert tails",
+    );
+    let short = Tensor::from_i64(&[1], &[0]).unwrap();
+    assert!(
+        native
+            .run(&[("pixel_values", &x), ("dataset_index", &short)])
+            .is_err()
+    );
+}
+
+#[test]
 fn vitpose_classic_heatmaps_preserve_deconv_channels_and_batchnorm_statistics() {
     let root = tempfile::tempdir().unwrap();
     let cfg = json!({
