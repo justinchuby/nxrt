@@ -1,0 +1,162 @@
+//! Same ONNX bytes through raw and packaged invocation. Both attention
+//! readers observe one successor. Only the caller chooses a branch.
+use super::*;
+use nxrt_engine::managed::ManagedWorkflowState;
+
+fn manifest() -> anyhow::Result<serde_json::Value> {
+    Ok(serde_yaml::from_str(
+        r#"
+schema_version: v1
+pipeline:
+  workflow:
+    inputs:
+      k: {contract: {dtype: float32, shape: [1,1,1,2]}, role: {kind: opaque}, source: {kind: application, name: k}}
+      v: {contract: {dtype: float32, shape: [1,1,1,2]}, role: {kind: opaque}, source: {kind: application, name: v}}
+      q: {contract: {dtype: float32, shape: [1,2,1,2]}, role: {kind: opaque}, source: {kind: application, name: q}}
+      q2: {contract: {dtype: float32, shape: [1,2,1,2]}, role: {kind: opaque}, source: {kind: application, name: q2}}
+    outputs:
+      mean: {contract: {dtype: float32, shape: [1,2,1,2]}, role: tensor, stage: pre_adapter}
+      weighted: {contract: {dtype: float32, shape: [1,2,1,2]}, role: tensor, stage: pre_adapter}
+    components:
+      step: {implementation: {kind: onnx, artifact: step.onnx}}
+    slot_groups:
+      history:
+        recovery: {branch_access: allowed}
+        binding:
+          slots:
+            prefix:
+              value_type: {domain: pkg.nxrt.state, name: KVCache}
+              initializer: empty
+              bindings:
+                step: {input: kv_tensor_0, successor: next}
+    steps:
+      - {kind: invoke, component: step, inputs: {k: k, v: v, q: q, q2: q2}, outputs: {context: first, second: other}}
+      - {kind: emit, value: first, output: mean, mode: replace}
+      - {kind: emit, value: other, output: weighted, mode: replace}
+"#,
+    )?)
+}
+
+fn compare(
+    raw: &mut InvocationSession,
+    prefix: &StateValue,
+    program: &mut ManagedWorkflow,
+    state: &mut ManagedWorkflowState,
+    rows: &[f32],
+) -> anyhow::Result<StateValue> {
+    let x = *rows.last().unwrap();
+    let out = step(raw, prefix, x)?;
+    let feeds = [
+        ("k".into(), Value::from_slice_f32(&[x, 1.], &[1, 1, 1, 2])?),
+        (
+            "v".into(),
+            Value::from_slice_f32(&[x, 2. * x], &[1, 1, 1, 2])?,
+        ),
+        ("q".into(), Value::from_slice_f32(&[0.; 4], &[1, 2, 1, 2])?),
+        (
+            "q2".into(),
+            Value::from_slice_f32(&[1., 0., -1., 0.], &[1, 2, 1, 2])?,
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let result = program.run_tensors(state, feeds)?;
+    for (port, output, signs) in [
+        ("context", "mean", [0., 0.]),
+        ("second", "weighted", [1., -1.]),
+    ] {
+        let expected = signs
+            .into_iter()
+            .flat_map(|sign| {
+                let weight = |r: f32| (sign * f64::from(r) / 2f64.sqrt()).exp();
+                let total: f64 = rows.iter().map(|&r| weight(r)).sum();
+                let avg = rows.iter().map(|&r| weight(r) * f64::from(r)).sum::<f64>() / total;
+                [avg, 2. * avg]
+            })
+            .collect::<Vec<_>>();
+        for values in [out.tensor(port)?.to_vec_f32(), result[output].to_vec_f32()?] {
+            assert_eq!(values.len(), expected.len());
+            for (got, want) in values.iter().zip(&expected) {
+                assert!(
+                    (f64::from(*got) - want).abs() < 2e-5,
+                    "{port} {rows:?}: {got} vs {want}"
+                );
+            }
+        }
+    }
+    let next = out.state("next")?;
+    for pair in [next.export()?, state.export_kv("prefix")?] {
+        for (i, t) in pair.iter().enumerate() {
+            let expected = rows
+                .iter()
+                .flat_map(|&r| [r, if i == 0 { 1. } else { 2. * r }])
+                .collect::<Vec<_>>();
+            assert_eq!(t.shape, [1, 1, rows.len(), 2]);
+            assert_eq!(t.to_vec_f32(), expected);
+        }
+    }
+    Ok(next.clone())
+}
+
+#[test]
+fn one_native_artifact_branches_on_rows_and_tensor_projection() -> anyhow::Result<()> {
+    let source = tempfile::tempdir()?;
+    let clean = tempfile::tempdir()?;
+    let path = source.path().join("step.onnx");
+    let (graph, _) = native::reload()?;
+    fs::write(
+        &path,
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
+    )?;
+    let (graph, weights) = nxrt_loader::load_model_ir_with_weights(&path, &Default::default())?;
+    assert!(graph.model_metadata_props.is_empty());
+    // Load the graph first. Add the manifest only to distribute these bytes.
+    save(source.path(), &manifest()?)?;
+    let zip = clean.path().join("branch.nxrtpackage");
+    pack(source.path(), &zip)?;
+    source.close()?;
+
+    // Cross the paths so every result compares independent implementations.
+    for direct in [true, false] {
+        let store = pool(24)?;
+        let paged = KvOwner::with_store(16.try_into()?, Arc::new(store.clone()));
+        let dense = KvOwner::dense(16.try_into()?);
+        let tensor = || -> anyhow::Result<_> {
+            Ok(ExecutionProviderOrder::new(Arc::new(
+                CpuExecutionProvider::for_ort_plugin()?,
+            )))
+        };
+        let (owner, other) = if direct {
+            (paged, dense)
+        } else {
+            (dense, paged)
+        };
+        let mut raw = InvocationSession::new(
+            graph.clone(),
+            weights.clone(),
+            if direct { cpu()? } else { tensor()? },
+            &[("kv_tensor_0", owner)],
+        )?;
+        assert_eq!(raw.row_provider().is_some(), direct);
+        let mut opts = options(Arc::default())?;
+        if direct {
+            opts.providers = tensor()?;
+        }
+        opts.owners.insert("prefix".into(), other);
+        let mut program = ManagedWorkflow::open_package(&zip, None, opts)?;
+        let mut base = program.start(&[])?;
+        let empty = raw.empty("kv_tensor_0")?;
+        let prefix = compare(&mut raw, &empty, &mut program, &mut base, &[1.])?;
+        for x in [3., 7.] {
+            let mut branch = program.fork(&base)?;
+            let next = compare(&mut raw, &prefix, &mut program, &mut branch, &[1., x])?;
+            compare(&mut raw, &next, &mut program, &mut branch, &[1., x, 4.])?;
+            assert_eq!(base.export_kv("prefix")?[1].to_vec_f32(), [1., 2.]);
+            assert_eq!(prefix.export()?[1].to_vec_f32(), [1., 2.]);
+        }
+        assert_eq!(raw.has_tensor_projection(), !direct);
+        drop((prefix, base));
+        assert_eq!(store.live_page_counts()?, (0, 0));
+    }
+    Ok(())
+}

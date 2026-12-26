@@ -286,24 +286,13 @@ impl InvocationSession {
     /// Request an empty version only when the graph proves its geometry.
     /// Supply an explicit pair for unresolved axes or an existing prefix.
     pub fn empty(&self, name: &str) -> Result<StateValue> {
-        let (_, r, _) = self.state_input(name)?;
-        let history = r.empty_history().ok_or_else(|| {
-            rejected(format!(
-                "cannot infer an empty KVCache for {name:?} with {r:?}, supply dimensions via empty_with() or nonempty history via initial()"
-            ))
-        })?;
-        self.empty_with(name, history)
+        self.shared_state_input(name)?.create_empty(name, None)
     }
 
     /// Supply logical dimensions for a graph with dynamic or unknown axes.
     pub fn empty_with(&self, name: &str, history: KvHistory) -> Result<StateValue> {
-        let (_, r, owner) = self.state_input(name)?;
-        if history.length != 0 || !r.accepts(history) {
-            return Err(rejected(format!(
-                "cannot initialize {name:?} with {history:?}, supply compatible empty dimensions for {r:?} or existing rows via initial()"
-            )));
-        }
-        owner.empty(history)
+        self.shared_state_input(name)?
+            .create_empty(name, Some(history))
     }
 
     /// Explicit dense Host import, including nonzero and empty histories.

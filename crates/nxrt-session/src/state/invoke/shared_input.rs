@@ -1,5 +1,6 @@
 //! Admission of one logical input shared across graph sessions.
-use super::{InvocationSession, KvOwner, KvRequirements, Result, StateValue, rejected};
+use super::{InvocationSession, KvHistory, KvOwner, KvRequirements, Result, StateValue, rejected};
+use nxrt_ir::state::KvEmptyError;
 
 /// Intersection of the graph constraints on one immutable value. An empty
 /// initializer needs at least one entrypoint that can consume empty history.
@@ -26,27 +27,19 @@ impl SharedStateInput {
                 "different state owners, bind both inputs to the same owner".into(),
             ));
         }
-        fn axis(name: &str, a: Option<usize>, b: Option<usize>) -> Result<Option<usize>> {
-            if let (Some(x), Some(y)) = (a, b)
-                && x != y
-            {
-                return Err(rejected(format!(
-                    "incompatible shared state {name} dimensions {x} and {y}, bind separate slots"
-                )));
-            }
-            Ok(a.or(b))
-        }
-        let (a, b) = (self.requirements, other.requirements);
+        let requirements = self
+            .requirements
+            .shared_with(other.requirements)
+            .map_err(|reason| rejected(format!("{reason}, bind separate slots")))?;
         Ok(Self {
             owner: self.owner,
-            requirements: KvRequirements {
-                batch: axis("batch", a.batch, b.batch)?,
-                heads: axis("heads", a.heads, b.heads)?,
-                key_width: axis("key_width", a.key_width, b.key_width)?,
-                value_width: axis("value_width", a.value_width, b.value_width)?,
-                reads_input: a.reads_input && b.reads_input,
-            },
+            requirements,
         })
+    }
+
+    /// Inspect the combined logical constraints without importing or allocating.
+    pub fn requirements(&self) -> KvRequirements {
+        self.requirements
     }
 
     /// Check initializer compatibility without copying or exporting data.
@@ -90,9 +83,39 @@ impl SharedStateInput {
     }
 
     pub fn empty(&self) -> Result<StateValue> {
-        let history = self.requirements.empty_history().ok_or_else(|| rejected(format!(
-            "cannot infer an empty shared state for {:?}, require a caller-supplied initial value", self.requirements
-        )))?;
+        self.create_empty("shared input", None)
+    }
+
+    /// Supply dynamic dimensions after intersecting all consuming sessions.
+    pub fn empty_with(&self, history: KvHistory) -> Result<StateValue> {
+        self.create_empty("shared input", Some(history))
+    }
+
+    pub(super) fn create_empty(
+        &self,
+        name: &str,
+        supplied: Option<KvHistory>,
+    ) -> Result<StateValue> {
+        let r = self.requirements;
+        let history = match supplied {
+            None => r.empty_history().map_err(|why| {
+                let remedy = match why {
+                    KvEmptyError::NeedsRows => "import a nonempty pair via initial()",
+                    KvEmptyError::NeedsDimensions => {
+                        "supply missing dimensions via empty_with() or import history via initial()"
+                    }
+                };
+                rejected(format!(
+                    "cannot initialize empty KVCache {name:?} with {r:?}, {why}, {remedy}"
+                ))
+            })?,
+            Some(h) if h.length == 0 && r.accepts(h) => h,
+            Some(h) => {
+                return Err(rejected(format!(
+                    "cannot initialize {name:?} with {h:?}, supply compatible empty dimensions for {r:?} or existing rows via initial()"
+                )));
+            }
+        };
         self.owner.empty(history)
     }
 }
