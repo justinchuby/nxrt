@@ -512,7 +512,7 @@ impl KvBank {
 pub(crate) struct PendingCausalKv {
     past: KvCache,
     present: KvBank,
-    retention: Option<SlidingWindowMask>,
+    retention: Option<i64>,
 }
 
 impl PendingCausalKv {
@@ -524,9 +524,9 @@ impl PendingCausalKv {
         self.past.check_causal_write(op)?;
         let KvBank { key, value } = self.present;
         let present = match self.retention {
-            Some(window) => [
-                window.retain_cache(op, &key)?,
-                window.retain_cache(op, &value)?,
+            Some(rows) => [
+                SlidingWindowMask::retain_tail(op, &key, rows)?,
+                SlidingWindowMask::retain_tail(op, &value, rows)?,
             ],
             None => [key, value],
         };
@@ -903,8 +903,9 @@ impl OpBuilder<'_> {
             Some(0)
         };
         let capacity = past.capacity.get() as i64;
-        if count.is_some_and(|n| n > capacity)
-            || matches!((offset, count), (Some(p), Some(n)) if p.checked_add(n).is_none_or(|end| end > capacity))
+        if !matches!(update, KvUpdate::Local { .. })
+            && (count.is_some_and(|n| n > capacity)
+                || matches!((offset, count), (Some(p), Some(n)) if p.checked_add(n).is_none_or(|end| end > capacity)))
         {
             return Err(invalid(format!(
                 "KV group {name:?} update exceeds capacity {capacity}; reduce the chunk or use a larger declared cache"
@@ -920,6 +921,34 @@ impl OpBuilder<'_> {
         let k = append_component(self, pk, key)?;
         let v = append_component(self, pv, value)?;
         Ok(past.successor([k, v]))
+    }
+
+    pub(crate) fn kv_append_local_pending(
+        &mut self,
+        past: &KvCache,
+        key: &Value,
+        value: &Value,
+        window: &SlidingWindowMask,
+    ) -> Result<PendingCausalKv> {
+        let state = past.declared()?;
+        let update = state.update;
+        if !matches!(update, KvUpdate::Local { .. }) || state.capacity.get() != window.width() {
+            return Err(invalid(format!(
+                "local KV append got {update:?} cache with capacity {} for window {}; declare local feedback with the same window",
+                state.capacity,
+                window.width()
+            )));
+        }
+        self.kv_write_check(past, key, value, update)?;
+        let [pk, pv] = past.operands();
+        Ok(PendingCausalKv {
+            past: past.clone(),
+            present: KvBank {
+                key: append_component(self, pk, key)?,
+                value: append_component(self, pv, value)?,
+            },
+            retention: Some(window.left_extent()),
+        })
     }
 
     /// Advance through Attention's own past/present ports. Local state keeps
@@ -976,7 +1005,7 @@ impl OpBuilder<'_> {
             PendingCausalKv {
                 past: past.clone(),
                 present: KvBank { key, value },
-                retention: retention.cloned(),
+                retention: retention.map(|window| window.width() as i64),
             },
             scores,
         ))

@@ -41,6 +41,10 @@ impl SlidingWindowMask {
     /// Retain the newest window after attention has consumed the whole chunk.
     /// Trimming before attention would discard keys needed by earlier queries.
     pub fn retain_cache(&self, op: &mut OpBuilder<'_>, cache: &Value) -> Result<Value> {
+        Self::retain_tail(op, cache, self.width)
+    }
+
+    pub(crate) fn retain_tail(op: &mut OpBuilder<'_>, cache: &Value, rows: i64) -> Result<Value> {
         if op.type_info(cache)?.map(|info| info.rank()) != Some(4) {
             return Err(MobiusError::InvalidArgument(
                 "local cache retention requires rank 4 [B,H,S,D]; supply the canonical Attention present key or value".into(),
@@ -50,8 +54,8 @@ impl SlidingWindowMask {
             "Slice",
             &[
                 cache.into(),
-                Input::Ints(&[-self.width]),
-                Input::Ints(&[i64::MAX]),
+                Input::Ints(&[-rows]),
+                Input::Ints(&[if rows == 0 { 0 } else { i64::MAX }]),
                 Input::Ints(&[2]),
             ],
             &[],
