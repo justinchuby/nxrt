@@ -1387,11 +1387,13 @@ impl Executor {
         let node_state_scope = match node_state_scope {
             Some(scope) => {
                 scope.ensure_provider(&ep)?;
-                scope
+                Some(scope)
             }
-            None => NodeStateScope::root(&graph, Arc::clone(&ep)),
+            None => NodeStateScope::for_executor(&graph, &ep),
         };
-        let node_run_states = Arc::clone(node_state_scope.registry());
+        let node_run_states = node_state_scope
+            .as_ref()
+            .map(|scope| Arc::clone(scope.registry()));
         // SAFETY: graph and weights move into the executor below and are
         // dropped only after its buffers and deferred provider uses are retired.
         let (buffers, artifact_transaction) = unsafe { pending_buffers.into_runtime_parts() };

@@ -1161,7 +1161,7 @@ pub(crate) struct KernelCache {
     /// Node-scoped immutable owners survive every compiled variant. Keep
     /// load-time provider ownership distinct from the kernel's shared memo.
     pub(super) constant_states: HashMap<NodeId, NodeConstantStates>,
-    pub(super) node_run_states: Arc<NodeRunStateRegistry>,
+    pub(super) node_run_states: Option<Arc<NodeRunStateRegistry>>,
     /// Monotonic tick handed out to each `CachedKernel::last_used`.
     pub(super) clock: std::cell::Cell<u64>,
     pub(super) hits: u64,
@@ -1211,7 +1211,7 @@ fn variants_per_node() -> usize {
 }
 
 impl KernelCache {
-    pub(super) fn with_node_states(node_run_states: Arc<NodeRunStateRegistry>) -> Self {
+    pub(super) fn with_node_states(node_run_states: Option<Arc<NodeRunStateRegistry>>) -> Self {
         Self {
             node_run_states,
             ..Self::default()
@@ -1598,7 +1598,7 @@ impl KernelCache {
                     .filter(|state| state.constant_inputs == constant_inputs)
                     .map(|state| Arc::clone(&state.state));
                 let (kernel, shared) = prepared.compile(
-                    &self.node_run_states,
+                    self.node_run_states.as_deref(),
                     shared_constant_state,
                     self.constant_states
                         .get(&node_id)

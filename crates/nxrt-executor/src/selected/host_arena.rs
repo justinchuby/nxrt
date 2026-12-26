@@ -128,7 +128,7 @@ struct HostArenaStorage {
 impl HostArenaStorage {
     fn empty(executor: &Executor) -> Result<Self> {
         let mut temporary_cache =
-            KernelCache::with_node_states(Arc::clone(&executor.cache.node_run_states));
+            KernelCache::with_node_states(executor.cache.node_run_states.clone());
         temporary_cache
             .constant_states
             .try_reserve(executor.cache.constant_states.len())
