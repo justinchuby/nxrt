@@ -37,8 +37,11 @@ mod resolver;
 mod siglip;
 mod t5;
 mod vision;
+mod voxtral;
 mod waveform;
 mod whisper;
+
+pub use voxtral::{ImportedVoxtralProjector, import_voxtral_projector_checkpoint};
 
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;

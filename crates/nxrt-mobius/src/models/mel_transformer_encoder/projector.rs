@@ -2,11 +2,57 @@
 use super::{encoder_lengths, invalid, prefix_mask};
 use crate::{
     Result,
-    builder::{GraphBuilder, Input, Limits, Module},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Value},
     nn::{Activation, LayerNorm, Linear, Mlp},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
+
+/// Flatten complete frame groups and project every group, including padded clips.
+pub struct PackedFrameProjector {
+    pub frames: NonZeroUsize,
+    pub frame_width: NonZeroUsize,
+    pub dtype: DataType,
+    pub up: Linear,
+    pub down: Linear,
+    pub activation: Activation,
+}
+
+impl PackedFrameProjector {
+    pub fn forward(&self, op: &mut OpBuilder<'_>, x: Value) -> Result<Value> {
+        let merged = self.up.input_width();
+        let group = merged / self.frame_width.get();
+        if group == 0
+            || !merged.is_multiple_of(self.frame_width.get())
+            || !self.frames.get().is_multiple_of(group)
+        {
+            return Err(invalid(
+                "packed audio projection requires complete frame groups and matching affine width",
+            ));
+        }
+        let width = i64::try_from(merged)
+            .map_err(|_| invalid("packed audio projection width exceeds Int64"))?;
+        let x = op.reshape_to(&x, &[-1, width])?;
+        Mlp::new(self.up.clone(), self.down.clone(), self.activation)?.forward(op, x)
+    }
+
+    pub fn build(&self, limits: Limits) -> Result<Graph> {
+        let mut graph = GraphBuilder::new(limits);
+        let batch = graph.symbol("batch")?;
+        let x = graph.input(
+            "audio_hidden_states",
+            self.dtype,
+            vec![
+                batch,
+                self.frames.get().into(),
+                self.frame_width.get().into(),
+            ],
+        )?;
+        let y = self.forward(&mut graph.ops(), x)?;
+        graph.output("audio_embeds", &y)?;
+        graph.finish()
+    }
+}
 
 pub enum ReadoutFrames {
     PooledPairs,
