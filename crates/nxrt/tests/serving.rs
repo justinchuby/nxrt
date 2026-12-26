@@ -77,14 +77,26 @@ fn serving_interleaves_native_rows_and_matches_solo() -> anyhow::Result<()> {
     );
     let handles = prompts.map(|ids| manager.submit(request(ids)).unwrap());
     let mut output = Capture::default();
-    for _ in 0..32 {
+    // Both slots advance in the same turn. Token events can be buffered
+    // until completion, so check the resident rows directly.
+    manager.drive_step(&mut output)?;
+    let rows = manager.diagnostic()?.rows;
+    assert_eq!(rows.len(), 2);
+    for (row, handle) in rows.iter().zip(handles) {
+        assert_eq!(row.handle, Some(handle));
+        assert_eq!(row.resident_tokens, 1);
+        assert!(row.has_pending_token);
+    }
+    for _ in 1..32 {
         manager.drive_step(&mut output)?;
         if manager.is_idle() {
             break;
         }
     }
     assert!(manager.is_idle());
-    assert_eq!(manager.occupancy().max_rows_in_step, 2);
+    // Each of the two three-token requests runs one physical forward per token.
+    assert_eq!(manager.occupancy().steps, 6);
+    assert_eq!(manager.occupancy().max_rows_in_step, 1);
     assert_eq!(
         handles.map(|h| output.finished.remove(&h).unwrap()),
         expected
