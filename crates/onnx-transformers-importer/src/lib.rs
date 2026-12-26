@@ -361,6 +361,9 @@ pub use vision::sam3::{
     Sam3VideoNewObject, Sam3VideoReconditioningMask, Sam3VideoUpdatePlan, Sam3VideoUpdatePlanner,
     import_sam3_video_update_planner,
 };
+pub use vision::sam3::{
+    Sam3VideoOcclusionPolicy, Sam3VideoOcclusionUpdate, import_sam3_video_occlusion_policy,
+};
 pub use vision::siglip_vision::{ImportedSiglipVision, import_siglip_vision_checkpoint};
 pub use vision::siglip2_vision::{
     ImportedSiglip2ImageClassifier, ImportedSiglip2Vision,

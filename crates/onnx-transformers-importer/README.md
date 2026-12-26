@@ -825,6 +825,9 @@ removal or suppression to caller-owned snapshots. Start with a default
 `Sam3VideoLifecycleState` and publish the returned successor only after
 the frame succeeds. Streaming tracks the counters without removing or
 suppressing tracks through the hotstart policy.
+`import_sam3_video_occlusion_policy` compares masks within each prompt
+using the prior occlusion times. Replace suppressed masks with logits of
+`-10` before encoding memory and commit the returned times with that frame.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.
