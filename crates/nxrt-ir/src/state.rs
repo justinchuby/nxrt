@@ -2,6 +2,11 @@
 //! version. Standard tensor patterns can prove the same version dependencies.
 use crate::{Attribute, DataType, Dim, Graph, Node, NodeId, TypeProto, ValueId, onnx::type_proto};
 use std::collections::{HashMap, HashSet};
+mod bundle;
+pub use bundle::{
+    BundleField, BundleOp, BundlePlan, BundleSpec, BundleTensorGraph, NativeBundleGraph,
+    bundle_type, inspect_bundles,
+};
 mod conv;
 mod effects;
 mod fixed_prefix;
@@ -9,8 +14,8 @@ mod lower;
 pub use lower::{KvTensorGraph, NativeKvGraph, lower_kv};
 mod native;
 pub use native::{
-    KvEmptyError, KvHistory, KvRequirements, NativeKvInput, NativeStateVersion, inspect_kv,
-    kv_schema_lineage, uses_state_domain, validate_kv_schema,
+    KvEmptyError, KvHistory, KvRequirements, NativeKvInput, NativeSchema, NativeStateVersion,
+    inspect_kv, native_schema, uses_state_domain, validate_native_schema,
 };
 mod plan;
 mod projection;
@@ -104,10 +109,14 @@ fn error(reason: impl std::fmt::Display) -> String {
 
 /// Nominal graph type. Shape and capacity are checked separately.
 pub fn kv_cache_type() -> TypeProto {
+    opaque_type("KVCache")
+}
+
+fn opaque_type(name: &str) -> TypeProto {
     TypeProto {
         value: Some(type_proto::Value::OpaqueType(type_proto::Opaque {
             domain: DOMAIN.into(),
-            name: "KVCache".into(),
+            name: name.into(),
         })),
         ..Default::default()
     }
@@ -125,12 +134,10 @@ fn require_scope(g: &Graph) -> Result<(), String> {
         || !g.model_functions.is_empty()
         || g.conflicting_opset().is_some()
     {
-        return Err(error(
-            "expected a flat graph with default opset 29, no local functions and consistent node revisions",
-        ));
+        return Err("expected a flat graph with default opset 29, no local functions and consistent node revisions".into());
     }
     g.validate()
-        .map_err(|e| error(format!("invalid source graph {e:?}")))
+        .map_err(|e| format!("invalid source graph {e:?}"))
 }
 
 fn standard_output(n: &Node, value: ValueId) -> bool {

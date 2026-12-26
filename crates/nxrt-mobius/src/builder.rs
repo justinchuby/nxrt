@@ -1,5 +1,7 @@
 // Copyright (c) Microsoft Corporation. Licensed under the MIT License.
 //! Value-oriented modeling, with task-only named ports and source parameters.
+mod bundle;
+pub use bundle::{BundleField, BundleSpec, StateBundle};
 mod kv_state;
 pub use kv_state::KvState;
 
@@ -393,6 +395,20 @@ impl GraphBuilder {
         }
     }
 
+    fn opaque_input(&mut self, name: &str, ty: nxrt_ir::TypeProto) -> Result<Value> {
+        use nxrt_ir::state::{DOMAIN, VERSION};
+        self.vacant(name)?;
+        self.graph.ir_version = Some(self.graph.ir_version.unwrap_or_default().max(14));
+        self.graph.set_opset_import(DOMAIN, VERSION);
+        let id = self
+            .graph
+            .create_named_value(name, DataType::Undefined, vec![]);
+        self.graph.value_mut(id).set_declared_type(Some(ty));
+        self.names.insert(name.into());
+        self.graph.add_input(id);
+        Ok(self.handle(id))
+    }
+
     pub(crate) fn require_state_output(&self, value: &Value) -> Result<()> {
         let id = self.check(value)?;
         if self.graph.value(id).producer().is_none() || self.graph.outputs().contains(&id) {
@@ -464,7 +480,7 @@ impl GraphBuilder {
             ))
         })?;
         if self.graph.opset_import(nxrt_ir::state::DOMAIN).is_some() {
-            nxrt_ir::state::validate_kv_schema(&self.graph).map_err(invalid)?;
+            nxrt_ir::state::validate_native_schema(&self.graph).map_err(invalid)?;
         }
         Ok(self.graph)
     }

@@ -56,6 +56,43 @@ plan, [raw invocation](#named-invocation-without-a-manifest), CPU page dispatch
 and tensor lowering are available. Managed packages and migration of
 existing tensor model families are separate delivery steps.
 
+## Fixed tensor bundles
+
+One version can carry several values that must advance together. For
+example, replacing an LSTM hidden state while retaining an unrelated cell
+state produces a pair that the model never computed. A single return edge
+keeps both fields together. A random stream belongs in that bundle when it
+shares the same lifetime and rollback boundary. Use separate edges for
+independent lifetimes.
+
+```text
+                   ┌───────────────────────────────────────────┐
+prior ─────────────┤ StateReplace(prior, h1, c1, stream1)      ├── next
+  │                └──────────────────▲────────────────────────┘
+  └─ StateRead ── h0, c0 ── LSTM ────┤
+              └── stream0 ─ Philox ───┘
+```
+
+In a flat IR 14+ graph with standard opset 29 and `pkg.nxrt.state`
+opset 2, use `opaque(pkg.nxrt.state, TensorBundle)` for the root and each
+successor. Both operations declare a versioned UTF-8 `schema` string and
+an ordered `fields` list of unique nonempty UTF-8 names. Each field has a
+fixed shape and byte-addressable dtype from the corresponding tensor's
+type information. Preserve interior ValueInfo when saving. Every use of
+one root must agree on the entire signature. A read returns all fields,
+and a replacement consumes the previous version plus all new fields.
+Two replacements of the same version produce siblings. Readers of the
+parent still see the original values. A write alone never selects feedback.
+
+[Mobius](MOBIUS_MODELING.md#authoring-a-fixed-bundle) checks declarations
+and cross-component slot compatibility. A shared bundle requires an
+explicit seed. `NativeBundleGraph::new` retains the source and validated
+plan. Calling `lower()` explicitly expands each opaque port in place into
+ordered tensor ports and returns their IDs keyed by source version.
+Use that graph for tensor execution and export. This path currently
+requires a separate graph from opaque KV operations. Named invocation
+and managed execution below currently handle native KV only.
+
 ## Named invocation without a manifest
 
 A caller that owns the loop supplies one `KvOwner` per native input.
@@ -1212,7 +1249,7 @@ Guarded execution requires model precision. An explicit FP16 decoder
 rewrite is rejected even where it would currently be a no-op. Ordinary
 sessions reject the domain before optimization, including a node missing
 its opset import and uses in nested graphs or local functions.
-State inputs, intermediate versions and returned successors have type
+For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
 stores no pages, owners, capacities or initializers for these ports. Both
 operators have one result and no attributes. Reject v1, unknown state
@@ -1229,6 +1266,7 @@ Concrete shapes must agree with all declared symbols.
 Batch, head counts, widths and query length must be positive. Masks
 are public inputs. Indexed banks, quantized caches,
 recurrent tuples, windows and RNG retain their standard tensor paths.
+Fixed tuples also support the [bundle contract](#fixed-tensor-bundles).
 See [Mobius modeling](MOBIUS_MODELING.md) for the broader authoring API.
 
 ### Producers without a local reader

@@ -349,7 +349,7 @@ impl ComponentArtifact {
             ))
         })?;
         if nxrt_ir::state::uses_state_domain(graph) {
-            nxrt_ir::state::validate_kv_schema(graph).map_err(invalid)?;
+            nxrt_ir::state::validate_native_schema(graph).map_err(invalid)?;
         }
         let mut groups = BTreeSet::new();
         let mut inputs = BTreeSet::new();
