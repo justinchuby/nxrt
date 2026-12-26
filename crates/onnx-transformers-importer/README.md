@@ -771,6 +771,12 @@ candidate by IoU, gate absent objects, resize mask logits to the video
 input size, and project the corresponding token into a frame pointer.
 It accepts one prompt set per batch lane and returns the tensors used
 by the memory entry encoder and frame-bank writer.
+For staged playback over prepared features, initialize with sparse prompts,
+read out the first prediction, encode its memory from the **raw** coarse
+features, and commit it. For later frames, select and read committed
+history, pack the pointers, condition the current frame, then decode and
+encode its new entry before publishing a successor version. Keep the
+memory-conditioned map for decoding, not for encoding the new entry.
 
 `import_sam3_lite_text_encoder_checkpoint` imports the Float32 text encoder
 from a standalone SAM3 LiteText text checkpoint or `Sam3LiteTextModel`.

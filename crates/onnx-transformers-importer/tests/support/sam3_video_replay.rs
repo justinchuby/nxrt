@@ -1,0 +1,345 @@
+use super::*;
+use nxrt_session::{
+    ExecutionProviderOrder,
+    state::{BundleOwner, InvocationSession},
+};
+
+pub(super) fn check(root: &Path, mut config: serde_json::Value, mut tensors: Vec<SourceTensor>) {
+    let path = root.join("video_replay");
+    fs::create_dir(&path).unwrap();
+    config["vision_config"] =
+        json!({"fpn_hidden_size":8,"backbone_feature_sizes":[[8,8],[4,4],[2,2]]});
+    config["num_maskmem"] = json!(3);
+    config["memory_encoder_hidden_size"] = json!(8);
+    config["memory_encoder_output_channels"] = json!(4);
+    config["mask_downsampler_embed_dim"] = json!(8);
+    config["mask_downsampler_stride"] = json!(16);
+    config["mask_downsampler_total_stride"] = json!(16);
+    config["mask_downsampler_kernel_size"] = json!(1);
+    config["mask_downsampler_padding"] = json!(0);
+    config["memory_fuser_num_layers"] = json!(0);
+    config["enable_occlusion_spatial_embedding"] = json!(false);
+    config["memory_attention_hidden_size"] = json!(8);
+    config["memory_attention_num_layers"] = json!(1);
+    config["memory_attention_rope_feat_sizes"] = json!([2, 2]);
+    config["memory_attention_feed_forward_hidden_size"] = json!(8);
+    config["enable_temporal_pos_encoding_for_object_pointers"] = json!(false);
+
+    for t in &mut tensors {
+        if t.name == "mask_decoder.pred_obj_score_head.proj_out.bias" {
+            t.bytes.copy_from_slice(&1f32.to_le_bytes());
+        }
+        if matches!(
+            t.name.as_str(),
+            "mask_decoder.output_hypernetworks_mlps.0.proj_in.weight"
+                | "mask_decoder.output_hypernetworks_mlps.0.layers.0.weight"
+                | "mask_decoder.output_hypernetworks_mlps.0.proj_out.weight"
+        ) {
+            t.bytes[..4].copy_from_slice(&1f32.to_le_bytes());
+        }
+    }
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let matrix = |out: usize, input: usize, diagonal: f32| {
+        let mut values = vec![0.; out * input];
+        for i in 0..out.min(input) {
+            values[i * (input + 1)] = diagonal;
+        }
+        values
+    };
+    let mut affine = |name: &str, shape: &[usize], diagonal: f32| {
+        add(
+            &format!("{name}.weight"),
+            shape,
+            &matrix(shape[0], shape[1], diagonal),
+        );
+        add(&format!("{name}.bias"), &[shape[0]], &vec![0.; shape[0]]);
+    };
+    for name in ["proj_in", "layers.0", "proj_out"] {
+        affine(&format!("object_pointer_proj.{name}"), &[8, 8], 1.);
+    }
+    affine(
+        "memory_encoder.mask_downsampler.layers.0.conv",
+        &[256, 1, 1, 1],
+        1.,
+    );
+    affine(
+        "memory_encoder.mask_downsampler.final_conv",
+        &[8, 256, 1, 1],
+        0.125,
+    );
+    affine("memory_encoder.feature_projection", &[8, 8, 1, 1], 1.);
+    affine("memory_encoder.projection", &[4, 8, 1, 1], 1.);
+    for (attention, cross) in [("self_attn", false), ("cross_attn_image", true)] {
+        for role in ["q", "k", "v", "o"] {
+            let width = if cross && matches!(role, "k" | "v") {
+                4
+            } else {
+                8
+            };
+            let gain = if cross && matches!(role, "v" | "o") {
+                1.
+            } else {
+                0.
+            };
+            affine(
+                &format!("memory_attention.layers.0.{attention}.{role}_proj"),
+                &[8, width],
+                gain,
+            );
+        }
+    }
+    for layer in ["linear1", "linear2"] {
+        affine(&format!("memory_attention.layers.0.{layer}"), &[8, 8], 0.);
+    }
+    for name in [
+        "memory_attention.layers.0.layer_norm1",
+        "memory_attention.layers.0.layer_norm2",
+        "memory_attention.layers.0.layer_norm3",
+        "memory_attention.layer_norm",
+    ] {
+        add(&format!("{name}.weight"), &[8], &[1.; 8]);
+        add(&format!("{name}.bias"), &[8], &[0.; 8]);
+    }
+    add(
+        "memory_encoder.mask_downsampler.layers.0.layer_norm.weight",
+        &[256],
+        &[1.; 256],
+    );
+    add(
+        "memory_encoder.mask_downsampler.layers.0.layer_norm.bias",
+        &[256],
+        &[0.; 256],
+    );
+    add("no_object_pointer", &[1, 8], &[0.; 8]);
+    add(
+        "memory_temporal_positional_encoding",
+        &[3, 1, 1, 4],
+        &[0.125; 12],
+    );
+    write_checkpoint(&path, &config, &tensors, true);
+
+    let options = ImportOptions::default();
+    let admission = Arc::new(Admission::default());
+    let mode = Sam3TrackerSparsePrompts::Points;
+    let initial = import_sam3_tracker_video_initial_masks_checkpoint(
+        &path,
+        admission.clone(),
+        mode,
+        false,
+        options,
+    )
+    .unwrap();
+    let masks =
+        import_sam3_tracker_video_masks_checkpoint(&path, admission.clone(), None, false, options)
+            .unwrap();
+    let readout =
+        import_sam3_tracker_frame_readout_checkpoint(&path, admission.clone(), options).unwrap();
+    let first_entry =
+        import_sam3_tracker_memory_entry_checkpoint(&path, admission.clone(), true, options)
+            .unwrap();
+    let entry =
+        import_sam3_tracker_memory_entry_checkpoint(&path, admission.clone(), false, options)
+            .unwrap();
+    let attention =
+        import_sam3_tracker_memory_attention_checkpoint(&path, admission.clone(), true, options)
+            .unwrap();
+    let packing =
+        import_sam3_tracker_pointer_packing_checkpoint(&path, admission.clone(), options).unwrap();
+    let slots = 3.try_into().unwrap();
+    let reader =
+        import_sam3_tracker_frame_reader_checkpoint(&path, admission.clone(), slots, options)
+            .unwrap();
+    let writer =
+        import_sam3_tracker_frame_bank_checkpoint(&path, admission, slots, options).unwrap();
+    let selector = import_sam3_tracker_frame_selector(&path, options).unwrap();
+    let owner = BundleOwner::new();
+    let native = |graph, weights| {
+        InvocationSession::new(
+            graph,
+            weights,
+            ExecutionProviderOrder::new(crate::cpu_for_test("none")),
+            &[("prior_frames", owner.clone())],
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"))
+    };
+    let mut writer = native(writer.graph, writer.weights);
+    let mut reader = native(reader.graph, reader.weights);
+    let mut state = writer
+        .initial_fields(
+            "prior_frames",
+            vec![
+                (
+                    "features",
+                    Tensor::zeros(DataType::BFloat16, vec![3, 4, 1, 4]).unwrap(),
+                ),
+                (
+                    "positions",
+                    Tensor::zeros(DataType::Float32, vec![3, 4, 1, 4]).unwrap(),
+                ),
+                (
+                    "pointers",
+                    Tensor::zeros(DataType::Float32, vec![3, 1, 8]).unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+    let mut initial_masks = session(initial.graph, initial.weights, "none");
+    let mut masks = session(masks.graph, masks.weights, "none");
+    let mut readout = session(readout.graph, readout.weights, "none");
+    let mut first_entry = session(first_entry.graph, first_entry.weights, "none");
+    let mut entry = session(entry.graph, entry.weights, "none");
+    let mut attention = session(attention.graph, attention.weights, "none");
+    let mut packing = session(packing.graph, packing.weights, "none");
+
+    let fine = Tensor::from_f32(&[1, 8, 8, 8], &[0.25; 512]).unwrap();
+    let middle = Tensor::from_f32(&[1, 8, 4, 4], &[0.; 128]).unwrap();
+    let vision_pos = Tensor::from_f32(&[4, 1, 8], &[0.; 32]).unwrap();
+    let points = Tensor::from_f32(&[1, 1, 1, 2], &[0., 0.]).unwrap();
+    let labels = Tensor::from_i64(&[1, 1, 1], &[1]).unwrap();
+    let empty = Tensor::from_i64(&[0], &[]).unwrap();
+    let conditioning = [Sam3TrackerStoredFrame { frame: 0, slot: 0 }];
+    let mut tracked = Vec::new();
+    let mut first_memory: Option<Tensor> = None;
+    for frame in 0..3 {
+        let rows = (0..4)
+            .flat_map(|pixel| {
+                [
+                    0.5 + frame as f32 + pixel as f32 * 0.25,
+                    -0.5,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                ]
+            })
+            .collect::<Vec<_>>();
+        let vision = Tensor::from_f32(&[4, 1, 8], &rows).unwrap();
+        let decoded = if frame == 0 {
+            let map = (0..8)
+                .flat_map(|c| rows.chunks_exact(8).map(move |row| row[c]))
+                .collect::<Vec<_>>();
+            let map = Tensor::from_f32(&[1, 8, 2, 2], &map).unwrap();
+            let mut feeds = decoder_feeds(&map, &fine, &middle).to_vec();
+            feeds.extend([("input_points", &points), ("input_labels", &labels)]);
+            initial_masks.run(&feeds).unwrap()
+        } else {
+            let plan = selector
+                .select(frame, false, None, &conditioning, &tracked)
+                .unwrap();
+            let indices = |data: &[i64]| Tensor::from_i64(&[data.len()], data).unwrap();
+            let history = reader
+                .invoke(
+                    &[
+                        ("read_slots", &indices(&plan.read_slots)),
+                        ("relative_offsets", &indices(&plan.relative_offsets)),
+                        ("read_pointer_slots", &indices(&plan.read_pointer_slots)),
+                    ],
+                    &[("prior_frames", &state)],
+                )
+                .unwrap();
+            assert_eq!(plan.read_slots, (0..frame as i64).collect::<Vec<_>>());
+            let memory = history.tensor("memory_features").unwrap();
+            assert_eq!(
+                &memory.as_bytes()[..32],
+                first_memory.as_ref().unwrap().as_bytes()
+            );
+            let packed = packing
+                .run(&[("frame_pointers", history.tensor("frame_pointers").unwrap())])
+                .unwrap();
+            let positions = history.tensor("memory_positions").unwrap();
+            let mut condition = |features| {
+                attention
+                    .run(&[
+                        ("vision_features", &vision),
+                        ("vision_positions", &vision_pos),
+                        ("memory_features", features),
+                        ("memory_positions", positions),
+                        ("object_pointers", &packed[0]),
+                        ("pointer_positions", &packed[1]),
+                    ])
+                    .unwrap()
+            };
+            let conditioned = condition(memory);
+            let zero = Tensor::zeros(DataType::BFloat16, memory.shape.to_vec()).unwrap();
+            let without_spatial_memory = condition(&zero);
+            assert!(
+                conditioned[0]
+                    .to_vec_f32()
+                    .iter()
+                    .zip(without_spatial_memory[0].to_vec_f32())
+                    .any(|(&x, y)| (x - y).abs() > 1e-3)
+            );
+            masks
+                .run(&decoder_feeds(&conditioned[0], &fine, &middle))
+                .unwrap()
+        };
+        let selected = readout
+            .run(&[
+                ("mask_logits", &decoded[0]),
+                ("iou_scores", &decoded[1]),
+                ("mask_tokens", &decoded[2]),
+                ("object_score_logits", &decoded[3]),
+            ])
+            .unwrap();
+        assert_eq!(selected[0].shape, [1, 1, 8, 8]);
+        assert!(selected[0].to_vec_f32().iter().any(|&x| x > 0.));
+        let encoder = if frame == 0 {
+            &mut first_entry
+        } else {
+            &mut entry
+        };
+        let encoded = encoder
+            .run(&[("vision_features", &vision), ("mask_logits", &selected[1])])
+            .unwrap();
+        assert_eq!(encoded[0].shape, [4, 1, 4]);
+        assert!(decoded[3].to_vec_f32()[0] > 0.);
+        let update = writer
+            .invoke(
+                &[
+                    (
+                        "write_slot",
+                        &Tensor::from_i64(&[1], &[frame as i64]).unwrap(),
+                    ),
+                    ("read_slots", &empty),
+                    ("relative_offsets", &empty),
+                    ("read_pointer_slots", &empty),
+                    ("frame_features", &encoded[0]),
+                    ("frame_positions", &encoded[1]),
+                    ("frame_pointer", &selected[2]),
+                ],
+                &[("prior_frames", &state)],
+            )
+            .unwrap();
+        state = update.state("next_frames").unwrap().clone();
+        if frame == 0 {
+            first_memory = Some(encoded[0].clone());
+        } else {
+            tracked.push(Sam3TrackerStoredFrame {
+                frame,
+                slot: frame as i64,
+            });
+        }
+    }
+
+    fn decoder_feeds<'a>(
+        image: &'a Tensor,
+        fine: &'a Tensor,
+        middle: &'a Tensor,
+    ) -> [(&'static str, &'a Tensor); 3] {
+        [
+            ("image_embeddings", image),
+            ("high_res_features.0", fine),
+            ("high_res_features.1", middle),
+        ]
+    }
+}
