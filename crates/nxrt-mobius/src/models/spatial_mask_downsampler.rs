@@ -2,11 +2,28 @@
 
 use crate::{
     Result,
-    builder::{GraphBuilder, Limits, Module, OpBuilder, Parameter, Value},
+    builder::{GraphBuilder, Input, Limits, Module, OpBuilder, Parameter, Value},
     nn::{Activation, LayerNorm, read_parameter},
 };
 use nxrt_ir::{Attribute, DataType, Graph};
 use std::num::NonZeroUsize;
+
+pub(super) fn resize_mask(op: &mut OpBuilder<'_>, x: &Value, size: [i64; 2]) -> Result<Value> {
+    op.onnx(
+        "Resize",
+        &[x.into(), Input::Missing, Input::Missing, Input::Ints(&size)],
+        &[
+            ("axes", Attribute::Ints(vec![2, 3])),
+            ("mode", Attribute::String(b"linear".to_vec())),
+            (
+                "coordinate_transformation_mode",
+                Attribute::String(b"half_pixel".to_vec()),
+            ),
+            ("antialias", Attribute::Int(1)),
+            ("exclude_outside", Attribute::Int(1)),
+        ],
+    )
+}
 
 pub struct SpatialMaskDownsampler {
     pub stages: Vec<([Parameter; 2], LayerNorm)>,

@@ -7,6 +7,7 @@ use onnx_transformers_importer::import_sam3_query_scoring_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_guided_masks_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_mask_prompt_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_encoder_checkpoint;
+use onnx_transformers_importer::import_sam3_tracker_memory_entry_checkpoint;
 use onnx_transformers_importer::import_sam3_tracker_memory_mask_checkpoint;
 use onnx_transformers_importer::{
     Sam3TrackerSparsePrompts, import_sam3_tracker_prompts_checkpoint,
@@ -1777,6 +1778,142 @@ fn sam3_tracker_video_memory_encoder_fuses_mask_and_image_with_rectangular_posit
         &positions,
         "tracker video y/x sine positions",
     );
+}
+
+#[test]
+fn sam3_tracker_video_memory_entry_conditions_logits_and_rounds_storage() {
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"sam3_tracker_video", "image_size":14,
+        "vision_config":{"backbone_feature_sizes":[[2,2]]},
+        "mask_downsampler_embed_dim":1, "mask_downsampler_stride":8,
+        "mask_downsampler_total_stride":8, "mask_downsampler_kernel_size":1,
+        "mask_downsampler_padding":0, "mask_downsampler_hidden_act":"relu",
+        "memory_encoder_hidden_size":1, "memory_encoder_output_channels":4,
+        "memory_fuser_num_layers":0,
+        "sigmoid_scale_for_mem_enc":0.003, "sigmoid_bias_for_mem_enc":-0.001
+    });
+    let mut convolution = [0_f32; 64];
+    convolution[..2].copy_from_slice(&[1., -1.]);
+    let mut project = [0.; 64];
+    project[0] = 1.;
+    let offset = [0.25, -0.5, 0.125, 0.0625];
+    let tensors = [
+        (
+            "memory_encoder.mask_downsampler.layers.0.conv.weight",
+            &[64, 1, 1, 1][..],
+            &convolution[..],
+        ),
+        (
+            "memory_encoder.mask_downsampler.layers.0.conv.bias",
+            &[64],
+            &[0.; 64],
+        ),
+        (
+            "memory_encoder.mask_downsampler.layers.0.layer_norm.weight",
+            &[64],
+            &[1.; 64],
+        ),
+        (
+            "memory_encoder.mask_downsampler.layers.0.layer_norm.bias",
+            &[64],
+            &[0.; 64],
+        ),
+        (
+            "memory_encoder.mask_downsampler.final_conv.weight",
+            &[1, 64, 1, 1],
+            &project,
+        ),
+        (
+            "memory_encoder.mask_downsampler.final_conv.bias",
+            &[1],
+            &[0.],
+        ),
+        (
+            "memory_encoder.feature_projection.weight",
+            &[1, 1, 1, 1],
+            &[1.],
+        ),
+        ("memory_encoder.feature_projection.bias", &[1], &[0.]),
+        (
+            "memory_encoder.projection.weight",
+            &[4, 1, 1, 1],
+            &[1., -0.5, 0.25, 0.],
+        ),
+        (
+            "memory_encoder.projection.bias",
+            &[4],
+            &[0., 0.0625, 0., 0.125],
+        ),
+        ("occlusion_spatial_embedding_parameter", &[1, 4], &offset),
+    ]
+    .into_iter()
+    .map(|(name, shape, data)| SourceTensor {
+        name: name.into(),
+        shape: shape.to_vec(),
+        dtype: "F32",
+        bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+    })
+    .collect::<Vec<_>>();
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let vision = [0., 0.25, 0.125, 0.375, -0.125, 0.5, -0.25, 0.75];
+    let features = Tensor::from_f32(&[4, 2, 1], &vision).unwrap();
+    let raw = (0..1024)
+        .map(|i| ((i / 32 + i % 32) as f32 - 2.) * 0.1)
+        .chain([0.; 1024])
+        .collect::<Vec<_>>();
+    let logits = Tensor::from_f32(&[2, 1, 32, 32], &raw).unwrap();
+    let score = Tensor::from_f32(&[2, 1], &[0., 1.]).unwrap();
+    for from_points in [false, true] {
+        let m = import_sam3_tracker_memory_entry_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            from_points,
+            ImportOptions::default(),
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(m.mask_shape, [16; 2]);
+        let out = session(m.graph, m.weights, "none")
+            .run(&[
+                ("vision_features", &features),
+                ("mask_logits", &logits),
+                ("object_score_logits", &score),
+            ])
+            .unwrap();
+        assert_eq!(out[0].dtype, DataType::BFloat16);
+        assert_eq!(out[0].shape, [4, 2, 4]);
+        assert_eq!(out[1].dtype, DataType::Float32);
+        assert_eq!(out[1].shape, [4, 2, 4]);
+        let mut want = Vec::new();
+        let mut positions = Vec::new();
+        for p in 0..4 {
+            let sample = [5. / 7., 16.5_f32];
+            let z = (sample[p / 2] + sample[p % 2] - 2.) * 0.1;
+            for (batch, logit) in [z, 0.].into_iter().enumerate() {
+                let prob = if from_points {
+                    if logit > 0. { 1. } else { 0. }
+                } else {
+                    1. / (1. + (-logit).exp())
+                };
+                let mask = prob * 0.003 - 0.001;
+                let x = vision[p * 2 + batch] + (mask / (mask * mask / 32. + 1e-6).sqrt()).max(0.);
+                let row = [x, 0.0625 - 0.5 * x, 0.25 * x, 0.125];
+                want.extend(row.into_iter().zip(offset).flat_map(|(a, offset)| {
+                    half::bf16::from_f32(a + if batch == 0 { offset } else { 0. }).to_le_bytes()
+                }));
+                let angle = |i| (i + 1) as f32 / (2. + 1e-6) * std::f32::consts::TAU;
+                let y = angle(p / 2);
+                let x = angle(p % 2);
+                positions.extend([y.sin(), y.cos(), x.sin(), x.cos()]);
+            }
+        }
+        assert_eq!(out[0].as_bytes(), want.as_slice());
+        near(
+            &out[1].to_vec_f32(),
+            &positions,
+            "tracker memory entry raster positions",
+        );
+    }
 }
 
 #[test]
