@@ -1834,6 +1834,10 @@ impl SessionBuilder {
                         placement::compile_only_host_compiler(candidate.provider.as_ref())
                     }));
             let mut planner = PlacementPlanner::new(candidates).with_control(control);
+            let can_plan_closed_regions = can_plan_closed_regions
+                || (can_plan_controlled_regions
+                    && opset_conversion == OpsetConversionPolicy::None
+                    && planner.authored_host_pin_requires_cover(&graph)?);
             let cost_model = self.placement_cost_model.take();
             let compare_unpinned_covers = cost_model.is_some() && level == OptimizationLevel::None;
             if let Some(cost_model) = cost_model {
