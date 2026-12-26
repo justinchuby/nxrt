@@ -1664,8 +1664,8 @@ sessions reject the domain before optimization, including a node missing
 its opset import and uses in nested graphs or local functions.
 For KV, state inputs, intermediate versions and returned successors have type
 `opaque(pkg.nxrt.state, KVCache)`. The caller supplies live values. The graph
-stores no pages, owners, capacities or initializers for these ports. Both
-operators have one result. Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
+stores no pages, owners, capacities or initializers for these ports.
+Only KVAttention accepts visibility and score attributes. Reject v1, unknown state
 operators, local functions, extra domains and state overloads. The only
 supported subgraphs are [closed tensor loops](#cancel-and-replay-a-graph-loop).
 Concrete shapes must agree with all declared symbols.
@@ -1674,8 +1674,26 @@ Concrete shapes must agree with all declared symbols.
 |---|---|---|
 |Graph input S|Caller supplies an immutable history. P may be zero.|FP32 K,V inputs [B,H,P,D] and [B,H,P,Dv]|
 |`KVAppend(S,K,V) → S'`|FP32 step tensors with T positive rows. Checked P+T ≤ capacity. B,H,D,Dv agree with the parent.|Two past-first Concat operations on axis 2|
+|`KVRead(S) → K,V`|Chronological FP32 [B,H,L,D] and [B,H,L,Dv] over exactly the selected version. L may be zero.|Two Identity edges from that version|
 |`KVAttention(Q,S,mask?) → Y`|Q [B,Hq,U,D], Hq a multiple of H. Nonempty history L. Optional rank-four Boolean mask or FP32 additive bias. Fully masked rows yield zero. Y [B,Hq,U,Dv].|Attention on complete K,V with matching visibility, scale and softcap|
 |Graph output S'|Return a version without publishing it.|Return the corresponding K,V pair|
+
+State defines what persists. Operators define what it means. EPs decide how to execute it.
+
+Use `KvState::read` to compose a custom score function, inspect intermediate
+scores or apply a tensor operator to an encoder bank. For example:
+
+```text
+past ── KVAppend(step) ── next ── KVRead ── K ── Transpose ── MatMul(Q, ·) ── Relu ─┐
+  └── KVRead → original K,V            └── V ────────────────────────────────── MatMul
+```
+
+Reading creates no new version. Reader windows and masks cannot shorten the
+logical history seen by other readers. A provider can fuse a read or expose
+views. The portable tensor fallback can export the full paged input, costing
+`4 × B × H × P × (D + Dv)` bytes before intermediate allocations. All readers
+of one version share its projected pair. Use `KVAttention` for standard
+attention so eligible graphs can run directly against pages.
 
 Batch, head counts, widths and query length must be positive. Masks
 are public inputs. Indexed banks and quantized caches use standard tensor

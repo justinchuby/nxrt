@@ -262,6 +262,11 @@ impl KvPlan {
                         }
                     }
                 }
+                KvOp::Read { outputs, .. } => {
+                    for id in outputs {
+                        add(id, DataType::Float32, Role::Output)?;
+                    }
+                }
                 KvOp::Attention {
                     query,
                     mask,
@@ -373,7 +378,7 @@ impl KvPlan {
                         }
                     }
                 }
-                KvOp::Attention { .. } => {}
+                KvOp::Attention { .. } | KvOp::Read { .. } => {}
             }
         }
         if let Some(name) = pending.into_iter().next() {
@@ -698,6 +703,16 @@ impl KvPlan {
                         }
                     }
                     versions.push((capacity, k, v));
+                }
+                KvOp::Read {
+                    state,
+                    outputs: [key, value],
+                } => {
+                    let (_, k, v) = versions[state.index()];
+                    pair([key, value], &facts)?;
+                    for (id, expected) in [(key, k), (value, v)] {
+                        verify(id, &self.ports[&id], expected, &mut symbols)?;
+                    }
                 }
                 KvOp::Attention {
                     state,

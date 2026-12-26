@@ -45,6 +45,10 @@ impl<S> KvOp<S> {
                 step,
                 write,
             },
+            Self::Read { state, outputs } => KvOp::Read {
+                state: edge(state, Access::Read)?,
+                outputs,
+            },
             Self::Attention {
                 state,
                 query,
