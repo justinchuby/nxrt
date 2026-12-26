@@ -1,5 +1,7 @@
 //! Whole, single-row attention regions with one functional append.
-mod independent;
+mod group;
+mod schedule;
+pub use schedule::KvRowWave;
 mod stage;
 mod wiring;
 use super::*;

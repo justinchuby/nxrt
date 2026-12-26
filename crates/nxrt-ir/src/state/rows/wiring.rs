@@ -10,7 +10,7 @@ pub struct KvRowWiring {
     pub contexts: Vec<ValueId>,
     /// Bind only the operands consumed by this reader group.
     pub feeds: Vec<String>,
-    pub projections: Vec<(String, usize)>,
+    pub projections: Vec<(String, ValueId)>,
 }
 
 /// Source of an ordinary stage input or replacement field.
@@ -21,9 +21,7 @@ pub enum KvRowOperand {
         root: ValueId,
         index: usize,
     },
-    /// Index in the checked tensor producer's ordered outputs.
-    Projection(usize),
-    /// Source graph value produced by a reader or a later tensor stage.
+    /// Original source ID of a row, a context or an intermediate tensor.
     Computed(ValueId),
 }
 
@@ -40,8 +38,8 @@ pub struct KvRowPartition {
     pub regions: Vec<(KvRowRegion, KvRowWiring)>,
     /// Each public tuple successor maps to its ordered tensor operands.
     pub replacements: HashMap<ValueId, Vec<KvRowOperand>>,
-    /// Execute shared producers once before staging the first append.
-    pub projections: Option<KvTensorStage>,
+    /// Ordered batches of regions whose row inputs are ready together.
+    pub waves: Vec<KvRowWave>,
     /// Tensor results and replacement fields computed from private contexts.
     pub consumers: Option<KvTensorStage>,
 }
@@ -53,8 +51,7 @@ impl NativeStateGraph {
         let g = self.graph();
         let plan = self.plan();
         let kv = plan.kv.clone()?;
-        let projected = kv.projected_rows();
-        let groups = independent::Independent::split(&kv)?;
+        let groups = group::RowGroup::split(&kv)?;
         let mut names = g
             .inputs()
             .iter()
@@ -71,17 +68,6 @@ impl NativeStateGraph {
                 sources.insert(id, KvRowOperand::Feed(g.value(id).name.clone()?));
             }
         }
-        // Only a validated row proof can project data before an append.
-        let projections = if projected.is_empty() {
-            None
-        } else {
-            Some(KvTensorStage::extract(
-                g,
-                &sources,
-                &projected,
-                &mut claimed,
-            )?)
-        };
         let mut results = HashSet::new();
         for group in &groups {
             if !public.contains(&group.successor) {
@@ -89,18 +75,16 @@ impl NativeStateGraph {
             }
             results.insert(group.successor);
             for &id in &group.contexts {
-                sources.insert(id, KvRowOperand::Computed(id));
                 results.insert(id);
             }
         }
         let mut read = HashSet::new();
         let mut replacements = HashMap::new();
-        for (index, &id) in projected.iter().enumerate() {
+        for id in kv.projected_rows() {
             let name = g.value(id).name.as_deref()?;
             if name.is_empty() || !names.insert(name) {
                 return None;
             }
-            sources.insert(id, KvRowOperand::Projection(index));
         }
         for op in plan.bundle_ops() {
             match op {
@@ -145,10 +129,39 @@ impl NativeStateGraph {
                 }
             }
         }
-        let regions = groups
-            .into_iter()
-            .map(|group| group.prove(g, &kv, &mut claimed, &sources))
-            .collect::<Option<_>>()?;
+        let mut regions = Vec::with_capacity(groups.len());
+        let mut waves = Vec::new();
+        for batch in schedule::batches(g, groups)? {
+            let mut needed: Vec<_> = batch
+                .iter()
+                .flat_map(|group| group.inputs.iter().copied())
+                .filter(|id| !sources.contains_key(id))
+                .collect();
+            needed.sort_unstable_by_key(|id| id.0);
+            needed.dedup();
+            let projections = if needed.is_empty() {
+                None
+            } else {
+                let stage = KvTensorStage::extract(g, &sources, &needed, &mut claimed)?;
+                for &id in stage.graph.outputs() {
+                    sources.insert(id, KvRowOperand::Computed(id));
+                }
+                Some(stage)
+            };
+            let start = regions.len();
+            for group in batch {
+                let (region, wiring) = group.prove(g, &kv, &mut claimed, &sources)?;
+                for &id in &wiring.contexts {
+                    sources.insert(id, KvRowOperand::Computed(id));
+                }
+                regions.push((region, wiring));
+            }
+            waves.push(KvRowWave {
+                regions: start..regions.len(),
+                projections,
+                release: Vec::new(),
+            });
+        }
 
         // A result may be public, forwarded into several tuples, or both.
         // Request it once and retain it until the last such use.
@@ -181,28 +194,32 @@ impl NativeStateGraph {
             })
             .collect::<Option<_>>()?;
 
-        let stages = [projections.as_ref(), consumers.as_ref()];
+        let stages = waves
+            .iter()
+            .filter_map(|w| w.projections.as_ref())
+            .chain(consumers.iter());
         if claimed.len() != g.num_nodes()
             || g.initializers()
                 .keys()
-                .any(|id| !stages.iter().flatten().any(|s| s.graph.is_initializer(*id)))
+                .any(|id| !stages.clone().any(|s| s.graph.is_initializer(*id)))
             || g.inputs().iter().any(|&id| {
                 plan.schema().version(id).is_none()
                     && !kv.reads_feed(id)
                     && !stages
-                        .iter()
-                        .flatten()
+                        .clone()
                         .any(|s| s.graph.try_value(id).is_some_and(|v| v.is_graph_input()))
             })
         {
             return None;
         }
-        Some(KvRowPartition {
+        let mut partition = KvRowPartition {
             plan: kv,
             regions,
-            projections,
+            waves,
             consumers,
             replacements,
-        })
+        };
+        partition.plan_releases(&public);
+        Some(partition)
     }
 }

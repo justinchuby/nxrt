@@ -126,13 +126,13 @@ fn one_plan_proves_fixed_feeds_and_rejects_partial_or_malformed_claims() -> anyh
     let nxrt_ir::state::KvRowPartition {
         regions,
         replacements,
-        projections,
+        waves,
         ..
     } = admitted.partition_kv_rows().unwrap();
     let [(region, wiring)] = regions.as_slice() else {
         panic!("one row program")
     };
-    assert!(projections.is_none());
+    assert!(waves[0].projections.is_none());
     assert!(std::ptr::eq(region.plan(), plan.kv().unwrap()));
     assert_eq!(
         region.nodes(),

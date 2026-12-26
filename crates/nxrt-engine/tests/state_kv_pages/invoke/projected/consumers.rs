@@ -24,7 +24,8 @@ fn shared_producers_and_public_context_reach_the_output_stage_once() -> anyhow::
     let plan = admitted
         .partition_kv_rows()
         .expect("two closed tensor stages");
-    let prefix = plan.projections.unwrap().graph;
+    assert_eq!(plan.waves.len(), 1);
+    let prefix = &plan.waves[0].projections.as_ref().unwrap().graph;
     let tail = plan.consumers.unwrap();
     assert!(!uses_state_domain(&tail.graph));
     assert_eq!(
@@ -33,17 +34,19 @@ fn shared_producers_and_public_context_reach_the_output_stage_once() -> anyhow::
     );
     assert_eq!(tail.graph.outputs().len(), 2);
     assert_eq!(tail.inputs.len(), 5);
+    let values = tail
+        .inputs
+        .iter()
+        .filter_map(|op| match op {
+            KvRowOperand::Computed(id) => Some(*id),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(values.len(), 3);
     assert_eq!(
-        tail.inputs
+        values
             .iter()
-            .filter(|x| matches!(x, KvRowOperand::Computed(_)))
-            .count(),
-        2
-    );
-    assert_eq!(
-        tail.inputs
-            .iter()
-            .filter(|x| matches!(x, KvRowOperand::Projection(_)))
+            .filter(|id| prefix.outputs().contains(id))
             .count(),
         1
     );

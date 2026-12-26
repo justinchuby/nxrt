@@ -347,9 +347,55 @@ ticket advances their shared epoch. With direct K/V inputs the example
 also publishes a common one-row prefix of a two-row chunk, resumes both
 histories and rejects the next call when only one store is full.
 
-This scope covers independent branches.
-A stack where the next layer consumes the previous context needs a separate
-proof for the intervening tensor program.
+### Dependent paged histories
+
+The next projection can depend on the previous context. Keep the context
+available as a tensor while its matching history stays private. Use data
+dependencies to decide when a group can run. Port order, layer numbers and
+model names carry no scheduling information.
+
+```text
+    check input geometry, capacity and masks for every history
+                                 |
+                            project x
+                                 |
+    A ──► private append and read ──► merge heads, project, add x ──► y
+                |                                                    |
+                |                                                project y
+                |                                                    |
+                |    B ──► private append and read ──► merge, project, add y
+                |                    |                               |
+                |                    |                             logits
+                |                    |                               |
+                └────────────────────┴───────────────────────────────┘
+                       publish together or discard everything
+```
+
+The [axis proof](../../crates/nxrt-ir/src/state/projection/hidden.rs)
+traces each hidden input back to a public FP32 tensor. A context follows
+its already proven query through a head merge (transpose `[0,2,1,3]`,
+reshape `[0,0,H*Dv]`). Constant matrix projections, equal-shape Add/Mul,
+fixed feature biases or scales, Relu, Sigmoid and Tanh preserve the batch
+and time axes. Residual paths must agree on the same source. Stale output
+annotations alone cannot prove those axes. Native admission requires
+proven geometry even when execution uses the tensor path.
+
+The [scheduler](../../crates/nxrt-ir/src/state/rows/schedule.rs) groups
+one append with all its readers, then batches the groups whose dependencies
+are ready. Run shared tensor producers once and validate every actual row
+in the batch before its first append. Release intermediates at their last
+use, retaining public results and inputs to terminal computations and tuple
+replacements. If a reader of A needs a query derived from an earlier read
+of A, grouping can create a cycle. Decline the direct claim before
+dispatch and execute the admitted graph through tensor lowering. A failure
+after dispatch discards all private versions without a second execution.
+
+The [three-history test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack.rs)
+reloads a graph with tied weights, a public first context and residuals
+crossing stage boundaries. It compares logits, the context and each K/V
+pair with dense execution over one, one, two and one rows. Only the two-row
+call transfers full histories. Exhausting the third store after a successful
+call preserves the published version and both pools' live page counts.
 
 ## Managed slots in memory
 
@@ -1467,8 +1513,8 @@ hidden [B,T,I] ─── Gemm-29 ─── optional Add ─── [B,T,H*D]
                                            Q, K or V [B,H,T,D]
 ```
 
-The source of each projection is a rank-three FP32 input with fixed feature
-width. The recognizer checks both stored matrix orientations, an optional
+Each projection takes a rank-three FP32 tensor with fixed feature width.
+It can come from a public input or a [proven earlier computation](#dependent-paged-histories). The recognizer checks both stored matrix orientations, an optional
 vector bias, the immutable split vector, axis order and symbolic identity.
 Batch and row count therefore come from the actual hidden input. The
 runtime can reject an oversized append before running Gemm. A change to
@@ -1548,9 +1594,8 @@ The [logits example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projec
 uses two readers, a shared query projection, head merge, output projection,
 residual addition and a tied logits weight. A failed Gather discards the
 private page and leaves the original slot version retryable. A seeded
-generator with implicit state is rejected during preparation. This
-partition covers flat tensor consumers. A consumer that supplies another
-KV append needs a separate proof of the next row geometry.
+generator with implicit state is rejected during preparation. For a consumer
+that supplies another KV append, see [dependent paged histories](#dependent-paged-histories).
 
 ## Linear and circular KV snapshots
 

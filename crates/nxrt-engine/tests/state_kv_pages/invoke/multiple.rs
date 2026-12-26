@@ -88,13 +88,14 @@ fn row_claim_covers_all_nodes_or_declines() -> anyhow::Result<()> {
             part.plan.as_ref(),
             admitted.plan().kv().unwrap()
         ));
-        let prefix = part.projections.unwrap().graph;
+        assert_eq!(part.waves.len(), 1);
+        let prefix = &part.waves[0].projections.as_ref().unwrap().graph;
         assert_eq!(prefix.num_nodes(), 1);
         assert_eq!(prefix.outputs().len(), 1);
         assert_eq!(part.regions.len(), 2);
         for (region, w) in &part.regions {
             assert_eq!(w.projections.len(), 1);
-            assert_eq!(w.projections[0].1, 0);
+            assert_eq!(w.projections[0].1, prefix.outputs()[0]);
             assert_eq!(region.plan().operations().len(), 2 + region.readers());
             assert_eq!(
                 region.plan().requirements(w.history),

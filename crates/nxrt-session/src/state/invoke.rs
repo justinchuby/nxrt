@@ -417,7 +417,8 @@ impl InvocationSession {
         // A tensor stage sees only its own inputs. Join public dimensions
         // before splitting the call, even when the only connection between
         // two inputs is a shared symbol (e.g. mask width and gather count).
-        let split = matches!(&self.execution, Execution::Rows {rows, ..} if rows.has_consumers());
+        let split =
+            matches!(&self.execution, Execution::Rows {rows, ..} if rows.needs_dimension_join());
         if split || !symbols.is_empty() {
             for &(name, value) in tensors {
                 let InvocationType::Tensor {

@@ -1,8 +1,10 @@
 //! A rank-four annotation alone cannot prove the length of an internal
 //! projection. Follow shape-preserving axes to a concrete public input.
 //! This proof grants no permission to remove or execute the producer.
+mod hidden;
 use super::*;
 use crate::{WeightRef, gemm::projection_trans_b, read_vec_le};
+pub(super) use hidden::Origins;
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
@@ -32,7 +34,12 @@ fn node<'a>(g: &'a Graph, id: ValueId, op: &str) -> Option<&'a Node> {
 /// Prove geometry, never ownership of computation. An immutable FP32
 /// bias may broadcast *to* a public row but cannot expand any of its axes.
 /// In particular a symbolic time axis cannot borrow a fixed bias length.
-pub(super) fn prove(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
+pub(super) fn prove(
+    g: &Graph,
+    id: ValueId,
+    shape: [Dim; 4],
+    origins: &mut Origins,
+) -> Option<Projection> {
     if let Some(add) = node(g, id, "Add") {
         let [Some(a), Some(b)] = add.inputs() else {
             return None;
@@ -58,7 +65,7 @@ pub(super) fn prove(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projectio
         }
         return Some(Projection::RowBias(x.name.clone()?));
     }
-    linear(g, id, shape)
+    linear(g, id, shape, origins)
 }
 
 fn broadcasts_to_row(bias: &[usize], shape: [Dim; 4]) -> bool {
@@ -70,18 +77,19 @@ fn broadcasts_to_row(bias: &[usize], shape: [Dim; 4]) -> bool {
             .all(|(&d, axis)| d == 1 || axis.as_static() == Some(d))
 }
 
-/// Prove [B,T,I] x W -> [B,T,H*D] -> [B,T,H,D] -> [B,H,T,D].
-/// Require an immutable reshape vector. The two zeroes copy axes, so even
-/// a legal reshape that trades rows for heads cannot inherit this guard.
-fn linear(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
+fn swap_time_and_heads(g: &Graph, id: ValueId) -> Option<ValueId> {
     let transpose = node(g, id, "Transpose")?;
-    let [Some(split)] = transpose.inputs() else {
+    let [Some(input)] = transpose.inputs() else {
         return None;
     };
-    if transpose.attributes.len() != 1 || transpose.attr("perm")?.as_ints()? != [0, 2, 1, 3] {
-        return None;
-    }
-    let reshape = node(g, *split, "Reshape")?;
+    (transpose.attributes.len() == 1 && transpose.attr("perm")?.as_ints()? == [0, 2, 1, 3])
+        .then_some(*input)
+}
+
+/// Only literal zero-copy axes preserve batch and time. Reject inferred
+/// dimensions even if the sample input happens to have the right size.
+fn reshape(g: &Graph, id: ValueId, rank: usize) -> Option<(ValueId, Vec<i64>)> {
+    let reshape = node(g, id, "Reshape")?;
     let [Some(z), Some(dims)] = reshape.inputs() else {
         return None;
     };
@@ -95,29 +103,14 @@ fn linear(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
     let WeightRef::Inline(dims) = immutable(g, *dims)? else {
         return None;
     };
-    if dims.dtype != DataType::Int64 || dims.dims != [4] || dims.data.len() != 32 {
+    if dims.dtype != DataType::Int64 || dims.dims != [rank] || dims.data.len() != rank * 8 {
         return None;
     }
-    let [0, 0, h, d] = read_vec_le::<i64>(&dims.data).ok()?[..] else {
-        return None;
-    };
-    let (h, d) = (usize::try_from(h).ok()?, usize::try_from(d).ok()?);
-    let n = h.checked_mul(d)?;
-    if n == 0 {
-        return None;
-    }
-    let linear = if let Some(add) = node(g, *z, "Add") {
-        let [Some(y), Some(bias)] = add.inputs() else {
-            return None;
-        };
-        let bias = immutable(g, *bias)?;
-        if !add.attributes.is_empty() || bias.dtype() != DataType::Float32 || bias.dims() != [n] {
-            return None;
-        }
-        *y
-    } else {
-        *z
-    };
+    Some((*z, read_vec_le::<i64>(&dims.data).ok()?))
+}
+
+/// Prove [B,T,I] x W -> [B,T,N] with a constant matrix.
+fn gemm_input(g: &Graph, linear: ValueId, n: usize) -> Option<(ValueId, [Dim; 3])> {
     let gemm = node(g, linear, "Gemm")?;
     let transposed = projection_trans_b(g, gemm)?;
     let [Some(input), Some(w)] = gemm.inputs() else {
@@ -134,20 +127,51 @@ fn linear(g: &Graph, id: ValueId, shape: [Dim; 4]) -> Option<Projection> {
     } else {
         [features, n]
     };
-    if !x.is_graph_input()
-        || x.producer().is_some()
-        || x.tensor_dtype() != Some(DataType::Float32)
+    if x.tensor_dtype() != Some(DataType::Float32)
         || g.is_initializer(*input)
         || features == 0
         || w.dtype() != DataType::Float32
         || w.dims() != expected
-        || shape != [b, Dim::Static(h), t, Dim::Static(d)]
     {
         return None;
     }
+    Some((*input, [b, t, i]))
+}
+
+/// Prove [B,T,I] x W -> [B,T,H*D] -> [B,T,H,D] -> [B,H,T,D].
+fn linear(g: &Graph, id: ValueId, shape: [Dim; 4], origins: &mut Origins) -> Option<Projection> {
+    let split = swap_time_and_heads(g, id)?;
+    let (z, dims) = reshape(g, split, 4)?;
+    let [0, 0, h, d] = dims[..] else {
+        return None;
+    };
+    let (h, d) = (usize::try_from(h).ok()?, usize::try_from(d).ok()?);
+    let n = h.checked_mul(d)?;
+    if n == 0 {
+        return None;
+    }
+    let linear = if let Some(add) = node(g, z, "Add") {
+        let [Some(y), Some(bias)] = add.inputs() else {
+            return None;
+        };
+        let bias = immutable(g, *bias)?;
+        if !add.attributes.is_empty() || bias.dtype() != DataType::Float32 || bias.dims() != [n] {
+            return None;
+        }
+        *y
+    } else {
+        z
+    };
+    let (input, [b, t, _]) = gemm_input(g, linear, n)?;
+    if shape != [b, Dim::Static(h), t, Dim::Static(d)] {
+        return None;
+    }
+    let root = origins.resolve(g, input)?;
+    let x = g.value(root);
+    origins.projected.insert(id, root);
     Some(Projection::Linear {
         input: x.name.clone()?,
-        shape: [b, t, i],
+        shape: x.tensor_shape()?.as_slice().try_into().ok()?,
     })
 }
 
