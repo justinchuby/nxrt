@@ -356,17 +356,27 @@ fn tiled_fp8_keeps_original_storage_and_applies_each_rectangular_scale_native() 
     assert!(error.to_string().contains("row/column scale grid"));
     let tiled = TiledFp8Weight::new(weight, scale, tile).unwrap();
     let mut graph = GraphBuilder::new(Limits {
-        max_nodes: 16,
-        max_inline_bytes: 128,
+        max_nodes: 128,
+        max_inline_bytes: 4096,
     });
     let input = graph
         .input("x", DataType::Float32, vec![1.into(), 6.into()])
         .unwrap();
+    let tokens = graph.symbol("tokens").unwrap();
+    let dynamic_input = graph
+        .input(
+            "narrow_x",
+            DataType::BFloat16,
+            vec![1.into(), tokens, 6.into()],
+        )
+        .unwrap();
     let op = &mut graph.ops();
     let matrix = tiled.dequantize(op).unwrap();
     let y = op.matmul_transposed_rhs(&input, &matrix).unwrap();
+    let dynamic = tiled.project_dynamic(op, &dynamic_input).unwrap();
     graph.output("w", &matrix).unwrap();
     graph.output("y", &y).unwrap();
+    graph.output("dynamic_y", &dynamic).unwrap();
     let graph = graph.finish().unwrap();
     assert_eq!(graph.opset_import(""), Some(29));
     let external = graph
@@ -423,7 +433,13 @@ fn tiled_fp8_keeps_original_storage_and_applies_each_rectangular_scale_native() 
         .build()
         .unwrap();
     let x = Tensor::from_f32(&[1, 6], &[1., 2., 3., 4., 5., 6.]).unwrap();
-    let out = native.run(&[("x", &x)]).unwrap();
+    let input = [1., 0.47, -0.33, -2., 0.92, 0.1, 0., 0., 0., 1., -0.5, 0.25];
+    let narrow = input
+        .into_iter()
+        .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+        .collect::<Vec<_>>();
+    let narrow = Tensor::from_raw(DataType::BFloat16, vec![1, 2, 6], &narrow).unwrap();
+    let out = native.run(&[("x", &x), ("narrow_x", &narrow)]).unwrap();
     let expected = [
         0.5, 1., 0.25, -3., 3., 0., 1., 0.25, 0., 3., -3., 6., 2.5, -5., 10., 0.25, 0.0625, 0.125,
         0., 5., -5., 0.0625, 0.25, -0.125,
@@ -440,6 +456,35 @@ fn tiled_fp8_keeps_original_storage_and_applies_each_rectangular_scale_native() 
         })
         .collect::<Vec<_>>();
     assert_eq!(out[1].to_vec_f32(), projected);
+    assert_eq!(out[2].shape, [1, 2, 4]);
+    assert_eq!(out[2].dtype, DataType::BFloat16);
+    let q = [
+        (
+            [448., 208., -144., -448., 208., 22.],
+            [1. / 448., 2. / 448.],
+        ),
+        ([0., 0., 0., 448., -224., 112.], [0., 1. / 448.]),
+    ];
+    let dynamic_expected = q
+        .into_iter()
+        .flat_map(|(a, a_scale)| {
+            expected
+                .chunks_exact(6)
+                .enumerate()
+                .flat_map(move |(row, weight)| {
+                    let mut result = 0.;
+                    for (k, activation_scale) in a_scale.into_iter().enumerate() {
+                        let weight_scale = scales[(row / 2) * 2 + k];
+                        let dot = (k * 3..(k + 1) * 3)
+                            .map(|i| a[i] * (weight[i] / weight_scale))
+                            .sum::<f32>();
+                        result += dot * activation_scale * weight_scale;
+                    }
+                    half::bf16::from_f32(result).to_le_bytes()
+                })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(out[2].as_bytes(), dynamic_expected);
 }
 
 #[test]
