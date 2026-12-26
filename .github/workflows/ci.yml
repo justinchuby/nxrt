@@ -228,12 +228,10 @@ jobs:
 
   fast-linux:
     name: Fast (Linux x86_64)
-    # 60min hard bound: ~3x the slowest of the last 12 green runs
-    # (17.8min), so it cannot fire on a slow-but-healthy run. Without one a
-    # hung job runs to GitHub's 360min default. An unbounded wait presents
-    # as a busy runner, indistinguishable from work until someone looks --
-    # see #2027 and #2123, both of which reached production that way.
-    timeout-minutes: 60
+    # Run 52013523863 completed in 59m35s including the offline Clippy
+    # pass and cache upload. Leave room for normal runner variance while
+    # retaining a finite deadline for hung tests (see #2027 and #2123).
+    timeout-minutes: 75
     needs: changes
     if: needs.changes.outputs.docs_only != 'true'
     runs-on: ubuntu-latest
@@ -719,6 +717,8 @@ jobs:
 
       - name: CPU EP and plugin all-feature validation
         run: |
+          # Check the API in isolation before consumer features can enable the bridge.
+          cargo clippy --locked -p nxrt-ep-api --no-default-features --lib --no-deps -- -D warnings
           cargo check --locked -p nxrt-ep-cpu --no-default-features --lib
           cargo check --locked -p nxrt-ep-cpu --no-default-features --features ops-cnn --lib
           cargo test --locked -p nxrt-ep-cpu --all-features
@@ -824,7 +824,7 @@ jobs:
       # The completed CPU tests and clippy configurations form a separate
       # artifact cohort. A main run retained 67 GB here with only 19 GB free
       # before linking the ORT integration binaries. Retire that cohort before
-      # compiling the next one, keeping line tables and every test enabled.
+      # compiling the next one, keeping every test enabled.
       # This trades dependency rebuild time for bounded concurrent disk use.
       - name: Retire completed build cohort before ORT-backed tests
         run: |
@@ -857,11 +857,20 @@ jobs:
       - name: Test ORT-backed workspace crates
         env:
           NXRT_REQUIRE_ORT_TESTS: "1"
+          # Match runtime-conformance for unoptimized Native draft execution.
+          # The CLI subprocess regression separately exercises its own default.
+          RUST_MIN_STACK: "16777216"
+          # Four concurrent links hit SIGBUS in run 51995306039. Bound
+          # linker concurrency separately from the serial test harness.
+          CARGO_BUILD_JOBS: "2"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
         shell: bash
         run: |
+          trap 'df -h "$GITHUB_WORKSPACE"; du -sh target' ERR
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args ort-backed)"
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
-          cargo test --locked $packages -- --test-threads=1
+          cargo test --locked --no-fail-fast $packages -- --test-threads=1
           . ./scripts/test_step.sh
           run_test_step "ORT greedy score reference" \
             cargo test --locked -p nxrt-engine --test reference_decode stock_ort_and_native_score_the_same_greedy_rows -- --ignored --exact
@@ -1192,6 +1201,7 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "1"
       CARGO_PROFILE_TEST_DEBUG: "1"
+      RUST_MIN_STACK: "16777216"
       NXRT_REQUIRE_ORT_TESTS: "1"
 
     steps:
@@ -1289,7 +1299,7 @@ jobs:
         run: |
           packages="$(python .github/scripts/workspace_test_packages.py cargo-args ort-backed)"
           test -n "$packages" || { echo "::error::lane 'ort-backed' resolved to an empty package set"; exit 1; }
-          cargo test --locked $packages -- --test-threads=1
+          cargo test --locked --no-fail-fast $packages -- --test-threads=1
       # Serialize these tests because native session selection uses process-wide
       # environment overrides; parallel execution can interfere across tests.
       - name: Test nxrt-engine native backend

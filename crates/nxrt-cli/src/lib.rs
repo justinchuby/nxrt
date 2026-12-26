@@ -636,12 +636,17 @@ impl Drop for FlushGuard {
 /// the requested subcommand. Clap prints `--help`/`--version` and exits the
 /// process on a usage error, matching a normal binary.
 pub fn run(args: Vec<String>) -> anyhow::Result<()> {
-    // Windows' process entry thread has a smaller stack than Rust workers.
-    // Use the same standard worker stack as the server and engine tests for
-    // native execution, including when a Python host calls this entry point.
-    // Leaving stack_size unset also honors Rust's RUST_MIN_STACK setting.
+    // Unoptimized Native GGUF generation can exhaust a 2 MiB worker
+    // stack. Reserve headroom on this single CLI thread (also used from
+    // Python), while respecting larger caller-provided stack sizes.
+    let stack_bytes = std::env::var("RUST_MIN_STACK")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or_default()
+        .max(8 * 1024 * 1024);
     let worker = std::thread::Builder::new()
         .name("nxrt-cli".into())
+        .stack_size(stack_bytes)
         .spawn(move || run_command(args))
         .map_err(|error| anyhow::anyhow!(
             "Could not start the CLI execution thread: {error}. Check available process/thread resources and retry."

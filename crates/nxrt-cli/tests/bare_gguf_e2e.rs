@@ -33,6 +33,8 @@ fn generate(model: &Path, raw: bool, stream: bool) -> Output {
             command.env_remove(name);
         }
     }
+    // Exercise the CLI default even when the test harness uses a larger stack.
+    command.env_remove("RUST_MIN_STACK");
     command.args(["generate"]).arg(model).args([
         "a c b",
         "--device",
