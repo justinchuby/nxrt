@@ -1632,6 +1632,121 @@ fn qianfan_replays_untied_qwen3_with_stale_language_shard_index() {
 }
 
 #[test]
+fn voxtral_offline_adds_original_float32_positions_before_bf16_rounding() {
+    use onnx_transformers_importer::import_voxtral_audio_checkpoint;
+    let root = tempfile::tempdir().unwrap();
+    let cfg = json!({
+        "model_type":"voxtral", "torch_dtype":"bfloat16",
+        "audio_config":{"model_type":"voxtral_encoder","hidden_size":2,"intermediate_size":4,
+            "max_source_positions":2,"num_mel_bins":1,"num_attention_heads":1,"num_hidden_layers":1},
+        "text_config":{"hidden_size":2}, "projector_hidden_act":"relu",
+    });
+    let bf = |x: f32| half::bf16::from_f32(x).to_f32();
+    let enc = |x: &[f32]| {
+        x.iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect::<Vec<_>>()
+    };
+    let mut tensors = Vec::new();
+    let mut add = |key: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(data.len(), shape.iter().product::<usize>());
+        tensors.push(SourceTensor {
+            name: format!("audio_tower.{key}"),
+            shape: shape.to_vec(),
+            dtype: "BF16",
+            bytes: enc(data),
+        });
+    };
+    add("conv1.weight", &[2, 1, 3], &[0.; 6]);
+    add("conv1.bias", &[2], &[0.; 2]);
+    add("conv2.weight", &[2, 2, 3], &[0.; 12]);
+    add("conv2.bias", &[2], &[0.5, -1.]);
+    for norm in [
+        "layer_norm",
+        "layers.0.self_attn_layer_norm",
+        "layers.0.final_layer_norm",
+    ] {
+        add(&format!("{norm}.weight"), &[2], &[1., 1.]);
+        add(&format!("{norm}.bias"), &[2], &[0., 0.]);
+    }
+    for proj in ["q_proj", "k_proj", "v_proj", "out_proj"] {
+        add(
+            &format!("layers.0.self_attn.{proj}.weight"),
+            &[2, 2],
+            &[0.; 4],
+        );
+        if proj != "k_proj" {
+            add(&format!("layers.0.self_attn.{proj}.bias"), &[2], &[0.; 2]);
+        }
+    }
+    add("layers.0.fc1.weight", &[4, 2], &[0.; 8]);
+    add("layers.0.fc1.bias", &[4], &[0.; 4]);
+    add("layers.0.fc2.weight", &[2, 4], &[0.; 8]);
+    add("layers.0.fc2.bias", &[2], &[0.; 2]);
+    let positions = [-0.344f32, 0.1605, -0.348, 0.157];
+    tensors.push(SourceTensor {
+        name: "audio_tower.embed_positions.weight".into(),
+        shape: vec![2, 2],
+        dtype: "F32",
+        bytes: positions.into_iter().flat_map(f32::to_le_bytes).collect(),
+    });
+    tensors.extend([
+        SourceTensor {
+            name: "multi_modal_projector.linear_1.weight".into(),
+            shape: vec![2, 4],
+            dtype: "BF16",
+            bytes: enc(&[1., 0., 0., 0., 0., 0., 0., 1.]),
+        },
+        SourceTensor {
+            name: "multi_modal_projector.linear_2.weight".into(),
+            shape: vec![2, 2],
+            dtype: "BF16",
+            bytes: enc(&[1., 0., 0., 1.]),
+        },
+    ]);
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let m = import_voxtral_audio_checkpoint(
+        root.path(),
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(m.audio_tokens_per_clip, 1);
+    for t in &tensors {
+        let w = m.weights.named_initializer(&t.name).unwrap();
+        assert_eq!(m.weights.bytes(w.weight()).unwrap(), t.bytes);
+        assert!(m.weights.external_mmap_provenance(w.weight()).is_some());
+    }
+    let conv = [bf(0.34573123), bf(-0.15865526)];
+    let norm = |p: &[f32], lane: usize| {
+        let x = [bf(conv[0] + p[0]), bf(conv[1] + p[1])];
+        let mean = (x[0] + x[1]) * 0.5;
+        let var = ((x[0] - mean).powi(2) + (x[1] - mean).powi(2)) * 0.5;
+        bf((x[lane] - mean) / (var + 1e-5).sqrt()).max(0.)
+    };
+    let expect = [norm(&positions[..2], 0), norm(&positions[2..], 1)];
+    assert_ne!(
+        expect,
+        [
+            norm(
+                &positions[..2].iter().copied().map(bf).collect::<Vec<_>>(),
+                0
+            ),
+            norm(
+                &positions[2..].iter().copied().map(bf).collect::<Vec<_>>(),
+                1
+            )
+        ]
+    );
+    let input = Tensor::zeros(DataType::BFloat16, vec![1, 1, 4]).unwrap();
+    let out = session(m.graph, m.weights, "none")
+        .run(&[("input_features", &input)])
+        .unwrap();
+    assert_eq!(out[0].shape, [1, 2]);
+    assert_eq!(out[0].as_bytes(), enc(&expect));
+}
+
+#[test]
 fn voxtral_projector_packs_every_frame_group_in_clip_order() {
     use onnx_transformers_importer::import_voxtral_projector_checkpoint;
     let root = tempfile::tempdir().unwrap();

@@ -597,7 +597,7 @@ fn parameter(
     }))
 }
 
-fn affine_norm(
+pub(super) fn affine_norm(
     take: &mut impl FnMut(&str, &[usize]) -> Result<Parameter>,
     role: &str,
     hidden: usize,
@@ -610,7 +610,7 @@ fn affine_norm(
     )?)
 }
 
-fn encoder_layer(
+pub(super) fn encoder_layer(
     take: &mut impl FnMut(&str, &[usize]) -> Result<Parameter>,
     layer: usize,
     hidden: usize,

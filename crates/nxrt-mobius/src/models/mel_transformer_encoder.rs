@@ -98,7 +98,7 @@ impl MelTransformerEncoder {
         output_name: &str,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
-        self.build_impl(input_name, output_name, None, limits)
+        self.build_impl(input_name, output_name, None, None, limits)
     }
 
     /// Apply a binary mel-frame mask to attention keys, then pool pairs before final norm.
@@ -109,7 +109,26 @@ impl MelTransformerEncoder {
         mask_name: &str,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
-        self.build_impl(input_name, output_name, Some(mask_name), limits)
+        self.build_impl(input_name, output_name, Some(mask_name), None, limits)
+    }
+
+    /// Encode whole clips, then project every complete frame group.
+    pub fn build_projected(
+        &self,
+        input_name: &str,
+        output_name: &str,
+        projector: &projector::PackedFrameProjector,
+        limits: Limits,
+    ) -> Result<ComponentArtifact> {
+        if self.positions.binding().logical_shape
+            != [projector.frames.get(), projector.frame_width.get()]
+            || self.dtype != projector.dtype
+        {
+            return Err(invalid(
+                "audio encoder and frame projector must agree on frame count, width and dtype",
+            ));
+        }
+        self.build_impl(input_name, output_name, None, Some(projector), limits)
     }
 
     fn build_impl(
@@ -117,6 +136,7 @@ impl MelTransformerEncoder {
         input_name: &str,
         output_name: &str,
         pooled_mask: Option<&str>,
+        projector: Option<&projector::PackedFrameProjector>,
         limits: Limits,
     ) -> Result<ComponentArtifact> {
         let &[positions, hidden] = self.positions.binding().logical_shape.as_slice() else {
@@ -176,8 +196,15 @@ impl MelTransformerEncoder {
             x = conv.forward(&mut op, &x, dtype)?;
         }
         x = op.transpose(&x, &[0, 2, 1])?;
-        let position_table = nn::read_parameter(&mut op, &self.positions, dtype)?;
-        x = op.add(&x, &position_table)?;
+        let position_dtype = if self.positions.binding().storage_dtype == DataType::Float32 {
+            DataType::Float32
+        } else {
+            dtype
+        };
+        let position_table = nn::read_parameter(&mut op, &self.positions, position_dtype)?;
+        let position_input = op.cast(&x, position_dtype)?;
+        x = op.add(&position_input, &position_table)?;
+        x = cast_back(&mut op, x, dtype)?;
 
         let clip = self
             .block_clip
@@ -253,6 +280,11 @@ impl MelTransformerEncoder {
             x = cast_back(&mut op, pooled, dtype)?;
         }
         let x = normalize(&mut op, &self.final_norm, &x, dtype)?;
+        let x = if let Some(projector) = projector {
+            projector.forward(&mut op, x)?
+        } else {
+            x
+        };
         graph.output(output_name, &x)?;
         graph.finish_component()
     }
