@@ -347,9 +347,7 @@ impl Backbone {
 
     fn stages(&self) -> Result<Vec<usize>> {
         let count = self.stage_configs.len() + 1;
-        let names = std::iter::once(String::from("stem"))
-            .chain((1..count).map(|i| format!("stage{i}")))
-            .collect::<Vec<_>>();
+        let names = super::numbered_backbone_stages(count);
         ensure!(
             self.stage_names.as_ref().is_none_or(|s| s == &names)
                 && self.depths.as_ref().is_none_or(|d| d
@@ -358,27 +356,12 @@ impl Backbone {
                     .eq(self.stage_configs.iter().map(Vec::len))),
             "UVDoc stage_names or depths disagree with the configured backbone branches"
         );
-        let by_name = self.out_features.as_ref().map(|features| features.iter().map(|name| {
-            names.iter().position(|n| n == name).with_context(|| format!("unknown UVDoc feature stage {name:?}; use the configured stage names"))
-        }).collect::<Result<Vec<_>>>()).transpose()?;
-        let by_index = self.out_indices.as_ref().map(|indices| indices.iter().map(|&index| {
-            let normalized = if index < 0 { index + count as i64 } else { index };
-            usize::try_from(normalized).ok().filter(|&i| i < count)
-                .with_context(|| format!("UVDoc feature index {index} is outside {count} configured stages"))
-        }).collect::<Result<Vec<_>>>()).transpose()?;
-        ensure!(
-            by_name
-                .as_ref()
-                .zip(by_index.as_ref())
-                .is_none_or(|(a, b)| a == b),
-            "UVDoc out_features and out_indices must select the same feature stages"
-        );
-        let stages = by_name.or(by_index).unwrap_or_else(|| vec![count - 1]);
-        ensure!(
-            !stages.is_empty() && stages.windows(2).all(|pair| pair[0] < pair[1]),
-            "UVDoc feature stages must be nonempty, strictly increasing and unique"
-        );
-        Ok(stages)
+        super::select_backbone_stages(
+            "UVDoc",
+            &names,
+            self.out_features.as_deref(),
+            self.out_indices.as_deref(),
+        )
     }
 
     fn bind(&self, roles: &mut Roles<'_>, prefix: &str) -> Result<DilatedSpatialBackbone> {

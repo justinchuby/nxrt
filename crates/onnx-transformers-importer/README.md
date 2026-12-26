@@ -603,8 +603,12 @@ intact. Tokenization and selecting spans from the logits are caller-owned.
 backbone or pose-estimation checkpoints. Feed prepared NCHW `pixel_values`
 at the configured height and width. `patch_embeddings` contains raster
 patch rows with the learned positional table and shared offset added; it has
-no class token. The transformer blocks and pose decoder are not part of
-this component.
+no class token.
+
+`import_vitpose_backbone_checkpoint` composes that stem with a dense ViTPose
+encoder and exposes the normalized `feature_map_{stage}` patch rows selected
+by `out_features` or `out_indices`. It does not include dataset-routed
+ViTPose+ experts, pose heatmaps, or keypoint postprocessing.
 
 `import_lilt_embeddings_checkpoint` imports LiLT's paired text and
 bounding-box embeddings from base or task checkpoints with original

@@ -304,7 +304,10 @@ pub use vision::superpoint::{import_superpoint_checkpoint, import_superpoint_den
 pub use vision::uvdoc::{
     ImportedUvDoc, ImportedUvDocBackbone, import_uvdoc_backbone_checkpoint, import_uvdoc_checkpoint,
 };
-pub use vision::vitpose::{ImportedVitPosePatchStem, import_vitpose_patch_stem_checkpoint};
+pub use vision::vitpose::{
+    ImportedVitPoseBackbone, ImportedVitPosePatchStem, import_vitpose_backbone_checkpoint,
+    import_vitpose_patch_stem_checkpoint,
+};
 pub use vision::{
     ImageFeatureLayout, ImportedBeitMaskedImage, ImportedImageClassifier, ImportedImageFeatures,
     ImportedSegformerSegmentation, import_beit_masked_image_checkpoint,

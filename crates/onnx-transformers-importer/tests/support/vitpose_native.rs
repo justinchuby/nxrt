@@ -1,5 +1,124 @@
 use super::*;
-use onnx_transformers_importer::import_vitpose_patch_stem_checkpoint;
+use onnx_transformers_importer::{
+    import_vitpose_backbone_checkpoint, import_vitpose_patch_stem_checkpoint,
+};
+
+#[test]
+fn vitpose_backbone_returns_independently_normalized_patch_taps() {
+    let root = tempfile::tempdir().unwrap();
+    let mut cfg = json!({
+        "model_type":"vitpose_backbone","architectures":["VitPoseBackbone"],
+        "image_size":[5,10],"patch_size":5,"num_channels":1,"hidden_size":2,
+        "num_hidden_layers":3,"num_attention_heads":1,"mlp_ratio":2,"qkv_bias":false,
+        "layer_norm_eps":0.25,"out_features":["stem","stage1"],"out_indices":[0,-3],
+    });
+    let mut tensors = Vec::new();
+    let mut add = |name: &str, shape: &[usize], data: &[f32]| {
+        assert_eq!(shape.iter().product::<usize>(), data.len());
+        tensors.push(SourceTensor {
+            name: name.into(),
+            shape: shape.to_vec(),
+            dtype: "F32",
+            bytes: data.iter().flat_map(|x| x.to_le_bytes()).collect(),
+        });
+    };
+    let mut kernel = [0.; 50];
+    kernel[12] = 1.;
+    kernel[37] = -0.5;
+    add(
+        "embeddings.patch_embeddings.projection.weight",
+        &[2, 1, 5, 5],
+        &kernel,
+    );
+    add(
+        "embeddings.patch_embeddings.projection.bias",
+        &[2],
+        &[0.25, -0.25],
+    );
+    add(
+        "embeddings.position_embeddings",
+        &[1, 3, 2],
+        &[1., -2., 0.5, 1.5, -1., 2.],
+    );
+    add("layernorm.weight", &[2], &[2., 0.5]);
+    add("layernorm.bias", &[2], &[-0.5, 0.25]);
+    for name in ["query", "key", "value"] {
+        add(
+            &format!("encoder.layer.0.attention.attention.{name}.weight"),
+            &[2, 2],
+            &[0.; 4],
+        );
+    }
+    for name in ["layernorm_before", "layernorm_after"] {
+        add(&format!("encoder.layer.0.{name}.weight"), &[2], &[1.; 2]);
+        add(&format!("encoder.layer.0.{name}.bias"), &[2], &[0.; 2]);
+    }
+    for (role, width, input, bias) in [
+        ("attention.output.dense", 2, 2, &[0.5, -0.25][..]),
+        ("mlp.fc1", 4, 2, &[0.; 4][..]),
+        ("mlp.fc2", 2, 4, &[-0.25, 0.75][..]),
+    ] {
+        add(
+            &format!("encoder.layer.0.{role}.weight"),
+            &[width, input],
+            &[0.; 8][..width * input],
+        );
+        add(&format!("encoder.layer.0.{role}.bias"), &[width], bias);
+    }
+    let omitted = "encoder.layer.1.mlp.fc1.weight";
+    add(omitted, &[4, 2], &[5.; 8]);
+    write_checkpoint(root.path(), &cfg, &tensors, true);
+    let import = || {
+        import_vitpose_backbone_checkpoint(
+            root.path(),
+            Arc::new(Admission::default()),
+            ImportOptions::default(),
+        )
+    };
+    let model = import().unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(model.stages, [0, 1]);
+    assert!(model.weights.named_initializer(omitted).is_none());
+    let mut x = [0.; 100];
+    for (i, v) in [0., 1., -1., 2.].into_iter().enumerate() {
+        x[(i / 2) * 50 + (i % 2) * 5] = v;
+    }
+    let x = Tensor::from_f32(&[2, 1, 5, 10], &x).unwrap();
+    let output = session(model.graph, model.weights, "none")
+        .run(&[("pixel_values", &x)])
+        .unwrap();
+    assert_eq!(output.len(), 2);
+    let norm = |[a, b]: [f32; 2]| {
+        let d = (a - b) * 0.5;
+        let z = d / (d * d + 0.25).sqrt();
+        [2. * z - 0.5, 0.25 - 0.5 * z]
+    };
+    for (stage, out) in output.iter().enumerate() {
+        let expected = [0., 1., -1., 2.]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, p)| {
+                let [a, b] = [[0.5, 1.5], [-1., 2.]][i % 2];
+                let [r, s] = if stage == 0 { [0., 0.] } else { [0.25, 0.5] };
+                norm([p + 1.25 + a + r, -0.5 * p - 2.25 + b + s])
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(out.shape, [2, 2, 2]);
+        near(
+            &out.to_vec_f32(),
+            &expected,
+            "ViTPose normalized feature tap",
+        );
+    }
+    cfg["out_indices"] = json!([0, -2]);
+    write_config(root.path(), &cfg);
+    assert!(
+        format!(
+            "{:#}",
+            import().err().expect("conflicting selection must fail")
+        )
+        .contains("out_features and out_indices must select the same")
+    );
+}
 
 #[test]
 fn vitpose_patch_stem_matches_padded_raster_reference_in_both_namespaces() {

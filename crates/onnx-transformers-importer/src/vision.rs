@@ -449,6 +449,74 @@ fn vision_config(directory: &Path, options: ImportOptions) -> Result<Vec<u8>> {
     read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)
 }
 
+fn numbered_backbone_stages(count: usize) -> Vec<String> {
+    std::iter::once(String::from("stem"))
+        .chain((1..count).map(|i| format!("stage{i}")))
+        .collect()
+}
+
+fn select_backbone_stages(
+    model: &str,
+    names: &[String],
+    features: Option<&[String]>,
+    indices: Option<&[i64]>,
+) -> Result<Vec<usize>> {
+    let count = names.len();
+    ensure!(
+        count > 0,
+        "{model} backbone has no configured feature stages"
+    );
+    let by_name = features
+        .map(|features| {
+            features
+                .iter()
+                .map(|name| {
+                    names.iter().position(|n| n == name).with_context(|| {
+                        format!(
+                            "unknown {model} feature stage {name:?}; use the configured stage names"
+                        )
+                    })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    let by_index = indices
+        .map(|indices| {
+            indices
+                .iter()
+                .map(|&index| {
+                    let normalized = if index < 0 {
+                        index + count as i64
+                    } else {
+                        index
+                    };
+                    usize::try_from(normalized)
+                        .ok()
+                        .filter(|&i| i < count)
+                        .with_context(|| {
+                            format!(
+                                "{model} feature index {index} is outside {count} configured stages"
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>>>()
+        })
+        .transpose()?;
+    ensure!(
+        by_name
+            .as_ref()
+            .zip(by_index.as_ref())
+            .is_none_or(|(a, b)| a == b),
+        "{model} out_features and out_indices must select the same feature stages"
+    );
+    let stages = by_name.or(by_index).unwrap_or_else(|| vec![count - 1]);
+    ensure!(
+        !stages.is_empty() && stages.windows(2).all(|pair| pair[0] < pair[1]),
+        "{model} feature stages must be nonempty, strictly increasing and unique"
+    );
+    Ok(stages)
+}
+
 fn build_vision(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,

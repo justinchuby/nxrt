@@ -5,16 +5,19 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use nxrt_ir::{DataType, Graph};
-use nxrt_loader::{AdmittedSafeTensors, WeightStore};
+use nxrt_loader::WeightStore;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
 use nxrt_mobius::models::offset_patch_stem::{OffsetPatchGrid, OffsetPatchStem};
 use serde::Deserialize;
 use std::{path::Path, sync::Arc};
 
+mod backbone;
+pub use backbone::{ImportedVitPoseBackbone, import_vitpose_backbone_checkpoint};
+
 pub(crate) const POSE: FamilyRegistration = FamilyRegistration::new("vitpose")
-    .with_explicit_component("import_vitpose_patch_stem_checkpoint");
+    .with_explicit_component("import_vitpose_backbone_checkpoint");
 pub(crate) const BACKBONE: FamilyRegistration = FamilyRegistration::new("vitpose_backbone")
-    .with_explicit_component("import_vitpose_patch_stem_checkpoint");
+    .with_explicit_component("import_vitpose_backbone_checkpoint");
 const WEIGHT: &str = "embeddings.patch_embeddings.projection.weight";
 
 #[derive(Deserialize)]
@@ -35,6 +38,25 @@ struct BackboneConfig {
     patch_size: Option<Size>,
     num_channels: Option<usize>,
     hidden_size: Option<usize>,
+    num_hidden_layers: Option<usize>,
+    num_attention_heads: Option<usize>,
+    mlp_ratio: Option<usize>,
+    num_experts: Option<usize>,
+    hidden_act: Option<String>,
+    layer_norm_eps: Option<f32>,
+    qkv_bias: Option<bool>,
+    #[serde(alias = "_out_features")]
+    out_features: Option<Vec<String>>,
+    #[serde(alias = "_out_indices")]
+    out_indices: Option<Vec<i64>>,
+    stage_names: Option<Vec<String>>,
+}
+
+struct ImageGeometry {
+    shape: [usize; 3],
+    patch: [usize; 2],
+    hidden: usize,
+    grid: OffsetPatchGrid,
 }
 
 pub struct ImportedVitPosePatchStem {
@@ -51,6 +73,32 @@ pub fn import_vitpose_patch_stem_checkpoint(
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
 ) -> Result<ImportedVitPosePatchStem> {
+    let (backbone, namespace) = read_backbone_config(directory, options)?;
+    let image = backbone.image_geometry()?;
+    let source = open_checkpoint_weights(directory, admission.clone())?;
+    let mut roles = Roles::in_namespace(&source, namespace, WEIGHT, Some(DataType::Float32))?;
+    let stem = image.bind(&mut roles)?;
+    let graph = stem
+        .build(options.graph_limits)
+        .context("build the ViTPose patch and two positional additions")?;
+    let (artifact, weights) = bind_component(
+        "vitpose_patch_stem",
+        ComponentArtifact::from_graph(graph),
+        &source,
+        admission,
+    )?;
+    Ok(ImportedVitPosePatchStem {
+        graph: artifact.into_parts().0,
+        weights,
+        image_shape: image.shape,
+        patch_grid: image.grid.grid_shape(),
+    })
+}
+
+fn read_backbone_config(
+    directory: &Path,
+    options: ImportOptions,
+) -> Result<(BackboneConfig, &'static str)> {
     let bytes = vision_config(directory, options)?;
     resolver::checkpoint_identity(&bytes)?;
     let cfg: Config =
@@ -82,57 +130,48 @@ pub fn import_vitpose_patch_stem_checkpoint(
         dtype.is_none_or(|d| d == DataType::Float32),
         "ViTPose patch import does not support {dtype:?}; supply original Float32 weights"
     );
-    let pair = |n| match n {
-        Size::Scalar(n) => [n; 2],
-        Size::Pair(pair) => pair,
-    };
-    let [h, w] = pair(backbone.image_size.unwrap_or(Size::Pair([256, 192])));
-    let patch = pair(backbone.patch_size.unwrap_or(Size::Pair([16, 16])));
-    let image_shape = [backbone.num_channels.unwrap_or(3), h, w];
-    let grid = OffsetPatchGrid::new(image_shape,patch,2)
-        .with_context(|| format!("ViTPose image {image_shape:?} and patch {patch:?} must support the source two-pixel padding"))?;
-    let source = open_checkpoint_weights(directory, admission.clone())?;
-    let stem = bind_stem(
-        &source,
-        namespace,
-        image_shape[0],
-        patch,
-        backbone.hidden_size.unwrap_or(768),
-        grid,
-    )?;
-    let graph = stem
-        .build(options.graph_limits)
-        .context("build the ViTPose patch and two positional additions")?;
-    let (artifact, weights) = bind_component(
-        "vitpose_patch_stem",
-        ComponentArtifact::from_graph(graph),
-        &source,
-        admission,
-    )?;
-    Ok(ImportedVitPosePatchStem {
-        graph: artifact.into_parts().0,
-        weights,
-        image_shape,
-        patch_grid: grid.grid_shape(),
-    })
+    Ok((backbone, namespace))
 }
 
-fn bind_stem(
-    source: &AdmittedSafeTensors,
-    namespace: &str,
-    channels: usize,
-    [ph, pw]: [usize; 2],
-    hidden: usize,
-    grid: OffsetPatchGrid,
-) -> Result<OffsetPatchStem> {
-    let mut roles = Roles::in_namespace(source, namespace, WEIGHT, Some(DataType::Float32))?;
-    Ok(OffsetPatchStem {
-        grid,
-        weight: roles.take_parameter(WEIGHT, &[hidden, channels, ph, pw])?,
-        bias: roles.take_parameter("embeddings.patch_embeddings.projection.bias", &[hidden])?,
-        positions: roles.take_parameter(
-            "embeddings.position_embeddings",
-            &[1, grid.position_rows(), hidden],
-        )?,
-    })
+impl BackboneConfig {
+    fn image_geometry(&self) -> Result<ImageGeometry> {
+        let pair = |n: Option<&Size>, default| match n {
+            None => default,
+            Some(Size::Scalar(n)) => [*n; 2],
+            Some(Size::Pair(pair)) => *pair,
+        };
+        let [h, w] = pair(self.image_size.as_ref(), [256, 192]);
+        let patch = pair(self.patch_size.as_ref(), [16, 16]);
+        let shape = [self.num_channels.unwrap_or(3), h, w];
+        let hidden = self.hidden_size.unwrap_or(768);
+        ensure!(
+            hidden > 0 && i64::try_from(hidden).is_ok(),
+            "ViTPose hidden_size={hidden} must be a positive ONNX Int64 dimension"
+        );
+        let grid = OffsetPatchGrid::new(shape,patch,2)
+            .with_context(|| format!("ViTPose image {shape:?} and patch {patch:?} must support the source two-pixel padding"))?;
+        Ok(ImageGeometry {
+            shape,
+            patch,
+            hidden,
+            grid,
+        })
+    }
+}
+
+impl ImageGeometry {
+    fn bind(&self, roles: &mut Roles<'_>) -> Result<OffsetPatchStem> {
+        let [channels, _, _] = self.shape;
+        let [ph, pw] = self.patch;
+        let hidden = self.hidden;
+        Ok(OffsetPatchStem {
+            grid: self.grid,
+            weight: roles.take_parameter(WEIGHT, &[hidden, channels, ph, pw])?,
+            bias: roles.take_parameter("embeddings.patch_embeddings.projection.bias", &[hidden])?,
+            positions: roles.take_parameter(
+                "embeddings.position_embeddings",
+                &[1, self.grid.position_rows(), hidden],
+            )?,
+        })
+    }
 }
