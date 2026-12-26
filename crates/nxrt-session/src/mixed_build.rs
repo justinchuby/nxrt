@@ -75,12 +75,7 @@ pub(crate) fn optional_host_compiler(
     }
 }
 
-fn audit_portable_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
-    crate::hetero::is_flat_host_region_source(graph)
-        && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
-}
-
-fn audit_ordered_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
+fn audit_flat_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
     graph.subgraphs().is_empty()
         && crate::hetero::is_unprepared_region_source(graph)
         && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
@@ -130,7 +125,7 @@ pub(super) fn try_build_ordered_host_cover(
     if (!ordinary_discovery && !allow_requested_fork)
         || (live_functions
             && ordinary_discovery
-            && !*portable_audit.get_or_init(|| audit_ordered_host_source(graph, limits)))
+            && !*portable_audit.get_or_init(|| audit_flat_host_source(graph, limits)))
     {
         return Ok(None);
     }
@@ -254,7 +249,7 @@ fn plan_ordered_with_host_compiler_forks(
     // without requiring those providers to disable their standalone path.
     let source_eligible = || {
         if live_functions {
-            *portable_audit.get_or_init(|| audit_ordered_host_source(graph, &selected.load_limits))
+            *portable_audit.get_or_init(|| audit_flat_host_source(graph, &selected.load_limits))
         } else {
             crate::hetero::is_unprepared_region_source(graph)
         }
@@ -420,7 +415,7 @@ fn try_build_homogeneous_host_cover(
             return Ok(None);
         };
         if !crate::placement::compile_only_host_compiler(provider.provider.as_ref())
-            || !*audit.get_or_init(|| audit_portable_host_source(graph, limits))
+            || !*audit.get_or_init(|| audit_flat_host_source(graph, limits))
         {
             return Ok(None);
         }
@@ -776,8 +771,7 @@ fn can_recover_sole_host(
         && selected.fallback_ep.is_none()
         && crate::placement::compile_only_host_compiler(ep)
         && if graph.subgraphs().is_empty() {
-            crate::hetero::can_skip_closed_provider_leaf_discovery(graph)
-                || crate::hetero::is_flat_host_region_source(graph)
+            crate::hetero::is_unprepared_region_source(graph)
         } else {
             // Private bodies require an exact whole offer. Live
             // function calls still require an independent audit.
@@ -1297,7 +1291,11 @@ pub(super) fn try_build_ordered_device_host_cover(
     }
     if audit_function_cuts
         && (!crate::hetero::is_unprepared_region_source(graph)
-            || !audit_portable_host_source(graph, &selected.load_limits))
+            || !crate::hetero::is_flat_host_region_source(graph)
+            || !crate::hetero::host_source_fits_function_expansion_budget(
+                graph,
+                &selected.load_limits,
+            ))
     {
         return Ok(None);
     }
