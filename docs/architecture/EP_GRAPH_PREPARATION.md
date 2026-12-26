@@ -53,6 +53,10 @@ including other custom-domain operators, still need eligible region offers.
 If the compiled cover declines, ordinary function legalization still
 provides the fallback diagnostics.
 
+Ordered Host placement can also retain live calls beside independent custom
+operators without pins when eligible compilers offer a complete cover after
+the same expansion audit. Provider order and whole-graph priority still apply.
+
 All levels retain structural validation, required partition handling and
 provider-specific compilation. Ahead-of-time folding remains compatible with
 the existing bounded folding in the native helper. The runtime never runs

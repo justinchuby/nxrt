@@ -80,6 +80,12 @@ fn audit_portable_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimit
         && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
 }
 
+fn audit_ordered_host_source(graph: &Graph, limits: &nxrt_loader::OnnxLoadLimits) -> bool {
+    graph.subgraphs().is_empty()
+        && crate::hetero::is_unprepared_region_source(graph)
+        && crate::hetero::host_source_fits_function_expansion_budget(graph, limits)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "Cold ordered construction reuses the caller's preparation, model path, and load limits"
@@ -124,7 +130,7 @@ pub(super) fn try_build_ordered_host_cover(
     if (!ordinary_discovery && !allow_requested_fork)
         || (live_functions
             && ordinary_discovery
-            && !*portable_audit.get_or_init(|| audit_portable_host_source(graph, limits)))
+            && !*portable_audit.get_or_init(|| audit_ordered_host_source(graph, limits)))
     {
         return Ok(None);
     }
@@ -246,12 +252,14 @@ fn plan_ordered_with_host_compiler_forks(
     // On flat source without live calls, the ordinary ordered pass already
     // uses installed compilers for the prefix. A later fork can complete it
     // without requiring those providers to disable their standalone path.
-    if ((index == 0 || live_functions) && !has_compile_only_peer)
-        || !crate::hetero::is_unprepared_region_source(graph)
-        || (live_functions
-            && !*portable_audit
-                .get_or_init(|| audit_portable_host_source(graph, &selected.load_limits)))
-    {
+    let source_eligible = || {
+        if live_functions {
+            *portable_audit.get_or_init(|| audit_ordered_host_source(graph, &selected.load_limits))
+        } else {
+            crate::hetero::is_unprepared_region_source(graph)
+        }
+    };
+    if ((index == 0 || live_functions) && !has_compile_only_peer) || !source_eligible() {
         return Ok(None);
     }
     let terminal_kind = terminal_kind.filter(|_| has_compile_only_peer);
