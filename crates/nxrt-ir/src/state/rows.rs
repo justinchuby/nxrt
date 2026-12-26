@@ -1,5 +1,6 @@
 //! Whole, single-row attention regions with one functional append.
 use super::*;
+use std::sync::Arc;
 
 /// Named, contiguous inputs for one append. Masks use canonical Boolean bytes
 /// (0 hidden, 1 visible) over the post-append length, independent of capacity.
@@ -37,7 +38,7 @@ pub struct KvQueryRow<'a> {
 /// past pair supplied by a single logical history. No provider, store or
 /// request identity is involved in this proof.
 pub struct KvRowRegion {
-    plan: KvPlan,
+    plan: Arc<KvPlan>,
     nodes: Vec<NodeId>,
     past: History,
     step: [String; 2],
@@ -50,15 +51,22 @@ pub struct KvRowRegion {
 impl KvRowRegion {
     /// Probe an external tensor graph with an explicit caller binding.
     pub fn probe(g: &Graph, binding: KvBinding) -> Option<Self> {
-        Self::closed(g, recognize_kv(g, &[binding])?)
+        Self::closed(g, Arc::new(recognize_kv(g, &[binding])?))
     }
 
     /// Validate graph-level state before offering the original region to an EP.
     pub fn native(g: &Graph, input: NativeKvInput) -> Result<Option<Self>, String> {
-        Ok(Self::closed(g, inspect_kv(g, &[input])?))
+        Ok(Self::admitted(g, &inspect_native(g, &[input])?))
     }
 
-    fn closed(g: &Graph, plan: KvPlan) -> Option<Self> {
+    pub(super) fn admitted(g: &Graph, plan: &NativeStatePlan) -> Option<Self> {
+        if !plan.bundle_ops().is_empty() {
+            return None;
+        }
+        Self::closed(g, plan.kv.clone()?)
+    }
+
+    fn closed(g: &Graph, plan: Arc<KvPlan>) -> Option<Self> {
         let [
             KvOp::Import { state: source, .. },
             KvOp::Update {

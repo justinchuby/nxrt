@@ -32,7 +32,7 @@ pub use slots::{
 mod value;
 pub use value::{ExactKvPrefixes, KvOwner, KvRowStore, RowAppend, StateValue, StoredKv};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum StateRequirements {
     Kv {
         capacity: NonZeroUsize,
@@ -204,17 +204,12 @@ impl InvocationSession {
                 )));
             }
         }
-        let bundles = owners.values().any(|o| matches!(o, StateOwner::Bundle(_)));
-        if bundles && !inputs.is_empty() {
-            return Err(rejected(
-                "mixed opaque KVCache and TensorBundle graphs require separate sessions for now"
-                    .into(),
-            ));
-        }
+        let admitted = state::NativeStateGraph::new(graph, &inputs).map_err(rejected)?;
+        let (in_ports, out_ports) = Self::signature(&admitted, &owners)?;
         let mut direct = None;
         if let [input] = inputs.as_slice()
             && matches!(&owners[&input.input], StateOwner::Kv(owner) if owner.supports_rows())
-            && let Some(region) = KvRowRegion::native(&graph, *input).map_err(rejected)?
+            && let Some(region) = admitted.kv_row_region()
         {
             let order = std::iter::once(&providers.primary)
                 .chain(&providers.additional)
@@ -222,44 +217,20 @@ impl InvocationSession {
                 .collect::<Vec<_>>();
             direct = StateProgram::select(region, &order)?.program;
         }
-        let (in_ports, out_ports, execution) = if bundles {
-            let admitted = state::NativeBundleGraph::new(graph).map_err(rejected)?;
-            let graph = admitted.graph();
-            let plan = admitted.plan();
-            let specs = graph
-                .inputs()
-                .iter()
-                .filter_map(|&id| Some((id, Arc::new(plan.spec(id)?.clone()))))
-                .collect::<HashMap<_, _>>();
-            if specs.len() != owners.len() || specs.keys().any(|id| !owners.contains_key(id)) {
-                return Err(rejected("bind exactly one BundleOwner per TensorBundle input, check names and tensor ports".into()));
-            }
-            let resolve = |id| {
-                let v = plan.version(id)?;
-                Some((v, StateRequirements::Bundle(specs[&v.root].clone())))
-            };
-            let a = ports(graph, graph.inputs(), resolve)?;
-            let b = ports(graph, graph.outputs(), resolve)?;
-            let projection = Projection::bundles(admitted, weights, providers)?;
-            (a, b, Execution::Tensor(Box::new(projection)))
-        } else if let Some(program) = direct {
-            let (a, b) = Self::signature(&graph, program.region().plan(), &owners)?;
+        let execution = if let Some(program) = direct {
             // The graph is closed and has no weights in this profile. Keep
             // its source only if a future call can require a wider kernel.
-            let dynamic = a.iter().any(|p| match &p.kind {
+            let dynamic = in_ports.iter().any(|p| match &p.kind {
                 InvocationType::Tensor { shape: Some(s), .. } => {
                     s[0].as_static().is_none() || s[2].as_static().is_none()
                 }
                 _ => false,
             });
-            let wider = dynamic.then(|| Wider::new(graph, inputs[0], weights, providers));
-            (a, b, Execution::Rows { program, wider })
+            let wider = dynamic.then(|| Wider::new(admitted, weights, providers));
+            Execution::Rows { program, wider }
         } else {
-            // Keep only the source signature, never a second copy of the graph.
-            let admitted = state::NativeKvGraph::new(graph, &inputs).map_err(rejected)?;
-            let (a, b) = Self::signature(admitted.graph(), admitted.plan(), &owners)?;
-            let projection = Projection::new(admitted, &inputs, weights, providers)?;
-            (a, b, Execution::Tensor(Box::new(projection)))
+            let projection = Projection::new(admitted, weights, providers)?;
+            Execution::Tensor(Box::new(projection))
         };
         let mut bindings = HashMap::with_capacity(owners.len());
         for port in &in_ports {
@@ -277,23 +248,47 @@ impl InvocationSession {
     }
 
     fn signature(
-        graph: &Graph,
-        plan: &KvPlan,
+        admitted: &state::NativeStateGraph,
         owners: &HashMap<ValueId, StateOwner>,
     ) -> Result<(Vec<InvocationPort>, Vec<InvocationPort>)> {
-        let lineage = plan.native_lineage();
-        let resolve = |id| {
-            let v = *lineage.get(&id)?;
-            let StateOwner::Kv(owner) = &owners[&v.root] else {
-                return None;
+        let graph = admitted.graph();
+        let schema = admitted.plan().schema();
+        let kv = admitted.plan().kv();
+        let mut specs = HashMap::new();
+        for &id in graph.inputs() {
+            let requirements = match (schema.version(id), owners.get(&id)) {
+                (None, None) => continue,
+                (Some(_), Some(StateOwner::Bundle(_))) => {
+                    let spec = schema.bundle_spec(id).ok_or_else(|| {
+                        rejected(format!(
+                            "expected a TensorBundle input at {id:?}, check the bound owner"
+                        ))
+                    })?;
+                    StateRequirements::Bundle(Arc::new(spec.clone()))
+                }
+                (Some(_), Some(StateOwner::Kv(owner))) => {
+                    let constraints = kv.and_then(|k| k.requirements(id)).ok_or_else(|| {
+                        rejected(format!(
+                            "expected a KVCache input at {id:?}, check the bound owner"
+                        ))
+                    })?;
+                    StateRequirements::Kv {
+                        capacity: owner.capacity(),
+                        constraints,
+                    }
+                }
+                _ => {
+                    return Err(rejected(format!(
+                        "input {:?} requires exactly one matching owner for an opaque port and none for a tensor",
+                        graph.value(id).name
+                    )));
+                }
             };
-            Some((
-                v,
-                StateRequirements::Kv {
-                    capacity: owner.capacity(),
-                    constraints: plan.requirements(v.root).expect("validated native root"),
-                },
-            ))
+            specs.insert(id, requirements);
+        }
+        let resolve = |id| {
+            let v = schema.version(id)?;
+            Some((v, specs[&v.root].clone()))
         };
         Ok((
             ports(graph, graph.inputs(), resolve)?,
@@ -304,7 +299,7 @@ impl InvocationSession {
     fn kv_plan(&self) -> Option<&KvPlan> {
         match &self.execution {
             Execution::Rows { program, .. } => Some(program.region().plan()),
-            Execution::Tensor(p) => p.kv_plan.as_ref(),
+            Execution::Tensor(p) => p.kv_plan.as_deref(),
         }
     }
     pub fn inputs(&self) -> &[InvocationPort] {

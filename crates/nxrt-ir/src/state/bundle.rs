@@ -9,15 +9,11 @@ pub fn bundle_type() -> TypeProto {
     opaque_type(BUNDLE)
 }
 
-fn is_bundle(g: &Graph, id: ValueId) -> bool {
+pub(super) fn is_bundle(g: &Graph, id: ValueId) -> bool {
     g.try_value(id)
         .and_then(|v| v.declared_type.as_ref())
         .and_then(TypeProto::opaque_type)
         .is_some_and(|t| t.domain == DOMAIN && t.name == BUNDLE)
-}
-
-pub(super) fn has_bundle_inputs(g: &Graph) -> bool {
-    g.inputs().iter().any(|&id| is_bundle(g, id))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,7 +103,7 @@ impl BundleSpec {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum BundleOp {
     Read {
         node: NodeId,
@@ -120,24 +116,6 @@ pub enum BundleOp {
         values: Vec<ValueId>,
         next: ValueId,
     },
-}
-
-#[derive(Debug)]
-pub struct BundlePlan {
-    ops: Vec<BundleOp>,
-    pub(super) schema: NativeSchema,
-}
-
-impl BundlePlan {
-    pub fn operations(&self) -> &[BundleOp] {
-        &self.ops
-    }
-    pub fn version(&self, id: ValueId) -> Option<NativeStateVersion> {
-        self.schema.version(id)
-    }
-    pub fn spec(&self, id: ValueId) -> Option<&BundleSpec> {
-        self.schema.bundle_spec(id)
-    }
 }
 
 fn resolve(g: &Graph, n: &Node, ids: &[ValueId]) -> Result<BundleSpec, String> {
@@ -176,245 +154,138 @@ fn resolve(g: &Graph, n: &Node, ids: &[ValueId]) -> Result<BundleSpec, String> {
     Ok(spec)
 }
 
-pub fn inspect_bundles(g: &Graph) -> Result<BundlePlan, String> {
-    require_scope(g)?;
-    if g.opset_import(DOMAIN) != Some(VERSION) || g.ir_version.is_none_or(|v| v < 14) {
-        return Err(format!(
-            "TensorBundle needs {DOMAIN} opset {VERSION} and IR >= 14, got {:?} and {:?}",
-            g.opset_import(DOMAIN),
-            g.ir_version
-        ));
-    }
-    let mut plan = BundlePlan {
-        ops: Vec::new(),
-        schema: NativeSchema::default(),
+/// The shared walker visits every node in dependency order. Only bundle
+/// roots and their checked replacements enter this part of the lineage.
+pub(super) fn inspect_op(
+    g: &Graph,
+    id: NodeId,
+    schema: &mut NativeSchema,
+) -> Result<BundleOp, String> {
+    let n = g.node(id);
+    let invalid = || {
+        format!(
+            "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use StateRead(state) or StateReplace(state, fields...) with complete nonoptional ports",
+            n.op_type
+        )
     };
-    for ids in [g.inputs(), g.outputs()] {
-        let mut names = HashSet::new();
-        for &id in ids {
-            let name = g.value(id).name.as_deref().unwrap_or_default();
-            if name.is_empty() || !names.insert(name) {
-                return Err(format!(
-                    "give each public port a unique nonempty name, got {name:?} at {id:?}"
-                ));
-            }
-        }
+    if !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || n.version.is_some_and(|v| v != VERSION as i64)
+        || n.inputs().iter().chain(n.outputs()).any(Option::is_none)
+    {
+        return Err(invalid());
     }
-    for &id in g.inputs() {
-        if is_bundle(g, id) {
-            plan.schema.lineage.insert(
-                id,
+    let mut inputs = n.input_values();
+    let state = inputs.next().ok_or_else(invalid)?;
+    let root = schema.version(state).ok_or_else(invalid)?.root;
+    let op = match n.op_type.as_str() {
+        "StateRead" if n.inputs().len() == 1 => BundleOp::Read {
+            node: id,
+            state,
+            outputs: n.output_values().collect(),
+        },
+        "StateReplace" if n.outputs().len() == 1 => {
+            let next = n.output_values().next().ok_or_else(invalid)?;
+            if !is_bundle(g, next) || schema.lineage.contains_key(&next) {
+                return Err(invalid());
+            }
+            schema.lineage.get_mut(&state).unwrap().updated = true;
+            schema.lineage.insert(
+                next,
                 NativeStateVersion {
-                    root: id,
+                    root,
                     updated: false,
                 },
             );
-        }
-    }
-    if plan.schema.lineage.is_empty() {
-        return Err("declare at least one opaque TensorBundle graph input".into());
-    }
-    for id in g
-        .topological_order()
-        .map_err(|e| format!("invalid bundle dependencies: {e:?}"))?
-    {
-        let n = g.node(id);
-        if n.domain() != DOMAIN {
-            if n.input_values()
-                .chain(n.output_values())
-                .any(|v| is_bundle(g, v))
-            {
-                return Err(format!(
-                    "{id:?} {} uses opaque state directly, use StateRead or StateReplace",
-                    n.op_type
-                ));
-            }
-            continue;
-        }
-        let invalid = || {
-            format!(
-                "{id:?} invalid {DOMAIN}::{} at opset {VERSION}, use StateRead(state) or StateReplace(state, fields...) with complete nonoptional ports",
-                n.op_type
-            )
-        };
-        if !n.overload.is_empty()
-            || n.has_runtime_artifact()
-            || n.version.is_some_and(|v| v != VERSION as i64)
-            || n.inputs().iter().chain(n.outputs()).any(Option::is_none)
-        {
-            return Err(invalid());
-        }
-        let mut inputs = n.input_values();
-        let state = inputs.next().ok_or_else(invalid)?;
-        let root = plan.version(state).ok_or_else(invalid)?.root;
-        let op = match n.op_type.as_str() {
-            "StateRead" if n.inputs().len() == 1 => BundleOp::Read {
+            BundleOp::Replace {
                 node: id,
                 state,
-                outputs: n.output_values().collect(),
-            },
-            "StateReplace" if n.outputs().len() == 1 => {
-                let next = n.output_values().next().ok_or_else(invalid)?;
-                if !is_bundle(g, next) || plan.schema.lineage.contains_key(&next) {
-                    return Err(invalid());
-                }
-                plan.schema.lineage.get_mut(&state).unwrap().updated = true;
-                plan.schema.lineage.insert(
-                    next,
-                    NativeStateVersion {
-                        root,
-                        updated: false,
-                    },
-                );
-                BundleOp::Replace {
-                    node: id,
-                    state,
-                    values: inputs.collect(),
-                    next,
-                }
+                values: inputs.collect(),
+                next,
             }
-            _ => return Err(invalid()),
-        };
-        let operands = match &op {
-            BundleOp::Read { outputs, .. } => outputs,
-            BundleOp::Replace { values, .. } => values,
-        };
-        let spec = resolve(g, n, operands).map_err(|e| format!("{id:?} {}: {e}", n.op_type))?;
-        if let Some(expected) = plan.schema.specs.get(&root) {
-            if let Err(reason) = expected.check_compatible(&spec) {
-                return Err(format!(
-                    "{id:?} {} changes the schema of {root:?}, {}",
-                    n.op_type, reason
-                ));
-            }
-        } else {
-            plan.schema.specs.insert(root, spec);
         }
-        plan.ops.push(op);
-    }
-    for (id, v) in g.values().iter() {
-        if v.declared_type
-            .as_ref()
-            .and_then(TypeProto::opaque_type)
-            .is_some()
-            && (plan.spec(id).is_none() || g.is_initializer(id))
-        {
+        _ => return Err(invalid()),
+    };
+    let operands = match &op {
+        BundleOp::Read { outputs, .. } => outputs,
+        BundleOp::Replace { values, .. } => values,
+    };
+    let spec = resolve(g, n, operands).map_err(|e| format!("{id:?} {}: {e}", n.op_type))?;
+    if let Some(expected) = schema.specs.get(&root) {
+        if let Err(reason) = expected.check_compatible(&spec) {
             return Err(format!(
-                "unresolved opaque value {id:?}, use a typed TensorBundle input or successor with a complete schema and no initializer"
+                "{id:?} {} changes the schema of {root:?}, {}",
+                n.op_type, reason
             ));
         }
+    } else {
+        schema.specs.insert(root, spec);
     }
-    Ok(plan)
+    Ok(op)
 }
 
-/// Admission retains the original graph and the exact proof as one value.
-pub struct NativeBundleGraph {
-    graph: Graph,
-    plan: BundlePlan,
-}
-
-pub struct BundleTensorGraph {
-    pub graph: Graph,
-    pub plan: BundlePlan,
-    pub ports: HashMap<ValueId, Vec<ValueId>>,
-}
-
-impl NativeBundleGraph {
-    pub fn new(graph: Graph) -> Result<Self, String> {
-        let plan = inspect_bundles(&graph)?;
-        Ok(Self { graph, plan })
-    }
-    pub fn graph(&self) -> &Graph {
-        &self.graph
-    }
-    pub fn plan(&self) -> &BundlePlan {
-        &self.plan
-    }
-
-    /// Project each version to its own tuple. Identity edges preserve public
-    /// names, aliasing of field sources and independent readers of old versions.
-    pub fn lower(self) -> Result<BundleTensorGraph, String> {
-        let Self { mut graph, plan } = self;
-        let mut used = graph
-            .values()
-            .values()
-            .filter_map(|v| v.name.clone())
-            .collect::<HashSet<_>>();
-        let mut serial = 0usize;
-        let mut ports = HashMap::new();
-        let versions = graph
-            .inputs()
+/// Identity edges preserve public names, repeated operands and earlier
+/// readers. Ordinary tensor IDs stay valid across both state projections.
+pub(super) fn project(
+    graph: &mut Graph,
+    plan: &NativeStatePlan,
+    used: &mut HashSet<String>,
+) -> HashMap<ValueId, Vec<ValueId>> {
+    let mut serial = 0usize;
+    let mut ports = HashMap::new();
+    let versions = graph
+        .inputs()
+        .iter()
+        .copied()
+        .filter(|&id| plan.schema().bundle_spec(id).is_some())
+        .chain(plan.bundle_ops().iter().filter_map(|op| match op {
+            BundleOp::Replace { next, .. } => Some(*next),
+            _ => None,
+        }))
+        .collect::<Vec<_>>();
+    for id in versions {
+        let fields = plan
+            .schema()
+            .bundle_spec(id)
+            .expect("checked version")
+            .fields
             .iter()
-            .copied()
-            .filter(|&id| plan.version(id).is_some())
-            .chain(plan.ops.iter().filter_map(|op| match op {
-                BundleOp::Replace { next, .. } => Some(*next),
-                _ => None,
-            }))
+            .map(|f| {
+                let name = loop {
+                    let name = format!("state_field_{serial}");
+                    serial += 1;
+                    if used.insert(name.clone()) {
+                        break name;
+                    }
+                };
+                graph.create_named_value(
+                    name,
+                    f.dtype,
+                    crate::static_shape(f.shape.iter().copied()),
+                )
+            })
             .collect::<Vec<_>>();
-        for id in versions {
-            let fields = plan
-                .spec(id)
-                .expect("checked version")
-                .fields
-                .iter()
-                .map(|f| {
-                    let name = loop {
-                        let name = format!("state_field_{serial}");
-                        serial += 1;
-                        if used.insert(name.clone()) {
-                            break name;
-                        }
-                    };
-                    graph.create_named_value(
-                        name,
-                        f.dtype,
-                        crate::static_shape(f.shape.iter().copied()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            ports.insert(id, fields);
-        }
-        for op in &plan.ops {
-            let (node, inputs, outputs) = match op {
-                BundleOp::Read {
-                    node,
-                    state,
-                    outputs,
-                } => (*node, &ports[state], outputs),
-                BundleOp::Replace {
-                    node, values, next, ..
-                } => (*node, values, &ports[next]),
-            };
-            for (i, (&input, &output)) in inputs.iter().zip(outputs).enumerate() {
-                let identity = Node::new(NodeId(0), "Identity", vec![Some(input)], vec![output]);
-                if i == 0 {
-                    graph.replace_node(node, identity);
-                } else {
-                    graph.insert_node(identity);
-                }
-            }
-        }
-        let expand = |ids: &[ValueId]| {
-            let mut flat = Vec::new();
-            for id in ids {
-                if let Some(fields) = ports.get(id) {
-                    flat.extend_from_slice(fields);
-                } else {
-                    flat.push(*id);
-                }
-            }
-            flat
-        };
-        graph.set_inputs(expand(graph.inputs()));
-        graph.set_outputs(expand(graph.outputs()));
-        for &id in ports.keys() {
-            graph.gc_value_if_orphan(id);
-        }
-        graph.remove_opset_import(DOMAIN);
-        graph
-            .validate()
-            .map_err(|e| format!("invalid bundle tensor export: {e:?}"))?;
-        Ok(BundleTensorGraph { graph, plan, ports })
+        ports.insert(id, fields);
     }
+    for op in plan.bundle_ops() {
+        let (node, inputs, outputs) = match op {
+            BundleOp::Read {
+                node,
+                state,
+                outputs,
+            } => (*node, &ports[state], outputs),
+            BundleOp::Replace {
+                node, values, next, ..
+            } => (*node, values, &ports[next]),
+        };
+        for (i, (&input, &output)) in inputs.iter().zip(outputs).enumerate() {
+            let identity = Node::new(NodeId(0), "Identity", vec![Some(input)], vec![output]);
+            if i == 0 {
+                graph.replace_node(node, identity);
+            } else {
+                graph.insert_node(identity);
+            }
+        }
+    }
+    ports
 }

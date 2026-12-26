@@ -487,7 +487,7 @@ with a running sum. A second call with the original state replays the same
 draw. The caller supplies both the sum and the six Philox words.
 
 ```rust
-use nxrt_ir::{DataType, state::NativeBundleGraph};
+use nxrt_ir::{DataType, state::NativeStateGraph};
 use nxrt_mobius::state::{BundleField, BundleSpec, RngDistribution};
 
 let prior = g.bundle_input("prior", BundleSpec {
@@ -504,7 +504,7 @@ let sum = op.add(&fields[0], &draw)?;
 let next = prior.replace(&mut op, &[("sum", &sum), ("stream", &stream)])?;
 g.output("draw", &draw)?;
 g.bundle_output("next", &next)?;
-let source = NativeBundleGraph::new(g.finish()?)?;
+let source = NativeStateGraph::new(g.finish()?, &[])?;
 let portable = source.lower()?; // Only for a tensor consumer.
 ```
 
@@ -512,6 +512,30 @@ Use ordinary tensor math between reads and replacements. The
 [round-trip test](../../crates/nxrt-mobius/src/state/tests/bundle.rs)
 uses standard ONNX LSTM with the same stream primitive. See the
 [wire and execution limits](STATE_OPERATORS.md#fixed-tensor-bundles).
+
+## KV and fixed fields in one graph
+
+A recurrent block can use its last context as the next attention query.
+Here `prior` holds two fixed rank-four FP32 fields named `context` and
+`last`. The tensor `x` supplies the new value row.
+
+```rust
+let history = g.kv_state_input("history")?;
+let mut op = g.ops();
+let old = prior.read(&mut op)?;
+let cache = history.append(&mut op, &old[1], &x)?;
+let context = cache.attention(&mut op, &old[0], None)?;
+let next = prior.replace(&mut op, &[("context", &context), ("last", &x)])?;
+g.kv_state_output("extended", &cache)?;
+g.output("y", &context)?;
+g.bundle_output("next", &next)?;
+let graph = g.finish()?;
+```
+
+The [executable example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/mixed.rs)
+checks both successors against the same input cut, including attempts
+cancelled after the computation. See [mixed state execution](STATE_OPERATORS.md#mixed-state-in-one-graph)
+for provider and rollback constraints.
 
 ## Sharing a package across execution profiles
 
