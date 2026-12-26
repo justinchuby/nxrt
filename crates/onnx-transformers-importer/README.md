@@ -696,6 +696,12 @@ perform multi-token prefill in a single invocation.
 
 ## Multimodal connectors
 
+`import_parakeet_subsampler_checkpoint` imports the Float32 mel subsampler
+from the original Parakeet TDT parent. Pass Float32 `[batch, frames, mel_bins]`
+and a Boolean right-padding mask. Supply processor-padded mel values:
+the first convolution reads them before applying the mask. The graph returns
+subsampled states and a Boolean mask, before encoder input scaling.
+
 `import_omniasr_audio_checkpoint` imports the Float32 waveform tower from the
 original OmniASR CTC parent. Pass normalized mono `input_values` shaped
 `[batch, 1, samples]` with at least `minimum_samples` valid samples per item.

@@ -187,6 +187,7 @@ pub(crate) static REGISTRATIONS: &[FamilyRegistration] = &[
     crate::cohere_asr_v2::REGISTRATION,
     crate::fun_asr_nano_encoder::REGISTRATION,
     crate::omniasr_audio::REGISTRATION,
+    crate::parakeet_encoder::REGISTRATION,
     crate::vision::step3p7_projector::REGISTRATION,
     crate::vision::exaone45::REGISTRATION,
     crate::vision::qianfan_projector::REGISTRATION,
